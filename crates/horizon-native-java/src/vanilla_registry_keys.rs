@@ -77,6 +77,14 @@ fn is_captured_key(registry: &str, location: &str) -> bool {
     KEYS.contains(&(registry, location))
 }
 
+/// The captured key `registry` / `location`'s own location text.
+pub(crate) fn captured_key_location(registry: &str, location: &str) -> Option<&'static str> {
+    CAPTURED_KEY_FIELDS
+        .values()
+        .find(|(of, id)| *of == registry && *id == location)
+        .map(|(_, id)| *id)
+}
+
 fn captured(name: &str) -> Option<&'static str> {
     crate::vanilla_registry_captures::ENCHANTMENTS
         .lines()

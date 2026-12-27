@@ -150,19 +150,11 @@ fn answer_state_for_placement(
     answer_state_for_placement_snapshot(state, level, event.state, event.context)
 }
 
-fn answer_state_for_placement_snapshot(
-    state: &mut State,
-    level: LevelSide<'_>,
-    current_state: BlockState,
-    context: &mod_api::PlacementContext,
-) -> Option<Option<BlockState>> {
-    let block_id = match &level {
-        LevelSide::Server(host) | LevelSide::Client(host) => {
-            host.state_block(current_state)?.to_owned()
-        }
-    };
+/// The `BlockPlaceContext` of the hook's placement, as both engines are handed it. Its level names
+/// no dimension: the interpreter answers no read of it.
+fn placement_data(context: &mod_api::PlacementContext) -> runtime::BlockPlaceContextData {
     let (clicked_pos, can_place, placer) = placement_source(context);
-    let data = runtime::BlockPlaceContextData {
+    runtime::BlockPlaceContextData {
         clicked_pos,
         clicked_face: placement_direction(context.face),
         click_location: context.hit,
@@ -181,7 +173,21 @@ fn answer_state_for_placement_snapshot(
             runtime::HostKind::GameLevel,
             "placement/level",
         )),
+    }
+}
+
+fn answer_state_for_placement_snapshot(
+    state: &mut State,
+    level: LevelSide<'_>,
+    current_state: BlockState,
+    context: &mod_api::PlacementContext,
+) -> Option<Option<BlockState>> {
+    let block_id = match &level {
+        LevelSide::Server(host) | LevelSide::Client(host) => {
+            host.state_block(current_state)?.to_owned()
+        }
     };
+    let data = placement_data(context);
     if !state.has_registered_block(&block_id) {
         return None;
     }
@@ -345,6 +351,12 @@ impl mod_api::BlockPart for JavaPlacementPart {
         event: &mut StateForPlacementEvent<'_>,
     ) -> Option<Option<BlockState>> {
         let mut state = self.state.lock().ok()?;
+        // A roof of a pack on HotSpot runs its Java there; every other block keeps its path.
+        #[cfg(decaf_hotspot)]
+        if let Some(at) = placement::covering(&state, &level, event.state) {
+            let dimension = dimension_id(event.dimension);
+            return placement::answer(&mut state, at, level, dimension, event.state, event.context);
+        }
         answer_state_for_placement(&mut state, level, event)
     }
 }
@@ -365,6 +377,7 @@ mod game_hooks;
 /// docs/hotspot/mod-integration.md). Generated and not committed; the default build never reads it.
 #[cfg(decaf_hotspot)]
 mod hotspot;
+mod item_fuels;
 mod item_parts;
 mod level_random;
 mod live_menu;
@@ -373,6 +386,8 @@ mod live_menu_tests;
 mod map_colors;
 #[cfg(test)]
 mod menu_screen_tests;
+#[cfg(decaf_hotspot)]
+mod placement;
 mod runtime;
 mod server_facts;
 mod server_views;
@@ -553,6 +568,10 @@ impl PackMember {
     fn row(&self, pack: &JarRow) -> JarRow {
         let mut row = pack.clone();
         row.filtered_game_mixins = None;
+        #[cfg(decaf_hotspot)]
+        {
+            row.placement = None;
+        }
         row.file = self.file.clone();
         row.id = self.id.clone();
         let mut reason = format!(
@@ -4200,6 +4219,10 @@ struct JarRow {
     /// The game's declaration fence would refuse them, so they are skipped; a baked content
     /// package of that namespace declares them instead.
     content_skipped: BTreeMap<String, (usize, usize)>,
+    /// Typed blocks whose classes declare placement, use, harvest, neighbour or shape Java that
+    /// the engine does not run. `None` when the engine does not check: the interpreter
+    /// attaches block parts and runs some of it.
+    block_code_not_run: Option<Vec<runtime::UndeliveredBlockCode>>,
     /// All providers, including nested jars, once on the primary HotSpot pack row.
     filtered_game_mixins: Option<Arc<serde_json::Value>>,
     /// Game-class Mixin callbacks: bound or not, and what their firings did (`game_hooks.rs`).
@@ -4217,6 +4240,12 @@ struct JarRow {
     counted_since_start: BTreeMap<String, usize>,
     /// Block map colors the game accepted (`map_colors.rs`).
     map_colors: map_colors::Tally,
+    /// Item fuels the game accepted (`item_fuels.rs`).
+    item_fuels: item_fuels::Tally,
+    /// The blocks whose Java placement runs on HotSpot, and what it answered (`placement.rs`).
+    /// Once, on the pack's primary row; `None` for a pack without any such jar.
+    #[cfg(decaf_hotspot)]
+    placement: Option<placement::Tally>,
 }
 
 /// A host's counted calls by name.
@@ -4265,6 +4294,7 @@ impl JarRow {
             content_blocks: 0,
             content_items: 0,
             content_skipped: BTreeMap::new(),
+            block_code_not_run: None,
             filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
@@ -4272,6 +4302,9 @@ impl JarRow {
             counted_baseline: BTreeMap::new(),
             counted_since_start: BTreeMap::new(),
             map_colors: map_colors::Tally::default(),
+            item_fuels: item_fuels::Tally::default(),
+            #[cfg(decaf_hotspot)]
+            placement: None,
         }
     }
 
@@ -4317,7 +4350,8 @@ impl JarRow {
     }
 
     fn json(&self) -> serde_json::Value {
-        json!({
+        #[cfg_attr(not(decaf_hotspot), allow(unused_mut, clippy::let_and_return))]
+        let mut row = json!({
             "file": self.file,
             "id": self.id,
             "verdict": self.verdict,
@@ -4354,11 +4388,26 @@ impl JarRow {
                 "blocks": self.content_blocks,
                 "items": self.content_items,
                 "map_colors": self.map_colors.json(&self.counted_at_start),
+                "item_fuels": self.item_fuels.json(),
                 "skipped": self.content_skipped.iter().map(|(namespace, (blocks, items))| {
                     json!({ "namespace": namespace, "blocks": blocks, "items": items })
                 }).collect::<Vec<_>>(),
+                "java_not_run": self.block_code_not_run.as_ref().map(|classes| {
+                    classes.iter().map(|class| json!({
+                        "class": class.class,
+                        "base": class.base,
+                        "complete": class.complete(),
+                        "blocks": class.blocks,
+                        "methods": class.methods,
+                    })).collect::<Vec<_>>()
+                }),
             },
-        })
+        });
+        #[cfg(decaf_hotspot)]
+        if let Some(placement) = &self.placement {
+            row["placement"] = placement.json();
+        }
+        row
     }
 }
 
@@ -4614,6 +4663,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             content_blocks: 0,
             content_items: 0,
             content_skipped: BTreeMap::new(),
+            block_code_not_run: None,
             filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
@@ -4621,6 +4671,9 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             counted_baseline: BTreeMap::new(),
             counted_since_start: BTreeMap::new(),
             map_colors: map_colors::Tally::default(),
+            item_fuels: item_fuels::Tally::default(),
+            #[cfg(decaf_hotspot)]
+            placement: None,
         });
     }
     let unknown = host.unknown_host_call_count();
@@ -4650,6 +4703,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             content_blocks: 0,
             content_items: 0,
             content_skipped: BTreeMap::new(),
+            block_code_not_run: None,
             filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
@@ -4657,6 +4711,9 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             counted_baseline: BTreeMap::new(),
             counted_since_start: BTreeMap::new(),
             map_colors: map_colors::Tally::default(),
+            item_fuels: item_fuels::Tally::default(),
+            #[cfg(decaf_hotspot)]
+            placement: None,
         },
         jar,
         host,
@@ -5317,6 +5374,31 @@ mod tests {
         let commands = &row.json()["commands"];
         assert_eq!(commands["translated"], 3);
         assert_eq!(commands["refused_at_registration"], 4);
+    }
+
+    #[test]
+    fn block_java_an_engine_does_not_run_is_in_the_content_report() {
+        let mut row = JarRow::refused("doors.jar", "doors".to_owned(), String::new());
+        // Not checked is not the same as none.
+        assert!(row.json()["content"]["java_not_run"].is_null());
+        row.block_code_not_run = Some(Vec::new());
+        assert_eq!(row.json()["content"]["java_not_run"], json!([]));
+        row.block_code_not_run = Some(vec![runtime::UndeliveredBlockCode {
+            class: "demo/Garage".to_owned(),
+            base: "net/minecraft/world/level/block/Block".to_owned(),
+            blocks: vec!["demo:white".to_owned()],
+            methods: BTreeMap::from([("harvest", vec!["playerWillDestroy"])]),
+        }]);
+        assert_eq!(
+            row.json()["content"]["java_not_run"],
+            json!([{
+                "class": "demo/Garage",
+                "base": "net/minecraft/world/level/block/Block",
+                "complete": true,
+                "blocks": ["demo:white"],
+                "methods": { "harvest": ["playerWillDestroy"] },
+            }])
+        );
     }
 
     /// A panic inside a Java callback is a named, counted failure: the game keeps running and

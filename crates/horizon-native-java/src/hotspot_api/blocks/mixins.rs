@@ -68,6 +68,8 @@ fn handlers_only(class: &ClassFile, target: &str) -> bool {
 }
 
 impl HostContext<'_, '_> {
+    /// Every selected Mixin on `target` passes [`handlers_only`], or is one whose
+    /// exact bytes were read to the same end ([`client_graph::gameplay_handler`]).
     pub(super) fn state_mixins_verified(&self, target: &str) -> bool {
         let Some(selected) = self.judged_mixins(target) else {
             return false;
@@ -86,9 +88,9 @@ impl HostContext<'_, '_> {
         // (its constructor writes an added field, so `handlers_only` refuses it).
         self.runtime.only_class_mixins(target, &selected)
             && selected.iter().all(|name| {
-                self.runtime
-                    .mixin_class(name)
-                    .is_some_and(|file| handlers_only(file, target))
+                self.runtime.mixin_class(name).is_some_and(|file| {
+                    handlers_only(file, target) || client_graph::gameplay_handler(target, file)
+                })
             })
     }
 }

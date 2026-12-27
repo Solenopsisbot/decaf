@@ -11,12 +11,24 @@
 //! an item may be registered before its block. It writes the block's id to the declaration
 //! ([`BLOCK_PROPERTY`]) only when it is exactly what the game would use; anything else is a
 //! counted declaration omission, never a guess from the item's id.
+//!
+//! A mod that registers its item without `Items.registerItem` makes that call's write itself:
+//! `item.registerBlocks(Item.BY_BLOCK, item)` (Wover's marker blocks). The map stays a counted
+//! read, but the write is `block_items`' own row whatever else the map holds, so the HotSpot
+//! bridge makes it with [`StdHost::block_item_put`] and [`StdHost::put_block_item`].
 
 use super::*;
 
 const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
 const BLOCK_DESC: &str = "Lnet/minecraft/world/level/block/Block;";
-const CONSTRUCTOR: &str =
+/// Its constructor is `BlockItem.<init>` and nothing else, and it declares neither `getBlock` nor
+/// `registerBlocks` (26.3).
+pub(crate) const GAME_MASTER: &str = "net/minecraft/world/item/GameMasterBlockItem";
+/// `Item.BY_BLOCK`, a `HashMap` which `Item.<clinit>` stores once.
+const BY_BLOCK: (&str, &str, &str) = (ITEM_CLASS, "BY_BLOCK", "Ljava/util/Map;");
+/// What `HashMap.put` calls on its key. No vanilla block class has its own.
+const KEY_METHODS: [(&str, &str); 2] = [("hashCode", "()I"), ("equals", "(Ljava/lang/Object;)Z")];
+pub(crate) const CONSTRUCTOR: &str =
     "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V";
 const GET_BLOCK: (&str, &str) = ("getBlock", "()Lnet/minecraft/world/level/block/Block;");
 const REGISTER_BLOCKS: (&str, &str) = (
@@ -42,6 +54,9 @@ pub(crate) const BLOCK_PROPERTY: &str = "block";
 pub(crate) const UNKNOWN_BLOCK: &str = "net/minecraft/core/Registry#register minecraft:item: the block the BlockItem places is not known";
 /// The block is registered, but has no typed declaration an item could name.
 pub(crate) const UNDECLARED_BLOCK: &str = "net/minecraft/core/Registry#register minecraft:item: the block the BlockItem places has no declaration";
+/// The block is declared without its block entity (`entity_blocks.rs`): placed, it would be another,
+/// plain block.
+pub(crate) const ENTITY_BLOCK: &str = "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the block entity of the block the BlockItem places";
 /// Registering the item also makes it the vanilla block's `asItem()`.
 pub(crate) const VANILLA_BLOCK: &str = "net/minecraft/core/Registry#register minecraft:item: the declaration cannot make the BlockItem a vanilla block's item";
 /// The item's class overrides how `BlockItem` places.
@@ -67,6 +82,15 @@ impl StdHost {
         }
         match self.registration_holding("minecraft:block", block) {
             Holding::Entry(entry) => match entry.declaration {
+                Some(RegistryDeclaration::Block { .. })
+                    // An adapter's own row says what it means.
+                    if self.is_entity_block(block)
+                        && self
+                            .inferred_declarations
+                            .contains(&format!("{}/{}", entry.registry, entry.id)) =>
+                {
+                    Err(ENTITY_BLOCK)
+                }
                 Some(RegistryDeclaration::Block { .. }) => Ok((entry.id.clone(), false)),
                 _ => Err(UNDECLARED_BLOCK),
             },
@@ -81,6 +105,55 @@ impl StdHost {
             && self.game_method_exact(BLOCK_ITEM, GET_BLOCK.0, GET_BLOCK.1)
             && self.game_method_exact(BLOCK_ITEM, REGISTER_BLOCKS.0, REGISTER_BLOCKS.1)
             && self.game_final_field_kept(BLOCK_ITEM, "block", BLOCK_DESC)
+    }
+
+    /// The block that `item.registerBlocks(map, value)` files `item` under, if the call is
+    /// `BlockItem`'s write to `Item.BY_BLOCK` of a mod's own block and its own item. Nothing is
+    /// written or counted. `None` leaves the call to its route, which refuses the unknown map: a
+    /// vanilla block's row (`asItem()` reads those from a table), another item's, a block or item
+    /// whose constructor was not seen, or a selected Mixin that may change one of the methods or
+    /// the map.
+    ///
+    /// The caller knows the JVM's classes and answers for what they override
+    /// ([`Self::keyed_by_identity`]).
+    pub fn block_item_put(&self, r: &MethodRef, item: &Value, args: &[Value]) -> Option<Value> {
+        let [map, value] = args else {
+            return None;
+        };
+        let map = unknown_value_call(map)?;
+        if !matches!(r.owner.as_str(), BLOCK_ITEM | GAME_MASTER)
+            || (r.name.as_str(), r.descriptor.as_str()) != REGISTER_BLOCKS
+            || (&*map.owner, &*map.name, &*map.descriptor) != BY_BLOCK
+            || same_java_object(item, value) != Some(true)
+        {
+            return None;
+        }
+        let block = self.item_blocks.get(jar_object::object_key(item)?)?;
+        jar_object::object_key(block)?;
+        // The call may name `BlockItem` for a `GameMasterBlockItem`, so both are always asked.
+        (self.block_item_exact()
+            && [("<init>", CONSTRUCTOR), GET_BLOCK, REGISTER_BLOCKS]
+                .iter()
+                .all(|(name, descriptor)| self.game_method_exact(GAME_MASTER, name, descriptor))
+            && self.game_static_final_kept(BY_BLOCK.0, BY_BLOCK.1, BY_BLOCK.2))
+        .then(|| block.clone())
+    }
+
+    /// Whether no selected Mixin gives one of `classes`, a block's class and its superclasses,
+    /// its own `hashCode` or `equals`.
+    pub fn keyed_by_identity(&self, classes: &[String]) -> bool {
+        classes.iter().all(|class| {
+            KEY_METHODS
+                .iter()
+                .all(|(name, descriptor)| self.game_method_unselected(class, name, descriptor))
+        })
+    }
+
+    /// Make the write [`Self::block_item_put`] described.
+    pub fn put_block_item(&mut self, item: &Value, block: &Value) {
+        if let Some(block) = jar_object::object_key(block) {
+            self.block_items.insert(block.to_owned(), item.clone());
+        }
     }
 }
 
@@ -290,6 +363,131 @@ mod tests {
         host.note_block_item(jar_object::object_key(&item).unwrap(), &block);
         host.registrations[1].value = item;
         assert_eq!(settle(&mut host), unknown(UNKNOWN_BLOCK));
+    }
+
+    fn call(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    /// The counted read of `Item.BY_BLOCK`, as a mod passes it.
+    fn by_block() -> Value {
+        unknown_value(&call(BY_BLOCK.0, BY_BLOCK.1, BY_BLOCK.2))
+    }
+
+    fn register_blocks(owner: &str) -> MethodRef {
+        call(owner, REGISTER_BLOCKS.0, REGISTER_BLOCKS.1)
+    }
+
+    /// Wover's `TerrainMarkerBlock.registerItem()`: a `GameMasterBlockItem` of the mod's own,
+    /// put in `BY_BLOCK` by the mod.
+    #[test]
+    fn a_mods_own_put_makes_its_item_the_blocks_item() {
+        for owner in [BLOCK_ITEM, GAME_MASTER] {
+            let mut host = StdHost::new();
+            let (block, item) = (object("demo/Marker", 2), object("demo/MarkerItem", 3));
+            let settings = object("net/minecraft/world/item/Item$Properties", 4);
+            host.constructed_blocks
+                .insert(jar_object::object_key(&block).unwrap().to_owned());
+            let as_item = call(
+                "net/minecraft/world/level/block/Block",
+                "asItem",
+                "()Lnet/minecraft/world/item/Item;",
+            );
+            assert_eq!(host.item_like_call(&as_item, &block, &[]), None);
+
+            let init = call(GAME_MASTER, "<init>", CONSTRUCTOR);
+            let before = host.unknown_host_call_count();
+            host.invoke_instance(&init, &item, &[block.clone(), settings])
+                .unwrap();
+            assert_eq!(host.unknown_host_call_count(), before + 1, "still counted");
+            // The constructor files nothing in the map.
+            assert_eq!(host.item_like_call(&as_item, &block, &[]), None);
+
+            let put = register_blocks(owner);
+            let args = [by_block(), item.clone()];
+            // Without the bridge's checks the call is refused, as before.
+            assert!(matches!(
+                host.invoke_instance(&put, &item, &args),
+                Err(NativeError::UnknownValueUsed { .. })
+            ));
+            let before = host.unknown_host_call_count();
+            assert_eq!(host.block_item_put(&put, &item, &args), Some(block.clone()));
+            host.put_block_item(&item, &block);
+            assert_eq!(
+                host.item_like_call(&as_item, &block, &[]),
+                Some(item.clone())
+            );
+            assert_eq!(host.unknown_host_call_count(), before);
+        }
+    }
+
+    #[test]
+    fn a_put_that_is_not_fully_known_is_left_to_its_refusal() {
+        let (block, item) = (object("demo/Marker", 2), object("demo/MarkerItem", 3));
+        let key = jar_object::object_key(&item).unwrap().to_owned();
+        let put = register_blocks(GAME_MASTER);
+        let args = [by_block(), item.clone()];
+        let host = || {
+            let mut host = StdHost::new();
+            host.note_block_item(&key, &block);
+            host
+        };
+        assert!(host().block_item_put(&put, &item, &args).is_some());
+
+        // Another map, known or not, another item's row, and another class's own method.
+        let other = unknown_value(&call(ITEM_CLASS, "OTHER", BY_BLOCK.2));
+        for args in [
+            [other, item.clone()],
+            [object("java/util/HashMap", 5), item.clone()],
+            [Value::Ref(None), item.clone()],
+            [by_block(), object("demo/MarkerItem", 4)],
+            [by_block(), Value::Ref(None)],
+            [by_block(), by_block()],
+        ] {
+            assert_eq!(host().block_item_put(&put, &item, &args), None, "{args:?}");
+        }
+        let standing = register_blocks("net/minecraft/world/item/StandingAndWallBlockItem");
+        assert_eq!(host().block_item_put(&standing, &item, &args), None);
+
+        // The key: never recorded, unknown, null or vanilla's.
+        assert_eq!(StdHost::new().block_item_put(&put, &item, &args), None);
+        for key_block in [
+            unknown_value(&call("demo/Blocks", "MARKER", BLOCK_DESC)),
+            Value::Ref(None),
+            game_object::server_value("game/block/minecraft:stone".to_owned()),
+        ] {
+            let mut host = StdHost::new();
+            host.note_block_item(&key, &key_block);
+            assert_eq!(
+                host.block_item_put(&put, &item, &args),
+                None,
+                "{key_block:?}"
+            );
+        }
+
+        // Mixins that are not read yet, or not all known.
+        let mut pending = host();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert_eq!(pending.block_item_put(&put, &item, &args), None);
+        let bases = ["demo/Marker".to_owned(), BLOCK_CLASS.to_owned()];
+        assert!(!pending.keyed_by_identity(&bases));
+        assert!(host().keyed_by_identity(&bases));
+        for class in [BLOCK_ITEM, GAME_MASTER, ITEM_CLASS, BLOCK_CLASS] {
+            let mut selection = crate::game_mixin_gate::Selection::default();
+            selection.mark_incomplete(&BTreeSet::from([class.to_owned()]));
+            let mut host = host();
+            host.install_game_mixins(GameMixins::Selected(selection.into()));
+            assert_eq!(
+                host.block_item_put(&put, &item, &args).is_some(),
+                class == BLOCK_CLASS,
+                "{class}"
+            );
+            assert_eq!(host.keyed_by_identity(&bases), class != BLOCK_CLASS);
+        }
     }
 
     #[test]

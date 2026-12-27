@@ -42,7 +42,7 @@ use horizon_native_java::{
     PackScan, PluginConfigs, PluginEdit, SchemaScan, SelectedRow, Selection, Supplied,
 };
 use jni::JNIEnv;
-use jni::objects::{JByteArray, JValue};
+use jni::objects::{JByteArray, JClass, JValue};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -1528,6 +1528,47 @@ fn class_bytes(env: &mut JNIEnv, name: &str) -> Result<Option<Vec<u8>>, String> 
         return Ok(None);
     }
     loader_resource(env, &format!("{name}.class"), false)
+}
+
+/// The SHA-256, in hex, of `name`'s class file as the launch's own jars hold it, for a rule that
+/// rests on a Mixin somebody read (`bridge/placement.rs`). `None` when there is none to read.
+pub(crate) fn launch_class_sha256(env: &mut JNIEnv, name: &str) -> Option<String> {
+    let bytes = class_bytes(env, name).ok().flatten()?;
+    Some(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// A mod class's static `boolean`, read through the launch's class loader. This initializes the
+/// class, as the mod's own read would. `None` on any failure, whose exception is cleared.
+pub(crate) fn launch_static_boolean(env: &mut JNIEnv, class: &str, field: &str) -> Option<bool> {
+    let read = env.with_local_frame(8, |env| -> jni::errors::Result<Option<bool>> {
+        let loader = env
+            .get_static_field(SERVICE, "loader", "Ljava/net/URLClassLoader;")?
+            .l()?;
+        if loader.is_null() {
+            return Ok(None);
+        }
+        let name = env.new_string(class.replace('/', "."))?;
+        let class = env
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&name)],
+            )?
+            .l()?;
+        env.get_static_field(JClass::from(class), field, "Z")?
+            .z()
+            .map(Some)
+    });
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    read.ok().flatten()
 }
 
 fn loader_resource(env: &mut JNIEnv, path: &str, parent: bool) -> Result<Option<Vec<u8>>, String> {

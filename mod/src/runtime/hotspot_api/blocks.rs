@@ -10,6 +10,7 @@ mod client_graph;
 pub(crate) mod created;
 mod cross_collision;
 pub(crate) mod doors;
+mod entity_blocks;
 mod equivalent;
 mod fieldless;
 mod hook_memo;

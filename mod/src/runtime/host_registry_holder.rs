@@ -812,7 +812,86 @@ fn vanilla_value_id<'a>(registry: &str, value: &'a Value) -> Option<&'a str> {
     Some(id)
 }
 
+const BLOCK: &str = "minecraft:block";
+const BLOCK_HOLDER_DESC: &str = "Lnet/minecraft/core/Holder$Reference;";
+
 impl StdHost {
+    /// `Block.builtInRegistryHolder()` of one of the game's own blocks.
+    ///
+    /// MC 26.3 (javap): `Block.<init>` stores `BuiltInRegistries.BLOCK.createIntrusiveHolder(this)`
+    /// in the final field `builtInRegistryHolder` (5..15), and the getter returns that field.
+    /// `MappedRegistry.register` takes that same reference out of `unregisteredIntrusiveHolders`,
+    /// binds its key and puts it in `byKey`, `byLocation`, `byValue` and `byId` (97..232). So once
+    /// `Blocks.<clinit>` has run, the getter's answer is the very reference `Registry.get` and
+    /// `wrapAsHolder` give for the block, bound for as long as the block lives.
+    ///
+    /// `None`, which the caller counts, for everything not proven so: a mod's block (unregistered,
+    /// its reference has no key yet), an id this run saw registered again (supermartijn642's
+    /// override rebinds the old reference to the new block), a NeoForge surface, and a launch whose
+    /// Mixins may change which reference the field holds ([`Self::block_holder_kept`]).
+    fn vanilla_block_holder(&self, r: &MethodRef, receiver: &Value) -> Option<Value> {
+        if r.owner != crate::runtime::BLOCK_CLASS
+            || r.name != "builtInRegistryHolder"
+            || r.descriptor != "()Lnet/minecraft/core/Holder$Reference;"
+            || self.is_neoforge_game_classes()
+        {
+            return None;
+        }
+        let id = vanilla_value_id(BLOCK, receiver)?;
+        if self.observed_registry_entry(BLOCK, id).is_some() || !self.block_holder_kept() {
+            return None;
+        }
+        Some(vanilla(BLOCK, id, receiver.clone()))
+    }
+
+    /// Whether every block's `builtInRegistryHolder()` answers the reference the vanilla
+    /// constructor got from the registry, as far as the launch's Mixins go: none has code in or in
+    /// place of the getter, a constructor of `Block` or `createIntrusiveHolder`, and none can store
+    /// the field, by opening it or from an initializer of its own. A Mixin that only shadows the
+    /// field, or handles another method, changes nothing here.
+    ///
+    /// `false` while the selection is pending, incomplete or changed since it was read. Handlers on
+    /// `MappedRegistry.register` are not asked about, as `Registry.get` does not ask either.
+    fn block_holder_kept(&self) -> bool {
+        const CREATE: &str = "(Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;";
+        let none = |_: &str| false;
+        [
+            (
+                crate::runtime::BLOCK_CLASS,
+                "builtInRegistryHolder",
+                "()Lnet/minecraft/core/Holder$Reference;",
+            ),
+            (
+                crate::runtime::BLOCK_CLASS,
+                "<init>",
+                "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V",
+            ),
+            (
+                "net/minecraft/core/MappedRegistry",
+                "createIntrusiveHolder",
+                CREATE,
+            ),
+            // The registry's own class: a method merged here overrides `MappedRegistry`'s.
+            (
+                "net/minecraft/core/DefaultedMappedRegistry",
+                "createIntrusiveHolder",
+                CREATE,
+            ),
+        ]
+        .iter()
+        .all(|(owner, name, descriptor)| self.game_method_untouched(owner, name, descriptor, &none))
+            && self.game_field_untouched(
+                crate::runtime::BLOCK_CLASS,
+                "builtInRegistryHolder",
+                BLOCK_HOLDER_DESC,
+            )
+            && self.game_initializers_leave(
+                crate::runtime::BLOCK_CLASS,
+                "builtInRegistryHolder",
+                BLOCK_HOLDER_DESC,
+            )
+    }
+
     /// 26.3 BlockItemIds.<clinit> uses create(String) for all 752 shared
     /// names in the captured block and item tables except wheat. That factory
     /// passes one Identifier to both keys. WHEAT_CROP pairs wheat with
@@ -1499,6 +1578,17 @@ pub(crate) fn instance_call(
     {
         return Some(Ok(holder));
     }
+    if r.owner == crate::runtime::BLOCK_CLASS
+        && r.name == "builtInRegistryHolder"
+        && r.descriptor == "()Lnet/minecraft/core/Holder$Reference;"
+    {
+        // Falling through for a vanilla block would give UnknownHostCall without
+        // recording the missing holder. This getter has no alternative model.
+        return Some(match host.vanilla_block_holder(r, receiver) {
+            Some(holder) if args.is_empty() => Ok(holder),
+            _ => host.unknown_host_call(r),
+        });
+    }
     if let Some((value, owner)) = intrusive_value(receiver) {
         if crate::runtime::host_registry::registry_id(&owner) == Some(BLOCK_ENTITY)
             && let Some(row) = host
@@ -1705,6 +1795,261 @@ mod tests {
             location("minecraft:item", "minecraft:wheat")
         );
         assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    fn block_holder() -> MethodRef {
+        MethodRef {
+            owner: crate::runtime::BLOCK_CLASS.into(),
+            name: "builtInRegistryHolder".into(),
+            descriptor: "()Lnet/minecraft/core/Holder$Reference;".into(),
+        }
+    }
+
+    /// Whether `Blocks.STONE.builtInRegistryHolder()` is answered, and not counted.
+    fn answers_stone(host: &mut StdHost) -> bool {
+        let stone = vanilla_value(BLOCK, "minecraft:stone").unwrap();
+        let before = host.unknown_host_call_count();
+        let answer = host.invoke_instance(&block_holder(), &stone, &[]);
+        let counted = host.unknown_host_call_count() - before;
+        let held = matches!(&answer, Ok(Value::Host(h)) if h.kind() == HostKind::RegistryHolder);
+        assert_eq!(counted, usize::from(!held), "{answer:?}");
+        held
+    }
+
+    /// Stoneworks' `Blocks.STONE.builtInRegistryHolder()`: the reference the block registry holds.
+    #[test]
+    fn a_vanilla_blocks_holder_is_the_registrys_own() {
+        let mut host = StdHost::with_counted_history().with_strict_unknown_host_calls();
+        let registry = crate::runtime::host_registry::registry(BLOCK);
+        for (field, id) in [
+            ("STONE", "minecraft:stone"),
+            ("PURPUR_PILLAR", "minecraft:purpur_pillar"),
+        ] {
+            let block = host
+                .get_static(&MethodRef {
+                    owner: "net/minecraft/world/level/block/Blocks".into(),
+                    name: field.into(),
+                    descriptor: "Lnet/minecraft/world/level/block/Block;".into(),
+                })
+                .unwrap();
+            let holder = host.invoke_instance(&block_holder(), &block, &[]).unwrap();
+            assert_eq!(
+                host.invoke_instance(&block_holder(), &block, &[]).unwrap(),
+                holder
+            );
+            let wrapped = host
+                .invoke_instance(
+                    &method(
+                        "wrapAsHolder",
+                        "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;",
+                    ),
+                    &registry,
+                    std::slice::from_ref(&block),
+                )
+                .unwrap();
+            assert_eq!(wrapped, holder);
+            let Reference::Held(held) = entry_reference(&host, BLOCK, id) else {
+                panic!("{id} is not held");
+            };
+            assert_eq!(held, holder);
+            let mut read = |name: &str, descriptor: &str| {
+                host.invoke_instance(
+                    &MethodRef {
+                        owner: OWNER.into(),
+                        name: name.into(),
+                        descriptor: descriptor.into(),
+                    },
+                    &holder,
+                    &[],
+                )
+                .unwrap()
+            };
+            assert_eq!(read("value", "()Ljava/lang/Object;"), block);
+            assert_eq!(read("isBound", "()Z"), Value::Int(1));
+            assert_eq!(
+                host_ids::resource_key_parts(&read(
+                    "key",
+                    "()Lnet/minecraft/resources/ResourceKey;"
+                )),
+                Some((BLOCK.to_owned(), id.to_owned()))
+            );
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    /// A mod's block, a block the game does not have and text that only spells a handle prove no
+    /// holder. Neither does an id registered again, nor a NeoForge surface.
+    #[test]
+    fn an_unproven_blocks_holder_stays_counted() {
+        let own = Value::Host(HostRef::new(
+            HostKind::JarObject,
+            "net/minecraft/world/level/block/Block#9101",
+        ));
+        for receiver in [
+            own.clone(),
+            crate::runtime::game_object::server_value("game/block/demo:slate".to_owned()),
+            Value::Ref(Some("game/block/minecraft:stone".into())),
+            vanilla_value("minecraft:item", "minecraft:stone").unwrap(),
+        ] {
+            let host = StdHost::new();
+            assert_eq!(host.vanilla_block_holder(&block_holder(), &receiver), None);
+        }
+        let mut host = StdHost::with_counted_history();
+        let _ = host.invoke_instance(&block_holder(), &own, &[]);
+        assert!(host.unknown_host_call_count() > 0);
+
+        let mut host = StdHost::with_counted_history();
+        assert!(answers_stone(&mut host));
+        host.record_observed_registry(BLOCK, "demo:slate".to_owned(), own.clone());
+        assert!(answers_stone(&mut host));
+        host.record_observed_registry(BLOCK, "minecraft:stone".to_owned(), own);
+        assert!(!answers_stone(&mut host));
+
+        let mut host = StdHost::with_counted_history();
+        host.set_neoforge_game_classes_if_unset(true);
+        assert!(!answers_stone(&mut host));
+    }
+
+    /// The Mixins that may change which reference the field holds, and the shapes the 26.3 pack
+    /// has on these classes, which cannot.
+    #[test]
+    fn a_mixin_on_a_blocks_holder_withholds_it() {
+        use crate::runtime::{ClassFile, GameMixins, Selection};
+        use std::collections::{BTreeMap, BTreeSet};
+        const REGISTRY: &str = "net/minecraft/core/MappedRegistry";
+        const DEFAULTED: &str = "net/minecraft/core/DefaultedMappedRegistry";
+        const CREATE: &str = "@Inject(method = \"createIntrusiveHolder\", at = @At(\"HEAD\"), \
+             cancellable = true) private void h(CallbackInfo ci) {}";
+        const MERGED: &str =
+            "public Holder.Reference createIntrusiveHolder(Object value) { return null; }";
+        let block = crate::runtime::BLOCK_CLASS;
+        let cases = [
+            (
+                "Getter",
+                block,
+                "@Inject(method = \"builtInRegistryHolder\", at = @At(\"HEAD\"), \
+                 cancellable = true) private void h(CallbackInfo ci) {}",
+                false,
+            ),
+            (
+                "Constructor",
+                block,
+                "@Redirect(method = \"<init>\", at = @At(value = \"INVOKE\", target = \
+                 \"Lnet/minecraft/core/DefaultedRegistry;createIntrusiveHolder(Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;\")) \
+                 private Holder.Reference h(Object registry, Object value) { return null; }",
+                false,
+            ),
+            (
+                "Opened",
+                block,
+                "@Shadow @Final @Mutable private Holder.Reference builtInRegistryHolder;",
+                false,
+            ),
+            (
+                "Setter",
+                block,
+                "@Accessor(\"builtInRegistryHolder\") abstract void demo$set(Holder.Reference h);",
+                false,
+            ),
+            (
+                "Initializer",
+                block,
+                "@Shadow private Holder.Reference builtInRegistryHolder; \
+                 private Object own = builtInRegistryHolder = null;",
+                false,
+            ),
+            ("Create", REGISTRY, CREATE, false),
+            ("CreateMerged", DEFAULTED, MERGED, false),
+            (
+                "Shadowed",
+                block,
+                "@Shadow @Final private Holder.Reference builtInRegistryHolder; \
+                 private boolean allowCulling = true; \
+                 public Object demo$holder() { return builtInRegistryHolder; }",
+                true,
+            ),
+            (
+                "Gameplay",
+                block,
+                "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"), cancellable = true) \
+                 private void h(CallbackInfo ci) {}",
+                true,
+            ),
+            (
+                "Registered",
+                REGISTRY,
+                "@Inject(method = \"register\", at = @At(\"RETURN\")) \
+                 private void h(CallbackInfo ci) {}",
+                true,
+            ),
+        ];
+        let mut sources = vec![
+            (
+                "org/spongepowered/asm/mixin/injection/Redirect.java".to_owned(),
+                "package org.spongepowered.asm.mixin.injection; \
+                 public @interface Redirect { String[] method() default {}; At at(); }"
+                    .to_owned(),
+            ),
+            (
+                "net/minecraft/core/Holder.java".to_owned(),
+                "package net.minecraft.core; public interface Holder { class Reference {} }"
+                    .to_owned(),
+            ),
+        ];
+        for (name, target, body, _) in &cases {
+            let target = target.replace('/', ".");
+            sources.push((
+                format!("demo/{name}.java"),
+                format!(
+                    "package demo; import org.spongepowered.asm.mixin.*; \
+                     import org.spongepowered.asm.mixin.gen.*; \
+                     import org.spongepowered.asm.mixin.injection.*; \
+                     import org.spongepowered.asm.mixin.injection.callback.*; \
+                     import net.minecraft.core.Holder; \
+                     @Mixin(targets = \"{target}\") public abstract class {name} {{ {body} }}"
+                ),
+            ));
+        }
+        let sources: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let Some(classes) = crate::runtime::mixin_handlers::testing::javac("block-holder", &sources) else {
+            return;
+        };
+        let classes: BTreeMap<String, ClassFile> = classes
+            .into_iter()
+            .map(|(name, bytes)| (name, ClassFile::parse(&bytes).unwrap()))
+            .collect();
+        let answers = |mixins: GameMixins| {
+            let mut host = StdHost::with_counted_history();
+            host.install_game_mixins(mixins);
+            answers_stone(&mut host)
+        };
+        for (name, target, _, kept) in cases {
+            let rows: BTreeMap<String, BTreeSet<String>> =
+                [(format!("demo/{name}"), [target.to_owned()].into())].into();
+            let selection = Selection::build(&rows, vec![], &|class| classes.get(class));
+            assert_eq!(
+                answers(GameMixins::Selected(selection.into())),
+                kept,
+                "{name}"
+            );
+        }
+
+        // Only a selection known to be whole proves anything.
+        assert!(answers(GameMixins::Absent));
+        assert!(!answers(GameMixins::Pending));
+        assert!(answers(GameMixins::Selected(Selection::default().into())));
+        for target in [block, REGISTRY, DEFAULTED] {
+            let mut selection = Selection::default();
+            selection.mark_incomplete(&[target.to_owned()].into());
+            assert!(!answers(GameMixins::Selected(selection.into())), "{target}");
+        }
+        let mut host = StdHost::with_counted_history();
+        host.install_game_mixins(GameMixins::Selected(Selection::default().into()));
+        host.note_late_selection();
+        assert!(!answers_stone(&mut host));
     }
 
     #[test]

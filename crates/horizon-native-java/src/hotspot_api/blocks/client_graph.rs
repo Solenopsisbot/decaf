@@ -1,5 +1,6 @@
 //! Narrow observations about 26.3 handlers on Block, ChainBlock,
-//! DoublePlantBlock, LanternBlock, AbstractBedBlock and BlockStateBase.
+//! DoublePlantBlock, LanternBlock, TurtleEggBlock, AbstractBedBlock and
+//! BlockStateBase.
 //! Keep every selector, plugin, initialization and write check. In
 //! particular, identifying a reflective operation does not settle default
 //! writes on other paths and does not prove an answer to a gameplay query.
@@ -55,6 +56,24 @@ const AXIOM_PLANT: Pin = (
 const AXIOM_LANTERN: Pin = (
     "com/moulberry/axiom/mixin/special_place/MixinLanternBlock",
     "e733245b60becac7d92c914b405be67e4a76742de67ec6b83e103e42dd01cdec",
+);
+/// Axiom's two Mixins on `TurtleEggBlock` (6.2.0, javap): an empty constructor
+/// and one cancellable `@Inject` at the HEAD of `fallOn` or `stepOn`. The
+/// handler takes the level and the entity by `@Local(argsOnly = true)`, asks
+/// `Capability.PHANTOM.isEnabled()` or [`AXIOM_SERVER`]'s
+/// `isNoPhysicalTrigger`, and may cancel. Neither has a field or an interface,
+/// or names a member of its target.
+const AXIOM_FALL: Pin = (
+    "com/moulberry/axiom/mixin/no_physical_trigger/MixinCancelFallOn",
+    "193db1f5d1ab75998f7291495bdbd8693cd47644974df94c43e810d8fb9daba6",
+);
+const AXIOM_STEP: Pin = (
+    "com/moulberry/axiom/mixin/no_physical_trigger/MixinCancelStepOn",
+    "8e1e416ec00e76d82df825edbbd8f9441d22509fbfa4db51da22fb1b9567f3cb",
+);
+const AXIOM_SERVER: Pin = (
+    "com/moulberry/axiom/AxiomServer",
+    "04b417f53d2c4255f8cab6573c743145f214cacfe3801d05599d35a9074df090",
 );
 /// Carpet's Mixin on `ChainBlock` (26.3+v260915, javap): an empty constructor
 /// and the two methods of its own fieldless `BlockPistonBehaviourInterface`,
@@ -173,6 +192,7 @@ enum Handler {
     Shape,
     Axiom,
     AxiomPlant,
+    AxiomTrigger,
     XaeroBed,
     Subtle,
 }
@@ -205,6 +225,17 @@ fn matches_pin(file: &ClassFile, (name, hash): Pin) -> bool {
     })
 }
 
+/// Whether `file` is one of the two Axiom Mixins read on `TurtleEggBlock`: a
+/// handler on one gameplay method, with no field, initializer, added interface
+/// or replaced method. `mixins::handlers_only` cannot say so of them because
+/// each also names other target classes and takes `@Local` arguments.
+pub(super) fn gameplay_handler(target: &str, file: &ClassFile) -> bool {
+    target == TURTLE_EGG
+        && [AXIOM_FALL, AXIOM_STEP]
+            .into_iter()
+            .any(|pin| matches_pin(file, pin))
+}
+
 fn candidate(target: &str, name: &str) -> Option<(Handler, Pin)> {
     if target == BLOCK_CLASS {
         return [(Handler::Puzzles, PUZZLES), (Handler::Claims, CLAIMS)]
@@ -217,6 +248,12 @@ fn candidate(target: &str, name: &str) -> Option<(Handler, Pin)> {
     // The same path through SpecialPlace, with the same reviewed sites.
     if target == bases::LANTERN {
         return (name == AXIOM_LANTERN.0).then_some((Handler::AxiomPlant, AXIOM_LANTERN));
+    }
+    if target == TURTLE_EGG {
+        return [AXIOM_FALL, AXIOM_STEP]
+            .into_iter()
+            .find(|pin| pin.0 == name)
+            .map(|pin| (Handler::AxiomTrigger, pin));
     }
     if target == bases::ABSTRACT_BED {
         return (name == XAERO_BED.0).then_some((Handler::XaeroBed, XAERO_BED));
@@ -377,7 +414,10 @@ impl Review {
                     .is_some_and(|f| matches_pin(f, pin))
         };
         if (handler == Handler::Subtle && !SUBTLE_HELPERS.iter().copied().all(helper))
-            || (matches!(handler, Handler::Axiom | Handler::AxiomPlant) && !helper(AXIOM_CLIENT))
+            || (matches!(
+                handler,
+                Handler::Axiom | Handler::AxiomPlant | Handler::AxiomTrigger
+            ) && !helper(AXIOM_CLIENT))
             || (handler == Handler::XaeroBed && !XAERO_BED_HELPERS.iter().copied().all(helper))
             || (handler == Handler::Puzzles && !(helper(LEVEL_EVENTS) && helper(FACTORY)))
             || (handler == Handler::Claims && !(helper(SERVER_CORE) && helper(FIELD_LOOKUP)))
@@ -411,7 +451,11 @@ impl Review {
         self.reflection_kept()
             || matches!(
                 self.handler,
-                Handler::Puzzles | Handler::Claims | Handler::AxiomPlant | Handler::XaeroBed
+                Handler::Puzzles
+                    | Handler::Claims
+                    | Handler::AxiomPlant
+                    | Handler::AxiomTrigger
+                    | Handler::XaeroBed
             )
     }
 
@@ -471,13 +515,34 @@ fn reviewed_site(
     }
     // AxiomClient.<clinit> requests zstd's no-argument default level.
     // It takes no argument: no block or state is handed to native code.
-    if matches!(handler, Handler::Axiom | Handler::AxiomPlant)
-        && class == ZSTD.0
+    if matches!(
+        handler,
+        Handler::Axiom | Handler::AxiomPlant | Handler::AxiomTrigger
+    ) && class == ZSTD.0
         && method == "defaultCompressionLevel"
     {
         return Some((
             ZSTD,
             &["native method com/github/luben/zstd/Zstd#defaultCompressionLevel"],
+        ));
+    }
+    // `isNoPhysicalTrigger` asks whether the player may use Axiom. The lookup
+    // (10..40) names fabric-permissions-api's `Permissions` and its public
+    // static `getPermissionValue(Entity, String)`, and keeps the Method in a
+    // private static no other code stores but null. `calculatePermissions` 82
+    // invokes it with the player and a permission's node. So it is an ordinary
+    // call to code this walk does not follow, given no block or state, and it
+    // neither names nor opens a field.
+    if handler == Handler::AxiomTrigger && class == AXIOM_SERVER.0 {
+        return Some((
+            AXIOM_SERVER,
+            match method {
+                "checkForFabricPermissionAPI" => {
+                    &["java/lang/Class#forName", "java/lang/Class#getMethod"]
+                }
+                "calculatePermissions" => &["java/lang/reflect/Method#invoke"],
+                _ => return None,
+            },
         ));
     }
     // XaeroPlus.<clinit> 8..15 makes the generator. Its no-argument constructor
@@ -633,6 +698,32 @@ mod tests {
         );
         assert!(candidate(bases::LANTERN, AXIOM_PLANT.0).is_none());
         assert!(candidate(bases::DOUBLE_PLANT, AXIOM_LANTERN.0).is_none());
+        for pin in [AXIOM_FALL, AXIOM_STEP] {
+            assert_eq!(
+                candidate(TURTLE_EGG, pin.0),
+                Some((Handler::AxiomTrigger, pin))
+            );
+            // Each is also woven into other blocks, which were not reviewed.
+            for target in [
+                BLOCK_CLASS,
+                STATE_BASE,
+                bases::LANTERN,
+                "net/minecraft/world/level/block/FarmlandBlock",
+                "net/minecraft/world/level/block/RedStoneOreBlock",
+            ] {
+                assert!(candidate(target, pin.0).is_none(), "{target}");
+            }
+            assert!(candidate(TURTLE_EGG, &format!("{}2", pin.0)).is_none());
+        }
+        assert!(review(Handler::AxiomTrigger).default_reflection_kept());
+        assert!(!review(Handler::AxiomTrigger).reflection_kept());
+        // Claims' egg handler needs no review and gets none.
+        for name in [
+            AXIOM_PLANT.0,
+            "xaero/pac/common/mixin/MixinFabricTurtleEggBlock",
+        ] {
+            assert!(candidate(TURTLE_EGG, name).is_none(), "{name}");
+        }
         // Carpet's Mixin has one read excused, and none of its reflection.
         assert!(candidate(bases::CHAIN, CARPET_CHAIN.0).is_none());
         assert_eq!(
@@ -775,6 +866,30 @@ mod tests {
             reviewed_site(Handler::Axiom, ZSTD.0, "defaultCompressionLevel")
         );
         assert!(reviewed_site(Handler::AxiomPlant, ZSTD.0, "compress").is_none());
+        assert_eq!(
+            reviewed_site(Handler::AxiomTrigger, ZSTD.0, "defaultCompressionLevel"),
+            reviewed_site(Handler::Axiom, ZSTD.0, "defaultCompressionLevel")
+        );
+        assert_eq!(
+            reviewed_site(
+                Handler::AxiomTrigger,
+                AXIOM_SERVER.0,
+                "calculatePermissions"
+            ),
+            Some((AXIOM_SERVER, &["java/lang/reflect/Method#invoke"][..]))
+        );
+        // A third method invokes the same Method. No reviewed handler reaches it.
+        assert!(
+            reviewed_site(
+                Handler::AxiomTrigger,
+                AXIOM_SERVER.0,
+                "usingDeprecatedAxiomStarPermission"
+            )
+            .is_none()
+        );
+        assert!(
+            reviewed_site(Handler::AxiomPlant, AXIOM_SERVER.0, "calculatePermissions").is_none()
+        );
         assert!(reviewed_site(Handler::AxiomPlant, CONFIG.0, getter).is_none());
         assert!(
             reviewed_site(
@@ -979,7 +1094,16 @@ mod tests {
             ("moreculling-fabric-26.3-1.9.2.jar", vec![SHAPE]),
             (
                 "Axiom-6.2.0-for-MC26.3.jar",
-                vec![AXIOM, AXIOM_PLANT, AXIOM_LANTERN, AXIOM_CLIENT, ZSTD],
+                vec![
+                    AXIOM,
+                    AXIOM_PLANT,
+                    AXIOM_LANTERN,
+                    AXIOM_FALL,
+                    AXIOM_STEP,
+                    AXIOM_SERVER,
+                    AXIOM_CLIENT,
+                    ZSTD,
+                ],
             ),
             ("fabric-carpet-26.3+v260915.jar", vec![CARPET_CHAIN]),
             (

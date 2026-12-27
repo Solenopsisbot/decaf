@@ -6,7 +6,8 @@
 //! value: a read is answered only while the session knows it, and a store is accepted only when
 //! the value after the matching restore is known too. That takes all of:
 //!
-//! * the pinned 26.3 Fabric surface, and no selected Mixin that can change the class's statics;
+//! * the pinned 26.3 Fabric surface, and no selected Mixin that can change the field
+//!   (`StdHost::schema_flag_kept`: Distant Horizons' pinned Mixin sets another one);
 //! * a pack where nothing but recognised save, clear and restore initializers names the field
 //!   (`mixin::game::schema_initializers`, over the launch's jars, on the first use of the field);
 //! * for a store, the storing code itself: the `<clinit>` of one of those classes, in the
@@ -88,10 +89,7 @@ impl State {
             || !self
                 .routes
                 .fact_static_field(SCHEMA_FLAG_OWNER, SCHEMA_FLAG, "Z")
-            || !self
-                .backend
-                .host()
-                .game_class_statics_exact(SCHEMA_FLAG_OWNER)
+            || !self.backend.host().schema_flag_kept()
         {
             return false;
         }

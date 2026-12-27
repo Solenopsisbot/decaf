@@ -15,9 +15,11 @@
 //!   JDK class, an enum value matching none of the enum's constants) is a counted refusal.
 
 mod attachment_targets;
+mod attribute_builders;
 pub(crate) mod bench;
 mod block_entities;
 mod block_enums;
+mod block_item_put;
 mod block_items;
 mod block_records;
 mod block_states;
@@ -39,6 +41,7 @@ mod item_values;
 mod lanes;
 pub(crate) mod mining_speed;
 pub mod owner_shutdown;
+pub(crate) mod placement;
 mod player_identity;
 mod poi_types;
 mod registration_effects;
@@ -47,6 +50,7 @@ mod routes;
 mod schema_flag;
 mod server_objects;
 mod server_views;
+pub(crate) mod stack_window;
 mod stream_captures;
 mod transfer;
 mod vanilla_statics;
@@ -212,6 +216,8 @@ pub struct State {
     item_values: item_values::Session,
     /// The numbers of the `Vec3`s a mod built, by handle (`vec3_values.rs`).
     vec3: vec3_values::Coordinates,
+    /// The mod block's placement that runs now (`placement.rs`).
+    placement: Option<placement::Open>,
     /// A counted public static final Holder, or `MANIPULATORS`, has one root per verified
     /// field offset, released at session end. This grants no model or DFU access.
     counted_holder_fields: BTreeMap<i32, GlobalRef>,
@@ -227,6 +233,9 @@ pub struct State {
     /// nothing of a server's crosses (`encode_value` refuses it, counted), no player is held,
     /// the list has no class, and naming one is refused. A new `State` counts as running.
     server_stopped: bool,
+    /// The event stacks made for the running listener, while one that keeps none runs
+    /// (`stack_window`).
+    stack_window: Option<Vec<i64>>,
     level_view_owner: Option<jni::objects::WeakRef>,
     /// How many times [`State::start_server`] started a server in this session. Every start
     /// after the first, and a start after a stop, is a second server (re-review MA1: an
@@ -2519,10 +2528,12 @@ impl State {
             session_pins: BTreeMap::new(),
             item_values: item_values::Session::default(),
             vec3: vec3_values::Coordinates::default(),
+            placement: None,
             counted_holder_fields: BTreeMap::new(),
             player_list_class: None,
             player_pins: BTreeMap::new(),
             server_stopped: false,
+            stack_window: None,
             level_view_owner: None,
             servers_started: 0,
             deferred_pins: BTreeMap::new(),
@@ -4613,6 +4624,7 @@ impl State {
         if self.handles.get(id).is_some() {
             self.live_lambdas.remove(&id);
         }
+        self.note_window_stack(id, &value, java_origin);
         self.backend.host().retain(&value);
         if let Some(previous) = self.handles.insert(id, value, java_origin) {
             self.release_handle_value(id, &previous);
@@ -4918,6 +4930,13 @@ impl State {
                 }
                 arg
             }
+            (RouteKind::Static, "nonEmptyCodec", Some(arg)) if recv.is_null() => {
+                // Java remembers the map codec only when it is DFU's own.
+                if arg.is_null() || !self.backend.host().weighted_nonempty_codec_exact() {
+                    return Ok(None);
+                }
+                arg
+            }
             (RouteKind::Static, "codec", Some(arg)) if recv.is_null() => {
                 let Some(map) = self.dfu_static_codecs.get(&(
                     "net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData".into(),
@@ -4980,15 +4999,37 @@ impl State {
         owner: &str,
         name: &str,
     ) -> Result<bool, Fail> {
+        const FLUID_VARIANT: &str = "net/fabricmc/fabric/api/transfer/v1/fluid/FluidVariant";
+        const CODEC: &str = "Lcom/mojang/serialization/Codec;";
         // Fabric fdcd7c055 declares Direction.CODEC and DyeColor.CODEC as EnumCodec
         // and has no subclass of EnumCodec. Keep other surfaces counted.
         if (owner == "net/minecraft/core/Direction"
             || owner == "net/minecraft/core/GlobalPos"
+            || owner == FLUID_VARIANT
             || owner == "net/minecraft/world/item/DyeColor"
             || (owner == "net/minecraft/util/ExtraCodecs" && name == "JSON"))
             && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
         {
             return Ok(false);
+        }
+        // FluidVariant.<clinit> copies VariantCodecs.FLUID_CODEC, which holds
+        // DataComponentPatch.CODEC. A Mixin that may change any of the three
+        // leaves the read an ordinary counted placeholder.
+        if owner == FLUID_VARIANT {
+            let host = self.backend.host();
+            let unchanged = [
+                (FLUID_VARIANT, "CODEC"),
+                (
+                    "net/fabricmc/fabric/impl/transfer/VariantCodecs",
+                    "FLUID_CODEC",
+                ),
+                ("net/minecraft/core/component/DataComponentPatch", "CODEC"),
+            ]
+            .iter()
+            .all(|(class, field)| host.game_static_exact(class, field, CODEC));
+            if !unchanged {
+                return Ok(false);
+            }
         }
         let j_owner = env.new_string(owner)?;
         let j_name = env.new_string(name)?;
@@ -6633,28 +6674,46 @@ impl State {
         // Vec2 102..125 FLOAT.listOf().comapFlatMap (Codec$2), Style$Serializer
         // 11..17 MAP_CODEC.codec() (MapCodecCodec), ExtraCodecs 501..513
         // FLOAT.validate and 763..776 STRING.validate (Codec$2). None
-        // overrides a registration default.
+        // overrides a registration default. DensityFunction 9..33 stores
+        // RegistryCodecs.holder(..).xmap (Codec$2). Biome.LIST_CODEC 34..43 is
+        // RegistryCodecs.holderSet: a HolderSetCodec, which overrides none.
         // A selected Mixin that could change the stored codec leaves the
         // read an ordinary counted placeholder.
-        let declaration = matches!(
-            (field.owner, field.name),
-            (
-                "net/minecraft/client/resources/model/sprite/Material",
-                "CODEC"
-            ) | ("net/minecraft/world/phys/Vec2", "CODEC")
-                | ("net/minecraft/network/chat/Style$Serializer", "CODEC")
-                | (
-                    "net/minecraft/util/ExtraCodecs",
-                    "POSITIVE_FLOAT" | "NON_EMPTY_STRING"
-                )
-        );
+        let biome_list =
+            field.owner == "net/minecraft/world/level/biome/Biome" && field.name == "LIST_CODEC";
+        let declaration = biome_list
+            || matches!(
+                (field.owner, field.name),
+                (
+                    "net/minecraft/client/resources/model/sprite/Material",
+                    "CODEC"
+                ) | ("net/minecraft/world/phys/Vec2", "CODEC")
+                    | ("net/minecraft/network/chat/Style$Serializer", "CODEC")
+                    | (
+                        "net/minecraft/util/ExtraCodecs",
+                        "POSITIVE_FLOAT" | "NON_EMPTY_STRING"
+                    )
+                    | (
+                        "net/minecraft/world/level/levelgen/densityfunction/DensityFunction",
+                        "CODEC"
+                    )
+            );
         let compound = field.owner == "net/minecraft/nbt/CompoundTag" && field.name == "CODEC";
-        let unchanged = (declaration || compound)
-            && self
-                .backend
-                .host()
-                .game_static_exact(field.owner, field.name, field.desc);
-        if declaration && !unchanged {
+        // Unit.<clinit> 19..25 stores MapCodec.unitCodec(INSTANCE). It gets
+        // none of the registration defaults, only Codec.orElse(value).
+        let unit = field.owner == "net/minecraft/util/Unit" && field.name == "CODEC";
+        let unchanged = if biome_list {
+            // Lithostitched's own Mixin wraps the codec inside the set codec.
+            // The defaults hold all the same. Its name and data are refused.
+            self.backend.host().game_biome_list_codec_kept()
+        } else {
+            (declaration || compound || unit)
+                && self
+                    .backend
+                    .host()
+                    .game_static_exact(field.owner, field.name, field.desc)
+        };
+        if (declaration || unit) && !unchanged {
             return Ok(());
         }
         // Material's name also holds the name of the codec Identifier.<clinit>
@@ -6674,6 +6733,7 @@ impl State {
             && !mapping_source
             && !generation
             && !declaration
+            && !unit
             && !tag_entry
         {
             return Ok(());
@@ -6684,12 +6744,17 @@ impl State {
         if self.handles.java_origin(id) {
             return Ok(());
         }
-        // This field can only be passed through a counted Either mapping.
-        // Do not grant any defaults or registration rights to the leaf.
-        if tag_entry {
+        // TagEntry's field can only be passed through a counted Either mapping
+        // and Unit's can only take a default value. Do not grant any other
+        // defaults or registration rights to either leaf.
+        if tag_entry || unit {
             env.call_static_method(
                 "decaf/rt/DfuCodecs",
-                "admitTagCodec",
+                if unit {
+                    "admitUnitCodec"
+                } else {
+                    "admitTagCodec"
+                },
                 "(Ljava/lang/Object;J)V",
                 &[
                     JValue::Object(obj),
@@ -6757,6 +6822,7 @@ impl State {
             call.as_str(),
             WEIGHTED_CODEC_CALL
                 | WEIGHTED_ELEMENTS_CALL
+                | WEIGHTED_NONEMPTY_CALL
                 | WEIGHTED_BUILD_CALL
                 | WEIGHTED_BUILDER_CALL
         ) && let Some(id) = self.handles.id(&value)
@@ -7561,10 +7627,18 @@ impl State {
         if let Some(answer) = self.item_value_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
+        if let Some(answer) =
+            self.attribute_builder_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
+            return Ok(answer);
+        }
         if let Some(answer) = self.entity_data_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
         if let Some(answer) = self.voxel_shape_answer(env, &route, receiver.as_ref(), args)? {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.placement_answer(env, &route, receiver.as_ref(), args)? {
             return Ok(answer);
         }
         if let Some(answer) = self.vec3_answer(env, &route, receiver.as_ref(), args)? {
@@ -7855,6 +7929,13 @@ impl State {
             }
             if arrays.is_empty() && self.command_source_call(&route, receiver.as_ref(), &args) {
                 break 'answer Ok(Value::Void);
+            }
+            if arrays.is_empty() {
+                match self.block_item_put(env, &route, receiver.as_ref(), recv, &args) {
+                    Ok(true) => break 'answer Ok(Value::Void),
+                    Ok(false) => {}
+                    Err(error) => break 'answer Err(error),
+                }
             }
             self.backend
                 .dispatch_checked(&route, receiver.as_ref(), &args, &arrays, literal_rule)
@@ -8923,6 +9004,13 @@ impl Backend {
         if let (Ok(answer), Some(before)) = (&result, before)
             && before != self.host().unknown_host_call_count()
             && !route.returns_registered_object(answer, args)
+            && !self.omission_only_registration(
+                route,
+                args,
+                &result,
+                counted_before,
+                omissions_before,
+            )
         {
             // When a reference-producing call was counted during this one, the interpreter
             // answers that call's placeholder, `null` included, and refuses it at its first
@@ -9408,6 +9496,8 @@ pub(crate) enum Produced<'l> {
     ItemValue(item_values::Call<'l>),
     /// A mod's own `Holder$Reference` (`holder_references.rs`), run with the state released.
     HolderReference(holder_references::Call<'l>),
+    /// Calls a builder's own routes, and a mod's handler, with the state released.
+    AttributeBuilder(attribute_builders::Call<'l>),
     /// A mod's own `PoiType`, or a call of `PoiTypes` or `PoiHelper` (`poi_types.rs`), run with the
     /// state released.
     PoiType(poi_types::Call<'l>),
@@ -10269,6 +10359,7 @@ const WEIGHTED_BUILDER_CALL: &str = "net/minecraft/util/random/WeightedList#buil
 const WEIGHTED_BUILD_CALL: &str = "net/minecraft/util/random/WeightedList$Builder#build()Lnet/minecraft/util/random/WeightedList;";
 const WEIGHTED_CODEC_CALL: &str = "net/minecraft/util/random/WeightedList#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_CALL: &str = "net/minecraft/util/random/WeightedList#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const WEIGHTED_NONEMPTY_CALL: &str = "net/minecraft/util/random/WeightedList#nonEmptyCodec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_DESC: &str =
     "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 
@@ -10286,6 +10377,10 @@ fn weighted_method(route: &Route) -> bool {
             "codec",
             "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
                 | WEIGHTED_ELEMENTS_DESC
+        ) | (
+            WEIGHTED_LIST,
+            "nonEmptyCodec",
+            "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
         ) | (
             WEIGHTED_LIST,
             "builder",
@@ -10557,6 +10652,15 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::Equipment(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::AttributeBuilder(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {

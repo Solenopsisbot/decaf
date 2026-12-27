@@ -65,9 +65,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *     archive's path ({@code Path#toUri}, and {@code Path#getFileSystem}, whose {@code toString} the
  *     sandbox cannot intercept) is counted ({@link #permits}); every name, kind and byte is the
  *     real jar's.
- * <li>{@code names-only}: {@code minecraft} on a server launch, a zip file system over a zip that
+ * <li>{@code names-only}: {@code minecraft} (a client's only from its verified jar), a zip file system over a zip that
  *     holds exactly the real game jar's entry names, in its central directory's order, every entry
- *     empty (built by the launcher from a committed index). The JDK's own zipfs then answers every
+ *     empty (built by the launcher from a committed index, or that jar's names). The JDK's own zipfs then answers every
  *     name question as it would over the game jar (existence, {@code ..} and {@code //}
  *     normalisation, implicit folders, listing order; compared entry by entry against the real jar
  *     on JDK 25.0.5). Content and size are not the game's: those members are counted too.

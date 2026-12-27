@@ -65,7 +65,8 @@
 //! A `recognise` row whose target is `SharedConstants` proves only what
 //! [`StdHost::exact_version_query`] asks: that the Mixin leaves `DetectedVersion.BUILT_IN`'s name
 //! and the detected version's data format as vanilla has them. Every other question about that
-//! class ([`StdHost::game_method_exact`] included) still counts under it.
+//! class ([`StdHost::game_method_exact`] included) still counts under it. The one exception is
+//! [`StdHost::schema_flag_kept`], which also checks the Mixin's summary for that flag.
 //!
 //! Distant Horizons 3.4.0 sets `IS_RUNNING_IN_IDE` at the end of `<clinit>` and logs that through
 //! a logger its merged initializer makes. Neither query reads the flag. The logger starts one
@@ -1214,7 +1215,7 @@ mod tests {
         // line at the end of `<clinit>`. `SetsVersion` is the same but for one call.
         (
             "net/minecraft/SharedConstants.java",
-            "package net.minecraft; public class SharedConstants { public static int getProtocolVersion() { return 777; } public static void setVersion(Object v) {} }",
+            "package net.minecraft; public class SharedConstants { public static boolean CHECK_DATA_FIXER_SCHEMA = true; public static int getProtocolVersion() { return 777; } public static void setVersion(Object v) {} }",
         ),
         (
             "demo/Log.java",
@@ -1231,6 +1232,15 @@ mod tests {
         (
             "demo/SetsVersion.java",
             "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin(net.minecraft.SharedConstants.class) public class SetsVersion { @Unique private static final Log LOG = new LogBuilder().build(); @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void demo$log(CallbackInfo ci) { LOG.info(\"set\"); net.minecraft.SharedConstants.setVersion(new Object()); } }",
+        ),
+        // The same again, but one clears a flag and one may leave `<clinit>` before it is set.
+        (
+            "demo/ClearsFlag.java",
+            "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin(net.minecraft.SharedConstants.class) public class ClearsFlag { @Unique private static final Log LOG = new LogBuilder().build(); @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void demo$log(CallbackInfo ci) { LOG.info(\"set\"); net.minecraft.SharedConstants.CHECK_DATA_FIXER_SCHEMA = false; } }",
+        ),
+        (
+            "demo/SkipsFlag.java",
+            "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin(net.minecraft.SharedConstants.class) public class SkipsFlag { @Unique private static final Log LOG = new LogBuilder().build(); @Inject(method = \"<clinit>\", at = @At(\"HEAD\"), cancellable = true) private static void demo$log(CallbackInfo ci) { LOG.info(\"set\"); } }",
         ),
         (
             "demo/NamesLog.java",
@@ -2162,6 +2172,65 @@ mod tests {
         assert_eq!(version_answers(&added), [false, false]);
     }
 
+    /// Friends & Foes stores `CHECK_DATA_FIXER_SCHEMA` beside Distant Horizons' Mixin. The class's
+    /// statics are not exact under it, but this one keeps its value.
+    #[test]
+    fn a_pinned_version_mixin_keeps_the_schema_flag_unless_it_may_change_it() {
+        let Some(good) = version_launch() else { return };
+        let host = good.version_host();
+        assert!(!host.game_class_statics_exact(SHARED_CONSTANTS));
+        assert!(host.schema_flag_kept());
+
+        // Pinned just as well, so the version answers stay, but the flag may be off.
+        for mixin in ["demo/ClearsFlag", "demo/SkipsFlag"] {
+            let changes = good.with(|l| {
+                let old = hex(&l.files.remove("demo/VersionMixin").unwrap());
+                let bytes = compiled(mixin);
+                l.pins = l
+                    .pins
+                    .replace("demo/VersionMixin", mixin)
+                    .replace(&old, &hex(&bytes));
+                l.files.insert(mixin.into(), bytes);
+                l.selected = vec![(mixin, SHARED_CONSTANTS)];
+            });
+            assert_eq!(changes.judge().0.versions_proven(), 1, "{mixin}");
+            assert!(!changes.version_host().schema_flag_kept(), "{mixin}");
+        }
+
+        for (why, launch) in [
+            (
+                "another version of the logger",
+                good.with(|l| {
+                    let bytes = l.files.get_mut("demo/Log").unwrap();
+                    let at = bytes.windows(5).position(|w| w == b".java").unwrap();
+                    bytes[at + 1] = b'k';
+                }),
+            ),
+            (
+                "an unproven Mixin beside it",
+                good.with(|l| {
+                    let bytes = compiled("demo/SetsVersion");
+                    l.pins += &format!("reader\tdemo/SetsVersion\t{}\n", hex(&bytes));
+                    l.files.insert("demo/SetsVersion".into(), bytes);
+                    l.selected.push(("demo/SetsVersion", SHARED_CONSTANTS));
+                }),
+            ),
+            (
+                "an uncertain plugin decision",
+                good.with(|l| l.uncertain.push("demo/VersionMixin")),
+            ),
+            (
+                "an incomplete selection",
+                good.with(|l| l.incomplete = Some(SHARED_CONSTANTS)),
+            ),
+        ] {
+            assert!(!launch.version_host().schema_flag_kept(), "{why}");
+        }
+        let mut late = good.version_host();
+        late.note_late_selection();
+        assert!(!late.schema_flag_kept());
+    }
+
     #[test]
     fn a_version_mixin_that_is_not_exactly_the_pinned_one_counts() {
         let Some(good) = version_launch() else { return };
@@ -2313,6 +2382,7 @@ mod tests {
         let (selection, refused) = good.judge();
         assert_eq!((selection.versions_proven(), refused), (1, vec![]));
         assert_eq!(version_answers(&good.version_host()), [true, true]);
+        assert!(good.version_host().schema_flag_kept());
         for changed in [
             good.with(|l| l.files.get_mut(DH).unwrap().push(0)),
             good.with(|l| l.refmaps.clear()),
@@ -2323,6 +2393,7 @@ mod tests {
             }),
         ] {
             assert_eq!(version_answers(&changed.version_host()), [false, false]);
+            assert!(!changed.version_host().schema_flag_kept());
         }
     }
 

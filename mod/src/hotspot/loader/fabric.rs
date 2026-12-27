@@ -103,6 +103,9 @@ pub struct Plan {
     production_client: bool,
     play_client: bool,
     client_version: Option<crate::hotspot::fabric_config::ClientVersion>,
+    /// Whether `minecraft`'s names root was made from the verified client jar
+    /// (`builtin_roots.rs`).
+    client_game_names: bool,
     /// `--fabric-install-view`, with the launch's own files in that folder as (private file,
     /// presented path) pairs: every launch jar, selected or not, and the loader's MixinExtras.
     install_view: Option<(Vec<String>, crate::hotspot::fabric_config::InstallView)>,
@@ -275,6 +278,7 @@ impl Plan {
             production_client: self.production_client,
             play_client: self.play_client,
             client_version: self.client_version.clone(),
+            client_game_names: self.client_game_names,
             install_view: self.install_view.clone(),
             load_late: self.load_late.clone(),
             empty_server_arguments: self.empty_server_arguments,
@@ -337,11 +341,15 @@ impl Plan {
             .as_ref()
             .map_err(Clone::clone)
             .and_then(|plan| plan.checked(&self.paths));
-        let pinned_facts = crate::hotspot::bridge::try_with(|s| {
+        let (pinned_facts, client_game_names) = crate::hotspot::bridge::try_with(|s| {
             s.fabric_api_audit.install(audit);
             s.install_registry_sync(false);
             s.install_root_walk(None);
-            (self.side == "SERVER" || self.client_version.is_some()) && s.pinned_fabric_surface()
+            let pinned = s.pinned_fabric_surface();
+            (
+                (self.side == "SERVER" || self.client_version.is_some()) && pinned,
+                self.client_game_names && pinned,
+            )
         })
         .map_err(|e| format!("installing Fabric API audit: {e:?}"))?;
         crate::hotspot::mixin::game::pend()?;
@@ -372,7 +380,8 @@ impl Plan {
         let side = env.new_string(self.side).map_err(|e| e.to_string())?;
         let mixin_rows = crate::hotspot::jstrings(env, &self.mixin_rows)?;
         let declared = crate::hotspot::jstrings(env, &self.query_entries)?;
-        let pinned_server = self.side == "SERVER"
+        // Both names roots require the same client marker and Fabric loader shims.
+        let names_shims = (self.side == "SERVER" || client_game_names)
             && pinned_facts
             && env
                 .call_static_method(
@@ -383,14 +392,14 @@ impl Plan {
                 )
                 .and_then(|value| value.z())
                 .map_err(|_| crate::hotspot::java_error(env))?;
+        let pinned_server = self.side == "SERVER" && names_shims;
         self.empty_server_arguments &= pinned_server;
         crate::hotspot::bridge::try_with(|s| s.empty_server_arguments = self.empty_server_arguments)
             .map_err(|e| format!("installing Fabric server arguments: {e:?}"))?;
-        // Integration 1220a: the built-in `minecraft` names root (`builtin_roots.rs`) was attached
-        // from the facts' pinned surface alone. It answers for the indexed 26.3 server jar only, so
-        // it stays only where the bridge's full proof of that game holds too (route table and shim
-        // bytes); otherwise it goes before any mod code runs, and its members are counted.
-        if !pinned_server {
+        // The server uses its pinned index. A client must have supplied the
+        // verified game jar. Withdraw either root before entrypoints if the
+        // route table or the Fabric shims differ.
+        if !names_shims {
             crate::hotspot::bridge::try_with(|s| s.withdraw_unpinned_game_names())
                 .map_err(|e| format!("withdrawing the minecraft names root: {e:?}"))?;
         }
@@ -1467,6 +1476,20 @@ fn resolve(
         config.use_server_arguments && !client && loader_exact && selection.empty_server_arguments;
     let exact_children = selection.children.clone();
     let exact_containing = selection.containing.clone();
+    // The client jar's own names, for its `minecraft` root: only for the game this launch runs.
+    let client_names = config
+        .client_version
+        .as_ref()
+        .filter(|_| {
+            client
+                && config.production_client
+                && loader_exact
+                && exact_builtins
+                    .get("minecraft")
+                    .is_some_and(|v| v == super::real::MINECRAFT)
+        })
+        .map(|input| input.names());
+    let client_game_names = client_names.is_some();
     // wave-1220 P2: the built-in containers' roots (`builtin_roots.rs`), with the exact loader
     // surface only (it alone answers container paths). Their files leave the selection's folder.
     let builtin_roots = if loader_exact {
@@ -1476,6 +1499,7 @@ fn resolve(
             archives_dir,
             client,
             game_jar,
+            client_names,
         )?
     } else {
         Default::default()
@@ -1951,6 +1975,7 @@ fn resolve(
             production_client: config.production_client,
             play_client: config.play_client,
             client_version,
+            client_game_names,
             install_view,
             load_late: config.load_late.clone(),
             empty_server_arguments,

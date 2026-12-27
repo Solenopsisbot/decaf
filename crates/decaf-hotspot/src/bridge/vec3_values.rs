@@ -104,7 +104,7 @@ impl Coordinates {
         self.live.remove(&id);
     }
 
-    fn closed(&self) -> bool {
+    pub(super) fn closed(&self) -> bool {
         self.writes != WRITES.load(Ordering::SeqCst)
     }
 }

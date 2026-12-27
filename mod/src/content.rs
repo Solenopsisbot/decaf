@@ -125,6 +125,49 @@ pub(crate) fn register_placement_parts(
             },
         );
     }
+    #[cfg(decaf_hotspot)]
+    register_hotspot_placement_parts(state, context, registrar, &shared);
+}
+
+/// Attaches the same part to the blocks of a pack on HotSpot whose Java placement runs there
+/// (`crate::placement::select`), under the ownership rule of [`attachable_registrations`].
+#[cfg(decaf_hotspot)]
+fn register_hotspot_placement_parts(
+    state: &mut State,
+    context: &RegistrationContext,
+    registrar: &mut dyn mod_api::Registrar,
+    shared: &Arc<Mutex<State>>,
+) {
+    let owned = owned_namespaces(context);
+    for jar in &mut state.jars {
+        let row = &mut jar.row;
+        let Some(placement) = &mut row.placement else {
+            continue;
+        };
+        let ids: Vec<String> = placement
+            .bound()
+            .filter(|id| usable_id(id) && (owns(&owned, id) || owns_assets(context, id)))
+            .map(str::to_owned)
+            .collect();
+        for id in &ids {
+            let key = registrar.block_key(id);
+            registrar.block_part(
+                key,
+                crate::JavaPlacementPart {
+                    state: Arc::clone(shared),
+                },
+            );
+        }
+        placement.attached(ids.len());
+        if let Some(classes) = &mut row.block_code_not_run {
+            crate::placement::delivered(classes, &ids);
+        }
+        log::info!(
+            "{LOG}: attached Java placement on HotSpot to {} block(s): {}",
+            ids.len(),
+            placement.json()
+        );
+    }
 }
 
 impl State {
@@ -688,6 +731,8 @@ pub(crate) fn declare_items(
     let mut declared = BTreeSet::new();
     let mut count = 0;
     for jar in &mut state.jars {
+        let fuels = jar.host.declared_item_fuels();
+        jar.row.item_fuels.proven(fuels.len());
         for declaration in runtime::content::declarations(jar.host.registrations()) {
             let runtime::content::ContentDeclaration::Item(declaration) = declaration else {
                 continue;
@@ -722,9 +767,15 @@ pub(crate) fn declare_items(
                 declaration.block.as_deref(),
                 &blocks,
             );
+            let fuel = fuels.get(&id);
+            item.components
+                .extend(fuel.map(|fuel| crate::item_fuels::component(fuel)));
             if let Err(error) = event.register(item) {
                 log::warn!("{LOG}: {}: item {id} refused by game: {error}", jar.row.id);
                 continue;
+            }
+            if fuel.is_some() {
+                jar.row.item_fuels.delivered();
             }
             let speed = runtime::measured_mining_speed(jar.host.registrations(), &id);
             let defaults = tool_components(&jar.row.id, &declaration, speed, &tags);

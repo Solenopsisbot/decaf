@@ -917,7 +917,7 @@ In short:
 | a member that throws on real Fabric for the origin's kind | counted |
 | `getRootPaths`, `getRootPath`, `findPath`, `getPath` of an exact jar mod | exact since realpack-r7 (root jars) and realpack-r8 (Jar-in-Jar mods): real JDK zip file system paths over the same jar, printing its path in the presented install; see "Mod roots" below |
 | those four on the built-ins (`fabricloader`, `mixinextras`, `java`, server `minecraft`) | exact since wave-1220 P2 with the parts that do not depend on where the launcher keeps a jar: see "Mod roots", "The built-ins" |
-| those four on a client `minecraft`, on `java` other than `findPath` of a plain relative name, on a container that is not exact, and with a `null` name; `#getCodeSourcePaths` everywhere | counted (the code source paths are default-file-system paths) |
+| those four on a client `minecraft` without its verified jar, on `java` other than `findPath` of a plain relative name, on a container that is not exact, and with a `null` name; `#getCodeSourcePaths` everywhere | counted (the code source paths are default-file-system paths) |
 
 The resolver records child IDs from the selected graph before sorting the separate parent report. Loader 0.20.1's `ModCandidateImpl` appends parents to an `ArrayList` during breadth-first discovery. If two launch roots share a nested candidate, the first surviving root in discovery order gets that child, regardless of their ID order. Within a root, `ModDiscoverer` iterates a `HashSet` of nested jar entries. Within a nested jar it scans the ZIP stream. The returned lists follow this resolution's actual encounter order, which can differ across launches. They preserve container identity and let the JDK evaluate streams under the existing sandbox rules. `getContainingMod` reads the same graph: the resolver reports each candidate's first parent, as `ModContainerImpl`'s constructor stores it, so a shared nested mod names the one parent that lists it. A jar in the mods folder never has a parent, because `ModCandidateImpl.addParent` refuses one for a candidate that has its own path.
 
@@ -1103,8 +1103,10 @@ root now carries a kind (`FabricJarKind`, written last on the root handle) that 
   `tests/roots/NameWalk.java` walks it and prints a digest of every path and kind in walk order; `builtin_roots.rs` pins
   the digest the same program printed over the real jar. Bytes and sizes are not the game's, so the `Files` members that
   read them (`readAllBytes`, `readString`, `readAllLines`, `lines`, `newInputStream`, `newBufferedReader`, `size`, `copy`,
-  `move`) are counted on its paths, as are `toUri` and `getFileSystem`. A client launch has another game jar: its
-  `minecraft` roots stay counted.
+  `move`) are counted on its paths, as are `toUri` and `getFileSystem`. A client launch has another game jar, which the
+  committed index never answers for. With `--fabric-client-version-jar` (the pinned 26.3 client by SHA-256) the names
+  zip holds that verified jar's own 34,227 entry names, under the same rules. Without it, or off the pinned Fabric
+  surface, a client's `minecraft` roots stay counted.
   The index answers for its own jar only (integration 1220a). Its header names the jar's SHA-256 (`a362163e…`,
   `builtin_roots::INDEX_GAME_JAR_SHA256`). A launch's game jar is known only through its shim surface:
   `builtin_roots::server_game_jar` gives the `server-game.jar` row of `facts/26.3-fabric-sources.json` for the pinned
@@ -1140,8 +1142,8 @@ Everything else stays counted:
 - `Files.probeContentType`, even over a jar path: the JDK asks the host's installed type detectors (`/etc/mime.types`);
 - a `Files` call that also names a default-file-system path (a copy out of the jar), which keeps the file model's rule. A
   `Files` member outside the model's list (`walk`, `size`, `newDirectoryStream`, …) over any other path is counted as before;
-- a client launch's `minecraft` roots, `java`'s other than `findPath` (above), and the roots of a mod that is not exact;
-- `toUri` and `getFileSystem` on the `fabricloader` and server `minecraft` roots, and content and size reads on the latter (above);
+- a client launch's `minecraft` roots without its verified jar, `java`'s other than `findPath` (above), and the roots of a mod that is not exact;
+- `toUri` and `getFileSystem` on the `fabricloader` and `minecraft` roots, and content and size reads on the latter (above);
 - `getClass()` called through a `Path`-typed receiver (`invokeinterface Path.getClass`), as on any path before realpack-r7:
   the `Path` policy passes only its lexical members. Called through `Object` it is the JVM's own and answers
   `jdk.nio.zipfs.ZipPath`;

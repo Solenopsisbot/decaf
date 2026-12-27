@@ -3,15 +3,24 @@ use horizon_native_java::{NativeJar, StdHost};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::Read;
+use std::sync::Arc;
 
 /// Private launch input. The jar is never added to either class path or the host resource map.
 #[derive(Clone)]
-pub(crate) struct ClientVersion(Vec<u8>);
+pub(crate) struct ClientVersion {
+    version: Vec<u8>,
+    /// Every entry name, one per line, in the central directory's order. Names only: they give
+    /// the client's builtin `minecraft` container its root (`loader/builtin_roots.rs`).
+    names: Arc<str>,
+}
 
 impl ClientVersion {
     const JAR: &str = "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d";
     const ENTRY: &str = "70444a856374443fbd57e4b23e9acfdd50309b25906ced3e3cf658abf25dd3ae";
+    /// SHA-256 of [`Self::names`] over that jar: 34,227 names, each followed by a newline.
+    const NAMES: &str = "2616c63acb3493adc5cc4ce248bf3b4307bdcf66625ccfb490197429f72149a6";
 
     pub fn read(path: &str) -> Result<Self, String> {
         let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -30,11 +39,29 @@ impl ClientVersion {
         if format!("{:x}", Sha256::digest(&bytes)) != Self::ENTRY {
             return Err("changed 26.3 client version.json".into());
         }
-        Ok(Self(bytes))
+        let mut names = String::new();
+        for i in 0..jar.len() {
+            let name = jar
+                .name_for_index(i)
+                .ok_or("missing client jar entry name")?
+                .map_err(|e| e.to_string())?;
+            writeln!(names, "{name}").map_err(|e| e.to_string())?;
+        }
+        if format!("{:x}", Sha256::digest(&names)) != Self::NAMES {
+            return Err("changed 26.3 client entry names".into());
+        }
+        Ok(Self {
+            version: bytes,
+            names: names.into(),
+        })
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.0
+        &self.version
+    }
+
+    pub fn names(&self) -> &str {
+        &self.names
     }
 }
 

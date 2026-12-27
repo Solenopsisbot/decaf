@@ -409,6 +409,10 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
                 "MAP_CODEC",
                 "Lcom/mojang/serialization/MapCodec;"
             ) | (
+                "net/fabricmc/fabric/api/transfer/v1/fluid/FluidVariant",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;"
+            ) | (
                 "net/minecraft/util/ExtraCodecs",
                 "JSON",
                 "Lcom/mojang/serialization/Codec;",

@@ -4474,6 +4474,87 @@ mod tests {
             assert_eq!(env.call_method(&tool, "enchantmentValue", "()I", &[]).unwrap().i().unwrap(), 15);
             let tags = read(env, &tool, "repairItems", "net/minecraft/tags/TagKey");
             assert!(tags.is_null());
+
+            // Farmer's Delight `KnifeItem.createAttributes(material, damage, speed)`, call by call:
+            // each modifier keeps the one object its `Item` field holds.
+            let bonus = env.call_method(&tool, "attackDamageBonus", "()F", &[]).unwrap().f().unwrap();
+            let mainhand = env.get_static_field(group, "MAINHAND", format!("L{group};")).unwrap().l().unwrap();
+            let b = env
+                .call_static_method(iam, "builder", format!("()L{builder};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let mut ids = Vec::new();
+            for (attribute, field, text, amount) in [
+                ("ATTACK_DAMAGE", "BASE_ATTACK_DAMAGE_ID", "base_attack_damage", f64::from(0.5f32 + bonus)),
+                ("ATTACK_SPEED", "BASE_ATTACK_SPEED_ID", "base_attack_speed", f64::from(-2.0f32)),
+            ] {
+                let held = env
+                    .call_static_method(attributes, format!("$decaf$get${attribute}"), format!("()L{holder};"), &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let mut reads = Vec::new();
+                for _ in 0..2 {
+                    let id = env
+                        .call_static_method(
+                            "net/minecraft/world/item/Item",
+                            format!("$decaf$get${field}"),
+                            format!("()L{ident};"),
+                            &[],
+                        )
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(!is_placeholder(env, &id), "{field}");
+                    reads.push(id);
+                }
+                assert!(same(env, &reads[0], &reads[1]), "{field}");
+                let path = env.new_string(text).unwrap();
+                let made = env
+                    .call_static_method(
+                        ident,
+                        "withDefaultNamespace",
+                        format!("(Ljava/lang/String;)L{ident};"),
+                        &[JValue::Object(&path)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(!same(env, &reads[0], &made), "{field}");
+                assert!(
+                    env.call_method(&reads[0], "equals", "(Ljava/lang/Object;)Z", &[JValue::Object(&made)])
+                        .unwrap()
+                        .z()
+                        .unwrap(),
+                    "{field}"
+                );
+                let modifier = env
+                    .new_object(
+                        modifier_class,
+                        format!("(L{ident};DL{op};)V"),
+                        &[JValue::Object(&reads[0]), JValue::Double(amount), JValue::Object(&add_value)],
+                    )
+                    .map_err(|_| crate::java_error(env))?;
+                env.call_method(
+                    &b,
+                    "add",
+                    &add3,
+                    &[JValue::Object(&held), JValue::Object(&modifier), JValue::Object(&mainhand)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+                ids.push((reads.remove(0), amount));
+            }
+            let built = env
+                .call_method(&b, "build", format!("()L{iam};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let list = entries(env, &built);
+            assert_eq!(list.len(), ids.len());
+            for (entry, (id, amount)) in list.iter().zip(&ids) {
+                let modifier = read(env, entry, "modifier", modifier_class);
+                let held = read(env, &modifier, "id", ident);
+                assert!(same(env, &held, id));
+                assert_eq!(env.call_method(&modifier, "amount", "()D", &[]).unwrap().d().unwrap(), *amount);
+                let held = read(env, entry, "slot", group);
+                assert!(same(env, &held, &mainhand));
+            }
             with(|s| assert_eq!(s.unknown_count(), 0));
             // A selected game-target mixin on Filterable: its 26.3 body is no longer known to be
             // the one that runs, so passThrough is counted (a placeholder), not answered.

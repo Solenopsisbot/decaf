@@ -412,6 +412,24 @@ public final class Carriers {
         }
     }
 
+    // bridge/attribute_builders.rs: a mod's Attribute keeps its constructor's operands in its real
+    // fields. The builder and the factories only route.
+    static boolean isAttributeBuilderSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/world/entity/ai/attributes/Attribute", "0d21cbd728a90ca1d4c6cf4191daa6ec4928da0a9667c519c73e160eac639c23"},
+                {"net/minecraft/world/entity/ai/attributes/AttributeSupplier", "0f191e7645bb8ff37724bf2967b27d23041c0761b28854a087dd0db7808593cb"},
+                {"net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder", "63669fee3cd90f4cdc574ded00bd2edadcab6c9025ef4b486eeeb1914da7e8ab"},
+                {"net/minecraft/world/entity/ai/attributes/Attributes", "f71b644dc47ed378cdb64b377fdf46f7597ff8d23f1007b3db8f6620c78dd19c"},
+                {"net/minecraft/world/entity/LivingEntity", "a281087d01679d87b7c4ae3029706c9e829f76d89f1d92a3511eeb82accff18a"},
+                {"net/minecraft/world/entity/Mob", "a3c71e89f6db564b84fce80fb1b11e557799f4ad76c765734e4929a42f20c9cb"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     private static boolean pinnedSurface(String[][] pins) throws Exception {
         for (String[] pin : pins) {
             var cls = load(pin[0]);
@@ -1840,6 +1858,9 @@ public final class Carriers {
                 emitEnumField(cb, carrier, parent, emitted, "optionalFieldOf", ENUM_OPTIONAL);
                 emitEnumField(cb, carrier, parent, emitted, "dispatch", ENUM_DISPATCH);
                 emitEnumField(cb, carrier, parent, emitted, "listOf", ENUM_LIST);
+                if (verifiedEnumAlternative(spec.superclass)) {
+                    emitEnumField(cb, carrier, parent, emitted, "withAlternative", ENUM_ALTERNATIVE);
+                }
                 emitEnumRead(cb, carrier, parent, emitted, "parse");
                 emitEnumRead(cb, carrier, parent, emitted, "decode");
             }
@@ -1948,6 +1969,8 @@ public final class Carriers {
             "(Ljava/lang/String;Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;";
     private static final String ENUM_OPTIONAL =
             "(Ljava/lang/String;Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;";
+    private static final String ENUM_ALTERNATIVE =
+            "(Lcom/mojang/serialization/Codec;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;";
     private static final String ENUM_READ =
             "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;";
 
@@ -2011,6 +2034,16 @@ public final class Carriers {
                 && !Placeholders.isPlaceholder(value)
                 && value.getDeclaringClass().getClassLoader() == Driver.loader
                 && load("net/minecraft/util/StringRepresentable").isInstance(value);
+    }
+
+    /** Codec.withAlternative(Codec, Function) is Codec.either(this, other).xmap(..). DFU formats
+     * both codecs for the name at once and only captures the function. A codec the host backs
+     * has no such name here, so it keeps the original counted call. */
+    public static boolean enumAlternative(Object receiver, Object source, Object other, Object converter) {
+        return liveEnum(receiver, source)
+                && other != null && !(other instanceof HostCarrier) && !Placeholders.isPlaceholder(other)
+                && converter != null && !(converter instanceof HostCarrier)
+                && !Placeholders.isPlaceholder(converter);
     }
 
     /** Whether a read runs no code but DFU's and the mod's: the mod's own enum constants, and
@@ -2081,10 +2114,24 @@ public final class Carriers {
         }
     }
 
+    // Only after verifiedEnumCodec. The default's own body is in the pinned Codec, and the name
+    // it computes also runs EitherCodec.toString.
+    private static boolean verifiedEnumAlternative(Class<?> type) {
+        try {
+            return pinnedClass(load("com/mojang/serialization/codecs/EitherCodec"),
+                            "2f3827571901f4a2e5535e9090c8610890764c800ebc3147bfcba60299668db3")
+                    && enumDefault(type, load("com/mojang/serialization/Codec"),
+                            "withAlternative", ENUM_ALTERNATIVE);
+        } catch (Exception | LinkageError unavailable) {
+            return false;
+        }
+    }
+
     private static void emitEnumField(ClassBuilder cb, ClassDesc carrier, ClassDesc parent,
             Set<String> emitted, String method, String sig) {
         emitted.add(method + sig);
         MethodTypeDesc mt = MethodTypeDesc.ofDescriptor(sig);
+        boolean alternative = sig.equals(ENUM_ALTERNATIVE);
         boolean hasDefault = mt.parameterCount() == 2;
         ClassDesc guard = ClassDesc.of("decaf.rt.Carriers");
         cb.withMethodBody(method, mt, ACC_PUBLIC, code -> {
@@ -2094,6 +2141,9 @@ public final class Carriers {
             // traversing the values or formatting the codec name.
             if (mt.parameterCount() == 0) {
                 code.invokestatic(guard, "liveEnum", MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object));
+            } else if (alternative) {
+                code.aload(1).aload(2).invokestatic(guard, "enumAlternative",
+                        MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object, CD_Object, CD_Object));
             } else if (hasDefault) {
                 code.aload(1);
                 code.aload(2).invokestatic(guard, "enumOptional",

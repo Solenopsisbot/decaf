@@ -77,7 +77,8 @@ pub(super) fn registration_route(route: &Route) -> bool {
 
 impl Backend {
     /// Stage 1.2: the call registered `args`' object (the host answered that very object,
-    /// `Route::returns_registered_object`) and every count it added was a declaration
+    /// `Route::returns_registered_object`, or the holder now bound to it,
+    /// [`Self::returns_registered_holder`]) and every count it added was a declaration
     /// omission. Such a count names a value missing from the typed declaration, not an
     /// effect: the generic host-door rule must not mark the root for it.
     pub(super) fn omission_only_registration(
@@ -91,7 +92,10 @@ impl Backend {
         let Ok(answer) = result else {
             return false;
         };
-        if !registration_route(route) || !route.returns_registered_object(answer, args) {
+        if !registration_route(route)
+            || !(route.returns_registered_object(answer, args)
+                || self.returns_registered_holder(route, answer, args))
+        {
             return false;
         }
         let host = self.host();
@@ -102,6 +106,18 @@ impl Backend {
             .declaration_omission_count()
             .saturating_sub(omissions_before);
         counted > 0 && u64::try_from(counted).is_ok_and(|counted| counted == omitted)
+    }
+
+    /// Whether `Registry.registerForHolder` answered the holder bound to `args`' object, in the
+    /// row it just recorded.
+    fn returns_registered_holder(&mut self, route: &Route, answer: &Value, args: &[Value]) -> bool {
+        let (Value::Host(holder), [_, _, Value::Host(object)]) = (answer, args) else {
+            return false;
+        };
+        route.simple_registry_insertion()
+            && route.member.name == "registerForHolder"
+            && matches!(self.host().current_holder_registration(holder),
+                Some(Value::Host(bound)) if bound.origin() == object.origin())
     }
 
     /// After `route` was answered: the file epoch, with `route` as its cause, for whatever it
@@ -483,14 +499,26 @@ mod tests {
     /// the file epoch's cause, if any. The selected Mixins are settled to none
     /// (`HostContext::settle_game_mixin_hooks`), so only the registration rules answer.
     fn register_worn(host: StdHost, proven: bool) -> (Vec<(String, usize)>, Option<String>) {
+        register_worn_by(host, proven, "register", "Ljava/lang/Object;")
+    }
+
+    /// [`register_worn`] through `name`, which returns `result`: the item, or its holder.
+    fn register_worn_by(
+        host: StdHost,
+        proven: bool,
+        name: &str,
+        result: &str,
+    ) -> (Vec<(String, usize)>, Option<String>) {
         use horizon_native_java::Host;
         const PROPS: &str = "net/minecraft/world/item/Item$Properties";
-        const KEYED: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;";
+        let keyed = format!(
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;){result}"
+        );
         const CREATE: &str = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;";
         let mut state = State::new(host, Facts::default())
             .with_routes([RouteSpec {
                 kind: RouteKind::Static,
-                member: member("net/minecraft/core/Registry", "register", KEYED),
+                member: member("net/minecraft/core/Registry", name, &keyed),
             }])
             .unwrap();
         state.ensure_models_bound().unwrap();
@@ -559,12 +587,29 @@ mod tests {
         if proven {
             state.host().prove_non_block_items(vec![item.clone()]);
         }
-        let answer = state
-            .backend
-            .dispatch(&route, None, &[registry, key, item.clone()], &[])
-            .unwrap();
+        let args = [registry, key, item.clone()];
+        let answer = state.backend.dispatch(&route, None, &args, &[]).unwrap();
         state.host().clear_non_block_items();
-        assert_eq!(answer, item);
+        if name == "register" {
+            assert_eq!(answer, item);
+        } else {
+            let Value::Host(holder) = &answer else {
+                panic!("{answer:?}");
+            };
+            assert_eq!(
+                state.host().current_holder_registration(holder),
+                Some(&item)
+            );
+            // Not for a count that is no omission, nor for a holder of another object.
+            let answered = Ok(answer.clone());
+            let backend = &mut state.backend;
+            assert!(backend.omission_only_registration(&route, &args, &answered, 0, 0));
+            assert!(!backend.omission_only_registration(&route, &args, &answered, 0, 1));
+            let mut other = args.clone();
+            other[2] = state.java_object("demo/Item").unwrap();
+            let backend = &mut state.backend;
+            assert!(!backend.omission_only_registration(&route, &other, &answered, 0, 0));
+        }
         assert_eq!(state.host().registrations().len(), 1);
         assert!(state.host().registrations()[0].declaration.is_some());
         let counts = state.host().unknown_host_calls();
@@ -851,6 +896,26 @@ mod tests {
     #[test]
     fn an_omission_only_registration_keeps_the_root_known() {
         let (counts, cause) = register_worn(StdHost::new().with_real_fabric_selection(), true);
+        assert_eq!(counts.len(), 1, "{counts:?}");
+        assert!(
+            counts[0]
+                .0
+                .contains("the declaration cannot carry minecraft:max_damage"),
+            "{counts:?}"
+        );
+        assert_eq!(cause, None);
+    }
+
+    /// `registerForHolder` counts the same omission and still answers the holder: Puzzles Lib
+    /// keeps it. Without the holder rule the dispatch is refused as a counted call.
+    #[test]
+    fn an_omission_only_holder_registration_answers_its_holder() {
+        let (counts, cause) = register_worn_by(
+            StdHost::new().with_real_fabric_selection(),
+            true,
+            "registerForHolder",
+            "Lnet/minecraft/core/Holder$Reference;",
+        );
         assert_eq!(counts.len(), 1, "{counts:?}");
         assert!(
             counts[0]

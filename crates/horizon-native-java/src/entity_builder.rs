@@ -1336,6 +1336,7 @@ impl StdHost {
     /// The bridge observed a write of `field` but could not identify its receiver.
     pub fn forget_unidentified_builder_field(&mut self, field: &MethodRef) {
         self.forget_every_written_map_color(field);
+        self.forget_written_item_fuel(None, field);
         if let Some(written) = written_facet(field) {
             for row in self.entity_builder.entity_builders.values_mut() {
                 row.forget_written(written, None);
@@ -1347,7 +1348,8 @@ impl StdHost {
     /// the written object, and `present` only tells null from non-null (`None`: a placeholder).
     /// Products built before the write keep their own values. Answers whether this is a modeled
     /// field of an entity builder at all: the caller must count that write either way. A write of
-    /// a block builder's map color is forgotten here too and answers `false`.
+    /// a block builder's map color or an item builder's components is forgotten here too and
+    /// answers `false`.
     ///
     /// * `dimensions`: products built from now on count their size, until `sized` stores a known
     ///   object again. `eyeHeight` derives from the unknown one.
@@ -1362,6 +1364,7 @@ impl StdHost {
     ) -> bool {
         let Some(written) = written_facet(field) else {
             self.forget_written_map_color(receiver, field);
+            self.forget_written_item_fuel(Some(receiver), field);
             return false;
         };
         let Some((k, origin)) = live_handle(receiver, ENTITY_BUILDER) else {

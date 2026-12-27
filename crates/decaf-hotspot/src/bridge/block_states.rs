@@ -472,13 +472,15 @@ impl State {
             }
             values.push(value);
         }
-        if plan.finish(self.backend.host(), &values)
-            && let Some(set_type) = args.first().and_then(|arg| self.block_set_type(arg))
-        {
+        if plan.finish(self.backend.host(), &values) {
             // Counted by its route. The settings alone let the registration declare it.
-            self.backend
-                .model_context()
-                .retain_door(&route.member, receiver, args, set_type);
+            let set_type = args.first().and_then(|arg| self.block_set_type(arg));
+            let mut model = self.backend.model_context();
+            if let Some(set_type) = set_type {
+                model.retain_door(&route.member, receiver, args, set_type);
+            } else {
+                model.retain_entity_block(&route.member, receiver, args);
+            }
         }
         Ok(())
     }

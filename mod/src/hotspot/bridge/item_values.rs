@@ -171,6 +171,10 @@ pub(super) struct Session {
     pub(super) identity_surface: Option<bool>,
     pub(super) holder_surface: Option<bool>,
     pub(super) poi_surface: Option<bool>,
+    /// The pinned-surface check of `attribute_builders.rs`.
+    pub(super) attribute_surface: Option<bool>,
+    /// A Mixin's handler has run in `createLivingAttributes()`, so its class is initialized.
+    pub(super) attribute_handler_ran: bool,
     /// The entries mods wrote to `PoiTypes.TYPE_BY_STATE`, by the state's handle (`poi_types.rs`).
     pub(super) poi_map: HashMap<i64, super::poi_types::Entry>,
 }

@@ -169,6 +169,9 @@ at the content root.
   HotSpot declares an exact `DoorBlock` using its set type's plain vanilla door when the
   builder, state definition and set type are proven. Subclasses with their own interactions
   remain undeclared (`hotspot_api/blocks/doors.rs`).
+  It also declares a mod block built through `BaseEntityBlock(Properties)`, with its proven settings
+  and states on the stone template. The block entity, menu and use are not carried, so no item
+  places that block (`hotspot_api/blocks/entity_blocks.rs`).
 - **A template other than `stick`/`stone`** without `META-INF/horizon-native.json`. The class a jar
   registered does not say "oak fence" or "iron block": that is `BlockBehaviour.Properties`/sound/
   map-colour detail the inference does not read.

@@ -9144,6 +9144,168 @@ public class Manipulators {{
     assert_eq!(hotspot_counts(&report), [(field, 1)], "{report}");
 }
 
+/// Wover's marker blocks put their own item in `Item.BY_BLOCK`. The map is a counted read, and
+/// only a mod's own row can be written to it.
+#[test]
+fn a_block_item_files_itself_under_its_own_block_only() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "by-block";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let altered = s.dir.join(tag).join("unpinned.txt");
+    fs::create_dir_all(altered.parent().unwrap()).unwrap();
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&altered, text).unwrap();
+    let read = "net/minecraft/world/item/Item#BY_BLOCKLjava/util/Map;";
+    // Each row: the body, its surface, and the member that refuses the map.
+    for (name, body, surface, refused) in [
+        (
+            "by_block_own",
+            r#"
+            var block = new Marker();
+            var item = new MarkerItem(block);
+            item.registerBlocks(Item.BY_BLOCK, item);
+            if (block.asItem() != item) throw new AssertionError("asItem");
+            "#,
+            &facts,
+            None,
+        ),
+        (
+            "by_block_last_put",
+            r#"
+            var block = new Marker();
+            var first = new MarkerItem(block);
+            var second = new MarkerItem(block);
+            second.registerBlocks(Item.BY_BLOCK, second);
+            first.registerBlocks(Item.BY_BLOCK, first);
+            if (block.asItem() != first) throw new AssertionError("last put");
+            "#,
+            &facts,
+            None,
+        ),
+        (
+            "by_block_other_item",
+            r#"
+            var block = new Marker();
+            new MarkerItem(block).registerBlocks(Item.BY_BLOCK, new MarkerItem(block));
+            "#,
+            &facts,
+            Some("#registerBlocks"),
+        ),
+        (
+            "by_block_vanilla",
+            r#"
+            var item = new MarkerItem(Blocks.STONE);
+            item.registerBlocks(Item.BY_BLOCK, item);
+            "#,
+            &facts,
+            Some("#registerBlocks"),
+        ),
+        (
+            "by_block_own_get_block",
+            r#"
+            var item = new MarkerItem(new Marker()) {
+                @Override public Block getBlock() { return Blocks.STONE; }
+            };
+            item.registerBlocks(Item.BY_BLOCK, item);
+            "#,
+            &facts,
+            Some("#registerBlocks"),
+        ),
+        (
+            "by_block_own_hash",
+            r#"
+            var item = new MarkerItem(new Marker() {
+                @Override public int hashCode() { throw new AssertionError("asked the key"); }
+            });
+            item.registerBlocks(Item.BY_BLOCK, item);
+            "#,
+            &facts,
+            Some("#registerBlocks"),
+        ),
+        (
+            "by_block_get",
+            "saved = Item.BY_BLOCK.get(new Marker());",
+            &facts,
+            Some("java/util/Map#get"),
+        ),
+        (
+            "by_block_unpinned",
+            r#"
+            var item = new MarkerItem(new Marker());
+            item.registerBlocks(Item.BY_BLOCK, item);
+            "#,
+            &altered,
+            Some("#registerBlocks"),
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/ByBlock.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.world.item.GameMasterBlockItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+public class ByBlock {{
+    static class Marker extends Block {{
+        Marker() {{ super(BlockBehaviour.Properties.of()); }}
+    }}
+    static class MarkerItem extends GameMasterBlockItem {{
+        MarkerItem(Block block) {{ super(block, new Item.Properties()); }}
+    }}
+    static Object saved;
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        let opts = "-Ddecaf.rewrite.cache=off";
+        let report = run_hotspot_full(s, "main", surface, &run_cp, opts, &jar);
+        let counts = hotspot_counts(&report);
+        assert!(
+            counts.iter().any(|(member, _)| member == read),
+            "{name}: the read stays counted: {report}"
+        );
+        let failures = report["failed"].as_array().unwrap();
+        let Some(member) = refused else {
+            assert!(failures.is_empty(), "{name}: {report}");
+            assert!(
+                !counts.iter().any(|(m, _)| m.contains("#registerBlocks")),
+                "{name}: {report}"
+            );
+            continue;
+        };
+        assert_eq!(failures.len(), 1, "{name}: {report}");
+        let failure = failures[0].as_str().unwrap();
+        assert!(
+            failure.contains(member)
+                && failure.contains(&format!(
+                    "unknown value from counted host call {read} was used"
+                )),
+            "{name}: {report}"
+        );
+    }
+}
+
 /// Only the pinned Fabric field yields an EnumCodec. Exercise the same DFU
 /// interface calls a registration makes, then cross the shim boundary.
 #[test]
@@ -10377,8 +10539,8 @@ public class BlockItemKeys {{
     assert_eq!(
         report["registrations"],
         serde_json::json!([
-            {"registry":"minecraft:item","id":"fixture:holder_id","typed":false,"type":null},
-            {"registry":"minecraft:item","id":"fixture:holder_key","typed":false,"type":null},
+            {"registry":"minecraft:item","id":"fixture:holder_id","typed":true,"type":"item"},
+            {"registry":"minecraft:item","id":"fixture:holder_key","typed":true,"type":"item"},
             {"registry":"minecraft:item","id":"fixture:by_id","typed":true,"type":"item"},
             {"registry":"minecraft:block","id":"fixture:tile","typed":true,"type":"block"},
             {"registry":"minecraft:item","id":"fixture:tile_item","typed":true,"type":"item"}
@@ -16136,7 +16298,43 @@ public class EnumFields {{
     );
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
     assert!(hotspot_counts(&report).is_empty(), "{report}");
+    // Waystones reads its old string forms this way, through both DFU overloads.
+    let alternative = launch(
+        "enum_alternative",
+        r#"Codec<Mode> codec = mode();
+          java.util.function.Function<String, Mode> unused =
+                  value -> { throw new AssertionError("eager conversion"); };
+          Codec<Mode> own = codec.withAlternative(Codec.STRING, unused);
+          Codec<Mode> factory = Codec.withAlternative(codec, Codec.STRING, unused);
+          String expected = Codec.either(codec, Codec.STRING).xmap(x -> x, x -> x).toString();
+          if (names != 0 || own == factory || !expected.contains(codec.toString())
+                  || !own.toString().equals(expected) || !factory.toString().equals(expected))
+              throw new AssertionError("alternative name " + own + " != " + expected);
+          if (!own.fieldOf("visibility").keys(JavaOps.INSTANCE).toList().equals(
+                  Codec.INT.fieldOf("visibility").keys(JavaOps.INSTANCE).toList()))
+              throw new AssertionError("alternative field");
+          int[] converted = new int[1];
+          Codec<Mode> reads = codec.withAlternative(Codec.STRING, value -> {
+              converted[0]++;
+              if (!value.equals("legacy")) throw new AssertionError(value);
+              return Mode.MANUAL;
+          });
+          if (reads.parse(JavaOps.INSTANCE, "AUTO").getOrThrow() != Mode.AUTO || converted[0] != 0
+                  || reads.parse(JavaOps.INSTANCE, "legacy").getOrThrow() != Mode.MANUAL
+                  || converted[0] != 1)
+              throw new AssertionError("alternative read");
+          if (reads.parse(JavaOps.INSTANCE, 1).result().isPresent())
+              throw new AssertionError("alternative accepted a number");"#,
+        &facts,
+    );
+    assert_eq!(
+        alternative["failed"],
+        serde_json::json!([]),
+        "{alternative}"
+    );
+    assert!(hotspot_counts(&alternative).is_empty(), "{alternative}");
     let optional = "com/mojang/serialization/Codec#optionalFieldOf(";
+    let either = "com/mojang/serialization/Codec#withAlternative(";
     for (name, body, member, surface) in [
         (
             "enum_optional_wrong_default",
@@ -16149,6 +16347,43 @@ public class EnumFields {{
             r#"mode().lenientOptionalFieldOf("mode");"#,
             "com/mojang/serialization/Codec#lenientOptionalFieldOf(",
             &facts,
+        ),
+        (
+            "enum_alternative_null_codec",
+            r#"mode().withAlternative(null, x -> Mode.AUTO).toString();"#,
+            either,
+            &facts,
+        ),
+        (
+            "enum_alternative_null_function",
+            r#"mode().withAlternative(Codec.STRING, (java.util.function.Function<String, Mode>) null).toString();"#,
+            either,
+            &facts,
+        ),
+        (
+            "enum_alternative_host_codec",
+            r#"mode().withAlternative(mode(), x -> x).toString();"#,
+            either,
+            &facts,
+        ),
+        (
+            "enum_alternative_plain",
+            r#"mode().withAlternative(mode()).toString();"#,
+            either,
+            &facts,
+        ),
+        (
+            "enum_alternative_encode",
+            r#"mode().withAlternative(Codec.STRING, x -> Mode.AUTO)
+                .encodeStart(JavaOps.INSTANCE, Mode.AUTO).result();"#,
+            "StringRepresentable$StringRepresentableCodec#encode(",
+            &facts,
+        ),
+        (
+            "enum_alternative_unpinned",
+            r#"mode().withAlternative(Codec.STRING, x -> Mode.AUTO).toString();"#,
+            "net/minecraft/util/StringRepresentable#fromEnum(",
+            &changed,
         ),
         (
             "enum_required_unpinned",
@@ -16780,6 +17015,270 @@ fn counted_weighted_block_states_only_permit_a_required_field() {
     });
 }
 
+/// Athena's `MultiVariantBlockModel.<clinit>` (4.8.0): the factory, the unknown name and the
+/// mapping each count, and the mapped codec can only be stored.
+#[test]
+fn counted_nonempty_weighted_codec_only_maps_beside_its_own_element() {
+    let list = "WeightedList#nonEmptyCodec(Lcom/mojang/serialization/MapCodec;)";
+    let xmap = "com/mojang/serialization/Codec#xmap(";
+    let name = "Codec$2#toString()Ljava/lang/String;";
+    registration_probe("weighted-nonempty", |launch, facts| {
+        let dir = surface().dir.join("weighted-nonempty");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let dispatched = r#"Codec.STRING.dispatchMap("loader",
+                v -> { throw new AssertionError("eager type"); },
+                k -> { throw new AssertionError("eager codec"); })"#;
+        let own = r#"new MapCodec<Object>() {
+            public <T> java.util.stream.Stream<T> keys(com.mojang.serialization.DynamicOps<T> ops) {
+                throw new AssertionError();
+            }
+            public <T> com.mojang.serialization.DataResult<Object> decode(
+                    com.mojang.serialization.DynamicOps<T> ops, com.mojang.serialization.MapLike<T> in) {
+                throw new AssertionError();
+            }
+            public <T> com.mojang.serialization.RecordBuilder<T> encode(Object value,
+                    com.mojang.serialization.DynamicOps<T> ops, com.mojang.serialization.RecordBuilder<T> out) {
+                throw new AssertionError();
+            }
+        }"#;
+        let same = "MODEL.codec()";
+        let other = r#"Codec.INT.<Object>xmap(n -> n, v -> 0).fieldOf("other").codec()"#;
+        let load = "Models.CODEC.keys(JavaOps.INSTANCE);";
+        let mapped = [(list, 1), (name, 1), (xmap, 1)];
+        let refused = [(list, 1)];
+        for (id, model, first, body, failure, expected, surface) in [
+            (
+                "nonempty_registered",
+                dispatched,
+                same,
+                r#"if (!Models.CODEC.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("variants")))
+                       throw new AssertionError("map field");"#,
+                None,
+                mapped.as_slice(),
+                facts,
+            ),
+            (
+                "nonempty_name",
+                dispatched,
+                same,
+                "Models.CODEC.toString();",
+                Some(xmap),
+                mapped.as_slice(),
+                facts,
+            ),
+            (
+                "nonempty_data",
+                dispatched,
+                same,
+                r#"Models.CODEC.codec().parse(JavaOps.INSTANCE, Map.of("variants", Map.of("a", 1)));"#,
+                Some(xmap),
+                mapped.as_slice(),
+                facts,
+            ),
+            (
+                "nonempty_field",
+                dispatched,
+                same,
+                r#"Models.VARIANTS.fieldOf("a");"#,
+                Some(xmap),
+                mapped.as_slice(),
+                facts,
+            ),
+            // Another first branch or a mod's own element codec: no permission.
+            (
+                "nonempty_other",
+                dispatched,
+                other,
+                load,
+                Some(list),
+                refused.as_slice(),
+                facts,
+            ),
+            (
+                "nonempty_own",
+                own,
+                same,
+                load,
+                Some(list),
+                refused.as_slice(),
+                facts,
+            ),
+            (
+                "nonempty_direct",
+                dispatched,
+                same,
+                r#"net.minecraft.util.random.WeightedList.nonEmptyCodec(Codec.INT.fieldOf("n")).fieldOf("x");"#,
+                Some(list),
+                refused.as_slice(),
+                facts,
+            ),
+            (
+                "nonempty_unpinned",
+                dispatched,
+                same,
+                load,
+                Some(list),
+                refused.as_slice(),
+                changed.as_path(),
+            ),
+        ] {
+            let report = launch(
+                id,
+                &format!(
+                    r#"class Models {{
+            static final MapCodec<Object> MODEL = {model};
+            static final Codec<Object> VARIANTS = Codec.either({first},
+                    net.minecraft.util.random.WeightedList.nonEmptyCodec(MODEL)).xmap(
+                    e -> {{ throw new AssertionError("eager to"); }},
+                    v -> {{ throw new AssertionError("eager from"); }});
+            static final MapCodec<Map<String, Object>> CODEC =
+                    Codec.unboundedMap(Codec.STRING, VARIANTS).fieldOf("variants").xmap(m -> m, m -> m);
+        }}
+        {body}"#
+                ),
+                surface,
+            );
+            assert_registration(id, &report, failure, expected);
+        }
+    });
+}
+
+/// LeavesBeGone's `ModRegistry.<clinit>` (26.3.0): `Unit.CODEC.orElse(Unit.INSTANCE)` as an
+/// attachment's codec. The read counts and nothing else of the field is known.
+#[test]
+fn counted_unit_codec_only_takes_a_default_value() {
+    let unit = "net/minecraft/util/Unit#CODEC";
+    let patch = "DataComponentPatch#CODEC";
+    registration_probe("unit-default", |launch, facts| {
+        let dir = surface().dir.join("unit-default");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let once = [(unit, 1)];
+        let both = [(unit, 1), (patch, 1)];
+        let saved =
+            "var saved = net.minecraft.util.Unit.CODEC.orElse(net.minecraft.util.Unit.INSTANCE);";
+        for (id, body, failure, expected, surface) in [
+            (
+                "unit_attachment",
+                format!(
+                    r#"{saved}
+        var id = net.minecraft.resources.Identifier.fromNamespaceAndPath("probe", "ticks");
+        var type = net.fabricmc.fabric.api.attachment.v1.AttachmentRegistry
+                .<net.minecraft.util.Unit>builder()
+                .persistent(java.util.Objects.requireNonNull(saved)).buildAndRegister(id);
+        if (!type.isPersistent() || type.persistenceCodec() != saved)
+            throw new AssertionError("attachment codec");"#
+                ),
+                None,
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "unit_name",
+                format!("{saved} saved.toString();"),
+                Some(unit),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "unit_decode",
+                format!("{saved} saved.parse(JavaOps.INSTANCE, Map.of());"),
+                Some(unit),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "unit_encode",
+                format!(
+                    "{saved} saved.encodeStart(JavaOps.INSTANCE, net.minecraft.util.Unit.INSTANCE);"
+                ),
+                Some(unit),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "unit_field",
+                r#"net.minecraft.util.Unit.CODEC.fieldOf("u");"#.to_owned(),
+                Some(unit),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "unit_result",
+                "net.minecraft.util.Unit.CODEC.mapResult(null);".to_owned(),
+                Some(unit),
+                once.as_slice(),
+                facts,
+            ),
+            // An unknown default, and another admitted field: no permission.
+            (
+                "unit_unknown",
+                "((Codec) net.minecraft.util.Unit.CODEC).orElse(DataComponentPatch.CODEC);"
+                    .to_owned(),
+                Some(patch),
+                both.as_slice(),
+                facts,
+            ),
+            (
+                "unit_sibling",
+                "DataComponentPatch.CODEC.orElse(null);".to_owned(),
+                Some(patch),
+                &both[1..],
+                facts,
+            ),
+            (
+                "unit_unpinned",
+                saved.to_owned(),
+                Some(unit),
+                once.as_slice(),
+                changed.as_path(),
+            ),
+        ] {
+            let report = launch(id, &body, surface);
+            assert_registration(id, &report, failure, expected);
+        }
+    });
+}
+
+/// One entrypoint's outcome: no failure or a refusal naming `failure`, and exactly these counts.
+fn assert_registration(
+    id: &str,
+    report: &Value,
+    failure: Option<&str>,
+    expected: &[(&str, usize)],
+) {
+    let failed = report["failed"].as_array().unwrap();
+    assert_eq!(
+        failed.len(),
+        usize::from(failure.is_some()),
+        "{id}: {report}"
+    );
+    if let Some(member) = failure {
+        let text = failed[0].as_str().unwrap();
+        assert!(
+            text.contains("unknown value from counted host call") && text.contains(member),
+            "{id}: {report}"
+        );
+    }
+    let counts = hotspot_counts(report);
+    assert_eq!(counts.len(), expected.len(), "{id}: {report}");
+    for (member, count) in expected {
+        assert!(
+            counts
+                .iter()
+                .any(|(key, n)| key.contains(*member) && *n == *count),
+            "{id}: {report}"
+        );
+    }
+}
+
 fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -> Value, &Path)) {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
         assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
@@ -16792,7 +17291,7 @@ fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -
         return;
     };
     cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
-    if tag == "global-position" {
+    if matches!(tag, "global-position" | "fluid-variant") {
         for name in [
             "joml-1.10.9.jar",
             "netty-buffer-4.2.16.Final.jar",
@@ -17541,6 +18040,99 @@ fn client_codec_constants_admit_only_their_declarations() {
     });
 }
 
+/// Lithostitched and Tectonic declare records over these two fields. Each read counts, and only
+/// DFU's lazy constructors can hold the unknown codec.
+#[test]
+fn worldgen_codec_constants_admit_only_their_declarations() {
+    const BIOMES: &str = "net.minecraft.world.level.biome.Biome.LIST_CODEC";
+    const DENSITY: &str =
+        "net.minecraft.world.level.levelgen.densityfunction.DensityFunction.CODEC";
+    registration_probe("worldgen-codec-constants", |launch, facts| {
+        let result = launch(
+            "worldgen_codec_constants",
+            &format!(
+                r#"
+            var codecs = Map.<String, Codec<?>>of("biomes", {BIOMES}, "input", {DENSITY});
+            codecs.forEach((name, codec) -> {{
+                if (!codec.fieldOf(name).keys(JavaOps.INSTANCE).distinct().toList().equals(List.of(name))
+                        || !codec.optionalFieldOf(name).codec().parse(JavaOps.INSTANCE, Map.of())
+                                .getOrThrow().isEmpty()
+                        || !codec.listOf().parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty())
+                    throw new AssertionError(name);
+            }});
+            record Pair(Object first, Object second) {{}}
+            MapCodec<Pair> pair = RecordCodecBuilder.mapCodec(i -> i.group(
+                    ((Codec<Object>) (Codec) {DENSITY}).fieldOf("shift_x").forGetter(Pair::first),
+                    ((Codec<Object>) (Codec) {DENSITY}).fieldOf("shift_z").forGetter(Pair::second))
+                    .apply(i, Pair::new));
+            if (!pair.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("shift_x", "shift_z")))
+                throw new AssertionError("record");
+        "#
+            ),
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert_eq!(counts.len(), 2, "{result}");
+        for (key, expected) in [
+            ("biome/Biome#LIST_CODEC", 1),
+            ("densityfunction/DensityFunction#CODEC", 3),
+        ] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(k, n)| k.contains(key) && *n == expected),
+                "{key}: {result}"
+            );
+        }
+
+        for (field, member) in [
+            (BIOMES, "biome/Biome#LIST_CODEC"),
+            (DENSITY, "densityfunction/DensityFunction#CODEC"),
+        ] {
+            for (name, code) in [
+                ("name", "codec.toString();"),
+                ("decode", "codec.parse(JavaOps.INSTANCE, \"a:b\");"),
+                ("encode", "codec.encodeStart(JavaOps.INSTANCE, null);"),
+                (
+                    "present",
+                    "codec.fieldOf(\"m\").codec().parse(JavaOps.INSTANCE, Map.of(\"m\", \"a:b\"));",
+                ),
+                (
+                    "element",
+                    "codec.listOf().parse(JavaOps.INSTANCE, List.of(\"a:b\"));",
+                ),
+                ("map", "codec.xmap(x -> x, x -> x);"),
+                ("default", "codec.optionalFieldOf(\"m\", 1);"),
+            ] {
+                let name = format!(
+                    "worldgen_{}_{name}",
+                    if field == BIOMES { "biomes" } else { "density" }
+                );
+                let report = launch(
+                    &name,
+                    &format!("Codec<Object> codec = (Codec<Object>) (Codec) {field}; {code}"),
+                    facts,
+                );
+                let failed = report["failed"].as_array().unwrap();
+                assert_eq!(failed.len(), 1, "{name}: {report}");
+                let failure = failed[0].as_str().unwrap();
+                assert!(
+                    failure.contains(member)
+                        && failure.contains("unknown value from counted host call"),
+                    "{name}: {report}"
+                );
+                let counts = hotspot_counts(&report);
+                assert_eq!(counts.len(), 1, "{name}: {report}");
+                assert!(
+                    counts[0].0.contains(member) && counts[0].1 == 1,
+                    "{name}: {report}"
+                );
+            }
+        }
+    });
+}
+
 /// Athena's `CtmMaterials`, `FourSliceCtmProvider`, `SingleSpriteCtmProvider` and
 /// `CtmProvider$Type` codecs. DFU names each `Codec.xmap` result eagerly, which reads the names of
 /// `Material.CODEC` and of its two counted mappings. The expected text is DFU's own for the graph
@@ -17700,6 +18292,96 @@ fn global_pos_shares_its_pinned_record_and_builder_input() {
         );
         assert_eq!(result["failed"], serde_json::json!([]), "{result}");
         assert!(hotspot_counts(&result).is_empty(), "{result}");
+    });
+}
+
+/// Traveler's Backpack's `FluidVariantWrapper` puts `FluidVariant.CODEC` in a record of its own.
+/// The field is Fabric's record codec, whose structure DFU handles. A fluid lookup, a patch
+/// conversion and an encode are still counted and refused.
+#[test]
+fn fluid_variant_codec_is_the_transfer_apis_record() {
+    registration_probe("fluid-variant", |launch, facts| {
+        let result = launch(
+            "variant_record",
+            r#"
+            var codec = net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant.CODEC;
+            if (codec != net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant.CODEC
+                    || !((MapCodec.MapCodecCodec<?>) codec).codec().keys(JavaOps.INSTANCE).distinct().toList()
+                            .equals(List.of("fluid", "components")))
+                throw new AssertionError("variant codec " + codec);
+            String id = "/0x[0-9a-f]+@[0-9a-f]+";
+            String shape = "RecordCodec\\[UnitDecoder\\[net\\.fabricmc\\.fabric\\.impl\\.transfer\\.VariantCodecs\\$\\$Lambda" + id
+                    + "\\] \\* Field\\[fluid: String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\["
+                    + "(net\\.minecraft\\.core\\.Registry\\$\\$Lambda" + id + ") \\1\\]\\]\\[flatComapMapped\\]\\]"
+                    + " \\* OptionalFieldCodec\\[components: DispatchedMapCodec\\[keyCodec=String\\[flatXmapped\\], valueCodecFunction="
+                    + "(net\\.minecraft\\.core\\.component\\.DataComponentPatch\\$\\$Lambda" + id
+                    + ")\\]\\[xmapped\\]\\]\\[xmapped\\]\\]";
+            var match = java.util.regex.Pattern.compile(shape).matcher(codec.toString());
+            if (!match.matches())
+                throw new AssertionError("variant name " + codec);
+            // Both graphs hold the one DataComponentPatch.CODEC, and each its own registry codec.
+            String template = net.minecraft.world.item.ItemStackTemplate.CODEC.toString();
+            if (!template.contains(match.group(2)) || template.contains(match.group(1)))
+                throw new AssertionError("shared leaves " + codec + " and " + template);
+            Codec<Object> wrapper = RecordCodecBuilder.create(i -> i.group(
+                    codec.fieldOf("fluidVariant").forGetter((Object o) -> null),
+                    Codec.LONG.fieldOf("amount").forGetter((Object o) -> 0L)
+            ).apply(i, (variant, amount) -> { throw new AssertionError(); }));
+            if (!wrapper.toString().contains("Field[fluidVariant: " + codec + "]"))
+                throw new AssertionError("wrapper " + wrapper);
+            if (codec.parse(JavaOps.INSTANCE, Map.of()).error().isEmpty())
+                throw new AssertionError("the fluid is required");
+        "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        assert!(hotspot_counts(&result).is_empty(), "{result}");
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        for (tag, operation, surface) in [
+            (
+                "variant_unpinned",
+                r#"fieldOf("fluidVariant")"#,
+                altered.as_path(),
+            ),
+            (
+                "variant_fluid",
+                r#"parse(JavaOps.INSTANCE, Map.of("fluid", "minecraft:water"))"#,
+                facts,
+            ),
+            (
+                "variant_components",
+                r#"parse(JavaOps.INSTANCE, Map.of("components", Map.of()))"#,
+                facts,
+            ),
+            (
+                "variant_encode",
+                "encodeStart(JavaOps.INSTANCE, null)",
+                facts,
+            ),
+        ] {
+            let body = format!(
+                "net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant.CODEC.{operation};"
+            );
+            let report = launch(tag, &body, surface);
+            assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+            assert!(
+                report["failed"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("FluidVariant#CODEC"),
+                "{report}"
+            );
+            assert!(
+                hotspot_counts(&report)
+                    .iter()
+                    .any(|(k, n)| k.contains("FluidVariant#CODEC") && *n == 1),
+                "{report}"
+            );
+        }
     });
 }
 

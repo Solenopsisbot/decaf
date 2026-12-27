@@ -89,8 +89,9 @@ impl StdHost {
             })
     }
 
-    /// Spell out, on a door's declaration, each setting its builder never wrote: a template lends
-    /// its own for one left out.
+    /// Spell out, on the declaration of a door or of a block with a block entity
+    /// (`entity_blocks.rs`), each setting its builder never wrote: a template lends its own for one
+    /// left out.
     pub(crate) fn declare_door_defaults(
         &self,
         marker: &str,
@@ -100,7 +101,7 @@ impl StdHost {
         if self
             .jvm_block_owners
             .get(marker)
-            .is_none_or(|owner| owner.vanilla_base != CLASS)
+            .is_none_or(|owner| !matches!(owner.vanilla_base.as_str(), CLASS | ENTITY_BASE))
         {
             return;
         }

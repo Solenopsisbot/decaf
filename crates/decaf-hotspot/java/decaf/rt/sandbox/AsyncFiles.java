@@ -99,10 +99,11 @@ public final class AsyncFiles {
             "629873173e45c74fd51d8f821b76db11d5b0aa87a66bad356b7a68ff9406b217");
 
     /** The classes whose exact source {@link ModClassLoader} records, for {@link #allowed}, {@link JnaPlatform},
-     * {@link decaf.rt.MiningSpeeds} and the full runtime’s {@code decaf.rt.KiwiEval}. */
+     * {@link decaf.rt.MiningSpeeds}, {@link decaf.rt.StackCallbacks} and the full runtime’s {@code decaf.rt.KiwiEval}. */
     public static boolean watched(String binaryName) {
         return binaryName.equals(OUTER) || binaryName.equals(HANDLER) || JnaPlatform.watched(binaryName)
-                || decaf.rt.MiningSpeeds.watched(binaryName) || binaryName.equals(KIWI_COMMAND)
+                || decaf.rt.MiningSpeeds.watched(binaryName)
+                || decaf.rt.StackCallbacks.watched(binaryName) || binaryName.equals(KIWI_COMMAND)
                 || KiwiMetadata.watched(binaryName);
     }
 

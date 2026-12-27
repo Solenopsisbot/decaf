@@ -61,6 +61,8 @@ mod array_views;
 mod attachment_codec;
 mod base64_codec;
 mod bigdecimal_slice;
+mod block_code;
+pub use block_code::UndeliveredBlockCode;
 mod block_entity_types;
 mod block_item_id;
 mod block_item_links;
@@ -298,6 +300,7 @@ mod client_item_parts;
 pub use client_item_parts::{
     ClientItemOutcome, ItemModelHolder, TooltipComponentSize, TooltipImage,
 };
+pub mod item_fuel;
 mod item_parts;
 pub use item_parts::ItemStackRequest;
 pub use item_parts::{
@@ -310,6 +313,7 @@ mod library_dispatch;
 mod linked_resources;
 mod list_equality;
 mod live_menu;
+pub mod living_attributes;
 mod map_compute;
 mod menu_models;
 mod menu_structure;
@@ -7320,6 +7324,13 @@ impl StdHost {
                         }
                     }
                 }
+                // The constructor stays counted. Its body is `BlockItem.<init>`, which keeps the
+                // block and files nothing in `BY_BLOCK` (`StdHost::block_item_put`).
+                block_item_links::GAME_MASTER if r.descriptor == block_item_links::CONSTRUCTOR => {
+                    if let Some(block) = args.first() {
+                        self.note_block_item(&marker, block);
+                    }
+                }
                 // `SpawnEggItem` / `ArrowItem` / `FoodOnAStickItem` construct as `Item.<init>`
                 // (`ITEM_SUPER_ONLY_SUBCLASSES`): `asItem()` is `Item.asItem`, `this`, on them as
                 // on any item.
@@ -8637,12 +8648,30 @@ impl StdHost {
             self.entity_registration.register_entity_type(&value);
             self.entity_builder.note_registered(registry, &value);
         }
+        let counted_at_start = self.unknown_host_calls.total();
+        let omissions_at_start = self.declaration_omissions;
+        // 26.3's `registerForHolder` and `register` make the same
+        // `WritableRegistry.register(key, value, BUILT_IN)` call and differ only in what they
+        // return. Share the item path and the verified, deliberately non-placeable
+        // BaseEntityBlock path. Other observed rows stay opaque.
+        let declaration = if registry == "minecraft:item"
+            || (registry == "minecraft:block" && self.is_entity_block(&value))
+        {
+            self.declare_registration(registry, &id, &value)
+        } else {
+            None
+        };
         self.registrations.push(RegistryEntry {
             registry: registry.to_owned(),
             id,
             value,
-            declaration: None,
+            declaration,
         });
+        self.last_registration_counts = Some((
+            counted_at_start,
+            self.unknown_host_calls.total(),
+            self.declaration_omissions - omissions_at_start,
+        ));
     }
 
     pub(crate) fn observed_registry_entry(
@@ -9600,52 +9629,7 @@ impl StdHost {
             Some(true)
         };
         host_registry::note_registry_lifecycle(self, registry, lifecycle);
-        let key = format!("{registry}/{id}");
-        // An id the jar's metadata already describes stays opaque: the
-        // metadata is the explicit adapter for that row, so inference must not
-        // compete with it.
-        //
-        // An id the host could not name (an `Identifier` with an empty
-        // namespace or path, e.g. an opaque key read back as `minecraft:`) also
-        // stays opaque. The registration is still recorded and answered, but a
-        // typed row under that id is one the content root must refuse, and it
-        // refused the whole jar (Farmer's Delight, before its id helpers were
-        // modelled) instead of just leaving the row out.
-        let named = id
-            .split_once(':')
-            .is_some_and(|(namespace, path)| !namespace.is_empty() && !path.is_empty());
-        let declaration = if !named || self.declared_registrations.contains(&key) {
-            None
-        } else {
-            // A builder record that does not know a value its declaration carries declares
-            // nothing, and is counted: a declaration with the template's default there would be
-            // content the mod never declared (review16 R1).
-            if let Some(unknown) = self.undeclarable_builder_record(registry, &value) {
-                self.count_declaration_omission(unknown);
-            }
-            self.inferred_declaration(registry, &value)
-        };
-        if declaration.is_some() {
-            self.inferred_declarations.insert(key);
-        }
-        if registry == "minecraft:item" {
-            self.count_unencoded_lore(&value, declaration.as_ref());
-            self.count_uncarried_item_components(&value, declaration.as_ref());
-        } else if let Some(RegistryDeclaration::Block { .. }) = declaration.as_ref()
-            && let Some(uncarried) = expect_ref(&value)
-                .and_then(|marker| self.block_property_builders.get(marker))
-                .map(|row| row.uncarried())
-        {
-            // The native SDK inherits omitted values from the template. Count
-            // each affected setting once per inferred declaration, separately
-            // from the original field reads. An explicit adapter or a refused
-            // inference has no inferred block here.
-            for (index, &(_, key)) in uncarried::BLOCK_KEYS.iter().enumerate() {
-                if uncarried & (1 << index) != 0 {
-                    self.count_declaration_omission(key);
-                }
-            }
-        }
+        let declaration = self.declare_registration(registry, &id, &value);
         self.registrations.push(RegistryEntry {
             registry: registry.to_owned(),
             id: id.clone(),
@@ -9673,6 +9657,63 @@ impl StdHost {
             Some(holder) => self.block_entity_holder(registry, &value).unwrap_or(holder),
             None => value,
         })
+    }
+
+    /// The declaration inferred for `value`, registered as `registry`/`id`, with a count for
+    /// each setting it cannot carry. The caller records the row.
+    fn declare_registration(
+        &mut self,
+        registry: &str,
+        id: &str,
+        value: &Value,
+    ) -> Option<RegistryDeclaration> {
+        let key = format!("{registry}/{id}");
+        // An id the jar's metadata already describes stays opaque: the
+        // metadata is the explicit adapter for that row, so inference must not
+        // compete with it.
+        //
+        // An id the host could not name (an `Identifier` with an empty
+        // namespace or path, e.g. an opaque key read back as `minecraft:`) also
+        // stays opaque. The registration is still recorded and answered, but a
+        // typed row under that id is one the content root must refuse, and it
+        // refused the whole jar (Farmer's Delight, before its id helpers were
+        // modelled) instead of just leaving the row out.
+        let named = id
+            .split_once(':')
+            .is_some_and(|(namespace, path)| !namespace.is_empty() && !path.is_empty());
+        let declaration = if !named || self.declared_registrations.contains(&key) {
+            None
+        } else {
+            // A builder record that does not know a value its declaration carries declares
+            // nothing, and is counted: a declaration with the template's default there would be
+            // content the mod never declared (review16 R1).
+            if let Some(unknown) = self.undeclarable_builder_record(registry, value) {
+                self.count_declaration_omission(unknown);
+            }
+            self.inferred_declaration(registry, value)
+        };
+        if declaration.is_some() {
+            self.inferred_declarations.insert(key);
+        }
+        if registry == "minecraft:item" {
+            self.count_unencoded_lore(value, declaration.as_ref());
+            self.count_uncarried_item_components(value, declaration.as_ref());
+        } else if let Some(RegistryDeclaration::Block { .. }) = declaration.as_ref()
+            && let Some(uncarried) = expect_ref(value)
+                .and_then(|marker| self.block_property_builders.get(marker))
+                .map(|row| row.uncarried())
+        {
+            // The native SDK inherits omitted values from the template. Count
+            // each affected setting once per inferred declaration, separately
+            // from the original field reads. An explicit adapter or a refused
+            // inference has no inferred block here.
+            for (index, &(_, key)) in uncarried::BLOCK_KEYS.iter().enumerate() {
+                if uncarried & (1 << index) != 0 {
+                    self.count_declaration_omission(key);
+                }
+            }
+        }
+        declaration
     }
 
     /// The unknown-call key of a registration whose builder record does not know a value its
@@ -9737,6 +9778,8 @@ impl StdHost {
                         properties.insert("component:minecraft:lore".to_owned(), lore);
                     }
                     tool_inputs::declare(builder, &mut properties);
+                    // The registration counts the component either way.
+                    self.declare_item_fuel(value, &mut properties);
                     RegistryDeclaration::Item {
                         template: INFERRED_ITEM_TEMPLATE.to_owned(),
                         properties,
@@ -9790,8 +9833,9 @@ impl StdHost {
                             .unwrap_or_else(|| INFERRED_BLOCK_TEMPLATE.to_owned()),
                         properties,
                         // No evidence of an item. `content::declarations` clears
-                        // it for a block whose item the jar registered itself.
-                        item: true,
+                        // it for a block whose item the jar registered itself. Nothing
+                        // may place a block whose block entity is left out.
+                        item: !self.is_entity_block(value),
                     }
                 })
             }
@@ -10925,6 +10969,7 @@ impl StdHost {
                 };
                 self.apply_builder_effect(item, marker, effect, uncarried, r)?;
                 self.note_block_map_color(marker, r, &args);
+                self.note_item_fuel(marker, r, &args);
                 // `useItemDescriptionPrefix()` puts 26.3's default description id back (round 19,
                 // review18 L3): an earlier `overrideDescription` / `useBlockDescriptionPrefix`
                 // no longer stands.
@@ -12926,6 +12971,14 @@ impl Host for StdHost {
             return Ok(value);
         }
         if let Some(value) = vanilla_static::static_field(r) {
+            return Ok(value);
+        }
+        // Only Fabric pins a static identifier (`is_strongly_reachable_handle`).
+        if let Some(value) = vanilla_static::attack_modifier_id(r)
+            && !self.is_neoforge_game_classes()
+            && !self.linked_classes.contains_key(&r.owner)
+            && self.game_static_exact(&r.owner, &r.name, &r.descriptor)
+        {
             return Ok(value);
         }
         // w1220-p1b: the captured `*Tags` and worldgen `ResourceKey` statics, while no selected
@@ -73959,10 +74012,10 @@ mandatory = true
     }
 
     /// Trading Post's block item: `cookingFuel(ContextIntProviders.COOKING_TIME_WOOD_BLOCKS)`.
-    /// The key is known and the item is declared, but the inferred declaration does not carry
-    /// `minecraft:cooking_fuel`, so the omission is counted once and nothing else is.
+    /// The key is known and the declaration carries the exact component (`item_fuel.rs`). The
+    /// runtime delivers nothing by itself, so the registration is still counted, once and alone.
     #[test]
-    fn cooking_fuel_declares_the_item_and_counts_the_missing_fuel() {
+    fn cooking_fuel_is_declared_and_the_registration_stays_counted() {
         const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
         let mut host = StdHost::new();
         let fuel = Host::get_static(
@@ -73993,7 +74046,15 @@ mandatory = true
         else {
             panic!("the item is declared");
         };
-        assert!(!properties.keys().any(|name| name.contains("fuel")));
+        assert_eq!(
+            properties
+                .get("component:minecraft:cooking_fuel")
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()),
+            Some(serde_json::json!({
+                "burn_time": "minecraft:cooking/time_wood_blocks",
+                "speed_multiplier": "minecraft:cooking/speed_default",
+            }))
+        );
         let omitted = uncarried::KEYS
             .iter()
             .find(|(kind, _)| *kind == uncarried::OTHER)
@@ -74001,6 +74062,113 @@ mandatory = true
             .unwrap();
         assert_eq!(host.unknown_host_calls(), vec![(omitted, 1)]);
         assert_eq!(host.declaration_omission_count(), 1);
+    }
+
+    /// Trading Post registers its item through Puzzles Lib: `new BlockItem(block, properties)`,
+    /// then `Registry.registerForHolder`. The item is declared, and counted, exactly as
+    /// `Registry.register` declares it. Its block's constructor is not modelled, so the block
+    /// stays without a declaration.
+    #[test]
+    fn an_item_registered_for_its_holder_is_declared_as_register_declares_it() {
+        const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
+        const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
+        const HOLDER: &str = "Lnet/minecraft/core/Holder$Reference;";
+        let run = |name: &str, key: &str, result: &str, unknown_setter: bool| {
+            let mut host = StdHost::new().with_real_fabric_selection();
+            host.enforce_registration_effects();
+            p5_mixin_free(&mut host);
+            let object =
+                |class: &str| Value::Host(HostRef::new(HostKind::JarObject, format!("{class}#1")));
+            let register = r14_call(
+                "net/minecraft/core/Registry",
+                name,
+                &format!(
+                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/{key};Ljava/lang/Object;){result}"
+                ),
+            );
+            let put = |host: &mut StdHost, kind: &str, value: &Value| {
+                let registry = host_registry::registry(&format!("minecraft:{kind}"));
+                let id = if key == "Identifier" {
+                    identifier_value("demo", "post")
+                } else {
+                    host_ids::resource_key_named(&format!("minecraft:{kind}"), "demo:post")
+                };
+                Host::invoke(host, &register, &[registry, id, value.clone()]).unwrap()
+            };
+            let block = object("demo/PostBlock");
+            put(&mut host, "block", &block);
+
+            let builder = object(R17_ITEM_PROPS);
+            host.invoke_instance(&r14_call(R17_ITEM_PROPS, "<init>", "()V"), &builder, &[])
+                .unwrap();
+            let mut set = |name: &str, params: &str, args: &[Value]| {
+                let descriptor = format!("({params}){R17_ITEM_PROPS_DESC}");
+                host.invoke_instance(&r14_call(R17_ITEM_PROPS, name, &descriptor), &builder, args)
+                    .unwrap();
+            };
+            let fuel = host_ids::resource_key_named(
+                "minecraft:context_int_provider",
+                "minecraft:cooking/time_wood_blocks",
+            );
+            let id = host_ids::resource_key_named("minecraft:item", "demo:post");
+            set("cookingFuel", KEY, &[fuel]);
+            if unknown_setter {
+                set("setFlammable", "", &[]);
+            }
+            set("useBlockDescriptionPrefix", "", &[]);
+            set("setId", KEY, &[id]);
+            let item = object(BLOCK_ITEM);
+            let init = format!("(Lnet/minecraft/world/level/block/Block;{R17_ITEM_PROPS_DESC})V");
+            host.invoke_instance(
+                &r14_call(BLOCK_ITEM, "<init>", &init),
+                &item,
+                &[block, builder],
+            )
+            .unwrap();
+            let before = host.unknown_host_call_count();
+            let answer = put(&mut host, "item", &item);
+            (host, register, before, item, answer)
+        };
+        for key in ["Identifier", "ResourceKey"] {
+            let (direct, ..) = run("register", key, "Ljava/lang/Object;", false);
+            let (host, register, before, item, holder) =
+                run("registerForHolder", key, HOLDER, false);
+            let declared = r17_declaration(&host, "minecraft:item", "post");
+            let Some(RegistryDeclaration::Item { properties, .. }) = declared else {
+                panic!("{key}: the item is declared");
+            };
+            assert!(properties.contains_key("component:minecraft:cooking_fuel"));
+            assert_eq!(
+                declared,
+                r17_declaration(&direct, "minecraft:item", "post"),
+                "{key}"
+            );
+            assert_eq!(host.unknown_host_calls(), direct.unknown_host_calls());
+            assert_eq!(host.declaration_omission_count(), 2, "{key}: fuel, title");
+            assert!(Host::declaration_omissions_only(&host, &register, before));
+            assert!(r17_declaration(&host, "minecraft:block", "post").is_none());
+            let Value::Host(holder) = &holder else {
+                panic!("{key}: a holder");
+            };
+            assert_eq!(host.current_holder_registration(holder), Some(&item));
+
+            // A setting nobody knows: counted, and nothing is declared.
+            let (host, ..) = run("registerForHolder", key, HOLDER, true);
+            assert!(r17_declaration(&host, "minecraft:item", "post").is_none());
+            assert!(host.unknown_host_calls().iter().any(|(call, _)| {
+                call.ends_with("Item$Properties settings the declaration carries are not known")
+            }));
+        }
+    }
+
+    /// An item whose constructor was never seen has no settings to declare.
+    #[test]
+    fn an_unseen_item_registered_for_its_holder_stays_opaque() {
+        let mut host = StdHost::new();
+        let item = Value::Host(HostRef::new(HostKind::JarObject, "demo/Unseen#1"));
+        host.record_observed_registry("minecraft:item", "demo:unseen".into(), item);
+        assert!(r17_declaration(&host, "minecraft:item", "unseen").is_none());
+        assert_eq!(host.unknown_host_call_count(), 0);
     }
 
     /// w1220 P5 stage 1.2: `Host::declaration_omissions_only` answers for exactly the counts

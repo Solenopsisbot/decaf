@@ -1394,8 +1394,9 @@ version, `SharedConstants.getCurrentVersion().dataVersion().version()`. Any Mixi
 `SharedConstants` that runs code Decaf cannot bound turns both back into counted calls, because its
 `<clinit>` could call `setVersion`.
 
-Distant Horizons 3.4.0's `MixinSharedConstants` is recognised for these two answers only. Every
-other question about `SharedConstants` still counts under it, a direct `getProtocolVersion()` too.
+Distant Horizons 3.4.0's `MixinSharedConstants` is recognised for these two answers and for the
+value of `CHECK_DATA_FIXER_SCHEMA` (below). Every other question about `SharedConstants` still
+counts under it, a direct `getProtocolVersion()` too.
 Its code was read to the end:
 
 - its static initializer builds a `DhLogger`, which makes log4j loggers, adds itself to a list and
@@ -1408,6 +1409,13 @@ Its code was read to the end:
 Real sponge-mixin 0.17.5 wove the Mixin into the real 26.3 `SharedConstants` with the mod's own
 config, plugin and refmap. Both reads gave vanilla's `Development Version` and 5023, whichever ran
 first. A control Mixin of the same shape that also calls `setVersion` changed the second one.
+
+`StdHost::schema_flag_kept` rests on the same proof. Vanilla's `<clinit>` sets
+`CHECK_DATA_FIXER_SCHEMA` before the handler at its end runs, and of the pinned classes only the
+Mixin names `SharedConstants`, for `IS_RUNNING_IN_IDE`. This was read from the bytecode; the woven
+run above did not print the flag. The Mixin's summary is checked again at launch: a store of the
+flag, an accessor, or an injector that may leave `<clinit>` early refuses. Friends & Foes 5.0.6
+needs this to register its entity types beside Distant Horizons (bridge.md).
 
 The proof needs the eight classes that ran to be the exact files, no Mixin on any of them, neither
 `IrisApi` nor `WilderWild` in the launch, and no unread Mixin that names one of the eight. The mod's

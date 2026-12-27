@@ -1,6 +1,7 @@
 package decaf.rt;
 
 import java.lang.classfile.ClassModel;
+import java.lang.classfile.CodeElement;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
@@ -98,18 +99,8 @@ final class ToolNumbers {
         return Map.copyOf(sites);
     }
 
-    private static void scan(MethodModel method, Map<Site, Call> sites) {
-        var code = method.code().orElse(null);
-        if (code == null) return;
-        var elements = code.elementList();
-        var parameters = new HashMap<Integer, Integer>();
-        int slot = method.flags().has(AccessFlag.STATIC) ? 0 : 1;
-        var types = method.methodTypeSymbol().parameterList();
-        for (int index = 0; index < types.size(); index++) {
-            parameters.put(slot, index);
-            slot += wide(types.get(index).descriptorString()) ? 2 : 1;
-        }
-        // Another path joins here, and may have stored to a parameter first (a loop).
+    /** Every label a jump, a switch or a handler reaches, the loader's own checks aside. */
+    static Set<Label> joins(List<CodeElement> elements) {
         var joins = new HashSet<Label>();
         for (int at = 0; at < elements.size(); at++) {
             switch (elements.get(at)) {
@@ -128,6 +119,22 @@ final class ToolNumbers {
                 default -> {}
             }
         }
+        return joins;
+    }
+
+    private static void scan(MethodModel method, Map<Site, Call> sites) {
+        var code = method.code().orElse(null);
+        if (code == null) return;
+        var elements = code.elementList();
+        var parameters = new HashMap<Integer, Integer>();
+        int slot = method.flags().has(AccessFlag.STATIC) ? 0 : 1;
+        var types = method.methodTypeSymbol().parameterList();
+        for (int index = 0; index < types.size(); index++) {
+            parameters.put(slot, index);
+            slot += wide(types.get(index).descriptorString()) ? 2 : 1;
+        }
+        // Another path joins here, and may have stored to a parameter first (a loop).
+        var joins = joins(elements);
         var stack = new ArrayList<Operand>();
         int offset = 0;
         for (int at = 0; at < elements.size(); at++) {

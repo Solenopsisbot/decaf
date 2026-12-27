@@ -29,6 +29,8 @@ use jni::objects::{GlobalRef, JString, JValue};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod frame_window;
+
 fn java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -534,7 +536,9 @@ fn an_attacked_item_frame_is_an_item_frame_that_holds_its_stack() {
         for (id, kind, class, item) in [
             (9, FRAME, FRAME_CLASS, Some("minecraft:map")),
             (10, FRAME, FRAME_CLASS, None),
-            (13, GLOW, GLOW_CLASS, Some("minecraft:map")),
+            // ItemStack's item is final. Use another item so the previous
+            // frame's map cannot be the same object, even if still live.
+            (13, GLOW, GLOW_CLASS, Some("minecraft:quartz")),
             (14, GLOW, GLOW_CLASS, None),
         ] {
             attack(id, kind, item);
@@ -558,7 +562,12 @@ fn an_attacked_item_frame_is_an_item_frame_that_holds_its_stack() {
                         &[],
                     )
                     .and_then(|v| v.l())
-                    .unwrap();
+                    .unwrap_or_else(|err| {
+                        if env.exception_check().unwrap() {
+                            env.exception_describe().unwrap();
+                        }
+                        panic!("{class} {id} getItem for {item:?}: {err}");
+                    });
                 env.new_global_ref(stack).unwrap()
             };
             let (stack, again) = (get(env), get(env));
@@ -601,6 +610,25 @@ fn an_attacked_item_frame_is_an_item_frame_that_holds_its_stack() {
                     "manufactured a second stack for a later attack"
                 );
                 assert!(same(env, &stack, &again));
+                if kind == FRAME {
+                    // Even another entity id cannot prove a new stack. Keep
+                    // the original map alive across the glow frame's attack.
+                    attack(15, GLOW, item);
+                    let glow = cross(env, &entity(15), ENTITY_TYPE);
+                    assert_eq!(glow.class, GLOW_CLASS);
+                    assert!(
+                        env.call_method(
+                            glow.object.as_obj(),
+                            "getItem",
+                            format!("(){STACK_TYPE}"),
+                            &[],
+                        )
+                        .is_err()
+                    );
+                    let error = crate::java_error(env);
+                    assert!(error.contains("unresolved host identity"), "{error}");
+                    assert!(same(env, &stack, &again));
+                }
             }
         }
 

@@ -355,6 +355,8 @@ pub(crate) struct BuilderSettings {
     uncarried: u32,
     /// The `MapColor` id every state of the block has, when the last `mapColor` proved one.
     map_color: Option<u8>,
+    /// The `ContextIntProviders` id the last `cookingFuel` proved (`item_fuel.rs`).
+    cooking_fuel: Option<&'static str>,
     /// One-based serial of the original block factory builder, preserved by
     /// copy-on-write. `ofLegacyCopy` reads the source block's live properties.
     /// An ordinary registration still sees only the constructor snapshot.
@@ -404,6 +406,17 @@ impl BuilderSettings {
         if color.is_some() {
             self.unknown &= !facet::MAP_COLOR;
         }
+    }
+
+    /// The proven cooking fuel. A record an unmodelled setter left unknown declares nothing, so
+    /// no facet guards it.
+    pub(crate) fn cooking_fuel(&self) -> Option<&'static str> {
+        self.cooking_fuel
+    }
+
+    /// Store what the last call that sets a cooking fuel proved.
+    pub(crate) fn set_cooking_fuel(&mut self, fuel: Option<&'static str>) {
+        self.cooking_fuel = fuel;
     }
 
     /// The [`uncarried`] kinds the builder set.

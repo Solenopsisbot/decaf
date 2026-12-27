@@ -77,7 +77,8 @@ pub(super) fn registration_route(route: &Route) -> bool {
 
 impl Backend {
     /// Stage 1.2: the call registered `args`' object (the host answered that very object,
-    /// `Route::returns_registered_object`) and every count it added was a declaration
+    /// `Route::returns_registered_object`, or the holder now bound to it,
+    /// [`Self::returns_registered_holder`]) and every count it added was a declaration
     /// omission. Such a count names a value missing from the typed declaration, not an
     /// effect: the generic host-door rule must not mark the root for it.
     pub(super) fn omission_only_registration(
@@ -91,7 +92,10 @@ impl Backend {
         let Ok(answer) = result else {
             return false;
         };
-        if !registration_route(route) || !route.returns_registered_object(answer, args) {
+        if !registration_route(route)
+            || !(route.returns_registered_object(answer, args)
+                || self.returns_registered_holder(route, answer, args))
+        {
             return false;
         }
         let host = self.host();
@@ -102,6 +106,18 @@ impl Backend {
             .declaration_omission_count()
             .saturating_sub(omissions_before);
         counted > 0 && u64::try_from(counted).is_ok_and(|counted| counted == omitted)
+    }
+
+    /// Whether `Registry.registerForHolder` answered the holder bound to `args`' object, in the
+    /// row it just recorded.
+    fn returns_registered_holder(&mut self, route: &Route, answer: &Value, args: &[Value]) -> bool {
+        let (Value::Host(holder), [_, _, Value::Host(object)]) = (answer, args) else {
+            return false;
+        };
+        route.simple_registry_insertion()
+            && route.member.name == "registerForHolder"
+            && matches!(self.host().current_holder_registration(holder),
+                Some(Value::Host(bound)) if bound.origin() == object.origin())
     }
 
     /// After `route` was answered: the file epoch, with `route` as its cause, for whatever it

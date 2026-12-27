@@ -250,6 +250,7 @@ pub(super) fn registers_only_in_constructors(class: &str) -> bool {
             | DOUBLE_PLANT
             | VEGETATION
             | LANTERN
+            | TURTLE_EGG
             | FENCE
             | ROTATED_PILLAR
             | "net/minecraft/world/level/block/HalfTransparentBlock"
@@ -391,6 +392,8 @@ pub(super) const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
     (DOUBLE_PLANT, &[]),
     // Its shapes come from Block.column, Shapes and VoxelShape methods only.
     (LANTERN, &[]),
+    // Copies HATCH and EGGS (0..9); its shapes are `Block.box` and `Block.column`.
+    (TURTLE_EGG, &[]),
     (BONEMEALABLE, &[]),
     // Two getstatics and two putstatics; it runs nothing of its own.
     (ABSTRACT_BED, &[]),

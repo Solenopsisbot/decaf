@@ -82,6 +82,7 @@ fn submit(
         crate::JAR_BUDGET,
         None,
         Some(Box::new(job)),
+        None,
     );
     if !available() {
         return Err("the HotSpot command window failed".into());

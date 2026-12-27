@@ -545,6 +545,8 @@ public final class Placeholders {
             + "#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
     private static final String WEIGHT_ELEMENTS = WEIGHTED
             + "#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+    private static final String WEIGHT_NONEMPTY = WEIGHTED
+            + "#nonEmptyCodec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
     /** The shim class of the pinned surface. */
     private static final String WEIGHTED_SHA =
             "b9ff8f0a3c15079c0dde8268de8676a19c533b80beba7e74180b315e1f827159";
@@ -563,6 +565,8 @@ public final class Placeholders {
     private record WeightedField(Object codec, String name, Object fallback) {}
     /** One result of the Codec overload and the block state codec it was made from. */
     private record WeightedElements(Object codec, Object elements) {}
+    /** One result of nonEmptyCodec(MapCodec) and the library map codec it was made from. */
+    private record WeightedNonEmpty(Object codec, Object map, WeightScope scope) {}
 
     private static boolean weightedScope(Object object, long epoch) {
         if (object == null) return false;
@@ -595,6 +599,7 @@ public final class Placeholders {
     private static Object makeWeighted(String key, String call, Object source, long epoch) {
         if (Driver.loader == null || epoch != Carriers.factsEpoch()) return null;
         if (call.equals(WEIGHT_ELEMENTS)) return makeWeightedElements(key, call, source);
+        if (call.equals(WEIGHT_NONEMPTY)) return makeWeightedNonEmpty(key, call, source, epoch);
         try {
             Class<?> builder = Driver.classFor(WEIGHT_BUILDER);
             Class<?> list = Driver.classFor(WEIGHTED);
@@ -645,6 +650,28 @@ public final class Placeholders {
             Object result = make(codec, key, call, false);
             if (result != null && DfuCodecs.admittedBlockStateCodec(elements) && pinnedWeightedList()) {
                 captures(result, new WeightedElements(result, elements));
+            }
+            return result;
+        } catch (Exception | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    /**
+     * WeightedList.nonEmptyCodec(MapCodec) ends in Codec.validate over that same Codec.xmap
+     * wrapper, so its result is a non-null Codec$2 too. The game may format the element codec
+     * inside this counted call, and a mod's own MapCodec could run code there, so only a class
+     * of the parent DFU is remembered. No method of the result is admitted: see weightedEither.
+     */
+    private static Object makeWeightedNonEmpty(String key, String call, Object map, long epoch) {
+        try {
+            ClassLoader parent = Placeholders.class.getClassLoader();
+            Object result = make(Class.forName("com.mojang.serialization.Codec", false, parent),
+                    key, call, false);
+            if (result != null && map != null && !isPlaceholder(map)
+                    && map.getClass().getClassLoader() == parent && pinnedWeightedList()) {
+                captures(result, new WeightedNonEmpty(result, map,
+                        new WeightScope(epoch, new WeakReference<>(Driver.loader))));
             }
             return result;
         } catch (Exception | LinkageError unavailable) {
@@ -846,6 +873,64 @@ public final class Placeholders {
     public static void checkAlternative(Object self, String site) {
         if (!RGB_FIELD.equals(callOf(self)) || !DfuCodecs.admittedCodecField(self, false))
             throw used(self, site);
+    }
+
+    private static final String OR_ELSE = "(Ljava/lang/Object;)Lcom/mojang/serialization/Codec;";
+    private static final String MAP_RESULT =
+            "(Lcom/mojang/serialization/Codec$ResultFunction;)Lcom/mojang/serialization/Codec;";
+
+    /**
+     * 26.3 Unit.<clinit> bci 19..25 stores MapCodec.unitCodec(INSTANCE). Ask the parent DFU
+     * itself whether the class that factory returns inherits the two defaults below. The probe
+     * object stays here.
+     */
+    private static final class UnitPlan {
+        static final Class<?> CODEC = codec();
+
+        private static Class<?> codec() {
+            try {
+                String pkg = "com.mojang.serialization.";
+                ClassLoader parent = Placeholders.class.getClassLoader();
+                Class<?> codec = Class.forName(pkg + "Codec", false, parent);
+                // Codec.orElse(value) creates Codec$7 as the result function,
+                // then Codec.mapResult wraps the receiver in Codec$4.
+                if (!DfuCodecs.pinnedRegistrationDefaults(codec)
+                        || !Carriers.pinnedClass(Class.forName(pkg + "Codec$7", false, parent),
+                                "0310c2f8e46087a9904d8eeffa4cb37b1e550a6724e2c1ee737dc69927bd4aff")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "Codec$4", false, parent),
+                                "041a4b66b0d0fefc27cd1443110cdc8b7689253cabd80af5913e028e04c97967")) {
+                    return null;
+                }
+                Object probe = Class.forName(pkg + "MapCodec", true, parent)
+                        .getMethod("unitCodec", Object.class).invoke(null, new Object());
+                Class<?> result = Class.forName(pkg + "Codec$ResultFunction", false, parent);
+                return probe.getClass().getMethod("orElse", Object.class).getDeclaringClass() == codec
+                        && probe.getClass().getMethod("mapResult", result).getDeclaringClass() == codec
+                        ? codec : null;
+            } catch (Exception | LinkageError unavailable) {
+                return null;
+            }
+        }
+    }
+
+    private static boolean valueDefault(String method, String descriptor) {
+        return method.equals("orElse") && descriptor.equals(OR_ELSE)
+                || method.equals("mapResult") && descriptor.equals(MAP_RESULT);
+    }
+
+    /**
+     * Unit.CODEC.orElse(value) (LeavesBeGone) runs the parent default on this same object. The
+     * field's read is the count. Whatever that default asks of the codec, now or in the wrapper
+     * it returns, still reaches a refusal here. The one exception is mapResult, and only with a
+     * function that Codec itself declares, never with one a mod wrote.
+     */
+    public static void checkUnitDefault(Object self, Object operand, String site) {
+        if (!DfuCodecs.admittedUnitCodec(self) || UnitPlan.CODEC == null) throw used(self, site);
+        if (isPlaceholder(operand)) throw used(operand, site);
+        if (site.endsWith(MAP_RESULT) && (operand == null
+                || operand.getClass().getClassLoader() != UnitPlan.CODEC.getClassLoader()
+                || !operand.getClass().getName().equals("com.mojang.serialization.Codec$7")
+                || operand.getClass().getEnclosingClass() != UnitPlan.CODEC)) throw used(self, site);
     }
 
     public static void checkCodecField(Object self, Object data, String site) {
@@ -1090,9 +1175,67 @@ public final class Placeholders {
         return listMapping(list, to, from, leaf);
     }
 
+    /** MapCodec.codec()'s record and its component. */
+    private record WrapPlan(Class<?> type, MethodHandle map) {
+        static final WrapPlan PLAN = plan();
+
+        private static WrapPlan plan() {
+            if (!PairPlan.PINNED) return null;
+            try {
+                String name = "com.mojang.serialization.MapCodec";
+                ClassLoader parent = Placeholders.class.getClassLoader();
+                Class<?> type = Class.forName(name + "$MapCodecCodec", false, parent);
+                return new WrapPlan(type, MethodHandles.publicLookup().findVirtual(type, "codec",
+                        MethodType.methodType(Class.forName(name, false, parent))));
+            } catch (Exception | LinkageError unavailable) {
+                return null;
+            }
+        }
+    }
+
+    /** What a counted xmap of such an Either would keep. Nothing may read it. */
+    private record WeightedEither(Object encoder, Object decoder) {}
+
+    /**
+     * Athena 4.8.0, MultiVariantBlockModel.<clinit> bci 6..31:
+     * {@code Codec.either(CODEC.codec(), WeightedList.nonEmptyCodec(CODEC)).xmap(to, from)}.
+     * Both branches must hold the same MapCodec object. Codec.xmap then reads the pair's name,
+     * whose second half is unknown. As for {@link #tagMapping}, keep the captures, format the
+     * first branch as DFU does, count the read of the second and the xmap itself, and return a
+     * placeholder that refuses every method. Null leaves the original call, which refuses.
+     */
+    private static Object weightedEither(Object either, Object to, Object from) throws Throwable {
+        if (either == null || either.getClass().getClassLoader() != Placeholders.class.getClassLoader()
+                || !either.getClass().getName().equals("com.mojang.serialization.codecs.EitherCodec")
+                || !(to instanceof java.util.function.Function<?, ?>)
+                || !(from instanceof java.util.function.Function<?, ?>)
+                || isPlaceholder(to) || isPlaceholder(from)) return null;
+        EitherPlan p = EitherPlan.PLAN;
+        if (p == null || either.getClass() != p.type()) return null;
+        Object second = p.second().invoke(either);
+        if (!(second instanceof Placeholder) || second.getClass() != ListPlan.PLAN.data().getDeclaringClass()
+                || !(ListPlan.PLAN.data().get(second) instanceof WeightedNonEmpty leaf)
+                || leaf.codec() != second || !leaf.scope().active(Carriers.factsEpoch())) return null;
+        WrapPlan wrap = WrapPlan.PLAN;
+        Object first = p.first().invoke(either);
+        if (wrap == null || first == null || first.getClass() != wrap.type()) return null;
+        Object map = wrap.map().invoke(first);
+        if (map != leaf.map()) return null;
+        Object encoder = p.comap().invoke(either, from);
+        Object decoder = p.map().invoke(either, to);
+        first.toString();
+        countLeafName();
+        String owner = "com/mojang/serialization/Codec";
+        decaf.rt.sandbox.Boundary.countTrusted(owner, "xmap", MAP_SIG);
+        Object result = forCall(ListPlan.PLAN.codec(), owner, "xmap", MAP_SIG);
+        ListPlan.PLAN.data().set(result, new WeightedEither(encoder, decoder));
+        return result;
+    }
+
     /** Return null for original interface dispatch, including any mod implementation. */
     public static Object listMapping(Object list, Object to, Object from) throws Throwable {
-        return listMapping(list, to, from, null);
+        Object weighted = weightedEither(list, to, from);
+        return weighted != null ? weighted : listMapping(list, to, from, null);
     }
 
     private static Object listMapping(Object list, Object to, Object from, Object pairLeaf) throws Throwable {
@@ -1693,6 +1836,17 @@ public final class Placeholders {
                             code -> code.aload(0).ldc(site).invokestatic(SELF, "checkAlternative", MethodTypeDesc.of(
                                     java.lang.constant.ConstantDescs.CD_void, CD_Object, CD_String))
                                     .aload(0).aload(1).invokespecial(declared, method.getName(), signature, true).areturn());
+                    continue;
+                }
+                if (codec && method.isDefault() && !method.isBridge() && method.getDeclaringClass() == type
+                        && valueDefault(method.getName(), descriptor)) {
+                    MethodTypeDesc signature = MethodTypeDesc.ofDescriptor(descriptor);
+                    cb.withMethodBody(method.getName(), signature, ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC,
+                            code -> code.aload(0).aload(1).ldc(site).invokestatic(SELF, "checkUnitDefault",
+                                    MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void,
+                                            CD_Object, CD_Object, CD_String))
+                                    .aload(0).aload(1).invokespecial(declared, method.getName(), signature, true)
+                                    .areturn());
                     continue;
                 }
                 if (codec && DfuCodecs.registrationDefault(type, method, descriptor)) {

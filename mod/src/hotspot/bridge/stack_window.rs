@@ -1,0 +1,107 @@
+//! The stacks an attack listener reads and provably keeps no reference to.
+//!
+//! An event stack ([`HostRef::event_stack_item`](crate::runtime::HostRef)) is one object for
+//! its firing. At the next attack the game may hold the same object or an equal new one, and the
+//! host cannot tell. While Java may still hold the first, a second object for the same item would
+//! answer `==` with a guess, so `encode_value` refuses it (`Handles::unproven_equals`). The handle
+//! table holds its objects weakly, so it cannot tell a dropped stack from a kept one before a
+//! collection.
+//!
+//! For one listener the answer is known without one: Kiwi's `KUtil.onAttackEntity`
+//! (`decaf.rt.StackCallbacks`, by the class file's SHA-256) uses each stack only as the receiver
+//! of `isEmpty()` or `is(Object)`. Once it returns, no Java code can reach the stacks made for
+//! it, so none can compare them with a later one. Their handles are then released, as a stopped
+//! server's are. No two objects are claimed to be the same, or different.
+//!
+//! **Only what was made for that listener.** A stack that already had an object when the listener
+//! started was handed to other code, which may hold it: it stays, and refuses as before. While the
+//! listener runs nothing else can be handed one: routed calls are admitted on the dispatch thread
+//! alone (`check_thread`), which is inside the listener, and what it calls is Decaf's own.
+//!
+//! Were a released object to come back anyway, its handle has no value and the call refuses.
+
+use super::{State, try_with};
+use crate::runtime::Value;
+use crate::runtime::events::GameEvent;
+use jni::JNIEnv;
+use jni::objects::{JObject, JValue};
+
+/// Open while a listener that keeps no stack runs; closes on every way out.
+pub(crate) struct StackWindow(());
+
+/// Open a window for the call of `callback`, a listener of `event`, if it is known to keep none
+/// of the stacks it reads. Call it once the arguments have crossed.
+pub(crate) fn open(
+    env: &mut JNIEnv<'_>,
+    event: GameEvent,
+    callback: &JObject<'_>,
+) -> Option<StackWindow> {
+    if event != GameEvent::AttackEntity {
+        return None;
+    }
+    let keeps_none = env
+        .call_static_method(
+            "decaf/rt/StackCallbacks",
+            "keepsNoStack",
+            "(Ljava/lang/Object;)Z",
+            &[JValue::Object(callback)],
+        )
+        .and_then(|answer| answer.z());
+    let Ok(keeps_none) = keeps_none else {
+        let _ = env.exception_clear();
+        return None;
+    };
+    begin_if_verified(keeps_none)
+}
+
+pub(super) fn begin_if_verified(keeps_none: bool) -> Option<StackWindow> {
+    // Construct a guard only if this call opened the window. Dropping an
+    // unused guard would close a window owned by an outer listener.
+    if keeps_none && try_with(State::begin_stack_window).unwrap_or(false) {
+        Some(StackWindow(()))
+    } else {
+        None
+    }
+}
+
+impl Drop for StackWindow {
+    fn drop(&mut self) {
+        // A panic in Decaf may have come from anywhere: leave the stacks as they are.
+        let returned = !std::thread::panicking();
+        let _ = try_with(|state| state.end_stack_window(returned));
+    }
+}
+
+impl State {
+    /// Start noting the event stacks made from here on. False when a window is already open.
+    pub(super) fn begin_stack_window(&mut self) -> bool {
+        let free = self.stack_window.is_none();
+        if free {
+            self.stack_window = Some(Vec::new());
+        }
+        free
+    }
+
+    /// End the window, releasing the handles of the stacks made in it when `release`.
+    pub(super) fn end_stack_window(&mut self, release: bool) {
+        if let Some(made) = self.stack_window.take()
+            && release
+        {
+            self.release_server_handles(&made);
+        }
+    }
+
+    /// `value` is about to be bound to handle `id`: note a new event stack.
+    pub(super) fn note_window_stack(&mut self, id: i64, value: &Value, java_origin: bool) {
+        if self.stack_window.is_none()
+            || java_origin
+            || self.handles.get(id).is_some()
+            || !matches!(value, Value::Host(h) if h.event_stack_item().is_some())
+        {
+            return;
+        }
+        if let Some(made) = &mut self.stack_window {
+            made.push(id);
+        }
+    }
+}

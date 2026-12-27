@@ -82,6 +82,11 @@ mod tests {
                     "package net.minecraft.world.level.block; public class SlabBlock extends Block {}",
                 ),
                 (
+                    "net/minecraft/world/level/block/TurtleEggBlock.java",
+                    "package net.minecraft.world.level.block; public class TurtleEggBlock extends Block {\n\
+                       protected void createBlockStateDefinition(net.minecraft.world.level.block.state.StateDefinition.Builder b) {} }",
+                ),
+                (
                     "net/minecraft/world/level/block/CrossCollisionBlock.java",
                     "package net.minecraft.world.level.block; import net.minecraft.world.level.block.state.properties.BooleanProperty;\n\
                      public class CrossCollisionBlock extends Block {\n\
@@ -112,6 +117,9 @@ mod tests {
                        public static class Slab extends SlabBlock {\n\
                          public static final BooleanProperty A = null;\n\
                          protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A); super.createBlockStateDefinition(b); } }\n\
+                       public static class Egg extends TurtleEggBlock {\n\
+                         public static final BooleanProperty A = null;\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { super.createBlockStateDefinition(b); b.add(A); } }\n\
                        public static class Rail extends CrossCollisionBlock {\n\
                          protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(NORTH, EAST, WEST, SOUTH, WATERLOGGED); } }\n\
                        public static class Shaped extends Rail {\n\
@@ -152,6 +160,24 @@ mod tests {
         }
         for name in ["Twice", "More", "Slab"] {
             assert!(discover(&[name], &unmixed).is_none(), "{name}");
+        }
+
+        // Naturalist's TortoiseEggBlock: TurtleEggBlock's two, then its own.
+        let egg = discover(&["Egg"], &unmixed).unwrap();
+        let names: Vec<_> = egg
+            .iter()
+            .map(|source| match source {
+                PropertySource::Captured(Value::Host(property)) => property.key(),
+                PropertySource::Static { field, .. } => field.name.as_str(),
+                _ => panic!("neither captured nor a mod static"),
+            })
+            .collect();
+        assert_eq!(names, ["HATCH", "EGGS", "A"]);
+        for class in [TURTLE_EGG, PROPERTIES] {
+            assert!(
+                discover(&["Egg"], &|c: &str| c == class).is_none(),
+                "{class}"
+            );
         }
 
         let rail = discover(&["Rail"], &unmixed).unwrap();

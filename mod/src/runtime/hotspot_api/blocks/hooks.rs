@@ -1362,6 +1362,10 @@ mod tests {
             "package net.minecraft.world.level.block; public class LanternBlock extends Block { public static final Object HANGING = null; public boolean canSurvive() { return false; } }",
         ),
         (
+            "net/minecraft/world/level/block/TurtleEggBlock.java",
+            "package net.minecraft.world.level.block; public class TurtleEggBlock extends Block { public static final Object HATCH = null; public void fallOn() {} public boolean canDestroyEgg() { return false; } }",
+        ),
+        (
             "net/minecraft/world/level/block/DirectionalBlock.java",
             "package net.minecraft.world.level.block; public abstract class DirectionalBlock extends Block {}",
         ),
@@ -3058,6 +3062,163 @@ mod tests {
                 bases::fields(&*ctx.runtime.host, &mixed, pinned).is_some(),
                 kept,
                 "{mixin}"
+            );
+        }
+    }
+
+    /// Only Axiom's exact TurtleEggBlock Mixins have been read. A handler of the
+    /// same shape from any other mod still leaves the egg unverified, and still
+    /// replaces its default when it is reflective. A handler on
+    /// `canDestroyEgg` alone needs no review, and a second HATCH mixes the statics.
+    #[test]
+    fn verified_block_turtle_egg_review_covers_no_other_mixin() {
+        const EGG: &str = "net.minecraft.world.level.block.TurtleEggBlock";
+        let Some(classes) = probes(&[
+            (
+                EGG,
+                "@Inject(method = \"canDestroyEgg\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { ci.hashCode(); }",
+            ),
+            (
+                EGG,
+                "@Inject(method = \"fallOn\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { ci.hashCode(); }",
+            ),
+            (
+                EGG,
+                "@Inject(method = \"fallOn\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) throws Exception { Class.forName(\"x\"); }",
+            ),
+            (EGG, "private static Object HATCH;"),
+        ]) else {
+            return;
+        };
+        let ctor = block_ctor(TURTLE_EGG);
+        let chain = chain_of(&[BLOCK_CLASS]);
+        // (Mixins, default hooked, every Mixin verified, statics kept)
+        for (mixins, register, verified, kept) in [
+            (&["M0"][..], false, true, true),
+            (&["M1"][..], false, false, true),
+            (&["M2"][..], true, false, true),
+            (&["M3"][..], false, false, false),
+            (&["M0", "M1"][..], false, false, true),
+        ] {
+            let mut session = selected_session(&classes, mixins);
+            let mut ctx = session.enter();
+            let before = ctx.host().unknown_host_call_count();
+            let hooks = ctx.block_hooks(&ctor, &chain).unwrap();
+            assert_eq!(
+                (hooks.graph, hooks.register),
+                (false, register),
+                "{mixins:?}"
+            );
+            let counted = ctx.host().unknown_host_call_count() - before;
+            assert_eq!(counted, if register { 2 } else { 0 }, "{mixins:?}");
+            assert_eq!(
+                ctx.state_mixins_verified(TURTLE_EGG),
+                verified,
+                "{mixins:?}"
+            );
+            let mixed = ctx.mixed_sources();
+            assert_eq!(!mixed(TURTLE_EGG), kept, "{mixins:?}");
+            assert_eq!(
+                super::super::inherited_eggs(&*ctx.runtime.host, &mixed).is_some(),
+                kept,
+                "{mixins:?}"
+            );
+        }
+    }
+
+    /// Run with DECAF_BLOCK_CACHE_JARS pointing at the 26.3 pack. The three
+    /// real Mixins woven into TurtleEggBlock there leave the definition and the
+    /// default of Naturalist's eggs the game's. Other bytes in a class the
+    /// review read do not.
+    #[test]
+    #[ignore = "requires the 26.3 client jars"]
+    fn real_turtle_egg_mixins_keep_an_egg_definition_and_default() {
+        use std::collections::BTreeMap;
+        use std::io::Read;
+        type Classes = BTreeMap<String, Vec<u8>>;
+        let root = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        let read = |jar: &str, prefixes: &[&str]| {
+            let file = std::fs::File::open(root.join(jar)).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            let mut out = Classes::new();
+            for i in 0..zip.len() {
+                let mut entry = zip.by_index(i).unwrap();
+                let path = entry.name().unwrap().into_owned();
+                if let Some(name) = path.strip_suffix(".class")
+                    && prefixes.iter().any(|prefix| name.starts_with(prefix))
+                {
+                    let mut bytes = Vec::new();
+                    entry.read_to_end(&mut bytes).unwrap();
+                    out.insert(name.to_owned(), bytes);
+                }
+            }
+            out
+        };
+        // (hooks.graph, hooks.register, every Mixin verified, egg fields known)
+        let verdict = |classes: &Classes, package: &str, mixins: &[&str]| {
+            let config = serde_json::json!({
+                "package": package.replace('/', "."), "mixins": mixins,
+            })
+            .to_string();
+            let mut session = session_linking(
+                &classes_jar(classes, &config),
+                StdHost::with_counted_history(),
+            );
+            let mut ctx = session.enter();
+            assert_eq!(
+                ctx.runtime.selected_mixins_targeting(TURTLE_EGG).len(),
+                mixins.len()
+            );
+            let hooks = ctx
+                .block_hooks(&block_ctor(TURTLE_EGG), &chain_of(&[BLOCK_CLASS]))
+                .unwrap();
+            let mixed = ctx.mixed_sources();
+            (
+                hooks.graph,
+                hooks.register,
+                ctx.state_mixins_verified(TURTLE_EGG),
+                super::super::inherited_eggs(&*ctx.runtime.host, &mixed).is_some(),
+            )
+        };
+        let kept = (false, false, true, true);
+
+        let claims = read(
+            "open-parties-and-claims-fabric-26.3-0.34.1.jar",
+            &["xaero/pac/common/"],
+        );
+        assert_eq!(
+            verdict(
+                &claims,
+                "xaero/pac/common/mixin",
+                &["MixinFabricTurtleEggBlock"]
+            ),
+            kept
+        );
+
+        // Axiom's own slf4j is left out: a launch models that package itself.
+        let axiom = read(
+            "Axiom-6.2.0-for-MC26.3.jar",
+            &["com/moulberry/axiom/", "com/github/luben/zstd/"],
+        );
+        let package = "com/moulberry/axiom/mixin/no_physical_trigger";
+        let both = ["MixinCancelFallOn", "MixinCancelStepOn"];
+        assert_eq!(verdict(&axiom, package, &both), kept);
+        for (name, verified) in [
+            (format!("{package}/MixinCancelFallOn"), false),
+            (format!("{package}/MixinCancelStepOn"), false),
+            ("com/moulberry/axiom/AxiomServer".to_owned(), true),
+            ("com/moulberry/axiom/AxiomClient".to_owned(), true),
+            ("com/github/luben/zstd/Zstd".to_owned(), true),
+        ] {
+            let mut changed = axiom.clone();
+            changed.get_mut(&name).unwrap()[5] ^= 1;
+            assert_eq!(
+                verdict(&changed, package, &both),
+                (false, true, verified, true),
+                "{name}"
             );
         }
     }
@@ -5973,6 +6134,7 @@ mod tests {
             bases::DOUBLE_PLANT,
             VEGETATION,
             bases::LANTERN,
+            TURTLE_EGG,
             super::super::ENTITY_BASE,
             "net/minecraft/world/level/block/HorizontalDirectionalBlock",
         ] {

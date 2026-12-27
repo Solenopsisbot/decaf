@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 pub mod command_source;
 pub mod commands;
+pub mod placement;
 pub mod vanilla_commands;
 
 // The vendored Sunrise owner dedicates a fresh VM to one Fabric pack.
@@ -1327,6 +1328,7 @@ fn call_listener(
         .iter()
         .map(|object| jni::objects::JValue::Object(object.as_obj()))
         .collect();
+    let window = bridge::stack_window::open(env, listener.event, object.as_obj());
     let answer = env
         .call_method(object.as_obj(), name, descriptor, &args)
         .map_err(|_| {
@@ -1338,6 +1340,7 @@ fn call_listener(
                 None => error,
             }
         })?;
+    drop(window);
     match answer_of(listener) {
         Some(Answer::Allow) => answer.z().map(Decided::Allow).map_err(|_| {
             count(format!(

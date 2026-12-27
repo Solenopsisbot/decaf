@@ -233,7 +233,8 @@ pub enum FabricJarKind {
     /// prints the archive's path (`Path#toUri`, `Path#getFileSystem`) is counted.
     Unplaced,
     /// `minecraft` on a server launch: the game jar's entry names only (a committed index of the
-    /// 26.3 server jar, in central directory order). As [`Self::Unplaced`], and every member that
+    /// 26.3 server jar, in central directory order). On a client launch, the names of the pinned
+    /// client jar the launcher was given, if any. As [`Self::Unplaced`], and every member that
     /// reads an entry's bytes or size is counted.
     NamesOnly,
     /// `java`: its one root is the `java.home` folder (`ModDiscoverer.createJavaMod`), a

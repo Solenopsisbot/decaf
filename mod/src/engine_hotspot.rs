@@ -803,19 +803,47 @@ fn loaded(
             }
         };
     // The block each registered `BlockItem` places. It reads the items' classes, as the listeners
-    // above were read; those it cannot name are counted before the row's verdict.
-    if let Err(refused) = embed::read_jar(&mut host, |host| jar.link_block_items(host)) {
-        row.unknown_host_calls = host.unknown_host_call_count();
-        row.reason = Some(refused.clone());
-        let mut rows = vec![row];
-        rows.extend(refuse_others(pack, primary, &refused));
-        return Err(rows);
+    // above were read; those it cannot name are counted before the row's verdict. The blocks'
+    // classes are read with them: [`withhold`] counted every block as unbound, and the row
+    // names the Java that leaves out.
+    match embed::read_jar(&mut host, |host| {
+        jar.link_block_items(host);
+        jar.undelivered_block_code(host)
+    }) {
+        Ok(code) => {
+            if !code.is_empty() {
+                log::warn!(
+                    "{LOG}: HotSpot: {} declared block(s) have Java of their own that does not \
+                     run; they behave as their templates (content.java_not_run in the report)",
+                    code.iter().map(|class| class.blocks.len()).sum::<usize>()
+                );
+            }
+            row.block_code_not_run = Some(code);
+        }
+        Err(refused) => {
+            row.unknown_host_calls = host.unknown_host_call_count();
+            row.reason = Some(refused.clone());
+            let mut rows = vec![row];
+            rows.extend(refuse_others(pack, primary, &refused));
+            return Err(rows);
+        }
     }
     row.unknown_host_calls = host.unknown_host_call_count();
     row.verdict = runtime::verdict::verdict(ran, failures.len(), row.unknown_host_calls);
     row.reason =
         (!failures.is_empty()).then(|| format!("entrypoint(s) failed: {}", failures.join("; ")));
     row.game_hooks = tally;
+    row.placement = crate::placement::select(
+        selected.iter().filter_map(|&index| {
+            let (member, (file, bytes)) = (pack.members.get(index)?, files.get(index)?);
+            Some(crate::placement::Member {
+                id: &member.id,
+                file,
+                bytes,
+            })
+        }),
+        host.registrations(),
+    );
     row.start_counting(&host);
     let mut members = Vec::new();
     let mut refused = Vec::new();
@@ -1340,7 +1368,16 @@ fn boundary_within(loaded: &mut LoadedJar, edge: embed::ServerBoundary, budget: 
         .as_ref()
         .is_some_and(|owner| owner.lost.is_none());
     if available {
-        window_kind(loaded, &[], &mut firing, false, budget, Some(edge), None);
+        window_kind(
+            loaded,
+            &[],
+            &mut firing,
+            false,
+            budget,
+            Some(edge),
+            None,
+            None,
+        );
     }
     let mut owner = owner_slot();
     let error = match owner.as_mut() {
@@ -1417,7 +1454,7 @@ fn window(
     collect: bool,
     budget: Duration,
 ) -> Vec<ListenerOutcome> {
-    window_kind(loaded, slots, firing, collect, budget, None, None)
+    window_kind(loaded, slots, firing, collect, budget, None, None, None)
 }
 
 fn window_kind(
@@ -1428,6 +1465,7 @@ fn window_kind(
     budget: Duration,
     boundary: Option<embed::ServerBoundary>,
     command: Option<Box<command_dispatch::CommandJob>>,
+    placement: Option<Box<placement::PlacementJob>>,
 ) -> Vec<ListenerOutcome> {
     let event = firing.event;
     let counted_before = loaded.host.unknown_host_call_count();
@@ -1455,6 +1493,7 @@ fn window_kind(
     let fire = Fire {
         boundary,
         command,
+        placement,
         host: std::mem::take(&mut loaded.host),
         listeners,
         slots: slots.to_vec(),
@@ -1639,6 +1678,7 @@ enum Job {
 /// One dispatch window ([`window`]).
 struct Fire {
     command: Option<Box<command_dispatch::CommandJob>>,
+    placement: Option<Box<placement::PlacementJob>>,
     boundary: Option<embed::ServerBoundary>,
     host: StdHost,
     listeners: Arc<[GameListener]>,
@@ -2185,6 +2225,7 @@ fn dispatch(
                     (
                         fire.boundary,
                         fire.command,
+                        fire.placement,
                         fire.listeners,
                         fire.slots,
                         fire.firing,
@@ -2204,6 +2245,7 @@ fn dispatch(
             Ok(Some((
                 boundary,
                 command,
+                placement,
                 listeners,
                 slots,
                 mut firing,
@@ -2226,6 +2268,9 @@ fn dispatch(
                         command_tree.as_ref(),
                         Arc::clone(&firing.facade),
                     );
+                    Vec::new()
+                } else if let Some(job) = placement {
+                    job.execute(env, Arc::clone(&firing.facade));
                     Vec::new()
                 } else if let Some(edge) = boundary {
                     if matches!(
@@ -2712,6 +2757,7 @@ fn usage_kind(kind: &ArgumentKind) -> Option<String> {
 
 mod command_dispatch;
 pub(crate) use command_dispatch::run_command;
+pub(crate) mod placement;
 
 /// Wait for the shutdown request, answering nothing else. `None` when the job channel closed.
 fn wait_for_shutdown(inbox: &Receiver<Job>) -> Option<Sender<Result<(), String>>> {
@@ -2760,6 +2806,7 @@ pub(crate) fn trace_stop_hook() {
 #[cfg(test)]
 mod tests {
     mod lifecycle;
+    mod placement;
     use super::*;
 
     use crate::runtime::brigadier::TreeNode;

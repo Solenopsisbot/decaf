@@ -12,6 +12,7 @@
 //! | `fabricloader` | the loader jar on the class path | [`FabricJarKind::Unplaced`] over the pinned jar's own bytes |
 //! | `mixinextras` | `<gameDir>/.fabric/processedMods/mixinextras-0.5.5-<hash>.jar`, `copyToDir`'s copy | [`FabricJarKind::Placed`] over Fabric's own copy, under that name |
 //! | `minecraft` (server) | `versions/26.3/server-26.3.jar`, the bundler's extracted game jar | [`FabricJarKind::NamesOnly`] over a zip of its entry names |
+//! | `minecraft` (client) | the client jar | [`FabricJarKind::NamesOnly`], only with `--fabric-client-version-jar` |
 //! | `java` | `Paths.get(java.home)`, a folder | [`FabricJarKind::JavaHome`]: `findPath` of an absent name |
 //!
 //! Moog's Structure Lib calls `findPath` on every container of `getAllMods()`, and Balm (Crafting
@@ -34,10 +35,16 @@
 //! (`Facts::pinned_fabric_surface`) is the one `facts/26.3-fabric-sources.json` records as
 //! generated from that server jar; any other surface has no proven game jar. [`builtin_roots`]
 //! attaches the names root only when that hash is the index's. Otherwise `minecraft` has no root,
-//! so every root member on it is counted (`StdHost::exact_root` answers nothing), as on a client
-//! launch. `Plan::open` then withdraws the root again unless the bridge's stronger proof of the
+//! so every root member on it is counted (`StdHost::exact_root` answers nothing).
+//! `Plan::open` then withdraws the root again unless the bridge's stronger proof of the
 //! pinned server (route table and shim bytes, `pinnedServerShims`) also holds. Neither step
 //! guesses: a launch on any other game jar is never told 26.3's names.
+//!
+//! **A client launch** has another game jar, and the committed index never answers for it. The
+//! launcher can name that jar (`--fabric-client-version-jar`), which `ClientVersion::read` accepts
+//! only when its bytes are the pinned 26.3 client's (the `client.jar` row of the same facts). Its
+//! entry names, read from that verified file, make the same kind of names zip. `Plan::open` keeps
+//! the root only on the pinned Fabric surface. Without that input the root stays counted.
 //!
 //! **Where a jar lies.** The presented install places a mod jar (`/horizon/game/mods/<file>`) and a
 //! nested copy (`/horizon/game/.fabric/processedMods/<name>`); it does not place the loader jar or
@@ -88,6 +95,7 @@ const REAL_JAR_WALK: &str =
 /// uncounted answer prints them (`JarRoots.permits`); they only give the zip file system a path.
 const UNPLACED_LOADER: &str = "/horizon/unplaced/fabric-loader-0.20.1.jar";
 const UNPLACED_GAME: &str = "/horizon/unplaced/server-26.3.jar";
+const UNPLACED_CLIENT_GAME: &str = "/horizon/unplaced/26.3.jar";
 
 /// `FabricLoaderImpl.setup`'s `processedMods` folder in the presented install (as
 /// `loader::fabric`'s own constant).
@@ -98,7 +106,7 @@ const PROCESSED_MODS: &str = "/horizon/game/.fabric/processedMods";
 pub(super) struct BuiltinRoots {
     /// `fabricloader`'s and `mixinextras`' jars, which go on their exact mods ([`Self::attach`]).
     on_exact: Vec<(&'static str, FabricExactJar)>,
-    /// `java`'s and, on a server launch, `minecraft`'s
+    /// `java`'s and, where the game jar is proven, `minecraft`'s
     /// (`StdHost::set_fabric_builtin_roots`).
     pub(super) others: BTreeMap<String, FabricExactJar>,
 }
@@ -126,7 +134,8 @@ impl BuiltinRoots {
 /// The built-in roots of a launch whose selection left `loader_jar` (the resolver's verified
 /// private copy of the pinned loader) and `mixinextras` (Fabric's own `copyToDir` copy) in its
 /// folder, which is dropped after resolve: both move into `dir`, the launch's archive folder.
-/// `client` launches have another game jar, so their `minecraft` root stays counted. A server
+/// A `client` launch has another game jar: its `minecraft` gets a names root only from
+/// `client_names`, the verified client jar's own (`ClientVersion::names`). A server
 /// launch gets the names root only when `game_jar` ([`server_game_jar`] of its facts) is the jar
 /// the index was taken from ([`INDEX_GAME_JAR_SHA256`]); for any other game jar, or an unknown
 /// one, `minecraft` has no root and every root member on it is counted.
@@ -136,6 +145,7 @@ pub(super) fn builtin_roots(
     dir: &Path,
     client: bool,
     game_jar: Option<&str>,
+    client_names: Option<&str>,
 ) -> Result<BuiltinRoots, Refusal> {
     let refuse = |e: String| Refusal::at("resolve", format!("built-in container roots: {e}"));
     let mut roots = BuiltinRoots::default();
@@ -175,14 +185,19 @@ pub(super) fn builtin_roots(
             kind: FabricJarKind::JavaHome,
         },
     );
-    if !client && game_jar == Some(INDEX_GAME_JAR_SHA256) {
+    let game = if client {
+        client_names.map(|names| (names, UNPLACED_CLIENT_GAME))
+    } else {
+        (game_jar == Some(INDEX_GAME_JAR_SHA256)).then_some((SERVER_26_3_ENTRIES, UNPLACED_GAME))
+    };
+    if let Some((names, shown)) = game {
         let file = dir.join("builtin-minecraft-26.3-names.zip");
-        write_names_zip(&file).map_err(refuse)?;
+        write_names_zip(&file, entries(names)).map_err(refuse)?;
         roots.others.insert(
             "minecraft".to_owned(),
             FabricExactJar {
                 file: text(&file).map_err(refuse)?,
-                shown: UNPLACED_GAME.to_owned(),
+                shown: shown.to_owned(),
                 kind: FabricJarKind::NamesOnly,
             },
         );
@@ -190,21 +205,20 @@ pub(super) fn builtin_roots(
     Ok(roots)
 }
 
-/// The committed entry names, header lines (`#`) left out. No entry of the jar starts with `#`.
-fn server_entries() -> impl Iterator<Item = &'static str> {
-    SERVER_26_3_ENTRIES
-        .lines()
+/// The entry names in `text`, header lines (`#`) left out. No entry of either jar starts with `#`.
+fn entries(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
         .filter(|line| !line.starts_with('#') && !line.is_empty())
 }
 
-/// A zip at `file` holding exactly the 26.3 server game jar's entries by name, in its order, each
-/// empty: a directory entry (name ending in `/`) as a directory, every other as a stored file.
-fn write_names_zip(file: &Path) -> Result<(), String> {
+/// A zip at `file` holding exactly the entries `names`, in that order, each empty: a directory
+/// entry (name ending in `/`) as a directory, every other as a stored file.
+fn write_names_zip<'a>(file: &Path, names: impl Iterator<Item = &'a str>) -> Result<(), String> {
     use zip::write::SimpleFileOptions;
     let out = fs::File::create_new(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(out));
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    for name in server_entries() {
+    for name in names {
         if name.ends_with('/') {
             zip.add_directory(name, options)
         } else {
@@ -243,7 +257,7 @@ mod tests {
     /// `com` and `META-INF`'s files), and `data/minecraft/` among the directory entries.
     #[test]
     fn the_committed_index_is_the_whole_name_list() {
-        let names: Vec<&str> = server_entries().collect();
+        let names: Vec<&str> = entries(SERVER_26_3_ENTRIES).collect();
         assert_eq!(names.len(), 18557);
         let unique: std::collections::BTreeSet<&str> = names.iter().copied().collect();
         assert_eq!(unique.len(), names.len(), "a name is repeated");
@@ -267,7 +281,7 @@ mod tests {
     fn the_names_zip_walks_as_the_real_game_jar() {
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("names.zip");
-        write_names_zip(&zip).unwrap();
+        write_names_zip(&zip, entries(SERVER_26_3_ENTRIES)).unwrap();
         let java = std::env::var_os("DECAF_JAVA_HOME")
             .or_else(|| std::env::var_os("JAVA_HOME"))
             .map(|home| Path::new(&home).join("bin").join("java"))
@@ -288,7 +302,8 @@ mod tests {
     }
 
     /// The four built-ins: the loader jar and Fabric's MixinExtras copy move into the archive
-    /// folder, `java` is the `java.home` kind, and only a server launch has a `minecraft` root.
+    /// folder, `java` is the `java.home` kind, and only a server launch has a `minecraft` root
+    /// without the client jar.
     #[test]
     fn builtin_roots_by_side() {
         let selection = tempfile::tempdir().unwrap();
@@ -310,6 +325,7 @@ mod tests {
                 &out,
                 client,
                 Some(INDEX_GAME_JAR_SHA256),
+                None,
             )
             .unwrap();
             let fabric_loader = &roots.on_exact[0];
@@ -390,7 +406,7 @@ mod tests {
         {
             let out = archives.path().join(i.to_string());
             fs::create_dir(&out).unwrap();
-            let roots = builtin_roots(None, None, &out, false, game_jar).unwrap();
+            let roots = builtin_roots(None, None, &out, false, game_jar, None).unwrap();
             assert_eq!(
                 roots.others.contains_key("minecraft"),
                 attached,
@@ -406,7 +422,37 @@ mod tests {
         // A client launch never gets it, even naming the indexed jar.
         let out = archives.path().join("client");
         fs::create_dir(&out).unwrap();
-        let roots = builtin_roots(None, None, &out, true, Some(INDEX_GAME_JAR_SHA256)).unwrap();
+        let game_jar = Some(INDEX_GAME_JAR_SHA256);
+        let roots = builtin_roots(None, None, &out, true, game_jar, None).unwrap();
         assert!(!roots.others.contains_key("minecraft"));
+    }
+
+    /// A client's names root holds the verified client jar's names, in order, and nothing of the
+    /// server index. A server launch ignores those names.
+    #[test]
+    fn a_client_names_root_comes_from_the_client_jar() {
+        let names = "version.json\nassets/\nassets/.mcassetsroot\n";
+        let archives = tempfile::tempdir().unwrap();
+        for client in [true, false] {
+            let out = archives.path().join(client.to_string());
+            fs::create_dir(&out).unwrap();
+            let roots = builtin_roots(None, None, &out, client, None, Some(names)).unwrap();
+            let Some(jar) = roots.others.get("minecraft") else {
+                assert!(!client);
+                continue;
+            };
+            assert!(client);
+            assert_eq!(jar.kind, FabricJarKind::NamesOnly);
+            assert_eq!(jar.shown, UNPLACED_CLIENT_GAME);
+            let mut zip = zip::ZipArchive::new(fs::File::open(&jar.file).unwrap()).unwrap();
+            let mut found = String::new();
+            for i in 0..zip.len() {
+                let entry = zip.by_index(i).unwrap();
+                assert_eq!(entry.size(), 0);
+                found.push_str(&entry.name().unwrap());
+                found.push('\n');
+            }
+            assert_eq!(found, names);
+        }
     }
 }

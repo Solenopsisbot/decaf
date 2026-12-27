@@ -129,6 +129,9 @@ import java.util.stream.IntStream;
  *       {@code MobEffectInstance.CODEC} wraps cached {@code MobEffect.CODEC} (sharing the session
  *       {@code Registry$$Lambda} class), {@code MapCodec.recursive("MobEffectInstance.Details", ...)},
  *       and {@code MobEffectInstance$$Lambda} BiFunction singleton.</li>
+ *   <li>{@code FluidVariant.CODEC} (Fabric Transfer API): static once per session; prints
+ *       {@code VariantCodecs$$Lambda} (BiFunction singleton), its own {@code Registry$$Lambda}
+ *       instance x2 and the session's {@code DataComponentPatch$$Lambda}.</li>
  * </ul>
  *
  * <p>Two additional models derive from pinned Fabric shim signatures. The bridge
@@ -319,10 +322,13 @@ public final class DfuCodecs {
         Object tagCodec;
         Object jsonCodec;
         long tagEpoch;
+        Object unitCodec;
+        long unitEpoch;
         Object identifierCodec;
         Object soundNameCodec;
         Object structureSetNameCodec;
         Object globalPosCodec;
+        Object fluidVariantCodec;
         Object vectorCodec;
         Object uuidNameCodec;
         Object itemNameCodec;
@@ -466,6 +472,28 @@ public final class DfuCodecs {
             state.tagCodec = receiver;
             state.tagEpoch = epoch;
         }
+    }
+
+    // Unit.CODEC gets no registration default. Its one use is Codec.orElse(value).
+    private static void admitUnitCodec(Object receiver, long epoch) {
+        if (Driver.loader == null || !(receiver instanceof Placeholder)) return;
+        SessionState state = session();
+        synchronized (state.countedCodecFields) {
+            state.unitCodec = receiver;
+            state.unitEpoch = epoch;
+        }
+    }
+
+    static boolean admittedUnitCodec(Object receiver) {
+        SessionSlot slot = activeSession;
+        if (receiver == null || slot == null || slot.loader() != Driver.loader) return false;
+        var state = slot.state();
+        long epoch;
+        synchronized (state.countedCodecFields) {
+            if (state.unitCodec != receiver) return false;
+            epoch = state.unitEpoch;
+        }
+        return epoch == Carriers.factsEpoch();
     }
 
     // The two producers remain opaque. Their identities are useful only
@@ -723,6 +751,9 @@ public final class DfuCodecs {
                         && Carriers.pinnedClass(type, "3ce055c0ef6e673f223e2dd320e4c8cf722a306e1f129c3e8f801db0b1d62594")
                         && recordPairAvailable(parent) && isAvailable(BLOCK_POS, "CODEC")
                         && isAvailable(IDENTIFIER, "CODEC");
+            }
+            if (FLUID_VARIANT.equals(owner) && "CODEC".equals(name)) {
+                return isFluidVariantCodecAvailable(codecCls, parent);
             }
             if ("net/minecraft/core/BlockPos".equals(owner) && "CODEC".equals(name)) {
                 if (Driver.loader == null) return false;
@@ -1096,6 +1127,10 @@ public final class DfuCodecs {
             if (GLOBAL_POS.equals(owner) && ("CODEC".equals(name) || "MAP_CODEC".equals(name))) {
                 if (!isAvailable(owner, name)) return null;
                 return globalPosCodec(codecCls, dataResultCls, "MAP_CODEC".equals(name));
+            }
+            if (FLUID_VARIANT.equals(owner) && "CODEC".equals(name)) {
+                if (!isAvailable(owner, name)) return null;
+                return fluidVariantCodec(codecCls, dataResultCls, parent);
             }
             if ("net/minecraft/core/BlockPos".equals(owner) && "CODEC".equals(name)) {
                 return buildBlockPosCodec(codecCls, dataResultCls);
@@ -4692,13 +4727,20 @@ public final class DfuCodecs {
             Function<Object, Object> encode = raw -> {
                 throw Bridge.countAndRefuse(ITEM_STACK_TEMPLATE, "CODEC", desc, "com/mojang/serialization/Encoder#encode");
             };
-            Object key = invokeUnwrapped(codec.getMethod("flatXmap", Function.class, Function.class),
-                    codec.getField("STRING").get(null), decode, encode);
-            Object raw = invokeUnwrapped(codec.getMethod("dispatchedMap", codec, Function.class),
-                    null, key, getOrBuildDataComponentPatchFunction());
-            state.patchNameCodec = invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class), raw, decode, encode);
+            state.patchNameCodec = componentPatchCodec(codec, decode, encode);
             return state.patchNameCodec;
         }
+    }
+
+    // 26.3 DataComponentPatch.<clinit> bci 13..39. The only identity in its name is the
+    // session's value function, so each owner can refuse conversions as its own member.
+    private static Object componentPatchCodec(Class<?> codec, Function<Object, Object> decode,
+            Function<Object, Object> encode) throws Throwable {
+        Object key = invokeUnwrapped(codec.getMethod("flatXmap", Function.class, Function.class),
+                codec.getField("STRING").get(null), decode, encode);
+        Object raw = invokeUnwrapped(codec.getMethod("dispatchedMap", codec, Function.class),
+                null, key, getOrBuildDataComponentPatchFunction());
+        return invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class), raw, decode, encode);
     }
 
     // Only .toString is exposed. In 10.0.21 dispatchMap wraps both
@@ -4906,6 +4948,58 @@ public final class DfuCodecs {
             }
             Object wrapper = state.globalPosCodec;
             return map ? invokeUnwrapped(wrapper.getClass().getMethod("codec"), wrapper) : wrapper;
+        }
+    }
+
+    private static final String FLUID_VARIANT = "net/fabricmc/fabric/api/transfer/v1/fluid/FluidVariant";
+    private static final String VARIANT_CODECS = "net/fabricmc/fabric/impl/transfer/VariantCodecs";
+
+    private static boolean isFluidVariantCodecAvailable(Class<?> codec, ClassLoader parent) throws Throwable {
+        if (!isRegistryByNameLazyAvailable(codec, parent) || !isAvailable(IDENTIFIER, "CODEC")) return false;
+        Class<?> variant = Driver.classFor(FLUID_VARIANT);
+        Class<?> codecs = Driver.classFor(VARIANT_CODECS);
+        Class<?> patch = Driver.classFor(DATA_COMPONENT_PATCH);
+        codec.getMethod("fieldOf", String.class);
+        codec.getMethod("optionalFieldOf", String.class, Object.class);
+        codec.getMethod("flatXmap", Function.class, Function.class);
+        codec.getMethod("dispatchedMap", codec, Function.class);
+        codec.getMethod("xmap", Function.class, Function.class);
+        return Carriers.isShim(variant) && Carriers.isShim(codecs) && Carriers.isShim(patch)
+                && Carriers.pinnedClass(variant, "78f035b74a863281f3e6803f7330ef01afdd8fb9fa177ce7622aac508e848ddb")
+                && Carriers.pinnedClass(codecs, "3c6ab51804c6f387cf72608ef3b3af763c0700da3a41f807f6491fa965260a55")
+                && Carriers.pinnedClass(patch, "2888b8f4473bf6de63d59d8381531568f86beb9a20df12c1f764497b479225ff")
+                && recordPairAvailable(parent);
+    }
+
+    // Fabric Transfer API 8.0.29: FluidVariant.<clinit> bci 0..3 copies VariantCodecs.FLUID_CODEC,
+    // which VariantCodecs.<clinit> 57..65 stores once. It is a record of
+    // FLUID.holderByNameCodec() as "fluid" and DataComponentPatch.CODEC as "components",
+    // which may be absent. DFU itself reports an absent fluid. Every registry lookup, patch
+    // conversion and getter is counted. The fluid is required and its lookup refuses, so no
+    // decode gets as far as the constructor or uses the default value.
+    private static Object fluidVariantCodec(Class<?> codec, Class<?> result, ClassLoader parent) throws Throwable {
+        SessionState state = session();
+        synchronized (state) {
+            if (state.fluidVariantCodec == null) {
+                String desc = "Lcom/mojang/serialization/Codec;";
+                Function<Object, Object> decode = raw -> {
+                    throw Bridge.countAndRefuse(FLUID_VARIANT, "CODEC", desc, "com/mojang/serialization/Decoder#decode");
+                };
+                Function<Object, Object> encode = raw -> {
+                    throw Bridge.countAndRefuse(FLUID_VARIANT, "CODEC", desc, "com/mojang/serialization/Encoder#encode");
+                };
+                Object holders = buildRegistryByNameLazyCodec(codec, result, parent, FLUID_VARIANT, "CODEC", desc);
+                if (holders == null) return null;
+                Object fluid = invokeUnwrapped(codec.getMethod("fieldOf", String.class), holders, "fluid");
+                Object components = invokeUnwrapped(codec.getMethod("optionalFieldOf", String.class, Object.class),
+                        componentPatchCodec(codec, decode, encode), "components", new Object());
+                // UnitDecoder prints this function, so its hidden class belongs to VariantCodecs.
+                Object create = defineRefusingUnitLambda(VARIANT_CODECS, BIFN_DESC, "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        FLUID_VARIANT, "CODEC", desc, "com/mojang/serialization/Decoder#decode").invoke();
+                state.fluidVariantCodec = recordPair(fluid, encode, components, encode, create);
+            }
+            return state.fluidVariantCodec;
         }
     }
 
