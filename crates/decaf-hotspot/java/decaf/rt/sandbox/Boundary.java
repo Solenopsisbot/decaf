@@ -1556,7 +1556,7 @@ public final class Boundary {
                         yield NettyTemp.answer(name, desc);
                     }
                     if (isStatic && args.length == 0 && owner.equals(NettyTemp.PLATFORM)
-                            && NettyTemp.clientWindows(lookup.lookupClass().getClassLoader(), name, desc)) {
+                            && NettyTemp.clientPlatform(lookup.lookupClass().getClassLoader(), name, desc)) {
                         yield NettyTemp.answerClient(name, desc);
                     }
                     // A store into a stand-in stream makes only that file unknown.

@@ -207,10 +207,11 @@ fn host_index(state: &mut bridge::State, classes: &[String]) -> serde_json::Valu
 
 /// The declared launch's checks before and after opening: the temporary directory's identity
 /// (`NettyTemp.verify`) and every input `recorded` right after the JVM was created
-/// (`declared_launch.rs`), unchanged.
+/// (`declared_launch.rs`), unchanged. A `client` compares its own snapshot and declares no heap.
 fn verify_tmpdir(
     env: &mut jni::JNIEnv,
     recorded: Option<&serde_json::Value>,
+    client: bool,
 ) -> Result<(), String> {
     let valid = env
         .call_static_method("decaf/rt/sandbox/NettyTemp", "verify", "()Z", &[])
@@ -219,8 +220,11 @@ fn verify_tmpdir(
     if !valid {
         return Err("refused: --fabric-tmpdir launch inputs or directory identity differ".into());
     }
-    if recorded != Some(&crate::declared_launch::snapshot(env)?) {
+    if recorded != Some(&crate::declared_launch::snapshot(env, client)?) {
         return Err("refused: declared launch (--fabric-tmpdir /tmp) inputs changed".into());
+    }
+    if client {
+        return Ok(());
     }
     // M1: from here `Runtime.maxMemory()` answers a mod with the recorded value.
     let heap: i64 = recorded
@@ -286,8 +290,12 @@ pub(crate) fn run<'vm>(
         // Loader selects anything and recorded for the report and the cache key.
         if args.fabric_config.declared_tmpdir {
             let inputs = crate::attached(vm, |env| {
-                let inputs = crate::declared_launch::snapshot(env)?;
+                let client = args.fabric_config.production_client;
+                let inputs = crate::declared_launch::snapshot(env, client)?;
                 crate::declared_launch::check(&inputs, crate::declared_launch::options())?;
+                if client {
+                    crate::declared_launch::check_client(&inputs)?;
+                }
                 Ok(inputs)
             })?;
             let _ = args.fabric_config.launch.set(inputs);
@@ -470,8 +478,19 @@ pub(crate) fn run<'vm>(
                 bridge::try_with(|s| (s.context_refusal_count(dispatch), file_epoch(s))).ok()
             };
             // H7: opening also records a failed Mixin selection as a bootstrap failure.
+            let client = args.fabric_config.production_client;
             if args.fabric_config.declared_tmpdir {
-                verify_tmpdir(env, args.fabric_config.launch.get())?;
+                verify_tmpdir(env, args.fabric_config.launch.get(), client)?;
+            }
+            if client {
+                // The embedded client never calls this, so it keeps its own Netty counts.
+                env.call_static_method(
+                    "decaf/rt/sandbox/NettyTemp",
+                    "standaloneClient",
+                    "()V",
+                    &[],
+                )
+                .map_err(|_| crate::java_error(env))?;
             }
             if args.fabric_config.epoch_ladder {
                 horizon_native_java::epoch_ladder::continue_at("open");
@@ -483,7 +502,7 @@ pub(crate) fn run<'vm>(
             }
             let opened = plan.open(env, &jfacts).and_then(|()| {
                 if args.fabric_config.declared_tmpdir {
-                    verify_tmpdir(env, args.fabric_config.launch.get())?;
+                    verify_tmpdir(env, args.fabric_config.launch.get(), client)?;
                 }
                 // w1220 P5 review (P1-3, P2-1): what the selected game-target Mixins hook, for
                 // the host's answers and registration verdicts. `?` (not computed, or unknown)

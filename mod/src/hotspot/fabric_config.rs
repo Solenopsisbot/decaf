@@ -71,7 +71,7 @@ pub(crate) struct FabricConfig {
     pub load_late: Option<String>,
     pub use_server_arguments: bool,
     /// The declared launch (`declared_launch.rs`): the default for an eligible configured
-    /// launch, or asked for with `--fabric-tmpdir /tmp`.
+    /// server launch, or asked for with `--fabric-tmpdir /tmp`, which a client always needs.
     pub declared_tmpdir: bool,
     /// `--fabric-undeclared`: run a configured launch undeclared.
     pub undeclared: bool,
@@ -284,8 +284,9 @@ impl FabricConfig {
             let digest = format!("{:x}", Sha256::digest(manifest.to_string()));
             // The prefix makes the Fabric loader compute the Mixin-changed member set
             // (`gameFileChanges`). w1220 P5 review: the declared launch needs it too, for the
-            // host's Mixin-hook rule (horizon-native-java `game_mixin_hooks.rs`).
-            if self.game_effects.is_some() || self.declared_tmpdir {
+            // host's Mixin-hook rule (horizon-native-java `game_mixin_hooks.rs`). A declared
+            // client does not get it: its hook set stays unknown, which hooks every member.
+            if self.game_effects.is_some() || (self.declared_tmpdir && !self.production_client) {
                 format!("game-file-effects-v2:{digest}")
             } else {
                 digest

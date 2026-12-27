@@ -160,8 +160,9 @@ env -u TMPDIR unshare -rn "$BIN" run --kind fabric \
 ```
 
 A launch is eligible on Linux, for `run --kind fabric` with the standalone server arguments, with a
-real JVM (no `DECAF_RESOLVE_ONLY`) and `TMPDIR` unset (an empty value counts as set). Clients, stage
-probes, `ticks`, `--facts-json` and embedded launches are never declared. An eligible launch:
+real JVM (no `DECAF_RESOLVE_ONLY`) and `TMPDIR` unset (an empty value counts as set). Stage
+probes, `ticks`, `--facts-json` and embedded launches are never declared, and a client only
+[when asked](#declaring-a-client-experiment). An eligible launch:
 
 - starts HotSpot with `-Djava.io.tmpdir=/tmp` first among its options, and with
   `-XX:ActiveProcessorCount=<n>` unless the options name one already, `n` being the processors
@@ -211,8 +212,8 @@ declaration cannot carry (a counted omission) no longer marks the root by itself
 root, by slot (`open`, the entrypoint index as in `entrypoint_results`, `end`), the first transition,
 and per-slot member counts. It changes no answer and no cache key.
 
-`run --kind fabric-client` takes the flag too. It declares nothing about the launch, so
-`fabric_declared_launch` stays absent, and it needs none of the server's flags. Its ladder has one
+`run --kind fabric-client` takes the flag too. The ladder declares nothing about the launch, so
+`fabric_declared_launch` stays absent without `--fabric-tmpdir`, and it needs none of the server's flags. Its ladder has one
 more field, `causes`: every distinct reason the files are unknown, including those an earlier mark
 hides. To keep the root known, every row with `discarded: false` and a `source` other than
 `path_mark` has to go.
@@ -241,6 +242,35 @@ of the call's operands). `touched` lists every class the factory runs that a Mix
 an uncertain selection reaches, in check order. One after `owner` was not reached by this call and
 would need a proof of its own. `mixins` is null when the host cannot vouch for the class's full
 list (`crates/decaf-hotspot/src/bridge/entity_refusals.rs`).
+
+### Declaring a client (experiment)
+
+`run --kind fabric-client` is never declared by default. `--fabric-tmpdir /tmp` declares it when a
+client profile (`--fabric-production-client` or `--fabric-play-client`) is given too, on Linux, with
+a real JVM and `TMPDIR` unset. Anything else is an error before the JVM starts.
+
+```bash
+env -u TMPDIR -u JDK_JAVA_OPTIONS unshare -rn "$BIN" run --kind fabric-client \
+  --fabric-production-client --fabric-tmpdir /tmp \
+  --facts "$FACTS" --cp "$CP" --report-file client.json "${JARS[@]}"
+```
+
+The reference is a real Fabric client on this JVM with exactly the recorded options and environment.
+It is not the vanilla launcher's command line, which sets its own heap and collector options. The
+launch pins, records, keys and rechecks what a declared server does, and also:
+
+- records `sun.misc.unsafe.memory.access`, `io.netty.noUnsafe`, `io.netty.tryUnsafe` and
+  `org.jboss.netty.tryUnsafe`, which choose the class of Netty's queue. Any value is accepted,
+  because the real member follows it. A plugin's write of the last one reaches the
+  JVM's own table, so during selection it stops the launch. Writes of the others are counted, never
+  reach that table, and end the exact answers;
+- refuses when `JDK_JAVA_OPTIONS` is set, even to nothing: the `java` command reads it, and the JVM
+  Decaf creates does not.
+
+Only the [three Netty members](sandbox.md#runtime-memory-and-background-threads-c2me-fabric) gain
+exact answers. `Runtime.maxMemory()` stays counted, and the set of game members the selected Mixins
+hook stays unknown, so every hooked-answer rule still applies. A failed check stops the launch. It
+never continues undeclared.
 
 ## Game method file effects
 

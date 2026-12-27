@@ -46,6 +46,12 @@ final class DeclaredLaunch {
         "user.dir", "user.home",
     };
 
+    /** What a declared client records too: the properties that choose Netty's queue class. */
+    private static final String[] NETTY_PROPERTIES = {
+        "sun.misc.unsafe.memory.access", "io.netty.noUnsafe", "io.netty.tryUnsafe",
+        "org.jboss.netty.tryUnsafe",
+    };
+
     /** The environment variables a declared launch records (each absent on a declared launch). */
     private static final String[] ENVIRONMENT = {
         "TMPDIR", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS",
@@ -73,6 +79,18 @@ final class DeclaredLaunch {
         out[i++] = Long.toString(runtime.maxMemory());
         out[i++] = "runtime:availableProcessors";
         out[i++] = Integer.toString(runtime.availableProcessors());
+        return out;
+    }
+
+    /** {@link #snapshot()} followed by {@link #NETTY_PROPERTIES}, for an explicitly declared client. */
+    private static String[] clientSnapshot() {
+        String[] common = snapshot();
+        String[] out = java.util.Arrays.copyOf(common, common.length + 2 * NETTY_PROPERTIES.length);
+        int i = common.length;
+        for (String name : NETTY_PROPERTIES) {
+            out[i++] = "property:" + name;
+            out[i++] = System.getProperty(name);
+        }
         return out;
     }
 }

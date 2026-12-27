@@ -3296,6 +3296,82 @@ public final class EarlyBlockBuilder implements ModInitializer {
     );
 }
 
+/// `new BlockEntityType(factory, Set.of(...))` under Fabric API's own `BlockEntityType` Mixins:
+/// one retained count and a registered product in main, a refusal in the later stage.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn direct_block_entity_type_registers_during_main_on_both_sides() {
+    const INIT: &str = "net/minecraft/world/level/block/entity/BlockEntityType#<init>(Lnet/minecraft/world/level/block/entity/BlockEntityType$BlockEntitySupplier;Ljava/util/Set;)V";
+    let i = inputs();
+    for (kind, late) in [("fabric", "server"), ("fabric-client", "client")] {
+        let w = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "plainblock",
+            None,
+            Some((
+                "fx/PlainBlock.java",
+                r#"package fx;
+import java.util.Set;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntityType;
+
+public final class PlainBlock {
+    private static BlockEntityType<BlockEntity> create() {
+        return new BlockEntityType<BlockEntity>((pos, state) -> null, Set.of(Blocks.COMPOSTER));
+    }
+    public static void early() {
+        var type = create();
+        var id = Identifier.fromNamespaceAndPath("plainblock", "type");
+        if (Registry.register(BuiltInRegistries.BLOCK_ENTITY_TYPE, id, type) != type)
+            throw new AssertionError("registration identity");
+    }
+    public static void late() { create(); }
+}
+"#,
+            )),
+            json!({"main":["fx.PlainBlock::early"], (late):["fx.PlainBlock::late"]}),
+        );
+        let r = client_stage_report(&i, w.path(), &[&jar], None, kind);
+        let rows: Vec<_> = r["entrypoint_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row["class"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("fx.PlainBlock"))
+            })
+            .map(|row| {
+                (
+                    row["stage"].as_str().unwrap(),
+                    row["returned"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, [("main", true), (late, false)], "{}", r["failed"]);
+        assert!(
+            r["registrations"].as_array().unwrap().iter().any(|row| {
+                row["registry"] == "minecraft:block_entity_type" && row["id"] == "plainblock:type"
+            }),
+            "{kind}: {}",
+            r["registrations"]
+        );
+        let init = r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[0] == INIT)
+            .and_then(|row| row[1].as_u64());
+        assert_eq!(init, Some(2), "{kind}");
+    }
+}
+
 fn conflict_jar(
     inputs: &Inputs,
     root: &Path,

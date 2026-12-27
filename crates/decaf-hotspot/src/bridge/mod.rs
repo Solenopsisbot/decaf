@@ -179,6 +179,11 @@ pub struct State {
     /// None without pinned registry sync. Some(true) only while inside
     /// a server-side Fabric main initializer.
     registry_initialization: Option<bool>,
+    /// The pinned registry sync archive delays the registry freeze on this launch. Unlike
+    /// `registry_initialization`, this also covers a client.
+    delayed_freeze: bool,
+    /// Inside a Fabric main initializer that runs before that freeze.
+    before_freeze: bool,
     root_walk: root_stream::Walk,
     /// `SharedConstants.CHECK_DATA_FIXER_SCHEMA`, the one game field a mod may store.
     schema_flag: schema_flag::SchemaFlag,
@@ -2404,6 +2409,8 @@ impl State {
             loader_exact,
             empty_server_arguments: false,
             registry_initialization: None,
+            delayed_freeze: false,
+            before_freeze: false,
             root_walk: root_stream::Walk::Unknown,
             schema_flag: Default::default(),
             server_class: None,
@@ -2804,12 +2811,21 @@ impl State {
 
     pub(crate) fn install_registry_sync(&mut self, selected: bool) {
         self.registry_initialization = selected.then_some(false);
+        self.install_delayed_freeze(selected);
+    }
+
+    /// Only that built-in registries still accept intrusive holders during main. The other
+    /// registry models need `install_registry_sync`.
+    pub(crate) fn install_delayed_freeze(&mut self, selected: bool) {
+        self.delayed_freeze = selected;
+        self.before_freeze = false;
     }
 
     pub(crate) fn set_registry_initialization(&mut self, active: bool) {
         if let Some(open) = &mut self.registry_initialization {
             *open = active;
         }
+        self.before_freeze = active && self.delayed_freeze;
     }
 
     /// The real registerSimple installs a non-defaulted MappedRegistry

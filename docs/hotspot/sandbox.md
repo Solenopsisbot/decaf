@@ -1882,7 +1882,7 @@ Every allow-listed path above is paired with negative tests proving that:
 
 ## Runtime memory and background threads (`c2me-fabric`)
 
-- **`Runtime#maxMemory()J` on a declared launch (exact, M1):** the [declared launch](fabric.md#declaring-the-server-temporary-directory) records the heap limit with the JVM build and options, and its reference is real Fabric in a JVM with those same options, so the JVM's own answer is that launch's. `DeclaredLaunch.heap` answers it while it still equals the recorded value. On every other launch (clients, embedded, `--fabric-undeclared`) it counts, for the reason below.
+- **`Runtime#maxMemory()J` on a declared launch (exact, M1):** the [declared launch](fabric.md#declaring-the-server-temporary-directory) records the heap limit with the JVM build and options, and its reference is real Fabric in a JVM with those same options, so the JVM's own answer is that launch's. `DeclaredLaunch.heap` answers it while it still equals the recorded value. On every other launch (clients, declared ones included, embedded, `--fabric-undeclared`) it counts, for the reason below.
 - **`Runtime#maxMemory()J` elsewhere, `freeMemory()J`, `totalMemory()J`, and JVM management beans (all counted/refused):** under the stock-launch model, `-Xmx` / heap sizing is a launch choice rather than a machine-fixed constant — Decaf's own embedded heap (512 MiB lowmem, 640 MiB board, 768 MiB throughput, or ergonomic default) does not match a real dedicated server's `-Xmx`, and passing it through caused mods like `c2me-fabric` to persist mis-sized worker counts and `distanthorizons` to emit false low-memory warnings. `Runtime#maxMemory()`, `Runtime#freeMemory()`, and `Runtime#totalMemory()` therefore all stay `Action.MODEL` (counted on HotSpot, matching the interpreter). The full heap/memory audit confirms `java.lang.management.*` (`ManagementFactory`, `MemoryMXBean`, `OperatingSystemMXBean`, `MemoryPoolMXBean`, `BufferPoolMXBean`) and `com.sun.management.*` (`OperatingSystemMXBean`, `HotSpotDiagnosticMXBean`) stay `Action.COUNT` (constructors `Action.REFUSE`), `javax.management.*` stays `Action.REFUSE`, `ByteBuffer#allocateDirect` stays `Action.COUNT`, and `sun.misc.*` / `jdk.internal.*` / `com.sun.jna.*` / `oshi.*` / `org.lwjgl.system.*` stay `Action.REFUSE`.
 
 The configured 198-jar Fabric server launch recorded the following calls during
@@ -1905,7 +1905,8 @@ depend on CPU and heap inputs, so it is not a constant of C2ME.
   use the launch property model. Without a verified bound the ordinary root
   mark applies.
 * **Netty's platform checks (exact on a declared launch, M1).** On the
-  [declared Linux server](fabric.md#declaring-the-server-temporary-directory),
+  [declared Linux server](fabric.md#declaring-the-server-temporary-directory) and on an
+  [explicitly declared client](fabric.md#declaring-a-client-experiment),
   `NettyTemp` answers the direct static no-argument sites of
   `PlatformDependent.isWindows()Z`, `isJ9Jvm()Z` and
   `newMpscQueue()Ljava/util/Queue;` by running the real member. Netty is a real
@@ -1930,16 +1931,21 @@ depend on CPU and heap inputs, so it is not a constant of C2ME.
   and set no property. In `tmpdir0` the first candidate is absent and the second
   is the existing absolute `/tmp`, so `File.mkdirs()` creates nothing and no
   later fallback runs; there is no separate native workdir override. JDK 25
-  denies Netty `Unsafe`, so the queue is JCTools' atomic-array one, an ordinary
-  heap object. `Queue.poll` and `offer` on it run as written, like any JDK
+  denies Netty `Unsafe` by default, so the queue is JCTools' atomic-array one, an ordinary
+  heap object. Launch options can allow it, and the queue is then the other JCTools class, as on
+  Fabric with those options. `Queue.poll` and `offer` on it run as written, like any JDK
   queue's. Nothing is marked: `/tmp` keeps the state it had.
 
   Any other member, thread, launch or failed check keeps the ordinary count with
-  its root mark (`declared_launch_answers_netty_and_the_heap_limit_exactly`).
-* **Netty's OS check on a client (real but counted, M1).** A client launch is not declared, and
-  its `TMPDIR` can be set. C2ME's plugin still asks `PlatformDependent.isWindows()Z` first, so
-  `NettyTemp.clientWindows` runs the real member for that call alone. The flag comes from
-  `os.name` and nothing else. The initializer's only possible directory write is in `tmpdir0`,
+  its root mark (`declared_launch_answers_netty_and_the_heap_limit_exactly`,
+  `an_explicitly_declared_client_answers_netty_exactly`).
+* **Netty's OS and VM checks on an undeclared client (real but counted, M1).** A client is not
+  declared by default, and its `TMPDIR` can be set. C2ME's plugin still asks
+  `PlatformDependent.isWindows()Z` and then `isJ9Jvm()Z`, so `NettyTemp.clientPlatform` runs the
+  real member for those calls alone. `isJ9Jvm` gets this only from the command line with a client
+  profile. An embedded client keeps its root mark. The flags come from `os.name` and
+  `java.vm.name` and nothing else, and both properties already answer exactly on every launch.
+  The initializer's only possible directory write is in `tmpdir0`,
   which returns at `java.io.tmpdir` when that is a directory and only otherwise asks for
   `TMPDIR`. It never reads `io.netty.native.workdir`. So the call counts without a root mark when:
   - the launch is a client given the pinned 26.3 client's version file, with IMBlocker 7.3.4
@@ -1950,10 +1956,10 @@ depend on CPU and heap inputs, so it is not a constant of C2ME.
   - `os.name` is `Linux`, `java.io.tmpdir` is the real directory `/tmp`, `io.netty.tmpdir` is
     unset and the host has no `/horizon`.
 
-  This says nothing about what a mod sees when it reads `TMPDIR` itself. `isJ9Jvm`,
-  `newMpscQueue` and every other member stay counted with their root mark on a client: their
-  answers follow the JVM and its options, which this launch does not declare. C2ME asks
-  `isJ9Jvm` next, so on its own this rule only moves the first mark
+  This says nothing about what a mod sees when it reads `TMPDIR` itself. `newMpscQueue` and every
+  other member stay counted with their root mark: their answers follow the JVM's options, which
+  this launch does not declare. C2ME asks for the queue next, so on its own this rule only moves
+  the first mark
   (`a_client_plugin_asking_for_windows_keeps_the_files_known`).
 * **JNA's platform checks (exact but counted, M1).** IMBlocker 7.3.4's config plugin calls
   `Platform.isWindows()` first in its static initializer, before it looks up the client's

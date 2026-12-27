@@ -21,10 +21,14 @@
 //!   - Strict Mixin honesty: any selected Mixin on `FabricBlockEntityTypeBuilder`,
 //!     `ExtendedBlockEntityType`, or `FabricBlockEntityType` causes the call to count
 //!     (`Fail::Counted`). On `BlockEntityType`, any selected Mixin causes `isValid`,
-//!     `addValidBlock`, direct `<init>`, and `super.onlyOpCanSetNbt()` to count; `build()`
-//!     proceeds only if every selected Mixin targeting `BlockEntityType` matches its audited
-//!     SHA-256 digest and M1 confirms the same live membership, and still records
-//!     1 count for `BlockEntityType#<init>(BlockEntitySupplier, Set)V` matching `BlockEntityBuilders`.
+//!     `addValidBlock`, `ExtendedBlockEntityType.<init>`, and `super.onlyOpCanSetNbt()` to count;
+//!     `build()` and a direct `BlockEntityType.<init>` proceed only if every selected Mixin
+//!     targeting `BlockEntityType` matches its audited SHA-256 digest and M1 confirms the same
+//!     live membership, and still record 1 count for
+//!     `BlockEntityType#<init>(BlockEntitySupplier, Set)V` matching `BlockEntityBuilders`;
+//!   - A direct `new BlockEntityType(factory, set)` proceeds only for that exact class, inside a
+//!     main initializer that pinned registry sync runs before the freeze. Without a modeled
+//!     intrusive holder (a client) it keeps its count, and so does `builtInRegistryHolder()`.
 
 use super::*;
 use horizon_native_java::MethodRef;
@@ -66,6 +70,8 @@ const KIND_BUILDER_UNCERTAIN_OP: u8 = 21;
 const KIND_LOADER_PRODUCT: u8 = 22;
 const KIND_EXTENDED_BE_TYPE: u8 = 23;
 const KIND_EXTENDED_BE_TYPE_UNCERTAIN_OP: u8 = 24;
+// 25 and 26 belong to `entity_data`.
+const KIND_BE_TYPE: u8 = 27;
 
 /// Audited Fabric API `EntityTypeBuilderMixin` (24.1.12 / 24.1.15): only intercepts Fabric child
 /// builders in `build(ResourceKey)`; no-op for pure vanilla `EntityType$Builder` chains.
@@ -313,6 +319,9 @@ const SAFE_JDK_COLLECTIONS: &[&str] = &[
     "java.util.Collections$SingletonList",
     "java.util.Collections$SingletonSet",
 ];
+
+/// `factory`, `validBlocks`, and that set's elements.
+type ConstructorOperands<'l> = (JObject<'l>, JObject<'l>, Vec<JObject<'l>>);
 
 type DigestCache = Mutex<HashMap<(u64, String), Option<String>>>;
 
@@ -1652,11 +1661,14 @@ pub(crate) enum Call<'l> {
         count_super_init: bool,
         session: u64,
     },
-    /// Direct ExtendedBlockEntityType construction aliases the caller's live set.
-    /// Plain BlockEntityType construction counts because it needs an intrusive holder.
+    /// Direct BlockEntityType or ExtendedBlockEntityType construction aliases the caller's
+    /// live set.
     InitType {
         receiver: JObject<'l>,
         id: i64,
+        /// [`OWNER`], which has no command flag, or [`EXTENDED`].
+        class: &'static str,
+        count_init: bool,
         factory: JObject<'l>,
         valid_blocks_set: JObject<'l>,
         blocks: Vec<JObject<'l>>,
@@ -1856,16 +1868,7 @@ impl<'l> Call<'l> {
                         return Err(Fail::Refuse("block entity type missing handle".into()));
                     };
                     if count_super_init && !super_init_counted {
-                        let init = MethodRef {
-                            owner: OWNER.into(),
-                            name: "<init>".into(),
-                            descriptor: BE_INIT_DESC.into(),
-                        };
-                        state
-                            .backend
-                            .model_context()
-                            .record_unknown_host_call(&init)
-                            .map_err(native_fail)?;
+                        state.record_block_entity_init()?;
                         super_init_counted = true;
                     }
                     let mut decoded_blocks = Vec::with_capacity(block_objs.len());
@@ -1900,6 +1903,8 @@ impl<'l> Call<'l> {
             Self::InitType {
                 receiver,
                 id,
+                class,
+                count_init,
                 factory,
                 valid_blocks_set,
                 blocks,
@@ -1908,6 +1913,7 @@ impl<'l> Call<'l> {
                 uncertain_op,
                 session,
             } => {
+                let extended = class == EXTENDED;
                 // P1-5: Store the caller's live `Set` directly (aliasing `HashSet` etc. exactly
                 // like MC 26.3 `BlockEntityType.<init>`), instead of copying into a disconnected set.
                 env.set_field(&receiver, "factory", SUPPLIER, JValue::Object(&factory))?;
@@ -1917,12 +1923,15 @@ impl<'l> Call<'l> {
                     "Ljava/util/Set;",
                     JValue::Object(&valid_blocks_set),
                 )?;
-                env.set_field(
-                    &receiver,
-                    "canPotentiallyExecuteCommands",
-                    "Ljava/lang/Boolean;",
-                    JValue::Object(&can_cmd),
-                )?;
+                if extended {
+                    env.set_field(
+                        &receiver,
+                        "canPotentiallyExecuteCommands",
+                        "Ljava/lang/Boolean;",
+                        JValue::Object(&can_cmd),
+                    )?;
+                }
+                let mut init_counted = false;
                 let mut pending_holder: Option<Value> = None;
                 retrying(env, |state, env| {
                     if state.session_id != session
@@ -1931,29 +1940,40 @@ impl<'l> Call<'l> {
                     {
                         return Err(Fail::Refuse("stale block entity type constructor".into()));
                     }
-                    let product_val =
-                        state.decode_value(env, &receiver, &format!("L{EXTENDED};"))?;
+                    let product_val = state.decode_value(env, &receiver, &format!("L{class};"))?;
+                    // Before the holder, whose row records the counts it was made under.
+                    if count_init && !init_counted {
+                        state.record_block_entity_init()?;
+                        init_counted = true;
+                    }
                     let mut decoded_blocks = Vec::with_capacity(blocks.len());
                     for block in &blocks {
                         decoded_blocks.push(state.decode_value(env, block, BLOCK_DESC)?);
                     }
                     let _ = state.backend.host().register_jvm_block_entity_type(
                         &product_val,
-                        true,
+                        extended,
                         decoded_blocks,
                         can_cmd_value,
                         uncertain_op,
                     );
-                    state.install_block_entity_holder(
+                    let held = state.install_block_entity_holder(
                         env,
                         &product_val,
                         id,
                         &receiver,
                         &mut pending_holder,
                     )?;
+                    if !extended && !held && !init_counted {
+                        // The real constructor stored a holder this product lacks.
+                        state.record_block_entity_init()?;
+                        init_counted = true;
+                    }
                     state.handles.mark_record(
                         id,
-                        if uncertain_op {
+                        if !extended {
+                            KIND_BE_TYPE
+                        } else if uncertain_op {
                             KIND_EXTENDED_BE_TYPE_UNCERTAIN_OP
                         } else {
                             KIND_EXTENDED_BE_TYPE
@@ -2013,6 +2033,40 @@ fn npe_none(env: &mut JNIEnv) -> Fail {
 }
 
 impl State {
+    /// Count `BlockEntityType.<init>` without refusing the product.
+    fn record_block_entity_init(&mut self) -> Result<(), Fail> {
+        let init = MethodRef {
+            owner: OWNER.into(),
+            name: "<init>".into(),
+            descriptor: BE_INIT_DESC.into(),
+        };
+        self.backend
+            .model_context()
+            .record_unknown_host_call(&init)
+            .map_err(native_fail)
+    }
+
+    /// What both direct constructors store. `None`: the call has to count.
+    fn block_entity_operands<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        args: &JObjectArray,
+    ) -> Result<Option<ConstructorOperands<'l>>, Fail> {
+        let factory = env.get_object_array_element(args, 0)?;
+        let set = env.get_object_array_element(args, 1)?;
+        if !factory.is_null() {
+            if !self.is_instance_of(env, &factory, SUPPLIER_CLASS)? {
+                return Ok(None);
+            }
+            self.refuse_placeholder_object(env, &factory, SUPPLIER)?;
+        }
+        if set.is_null() {
+            return Ok(None);
+        }
+        let blocks = self.read_safe_block_collection(env, &set)?;
+        Ok(blocks.map(|blocks| (factory, set, blocks)))
+    }
+
     /// Read elements from a verified standard JDK collection (`SAFE_JDK_COLLECTIONS`), verifying
     /// every non-null element is a `Block` and not a counted placeholder. Returns `Ok(None)` if
     /// the collection is a non-whitelisted custom `Collection` subclass (never calling mod code).
@@ -2310,30 +2364,53 @@ impl State {
                 if loader_local_product {
                     return Ok(None);
                 }
-                // P1-5: Direct `new BlockEntityType(factory, set)` cannot initialize an intrusive
-                // `Holder$Reference` via `begin_block_entity` (which only admits `ExtendedBlockEntityType`)
-                // and may pass `null` or mutable sets: count honestly instead of leaving
-                // `builtInRegistryHolder == null` or coercing/copying `validBlocks`!
-                return self.count_entity_call(r);
+                // A mod subclass can override what this module answers for the product. After
+                // the freeze, `createIntrusiveHolder` (bci 9) throws.
+                if !matches!(receiver, Value::Host(h) if h.class() == Some(OWNER))
+                    || !self.before_freeze
+                {
+                    return self.count_entity_call(r);
+                }
+                // Of the audited Mixins only Fabric's changes a vanilla field in `<init>`: at RETURN
+                // it copies a `validBlocks` that is no `HashSet`. Every other set `SAFE_JDK_COLLECTIONS`
+                // admits is immutable, so the alias kept here has the copy's contents. What
+                // could tell them apart (`addValidBlock`, a field read) counts.
+                let hooked = be_targeted || be_clinit_hidden;
+                if hooked
+                    && !verified_block_entity_init_mixins(env, self.session_id, self.backend.host())
+                {
+                    return self.count_entity_call(r);
+                }
+                let Some((factory, set, blocks)) = self.block_entity_operands(env, args)? else {
+                    return self.count_entity_call(r);
+                };
+                if self.registry_initialization == Some(true) {
+                    self.require_initialized("net/minecraft/core/Holder$Reference")?;
+                }
+                self.backend.host_calls += 1;
+                return Ok(Some(Produced::EntityData(entity_data::Call::BlockEntity(
+                    Call::InitType {
+                        receiver: env.new_local_ref(recv)?,
+                        id,
+                        class: OWNER,
+                        count_init: hooked,
+                        factory,
+                        valid_blocks_set: set,
+                        blocks,
+                        can_cmd: JObject::null(),
+                        can_cmd_value: None,
+                        uncertain_op: false,
+                        session: self.session_id,
+                    },
+                ))));
             }
             if owner == EXTENDED && desc == EXTENDED_INIT_DESC && arity == 3 {
                 if extended_targeted || be_targeted || be_clinit_hidden {
                     return self.count_entity_call(r);
                 }
                 let args = args.unwrap();
-                let factory = env.get_object_array_element(args, 0)?;
-                let set = env.get_object_array_element(args, 1)?;
                 let can_cmd = env.get_object_array_element(args, 2)?;
-                if !factory.is_null() {
-                    if !self.is_instance_of(env, &factory, SUPPLIER_CLASS)? {
-                        return self.count_entity_call(r);
-                    }
-                    self.refuse_placeholder_object(env, &factory, SUPPLIER)?;
-                }
-                if set.is_null() {
-                    return self.count_entity_call(r);
-                }
-                let Some(blocks) = self.read_safe_block_collection(env, &set)? else {
+                let Some((factory, set, blocks)) = self.block_entity_operands(env, args)? else {
                     return self.count_entity_call(r);
                 };
                 let can_cmd_value = if can_cmd.is_null() {
@@ -2356,6 +2433,8 @@ impl State {
                     Call::InitType {
                         receiver: env.new_local_ref(recv)?,
                         id,
+                        class: EXTENDED,
+                        count_init: false,
                         factory,
                         valid_blocks_set: set,
                         blocks,
@@ -2466,7 +2545,7 @@ impl State {
             && arity == 0;
         if !matches!(
             kind,
-            KIND_EXTENDED_BE_TYPE | KIND_EXTENDED_BE_TYPE_UNCERTAIN_OP
+            KIND_BE_TYPE | KIND_EXTENDED_BE_TYPE | KIND_EXTENDED_BE_TYPE_UNCERTAIN_OP
         ) && !(kind == KIND_LOADER_PRODUCT && holder_getter)
         {
             return self.count_entity_call(r);
@@ -3179,6 +3258,12 @@ public final class BeProbe {
     public static BlockEntityType.BlockEntitySupplier<BlockEntity> supplier() {
         return (pos, state) -> null;
     }
+    public static final class Custom extends BlockEntityType<BlockEntity> {
+        public Custom(BlockEntityType.BlockEntitySupplier<BlockEntity> factory,
+                java.util.Set<net.minecraft.world.level.block.Block> blocks) {
+            super(factory, blocks);
+        }
+    }
 }
 "#,
         );
@@ -3431,10 +3516,9 @@ public final class BeProbe {
                 "addValidBlock must not silently mutate when Mixin is absent"
             );
 
-            // 4b. P1-5: Direct `new BlockEntityType(supplier, hashSet)` and `null` set count
-            //     honestly (cannot mint an intrusive holder without `ExtendedBlockEntityType`),
-            //     while direct `new ExtendedBlockEntityType(supplier, hashSet, null)` initializes
-            //     `builtInRegistryHolder`, aliases caller's `HashSet`, and counts on `null` Set!
+            // 4b. P1-5: Direct `new BlockEntityType(supplier, set)` and
+            //     `new ExtendedBlockEntityType(supplier, hashSet, null)` initialize
+            //     `builtInRegistryHolder`, alias the caller's set, and count on a `null` set.
             let supplier = env
                 .call_static_method("testprobe/BeProbe", "supplier", format!("(){SUPPLIER}"), &[])
                 .and_then(|v| v.l())
@@ -3489,10 +3573,10 @@ public final class BeProbe {
                 env.new_object(
                     OWNER,
                     BE_INIT_DESC,
-                    &[JValue::Object(&supplier), JValue::Object(&caller_set)],
+                    &[JValue::Object(&supplier), JValue::Object(&JObject::null())],
                 )
                 .is_err(),
-                "direct new BlockEntityType(supplier, set) must count honestly"
+                "direct new BlockEntityType(supplier, null) must count"
             );
             let _ = crate::java_error(env);
             assert!(
@@ -3513,6 +3597,47 @@ public final class BeProbe {
                 with(|s| s.backend.host().unknown_host_call_count()),
                 before_null_set + 2
             );
+
+            // 4c. `new BlockEntityType(supplier, Set.of(block))`, as mods without Fabric's
+            //     builder write it: exact in the open window, counted for a mod subclass.
+            let stone_set = env
+                .call_static_method(
+                    "java/util/Set",
+                    "of",
+                    "(Ljava/lang/Object;)Ljava/util/Set;",
+                    &[JValue::Object(&stone)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let init = [JValue::Object(&supplier), JValue::Object(&stone_set)];
+            let before = with(|s| s.backend.host().unknown_host_call_count());
+            let plain = env
+                .new_object(OWNER, BE_INIT_DESC, &init)
+                .map_err(|_| crate::java_error(env))?;
+            let stored = env.get_field(&plain, "validBlocks", "Ljava/util/Set;").unwrap().l().unwrap();
+            assert!(env.is_same_object(&stored, &stone_set).unwrap());
+            let stored = env.get_field(&plain, "factory", SUPPLIER).unwrap().l().unwrap();
+            assert!(env.is_same_object(&stored, &supplier).unwrap());
+            for (state, valid) in [(&stone_state, true), (&dirt_state, false)] {
+                assert_eq!(
+                    env.call_method(&plain, "isValid", &is_valid_sig, &[JValue::Object(state)])
+                        .unwrap()
+                        .z()
+                        .unwrap(),
+                    valid
+                );
+            }
+            assert!(!env.call_method(&plain, "onlyOpCanSetNbt", "()Z", &[]).unwrap().z().unwrap());
+            let plain_holder = env
+                .call_method(&plain, "builtInRegistryHolder", format!("(){HOLDER}"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!plain_holder.is_null());
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), before);
+            assert!(env.new_object("testprobe/BeProbe$Custom", BE_INIT_DESC, &init).is_err());
+            let err = crate::java_error(env);
+            assert!(err.contains("counted opaque result"), "{err}");
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), before + 1);
 
             // 5. `Registry.register(BuiltInRegistries.BLOCK_ENTITY_TYPE, ...)` preserves identity & records registration.
             let registry = env
@@ -3545,7 +3670,7 @@ public final class BeProbe {
                 .map_err(|_| crate::java_error(env))?;
             assert!(env.is_same_object(&registered, &first).unwrap());
             with(|s| {
-                assert_eq!(s.backend.host().unknown_host_call_count(), 2);
+                assert_eq!(s.backend.host().unknown_host_call_count(), 3);
                 assert!(s.backend.host().registrations().iter().any(|reg| {
                     reg.registry == "minecraft:block_entity_type" && reg.id == "demo:furnace"
                 }));
@@ -3573,6 +3698,43 @@ public final class BeProbe {
                 assert!(err.contains("counted opaque result"), "{err}");
                 assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), before + 1);
             }
+
+            // 5b. A plain constructor is refused once the registry may be frozen. A client only
+            //     knows that main precedes the freeze: the product is usable, but its missing
+            //     holder costs a count at construction and at each read.
+            with(|s| s.set_registry_initialization(false));
+            let before = with(|s| s.backend.host().unknown_host_call_count());
+            assert!(env.new_object(OWNER, BE_INIT_DESC, &init).is_err());
+            let _ = crate::java_error(env);
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), before + 1);
+            with(|s| {
+                s.install_registry_sync(false);
+                s.set_registry_initialization(true);
+            });
+            assert!(env.new_object(OWNER, BE_INIT_DESC, &init).is_err());
+            let _ = crate::java_error(env);
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), before + 2);
+            with(|s| {
+                s.install_delayed_freeze(true);
+                s.set_registry_initialization(true);
+            });
+            let client = env
+                .new_object(OWNER, BE_INIT_DESC, &init)
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), before + 3);
+            assert!(
+                env.call_method(&client, "isValid", &is_valid_sig, &[JValue::Object(&stone_state)])
+                    .unwrap()
+                    .z()
+                    .unwrap()
+            );
+            assert!(env.call_method(&client, "builtInRegistryHolder", format!("(){HOLDER}"), &[]).is_err());
+            let _ = crate::java_error(env);
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), before + 4);
+            with(|s| {
+                s.install_registry_sync(true);
+                s.set_registry_initialization(true);
+            });
 
             // 6. `counted_numeric_answered` honesty guard taints `canPotentiallyExecuteCommands(boolean)`.
             with(|s| s.backend.host().mark_counted_numeric_for_test());
@@ -3629,6 +3791,9 @@ public final class BeProbe {
             assert!(env.call_method(&builder, "build", &build_sig, &[]).is_err());
             let _ = crate::java_error(env);
             assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), c0 + 3);
+            assert!(env.new_object(OWNER, BE_INIT_DESC, &init).is_err());
+            let _ = crate::java_error(env);
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), c0 + 4);
 
             // 8. Mixin honesty guard: Mixin targeting `FabricBlockEntityTypeBuilder` causes `create` to count.
             let builder_name = env.new_string(FABRIC_BUILDER).unwrap();

@@ -315,7 +315,7 @@ fn parse_args() -> Args {
         a.config_error =
             Some("--fabric-game-file-effects requires run --kind fabric with a real JVM".into());
     }
-    // A client gets the ladder and nothing else: it declares no launch input.
+    // The ladder alone declares no launch input, on a client either.
     if a.fabric_config.epoch_ladder
         && (a.cmd != "run"
             || !matches!(a.kind.as_str(), "fabric" | "fabric-client")
@@ -327,7 +327,8 @@ fn parse_args() -> Args {
         );
     }
     // w1220 P5 stage 1.1: a configured launch is declared unless it cannot be or asks not to
-    // be (`declared_launch.rs`). `--fabric-tmpdir /tmp` insists on it.
+    // be (`declared_launch.rs`). `--fabric-tmpdir /tmp` insists on it, and is the only way to
+    // declare a client.
     let ineligible = declared_launch::ineligible(
         cfg!(target_os = "linux"),
         &a.cmd,
@@ -337,11 +338,23 @@ fn parse_args() -> Args {
         std::env::var_os("TMPDIR").is_some(),
     );
     if a.fabric_config.declared_tmpdir {
-        if ineligible.is_some() {
-            a.config_error = Some(
-                "--fabric-tmpdir requires Linux run --kind fabric with a real JVM and TMPDIR unset"
-                    .into(),
-            );
+        let refused = if a.kind == "fabric-client" {
+            declared_launch::client_ineligible(
+                cfg!(target_os = "linux"),
+                &a.cmd,
+                &a.kind,
+                a.fabric_config.production_client,
+                std::env::var_os("DECAF_RESOLVE_ONLY").is_some(),
+                std::env::var_os("TMPDIR").is_some(),
+            )
+        } else {
+            ineligible
+        };
+        if let Some(reason) = refused {
+            a.config_error = Some(format!(
+                "--fabric-tmpdir requires Linux run --kind fabric, or run --kind fabric-client \
+                 with a client profile, with a real JVM and TMPDIR unset: {reason}"
+            ));
         } else if a.fabric_config.undeclared {
             a.config_error = Some("--fabric-tmpdir and --fabric-undeclared conflict".into());
         }

@@ -307,7 +307,7 @@ fn owner_supported(owner: &Value) -> bool {
 
 const BLOCK_ENTITY: &str = "minecraft:block_entity_type";
 
-/// One intrusive reference per verified Fabric product. The registry retains
+/// One intrusive reference per verified vanilla or Fabric product. The registry retains
 /// the pair before registration in its identity map, then in byValue. Keep
 /// the same reference, including when it escaped to a Java collection.
 #[derive(Debug, Clone)]
@@ -335,7 +335,9 @@ impl StdHost {
         if !self.real_fabric_selection
             || self.is_neoforge_game_classes()
             || !matches!(product, Value::Host(h) if h.kind() == HostKind::JarObject &&
-                h.class() == Some("net/fabricmc/fabric/impl/object/builder/ExtendedBlockEntityType"))
+            matches!(h.class(), Some(
+                crate::entity_builder::BLOCK_ENTITY_TYPE | crate::entity_builder::EXTENDED_BE_TYPE
+            )))
             || self.block_entity_holder(BLOCK_ENTITY, product).is_some()
         {
             return None;
@@ -2105,6 +2107,24 @@ mod tests {
             ];
             assert_eq!(host.invoke(&register, &args).unwrap(), second);
             assert_eq!(host.registrations().len(), 2);
+        }
+    }
+
+    #[test]
+    fn only_exact_block_entity_type_classes_get_an_intrusive_holder() {
+        let window = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut host = StdHost::new().with_real_fabric_selection();
+        for (class, accepted) in [
+            (crate::entity_builder::BLOCK_ENTITY_TYPE, true),
+            (crate::entity_builder::EXTENDED_BE_TYPE, true),
+            ("probe/CustomBlockEntityType", false),
+        ] {
+            let product = crate::jar_object::handle(format!("{class}#07"));
+            let holder = host.begin_block_entity(&product, window());
+            assert_eq!(holder.is_some(), accepted, "{class}");
+            assert_eq!(host.block_entity_holder(BLOCK_ENTITY, &product), holder);
+            // One constructor call creates one reference.
+            assert!(host.begin_block_entity(&product, window()).is_none());
         }
     }
 

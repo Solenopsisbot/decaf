@@ -17,8 +17,8 @@ import java.util.HexFormat;
  * property goes through to the real table, where Netty reads it as on Fabric. Running the
  * initializer is bounded: it reads its own jar and {@code /etc/os-release}, starts no thread and
  * writes no file or property (its {@code mkdirs} on the existing {@code /tmp} changes nothing).
- * Every other member, site, thread and launch keeps the ordinary count, except a client's
- * {@code isWindows()} during Mixin selection ({@link #clientWindows}).
+ * Every other member, site, thread and launch keeps the ordinary count, except an undeclared
+ * client's platform flags during Mixin selection ({@link #clientPlatform}).
  */
 final class NettyTemp {
     private NettyTemp() {}
@@ -27,6 +27,13 @@ final class NettyTemp {
     private static final String NETTY_COMMON =
             "9825ee68a0dc4cd2b53e2f532502401b2211bad9b77e8b04882d9e64487283ff";
     private static volatile Thread dispatch;
+    /** Whether the standalone launcher runs a client with a declared client profile. */
+    private static volatile boolean standaloneClient;
+
+    // The standalone launcher, through JNI, before Mixin selection. An embedder never calls it.
+    private static void standaloneClient() {
+        standaloneClient = true;
+    }
 
     // The standalone launcher calls this via JNI before selection and again before dispatch.
     // No property can opt in a reusable VM. Rust independently requires a declared session.
@@ -86,13 +93,16 @@ final class NettyTemp {
     }
 
     /**
-     * Whether a client's config plugin asks {@code isWindows()} while Mixin selects, and the real
-     * member can answer it without touching a file the model holds. The flag is a function of
-     * {@code os.name} alone, so neither {@code TMPDIR} nor the undeclared JVM options can change
-     * it. They can change other members, which stay counted with their root mark.
+     * Whether a client's config plugin asks {@code isWindows()} or, on a standalone run,
+     * {@code isJ9Jvm()} while Mixin selects, and the real member can answer it without touching a
+     * file the model holds. The flags are functions of {@code os.name} and {@code java.vm.name}
+     * alone, which {@link SystemProperties} answers exactly on every launch, so {@code TMPDIR}
+     * cannot change them. It and the undeclared JVM options can change other members, which stay
+     * counted with their root mark.
      */
-    static boolean clientWindows(ClassLoader loader, String name, String desc) {
-        return name.equals("isWindows") && desc.equals("()Z") && PluginCalls.inWindow()
+    static boolean clientPlatform(ClassLoader loader, String name, String desc) {
+        return (name.equals("isWindows") || standaloneClient && name.equals("isJ9Jvm"))
+                && desc.equals("()Z") && PluginCalls.inWindow()
                 && ModThreads.onDispatch() && loader != null && loader == decaf.rt.Driver.loader
                 && decaf.rt.fabric.IMBlockerVersion.pinnedClient(loader) && LibraryPolicy.library(PLATFORM)
                 && pin(loader) && initializerInputsMatch() && SystemProperties.nettyInputsUnchanged(loader);

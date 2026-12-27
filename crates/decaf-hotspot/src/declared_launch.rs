@@ -30,6 +30,13 @@
 //! real JVM, a stage probe) runs as before and says why in the report. `--fabric-undeclared`
 //! asks for that explicitly; `--fabric-tmpdir /tmp` asks for the declared launch and is an error
 //! where it cannot be had.
+//!
+//! A client is declared only by an explicit `--fabric-tmpdir /tmp` on `run --kind fabric-client`
+//! with a client profile ([`client_ineligible`]), never by default. Its reference is a real Fabric
+//! client on this JVM with exactly the recorded options and environment, not the vanilla
+//! launcher's command line. It also records [`NETTY_INPUTS`] and refuses `JDK_JAVA_OPTIONS`
+//! ([`check_client`]). Two answers of a declared server stay off: `Runtime.maxMemory()` still
+//! counts, and the Mixin-hook set stays unknown (`fabric_config.rs`, `cache_key`).
 
 use jni::JNIEnv;
 use jni::objects::{JObjectArray, JString};
@@ -44,6 +51,15 @@ const REPORT_ONLY: [&str; 3] = [
     "property:user.dir",
     "property:user.home",
     "property:java.home",
+];
+
+/// What a declared client records besides the server's inputs: the launch properties that choose
+/// the class of Netty's queue (`DeclaredLaunch.NETTY_PROPERTIES`).
+const NETTY_INPUTS: [&str; 4] = [
+    "property:sun.misc.unsafe.memory.access",
+    "property:io.netty.noUnsafe",
+    "property:io.netty.tryUnsafe",
+    "property:org.jboss.netty.tryUnsafe",
 ];
 
 /// The JVM options of this process's declared launch, as [`declare_options`] left them.
@@ -62,6 +78,31 @@ pub(crate) fn ineligible(
         Some("not Linux")
     } else if cmd != "run" || kind != "fabric" || !use_server_arguments {
         Some("not a run --kind fabric server launch")
+    } else if resolve_only {
+        Some("DECAF_RESOLVE_ONLY: no JVM")
+    } else if tmpdir_inherited {
+        Some("TMPDIR is set")
+    } else {
+        None
+    }
+}
+
+/// Why an explicit `--fabric-tmpdir /tmp` cannot declare this client launch, or `None`. Asked only
+/// for that flag: a client without it is never declared.
+pub(crate) fn client_ineligible(
+    linux: bool,
+    cmd: &str,
+    kind: &str,
+    production_client: bool,
+    resolve_only: bool,
+    tmpdir_inherited: bool,
+) -> Option<&'static str> {
+    if !linux {
+        Some("not Linux")
+    } else if cmd != "run" || kind != "fabric-client" {
+        Some("not a run --kind fabric-client launch")
+    } else if !production_client {
+        Some("no --fabric-production-client or --fabric-play-client")
     } else if resolve_only {
         Some("DECAF_RESOLVE_ONLY: no JVM")
     } else if tmpdir_inherited {
@@ -108,12 +149,14 @@ fn keyed_options(options: &[String]) -> Vec<&str> {
         .collect()
 }
 
-/// `DeclaredLaunch.snapshot()` from the running JVM, as a JSON object of name to string or null.
-pub(crate) fn snapshot(env: &mut JNIEnv) -> Result<Value, String> {
+/// `DeclaredLaunch.snapshot()` from the running JVM, or a client's `clientSnapshot()`, as a JSON
+/// object of name to string or null.
+pub(crate) fn snapshot(env: &mut JNIEnv, client: bool) -> Result<Value, String> {
+    let method = if client { "clientSnapshot" } else { "snapshot" };
     let array = env
         .call_static_method(
             "decaf/rt/sandbox/DeclaredLaunch",
-            "snapshot",
+            method,
             "()[Ljava/lang/String;",
             &[],
         )
@@ -183,6 +226,28 @@ pub(crate) fn check(inputs: &Value, options: &[String]) -> Result<(), String> {
     ))
 }
 
+/// What a declared client requires besides [`check`]: every Netty input recorded, and no
+/// `JDK_JAVA_OPTIONS`. The `java` launcher of the reference reads that variable, and a JVM created
+/// through JNI does not, so the two would run with different options.
+pub(crate) fn check_client(inputs: &Value) -> Result<(), String> {
+    let unmet = if !inputs
+        .get("env:JDK_JAVA_OPTIONS")
+        .is_some_and(Value::is_null)
+    {
+        "JDK_JAVA_OPTIONS"
+    } else if let Some(name) = NETTY_INPUTS
+        .iter()
+        .find(|name| inputs.get(**name).is_none())
+    {
+        *name
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "refused: declared client launch (--fabric-tmpdir /tmp) input {unmet} differs"
+    ))
+}
+
 /// The JVM options [`declare_options`] recorded, or none for a launch that was not declared.
 pub(crate) fn options() -> &'static [String] {
     OPTIONS.get().map_or(&[][..], Vec::as_slice)
@@ -239,6 +304,58 @@ mod tests {
             ineligible(true, "run", "fabric", true, false, true),
             Some("TMPDIR is set")
         );
+    }
+
+    #[test]
+    fn a_client_is_eligible_only_as_a_real_profiled_run() {
+        let ask = client_ineligible;
+        assert_eq!(ask(true, "run", "fabric-client", true, false, false), None);
+        for refused in [
+            ask(false, "run", "fabric-client", true, false, false),
+            ask(true, "ticks", "fabric-client", true, false, false),
+            ask(true, "run", "fabric", true, false, false),
+            ask(true, "run", "main-client", true, false, false),
+            ask(true, "run", "fabric-client", false, false, false),
+            ask(true, "run", "fabric-client", true, true, false),
+            ask(true, "run", "fabric-client", true, false, true),
+        ] {
+            assert!(refused.is_some());
+        }
+        // The rule that declares by default never takes a client.
+        for server_arguments in [false, true] {
+            assert!(
+                ineligible(true, "run", "fabric-client", server_arguments, false, false).is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_records_nettys_inputs_and_refuses_launcher_only_options() {
+        let mut client = inputs("4");
+        client["env:JDK_JAVA_OPTIONS"] = Value::Null;
+        assert!(check_client(&client).is_err(), "a server's snapshot");
+        for name in NETTY_INPUTS {
+            client[name] = Value::Null;
+        }
+        assert_eq!(check_client(&client), Ok(()));
+        let options = opts(&[]);
+        let base = keyed(Some(&client), &options);
+        for name in NETTY_INPUTS {
+            let mut changed = client.clone();
+            changed[name] = json!("true");
+            assert_eq!(
+                check_client(&changed),
+                Ok(()),
+                "{name} is recorded, not fixed"
+            );
+            assert_ne!(keyed(Some(&changed), &options), base, "{name}");
+            changed.as_object_mut().unwrap().remove(name);
+            assert!(check_client(&changed).is_err(), "{name}");
+        }
+        for value in ["", "-Dio.netty.noUnsafe=true"] {
+            client["env:JDK_JAVA_OPTIONS"] = json!(value);
+            assert!(check_client(&client).is_err(), "{value:?}");
+        }
     }
 
     /// Revert proof per requirement: each mismatch refuses on its own.

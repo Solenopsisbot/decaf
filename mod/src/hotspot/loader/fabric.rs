@@ -135,6 +135,8 @@ pub struct Plan {
     /// Path to the loader's private, hash-verified registry sync copy.
     /// Check the active config against the final (possibly reordered) paths.
     registry_sync: Option<String>,
+    /// The same copy on a client, where it only proves that the freeze follows the initializers.
+    client_registry_sync: Option<String>,
     _archives: std::sync::Arc<Archives>,
 }
 
@@ -294,6 +296,7 @@ impl Plan {
             transfer_modules: self.transfer_modules,
             object_builder_module: self.object_builder_module,
             registry_sync: self.registry_sync.clone(),
+            client_registry_sync: self.client_registry_sync.clone(),
             _archives: self._archives,
         }
     }
@@ -492,6 +495,13 @@ impl Plan {
                 s.install_root_walk(additions)
             })
             .map_err(|e| format!("installing registry sync: {e:?}"))?;
+        }
+        if self.bootstrap_failures.is_empty()
+            && let Some(path) = self.client_registry_sync.as_deref()
+            && registry_sync_selected(path, &self.paths, &self.mixin_rows)
+        {
+            crate::hotspot::bridge::try_with(|s| s.install_delayed_freeze(true))
+                .map_err(|e| format!("installing delayed registry freeze: {e:?}"))?;
         }
         Ok(())
     }
@@ -1556,6 +1566,11 @@ fn resolve(
             ["mixinextras", "mixinextras.init.mixins.json", "10000", "-1"].map(String::from),
         );
     }
+    // Registry sync 8.0.7's BootstrapMixin drops the freeze from Bootstrap.bootStrap on both
+    // sides. Its client MinecraftMixin freezes after the mod initializers.
+    let client_registry_sync = registry_sync
+        .clone()
+        .filter(|_| client && matches!(stages.as_slice(), ["main"] | ["main", "client"]));
     if client || !matches!(stages.as_slice(), ["main"] | ["main", "server"]) {
         registry_sync = None;
     }
@@ -1891,6 +1906,7 @@ fn resolve(
             transfer_modules,
             object_builder_module,
             registry_sync,
+            client_registry_sync,
             _archives: archives,
         },
     ))
