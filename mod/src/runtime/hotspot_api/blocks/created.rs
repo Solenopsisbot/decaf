@@ -148,6 +148,6 @@ impl StdHost {
         }
         let mut values = self.block_states.get(state.key())?.1.clone();
         values.insert(created.name.clone(), serialized);
-        Some(self.jvm_state(owner, values))
+        self.jvm_state(owner, values)
     }
 }

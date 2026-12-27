@@ -528,7 +528,7 @@ mod tests {
                 size <= MAX_LAZY_STATES
             );
             if size <= MAX_LAZY_STATES {
-                let Value::Host(first) = host.jvm_state(owner.key(), BTreeMap::new()) else {
+                let Some(Value::Host(first)) = host.jvm_state(owner.key(), BTreeMap::new()) else {
                     panic!()
                 };
                 // Dyed graphs up to 512 stay complete; past that they are lazy.
@@ -617,7 +617,7 @@ mod tests {
             fields: vec![PropertySource::Captured(property.clone())],
         };
         assert!(declaration.finish(&mut host, std::slice::from_ref(&property)));
-        let first_state = host.jvm_state(&key, BTreeMap::new());
+        let first_state = host.jvm_state(&key, BTreeMap::new()).unwrap();
         let call = MethodRef {
             owner: STATE.into(),
             name: "setValue".into(),

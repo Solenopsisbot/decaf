@@ -165,7 +165,7 @@ pub(super) fn constant(file: &ClassFile, m: &Method) -> Option<()> {
 pub(super) fn pinned(class: &ClassFile, hash: &str) -> bool {
     class.meta.reparsable
         && hash.len() == 64
-        && sha256::sha256(&class.raw)
+        && sha256::class_sha256(class)
             .iter()
             .enumerate()
             .all(|(i, &b)| u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16) == Ok(b))

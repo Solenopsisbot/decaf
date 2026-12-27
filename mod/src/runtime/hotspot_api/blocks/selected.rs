@@ -282,7 +282,7 @@ impl HostContext<'_, '_> {
             let file = self.runtime.mixin_class(name)?;
             if let GameMixins::Selected(s) = self.runtime.host.game_mixins()
                 && let Some(classes) = &s.launch_classes
-                && classes.mixins.get(name)?.0 != sha256::sha256(&file.raw)
+                && classes.mixins.get(name)?.0 != sha256::class_sha256(file)
             {
                 return None;
             }

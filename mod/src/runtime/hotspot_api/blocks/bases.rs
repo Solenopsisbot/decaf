@@ -97,6 +97,14 @@ const BASES: &[Base] = &[
         default: &[],
         registers: 1,
     },
+    // CrossCollisionBlock(float x5, Properties): see [`cross_collision`].
+    Base {
+        class: cross_collision::CLASS,
+        properties: &[],
+        reads: &[],
+        default: &[],
+        registers: 1,
+    },
     // ChainBlock.createBlockStateDefinition adds WATERLOGGED (0..11) and AXIS
     // (14..24). RotatedPillarBlock.<init> 5..22 registers AXIS=y; ChainBlock.<init>
     // 5..41 registers any() with WATERLOGGED=false and AXIS=y.

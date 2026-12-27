@@ -2516,6 +2516,9 @@ impl StdHost {
     }
 
     /// Build the canonical `BlockState` value for a registered mod block and property overrides.
+    ///
+    /// `None` for an unregistered block, and for one whose default state is unknown unless
+    /// `overrides` name the whole state: a missing property has no value to give it.
     pub(crate) fn block_state_for_use(
         &mut self,
         block_id: &str,
@@ -2523,15 +2526,16 @@ impl StdHost {
     ) -> Option<(Value, Value)> {
         let block = self.registered_block(block_id)?;
         let block_key = jar_object::object_key(&block)?.to_owned();
+        let default_known = self.block_default_known(&block_key);
         let mut values = BTreeMap::new();
-        if let Some(props) = self.block_state_properties.get(&block_key) {
+        if default_known && let Some(props) = self.block_state_properties.get(&block_key) {
             for (name, info) in props {
                 if let Some(first) = info.values.first() {
                     values.insert(name.clone(), first.clone());
                 }
             }
         }
-        if let Some(defaults) = self.block_default_states.get(&block_key) {
+        if default_known && let Some(defaults) = self.block_default_states.get(&block_key) {
             for (name, value) in defaults {
                 values.insert(name.clone(), value.clone());
             }
@@ -2539,7 +2543,7 @@ impl StdHost {
         for (name, value) in overrides {
             values.insert(name.clone(), value.clone());
         }
-        let state = self.canonical_block_state(&block_key, values);
+        let state = self.canonical_block_state(&block_key, values)?;
         Some((block, state))
     }
 }
@@ -2720,8 +2724,13 @@ impl NativeJar {
         let Some((block, state)) =
             host.block_state_for_use(&context.block_id, &context.state_properties)
         else {
+            let reason = if host.registered_block(&context.block_id).is_some() {
+                "has a default state that is not known exactly, and the used state is incomplete"
+            } else {
+                "is not registered in this jar"
+            };
             return Err(NativeError::Metadata(format!(
-                "block `{}` is not registered in this jar",
+                "block `{}` {reason}",
                 context.block_id
             )));
         };

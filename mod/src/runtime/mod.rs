@@ -8660,6 +8660,31 @@ impl StdHost {
         out
     }
 
+    /// Whether the default state recorded for `block_marker` (its explicit row, or else every
+    /// property's first value) is the game's. A committed JVM block's may not be: a hooked,
+    /// unanswered or unaudited registration can have stored any other state.
+    pub(crate) fn block_default_known(&self, block_marker: &str) -> bool {
+        self.jvm_block_owners
+            .get(block_marker)
+            .is_none_or(|owner| owner.default_known())
+    }
+
+    /// The value property `name` has in the block's default state, if that is known.
+    fn known_default_value<'a>(
+        &'a self,
+        block_marker: &str,
+        name: &str,
+        info: &'a StatePropertyInfo,
+    ) -> Option<&'a String> {
+        if !self.block_default_known(block_marker) {
+            return None;
+        }
+        self.block_default_states
+            .get(block_marker)
+            .and_then(|defaults| defaults.get(name))
+            .or_else(|| info.values.first())
+    }
+
     /// Return the canonical `BlockState` marker for `(block_marker, values)`, populating any
     /// missing captured properties with their default/first value so every state in a block's
     /// `StateDefinition` maps 1-to-1 to a single canonical object (matching MC 26.3
@@ -8669,19 +8694,30 @@ impl StdHost {
     /// (reachable directly through the block or through any jar reference to a state,
     /// and dropped when the collector frees the block), keeping metadata and `==` identity
     /// stable while the block is alive.
+    ///
+    /// `None`, minting nothing, when the block's default is unknown and `values` is not a whole
+    /// state by itself: exactly the definition's properties, each with a value of its domain.
     pub(crate) fn canonical_block_state(
         &mut self,
         block_marker: &str,
         mut values: BTreeMap<String, String>,
-    ) -> Value {
-        if let Some(props) = self.block_state_properties.get(block_marker) {
+    ) -> Option<Value> {
+        if !self.block_default_known(block_marker) {
+            let props = self.block_state_properties.get(block_marker)?;
+            if self.has_unknown_block_state_definition(block_marker)
+                || values.len() != props.len()
+                || !props.iter().all(|(name, info)| {
+                    values
+                        .get(name)
+                        .is_some_and(|value| info.values.contains(value))
+                })
+            {
+                return None;
+            }
+        } else if let Some(props) = self.block_state_properties.get(block_marker) {
             for (name, info) in props {
                 if !values.contains_key(name)
-                    && let Some(val) = self
-                        .block_default_states
-                        .get(block_marker)
-                        .and_then(|d| d.get(name))
-                        .or_else(|| info.values.first())
+                    && let Some(val) = self.known_default_value(block_marker, name, info)
                 {
                     values.insert(name.clone(), val.clone());
                 }
@@ -8691,14 +8727,14 @@ impl StdHost {
         self.block_states
             .entry(key.clone())
             .or_insert_with(|| (block_marker.to_owned(), values));
-        Value::Ref(Some(key))
+        Some(Value::Ref(Some(key)))
     }
 
     pub(crate) fn mint_block_state(
         &mut self,
         block_marker: &str,
         values: BTreeMap<String, String>,
-    ) -> Value {
+    ) -> Option<Value> {
         self.canonical_block_state(block_marker, values)
     }
 
@@ -9578,10 +9614,7 @@ impl StdHost {
                     let mut properties = block_declaration_properties(builder);
                     // An intercepted write has already counted. Keep the verified
                     // domains, but never publish any() as an unknown default.
-                    let default_known = self
-                        .jvm_block_owners
-                        .get(marker)
-                        .is_none_or(|owner| owner.default_known());
+                    let default_known = self.block_default_known(marker);
                     if !self.unknown_block_state_definitions.contains(marker)
                         && let Some(state) = self.block_state_properties.get(marker)
                     {
@@ -10196,6 +10229,9 @@ impl StdHost {
             && r.descriptor.ends_with("BlockState;")
             && r.owner.starts_with("net/minecraft/world/level/block/")
         {
+            if !self.block_default_known(marker) {
+                return Ok(None);
+            }
             let mut values = BTreeMap::new();
             if let Some(props) = self.block_state_properties.get(marker) {
                 for (name, info) in props {
@@ -10209,7 +10245,7 @@ impl StdHost {
                     values.insert(name.clone(), value.clone());
                 }
             }
-            return Ok(Some(self.canonical_block_state(marker, values)));
+            return Ok(self.canonical_block_state(marker, values));
         }
         if marker.starts_with("blockstate/") {
             let Some((block, values)) = self.block_states.get(marker).cloned() else {
@@ -10301,12 +10337,7 @@ impl StdHost {
                     };
                     let Some(serialized) = values
                         .get(prop_name)
-                        .or_else(|| {
-                            self.block_default_states
-                                .get(&block)
-                                .and_then(|d| d.get(prop_name))
-                        })
-                        .or_else(|| info.values.first())
+                        .or_else(|| self.known_default_value(&block, prop_name, info))
                     else {
                         return Ok(None);
                     };
@@ -10336,12 +10367,7 @@ impl StdHost {
                     };
                     let Some(serialized) = values
                         .get(prop_name)
-                        .or_else(|| {
-                            self.block_default_states
-                                .get(&block)
-                                .and_then(|d| d.get(prop_name))
-                        })
-                        .or_else(|| info.values.first())
+                        .or_else(|| self.known_default_value(&block, prop_name, info))
                     else {
                         return Ok(None);
                     };
@@ -10371,12 +10397,7 @@ impl StdHost {
                     };
                     let Some(serialized) = values
                         .get(prop_name)
-                        .or_else(|| {
-                            self.block_default_states
-                                .get(&block)
-                                .and_then(|d| d.get(prop_name))
-                        })
-                        .or_else(|| info.values.first())
+                        .or_else(|| self.known_default_value(&block, prop_name, info))
                     else {
                         return Ok(None);
                     };
@@ -10576,7 +10597,7 @@ impl StdHost {
                     };
                     let mut values = values;
                     values.insert(prop_name, value);
-                    return Ok(Some(self.canonical_block_state(&block, values)));
+                    return Ok(self.canonical_block_state(&block, values));
                 }
                 _ => {}
             }

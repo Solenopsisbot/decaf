@@ -2257,7 +2257,9 @@ impl NativeJar {
             let level = probe_block_getter(extraction_id);
             let pos = probe_block_pos(extraction_id);
             let ctx = probe_collision_context(extraction_id);
-            let state_val = host.mint_block_state(marker, state_map.clone());
+            let Some(state_val) = host.mint_block_state(marker, state_map.clone()) else {
+                return Ok(None);
+            };
             let unknown_before = host.unknown_host_call_count();
             let args = [state_val, level, pos, ctx];
             let call = self.invoke_persistent_shape_extraction(

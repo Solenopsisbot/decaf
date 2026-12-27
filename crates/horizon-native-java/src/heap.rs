@@ -4275,10 +4275,12 @@ mod tests {
 
         // Block #1 is NOT referenced directly, only through one of its canonical states in a static.
         let state_only_block = "demo/StateOnlyBlock#1";
-        let state_only_east = host.canonical_block_state(
-            state_only_block,
-            BTreeMap::from([("facing".into(), "east".into())]),
-        );
+        let state_only_east = host
+            .canonical_block_state(
+                state_only_block,
+                BTreeMap::from([("facing".into(), "east".into())]),
+            )
+            .unwrap();
         std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Mod#SAVED_STATELnet/minecraft/world/level/block/state/BlockState;".into(),
             state_only_east.clone(),

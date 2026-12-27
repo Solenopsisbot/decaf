@@ -6128,7 +6128,7 @@ mod tests {
     }
 
     /// Minimal `@Mixin(value = { Target.class })` class file with RuntimeInvisibleAnnotations.
-    fn mixin_class_bytes(name: &str, target_internal: &str) -> Vec<u8> {
+    pub(super) fn mixin_class_bytes(name: &str, target_internal: &str) -> Vec<u8> {
         fn utf8(out: &mut Vec<u8>, value: &str) {
             out.push(1);
             out.extend_from_slice(&(value.len() as u16).to_be_bytes());
@@ -6320,7 +6320,7 @@ mod tests {
         }
     }
 
-    fn jar_from_entries(entries: &[(&str, &[u8])]) -> NativeJar {
+    pub(super) fn jar_from_entries(entries: &[(&str, &[u8])]) -> NativeJar {
         use std::io::Write as _;
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default()

@@ -2,6 +2,10 @@
 //!
 //! Written out because this crate is vendored into mods that pin their game's own
 //! lockfile, so a new crate dependency would break their `--locked` builds.
+use crate::{ClassBody, ClassFile};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
 
 /// The round constants: the first 32 fraction bits of the cube roots of the first 64 primes.
 const ROUND: [u32; 64] = [
@@ -136,9 +140,207 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     digest
 }
 
+/// Digests by the address of the parsed class they were computed from. The `Weak` keeps that
+/// allocation reserved, so no other class can have the address while the row exists, but it
+/// keeps none of the class's contents alive.
+type Digests = BTreeMap<usize, (Weak<ClassBody>, [u8; 32])>;
+
+thread_local! {
+    static DIGESTS: RefCell<Digests> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// [`sha256`] of `class`'s file, computed once per thread for each parsed class: the block rules
+/// ask for the same Mixins at every block constructor. A class is known by its shared body,
+/// never by its name. The body cannot change under a row: `ClassFile`'s `DerefMut` moves the
+/// class to a new allocation while a `Weak` to the old one exists.
+pub(crate) fn class_sha256(class: &ClassFile) -> [u8; 32] {
+    let body = &class.0;
+    let key = Arc::as_ptr(body) as usize;
+    let known = DIGESTS.with_borrow(|digests| {
+        digests
+            .get(&key)
+            .filter(|(known, _)| std::ptr::eq(known.as_ptr(), Arc::as_ptr(body)))
+            .map(|(_, digest)| *digest)
+    });
+    if let Some(digest) = known {
+        return digest;
+    }
+    // Outside the borrow: the first read of a class may inflate it, or refuse a changed jar.
+    let digest = sha256(&class.raw);
+    DIGESTS.with_borrow_mut(|digests| {
+        // Release the rows of dropped classes. A miss has just hashed a file, so this is cheap.
+        digests.retain(|_, (known, _)| known.strong_count() != 0);
+        digests.insert(key, (Arc::downgrade(body), digest));
+    });
+    digest
+}
+
 #[cfg(test)]
 mod tests {
-    use super::sha256;
+    use super::super::initializers::pinned;
+    use super::*;
+    use crate::hotspot_api::HostSession;
+    use crate::hotspot_api::tests::{jar_from_entries, mixin_class_bytes};
+    use crate::{BLOCK_CLASS, GameMixins, LaunchMixinDecisions, Selection, StdHost, Supplied};
+
+    const MIXIN: &str = "demo/mixin/Extras";
+
+    /// Two different files of one class name: only the class file version differs.
+    fn same_name_files() -> [Vec<u8>; 2] {
+        let first = mixin_class_bytes(MIXIN, BLOCK_CLASS);
+        let mut second = first.clone();
+        second[7] += 1;
+        [first, second]
+    }
+
+    fn key(class: &ClassFile) -> usize {
+        Arc::as_ptr(&class.0) as usize
+    }
+
+    fn hex(digest: [u8; 32]) -> String {
+        digest.map(|byte| format!("{byte:02x}")).concat()
+    }
+
+    /// Replace a remembered digest, so an answer shows whether it came from the memo.
+    fn poison(key: usize) {
+        DIGESTS.with_borrow_mut(|digests| digests.get_mut(&key).unwrap().1 = [0; 32]);
+    }
+
+    fn session(mixin: &[u8]) -> HostSession {
+        let jar = jar_from_entries(&[
+            ("demo/mixin/Extras.class", mixin),
+            (
+                "demo.mixins.json",
+                br#"{"package":"demo.mixin","mixins":["Extras"]}"#,
+            ),
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#,
+            ),
+        ]);
+        let mut host = StdHost::with_counted_history();
+        host.link_jar("demo", &jar).unwrap();
+        let primary = crate::NativeJar::from_classes(std::iter::empty::<ClassFile>());
+        let mut session = HostSession::new(primary, host, Arc::default());
+        session.follow_launch_mixin_decisions(LaunchMixinDecisions::default());
+        session
+    }
+
+    /// The launch's selection when its loader gives `supplied` for the Mixin.
+    fn selection(session: &mut HostSession, supplied: Option<&[u8]>) -> Arc<Selection> {
+        let selected = session.enter().selected_game_mixins();
+        assert!(selected.contains_key(MIXIN), "{selected:?}");
+        let table = session.host_mut().linked_classes();
+        let lookup = |name: &str| table.get(name);
+        let mut selection = Selection::build(&selected, vec![], &lookup);
+        selection.resolve_graph_classes(&lookup, &|name| {
+            supplied
+                .filter(|_| name == MIXIN)
+                .map(|bytes| Supplied::Mod(bytes.to_vec()))
+        });
+        Arc::new(selection)
+    }
+
+    fn judged(session: &mut HostSession, selection: &Arc<Selection>) -> Option<Vec<String>> {
+        session
+            .host_mut()
+            .install_game_mixins(GameMixins::Selected(Arc::clone(selection)));
+        session.enter().judged_mixins(BLOCK_CLASS)
+    }
+
+    #[test]
+    fn a_class_digest_belongs_to_one_parsed_class() {
+        DIGESTS.take();
+        let files = same_name_files();
+        let [first, second] = files.each_ref().map(|b| ClassFile::parse(b).unwrap());
+        assert_eq!(first.name, second.name);
+        assert_ne!(sha256(&files[0]), sha256(&files[1]));
+        for _ in 0..2 {
+            assert_eq!(class_sha256(&first), sha256(&files[0]));
+            assert_eq!(class_sha256(&second), sha256(&files[1]));
+        }
+        // A clone shares the row. The same bytes parsed again do not.
+        poison(key(&first));
+        assert_eq!(class_sha256(&first.clone()), [0; 32]);
+        let again = ClassFile::parse(&files[0]).unwrap();
+        assert_eq!(class_sha256(&again), sha256(&files[0]));
+        assert_eq!(DIGESTS.with_borrow(BTreeMap::len), 3);
+    }
+
+    #[test]
+    fn a_changed_class_is_hashed_again() {
+        DIGESTS.take();
+        let [first, second] = same_name_files();
+        let mut class = ClassFile::parse(&first).unwrap();
+        assert_eq!(class_sha256(&class), sha256(&first));
+        // Nothing else holds the class, so only the memo's `Weak` makes this a new body.
+        class.raw = Arc::new(crate::JarBytes::plain(second.clone()));
+        assert_eq!(class_sha256(&class), sha256(&second));
+    }
+
+    #[test]
+    fn dropped_classes_are_released_and_never_answer() {
+        DIGESTS.take();
+        let files = same_name_files();
+        let class = ClassFile::parse(&files[0]).unwrap();
+        let raw = Arc::clone(&class.raw);
+        class_sha256(&class);
+        assert_eq!(Arc::strong_count(&raw), 2);
+        drop(class);
+        assert_eq!(Arc::strong_count(&raw), 1, "the memo keeps no contents");
+        // The allocator likes to hand a freed address straight out again.
+        for bytes in files.iter().cycle().take(64) {
+            let class = ClassFile::parse(bytes).unwrap();
+            assert_eq!(class_sha256(&class), sha256(bytes));
+            assert_eq!(DIGESTS.with_borrow(BTreeMap::len), 1);
+        }
+    }
+
+    #[test]
+    fn pins_keep_their_checks() {
+        DIGESTS.take();
+        let files = same_name_files();
+        let [first, second] = files.each_ref().map(|b| ClassFile::parse(b).unwrap());
+        let pin = hex(sha256(&files[0]));
+        for _ in 0..2 {
+            assert!(pinned(&first, &pin));
+            assert!(!pinned(&second, &pin));
+            assert!(!pinned(&first, ""));
+            assert!(!pinned(&first, &pin[..62]));
+        }
+        // A changed class is refused even when its file still matches.
+        let mut changed = first.clone();
+        changed.super_name.push('x');
+        assert_eq!(class_sha256(&changed), sha256(&files[0]));
+        assert!(!pinned(&changed, &pin));
+        poison(key(&first));
+        assert!(!pinned(&first, &pin), "answered from the memo");
+    }
+
+    #[test]
+    fn judged_mixins_follow_the_installed_selection() {
+        DIGESTS.take();
+        let [first, second] = same_name_files();
+        let (mut a, mut b) = (session(&first), session(&second));
+        let for_a = selection(&mut a, Some(&first));
+        let for_b = selection(&mut b, Some(&second));
+        // The loader gave another file, or none: the Mixin has no digest to match.
+        let other = selection(&mut a, Some(&second));
+        let missing = selection(&mut a, None);
+        let accepted = Some(vec![MIXIN.to_owned()]);
+        for _ in 0..2 {
+            assert_eq!(judged(&mut a, &for_a), accepted);
+            assert_eq!(judged(&mut a, &for_b), None);
+            assert_eq!(judged(&mut a, &other), None);
+            assert_eq!(judged(&mut a, &missing), None);
+            assert_eq!(judged(&mut b, &for_b), accepted);
+            assert_eq!(judged(&mut b, &for_a), None);
+        }
+        assert_eq!(judged(&mut a, &for_a), accepted);
+        let known = key(a.enter().runtime.mixin_class(MIXIN).unwrap());
+        poison(known);
+        assert_eq!(judged(&mut a, &for_a), None, "answered from the memo");
+    }
 
     /// `sha256sum`'s answers, at the lengths where the padding changes shape.
     #[test]
