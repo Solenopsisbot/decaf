@@ -1194,7 +1194,9 @@ than rows; the cache held 86 entries in 436 KiB.
    command or bind a hook, five dedicated servers, four fight bots for 40 s each): saved data
    (`getDataStorage` on the server 6 and a level 2), `getCommands` 3, `registries()` 2, a player's
    `permissions()` 2, `canSend(player.connection, type)` 2, `getRunningThread` 2 and `execute` 1 blocked 20
-   callbacks before and none after (`facade_saved_data.rs`, `facade_server.rs`). All refusals went 94 → 91,
+   callbacks before and none after (`facade_saved_data.rs`, `facade_server.rs`). The level 2 were answered
+   wrongly, with the server's storage; 26.3 gives each dimension its own, so a level's `getDataStorage` is
+   counted and refused again until the dimension's files are read. All refusals went 94 → 91,
    because those callbacks now run on to the next member: a game rule a mod registers (graves), a registry the facts do
    not list, `getServerDirectory` (answered since), `ServerLevel#getChunkSource`. Command feedback keeps its
    style and translation arguments (`facade_text.rs`). Next by count: `getResourceManager` (3: the jars'

@@ -15,7 +15,7 @@ const KEY_METHODS: [(&str, &str); 2] = [("hashCode", "()I"), ("equals", "(Ljava/
 
 /// Whether `object`'s class has its own version of one of `base`'s `methods`. HotSpot gives an
 /// inherited method the ID it has in `base`. Unlike `Class.getMethod`, this loads no class.
-fn overrides(
+pub(super) fn overrides(
     env: &mut JNIEnv,
     object: &JObject,
     base: &JClass,

@@ -107,6 +107,10 @@ fn server_kind(rest: &str) -> HostKind {
         | "saved-data" | "world-border" | "recipe-manager" => HostKind::GameSingleton,
         // `PackSource.BUILT_IN`: the interface's static final, one object for the whole run.
         "pack-source" if rest == "pack-source/BUILT_IN" => HostKind::GameSingleton,
+        // The object `DispenserBlock.DISPENSER_REGISTRY` holds for the brush, for the whole run.
+        "dispense-behavior" if rest == "dispense-behavior/minecraft:brush" => {
+            HostKind::GameSingleton
+        }
         "item"
         | "block"
         | "block-family"
@@ -469,6 +473,7 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
         (false, "data-component-type") => &["net/minecraft/core/component/DataComponentType"],
         (false, "player-list") => &["net/minecraft/server/players/PlayerList"],
         (false, "pack-source") => &["net/minecraft/server/packs/repository/PackSource"],
+        (false, "dispense-behavior") => &["net/minecraft/core/dispenser/DispenseItemBehavior"],
         (false, "server-owned") if key == "game/server-owned/ops" => &[
             "net/minecraft/server/players/ServerOpList",
             "net/minecraft/server/players/StoredUserList",
@@ -1322,6 +1327,10 @@ mod tests {
             ("game/rules/main", HostKind::GameSingleton),
             ("game/registries/layered", HostKind::GameSingleton),
             ("game/pack-source/BUILT_IN", HostKind::GameSingleton),
+            (
+                "game/dispense-behavior/minecraft:brush",
+                HostKind::GameSingleton,
+            ),
             (
                 "game/world-border/minecraft:overworld",
                 HostKind::GameSingleton,

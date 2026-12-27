@@ -8,6 +8,7 @@ import static java.lang.classfile.ClassFile.ACC_SYNTHETIC;
 import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.constant.ConstantDescs.CD_String;
 
+import decaf.rt.placeholder.DispenserBehaviors;
 import decaf.rt.placeholder.ManipulatorWrites;
 import decaf.rt.placeholder.PoiMapWrites;
 import java.lang.classfile.ClassFile;
@@ -161,6 +162,9 @@ public final class Placeholders {
             return null;
         }
         if (declared == Map.class && call.equals(ManipulatorWrites.CALL)) return new ManipulatorWrites(key, call);
+        if (declared == Map.class && call.equals(DispenserBehaviors.CALL)) {
+            return new DispenserBehaviors(key, call, new WeakReference<>(Driver.loader));
+        }
         return make(declared, key, call, shim);
     }
 
@@ -201,13 +205,19 @@ public final class Placeholders {
         return true;
     }
 
+    /** For {@link DispenserBehaviors}: whether {@code loader} is the running session's mod loader. */
+    public static boolean currentLoader(WeakReference<?> loader) {
+        return Driver.loader != null && loader.get() == Driver.loader;
+    }
+
     /** For {@link ManipulatorWrites}, which is outside this package. */
     public static boolean hostComponentType(Object key) {
         return Carriers.componentType(key);
     }
 
     /**
-     * Structure settings, weighted defaults and uniform loot fields use this after counting,
+     * Structure settings, two crafting recipe fields, weighted defaults and uniform loot
+     * fields use this after counting,
      * outside the bridge lock. Ordinary MapCodec answers still refuse at return.
      * This placeholder runs the parent constructor, so CompressorHolder initializes
      * its private cache. The sole non-Object final method, MapCodec.forGetter,
@@ -1564,6 +1574,7 @@ public final class Placeholders {
     public static Refused used(Object self, String site) {
         // The game would have gone on, perhaps to write the map.
         if (self instanceof PoiMapWrites) Bridge.exposePoiMap(false);
+        if (self instanceof DispenserBehaviors) Bridge.exposeDispenserBrush();
         return Refused.alreadyCounted(usedText(site, callOf(self)));
     }
 
@@ -1576,16 +1587,35 @@ public final class Placeholders {
      *
      * <p>One placeholder may be locked: the admitted {@link ManipulatorWrites}, a field known to
      * be non-null whose one object the bridge keeps. Every other check still refuses it.
+     *
+     * <p>One counted call's result may be null-checked ({@link #builtConsumable}).
      */
     public static Object checked(Object operand, String site) {
         if (isPlaceholder(operand)) {
             if (site.equals("monitorenter") && liveManipulators(operand)) return operand;
+            if ((site.equals("ifnull") || site.equals("ifnonnull")) && builtConsumable(operand)) {
+                return operand;
+            }
             throw used(operand, site);
         }
         if (operand instanceof Enum<?> && isToStringSite(site)) {
             decaf.rt.sandbox.Boundary.checkStandardSystemPropertyToString(operand);
         }
         return operand;
+    }
+
+    private static final String CONSUMABLE_BUILD = "net/minecraft/world/item/component/Consumable$Builder"
+            + "#build()Lnet/minecraft/world/item/component/Consumable;";
+
+    /**
+     * Whether {@code operand} is the counted result of a {@code Consumable.Builder.build()} the
+     * bridge followed from its factory. 26.3's body is {@code new Consumable(...)} and
+     * {@code areturn}, so the game's value is not null. Nothing else about it is known: a cast,
+     * a comparison and every member still refuse. Rust knows the session, the build and the
+     * selected Mixins; the call's name alone proves nothing.
+     */
+    private static boolean builtConsumable(Object operand) {
+        return CONSUMABLE_BUILD.equals(callOf(operand)) && Bridge.consumableBuilt(operand);
     }
 
     /**
@@ -2202,5 +2232,11 @@ public final class Placeholders {
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
+    }
+
+    /** Refuse the unknown key by its own origin, and also invalidate the map. */
+    public static Refused unknownDispenserKey(Object key, String site) {
+        Bridge.exposeDispenserBrush();
+        return used(key, site);
     }
 }

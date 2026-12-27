@@ -1270,6 +1270,82 @@ mod tests {
         }
     }
 
+    /// The real files: the only Mixins the recorded launch selects on `Structure` and `Timeline`
+    /// leave the `CODEC` each stores. A plugin that may edit the class closes it.
+    #[test]
+    #[ignore = "requires DECAF_BLOCK_CACHE_JARS with the three pack jars"]
+    fn the_packs_mixins_keep_the_structure_and_timeline_codecs() {
+        use std::io::{Cursor, Read};
+        const STRUCTURE: &str = "net/minecraft/world/level/levelgen/structure/Structure";
+        const TIMELINE: &str = "net/minecraft/world/timeline/Timeline";
+        let dir = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        for (jar, package, name, target, plugin) in [
+            (
+                "notenoughcrashes-fabric-4.5.1+26.3.jar",
+                "fudge/notenoughcrashes/mixins",
+                "diagnostics/MixinStructure",
+                STRUCTURE,
+                Some("fudge.notenoughcrashes.stacktrace.SourceMapPlugin"),
+            ),
+            (
+                "villagesandpillages-fabric-2.0.0+mc26.3.jar",
+                "com/faboslav/villagesandpillages/common/mixin",
+                "StructureMixin",
+                STRUCTURE,
+                None,
+            ),
+            (
+                "lithostitched-2.0.8-fabric-26.3.jar",
+                "dev/worldgen/lithostitched/mixin",
+                "common/TimelineAccessor",
+                TIMELINE,
+                None,
+            ),
+        ] {
+            let bytes = std::fs::read(dir.join(jar)).unwrap();
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+            let mut classes = BTreeMap::<String, ClassFile>::new();
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).unwrap();
+                let Some(class) = entry
+                    .name()
+                    .expect("a class file name")
+                    .strip_suffix(".class")
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                // A `module-info` is no class to look up.
+                if let Ok(file) = ClassFile::parse(&bytes) {
+                    classes.insert(class, file);
+                }
+            }
+            let lookup = |name: &str| classes.get(name);
+            let mixin = format!("{package}/{name}");
+            assert!(classes.contains_key(&mixin), "{mixin}");
+            let rows = BTreeMap::from([(mixin.clone(), BTreeSet::from([target.to_owned()]))]);
+            for (plugin, expected) in [(plugin, true), (Some("other.Plugin"), false)] {
+                let mut selection = Selection::build(&rows, Vec::new(), &lookup);
+                let configs = [config(&package.replace('/', "."), plugin)];
+                let plugins = selection.plugin_configs(&configs, &lookup);
+                let scan = PackScan::new([]).watch(plugins.watched());
+                selection.judge_plugins(&plugins, &lookup, &scan);
+                let cached = Selection::from_bytes(&selection.to_bytes()).unwrap();
+                for selection in [selection, cached] {
+                    let mut host = StdHost::new();
+                    host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+                    assert_eq!(
+                        host.game_static_exact(target, "CODEC", "Lcom/mojang/serialization/Codec;"),
+                        expected,
+                        "{mixin} {plugin:?}"
+                    );
+                }
+            }
+        }
+    }
+
     fn config(package: &str, plugin: Option<&str>) -> MixinConfig {
         MixinConfig {
             path: "demo.mixins.json".into(),

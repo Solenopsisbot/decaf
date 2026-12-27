@@ -3,13 +3,9 @@
 //! `registerForHolder` makes the same `WritableRegistry.register(key, value, BUILT_IN)` call as
 //! `register` and differs only in what it returns. Puzzles Lib's `registerBlock` uses it, so each
 //! of Stoneworks' 607 blocks reached the host by this road alone and stayed without a declaration.
-//!
-//! Two kinds of block are declared here, as `register` declares them. One is the verified, never
-//! placeable `BaseEntityBlock` (`hotspot_api/blocks/entity_blocks.rs`). The other is an object of
-//! exactly `Block`: the game's own class, so no jar code answers its placement, use, shape or
-//! drops. Every other block is recorded without a declaration, as before: a jar's subclass, and
-//! the vanilla ones (`StairBlock`, `SlabBlock`, `WallBlock`, `RotatedPillarBlock`), whose
-//! constructors are counted.
+//! This path shares the normal registration checks for plain blocks, slabs, stairs,
+//! walls, rotated pillars and verified block entities. Subclasses and unverified
+//! settings never imply a template.
 //!
 //! A plain block still gets no declaration, and one count that says why, when:
 //!
@@ -21,6 +17,7 @@
 //! What its declaration cannot carry (map color, sounds, instrument) is counted by
 //! `declare_registration`, once per setting and block.
 use crate::builder_settings::{BuilderSettings, facet};
+use crate::hotspot_api::blocks::{slabs, stairs, walls};
 use crate::{BLOCK_CLASS, RegistryDeclaration, StdHost, Value, expect_ref, jar_object};
 
 const BLOCK: &str = "minecraft:block";
@@ -32,7 +29,7 @@ pub(crate) const BEHAVIOUR: &str = "net/minecraft/core/Registry#register minecra
 
 /// Whether the block collides, moves an entity and ticks as `BlockBehaviour$Properties.of()` has
 /// it: `hasCollision`, no random ticks and both factors `1.0F`.
-fn plain_behaviour(row: &BuilderSettings) -> bool {
+pub(crate) fn plain_behaviour(row: &BuilderSettings) -> bool {
     !row.unknown(facet::COLLISION | facet::SPEED_FACTOR | facet::JUMP_FACTOR | facet::RANDOM_TICKS)
         && !row.contains_key("noCollision")
         && !row.contains_key("randomTicks")
@@ -49,7 +46,14 @@ impl StdHost {
         id: &str,
         block: &Value,
     ) -> Option<RegistryDeclaration> {
-        if !self.is_entity_block(block) {
+        if !self.is_entity_block(block)
+            && !self.is_retained_pillar(block)
+            // `declare_registration` asks these three for their own proof.
+            && !matches!(
+                jar_object::object_class(block),
+                Some(slabs::CLASS | stairs::CLASS | walls::CLASS)
+            )
+        {
             // An object, never text that spells its key.
             if jar_object::object_class(block) != Some(BLOCK_CLASS) {
                 return None;

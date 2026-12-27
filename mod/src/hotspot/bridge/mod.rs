@@ -29,10 +29,13 @@ mod chat_values;
 mod colors;
 pub(crate) mod command_source;
 mod component_fields;
+mod consumables;
+mod dispenser;
 mod effect_proofs;
 mod entity_data;
 mod entity_freeze;
 pub(crate) mod entity_refusals;
+mod entity_type_matchers;
 mod equipment;
 mod fabric_attachment;
 mod file_to_id;
@@ -54,6 +57,8 @@ mod registry_keys;
 mod reload_listeners;
 mod root_stream;
 mod routes;
+mod saved_data_flags;
+mod saved_data_types;
 mod schema_flag;
 mod server_objects;
 mod server_views;
@@ -563,6 +568,11 @@ pub struct Backend {
     poi_map_replaced: bool,
     /// Something may have taken an id out of a registry (`registry_keys.rs`). Never cleared.
     registry_keys_exposed: bool,
+    /// Something may have replaced the brush's dispenser behavior (`dispenser.rs`). Never cleared.
+    brush_behavior_exposed: bool,
+    /// The boxed call being answered registers a dispenser behavior, and its item is not known yet
+    /// (`State::boxed_answer`).
+    brush_register_open: bool,
     /// Something called `BlockFamilies.familyBuilder`, so its map may hold families
     /// `block_enums.rs` does not know. Never cleared.
     block_family_added: bool,
@@ -2529,6 +2539,8 @@ impl State {
             poi_register_open: false,
             poi_map_replaced: false,
             registry_keys_exposed: false,
+            brush_behavior_exposed: false,
+            brush_register_open: false,
             block_family_added: false,
             facts: Arc::clone(&facts),
         };
@@ -4299,7 +4311,12 @@ impl State {
                 Some(value) if self.backend.host().closed_level(value) => {
                     Err(Fail::Refuse("closed server level".into()))
                 }
-                Some(value) => Ok(value.clone()),
+                Some(value) => {
+                    // A placeholder returned by getStatic already has a handle.
+                    // Its second trip through the bridge never goes through mint.
+                    self.backend.brush_behavior_exposed |= dispenser::is_registry(value);
+                    Ok(value.clone())
+                }
                 None => Err(Fail::Refuse(format!("stale or unlinked handle {code}"))),
             };
         }
@@ -4454,7 +4471,12 @@ impl State {
                 Some(value) if self.backend.host().closed_level(value) => {
                     Err(Fail::Refuse("closed server level".into()))
                 }
-                Some(value) => Ok(value.clone()),
+                Some(value) => {
+                    // A placeholder returned by getStatic already has a handle.
+                    // Its second trip through the bridge never goes through mint.
+                    self.backend.brush_behavior_exposed |= dispenser::is_registry(value);
+                    Ok(value.clone())
+                }
                 None => Err(Fail::Refuse(format!("stale or unlinked handle {code}"))),
             };
         }
@@ -4629,6 +4651,9 @@ impl State {
             if text == poi_types::MAP_KEY {
                 // The game's own code gets the map, and may write it.
                 self.backend.poi_map_exposed = true;
+            }
+            if text == dispenser::MAP_KEY {
+                self.backend.brush_behavior_exposed = true;
             }
             Value::Host(HostRef::new(HostKind::UnknownValue, text))
         } else if cls == "sun/nio/fs/UnixPath" {
@@ -7044,6 +7069,13 @@ impl State {
         // byNameCodec().dispatch (MapCodecCodec), and 28..51
         // LIST_OBJECT_CODEC, SINGLE_CODEC.listOf().xmap (Codec$2).
         // StructureSelectionEntry 0..8 stores RecordCodecBuilder.create.
+        // Structure 26..35 and MaterialRule 24..33 (HOLDER_CODEC) store
+        // RegistryCodecs.holder(key, DIRECT_CODEC), a RegistryFileCodec.
+        // Timeline 0..6 stores holder(key), a RegistryFixedCodec. Biome's
+        // TemperatureModifier 36..44 and GrassColorModifier 51..59 store
+        // StringRepresentable.fromEnum's EnumCodec. EnvironmentAttributeMap
+        // 13..21 stores Codec.lazyInitialized (RecursiveCodec). None of the
+        // four classes or their superclasses declares a registration default.
         // StructurePoolElement 0..25 stores byNameCodec().dispatch, a
         // MapCodecCodec. C2ME may put its SynchronizedCodec around that. Neither
         // class declares a registration default.
@@ -7092,6 +7124,27 @@ impl State {
                     | (
                         "net/minecraft/world/level/levelgen/structure/StructureSet$StructureSelectionEntry",
                         "CODEC"
+                    )
+                    | (
+                        "net/minecraft/world/level/levelgen/structure/Structure",
+                        "CODEC"
+                    )
+                    | (
+                        "net/minecraft/world/level/biome/Biome$TemperatureModifier",
+                        "CODEC"
+                    )
+                    | (
+                        "net/minecraft/world/level/biome/BiomeSpecialEffects$GrassColorModifier",
+                        "CODEC"
+                    )
+                    | ("net/minecraft/world/timeline/Timeline", "CODEC")
+                    | (
+                        "net/minecraft/world/attribute/EnvironmentAttributeMap",
+                        "CODEC"
+                    )
+                    | (
+                        "net/minecraft/world/level/levelgen/material/rule/MaterialRule",
+                        "HOLDER_CODEC"
                     )
                     | (INCLUSIVE_RANGE, "INT")
             );
@@ -7840,6 +7893,10 @@ impl State {
         args: Option<&JObjectArray>,
     ) -> Result<Produced<'l>, Fail> {
         let answer = self.boxed_route_answer(env, id, kind, recv, args);
+        if std::mem::take(&mut self.backend.brush_register_open) {
+            // Its item may be the brush.
+            self.backend.brush_behavior_exposed = true;
+        }
         if std::mem::take(&mut self.backend.poi_register_open)
             && !matches!(answer, Ok(Produced::PoiType(_)))
         {
@@ -7878,6 +7935,9 @@ impl State {
     ) -> Result<Produced<'l>, Fail> {
         // Binds models, checks the route's kind and notes it (w1220 P5 re-check, R-P1-2).
         let route = self.enter_boxed_route(id, kind)?;
+        if self.backend.brush_register_open && self.registers_other_item(env, args)? {
+            self.backend.brush_register_open = false;
+        }
         if route.member.owner == STRING_REPRESENTABLE
             && route.member.name == "fromEnum"
             && (!recv.is_null()
@@ -8042,6 +8102,14 @@ impl State {
         if let Some(answer) = self.poi_type_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
+        if let Some(answer) = self.saved_data_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
+        if let Some(answer) =
+            self.saved_data_type_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
+            return Ok(answer);
+        }
         if let Some(answer) =
             self.player_identity_answer(env, &route, receiver.as_ref(), recv, args)?
         {
@@ -8057,6 +8125,11 @@ impl State {
         }
         if let Some(answer) =
             self.state_predicate_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
+            return Ok(answer);
+        }
+        if let Some(answer) =
+            self.entity_type_test_answer(env, &route, receiver.as_ref(), recv, args)?
         {
             return Ok(answer);
         }
@@ -9045,6 +9118,17 @@ impl Backend {
         arrays: &[(usize, String, Vec<Value>)],
         literal_rule: bool,
     ) -> Result<Value, Fail> {
+        // Scalar and object lanes can pass an adopted map by handle,
+        // without asking the JVM to describe the object again.
+        if !self.brush_behavior_exposed
+            && (receiver.is_some_and(dispenser::is_registry)
+                || args.iter().any(dispenser::is_registry)
+                || arrays
+                    .iter()
+                    .any(|(_, _, elems)| elems.iter().any(dispenser::is_registry)))
+        {
+            self.brush_behavior_exposed = true;
+        }
         if vec3_values::closes(&route.member, receiver) {
             return Err(Fail::Refuse("a Vec3 was written past the bridge".into()));
         }
@@ -9947,7 +10031,7 @@ pub(crate) enum Produced<'l> {
     CountedFloatFactory(Value, Arc<str>, bool),
     /// A fresh EnumCodec. Verify the factory and linked object after encoding.
     FromEnum(Value, Arc<str>, JObject<'l>),
-    /// This one MapCodec field needs a normally constructed placeholder.
+    /// One of the [`final_getter_field`] MapCodecs, which need a normally constructed placeholder.
     CountedSettingsField(Value, Arc<str>, i32),
     /// Three counted registrations need fresh, independently verified results.
     CountedWeighted(Value, JObject<'l>, u64),
@@ -9987,9 +10071,16 @@ pub(crate) enum Produced<'l> {
     /// A `StatePropertiesPredicate` builder or its product (`state_predicates.rs`), made through
     /// their own constructor routes with the state released.
     StatePredicate(state_predicates::Call),
+    /// `EntityTypeTest.forClass` or its product's `tryCast` (`entity_type_matchers.rs`), run with
+    /// the state released.
+    EntityTypeTest(entity_type_matchers::Call<'l>),
     /// A mod's own `PoiType`, or a call of `PoiTypes` or `PoiHelper` (`poi_types.rs`), run with the
     /// state released.
     PoiType(poi_types::Call<'l>),
+    /// `setDirty()` on a mod's own `SavedData` (`saved_data_flags.rs`), run released.
+    SavedData(saved_data_flags::Call<'l>),
+    /// A mod's own `SavedDataType` (`saved_data_types.rs`), run with the state released.
+    SavedDataType(saved_data_types::Call<'l>),
     /// `SynchedEntityData.defineId` and its accessor (`entity_data.rs`), run released.
     EntityData(entity_data::Call<'l>),
     /// `VoxelShape.forAllBoxes`: the mod's consumer, run with the state released.
@@ -10130,9 +10221,11 @@ fn produced<'l>(
         return Produced::CountedStaticField(answer, Arc::clone(&route.result), id);
     }
     if route.kind == RouteKind::StaticField
-        && route.member.owner == SETTINGS_OWNER
-        && route.member.name == "CODEC"
-        && route.member.descriptor == "Lcom/mojang/serialization/MapCodec;"
+        && final_getter_field(
+            &route.member.owner,
+            &route.member.name,
+            &route.member.descriptor,
+        )
         && matches!(&answer, Value::Host(h) if h.kind() == HostKind::UnknownValue
             && h.key() == placeholder_key(&route.member))
     {
@@ -10959,8 +11052,26 @@ fn weighted_placeholder<'l>(
 const SETTINGS_OWNER: &str =
     "net/minecraft/world/level/levelgen/structure/Structure$StructureSettings";
 
+/// The static MapCodec fields whose counted read may be captured by DFU's final `forGetter`.
+/// 26.3 stores the two recipe fields once, in straight-line initializers (javap):
+/// `CraftingBookInfo.<clinit>` 0..14 the `RecordCodecBuilder.mapCodec` result of
+/// `Recipe$BookInfo.mapCodec`, and `ShapedRecipePattern.<clinit>` 0..16 a `MapCodec.flatXmap`
+/// result. Both are non-null, and no `MapCodec` can override `forGetter`.
+fn final_getter_field(owner: &str, name: &str, descriptor: &str) -> bool {
+    descriptor == "Lcom/mojang/serialization/MapCodec;"
+        && matches!(
+            (owner, name),
+            (SETTINGS_OWNER, "CODEC")
+                | (
+                    "net/minecraft/world/item/crafting/CraftingRecipe$CraftingBookInfo"
+                        | "net/minecraft/world/item/crafting/ShapedRecipePattern",
+                    "MAP_CODEC"
+                )
+        )
+}
+
 /// The ordinary #705 MapCodec plan rejects a mutable superclass and a final
-/// method. Only this already-counted static route may install a normally built
+/// method. Only these already-counted static routes may install a normally built
 /// placeholder with the pinned final forGetter. No class loading or parent
 /// constructor runs while borrowing bridge state.
 fn prepare_settings_placeholder(env: &mut JNIEnv, route: i32, answer: &Value) -> Result<(), Fail> {
@@ -10974,9 +11085,14 @@ fn prepare_settings_placeholder(env: &mut JNIEnv, route: i32, answer: &Value) ->
             || !state.facts.try_member(route as usize).is_some_and(|field| {
                 field.field
                     && field.is_static
-                    && field.owner == SETTINGS_OWNER
-                    && field.name == "CODEC"
-                    && field.desc == "Lcom/mojang/serialization/MapCodec;"
+                    && final_getter_field(field.owner, field.name, field.desc)
+                    // A Mixin that could change the store leaves the read refused.
+                    // Settings predate this gate and keep their admission.
+                    && (field.owner == SETTINGS_OWNER
+                        || state
+                            .backend
+                            .host()
+                            .game_static_exact(field.owner, field.name, field.desc))
             })
         {
             return Err(Fail::Placeholder(placeholder_member(key)));
@@ -11182,6 +11298,15 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::EntityTypeTest(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::StatePredicate(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
@@ -11210,6 +11335,24 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::HolderReference(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::SavedData(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::SavedDataType(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
@@ -15075,6 +15218,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             poi_types::record_tag as *mut std::ffi::c_void,
         ),
         native(
+            "consumableBuilt",
+            "(Ljava/lang/Object;)Z",
+            consumables::built as *mut std::ffi::c_void,
+        ),
+        native(
             "categoryExtended",
             "(Ljava/lang/Object;)Z",
             mob_categories::extended as *mut std::ffi::c_void,
@@ -15098,6 +15246,16 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "exposeRegistryKeys",
             "()V",
             registry_keys::expose_keys as *mut std::ffi::c_void,
+        ),
+        native(
+            "dispenserBrushBehavior",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            dispenser::brush_behavior as *mut std::ffi::c_void,
+        ),
+        native(
+            "exposeDispenserBrush",
+            "()V",
+            dispenser::expose_brush as *mut std::ffi::c_void,
         ),
         native(
             "allocateExactDfuShim",

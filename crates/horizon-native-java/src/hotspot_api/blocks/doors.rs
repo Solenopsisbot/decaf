@@ -89,20 +89,21 @@ impl StdHost {
             })
     }
 
-    /// Spell out, on the declaration of a door or of a block with a block entity
-    /// (`entity_blocks.rs`), each setting its builder never wrote: a template lends its own for one
-    /// left out.
+    /// Spell out, on the declaration of a door, slab, stair, wall, pillar or block with a block
+    /// entity (`entity_blocks.rs`), each setting its builder never wrote: a template lends its own
+    /// for one left out.
     pub(crate) fn declare_door_defaults(
         &self,
         marker: &str,
         builder: &BuilderSettings,
         properties: &mut BTreeMap<String, String>,
     ) {
-        if self
-            .jvm_block_owners
-            .get(marker)
-            .is_none_or(|owner| !matches!(owner.vanilla_base.as_str(), CLASS | ENTITY_BASE))
-        {
+        if self.jvm_block_owners.get(marker).is_none_or(|owner| {
+            !matches!(
+                owner.vanilla_base.as_str(),
+                CLASS | pillars::CLASS | slabs::CLASS | stairs::CLASS | walls::CLASS | ENTITY_BASE
+            )
+        }) {
             return;
         }
         for (setting, property, value) in DEFAULTS {

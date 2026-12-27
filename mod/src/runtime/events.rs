@@ -1744,6 +1744,10 @@ pub struct EventFacade {
     /// `None` (the default) makes a read refuse and count instead of answering a made-up 0.
     pub max_players: Option<i32>,
     pub players: Vec<FacadePlayer>,
+    /// Whether `players` stands in the order of vanilla's `PlayerList.players`, seen from its
+    /// first member on: a login appends, a respawn moves its player to the end. `false` (the
+    /// default) makes `getPlayers().toArray()` refuse and count for two or more players.
+    pub players_in_order: bool,
     /// Players leaving in this firing (`PlayerLeave`): off `players`, as
     /// `getPlayers()` reads it, but still the objects earlier firings handed
     /// out, so their key keeps their session, life and id.
@@ -3070,6 +3074,20 @@ impl StdHost {
             )
         {
             return Some(Ok(marker(crate::runtime::recipe_models::RECIPE_MANAGER_KEY.into())));
+        }
+        // The server's saved data. A level's is another storage, over that dimension's own
+        // files (`facade_saved_data.rs`): counted, and refused rather than given the server's.
+        if facade_server::is_data_storage(r) {
+            match kind {
+                Facade::Server if self.game_event.is_some() => {
+                    return Some(Ok(facade_server::server_data_storage()));
+                }
+                Facade::Level(_) => {
+                    let _ = self.unknown_host_call(r);
+                    return Some(Err(NativeError::UnknownHostCall(r.clone())));
+                }
+                _ => {}
+            }
         }
         if matches!(
             kind,

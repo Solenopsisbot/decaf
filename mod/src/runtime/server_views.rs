@@ -1,6 +1,6 @@
 //! Server-owned collection views. A view key is opaque to the ordinary JDK collection
 //! models. Only the host that minted it can resolve it, including its derived cursors.
-use crate::runtime::events::ServerLevels;
+use crate::runtime::events::{GameEvent, ServerLevels};
 use crate::runtime::{HostKind, HostRef, MethodRef, NativeError, StdHost, Value, host_ref::Methods};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -443,6 +443,23 @@ impl StdHost {
         }
     }
 
+    /// `getPlayers().toArray()`: vanilla's `PlayerList.players` is an `ArrayList`, so each call
+    /// makes a new `Object[]` of the members in order, the same objects its iterator hands out.
+    /// A sublist or an unmodifiable view of it copies its own members alike. Answered only in a
+    /// server tick's own firing (no login, respawn or logout is half done there) and only when
+    /// the order is known: one member at most, or a façade that followed it. A level's own
+    /// `players()` keeps another order, so it stays counted.
+    fn players_array(&mut self, view: &View, values: Vec<Value>) -> Option<Value> {
+        let firing = self.game_event.as_ref()?;
+        let settled = matches!(
+            firing.event,
+            GameEvent::ServerTickStart | GameEvent::ServerTickEnd
+        );
+        let ordered = firing.facade.players.len() < 2 || firing.facade.players_in_order;
+        (view.source == Source::Players(None) && settled && ordered)
+            .then(|| self.store_player_array(values))
+    }
+
     // Observe every installed firing, even if no cursor is read in between.
     // Index only the sources in use. size, hasNext and next don't scan players.
     pub(crate) fn refresh_player_views(&mut self) {
@@ -734,6 +751,10 @@ impl StdHost {
                 }
                 _ => None,
             };
+        }
+        if (name, desc) == ("toArray", "()[Ljava/lang/Object;") && args.is_empty() {
+            let values = slice.to_vec();
+            return self.players_array(&view, values);
         }
         view.revision = revision;
         match (name, desc, args) {

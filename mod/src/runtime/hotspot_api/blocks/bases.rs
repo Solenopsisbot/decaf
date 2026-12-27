@@ -9,12 +9,16 @@ use super::*;
 
 pub(super) const CHAIN: &str = "net/minecraft/world/level/block/ChainBlock";
 pub(super) const DOOR: &str = "net/minecraft/world/level/block/DoorBlock";
+pub(super) const SLAB: &str = "net/minecraft/world/level/block/SlabBlock";
+pub(super) const STAIR: &str = "net/minecraft/world/level/block/StairBlock";
+pub(super) const STAIR_CTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
+pub(super) const WALL: &str = "net/minecraft/world/level/block/WallBlock";
 pub(super) const SHULKER: &str = "net/minecraft/world/level/block/ShulkerBoxBlock";
 pub(super) const STAINED_GLASS: &str = "net/minecraft/world/level/block/StainedGlassBlock";
 pub(super) const DOUBLE_PLANT: &str = "net/minecraft/world/level/block/DoublePlantBlock";
 pub(super) const VEGETATION: &str = "net/minecraft/world/level/block/VegetationBlock";
 pub(super) const LANTERN: &str = "net/minecraft/world/level/block/LanternBlock";
-const ROTATED_PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock";
+pub(super) const ROTATED_PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock";
 const DIRECTIONAL: &str = "net/minecraft/world/level/block/DirectionalBlock";
 const HORIZONTAL: &str = "net/minecraft/world/level/block/HorizontalDirectionalBlock";
 pub(super) const BEEHIVE: &str = "net/minecraft/world/level/block/BeehiveBlock";
@@ -170,6 +174,16 @@ const BASES: &[Base] = &[
         default: &[],
         registers: 1,
     },
+    // RotatedPillarBlock.createBlockStateDefinition adds AXIS (0..15). Its <init> calls
+    // Block (0..2), then 5..22 registers defaultBlockState() with AXIS=y.
+    Base {
+        class: ROTATED_PILLAR,
+        properties: &["AXIS"],
+        // getstatic RotatedPillarBlock.AXIS (7).
+        reads: &[(ROTATED_PILLAR, "AXIS", &[])],
+        default: &[("AXIS", "y")],
+        registers: 2,
+    },
     // ChainBlock.createBlockStateDefinition adds WATERLOGGED (0..11) and AXIS
     // (14..24). RotatedPillarBlock.<init> 5..22 registers AXIS=y; ChainBlock.<init>
     // 5..41 registers any() with WATERLOGGED=false and AXIS=y.
@@ -216,6 +230,72 @@ const BASES: &[Base] = &[
             ("DOOR_HINGE", "left"),
             ("POWERED", "false"),
             ("DOUBLE_BLOCK_HALF", "lower"),
+        ],
+        registers: 2,
+    },
+    // SlabBlock.createBlockStateDefinition adds TYPE and WATERLOGGED (0..17).
+    // SlabBlock(Properties) 0..2 calls Block, then 5..35 registers
+    // defaultBlockState(), which is any(), with TYPE=bottom and WATERLOGGED=false.
+    Base {
+        class: SLAB,
+        properties: &["SLAB_TYPE", "WATERLOGGED"],
+        // getstatic SlabBlock.TYPE (7) and WATERLOGGED (13).
+        reads: &[(SLAB, "TYPE", &[]), (SLAB, "WATERLOGGED", &[])],
+        default: &[("SLAB_TYPE", "bottom"), ("WATERLOGGED", "false")],
+        registers: 2,
+    },
+    // StairBlock.createBlockStateDefinition adds FACING, HALF, SHAPE and WATERLOGGED (0..29).
+    // StairBlock(BlockState, Properties) 0..2 calls Block, then 5..65 registers any() with
+    // FACING=north, HALF=bottom, SHAPE=straight and WATERLOGGED=false. The rest stores the
+    // state and its block (68..78).
+    Base {
+        class: STAIR,
+        properties: &["HORIZONTAL_FACING", "HALF", "STAIRS_SHAPE", "WATERLOGGED"],
+        // getstatic StairBlock.FACING (7), HALF (13), SHAPE (19), WATERLOGGED (25).
+        reads: &[
+            (STAIR, "FACING", &[]),
+            (STAIR, "HALF", &[]),
+            (STAIR, "SHAPE", &[]),
+            (STAIR, "WATERLOGGED", &[]),
+        ],
+        default: &[
+            ("HORIZONTAL_FACING", "north"),
+            ("HALF", "bottom"),
+            ("STAIRS_SHAPE", "straight"),
+            ("WATERLOGGED", "false"),
+        ],
+        registers: 2,
+    },
+    // WallBlock.createBlockStateDefinition adds UP, NORTH, EAST, WEST, SOUTH and
+    // WATERLOGGED. WallBlock(Properties) 0..2 calls Block, then 5..90 registers
+    // any() with UP=true, the four sides none and WATERLOGGED=false. The rest makes
+    // its two shape functions (99, 111).
+    Base {
+        class: WALL,
+        properties: &[
+            "UP",
+            "NORTH_WALL",
+            "EAST_WALL",
+            "WEST_WALL",
+            "SOUTH_WALL",
+            "WATERLOGGED",
+        ],
+        // getstatic of WallBlock's own six (8, 14, 20, 26, 32, 38).
+        reads: &[
+            (WALL, "UP", &[]),
+            (WALL, "NORTH", &[]),
+            (WALL, "EAST", &[]),
+            (WALL, "WEST", &[]),
+            (WALL, "SOUTH", &[]),
+            (WALL, "WATERLOGGED", &[]),
+        ],
+        default: &[
+            ("UP", "true"),
+            ("NORTH_WALL", "none"),
+            ("EAST_WALL", "none"),
+            ("WEST_WALL", "none"),
+            ("SOUTH_WALL", "none"),
+            ("WATERLOGGED", "false"),
         ],
         registers: 2,
     },
@@ -321,6 +401,9 @@ pub(super) fn registers_only_in_constructors(class: &str) -> bool {
             | cross_collision::CLASS
             | CHAIN
             | DOOR
+            | SLAB
+            | STAIR
+            | WALL
             | SHULKER
             | DOUBLE_PLANT
             | VEGETATION
@@ -351,6 +434,22 @@ const ALIASES: &[(&str, &str, &str, &str, &str)] = &[
     (DOOR, "HINGE", ENUM, PROPERTIES, "DOOR_HINGE"),
     (DOOR, "OPEN", BOOLEAN, PROPERTIES, "OPEN"),
     (DOOR, "POWERED", BOOLEAN, PROPERTIES, "POWERED"),
+    // SlabBlock.<clinit> 0..9.
+    (SLAB, "TYPE", ENUM, PROPERTIES, "SLAB_TYPE"),
+    (SLAB, "WATERLOGGED", BOOLEAN, PROPERTIES, "WATERLOGGED"),
+    // StairBlock.<clinit> 0..21.
+    (STAIR, "FACING", ENUM, HORIZONTAL, "FACING"),
+    (STAIR, "HALF", ENUM, PROPERTIES, "HALF"),
+    (STAIR, "SHAPE", ENUM, PROPERTIES, "STAIRS_SHAPE"),
+    (STAIR, "WATERLOGGED", BOOLEAN, PROPERTIES, "WATERLOGGED"),
+    // WallBlock.<clinit> 0..27 and 66..69. `StdHost::block_property_alias` answers these
+    // reads first; the rows give [`fields`] the same descriptors.
+    (WALL, "UP", BOOLEAN, PROPERTIES, "UP"),
+    (WALL, "NORTH", ENUM, PROPERTIES, "NORTH_WALL"),
+    (WALL, "EAST", ENUM, PROPERTIES, "EAST_WALL"),
+    (WALL, "WEST", ENUM, PROPERTIES, "WEST_WALL"),
+    (WALL, "SOUTH", ENUM, PROPERTIES, "SOUTH_WALL"),
+    (WALL, "WATERLOGGED", BOOLEAN, PROPERTIES, "WATERLOGGED"),
     // DirectionalBlock.<clinit> 0..3, ShulkerBoxBlock.<clinit> 14..17.
     (DIRECTIONAL, "FACING", ENUM, PROPERTIES, "FACING"),
     (SHULKER, "FACING", ENUM, DIRECTIONAL, "FACING"),
@@ -490,6 +589,12 @@ pub(super) const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
     (CHAIN, &[]),
     (ROTATED_PILLAR, &[]),
     (DOOR, &[]),
+    // Its two shapes are `Block.column` (12..37).
+    (SLAB, &[]),
+    // Its shapes are `Block.column`, `Block.box` and `Shapes` methods (24..153).
+    (STAIR, &[]),
+    // Its maps and test shapes come from Maps, Direction, Block and Shapes methods only.
+    (WALL, &[]),
     (HORIZONTAL, &[]),
     (DIRECTIONAL, &[]),
     (SHULKER, &[]),

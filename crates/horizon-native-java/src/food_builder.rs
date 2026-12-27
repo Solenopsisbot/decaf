@@ -559,6 +559,22 @@ impl StdHost {
         Some(Ok(receiver.clone()))
     }
 
+    /// Whether `value` is this host's counted `Consumable.Builder.build()` of a
+    /// builder followed from its factory, so the game's value is not null. 26.3
+    /// offsets 0-27 are `new Consumable(..)` and `areturn`, and no selected
+    /// Mixin may change that body. Nothing about the record's contents is known.
+    #[doc(hidden)]
+    pub fn built_consumable(&self, value: &Value) -> bool {
+        self.emit_unknown_value_markers
+            && !self.strict_unknown_host_calls
+            && self.game_class_untargeted(CONSUMABLES)
+            && self.game_class_untargeted(CONSUMABLE_BUILDER)
+            && matches!(
+                self.food_product(value, CONSUMABLE_BUILDER, CONSUMABLE_BUILD),
+                Some(Product::Consumable(_))
+            )
+    }
+
     fn food_product(&self, value: &Value, owner: &str, descriptor: &str) -> Option<Product> {
         let Value::Host(product) = value else {
             return None;
@@ -1423,6 +1439,57 @@ mod tests {
             assert_eq!(text.as_deref(), stored.then_some(name));
             assert_eq!(host.unknown_host_call_count(), before);
         }
+    }
+
+    #[test]
+    fn only_a_captured_consumable_build_is_known_to_be_non_null() {
+        let (mut host, builder, _) = chain();
+        host.install_game_mixins(crate::GameMixins::Selected(
+            crate::Selection::default().into(),
+        ));
+        let consumer = factory(&mut host, "defaultFood", "9");
+        let seconds = [Value::Float(0.5)];
+        consume(&mut host, &consumer, "consumeSeconds", &seconds).unwrap();
+        let built = consume(&mut host, &consumer, "build", &[]).unwrap();
+        let before = host.unknown_host_call_count();
+        assert!(host.built_consumable(&built));
+        // The same call by name, a food, a counted static and null prove nothing.
+        let source = member(CONSUMABLE_BUILDER, "build", CONSUMABLE_BUILD);
+        let field = member(
+            CONSUMABLES,
+            "DEFAULT_FOOD",
+            "Lnet/minecraft/world/item/component/Consumable;",
+        );
+        let food = call(&mut host, &builder, "build", &[]);
+        for other in [
+            unknown_value(&source),
+            unknown_value(&field),
+            food,
+            consumer,
+            Value::Ref(None),
+        ] {
+            assert!(!host.built_consumable(&other));
+        }
+        // Only the food build above counted.
+        assert_eq!(host.unknown_host_call_count(), before + 1);
+        let (foreign, _, _) = chain();
+        assert!(!foreign.built_consumable(&built));
+        host.strict_unknown_host_calls = true;
+        assert!(!host.built_consumable(&built));
+        host.strict_unknown_host_calls = false;
+        // A Mixin on the record leaves its builder's body alone.
+        for (target, known) in [
+            ("net/minecraft/world/item/component/Consumable", true),
+            (CONSUMABLES, false),
+            (CONSUMABLE_BUILDER, false),
+        ] {
+            let mut selection = crate::Selection::default();
+            selection.mark_incomplete(&[target.to_owned()].into());
+            host.install_game_mixins(crate::GameMixins::Selected(selection.into()));
+            assert_eq!(host.built_consumable(&built), known, "{target}");
+        }
+        host.install_game_mixins(crate::GameMixins::Pending);
+        assert!(!host.built_consumable(&built));
     }
 
     #[test]

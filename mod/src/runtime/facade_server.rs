@@ -35,8 +35,9 @@
 //! A second round (same corpus pack grown to 204 jars, 94 refused callbacks)
 //! added what came next by count:
 //!
-//! - **Saved data.** `getDataStorage()` (server or level) is the one storage
-//!   `facade_saved_data.rs` keeps (8 callbacks).
+//! - **Saved data.** The server's `getDataStorage()` is the storage
+//!   `facade_saved_data.rs` keeps ([`is_data_storage`]). Each level has its
+//!   own in 26.3, so a level's is counted and refused.
 //! - **The server thread.** A callback runs on the server thread, so
 //!   `getRunningThread()` is the thread `Thread.currentThread()` answers, and
 //!   `execute(runnable)`/`executeIfPossible` run the runnable at once, as
@@ -215,6 +216,18 @@ pub(crate) fn owns(text: &str) -> bool {
         || text.starts_with(LEVEL_RESOURCE)
 }
 
+/// `getDataStorage()`. Not a [`server_member`]: the answer depends on the
+/// receiver, since the server and every level hold different storages.
+pub(crate) fn is_data_storage(r: &MethodRef) -> bool {
+    r.name == "getDataStorage"
+        && r.descriptor == "()Lnet/minecraft/world/level/storage/SavedDataStorage;"
+}
+
+/// What the server's own [`is_data_storage`] call answers.
+pub(crate) fn server_data_storage() -> Value {
+    marker(crate::runtime::facade_saved_data::STORAGE)
+}
+
 /// A server-wide member on a server, level or entity marker, or `None` when
 /// `r` is not one of them (the caller's own table answers it).
 pub(crate) fn server_member(
@@ -251,9 +264,6 @@ pub(crate) fn server_member(
             } else {
                 Ok(marker(REGISTRIES))
             }
-        }
-        ("getDataStorage", "()Lnet/minecraft/world/level/storage/SavedDataStorage;") => {
-            Ok(marker(crate::runtime::facade_saved_data::STORAGE))
         }
         // `Thread.currentThread()`: callbacks run on the server thread, so it
         // is also the server's running thread.

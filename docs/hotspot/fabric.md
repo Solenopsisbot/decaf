@@ -150,6 +150,19 @@ SHA-256 of each available session file at startup and after the entrypoints.
 A missing digest means the file was absent, still open or unknown. The
 global unknown mark and its first cause remain visible.
 
+Veinminer 2.14.1 writes `config/Veinminer/settings.json` in its main entrypoint when the
+file is missing. After a global comparison failure that write's stream is unknown and the
+entrypoint stops. This script runs the constructor from the pinned mod jar's bytecode and
+prints the option's value with the text the mod would have written:
+
+```bash
+python3 crates/decaf-hotspot/scripts/veinminer_session_config.py \
+  veinminer-fabric-2.14.1.jar fabric-language-kotlin-1.14.4+kotlin.2.5.0.jar
+```
+
+Declaring it describes a game folder left by an earlier launch that opened no world, so
+the mod's `firstInstall` is false. If the folder already has the file, declare its bytes.
+
 ### Experimental session folders
 
 `--fabric-session-folder NAME` does the same for one folder that does not

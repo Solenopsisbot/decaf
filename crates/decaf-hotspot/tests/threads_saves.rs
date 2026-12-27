@@ -95,7 +95,13 @@ public class Saver {
             go.countDown();
             waitUntilDone();
             check(failure == null);
-            look(race);
+            // An unknown array or string cannot even cross the bridge. A refused read
+            // still has to leave the conflict and the underlying count below.
+            if (race == 2 || race == 3) {
+                Throwable caught = null;
+                try { look(race); } catch (Throwable e) { caught = e; }
+                check(caught != null && caught.getClass().getName().equals("decaf.rt.Refused"));
+            } else look(race);
         } else {
             look(race);
             check(failure == null);
@@ -357,6 +363,17 @@ fn workers_save_known_files_in_order_or_are_counted() {
                         if mode % 2 == 0 {
                             // The worker's save was held. The dispatch call was counted.
                             assert_eq!(mutations, 0, "{shown}");
+                            if mode == 4 || mode == 6 {
+                                let read = if mode == 4 {
+                                    "java/io/File#list()"
+                                } else {
+                                    "java/nio/file/Files#readString("
+                                };
+                                assert!(
+                                    keys.iter().any(|(k, n)| k.contains(read) && *n == 1),
+                                    "{shown}"
+                                );
+                            }
                             assert!(count > 2, "{shown}");
                         } else {
                             // Not delivered, so rule E3's count stays beside the call's own.

@@ -56,14 +56,12 @@ impl BlockHooks {
                 return base.registers;
             }
             // 26.3 javap: Block.<init> at 61, then these constructors
-            // at 91, 42, 35, 22, 90, 30 and 29 respectively.
+            // at 91, 42, 22, 30 and 29 respectively.
             1 + usize::from(matches!(
                 ctor.owner.as_str(),
                 FENCE
                     | TURTLE_EGG
-                    | "net/minecraft/world/level/block/SlabBlock"
                     | "net/minecraft/world/level/block/RotatedPillarBlock"
-                    | "net/minecraft/world/level/block/WallBlock"
                     | "net/minecraft/world/level/block/CropBlock"
                     | "net/minecraft/world/level/block/SnowLayerBlock"
             ))
@@ -1327,7 +1325,7 @@ impl HostContext<'_, '_> {
             for name in &mixins {
                 let proofs = self.graph_proofs(target, name);
                 hooks.graph |= !proofs.plugin_harmless;
-                if graph_class && proofs.proven {
+                if (graph_class && proofs.proven) || self.wall_shape_cache(target, name) {
                     continue;
                 }
                 let review = Review::for_mixin(self, target, name);
@@ -2946,6 +2944,88 @@ mod tests {
         assert_eq!(hooks.conditional_property.as_deref(), Some("layers"));
     }
 
+    const WALL: &str = super::super::bases::WALL;
+    const WALL_SHAPES: &str = "org/embeddedt/modernfix/common/mixin/perf/deduplicate_wall_shapes";
+
+    /// Whether the one Mixin `classes` holds is taken for the reviewed wall shape cache, hooks
+    /// a wall's graph and hides its statics.
+    fn wall_verdict(classes: &std::collections::BTreeMap<String, Vec<u8>>) -> (bool, bool, bool) {
+        let config = serde_json::json!({
+            "package": WALL_SHAPES.replace('/', "."), "mixins": ["WallBlockMixin"]
+        });
+        let mut session = session_linking(
+            &classes_jar(classes, &config.to_string()),
+            StdHost::with_counted_history(),
+        );
+        let mut ctx = session.enter();
+        assert_eq!(ctx.runtime.selected_mixins_targeting(WALL).len(), 1);
+        let ctor = MethodRef {
+            owner: WALL.into(),
+            name: "<init>".into(),
+            descriptor: BLOCK_INIT.descriptor.into(),
+        };
+        let bases = [BLOCK_CLASS.to_owned(), BEHAVIOUR.to_owned()];
+        let hooks = ctx.block_hooks(&ctor, &bases).unwrap();
+        (
+            ctx.wall_shape_cache(WALL, &format!("{WALL_SHAPES}/WallBlockMixin")),
+            hooks.graph,
+            ctx.mixed_sources()(WALL),
+        )
+    }
+
+    /// The name of ModernFix's class proves nothing: other bytes are judged as any Mixin.
+    #[test]
+    fn a_look_alike_of_the_wall_shape_cache_is_judged() {
+        let source = format!(
+            "package {};\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             @Mixin(net.minecraft.world.level.block.WallBlock.class)\n\
+             public class WallBlockMixin {{\n\
+               @Unique private static final java.util.Map<Object, Object> CACHE = new java.util.concurrent.ConcurrentHashMap<>();\n\
+             }}\n",
+            WALL_SHAPES.replace('/', ".")
+        );
+        let path = format!("{WALL_SHAPES}/WallBlockMixin.java");
+        let mut sources = GAME.to_vec();
+        sources.extend_from_slice(MOD);
+        sources.extend_from_slice(ANSWER_STUBS);
+        sources.push((
+            "net/minecraft/world/level/block/WallBlock.java",
+            "package net.minecraft.world.level.block; public class WallBlock extends Block {}",
+        ));
+        sources.push((&path, &source));
+        let Some(mut classes) = javac_release("21", "block-wall-shapes", &sources) else {
+            return;
+        };
+        classes.retain(|name, _| name.starts_with(WALL_SHAPES));
+        let (cache, graph, _) = wall_verdict(&classes);
+        assert!(!cache && graph);
+    }
+
+    /// The real class is admitted, and one changed SourceFile byte loses the pin.
+    /// `DECAF_BLOCK_CACHE_JARS` is the folder of the jars, as for the block caches.
+    #[test]
+    #[ignore = "requires the 26.3 ModernFix jar"]
+    fn real_wall_shape_cache() {
+        use std::io::Read as _;
+        let root = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        let jar = std::fs::File::open(root.join("modernfix-5.27.21-build.1.jar")).unwrap();
+        let name = format!("{WALL_SHAPES}/WallBlockMixin");
+        let mut bytes = Vec::new();
+        zip::ZipArchive::new(jar)
+            .unwrap()
+            .by_name(&format!("{name}.class"))
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let mut classes = std::collections::BTreeMap::from([(name.clone(), bytes)]);
+        assert_eq!(wall_verdict(&classes), (true, false, false));
+        let bytes = classes.get_mut(&name).unwrap();
+        let i = bytes.windows(5).position(|w| w == b".java").unwrap();
+        bytes[i + 1] = b'J';
+        assert_eq!(wall_verdict(&classes), (false, true, true));
+    }
+
     #[test]
     fn verified_block_counts_pinned_base_constructor_defaults() {
         let hooks = BlockHooks {
@@ -2965,6 +3045,13 @@ mod tests {
                 super::super::bases::STAINED_GLASS,
                 super::super::bases::DYED_CTOR,
                 1,
+            ),
+            (super::super::bases::SLAB, BLOCK_INIT.descriptor, 2),
+            (super::super::bases::WALL, BLOCK_INIT.descriptor, 2),
+            (
+                super::super::bases::STAIR,
+                super::super::bases::STAIR_CTOR,
+                2,
             ),
             (super::super::bases::DOUBLE_PLANT, BLOCK_INIT.descriptor, 2),
             (super::super::bases::VEGETATION, BLOCK_INIT.descriptor, 1),

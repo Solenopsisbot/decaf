@@ -495,7 +495,11 @@ impl State {
             let mut model = self.backend.model_context();
             if let Some(set_type) = set_type {
                 model.retain_door(&route.member, receiver, args, set_type);
-            } else {
+            } else if !model.retain_pillar(&route.member, receiver, args)
+                && !model.retain_slab(&route.member, receiver, args)
+                && !model.retain_stair(&route.member, receiver, args)
+                && !model.retain_wall(&route.member, receiver, args)
+            {
                 model.retain_entity_block(&route.member, receiver, args);
             }
         }

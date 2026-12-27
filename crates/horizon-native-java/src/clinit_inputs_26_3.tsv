@@ -504,3 +504,13 @@ net/minecraft/world/level/levelgen/placement/PlacedFeature	read	net/minecraft/co
 net/minecraft/world/level/levelgen/placement/PlacedFeature	read	net/minecraft/world/level/levelgen/placement/PlacedFeature.DIRECT_CODEC:Lcom/mojang/serialization/Codec;	LIST_CODEC
 net/minecraft/world/level/levelgen/placement/PlacedFeature	read	net/minecraft/world/level/levelgen/feature/Feature.CODEC:Lcom/mojang/serialization/Codec;	LIST_CODEC
 net/minecraft/world/level/levelgen/placement/PlacedFeature	read	net/minecraft/world/level/levelgen/placement/PlacementModifier.CODEC:Lcom/mojang/serialization/Codec;	LIST_CODEC
+net/minecraft/world/level/levelgen/structure/Structure	producer	<clinit>	CODEC
+net/minecraft/world/level/levelgen/structure/Structure	call	net/minecraft/core/Registry.byNameCodec:()Lcom/mojang/serialization/Codec;	CODEC
+net/minecraft/world/level/levelgen/structure/Structure	call	com/mojang/serialization/Codec.dispatch:(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;	CODEC
+net/minecraft/world/level/levelgen/structure/Structure	call	net/minecraft/core/registries/codec/RegistryCodecs.holder:(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	CODEC
+net/minecraft/world/level/levelgen/structure/Structure	read	net/minecraft/core/registries/BuiltInRegistries.STRUCTURE_TYPE:Lnet/minecraft/core/Registry;	CODEC
+net/minecraft/world/level/levelgen/structure/Structure	read	net/minecraft/core/registries/Registries.STRUCTURE:Lnet/minecraft/resources/ResourceKey;	CODEC
+net/minecraft/world/level/levelgen/structure/Structure	read	net/minecraft/world/level/levelgen/structure/Structure.DIRECT_CODEC:Lcom/mojang/serialization/Codec;	CODEC
+net/minecraft/world/timeline/Timeline	producer	<clinit>	CODEC
+net/minecraft/world/timeline/Timeline	call	net/minecraft/core/registries/codec/RegistryCodecs.holder:(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;	CODEC
+net/minecraft/world/timeline/Timeline	read	net/minecraft/core/registries/Registries.TIMELINE:Lnet/minecraft/resources/ResourceKey;	CODEC

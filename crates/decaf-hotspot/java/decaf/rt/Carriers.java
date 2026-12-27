@@ -429,6 +429,32 @@ public final class Carriers {
         }
     }
 
+    // bridge/saved_data_flags.rs: a mod's SavedData keeps its flag in the class's real field.
+    static boolean isSavedDataSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/world/level/saveddata/SavedData", "d3e2c1d0fbbf38f13b6b3b8b960b6018b2a4b32676589a0e9306bd4ddebd5cce"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // bridge/saved_data_types.rs: the record keeps its four operands in its real fields, one of them
+    // a constant of the enum.
+    static boolean isSavedDataTypeSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/world/level/saveddata/SavedDataType", "e4f5bf5d14373362356325346b492ba1dee090bb9a52190690ec8b8db901d62b"},
+                {"net/minecraft/util/datafix/DataFixTypes", "ffae96aff6eff83859d0d72a7d2842b3f424fe74b3509246936eb232e67196df"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // bridge/registration_lookup.rs: the lookup keeps its registry in its real field, and every
     // member of it routes through the boxed bridge.
     static boolean isRegistrationLookupSurface() {
@@ -483,6 +509,19 @@ public final class Carriers {
             String[][] pins = {
                 {"net/minecraft/advancements/predicates/StatePropertiesPredicate", "466a717d5039ba4a55e38f1f13d0a4241871c9de5413370812c0f752f2a5dbb6"},
                 {"net/minecraft/advancements/predicates/StatePropertiesPredicate$Builder", "1355fe35d60f6c6145335f14a0fc7b323da42aebc8e1e6f33cf94cdfd8e54745"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // bridge/entity_type_matchers.rs: the product keeps its class in its real field.
+    static boolean isEntityTypeTestSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/world/level/entity/EntityTypeTest", "2cbaf8f0c42918931a041916cfa8375adb173766cd547b4724430ff3a766117b"},
+                {"net/minecraft/world/level/entity/EntityTypeTest$1", "0df3b7754bcec2aec78596517b1f4136ee83e98507f0a09040fcfbbfc447254a"},
             };
             return pinnedSurface(pins);
         } catch (Throwable unavailable) {

@@ -2,11 +2,18 @@
 //!
 //! Mods keep per-world state as a `SavedData` subclass behind a
 //! `SavedDataType(id, constructor, codec, dataFixType)`, reached through
-//! `server.getDataStorage()` (or a level's, which in 26.3 is the same one
-//! storage under `world/data`). Measured on the corpus' listening jars
+//! `server.getDataStorage()`. Measured on the corpus' listening jars
 //! (7 November 2026, 204 jars on five dedicated servers with fight bots),
 //! `getDataStorage` was the most common façade refusal: 8 callbacks in
 //! graves, baguettelib, journeymap, MoogsPaths and icy's better horses.
+//!
+//! **The server's only.** In 26.3 `MinecraftServer` builds one storage over
+//! `getLevelPath(LevelResource.DATA)`, and every `ServerChunkCache` builds
+//! another over `getDimensionPath(dimension).resolve("data")`, which is what
+//! `ServerLevel.getDataStorage()` answers. So no level, the overworld
+//! included, shares the server's storage or another level's. A level's holds
+//! that dimension's own files, which nothing here reads, so the call on a
+//! level is counted and refused (`events.rs`, `game_hooks.rs`).
 //!
 //! The storage answers as vanilla's does on the server thread:
 //!
@@ -34,13 +41,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::runtime::{Host, MethodRef, NativeError, Runtime, Value, expect_ref, stable_hash};
 
-/// The one storage marker every `getDataStorage()` answers.
+/// The storage marker `MinecraftServer.getDataStorage()` answers. Never a level's.
 pub(crate) const STORAGE: &str = "game/saved-data/storage";
 const STORAGE_CLASS: &str = "net/minecraft/world/level/storage/SavedDataStorage";
 const TYPE_CLASS: &str = "net/minecraft/world/level/saveddata/SavedDataType";
 const SAVED_DATA_CLASS: &str = "net/minecraft/world/level/saveddata/SavedData";
 const TYPE_INIT: &str = "(Lnet/minecraft/resources/Identifier;Ljava/util/function/Supplier;Lcom/mojang/serialization/Codec;Lnet/minecraft/util/datafix/DataFixTypes;)V";
 const TYPE_ARG: &str = "(Lnet/minecraft/world/level/saveddata/SavedDataType;)";
+
+/// Cardinal Components 8.1.0's only handler on `SavedData` (javap): at `isDirty`'s `RETURN` it
+/// answers `true` for a `ScoreboardSaveData`, and leaves every other receiver's answer alone. It
+/// merges nothing else. Known by the SHA-256 of its class.
+const CCA: &str = "org/ladysnake/cca/mixin/scoreboard/MixinSavedData";
+const CCA_SHA256: [u8; 32] = [
+    0x9f, 0xbf, 0x60, 0x73, 0x0b, 0x1f, 0x25, 0x3c, 0xce, 0xa7, 0x22, 0x47, 0xfe, 0x2d, 0x95, 0x98,
+    0xd3, 0x27, 0x2f, 0xff, 0xe2, 0x25, 0x33, 0x33, 0x13, 0x89, 0xa6, 0xd0, 0xe8, 0x5a, 0x4d, 0x33,
+];
 
 /// Saved data objects a jar's storage holds before the first `set` is
 /// refused: a bound on a callback that would mint types without end.
@@ -217,6 +233,31 @@ impl SavedDataState {
             }
             None => Value::Int(i32::from(self.dirty.contains(text))),
         }))
+    }
+}
+
+impl crate::runtime::StdHost {
+    /// Whether `SavedData`'s constructor, its three methods and its `dirty` field are 26.3's for
+    /// an object that is no `ScoreboardSaveData`. The field is not final and an added method could
+    /// store it unseen, so every Mixin selected for the class must be one that was read whole
+    /// ([`CCA`]). `Absent`: true; `Pending`: false.
+    pub fn jvm_saved_data_exact(&self) -> bool {
+        match self.game_mixins() {
+            crate::runtime::GameMixins::Absent => true,
+            crate::runtime::GameMixins::Pending => false,
+            crate::runtime::GameMixins::Selected(selection) => {
+                selection.complete(SAVED_DATA_CLASS)
+                    && !selection
+                        .unlisted()
+                        .iter()
+                        .any(|row| row.targets.iter().any(|t| t == SAVED_DATA_CLASS))
+                    && selection.on(SAVED_DATA_CLASS).iter().all(|selected| {
+                        selected.summary.mixin == CCA
+                            && self.launch_mixin_is(CCA, &CCA_SHA256)
+                            && self.mixin_plugin_edits_harmless(CCA)
+                    })
+            }
+        }
     }
 }
 
@@ -418,6 +459,69 @@ mod tests {
         );
     }
 
+    /// 26.3 gives the server and each dimension a storage of its own. The server's keeps
+    /// answering what it holds; a level's call never reaches it, in a firing or outside one.
+    #[test]
+    fn a_levels_storage_is_counted_and_refused_not_the_servers() {
+        use crate::runtime::Host as _;
+        let get_storage = |owner: &str| {
+            call(
+                owner,
+                "getDataStorage",
+                "()Lnet/minecraft/world/level/storage/SavedDataStorage;",
+            )
+        };
+        let on_server = get_storage("net/minecraft/server/MinecraftServer");
+        let on_level = get_storage("net/minecraft/server/level/ServerLevel");
+        let mut host = crate::runtime::StdHost::with_counted_history();
+        let ty = "net/minecraft/world/level/saveddata/SavedDataType#1";
+        build(&mut host.saved_data, ty, "graves:graves");
+        let mut counted = 0;
+        for firing in [false, true] {
+            if firing {
+                host.game_event = Some(Box::new(crate::runtime::events::EventFiring::new(
+                    crate::runtime::events::GameEvent::LevelTickStart,
+                    crate::runtime::events::EventFacade::default().into(),
+                    Default::default(),
+                )));
+                let storage = host
+                    .invoke_instance(&on_server, &marker("game/server"), &[])
+                    .unwrap();
+                assert_eq!(storage, marker(STORAGE));
+                let set = call(
+                    STORAGE_CLASS,
+                    "set",
+                    "(Lnet/minecraft/world/level/saveddata/SavedDataType;Lnet/minecraft/world/level/saveddata/SavedData;)V",
+                );
+                let data = marker("eu/pb4/graves/GraveManager#4");
+                host.invoke_instance(&set, &storage, &[marker(ty), data])
+                    .unwrap();
+            }
+            for level in ["minecraft:overworld", "minecraft:the_nether", "demo:moon"] {
+                let level = marker(&format!("game/level/{level}"));
+                let answer = host.invoke_instance(&on_level, &level, &[]);
+                assert!(
+                    matches!(&answer, Err(NativeError::UnknownHostCall(r)) if *r == on_level),
+                    "{firing} {level:?}: {answer:?}"
+                );
+                counted += 1;
+                assert_eq!(host.counted_unknown_method_calls(&on_level), counted);
+            }
+        }
+        assert_eq!(host.unknown_host_call_count(), counted);
+        // The server's data is as it was.
+        let get = call(
+            STORAGE_CLASS,
+            "get",
+            "(Lnet/minecraft/world/level/saveddata/SavedDataType;)Lnet/minecraft/world/level/saveddata/SavedData;",
+        );
+        assert_eq!(
+            host.invoke_instance(&get, &marker(STORAGE), &[marker(ty)])
+                .unwrap(),
+            marker("eu/pb4/graves/GraveManager#4")
+        );
+    }
+
     #[test]
     fn dirty_flags_follow_set_dirty_and_unknown_members_refuse() {
         let mut state = SavedDataState::default();
@@ -460,5 +564,51 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    /// The JVM's own flag is answered beside the one Mixin that was read, and no other.
+    #[test]
+    fn only_the_reviewed_mixin_may_stand_on_the_jvm_flag() {
+        use crate::runtime::hotspot_api::blocks::selected::{LaunchClasses, MixinInterfaces};
+        use crate::runtime::{GameMixins, Selection, StdHost};
+        let exact = |mixins: &[&str], digest: [u8; 32], idle: bool, whole: bool| {
+            let rows = mixins
+                .iter()
+                .map(|mixin| ((*mixin).to_owned(), [SAVED_DATA_CLASS.to_owned()].into()))
+                .collect();
+            let mut selection = Selection::build(&rows, vec![], &|_| None);
+            let mut launch = LaunchClasses::default();
+            for mixin in mixins {
+                let edges = MixinInterfaces {
+                    is_interface: false,
+                    accessor: false,
+                    declared: vec![],
+                    soft: vec![],
+                };
+                launch.mixins.insert((*mixin).to_owned(), (digest, edges));
+                if idle {
+                    selection.graph.harmless.insert((*mixin).to_owned());
+                }
+            }
+            selection.launch_classes = Some(launch);
+            if !whole {
+                selection.mark_incomplete(&[SAVED_DATA_CLASS.to_owned()].into());
+            }
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(selection.into()));
+            host.jvm_saved_data_exact()
+        };
+        assert!(exact(&[], CCA_SHA256, true, true));
+        assert!(exact(&[CCA], CCA_SHA256, true, true));
+        // Another file, a plugin that may edit, another Mixin, and one that may be unseen.
+        assert!(!exact(&[CCA], [0; 32], true, true));
+        assert!(!exact(&[CCA], CCA_SHA256, false, true));
+        assert!(!exact(&["demo/Flag"], CCA_SHA256, true, true));
+        assert!(!exact(&[CCA, "demo/Flag"], CCA_SHA256, true, true));
+        assert!(!exact(&[], CCA_SHA256, true, false));
+        let mut host = StdHost::new();
+        assert!(host.jvm_saved_data_exact());
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.jvm_saved_data_exact());
     }
 }

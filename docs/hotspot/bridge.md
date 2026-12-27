@@ -194,7 +194,7 @@ Wover's feature initializer in the recorded Fabric launch also establishes non-n
 
 The three lazy defaults also wrap counted reads of `Criterion.CODEC`, `Climate.ParameterPoint.CODEC`, `BlockStateProvider.CODEC`, `Level.RESOURCE_KEY_CODEC` and `Vec3.CODEC`. Their pinned declarations are public static final. Registration code calls `fieldOf` or `listOf` directly on them, which supports an inference that the fields are non-null. Their concrete types, names and conversions remain unknown. Each read still counts, and an operation that needs the leaf still refuses.
 
-A separate path handles the counted `Structure.StructureSettings.CODEC` read. The pinned declaration is a public static final `MapCodec`. Its non-null initialization and that of `StructureTemplatePool.CODEC` are inferred from registration sites. The latter uses the same three lazy `Codec` defaults. Only the former static field can create the dedicated `MapCodec` placeholder, with the bridge lock released. It calls the real parent constructor to initialize `CompressorHolder` and inherits the pinned final `forGetter(Function)`, which captures references in a real `RecordCodecBuilder`. Every overridable method still refuses, including `keys`, `compressor`, `toString` and data operations. The original host value is retained and each read counts. Ordinary `MapCodec` placeholder plans still refuse at return.
+A separate path handles the counted `Structure.StructureSettings.CODEC` read. The pinned declaration is a public static final `MapCodec`. Its non-null initialization and that of `StructureTemplatePool.CODEC` are inferred from registration sites. The latter uses the same three lazy `Codec` defaults. The former static field can create a dedicated `MapCodec` placeholder, with the bridge lock released. So can `CraftingRecipe.CraftingBookInfo.MAP_CODEC` and `ShapedRecipePattern.MAP_CODEC`, which 26.3 stores non-null in straight-line initializers, as long as no selected Mixin could change the stored codec. It calls the real parent constructor to initialize `CompressorHolder` and inherits the pinned final `forGetter(Function)`, which captures references in a real `RecordCodecBuilder`. Every overridable method still refuses, including `keys`, `compressor`, `toString` and data operations. The original host value is retained and each read counts. Ordinary `MapCodec` placeholder plans still refuse at return.
 
 The same three deferred defaults also apply to `DataComponentPatch.CODEC`, still counted. The 26.3 `ItemStackTemplate` oracle captures a components codec with a `DataComponentPatch` value function. It supports a non-null field at registration. The empty patch uses the pinned final shim for the single static `EMPTY` key. A missing optional field can return that same object. Patch conversions still refuse.
 
@@ -219,6 +219,8 @@ The existing attachment model identifies `CompoundTag.CODEC` as a non-null base.
 `PlacedFeature.LIST_CODEC`, `StructureProcessorType.SINGLE_CODEC`, `StructureProcessorType.LIST_OBJECT_CODEC` and `StructureSet$StructureSelectionEntry.CODEC` (Lithostitched's modifiers) admit the same three defaults and nothing else, with the `game_static_exact` check. Their 26.3 initializers store a `HolderSetCodec`, a `MapCodecCodec` from `dispatch`, a `Codec$2` from `xmap` and a record codec. `PlacedFeature` has the pinned dataflow of its `<clinit>`, because Lithostitched makes its `feature` mutable.
 
 `StructurePoolElement.CODEC` (Lithostitched's `AddTemplatePoolElementsModifier` and `DelegatingConfig`) admits the same three defaults and nothing else. Its 26.3 initializer stores a `MapCodecCodec` from `byNameCodec().dispatch(...)`. C2ME's `MixinStructurePoolElement` replaces that with its own `SynchronizedCodec` around it, which declares only `decode` and `encode`. Both are non-null and have DFU's `fieldOf`, `optionalFieldOf` and `listOf`, so the answer is the same whether or not the launch knows that the Mixin was applied. Names and data differ, and refuse. The check is `game_pool_element_codec_kept`. C2ME's Mixin and `SynchronizedCodec` are known by their SHA-256. Changed bytes, a config plugin that may edit the class, a Mixin on `SynchronizedCodec`, unseen Mixins on either class or any other Mixin that does more than read leave an ordinary counted placeholder. Each read counts.
+
+`Structure.CODEC`, `Biome$TemperatureModifier.CODEC`, `BiomeSpecialEffects$GrassColorModifier.CODEC`, `Timeline.CODEC`, `EnvironmentAttributeMap.CODEC` and `MaterialRule.HOLDER_CODEC` (Lithostitched's modifiers, from `RemoveStructureSetEntriesModifier` on) admit the same three defaults and nothing else, with the `game_static_exact` check. Their 26.3 initializers store a `RegistryFileCodec` (structure, material rule), a `RegistryFixedCodec` (timeline), an `EnumCodec` (the two modifiers) and DFU's `RecursiveCodec`. None declares or inherits an override of a default. Each read counts. Names, mappings, default values and data refuse. `Structure` and `Timeline` have the pinned dataflow of `CODEC` in their `<clinit>`: Not Enough Crashes and Villages & Pillages wrap `Structure.generate`, and Lithostitched makes `Timeline.tracks` mutable. Neither reaches the codec. `PoolAliasBinding.CODEC` and `EnvironmentAttributes.CODEC` have no permission. Lithostitched passes them to `Codec.list` and `Codec.dispatchedMap`, whose record constructors only store them.
 
 `ExtraCodecs.compactListCodec(Codec)` returns the game's own value for any element codec that is no placeholder: the parent DFU's `either(element.listOf(), element).xmap(...)`, with 26.3's conversions. The element, a mod's too, is asked for its list codec once and then for its name twice, as in the game. Like the other exact codec factories, the call does not count. A counted codec inside the element refuses when DFU reads its name. A placeholder element keeps the counted call. Only the live, admitted `StructureProcessorType.SINGLE_CODEC` (Lithostitched's `ConditionProcessor`) then gives a result that `fieldOf(String)` can wrap. Its name, data, `optionalFieldOf`, `listOf` and mappings refuse, as does every use of the result for another placeholder. Other facts, or a selected Mixin with code in the factory, its overload or its three lambdas (`StdHost::compact_list_codec_exact`), leave the ordinary placeholder for every element.
 
@@ -314,6 +316,8 @@ Some uses look at a reference without calling a method the placeholder can overr
 | `System.arraycopy` | `Placeholders.arraycopy`: a placeholder copied into an array whose component is not `Object` is refused | `java/lang/System#arraycopy` |
 | String concatenation (`StringConcatFactory`) | `Placeholders.makeConcat` / `makeConcatWithConstants`: the JDK's concatenation, with every non-`String` reference operand checked. javac's own output only passes `String`s and primitives, so this guards other compilers' bytecode | `concat` |
 | A pattern `switch` (`SwitchBootstraps.typeSwitch`) | `Placeholders.typeSwitch`: the selector is checked. javac checks the selector with `Objects.requireNonNull` first, which is guarded, so this guards other compilers' bytecode | `typeSwitch` |
+
+One result may be null-checked: a `Consumable.Builder.build()` whose builder the bridge followed from `Consumables.defaultFood()` or `defaultDrink()`. 26.3's body returns `new Consumable(...)`, so `ifnull` and `ifnonnull` get the placeholder back and take the non-null branch. `Bridge.consumableBuilt` asks `StdHost::built_consumable` each time: the value must be this session's own captured build on the pinned Fabric surface, already counted, with no selected Mixin on the builder or the factory class. The call's name alone proves nothing. Every other use of that value in the table still refuses, and so does a null check of any other counted `Consumable`. The build stays counted, and so does the food omission at registration.
 
 `-Ddecaf.placeholders.unguarded=true` leaves the guard out, only to measure it, and `RewriteCache` keys the switch.
 
@@ -595,6 +599,15 @@ defaults and `optionalFieldOf(String, default)` (Athena's `ModelConnectionCondit
 under `game_static_exact`. An absent field decodes to the captured default. A present one,
 the codec's name and its mappings refuse.
 
+`EntityTypeTest.forClass(Class)` (`entity_type_matchers.rs`) is exact. In 26.3 it is
+`new EntityTypeTest$1(cls)`, whose only field is the class. The answer is that shim class with
+the class in its real field, so a typed array, `==` and a map key see the game's object.
+`getBaseClass()` reads the field. `tryCast` answers as a mod's own `Class.isInstance` does: a
+placeholder, an interface only an unwoven Mixin adds and a host object of unknown class still
+refuse. `forExactClass`, and `tryCast` of a test made for `null`, stay counted. Any selected
+Mixin on `EntityTypeTest` or `EntityTypeTest$1`, or another surface, leaves all of it counted.
+The world's `getEntities` calls stay counted, whatever test they get.
+
 A mod's own `new PoiType(states, tickets, range)` (`poi_types.rs`) keeps the real
 `Set.copyOf(states)` and both numbers in the record's fields. The set must be a
 `HashSet`, `LinkedHashSet`, or JDK or Guava immutable set of exactly that class,
@@ -604,6 +617,17 @@ and hold only verified states. Any other set keeps the counted constructor.
 before the constructor. `game_method_exact` gates each member, so lootr's and
 wover's handlers on `is` count that call alone. `NONE`, `equals`, `hashCode` and
 `toString` stay counted.
+
+A mod's own `new SavedDataType(id, supplier, codec, dataFixType)` (`saved_data_types.rs`)
+keeps those four objects in the record's fields, `null`s included, and its accessors
+read them. `equals`, `hashCode` and `toString` use the id alone, through the id's own
+members. A `DataFixTypes` constant has no host value and never crosses: it must be the
+object the pinned enum's static field holds, which `game_static_final_kept` gates, so
+Mixins on `update` (ModernFix, Cardinal Components) do not count it. `game_method_exact`
+and `game_final_field_kept` gate the record's members. A counted placeholder is refused,
+and any member not answered is counted and refused.
+This is the type only. No saved data is read, made, kept or written: the host learns of no
+type, so `SavedDataStorage.get`, `set` and `computeIfAbsent` stay unanswered.
 
 `PoiTypes.getBlockStates(block)`, which VillagersPlus opens with an access widener
 and passes to that constructor, is
@@ -708,6 +732,20 @@ Architectury's `RegistrarImpl.contains` asks (Better Archeology). It never answe
 - A use of an interface a Mixin adds to a registry, or a call of `unmap` or `remap`, ends
   it for the session. The game may then have taken ids out.
 - Every other use of the set is refused.
+
+`DispenserBlock.DISPENSER_REGISTRY` stays a counted read. Its placeholder
+(`DispenserBehaviors`) answers `get(Items.BRUSH)` with one object that stands for the
+behavior 26.3 registers for the brush, as Better Archeology asks. It never answers
+`null`: any other key is refused.
+- The game's bootstrap must have run, and no Mixin that may apply may change a step of
+  that registration (`game_mixin_gate.rs`, `dispenser_registrations_kept`).
+- Every class of the pack that can write the map by name, itself or through another mod's
+  helper, must be one that was read, by SHA-256 (`dispenser_brush.rs`). This does not
+  depend on which entrypoints ran or failed.
+- A registration the bridge sees for an item that may be the brush, a second
+  `DispenseItemBehavior.bootStrap`, or any refused use of the map ends it for the session.
+- The object's class is unknown, so a use of it is counted or refused. `registerBehavior`
+  is still counted: no registration is said to reach a dispenser.
 
 `StateDefinition.getPossibleStates()` on a verified definition answers its one
 `ImmutableList`, as the 26.3 method returns its `states` field. The states are
@@ -869,15 +907,52 @@ built by `new Block(properties)`, its empty state definition was committed, and
 its live builder still holds every setting the constructor read
 (`hotspot_api/blocks/plain_copies.rs`). The same Mixin and exposure rules apply.
 Copies of copies follow the same proof. Omitted settings stay with the copy and are
-counted when it is registered. The proof declares nothing: stairs, slabs and
-walls built from such a copy remain untyped.
+counted when it is registered. The proof declares nothing itself: a slab, stair,
+wall or pillar built from such a copy needs its own proof.
 
 `Registry.registerForHolder` declares a block as `register` does when it is an
-object of exactly `Block` (`holder_blocks.rs`) or a proven `BaseEntityBlock`.
+object of exactly `Block` or a proven block entity, slab, stair, wall or rotated
+pillar.
 A plain block with an unknown setting, a state definition that is not known to
 be empty, or its own collision, speed, jump or random ticks is counted once and
-stays untyped. A jar's subclass and the vanilla stairs, slabs, walls and pillars
-stay untyped too.
+stays untyped. A jar's subclass stays untyped too.
+
+An exact `SlabBlock` needs a known definition and default state, complete
+settings, and unchanged slab behavior. Its `minecraft:stone_slab` template
+provides shape, placement, merging and waterlogging. Color, instrument,
+view blocking and any specified sound still count as omissions. Slabs
+without a proof stay untyped.
+
+An exact `StairBlock` is declared on `minecraft:stone_stairs`
+(`hotspot_api/blocks/stairs.rs`) when its 80 states and default are the vanilla
+ones and its builder is a known copy of the very block whose default state it
+was given. The second condition is needed because
+`StairBlock.getExplosionResistance` asks that base block, not the builder. Equal
+settings of another block are no proof, and a resistance changed after the copy
+is refused. The copy records its source block for this. No selected Mixin may
+change `StairBlock`, its interfaces, `Half` or `StairsShape`, except a handler on
+`mirror` alone (Axiom's, on the client), which is counted for each stair. Color,
+instrument, view blocking and any specified sound count as they do for a slab. A
+stair without the proof is counted once and stays untyped.
+
+An exact `WallBlock` needs the proof a slab does (`walls.rs`). Its
+`minecraft:stone_brick_wall` template owns `up`, the four sides, `waterlogged`,
+the shapes and the joining. Color, instrument, forced solidity and any specified
+sound count as omissions. Walls join each other by the block tag
+`minecraft:walls`, which no declaration carries, so every declared wall counts
+that too: the mod's own tag file has to reach both sides. A Mixin on
+`Block.isExceptionForConnection` or `FenceGateBlock.connectsToDirection` adds one
+count, because the template keeps the engine's rule. The only Mixin admitted on
+`WallBlock` itself is ModernFix's shape cache, by content and without a refmap.
+
+A direct `new RotatedPillarBlock(properties)` is declared by either road on the
+`minecraft:purpur_pillar` template, which owns `axis`, the placement on the
+clicked face and the rotation (`pillars.rs`). It needs the proven state
+definition, a class no selected Mixin changes and the settings a plain block
+needs. Hardness, resistance, friction, tool rule and occlusion are always
+written out. The template's map color and instrument, and any sound the source
+sets, are counted. If a selected handler hides the default state, it is left out
+and the constructor's two writes are counted. A mod's subclass is not declared.
 
 For the piston reaction, a real enum constant comes from the
 generated JVM initializer. The host counts its conversion to a model

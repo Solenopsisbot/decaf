@@ -397,6 +397,72 @@ fn ma3_player_operands_copy_live_and_count_closed() {
     }
 }
 #[test]
+fn a_ticks_player_array_is_the_whole_list_in_order_or_counted() {
+    const TO_ARRAY: &str = "()[Ljava/lang/Object;";
+    let tick = |h: &mut StdHost, event, uuids: &[u128], players_in_order| {
+        let mut facade = EventFacade {
+            players_in_order,
+            ..EventFacade::default()
+        };
+        for &uuid in uuids {
+            facade.players.push(crate::events::FacadePlayer {
+                uuid,
+                level: Some("demo:moon".into()),
+                ..Default::default()
+            });
+        }
+        h.set_game_event_firing(Some(EventFiring::new(
+            event,
+            facade.into(),
+            EventContext::default(),
+        )));
+    };
+    let array = |h: &mut StdHost, view: &Value| {
+        let answer = call(h, view, "java/util/List", "toArray", TO_ARRAY);
+        h.host_array_values(&answer)
+    };
+    let mut h = StdHost::new();
+    h.start_server_views();
+    for (uuids, in_order) in [
+        (&[][..], false),
+        (&[7][..], false),
+        (&[9, 2, 5][..], true),
+        (&[2, 5, 9][..], true),
+    ] {
+        for event in [GameEvent::ServerTickStart, GameEvent::ServerTickEnd] {
+            tick(&mut h, event, uuids, in_order);
+            let view = players(&mut h, false);
+            let cursor = iterator(&mut h, &view);
+            let listed: Vec<_> = uuids.iter().map(|_| next(&mut h, &cursor)).collect();
+            assert_eq!(array(&mut h, &view), Some(("[Ljava/lang/Object;", listed)));
+        }
+    }
+    assert_eq!(h.unknown_host_call_count(), 0);
+    // Each call is a new array, and only the last hand-off is kept.
+    let view = players(&mut h, false);
+    let first = call(&mut h, &view, "java/util/List", "toArray", TO_ARRAY);
+    let second = call(&mut h, &view, "java/util/List", "toArray", TO_ARRAY);
+    assert_ne!(first, second);
+    assert!(h.host_array_values(&first).is_none());
+    assert_eq!(h.placement_array_count(), 1);
+    assert_eq!(h.unknown_host_call_count(), 0);
+
+    let refused = |h: &mut StdHost, view: &Value| {
+        counted(h, |h| call(h, view, "java/util/List", "toArray", TO_ARRAY));
+    };
+    // An unproved order, another firing, a level's own list and a stopped server.
+    tick(&mut h, GameEvent::ServerTickEnd, &[9, 2], false);
+    refused(&mut h, &view);
+    tick(&mut h, GameEvent::ServerStopping, &[9], true);
+    refused(&mut h, &view);
+    tick(&mut h, GameEvent::ServerTickEnd, &[9], true);
+    let local = players(&mut h, true);
+    refused(&mut h, &local);
+    h.begin_server_stopped(None);
+    refused(&mut h, &view);
+}
+
+#[test]
 fn ma3_cannot_reuse_an_earlier_epoch() {
     let mut h = StdHost::new();
     firing(&mut h, GameEvent::ServerStarting);

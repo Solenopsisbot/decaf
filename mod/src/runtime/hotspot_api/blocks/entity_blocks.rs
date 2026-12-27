@@ -43,16 +43,23 @@ impl StdHost {
             .is_some_and(|owner| owner.vanilla_base == ENTITY_BASE)
     }
 
-    /// Whether a BaseEntityBlock keeps and reads the settings of the builder it was handed: no jar
-    /// replaces the three classes, and no selected Mixin on them runs in the constructors, makes a
-    /// copied field storable or may replace one of [`GETTERS`].
-    fn entity_constructor_exact(&self) -> bool {
-        const CLASSES: [&str; 3] = [ENTITY_BASE, BLOCK_CLASS, BEHAVIOUR];
+    /// Whether a block built through `base(Properties)` keeps and reads the settings of the
+    /// builder it was handed: no jar replaces the three classes, and no selected Mixin on them
+    /// runs in the constructors, makes a copied field storable or may replace one of [`GETTERS`].
+    /// `base` is a direct `Block` subclass that overrides none of these.
+    pub(super) fn builder_settings_kept(&self, base: &str) -> bool {
+        self.subclass_settings_kept(base, PROPS_CTOR)
+    }
+
+    /// [`Self::builder_settings_kept`] for a block built through `base(descriptor)`. `StairBlock`
+    /// does override one of [`GETTERS`]: what that answers is `stairs.rs`'s question.
+    pub(super) fn subclass_settings_kept(&self, base: &str, descriptor: &str) -> bool {
+        let classes = [base, BLOCK_CLASS, BEHAVIOUR];
         !self.is_neoforge_game_classes()
-            && CLASSES
+            && classes
                 .iter()
                 .all(|class| !self.linked_classes.contains_key(class))
-            && self.block_subclass_keeps_builder(ENTITY_BASE, PROPS_CTOR)
+            && self.block_subclass_keeps_builder(base, descriptor)
             && [
                 ("explosionResistance", "F"),
                 ("friction", "F"),
@@ -63,7 +70,7 @@ impl StdHost {
             && match self.game_mixins() {
                 crate::runtime::GameMixins::Absent => true,
                 crate::runtime::GameMixins::Pending => false,
-                crate::runtime::GameMixins::Selected(selection) => CLASSES.iter().all(|class| {
+                crate::runtime::GameMixins::Selected(selection) => classes.iter().all(|class| {
                     selection
                         .on(class)
                         .iter()
@@ -103,7 +110,7 @@ impl HostContext<'_, '_> {
             || ctor.descriptor != PROPS_CTOR
             || !declaration_constructor(ctor, args)
             || !self.inherits_block_settings(class)
-            || !self.runtime.host.entity_constructor_exact()
+            || !self.runtime.host.builder_settings_kept(ENTITY_BASE)
         {
             return false;
         }

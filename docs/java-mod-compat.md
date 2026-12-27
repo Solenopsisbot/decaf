@@ -714,11 +714,13 @@ generation moves on at `restoreFrom` and at logout, as a new `ServerPlayer` woul
   the target is an `ItemFrame` or `GlowItemFrame` itself (`facade_frame.rs`). The target's
   `setInvisible` reaches the game as the listener returns, before its answer cancels the attack, and `isInvisible()`
   answers the new value at once (`mod/src/frame_write.rs`); one that is refused or that the game does not take voids
-  that listener's answer (counted). Also answered from the server: `getDataStorage()` (server or level) is one saved-data storage
+  that listener's answer (counted). Also answered from the server: the server's `getDataStorage()` is one saved-data storage
   (`facade_saved_data.rs`) where `computeIfAbsent(SavedDataType)` runs vanilla's order (`get`, then the type's
   constructor supplier in the interpreter, then `set`), `get`/`set` key by the type's id, and a `SavedData`'s
   `setDirty`/`isDirty` keep its flag; it is **not persisted** (the type's `Codec` is opaque to the interpreter),
-  so every server starts with none, as a new world does, and a save call refuses. `getRunningThread()` is the
+  so every server starts with none, as a new world does, and a save call refuses. A level's `getDataStorage()`
+  is counted and refused: in 26.3 each dimension has a storage of its own over its own `data` folder, separate
+  from the server's, and nothing here reads those files. `getRunningThread()` is the
   thread `Thread.currentThread()` answers and `execute(runnable)` runs the task at once, as vanilla's event loop
   does on its own thread; `registries().compositeAccess()` is the registry access above; `getCommands()
   .getDispatcher()` is the Brigadier façade's dispatcher; a player's `permissions()` is their op level's

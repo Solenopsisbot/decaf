@@ -1743,6 +1743,73 @@ fn object_method(env: &mut JNIEnv, receiver: &GlobalRef, name: &str, desc: &str)
     obj
 }
 
+/// What `List.copyOf(server.getPlayerList().getPlayers())` does in a tick listener.
+#[test]
+fn a_ticks_player_list_copies_to_the_same_players_in_order() {
+    if in_child("bridge::player_tests::a_ticks_player_list_copies_to_the_same_players_in_order") {
+        return;
+    }
+    with_vm("player-array", |env| {
+        use horizon_native_java::events::{
+            EventContext, EventFacade, EventFiring, FacadePlayer, GameEvent,
+        };
+        let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
+        state.start_server(false)?;
+        let session = install(state);
+        let listed = |uuid, entity_id| FacadePlayer {
+            uuid,
+            name: format!("p{entity_id}"),
+            level: Some("minecraft:overworld".into()),
+            entity_id: Some(entity_id),
+            session: 1,
+            life: 0,
+        };
+        let facade = EventFacade {
+            players: vec![listed(UUID, 42), listed(3, 7)],
+            players_in_order: true,
+            ..EventFacade::default()
+        };
+        with(|s| {
+            s.backend
+                .host()
+                .set_game_event_firing(Some(EventFiring::new(
+                    GameEvent::ServerTickEnd,
+                    facade.into(),
+                    EventContext::default(),
+                )));
+        });
+        let view = cross(
+            env,
+            &collection_method("game/player-list", "getPlayers"),
+            "Ljava/util/List;",
+        );
+        let copy = env
+            .call_static_method(
+                "java/util/List",
+                "copyOf",
+                "(Ljava/util/Collection;)Ljava/util/List;",
+                &[JValue::Object(view.object.as_obj())],
+            )
+            .and_then(|v| v.l())
+            .unwrap();
+        let copy = env.new_global_ref(&copy).unwrap();
+        let live = object_method(env, &view.object, "iterator", "()Ljava/util/Iterator;");
+        let copied = object_method(env, &copy, "iterator", "()Ljava/util/Iterator;");
+        for _ in 0..2 {
+            let a = object_method(env, &live, "next", "()Ljava/lang/Object;");
+            let b = object_method(env, &copied, "next", "()Ljava/lang/Object;");
+            assert!(same(env, &a, &b));
+        }
+        let more = env.call_method(&copied, "hasNext", "()Z", &[]).unwrap();
+        assert!(!more.z().unwrap());
+        assert_eq!(refusals(), 0);
+        assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
+        drop((view, copy, live, copied));
+        drop(session);
+        Ok(())
+    });
+}
+
 #[test]
 fn ma3_level_views_own_only_their_closed_members() {
     if in_child("bridge::player_tests::ma3_level_views_own_only_their_closed_members") {

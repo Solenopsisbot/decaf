@@ -82,6 +82,14 @@ mod tests {
                     "package net.minecraft.world.level.block; public class SlabBlock extends Block {}",
                 ),
                 (
+                    "net/minecraft/world/level/block/WallBlock.java",
+                    "package net.minecraft.world.level.block; public class WallBlock extends Block {}",
+                ),
+                (
+                    "net/minecraft/world/level/block/CropBlock.java",
+                    "package net.minecraft.world.level.block; public class CropBlock extends Block {}",
+                ),
+                (
                     "net/minecraft/world/level/block/TurtleEggBlock.java",
                     "package net.minecraft.world.level.block; public class TurtleEggBlock extends Block {\n\
                        protected void createBlockStateDefinition(net.minecraft.world.level.block.state.StateDefinition.Builder b) {} }",
@@ -115,6 +123,12 @@ mod tests {
                          public static final BooleanProperty A = null, B = null;\n\
                          protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A); super.createBlockStateDefinition(b); b.add(B); } }\n\
                        public static class Slab extends SlabBlock {\n\
+                         public static final BooleanProperty A = null;\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A); super.createBlockStateDefinition(b); } }\n\
+                       public static class Wall extends WallBlock {\n\
+                         public static final BooleanProperty A = null;\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A); super.createBlockStateDefinition(b); } }\n\
+                       public static class Crop extends CropBlock {\n\
                          public static final BooleanProperty A = null;\n\
                          protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A); super.createBlockStateDefinition(b); } }\n\
                        public static class Egg extends TurtleEggBlock {\n\
@@ -158,8 +172,43 @@ mod tests {
                 .collect();
             assert_eq!(found, expected, "{chain:?}");
         }
-        for name in ["Twice", "More", "Slab"] {
+        for name in ["Twice", "More", "Crop"] {
             assert!(discover(&[name], &unmixed).is_none(), "{name}");
+        }
+
+        // SlabBlock's two and WallBlock's six are pinned (`bases`), whatever the order.
+        for (name, base, expected) in [
+            ("Slab", bases::SLAB, &["A", "SLAB_TYPE", "WATERLOGGED"][..]),
+            (
+                "Wall",
+                bases::WALL,
+                &[
+                    "A",
+                    "UP",
+                    "NORTH_WALL",
+                    "EAST_WALL",
+                    "WEST_WALL",
+                    "SOUTH_WALL",
+                    "WATERLOGGED",
+                ][..],
+            ),
+        ] {
+            let found = discover(&[name], &unmixed).unwrap();
+            let names: Vec<_> = found
+                .iter()
+                .map(|source| match source {
+                    PropertySource::Captured(Value::Host(property)) => property.key(),
+                    PropertySource::Static { field, .. } => field.name.as_str(),
+                    _ => panic!("neither captured nor a mod static"),
+                })
+                .collect();
+            assert_eq!(names, expected);
+            for class in [base, PROPERTIES] {
+                assert!(
+                    discover(&[name], &|c: &str| c == class).is_none(),
+                    "{name} {class}"
+                );
+            }
         }
 
         // Naturalist's TortoiseEggBlock: TurtleEggBlock's two, then its own.

@@ -489,6 +489,9 @@ struct State {
     /// UUID, name, level and entity id. A level the host could not name stays `None`, and the
     /// façade refuses that read instead of guessing.
     players: Vec<FacadePlayer>,
+    /// `players` may not stand in vanilla's `PlayerList` order: one refresh brought two or more
+    /// new players, whose logins this mod did not see one by one.
+    players_unordered: bool,
     /// The server levels the host reports open, with their clocks, refreshed on load, unload and
     /// each level tick. A level whose clocks the host cannot read is left out rather than carried
     /// with a made-up time.
@@ -1499,7 +1502,12 @@ impl Hooks for HorizonJava {
         }
         // A login is a new `ServerPlayer`: its session. An entry left from an earlier session
         // that never heard its logout is not this player.
-        self.lock().forget_leaver(event.player);
+        {
+            let mut state = self.lock();
+            state.forget_leaver(event.player);
+            // `PlayerList.placeNewPlayer` appends them, whatever an earlier session left here.
+            state.players.retain(|player| player.uuid != event.player);
+        }
         self.next_life(event.player, true);
         // The hook names the joining player; the host knows every player's level and entity id.
         // A level it cannot name stays `None`, never a guessed overworld.
@@ -1606,6 +1614,7 @@ impl Hooks for HorizonJava {
     /// credits too, as `PlayerList.respawn` does both.
     fn player_respawned(&self, host: &mut dyn ServerHost, event: &mut PlayerRespawnedEvent<'_>) {
         self.respawned_life(event.player);
+        self.lock().respawned_last(event.player);
         let context = player_respawn_context(event.player, event.end_conquered);
         self.fire_bridged(
             Some(&mut *host),
@@ -4061,8 +4070,21 @@ fn usage(path: &[String], arguments: &[(String, JavaArgument)]) -> String {
 
 impl State {
     /// The online players are now `players`: everyone the old list had and the new one doesn't
-    /// is kept as a leaver until their logout firing (`take_leaver`).
-    fn replace_players(&mut self, players: Vec<FacadePlayer>) {
+    /// is kept as a leaver until their logout firing (`take_leaver`). Those who stay keep their
+    /// order and a new one follows them, as in vanilla's `PlayerList.players`, an `ArrayList`;
+    /// two new ones at once came in an order nobody told.
+    fn replace_players(&mut self, mut players: Vec<FacadePlayer>) {
+        let place = |player: &FacadePlayer| {
+            (self.players.iter())
+                .position(|old| old.uuid == player.uuid)
+                .unwrap_or(usize::MAX)
+        };
+        players.sort_by_key(place);
+        let new = (players.iter())
+            .filter(|player| place(player) == usize::MAX)
+            .count();
+        let kept = players.len() - new;
+        self.players_unordered = new > 1 || (self.players_unordered && kept > 1);
         let old = std::mem::replace(&mut self.players, players);
         for gone in old {
             if self.players.iter().all(|player| player.uuid != gone.uuid) {
@@ -4085,6 +4107,11 @@ impl State {
             .collect();
         self.forget_leaver(uuid);
         if listed.is_empty() { kept } else { listed }
+    }
+
+    /// `PlayerList.respawn` takes the player off its list and appends the new object.
+    fn respawned_last(&mut self, uuid: u128) {
+        self.players.sort_by_key(|player| player.uuid == uuid);
     }
 
     /// Stops keeping `uuid` as a leaver (their logout firing has its entry).
@@ -4131,6 +4158,7 @@ impl State {
             dedicated: self.dedicated,
             tick_count: self.tick_count,
             players: self.players.clone(),
+            players_in_order: !self.players_unordered,
             departed: self.departed.clone(),
             levels: self.levels.clone(),
             server: Arc::clone(&self.server),
@@ -5193,6 +5221,42 @@ mod tests {
         state.replace_players(Vec::new());
         assert_eq!(state.take_leaver(3), vec![player(3, 30)]);
         assert!(state.leavers.is_empty());
+    }
+
+    /// The online list keeps vanilla's `PlayerList` order whatever order the host names its
+    /// players in, and says so only while every login was seen on its own.
+    #[test]
+    fn the_online_list_follows_vanillas_player_order() {
+        let list = |uuids: &[u128]| -> Vec<FacadePlayer> {
+            (uuids.iter())
+                .map(|&uuid| FacadePlayer {
+                    uuid,
+                    ..FacadePlayer::default()
+                })
+                .collect()
+        };
+        let order = |state: &State| {
+            let facade = state.facade();
+            let uuids: Vec<u128> = facade.players.iter().map(|player| player.uuid).collect();
+            (uuids, facade.players_in_order)
+        };
+        let mut state = State::default();
+        state.replace_players(list(&[5]));
+        state.replace_players(list(&[2, 5]));
+        state.replace_players(list(&[2, 3, 5]));
+        assert_eq!(order(&state), (vec![5, 2, 3], true));
+        state.respawned_last(5);
+        assert_eq!(order(&state), (vec![2, 3, 5], true));
+        state.replace_players(list(&[5, 3]));
+        assert_eq!(order(&state), (vec![3, 5], true));
+        // Two logins in one refresh: unknown until at most one of the old players is left.
+        state.replace_players(list(&[1, 3, 4, 5]));
+        assert_eq!(order(&state), (vec![3, 5, 1, 4], false));
+        state.replace_players(list(&[1, 4]));
+        assert!(!order(&state).1);
+        state.replace_players(list(&[4]));
+        state.replace_players(list(&[2, 4]));
+        assert_eq!(order(&state), (vec![4, 2], true));
     }
 
     /// A command block answers its own dimension (`CommandSource::CommandBlock.level`), the

@@ -858,6 +858,7 @@ mod tests {
             | "vanilla_entity_type_identity"
             | "vanilla_entity_type_selection_at_set_construction"
             | "registry_keys_answer_only_a_registered_id"
+            | "the_dispenser_map_answers_only_the_vanilla_brush"
             | "identifier_registration_dispatches_once"
             | "resource_key_sessions"
             | "w1220_item_value_records"
@@ -3822,6 +3823,280 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: no active session or attached thread remains.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// `DISPENSER_REGISTRY.get(Items.BRUSH)` through the real placeholder and shims: one object,
+    /// and only while nothing the session saw may have replaced it. The launch of the mod that asks
+    /// is `tests/mixin.rs`'s `better_archeologys_brushes_get_the_vanilla_brush_behavior_*`.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn the_dispenser_map_answers_only_the_vanilla_brush() {
+        use horizon_native_java::{GameMixins, LaunchMixinDecisions, PackScan, Selection};
+
+        const DISPENSER: &str = "net/minecraft/world/level/block/DispenserBlock";
+        const BEHAVIOR: &str = "net/minecraft/core/dispenser/DispenseItemBehavior";
+        const ITEMS: &str = "net/minecraft/world/item/Items";
+        const ITEM_DESC: &str = "Lnet/minecraft/world/item/Item;";
+        const READ: &str =
+            "net/minecraft/world/level/block/DispenserBlock#DISPENSER_REGISTRYLjava/util/Map;";
+        const DRIVER: &str = "decaf/rt/Driver";
+        const LOADER_DESC: &str = "Ldecaf/rt/ModClassLoader;";
+
+        /// A class whose constant pool holds `text`, which is all the scan reads of it.
+        fn class(text: &str) -> Vec<u8> {
+            let mut class = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 69, 0, 2, 1];
+            class.extend(u16::try_from(text.len()).unwrap().to_be_bytes());
+            class.extend(text.as_bytes());
+            class
+        }
+        fn read<'l>(
+            env: &mut JNIEnv<'l>,
+            owner: &str,
+            field: &str,
+            ty: &str,
+        ) -> Result<JObject<'l>, String> {
+            env.call_static_method(owner, format!("$decaf$get${field}"), format!("(){ty}"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+        }
+        fn get<'l>(
+            env: &mut JNIEnv<'l>,
+            map: &JObject,
+            key: &JObject,
+        ) -> Result<JObject<'l>, String> {
+            env.call_method(
+                map,
+                "get",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                &[JValue::Object(key)],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))
+        }
+        let total = || with(|state| state.backend.host().unknown_host_call_count());
+        let exposed = || with(|state| state.backend.brush_behavior_exposed);
+        let reopen = || with(|state| state.backend.brush_behavior_exposed = false);
+        // Refused, naming the counted read, with nothing more counted, and never null.
+        let refused = |env: &mut JNIEnv, map: &JObject, key: &JObject, what: &str| {
+            let before = total();
+            let refusal = get(env, map, key).map(|_| ()).expect_err(what);
+            assert!(
+                refusal.contains(READ) && refusal.contains("java/util/Map#get"),
+                "{what}: {refusal}"
+            );
+            assert_eq!(total(), before, "{what}");
+        };
+
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims(
+            "the_dispenser_map_answers_only_the_vanilla_brush",
+            Some(&dir),
+        ) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: every local reference remains inside this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        let (plain, writer) = (class("demo"), class("DISPENSER_REGISTRY"));
+        let mut earlier = None;
+        for (side, scanned, proven) in [
+            ("SERVER", Some(&plain), true),
+            ("CLIENT", Some(&plain), true),
+            // A pack that was not scanned, and a class in it that may write the map.
+            ("SERVER", None, false),
+            ("SERVER", Some(&writer), false),
+        ] {
+            super::super::scope(&mut env, |env| {
+                let path = dir.join("facts.txt");
+                let facts = Facts::read(path.to_str().unwrap())?;
+                let host = StdHost::with_counted_history().with_environment_type(side);
+                let _session = install(State::try_new(host, facts)?);
+                with(|state| {
+                    let (edit, target) = ("demo/Edit", "net/minecraft/world/level/Level");
+                    let host = state.backend.host();
+                    host.set_launch_mixin_decisions(
+                        LaunchMixinDecisions::parse(&[format!("{edit}\t1\t{target}")]).unwrap(),
+                    );
+                    let rows = [(edit.to_owned(), [target.to_owned()].into())].into();
+                    let mut selection = Selection::build(&rows, vec![], &|_| None);
+                    let mut scan = PackScan::new(Vec::new());
+                    if let Some(bytes) = scanned {
+                        scan.add("demo/Mod.class", bytes);
+                    }
+                    // Only the empty scan leaves the bootstrap itself open.
+                    assert_eq!(selection.prove_bootstrap(&scan).is_ok(), scanned.is_some());
+                    host.install_game_mixins(GameMixins::Selected(selection.into()));
+                    // As the loader does before a `main` entrypoint. A server ignores it.
+                    host.begin_client_entrypoints();
+                });
+                // The placeholder answers for the running session's mod loader alone.
+                let jars = env
+                    .new_object_array(0, "java/lang/String", JObject::null())
+                    .unwrap();
+                let path = env.new_string(path.to_str().unwrap()).unwrap();
+                let parent = env
+                    .call_static_method(
+                        "java/lang/ClassLoader",
+                        "getSystemClassLoader",
+                        "()Ljava/lang/ClassLoader;",
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                    .unwrap();
+                let loader = env
+                    .new_object(
+                        "decaf/rt/ModClassLoader",
+                        "([Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V",
+                        &[
+                            JValue::Object(&jars),
+                            JValue::Object(&path),
+                            JValue::Object(&parent),
+                        ],
+                    )
+                    .map_err(|_| crate::java_error(env))?;
+                let field = env
+                    .get_static_field_id(DRIVER, "loader", LOADER_DESC)
+                    .unwrap();
+                env.set_static_field(DRIVER, field, JValue::Object(&loader))
+                    .map_err(|_| crate::java_error(env))?;
+
+                let brush = read(env, ITEMS, "BRUSH", ITEM_DESC)?;
+                let stick = read(env, ITEMS, "STICK", ITEM_DESC)?;
+                assert!(!is_placeholder(env, &brush) && !is_placeholder(env, &stick));
+                assert_eq!(total(), 0);
+                let map = read(env, DISPENSER, "DISPENSER_REGISTRY", "Ljava/util/Map;")?;
+                assert!(is_placeholder(env, &map));
+                assert_eq!(total(), 1, "the read is counted");
+                if !proven {
+                    refused(env, &map, &brush, "unproved");
+                    return Ok(());
+                }
+
+                let behavior = get(env, &map, &brush)?;
+                assert!(!behavior.is_null() && !is_placeholder(env, &behavior));
+                assert!(env.is_instance_of(&behavior, BEHAVIOR).unwrap());
+                let again = read(env, DISPENSER, "DISPENSER_REGISTRY", "Ljava/util/Map;")?;
+                assert_eq!(total(), 2, "each read stays counted");
+                let other = read(env, ITEMS, "BRUSH", ITEM_DESC)?;
+                for (map, key) in [(&map, &brush), (&map, &other), (&again, &brush)] {
+                    let same = get(env, map, key)?;
+                    assert!(env.is_same_object(&same, &behavior).unwrap());
+                }
+                assert_eq!(total(), 2, "an answer is not counted");
+                assert!(!exposed());
+
+                // A map used as an unknown key also invalidates the map.
+                refused(env, &map, &again, "placeholder key");
+                assert!(exposed());
+                reopen();
+                // Passing the already adopted map to the game bypasses mint.
+                let decoded = with(|state| state.decode_value(env, &map, "Ljava/util/Map;"));
+                assert!(
+                    decoded
+                        .as_ref()
+                        .is_ok_and(super::super::dispenser::is_registry)
+                );
+                assert!(exposed());
+                refused(env, &map, &brush, "exposed to game");
+                reopen();
+                // Never absent. The game goes on from a refusal, so the brush is refused after it.
+                for (key, what) in [(&stick, "stick"), (&JObject::null(), "null")] {
+                    refused(env, &map, key, what);
+                    assert!(exposed(), "{what}");
+                    refused(env, &map, &brush, what);
+                    reopen();
+                }
+                let refusal = env
+                    .call_method(
+                        &map,
+                        "containsKey",
+                        "(Ljava/lang/Object;)Z",
+                        &[JValue::Object(&brush)],
+                    )
+                    .map(|_| ())
+                    .map_err(|_| crate::java_error(env))
+                    .unwrap_err();
+                assert!(refusal.contains(READ), "{refusal}");
+                assert!(exposed());
+                reopen();
+
+                // The calls that write the map: each is counted, and one for the brush ends it.
+                let register = format!("(Lnet/minecraft/world/level/ItemLike;L{BEHAVIOR};)V");
+                let projectile = "(Lnet/minecraft/world/level/ItemLike;)V";
+                for (owner, name, desc, args, ends) in [
+                    (
+                        DISPENSER,
+                        "registerBehavior",
+                        register.as_str(),
+                        vec![&stick, &behavior],
+                        false,
+                    ),
+                    (
+                        DISPENSER,
+                        "registerBehavior",
+                        register.as_str(),
+                        vec![&brush, &behavior],
+                        true,
+                    ),
+                    (
+                        DISPENSER,
+                        "registerProjectileBehavior",
+                        projectile,
+                        vec![&stick],
+                        false,
+                    ),
+                    (
+                        DISPENSER,
+                        "registerProjectileBehavior",
+                        projectile,
+                        vec![&brush],
+                        true,
+                    ),
+                    (BEHAVIOR, "bootStrap", "()V", vec![], true),
+                ] {
+                    let before = total();
+                    let args: Vec<JValue> = args.into_iter().map(JValue::Object).collect();
+                    env.call_static_method(owner, name, desc, &args)
+                        .map_err(|_| crate::java_error(env))?;
+                    let what = format!("{name} {ends}");
+                    assert_eq!(total(), before + 1, "{what}");
+                    assert_eq!(exposed(), ends, "{what}");
+                    if ends {
+                        refused(env, &map, &brush, &what);
+                        reopen();
+                    }
+                    let same = get(env, &map, &brush)?;
+                    assert!(env.is_same_object(&same, &behavior).unwrap(), "{what}");
+                }
+
+                // A map read under an earlier session's loader answers nothing in this one.
+                if let Some(earlier) = earlier.replace(env.new_global_ref(&map).unwrap()) {
+                    refused(env, &earlier, &brush, "another session's map");
+                    reopen();
+                    let same = get(env, &map, &brush)?;
+                    assert!(env.is_same_object(&same, &behavior).unwrap());
+                }
+                // A Mixin selection that is no longer known.
+                with(|state| {
+                    let host = state.backend.host();
+                    host.install_game_mixins(GameMixins::Pending);
+                });
+                refused(env, &map, &brush, "pending Mixins");
+                Ok(())
+            })
+            .unwrap();
+            let field = env
+                .get_static_field_id(DRIVER, "loader", LOADER_DESC)
+                .unwrap();
+            env.set_static_field(DRIVER, field, JValue::Object(&JObject::null()))
+                .unwrap();
+        }
+        drop(earlier);
         attachment.detach().unwrap();
         // SAFETY: no active session or attached thread remains.
         unsafe { vm.destroy() }.unwrap();
@@ -8713,6 +8988,38 @@ mod tests {
                 .and_then(|v| v.l())
                 .map_err(|_| crate::java_error(env))?;
             assert!(is_placeholder(env, &default_food));
+            // Farmer's Delight ModItems.foodItem and drinkItem: `value != null ? value : DEFAULT`.
+            // Only the captured build has an answer, and only to a null check.
+            let before = with(|s| s.unknown_count());
+            let build = "Consumable$Builder#build";
+            for (value, site, refused) in [
+                (&timed, "ifnull", None),
+                (&timed, "ifnonnull", None),
+                (&consumer, "ifnull", None),
+                (&timed, "instanceof java/lang/Record", Some(build)),
+                (&timed, "monitorenter", Some(build)),
+                (&default_food, "ifnull", Some("Consumables#DEFAULT_FOOD")),
+                (&edible, "ifnull", Some("FoodProperties$Builder#build")),
+            ] {
+                let text = env.new_string(site).unwrap();
+                let answer = env
+                    .call_static_method(
+                        "decaf/rt/Placeholders",
+                        "checked",
+                        "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
+                        &[JValue::Object(value), JValue::Object(&text)],
+                    )
+                    .and_then(|v| v.l());
+                match (answer, refused) {
+                    (Ok(answer), None) => assert!(env.is_same_object(&answer, value).unwrap()),
+                    (Err(_), Some(producer)) => {
+                        let error = crate::java_error(env);
+                        assert!(error.contains(producer), "{site}: {error}");
+                    }
+                    (answer, _) => panic!("{site}: answered {}", answer.is_ok()),
+                }
+            }
+            assert_eq!(with(|s| s.unknown_count()), before);
             for value in [&timed, &default_food] {
                 let result = env
                     .call_method(

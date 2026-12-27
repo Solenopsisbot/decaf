@@ -916,6 +916,26 @@ impl StdHost {
             GameMixins::Selected(s) => s.graph.harmless.contains(mixin),
         }
     }
+
+    /// Whether `mixin`'s bytes name what Mixin looks for: every config is known, one of them owns
+    /// it, and none that may own it maps names by a refmap. True when no selection applies
+    /// (`Absent`), false while it is not known (`Pending`).
+    pub(crate) fn mixin_unmapped(&self, mixin: &str) -> bool {
+        match self.game_mixins() {
+            GameMixins::Absent => true,
+            GameMixins::Pending => false,
+            GameMixins::Selected(s) => {
+                let owns = |config: &MixinConfig| may_own(config, mixin) == Some(true);
+                let configs = &s.graph.configs;
+                configs.iter().flatten().any(owns)
+                    && configs.iter().all(|config| {
+                        config
+                            .as_ref()
+                            .is_some_and(|config| !owns(config) || config.refmap.is_none())
+                    })
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1255,6 +1275,41 @@ mod tests {
             "package other; import org.spongepowered.asm.mixin.*; import net.minecraft.world.level.block.state.StateDefinition; @Mixin(StateDefinition.class) public abstract class StateStaticCacheMixin { private static final Object CACHE = new Object(); }",
         ),
     ];
+
+    /// A content pin says nothing of a Mixin whose names a refmap replaces, or whose config is
+    /// not known.
+    #[test]
+    fn a_mixin_is_unmapped_only_beside_known_configs_without_a_refmap() {
+        let host = |configs: Vec<Option<MixinConfig>>| {
+            let mut selection = Selection::default();
+            selection.graph.configs = configs;
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            host
+        };
+        let plain = || config("demo.mixin", None, None);
+        let mapped = |package: &str| config(package, None, Some("demo.refmap.json"));
+        for (configs, unmapped) in [
+            (vec![plain()], true),
+            (vec![plain(), mapped("other.mixin")], true),
+            (vec![], false),
+            (vec![mapped("other.mixin")], false),
+            (vec![mapped("demo.mixin")], false),
+            (vec![plain(), mapped("demo")], false),
+            (vec![plain(), None], false),
+        ] {
+            let case = format!("{configs:?}");
+            assert_eq!(
+                host(configs).mixin_unmapped("demo/mixin/Wall"),
+                unmapped,
+                "{case}"
+            );
+        }
+        assert!(StdHost::new().mixin_unmapped("demo/mixin/Wall"));
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.mixin_unmapped("demo/mixin/Wall"));
+    }
 
     fn hex(bytes: &[u8]) -> String {
         sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()

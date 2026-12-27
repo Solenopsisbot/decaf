@@ -29,8 +29,11 @@ const PRE_26_NAMES: &[&str] = &[
 ];
 
 /// Client classes that share a server class's simple name (module docs), checked against the
-/// 26.3 client jar. The client and dedicated server each have their own launch class.
-const CLIENT_NAMESAKES: &[&str] = &["net/minecraft/client/main/Main"];
+/// 26.3 client jar. Both launch classes are Main. The model Variant shares its simple name with the equine enum.
+const CLIENT_NAMESAKES: &[&str] = &[
+    "net/minecraft/client/main/Main",
+    "net/minecraft/client/renderer/block/dispatch/Variant",
+];
 
 fn crate_dir() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))

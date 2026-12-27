@@ -14,8 +14,8 @@
 //!
 //! Every other source stays unknown, as before. A copy takes no id, and what a declaration cannot
 //! carry (map color, sound, instrument) stays an omission of the copy, counted at its own
-//! registration. This is about the settings only: it declares no block, and a `StairBlock`,
-//! `SlabBlock` or `WallBlock` built from the copy is still counted and undeclared.
+//! registration. This is about the settings only: it declares no block. `slabs.rs`, `stairs.rs`,
+//! `walls.rs` and `pillars.rs` ask for their own proof.
 use super::*;
 
 impl StdHost {

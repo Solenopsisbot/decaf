@@ -35,7 +35,7 @@
 //! ([`StdHost::game_block_properties_exact`]), and until a counted member hands out a block's live
 //! builder ([`StdHost::block_properties_exposed`]). A handler on another game class that changes
 //! the builder through an accessor is not seen, as for every `game_static_exact` answer.
-use crate::runtime::builder_settings::{BuilderSettings, uncarried};
+use crate::runtime::builder_settings::{BuilderSettings, CopiedFrom, uncarried};
 use crate::runtime::hotspot_api::blocks::doors;
 use crate::runtime::{
     BLOCK_PROPERTIES_CLASS, BLOCK_PROPERTIES_DESC, Host, HostKind, MethodRef, StdHost, Value,
@@ -365,6 +365,25 @@ impl CopySource {
         for setting in self.omitted {
             row.mark_uncarried(uncarried::block_setting(setting));
         }
+        row.copied_from = Some(self.copied_from());
+    }
+
+    /// What a copy of it is recorded as.
+    pub(crate) fn copied_from(&self) -> CopiedFrom {
+        CopiedFrom::Vanilla(self.id)
+    }
+
+    /// The recorded text of `setting`; `None` when it holds what `of()` gives it.
+    pub(crate) fn setting(&self, setting: &str) -> Option<&'static str> {
+        self.settings
+            .iter()
+            .find(|(name, _)| *name == setting)
+            .map(|(_, text)| *text)
+    }
+
+    /// Its class and that class's constructor descriptor, when it is not a plain `Block`.
+    pub(crate) fn block_class(&self) -> Option<(&'static str, &'static str)> {
+        self.class
     }
 }
 

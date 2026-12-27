@@ -17,11 +17,15 @@ mod hook_memo;
 mod hooks;
 mod initializers;
 mod mixins;
+pub(crate) mod pillars;
 mod plain_copies;
 pub(crate) mod poi_states;
 pub(crate) mod selected;
+pub(crate) mod slabs;
+pub(crate) mod stairs;
 mod super_definition;
 mod vanilla_states;
+pub(crate) mod walls;
 // For the pinned class hashes `crate::graph_mixins` checks.
 pub(crate) mod sha256;
 pub(crate) use client_graph::declared_statics_kept;
@@ -671,7 +675,8 @@ const CHEST_CTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour
 /// This grants only the block state projection, never a Supplier call,
 /// constructor result, inferred registration or initial default state.
 ///
-/// DoorBlock(BlockSetType, Properties), ShulkerBoxBlock(DyeColor, Properties),
+/// DoorBlock(BlockSetType, Properties), StairBlock(BlockState, Properties),
+/// ShulkerBoxBlock(DyeColor, Properties),
 /// StainedGlassBlock(DyeColor, Properties), BedBlock(DyeColor, Properties) and
 /// PipeBlock(float, Properties) take the Properties second,
 /// and CrossCollisionBlock takes them after five floats; their whole constructor chains are pinned
@@ -685,6 +690,7 @@ pub fn declaration_constructor(ctor: &MethodRef, args: &[Value]) -> bool {
             matches!(h.kind(), HostKind::Callback | HostKind::JarObject)
         }
         (bases::DOOR, bases::DOOR_CTOR, [_, _])
+        | (bases::STAIR, bases::STAIR_CTOR, [_, _])
         | (bases::PIPE, bases::PIPE_CTOR, [_, _])
         | (bases::SHULKER | bases::STAINED_GLASS | bases::BED, bases::DYED_CTOR, [_, _]) => true,
         (cross_collision::CLASS, cross_collision::CTOR, [_, _, _, _, _, _]) => true,
@@ -703,7 +709,7 @@ pub fn chest_constructor(ctor: &MethodRef) -> bool {
 fn properties_argument(ctor: &MethodRef) -> usize {
     match ctor.descriptor.as_str() {
         cross_collision::CTOR => 5,
-        bases::DOOR_CTOR | bases::DYED_CTOR | bases::PIPE_CTOR => 1,
+        bases::DOOR_CTOR | bases::STAIR_CTOR | bases::DYED_CTOR | bases::PIPE_CTOR => 1,
         _ => 0,
     }
 }
@@ -928,12 +934,13 @@ impl HostContext<'_, '_> {
             };
             selected.iter().any(|mixin| {
                 !self.graph_proofs(class, mixin).plugin_harmless
-                    || !declared_statics_kept(
-                        class,
-                        &crate::mixin_handlers::summarize(mixin, &lookup),
-                        &lookup,
-                        &reach,
-                    )
+                    || !(self.wall_shape_cache(class, mixin)
+                        || declared_statics_kept(
+                            class,
+                            &crate::mixin_handlers::summarize(mixin, &lookup),
+                            &lookup,
+                            &reach,
+                        ))
             })
         }
     }
@@ -1112,15 +1119,18 @@ impl HostContext<'_, '_> {
         if ctor.owner == bases::BED {
             bases::fields(self.runtime.host, mixed, bases::base(bases::BED)?)?;
         }
-        // A mod may construct DoorBlock or Block itself. Such a receiver has
-        // no mod classes to walk, but the base's own definition is what an
-        // inheriting subclass gets: a door's five proven properties
-        // (retain_door needs them), and none for Block, whose
+        // A mod may construct DoorBlock, SlabBlock, StairBlock, WallBlock, RotatedPillarBlock
+        // or Block itself. Such a receiver has no mod classes to walk, but the base's own
+        // definition is what an inheriting subclass gets: a door's five proven properties
+        // (retain_door needs them), a slab's two, a stair's four, a wall's six, a pillar's
+        // axis and none for Block, whose
         // createBlockStateDefinition is empty (0) and whose constructor
         // registers any(), its only state (50..61). Keep other direct game
         // constructors outside the declaration path.
         let direct = match ctor.owner.as_str() {
-            BLOCK_CLASS => self.loads_game_block_graph(),
+            BLOCK_CLASS | bases::SLAB | bases::STAIR | bases::WALL | bases::ROTATED_PILLAR => {
+                self.loads_game_block_graph()
+            }
             bases::DOOR => true,
             _ => false,
         };
@@ -2422,6 +2432,22 @@ mod tests {
                     ("half", "lower"),
                 ][..],
             ),
+            (
+                bases::SLAB,
+                6,
+                &[("type", "bottom"), ("waterlogged", "false")][..],
+            ),
+            (
+                bases::STAIR,
+                80,
+                &[
+                    ("facing", "north"),
+                    ("half", "bottom"),
+                    ("shape", "straight"),
+                    ("waterlogged", "false"),
+                ][..],
+            ),
+            (bases::ROTATED_PILLAR, 3, &[("axis", "y")][..]),
             (bases::SHULKER, 6, &[("facing", "up")][..]),
             (bases::DOUBLE_PLANT, 2, &[("half", "lower")][..]),
             (
@@ -2636,6 +2662,23 @@ mod tests {
             (bases::DOOR, "HINGE", "EnumProperty", "DOOR_HINGE"),
             (bases::DOOR, "OPEN", "BooleanProperty", "OPEN"),
             (bases::DOOR, "POWERED", "BooleanProperty", "POWERED"),
+            (bases::SLAB, "TYPE", "EnumProperty", "SLAB_TYPE"),
+            (bases::SLAB, "WATERLOGGED", "BooleanProperty", "WATERLOGGED"),
+            (bases::WALL, "UP", "BooleanProperty", "UP"),
+            (bases::WALL, "NORTH", "EnumProperty", "NORTH_WALL"),
+            (bases::WALL, "EAST", "EnumProperty", "EAST_WALL"),
+            (bases::WALL, "WEST", "EnumProperty", "WEST_WALL"),
+            (bases::WALL, "SOUTH", "EnumProperty", "SOUTH_WALL"),
+            (bases::WALL, "WATERLOGGED", "BooleanProperty", "WATERLOGGED"),
+            (bases::STAIR, "FACING", "EnumProperty", "HORIZONTAL_FACING"),
+            (bases::STAIR, "HALF", "EnumProperty", "HALF"),
+            (bases::STAIR, "SHAPE", "EnumProperty", "STAIRS_SHAPE"),
+            (
+                bases::STAIR,
+                "WATERLOGGED",
+                "BooleanProperty",
+                "WATERLOGGED",
+            ),
             (bases::SHULKER, "FACING", "EnumProperty", "FACING"),
             (bases::BED, "FACING", "EnumProperty", "HORIZONTAL_FACING"),
             (bases::BED, "PART", "EnumProperty", "BED_PART"),
@@ -3261,6 +3304,7 @@ mod tests {
         let other = Value::Ref(Some("other/0".into()));
         for (owner, descriptor) in [
             (bases::DOOR, bases::DOOR_CTOR),
+            (bases::STAIR, bases::STAIR_CTOR),
             (bases::SHULKER, bases::DYED_CTOR),
             (bases::STAINED_GLASS, bases::DYED_CTOR),
             (bases::BED, bases::DYED_CTOR),
@@ -3531,7 +3575,7 @@ mod tests {
     #[test]
     fn verified_block_direct_block_starts_at_its_only_state() {
         const BUILDER: &str = "block/properties/3";
-        const PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock";
+        const CROP: &str = "net/minecraft/world/level/block/CropBlock";
         let session = |host: StdHost| {
             HostSession::new(
                 NativeJar::default(),
@@ -3593,11 +3637,11 @@ mod tests {
         assert_ne!(defaults[0], defaults[1]);
         assert_eq!(ctx.host().unknown_host_call_count(), 0);
         // Block.<init> throws without an id, "Block#7" is no JVM object, and
-        // a pillar has a property nobody read here.
+        // a crop has a property nobody read here.
         for (class, serial, id) in [
             (BLOCK_CLASS, "09", false),
             (BLOCK_CLASS, "7", true),
-            (PILLAR, "09", true),
+            (CROP, "09", true),
         ] {
             assert!(
                 declare(&mut ctx, class, serial, id).is_none(),
@@ -4221,7 +4265,12 @@ mod tests {
         {
             let mut fresh = StdHost::new();
             let mut unaudited = plan(other, &fields);
-            unaudited.vanilla_base = "net/minecraft/world/level/block/RotatedPillarBlock".into();
+            // Slabs now have a verified constructor. Its two fields cannot be omitted.
+            let mut slab = plan(other, &fields);
+            slab.vanilla_base = "net/minecraft/world/level/block/SlabBlock".into();
+            assert!(!slab.finish(&mut fresh, &fields.map(property)));
+            unaudited.vanilla_base = "net/minecraft/world/level/block/FarmBlock".into();
+            assert!(bases::base(&unaudited.vanilla_base).is_none());
             assert!(unaudited.finish(&mut fresh, &fields.map(property)));
             assert!(!fresh.jvm_block_owners[other].default_known());
         }

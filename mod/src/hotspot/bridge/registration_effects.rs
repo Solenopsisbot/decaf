@@ -206,7 +206,7 @@ impl Backend {
 
     /// `poi_types.rs`: a call that may write `PoiTypes`' map unseen ends what its entries say.
     /// `block_enums.rs`: so does one that writes `BlockFamilies`' map. `registry_keys.rs`: and one
-    /// that may take an id out of a registry.
+    /// that may take an id out of a registry. `dispenser.rs`: and one that may register the brush.
     pub(super) fn note_poi_map_exposed(&mut self, member: &MethodRef) {
         if super::poi_types::exposes(member) {
             self.poi_map_exposed = true;
@@ -216,6 +216,9 @@ impl Backend {
         }
         if super::registry_keys::exposes(member) {
             self.registry_keys_exposed = true;
+        }
+        if super::dispenser::exposes(member) {
+            self.brush_behavior_exposed = true;
         }
     }
 
@@ -284,7 +287,13 @@ impl State {
             return Err(Fail::Refuse("route kind does not match the shim".into()));
         }
         let unseen = self.backend.poi_map_exposed;
+        let brush_unseen = self.backend.brush_behavior_exposed;
         self.backend.note_hooked_route_entry(&route);
+        if !brush_unseen && super::dispenser::registers(&route.member) {
+            // `boxed_answer` marks it, unless the item turns out to be another one.
+            self.backend.brush_behavior_exposed = false;
+            self.backend.brush_register_open = true;
+        }
         if !unseen && super::poi_types::registers(&route.member) {
             // Every write of an answered registration is kept. `boxed_answer` marks any other.
             self.backend.poi_map_exposed = false;

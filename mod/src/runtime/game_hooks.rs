@@ -1212,6 +1212,15 @@ impl<H: Host> GameHookHost<'_, H> {
                         .map(|address| string(&format!("{SOCKET_ADDRESS}{address}"))),
                 )
             }
+            // The server's saved data. A level's is another storage
+            // (`facade_saved_data.rs`): counted and refused.
+            _ if facade_server::is_data_storage(r) && object.kind == GameObjectKind::Server => {
+                Ok(facade_server::server_data_storage())
+            }
+            _ if facade_server::is_data_storage(r) && object.kind == GameObjectKind::Level => {
+                self.inner.unknown_operand_call(r)?;
+                Err(unmodelled(marker, r))
+            }
             _ => {
                 // Server-wide members (world path, game rules, registry
                 // access) on the server, a level or an entity.
@@ -2951,6 +2960,45 @@ mod tests {
             panic!("not a handle")
         };
         assert_eq!(respawned.same_object(&event_respawned), Some(true));
+    }
+
+    /// Each 26.3 level has a saved-data storage of its own (`facade_saved_data.rs`): a hook
+    /// gets the server's from the server only, and a level's call is counted and refused.
+    #[test]
+    fn a_hook_levels_storage_is_not_the_servers() {
+        let mut inner = StdHost::new();
+        let mut context = GameHookContext::default();
+        let server = context.insert(GameObject::server(false));
+        let levels = ["minecraft:overworld", "demo:moon"]
+            .map(|dimension| context.insert(GameObject::level(dimension)));
+        let model = MixinModel::default();
+        let mut initialized = BTreeSet::new();
+        let mut hook = GameHookHost {
+            inner: &mut inner,
+            context: &mut context,
+            model: &model,
+            initialized: &mut initialized,
+        };
+        let storage = |owner: &str| MethodRef {
+            owner: owner.into(),
+            name: "getDataStorage".into(),
+            descriptor: "()Lnet/minecraft/world/level/storage/SavedDataStorage;".into(),
+        };
+        let on_server = storage("net/minecraft/server/MinecraftServer");
+        assert_eq!(
+            hook.invoke_instance(&on_server, &server, &[]).unwrap(),
+            facade_server::server_data_storage()
+        );
+        assert_eq!(hook.inner.unknown_host_call_count(), 0);
+        let on_level = storage("net/minecraft/server/level/ServerLevel");
+        for (index, level) in levels.iter().enumerate() {
+            let answer = hook.invoke_instance(&on_level, level, &[]);
+            assert!(answer.is_err(), "{level:?}: {answer:?}");
+            assert_eq!(
+                hook.inner.counted_unknown_method_calls(&on_level),
+                index + 1
+            );
+        }
     }
 
     #[test]

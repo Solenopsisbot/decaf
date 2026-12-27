@@ -209,6 +209,9 @@ pub struct Selection {
     /// Nothing in the pack can replace the client's default `Language` by name
     /// ([`PackScan::language_uninjected`]). Unproved until a scan of the pack says so.
     pub(crate) language_uninjected: bool,
+    /// Nothing in the pack can write the brush's dispenser behavior by name
+    /// ([`PackScan::brush_unwritten`]). Unproved until a scan of the pack says so.
+    pub(crate) brush_unwritten: bool,
     /// Both original category ordering classes in the selected Fabric module match.
     pub(crate) category_sort_verified: bool,
     /// The selected Mixins of `client_surface::KEY_MIXINS` whose original files match.
@@ -709,6 +712,7 @@ impl Selection {
             bootstrap_once: false,
             source_silent_unstored: false,
             language_uninjected: false,
+            brush_unwritten: false,
             category_sort_verified: crate::runtime::client_surface::category_sort_verified(selected, lookup),
             reviewed_key_mixins: crate::runtime::client_surface::reviewed_key_mixins(selected, lookup),
             launch_classes: None,
@@ -752,6 +756,7 @@ impl Selection {
     pub fn prove_arrays(&mut self, scan: &PackScan) -> Vec<(ArrayAccessor, String)> {
         self.source_silent_unstored = scan.source_silent_unstored().is_ok();
         self.language_uninjected = scan.language_uninjected().is_ok();
+        self.brush_unwritten = scan.brush_unwritten().is_ok();
         let mut unproved = Vec::new();
         for accessor in self.array_accessors() {
             match scan.never_stored(&accessor) {
@@ -769,9 +774,10 @@ impl Selection {
     pub fn prove_bootstrap(&mut self, scan: &PackScan) -> Result<(), String> {
         let proof = scan.bootstrap_once();
         self.bootstrap_once = proof.is_ok();
-        // The same scan answers these two, and a launch may ask for either proof alone.
+        // The same scan answers these three, and a launch may ask for either proof alone.
         self.source_silent_unstored = scan.source_silent_unstored().is_ok();
         self.language_uninjected = scan.language_uninjected().is_ok();
+        self.brush_unwritten = scan.brush_unwritten().is_ok();
         proof
     }
 
@@ -953,6 +959,7 @@ impl Selection {
         crate::runtime::array_alias::feed_cache_schema(&mut sink);
         crate::runtime::source_silent::feed_cache_schema(&mut sink);
         crate::runtime::default_language::feed_cache_schema(&mut sink);
+        crate::runtime::dispenser_brush::feed_cache_schema(&mut sink);
         crate::runtime::plugin_edits::feed_cache_schema(&mut sink);
     }
 
@@ -1814,6 +1821,12 @@ fn default_language_kept(m: &SelectedMixin) -> bool {
 /// Class-level: the Mixin only shadows, reads fields, adds `@Unique` members or initializes
 /// its own added fields.
 fn class_safe(m: &SelectedMixin) -> bool {
+    class_safe_beside(m, None)
+}
+
+/// [`class_safe`], but for injectors that name only the method `beside`. What such a handler
+/// does is not asked: it runs only when that method does.
+fn class_safe_beside(m: &SelectedMixin, beside: Option<&str>) -> bool {
     let s = &*m.summary;
     s.opaque.is_none()
         && s.mutable.is_empty()
@@ -1824,6 +1837,12 @@ fn class_safe(m: &SelectedMixin) -> bool {
                 .unique
                 .contains(&(member.name.clone(), member.descriptor.clone())),
             Role::Initializer => initializer_safe(s, member),
+            Role::Injector(_) => {
+                !member.selectors.is_empty()
+                    && member.selectors.iter().all(|selector| {
+                        matches!(selector, Selector::Exact { name, .. } if beside == Some(name.as_str()))
+                    })
+            }
             _ => false,
         })
 }
@@ -3093,6 +3112,56 @@ impl StdHost {
             })
     }
 
+    /// Whether every Mixin that may apply leaves the steps by which 26.3 puts the brush in
+    /// `DispenserBlock.DISPENSER_REGISTRY` ([`crate::runtime::dispenser_brush`]): the call from `Bootstrap`,
+    /// `DispenseItemBehavior.bootStrap`, the read of `Items.BRUSH`, `registerBehavior` with its
+    /// `asItem` and `put`, and the map `DispenserBlock.<clinit>` stores. What else a handler does to
+    /// the map is the pack scan's question. Whether `Bootstrap` ran is
+    /// [`Self::bootstrap_completed`]'s.
+    pub(crate) fn dispenser_registrations_kept(&self) -> bool {
+        const DISPENSER: &str = "net/minecraft/world/level/block/DispenserBlock";
+        const MAP: &str = "DISPENSER_REGISTRY";
+        const REGISTER: &str = "(Lnet/minecraft/world/level/ItemLike;Lnet/minecraft/core/dispenser/DispenseItemBehavior;)V";
+        let every = |owner: &str, keeps: &dyn Fn(&SelectedMixin) -> bool| {
+            self.possible_mixins(owner)
+                .is_some_and(|edits| edits.iter().all(|m| keeps(m)))
+        };
+        let as_item = |m: &SelectedMixin| {
+            method_runs(
+                m,
+                "asItem",
+                "()Lnet/minecraft/world/item/Item;",
+                None,
+                false,
+            ) && !m.summary.members.iter().any(|member| {
+                matches!(member.role, Role::Merged | Role::Overwrite) && member.name == "asItem"
+            })
+        };
+        every("net/minecraft/core/dispenser/DispenseItemBehavior", &|_| {
+            false
+        }) && every("net/minecraft/world/item/Items", &|_| false)
+            && every("net/minecraft/world/item/Item", &as_item)
+            && every("net/minecraft/world/item/BrushItem", &as_item)
+            && every("net/minecraft/server/Bootstrap", &|m| {
+                method_runs(m, "bootStrap", "()V", Some("DispenseItemBehavior"), false)
+            })
+            && every(DISPENSER, &|m| {
+                let register =
+                    |call| method_runs(m, "registerBehavior", REGISTER, Some(call), false);
+                register("put")
+                    && register("asItem")
+                    && method_runs(m, CLINIT, "()V", None, false)
+                    && !m.summary.mutable.iter().any(|(name, _)| name == MAP)
+                    && !m.summary.members.iter().any(|member| {
+                        member.role == Role::StaticInitializer
+                            || matches!(member.role, Role::Merged | Role::Overwrite)
+                                && member.name == "registerBehavior"
+                            || member.role == Role::Accessor
+                                && member.selectors.iter().any(|s| s.may_select(MAP))
+                    })
+            })
+    }
+
     /// Whether no selected game Mixin may change the value of `static final owner.field`
     /// (module docs). `Absent`: true; `Pending`: false.
     pub fn game_static_exact(&self, owner: &str, field: &str, descriptor: &str) -> bool {
@@ -3503,7 +3572,7 @@ impl StdHost {
     /// ([`Self::game_final_field_kept`]). Narrower than [`Self::game_static_exact`]: it says which
     /// object the field holds, and nothing about that object's contents. `Absent`: true;
     /// `Pending`: false.
-    pub(crate) fn game_static_final_kept(&self, owner: &str, name: &str, descriptor: &str) -> bool {
+    pub fn game_static_final_kept(&self, owner: &str, name: &str, descriptor: &str) -> bool {
         self.game_final_field_kept(owner, name, descriptor)
             && match &*self.game_mixins {
                 GameMixins::Absent => true,
@@ -3977,6 +4046,22 @@ impl StdHost {
         }
     }
 
+    /// Whether `EntityTypeTest.forClass(Class)` and the `EntityTypeTest$1` it makes run as in 26.3
+    /// (javap). No selected Mixin may name either class: `$1` inherits what one adds to the
+    /// interface. `Absent`: true; `Pending`: false.
+    pub fn entity_type_tests_exact(&self) -> bool {
+        match &*self.game_mixins {
+            GameMixins::Absent => true,
+            GameMixins::Pending => false,
+            GameMixins::Selected(selection) => [
+                "net/minecraft/world/level/entity/EntityTypeTest",
+                "net/minecraft/world/level/entity/EntityTypeTest$1",
+            ]
+            .into_iter()
+            .all(|class| selection.complete(class) && selection.on(class).is_empty()),
+        }
+    }
+
     /// Whether `StatePropertiesPredicate$Builder.properties()`, its `build()` and the record they
     /// make run as in 26.3 (javap). No selected Mixin may name either class: one that only adds a
     /// method could still write the builder's private `matchers`, which nothing here would see.
@@ -4181,11 +4266,41 @@ impl StdHost {
     /// a value class's instances (record components, accessors, captured enum or record
     /// fields). `Absent`: true; `Pending`: false.
     pub fn game_class_exact(&self, class: &str) -> bool {
+        self.game_class_exact_except(class, &|_| false)
+    }
+
+    /// [`Self::game_class_exact`] of every Mixin but those `proven` names, which the caller has
+    /// proved to keep what it asks of the class.
+    pub(crate) fn game_class_exact_except(
+        &self,
+        class: &str,
+        proven: &dyn Fn(&str) -> bool,
+    ) -> bool {
         match &*self.game_mixins {
             GameMixins::Absent => true,
             GameMixins::Pending => false,
             GameMixins::Selected(selection) => {
-                selection.complete(class) && selection.on(class).iter().all(|m| class_safe(m))
+                selection.complete(class)
+                    && selection
+                        .on(class)
+                        .iter()
+                        .all(|m| proven(&m.summary.mixin) || class_safe(m))
+            }
+        }
+    }
+
+    /// [`Self::game_class_exact`], but for injectors on the method `beside` alone, whose effect
+    /// the caller counts.
+    pub(crate) fn game_class_exact_beside(&self, class: &str, beside: &str) -> bool {
+        match &*self.game_mixins {
+            GameMixins::Absent => true,
+            GameMixins::Pending => false,
+            GameMixins::Selected(selection) => {
+                selection.complete(class)
+                    && selection
+                        .on(class)
+                        .iter()
+                        .all(|m| class_safe_beside(m, Some(beside)))
             }
         }
     }
@@ -4802,6 +4917,224 @@ mod tests {
         )
     }
 
+    /// A slab takes the slab template only while no Mixin changes how `SlabBlock` acts or what a
+    /// block keeps of its builder. A handler on another method of `Block` does neither.
+    #[test]
+    fn a_slab_template_follows_the_mixins_on_the_slab_class() {
+        const BLOCK: &str = "net/minecraft/world/level/block/Block";
+        const SLAB: &str = "net/minecraft/world/level/block/SlabBlock";
+        const TYPE: &str = "net/minecraft/world/level/block/state/properties/SlabType";
+        const WATER: &str = "net/minecraft/world/level/block/SimpleWaterloggedBlock";
+        let handler = |name: &str, target: &str, method: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\")) private void edit(CallbackInfo ci) {{ }} }}"
+                ),
+            )
+        };
+        let cases = [
+            ("SlabPlaced", SLAB, "getStateForPlacement", false),
+            ("SlabMerged", SLAB, "canBeReplaced", false),
+            ("SlabMade", SLAB, "<init>", false),
+            ("SlabNamed", TYPE, "getSerializedName", false),
+            ("SlabFilled", WATER, "placeLiquid", false),
+            ("Slippery", BLOCK, "getFriction", false),
+            ("Dropped", BLOCK, "playerDestroy", true),
+        ];
+        let mut sources: Vec<_> = cases
+            .iter()
+            .map(|(name, target, method, _)| handler(name, target, method))
+            .collect();
+        sources.push(mixin(
+            "SlabOwn",
+            &SLAB.replace('/', "."),
+            "public class SlabOwn { @Unique private boolean own() { return true; } }",
+        ));
+        let Some(classes) = classes(&sources) else {
+            return;
+        };
+        assert!(host(&classes, &[]).slab_class_exact());
+        assert!(host(&classes, &[("demo/SlabOwn", SLAB)]).slab_class_exact());
+        for (name, target, _, exact) in cases {
+            let name = format!("demo/{name}");
+            let host = host(&classes, &[(name.as_str(), target)]);
+            assert_eq!(host.slab_class_exact(), exact, "{name}");
+        }
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.slab_class_exact());
+    }
+
+    /// A stair takes the stair template only while no Mixin changes how `StairBlock` acts or what
+    /// a block keeps of its builder. Axiom's client handler on `mirror` is counted instead.
+    #[test]
+    fn a_stair_template_follows_the_mixins_on_the_stair_class() {
+        const BLOCK: &str = "net/minecraft/world/level/block/Block";
+        const STAIR: &str = "net/minecraft/world/level/block/StairBlock";
+        const HALF: &str = "net/minecraft/world/level/block/state/properties/Half";
+        const SHAPE: &str = "net/minecraft/world/level/block/state/properties/StairsShape";
+        const WATER: &str = "net/minecraft/world/level/block/SimpleWaterloggedBlock";
+        let handler = |name: &str, target: &str, methods: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = {methods}, at = @At(\"HEAD\")) private void edit(CallbackInfo ci) {{ }} }}"
+                ),
+            )
+        };
+        let cases = [
+            ("StairPlaced", STAIR, "\"getStateForPlacement\"", false),
+            ("StairCorner", STAIR, "\"updateShape\"", false),
+            ("StairBlast", STAIR, "\"getExplosionResistance\"", false),
+            ("StairMade", STAIR, "\"<init>\"", false),
+            ("StairAny", STAIR, "\"mirror*\"", false),
+            ("StairBoth", STAIR, "{\"mirror\", \"rotate\"}", false),
+            ("StairMirror", STAIR, "\"mirror\"", true),
+            ("HalfNamed", HALF, "\"getSerializedName\"", false),
+            ("ShapeNamed", SHAPE, "\"getSerializedName\"", false),
+            ("StairFilled", WATER, "\"placeLiquid\"", false),
+            ("BaseBlast", BLOCK, "\"getExplosionResistance\"", false),
+            ("StairDropped", BLOCK, "\"playerDestroy\"", true),
+        ];
+        let mut sources: Vec<_> = cases
+            .iter()
+            .map(|(name, target, methods, _)| handler(name, target, methods))
+            .collect();
+        sources.push(mixin(
+            "StairOwn",
+            &STAIR.replace('/', "."),
+            "public class StairOwn { @Unique private boolean own() { return true; } }",
+        ));
+        let Some(classes) = classes(&sources) else {
+            return;
+        };
+        let stair = Value::Host(crate::runtime::HostRef::new(
+            crate::runtime::HostKind::JarObject,
+            format!("{STAIR}#07"),
+        ));
+        assert!(host(&classes, &[]).stair_class_exact());
+        let own = host(&classes, &[("demo/StairOwn", STAIR)]);
+        assert!(own.stair_class_exact() && !own.stair_mirror_hooked(&stair));
+        for (name, target, _, exact) in cases {
+            let mixin = format!("demo/{name}");
+            let host = host(&classes, &[(mixin.as_str(), target)]);
+            assert_eq!(host.stair_class_exact(), exact, "{name}");
+            if exact {
+                assert_eq!(
+                    host.stair_mirror_hooked(&stair),
+                    name == "StairMirror",
+                    "{name}"
+                );
+            }
+        }
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.stair_class_exact());
+    }
+
+    /// A wall takes the wall template only while no Mixin changes how `WallBlock` acts or what a
+    /// block keeps of its builder. One that changes what another class answers `connectsTo` is
+    /// counted on the declared wall.
+    #[test]
+    fn a_wall_template_follows_the_mixins_on_the_wall_class() {
+        use crate::runtime::HostKind;
+        use crate::runtime::hotspot_api::blocks::walls::{CONNECTIONS, TAG};
+        const BLOCK: &str = "net/minecraft/world/level/block/Block";
+        const WALL: &str = "net/minecraft/world/level/block/WallBlock";
+        const GATE: &str = "net/minecraft/world/level/block/FenceGateBlock";
+        const SIDE: &str = "net/minecraft/world/level/block/state/properties/WallSide";
+        const WATER: &str = "net/minecraft/world/level/block/SimpleWaterloggedBlock";
+        let handler = |name: &str, target: &str, method: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private void edit(CallbackInfo ci) {{ }} }}"
+                ),
+            )
+        };
+        // Whether the class is exact, and whether its connections are.
+        let cases = [
+            ("WallPlaced", WALL, "getStateForPlacement", false, true),
+            ("WallJoined", WALL, "connectsTo", false, true),
+            ("WallUpdated", WALL, "updateShape", false, true),
+            ("WallShaped", WALL, "makeShapes", false, true),
+            ("WallMade", WALL, "<init>", false, true),
+            ("WallNamed", SIDE, "getSerializedName", false, true),
+            ("WallFilled", WATER, "placeLiquid", false, true),
+            ("WallSlippery", BLOCK, "getFriction", false, true),
+            ("WallDropped", BLOCK, "playerDestroy", true, true),
+            ("WallExcept", BLOCK, "isExceptionForConnection", true, false),
+            ("WallGate", GATE, "connectsToDirection", true, false),
+        ];
+        let mut sources: Vec<_> = cases
+            .iter()
+            .map(|(name, target, method, ..)| handler(name, target, method))
+            .collect();
+        sources.push(mixin(
+            "WallOwn",
+            &WALL.replace('/', "."),
+            "public class WallOwn { @Unique private boolean own() { return true; } }",
+        ));
+        let Some(classes) = classes(&sources) else {
+            return;
+        };
+        let none = |_: &str| false;
+        assert!(host(&classes, &[]).wall_class_exact(&none));
+        assert!(host(&classes, &[("demo/WallOwn", WALL)]).wall_class_exact(&none));
+        let wall = Value::Host(HostRef::new(HostKind::JarObject, format!("{WALL}#07")));
+        for (name, target, _, exact, connections) in cases {
+            let name = format!("demo/{name}");
+            let host = host(&classes, &[(name.as_str(), target)]);
+            assert_eq!(host.wall_class_exact(&none), exact, "{name}");
+            let mut omissions = vec![TAG];
+            omissions.extend((!connections).then_some(CONNECTIONS));
+            assert_eq!(host.declared_wall_omissions(&wall), omissions, "{name}");
+        }
+        // A proof excuses the Mixin it names on the wall class, and no other.
+        let shaped = |mixin: &str| mixin == "demo/WallShaped";
+        for (mixins, exact) in [
+            (&[("demo/WallShaped", WALL)][..], true),
+            (
+                &[("demo/WallShaped", WALL), ("demo/WallJoined", WALL)][..],
+                false,
+            ),
+        ] {
+            assert_eq!(host(&classes, mixins).wall_class_exact(&shaped), exact);
+        }
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.wall_class_exact(&|_| true));
+    }
+
+    /// ModernFix's wall shape cache leaves a wall its builder and its constructor, so the proof of
+    /// its bytes (`walls.rs`) is all that `wall_class_exact` still needs.
+    #[test]
+    #[ignore = "requires the 26.3 ModernFix jar"]
+    fn the_real_wall_shape_cache_needs_only_its_proof() {
+        use std::io::Read as _;
+        const WALL: &str = "net/minecraft/world/level/block/WallBlock";
+        const CACHE: &str =
+            "org/embeddedt/modernfix/common/mixin/perf/deduplicate_wall_shapes/WallBlockMixin";
+        let root = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        let jar = std::fs::File::open(root.join("modernfix-5.27.21-build.1.jar")).unwrap();
+        let mut bytes = Vec::new();
+        zip::ZipArchive::new(jar)
+            .unwrap()
+            .by_name(&format!("{CACHE}.class"))
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let classes = BTreeMap::from([(CACHE.to_owned(), ClassFile::parse(&bytes).unwrap())]);
+        let host = host(&classes, &[(CACHE, WALL)]);
+        assert!(host.pack_mixin_configs(WALL).is_empty());
+        assert!(host.wall_class_exact(&|mixin| mixin == CACHE));
+        assert!(!host.wall_class_exact(&|_| false));
+    }
+
     /// The unresolved selectors a real pack has on `Player` and `PlayerList` (CreativeCore,
     /// EnhancedVisuals and e4mc), and on `Entity` (Cardinal Components), are read; anything less
     /// plain may still name the method.
@@ -5264,6 +5597,173 @@ mod tests {
                 holds,
                 "client {client}: {target}"
             );
+        }
+    }
+
+    /// The first rows are the shapes of the pack's own four Mixins on `DispenserBlock` and three
+    /// on `Bootstrap`. Each of the others can lose a step of the brush's registration.
+    #[test]
+    fn dispenser_registrations_survive_only_edits_that_keep_every_step() {
+        const DISPENSER: &str = "net/minecraft/world/level/block/DispenserBlock";
+        const BOOTSTRAP: &str = "net/minecraft/server/Bootstrap";
+        const ITEM: &str = "net/minecraft/world/item/Item";
+        let kept = |target: &str, role: Role, method: &str, point: Point, cancellable: bool| {
+            let named = matches!(role, Role::Merged | Role::Overwrite);
+            let summary = MixinSummary {
+                mixin: "demo/M".into(),
+                targets: vec![target.to_owned()],
+                interfaces: Vec::new(),
+                added_fields: Vec::new(),
+                mutable: Vec::new(),
+                members: vec![MemberSummary {
+                    name: if named { method } else { "handler" }.to_owned(),
+                    descriptor: "()V".to_owned(),
+                    access: 0,
+                    role,
+                    selectors: vec![Selector::Exact {
+                        name: method.to_owned(),
+                        descriptor: None,
+                    }],
+                    points: vec![point],
+                    cancellable,
+                    effects: crate::runtime::mixin_handlers::Effects::default(),
+                }],
+                opaque: None,
+            };
+            let mixin = SelectedMixin {
+                mod_id: "demo".into(),
+                summary: Arc::new(summary),
+                expressions: BTreeMap::new(),
+                unique: BTreeSet::new(),
+                statics_kept: BTreeMap::new(),
+                property_code_kept: false,
+                empty_mixin_chain: false,
+                appends_pose: false,
+                placement_read_kept: false,
+                place_settings_kept: false,
+                super_mixin: None,
+                client_fields: None,
+                main_argument_unread: BTreeSet::new(),
+                late_client_injector: false,
+                lazy_biome_codec: false,
+                locked_pool_codec: false,
+                item_constructor_read: false,
+                separate_biome_codecs: false,
+            };
+            let selection = Selection {
+                by_target: [(target.to_owned(), vec![Arc::new(mixin)])].into(),
+                ..Selection::default()
+            };
+            let mut host = StdHost::new();
+            let row = format!("demo/M\t0\t{target}");
+            host.set_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(&[row]).unwrap());
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            host.dispenser_registrations_kept()
+        };
+        let injector = |kind: &str| Role::Injector(kind.to_owned());
+        let invoke = |target: &str| Point::Invoke(Some(target.to_owned()));
+        let signal =
+            "Lnet/minecraft/world/level/Level;hasNeighborSignal(Lnet/minecraft/core/BlockPos;)Z";
+        let method = "Lnet/minecraft/world/level/block/DispenserBlock;getDispenseMethod(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/core/dispenser/DispenseItemBehavior;";
+        let freeze = "Lnet/minecraft/core/registries/BuiltInRegistries;bootStrap()V";
+        for (target, kind, name, point, cancellable) in [
+            (DISPENSER, "Inject", "getDispenseMethod", Point::Head, true),
+            (
+                DISPENSER,
+                "Redirect",
+                "neighborChanged",
+                invoke(signal),
+                false,
+            ),
+            (DISPENSER, "Inject", "dispenseFrom", invoke(method), true),
+            (
+                DISPENSER,
+                "ModifyVariable",
+                "dispenseFrom",
+                invoke(method),
+                false,
+            ),
+            (BOOTSTRAP, "Inject", "bootStrap", Point::Head, false),
+            (BOOTSTRAP, "Inject", "bootStrap", Point::Tail, false),
+            (BOOTSTRAP, "Redirect", "bootStrap", invoke(freeze), false),
+            (ITEM, "Inject", "use", Point::Head, true),
+        ] {
+            assert!(
+                kept(target, injector(kind), name, point, cancellable),
+                "{target} {kind} {name}"
+            );
+        }
+        let put = "Ljava/util/Map;put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+        let as_item = "Lnet/minecraft/world/level/ItemLike;asItem()Lnet/minecraft/world/item/Item;";
+        let start = "Lnet/minecraft/core/dispenser/DispenseItemBehavior;bootStrap()V";
+        for (target, role, name, point, cancellable) in [
+            (
+                DISPENSER,
+                injector("Inject"),
+                "registerBehavior",
+                Point::Head,
+                true,
+            ),
+            (
+                DISPENSER,
+                injector("Redirect"),
+                "registerBehavior",
+                invoke(put),
+                false,
+            ),
+            (
+                DISPENSER,
+                injector("Redirect"),
+                "registerBehavior",
+                invoke(as_item),
+                false,
+            ),
+            (
+                DISPENSER,
+                Role::Overwrite,
+                "registerBehavior",
+                Point::Head,
+                false,
+            ),
+            (
+                DISPENSER,
+                Role::StaticInitializer,
+                CLINIT,
+                Point::Head,
+                false,
+            ),
+            (
+                DISPENSER,
+                Role::Accessor,
+                "DISPENSER_REGISTRY",
+                Point::Head,
+                false,
+            ),
+            (
+                BOOTSTRAP,
+                injector("Redirect"),
+                "bootStrap",
+                invoke(start),
+                false,
+            ),
+            (
+                BOOTSTRAP,
+                injector("Inject"),
+                "bootStrap",
+                Point::Head,
+                true,
+            ),
+            (ITEM, Role::Overwrite, "asItem", Point::Head, false),
+            (
+                ITEM,
+                injector("ModifyReturnValue"),
+                "asItem",
+                Point::Return,
+                false,
+            ),
+        ] {
+            let row = format!("{target} {role:?} {name}");
+            assert!(!kept(target, role, name, point, cancellable), "{row}");
         }
     }
 
@@ -6302,6 +6802,19 @@ mod tests {
             assert!(host(&classes, &[]).game_static_exact(owner, field, STREAM));
             let changed = host(&classes, &[("demo/TagArg", owner)]);
             assert!(!changed.game_static_exact(owner, field, STREAM), "{owner}");
+        }
+        // The recipe fields DFU's final `forGetter` may capture.
+        const MAP: &str = "Lcom/mojang/serialization/MapCodec;";
+        for owner in [
+            "net/minecraft/world/item/crafting/CraftingRecipe$CraftingBookInfo",
+            "net/minecraft/world/item/crafting/ShapedRecipePattern",
+        ] {
+            assert!(host(&classes, &[]).game_static_exact(owner, "MAP_CODEC", MAP));
+            let changed = host(&classes, &[("demo/TagArg", owner)]);
+            assert!(
+                !changed.game_static_exact(owner, "MAP_CODEC", MAP),
+                "{owner}"
+            );
         }
     }
 
@@ -8445,6 +8958,47 @@ mod tests {
         assert!(!pending.state_predicates_exact());
     }
 
+    /// Any Mixin on the interface or on `forClass`'s product ends the exact answers. One on
+    /// `forExactClass`'s product does not.
+    #[test]
+    fn entity_type_tests_stay_exact_only_without_mixins_on_them() {
+        const TEST: &str = "net/minecraft/world/level/entity/EntityTypeTest";
+        const FOR_CLASS: &str = "net/minecraft/world/level/entity/EntityTypeTest$1";
+        const FOR_EXACT: &str = "net/minecraft/world/level/entity/EntityTypeTest$2";
+        let added = |name: &str, target: &str, kind: &str, body: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!("public {kind} {name} {{ {body} }}"),
+            )
+        };
+        let unique = "@Unique private void demo$added() {}";
+        let Some(classes) = classes(&[
+            added(
+                "OnTest",
+                TEST,
+                "interface",
+                "@Unique default void demo$added() {}",
+            ),
+            added("OnProduct", FOR_CLASS, "class", unique),
+            added("OnExact", FOR_EXACT, "class", unique),
+        ]) else {
+            return;
+        };
+        for (name, target, exact) in [
+            ("OnTest", TEST, false),
+            ("OnProduct", FOR_CLASS, false),
+            ("OnExact", FOR_EXACT, true),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.entity_type_tests_exact(), exact, "{name}");
+        }
+        assert!(StdHost::new().entity_type_tests_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.entity_type_tests_exact());
+    }
+
     /// `Climate.ParameterList.codec` answers only while no handler sits in what it runs. The
     /// pack's Mixins on the list sit on its constructor, fields and lookups.
     #[test]
@@ -8652,6 +9206,115 @@ mod tests {
             let host = host(&classes, &[(&format!("demo/{name}"), PLACED)]);
             assert_eq!(
                 host.game_static_exact(PLACED, "LIST_CODEC", BIOME_CODEC_DESC),
+                exact,
+                "{name}"
+            );
+        }
+    }
+
+    /// Not Enough Crashes and Villages & Pillages wrap `Structure.generate`, and Lithostitched
+    /// makes `Timeline.tracks` mutable. Neither reaches the `CODEC` those classes store. A
+    /// handler on the calls that make it, or on `<clinit>` as a whole, does.
+    #[test]
+    fn structure_and_timeline_codecs_survive_only_mixins_off_their_dataflow() {
+        const STRUCTURE: &str = "net/minecraft/world/level/levelgen/structure/Structure";
+        const TIMELINE: &str = "net/minecraft/world/timeline/Timeline";
+        const RULE: &str = "net/minecraft/world/level/levelgen/material/rule/MaterialRule";
+        const HOLDER: &str = "Lnet/minecraft/core/registries/codec/RegistryCodecs;holder";
+        const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
+        let on = |name: &str, target: &str, body: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!("public class {name} {{ {body} }}"),
+            )
+        };
+        let argument = |name: &str, target: &str, call: &str| {
+            on(
+                name,
+                target,
+                &format!(
+                    "@ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"{call}\")) private static Object changed(Object old) {{ return null; }}"
+                ),
+            )
+        };
+        let wrap = |name: &str, method: &str, access: &str| {
+            on(
+                name,
+                STRUCTURE,
+                &format!(
+                    "@com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = \"{method}\") private {access} Object wrapped(Object key, com.llamalad7.mixinextras.injector.wrapoperation.Operation original) {{ return original.call(key); }}"
+                ),
+            )
+        };
+        let setter = |name: &str, target: &str, field: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public interface {name} {{ @Mutable @Accessor(\"{field}\") void demo$set(Object value); }}"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            (
+                "com/llamalad7/mixinextras/injector/wrapmethod/WrapMethod.java".into(),
+                "package com.llamalad7.mixinextras.injector.wrapmethod; @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) public @interface WrapMethod { String[] method(); }".into(),
+            ),
+            (
+                "com/llamalad7/mixinextras/injector/wrapoperation/Operation.java".into(),
+                "package com.llamalad7.mixinextras.injector.wrapoperation; public interface Operation { Object call(Object... args); }".into(),
+            ),
+            wrap("StructureGenerate", "generate", ""),
+            wrap("StructureWhole", "<clinit>", "static"),
+            setter("StructureCodecSetter", STRUCTURE, "CODEC"),
+            argument(
+                "StructureHolder",
+                STRUCTURE,
+                &format!("{HOLDER}({KEY}{BIOME_CODEC_DESC}){BIOME_CODEC_DESC}"),
+            ),
+            argument(
+                "StructureDispatch",
+                STRUCTURE,
+                &format!(
+                    "Lcom/mojang/serialization/Codec;dispatch(Ljava/util/function/Function;Ljava/util/function/Function;){BIOME_CODEC_DESC}"
+                ),
+            ),
+            setter("TimelineTracks", TIMELINE, "tracks"),
+            setter("TimelineCodecSetter", TIMELINE, "CODEC"),
+            argument(
+                "TimelineMemoized",
+                TIMELINE,
+                "Lnet/minecraft/util/Util;memoize(Ljava/util/function/Function;)Ljava/util/function/Function;",
+            ),
+            argument(
+                "TimelineHolder",
+                TIMELINE,
+                &format!("{HOLDER}({KEY}){BIOME_CODEC_DESC}"),
+            ),
+            argument(
+                "RuleHolder",
+                RULE,
+                &format!("{HOLDER}({KEY}{BIOME_CODEC_DESC}){BIOME_CODEC_DESC}"),
+            ),
+        ]) else {
+            return;
+        };
+        for (name, target, field, exact) in [
+            ("StructureGenerate", STRUCTURE, "CODEC", true),
+            ("StructureWhole", STRUCTURE, "CODEC", false),
+            ("StructureCodecSetter", STRUCTURE, "CODEC", false),
+            ("StructureHolder", STRUCTURE, "CODEC", false),
+            ("StructureDispatch", STRUCTURE, "CODEC", false),
+            ("TimelineTracks", TIMELINE, "CODEC", true),
+            ("TimelineMemoized", TIMELINE, "CODEC", true),
+            ("TimelineCodecSetter", TIMELINE, "CODEC", false),
+            ("TimelineHolder", TIMELINE, "CODEC", false),
+            ("RuleHolder", RULE, "HOLDER_CODEC", false),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(
+                host.game_static_exact(target, field, BIOME_CODEC_DESC),
                 exact,
                 "{name}"
             );
@@ -10087,6 +10750,7 @@ mod tests {
         original.bootstrap_once = true;
         original.source_silent_unstored = true;
         original.language_uninjected = true;
+        original.brush_unwritten = true;
         original.arrays_kept.insert(ArrayAccessor {
             mixin: "demo/KeysAccess".into(),
             name: "keys".into(),
@@ -10133,6 +10797,7 @@ mod tests {
         assert!(decoded.bootstrap_once);
         assert!(decoded.source_silent_unstored);
         assert!(decoded.language_uninjected);
+        assert!(decoded.brush_unwritten);
         // Review P2-1: explicit cache-invariant opacity queries match cold vs decoded.
         for (target, mixin_name, want_opaque, want_harmless) in [
             (BLOCK_POS, "demo/Shared", true, false),
@@ -10712,6 +11377,7 @@ mod codec {
         enc.u8(u8::from(selection.bootstrap_once));
         enc.bool(selection.source_silent_unstored);
         enc.bool(selection.language_uninjected);
+        enc.bool(selection.brush_unwritten);
         enc.bool(selection.category_sort_verified);
         enc.strings(&selection.reviewed_key_mixins);
         enc.finish()
@@ -11238,6 +11904,7 @@ mod codec {
         };
         let source_silent_unstored = dec.bool()?;
         let language_uninjected = dec.bool()?;
+        let brush_unwritten = dec.bool()?;
         let category_sort_verified = dec.bool()?;
         let reviewed_key_mixins = dec.string_set()?;
         if dec.pos != dec.bytes.len() {
@@ -11252,6 +11919,7 @@ mod codec {
             bootstrap_once,
             source_silent_unstored,
             language_uninjected,
+            brush_unwritten,
             category_sort_verified,
             reviewed_key_mixins,
             launch_classes,

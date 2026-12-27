@@ -382,6 +382,7 @@ mod vec2;
 /// (`callback_marker.rs`).
 #[doc(hidden)]
 pub use callback_marker::test_token as callback_test_token;
+mod dispenser_brush;
 mod sound_event;
 mod source_silent;
 mod unmodifiable_sublist;
@@ -4937,7 +4938,9 @@ pub struct StdHost {
     /// key (`placement-array/<serial>`), each with the key of the context it
     /// came from. The runtime copies one into a jar array as soon as the call
     /// returns (`Runtime::materialize_host_array`), so the jar never holds
-    /// this row: it is a hand-off, released with its context.
+    /// this row: it is a hand-off, released with its context. The last
+    /// `getPlayers().toArray()` is handed over the same way, under
+    /// [`PLAYER_ARRAY_OWNER`].
     placement_arrays: BTreeMap<String, (String, Vec<Value>)>,
     /// The serial of the next placement context or array key. Never reused:
     /// a key handed out again after a release would make a context the jar
@@ -8117,6 +8120,17 @@ impl StdHost {
         Value::Host(HostRef::new(HostKind::GameTransient, key))
     }
 
+    /// Hand `values` over as a fresh `Object[]` of players (`server_views.rs`). Its reader
+    /// copies it as soon as the call returns, so only the last one is kept.
+    fn store_player_array(&mut self, values: Vec<Value>) -> Value {
+        self.placement_arrays
+            .retain(|_, (owner, _)| owner != PLAYER_ARRAY_OWNER);
+        let key = format!("player-array/{}", self.next_placement_serial());
+        self.placement_arrays
+            .insert(key.clone(), (PLAYER_ARRAY_OWNER.to_owned(), values));
+        Value::Host(HostRef::new(HostKind::GameTransient, key))
+    }
+
     /// A `BlockPlaceContext` accessor on a handle
     /// [`Self::new_block_place_context`] made. `None` leaves every other call
     /// (and every other receiver) on the ordinary host path, for a released
@@ -9823,6 +9837,14 @@ impl StdHost {
                     self.count_declaration_omission(key);
                 }
             }
+            if self.stair_mirror_hooked(value) {
+                self.count_declaration_omission(hotspot_api::blocks::stairs::MIRROR);
+            }
+        }
+        if let Some(RegistryDeclaration::Block { .. }) = &declaration {
+            for omission in self.declared_wall_omissions(value) {
+                self.count_declaration_omission(omission);
+            }
         }
         declaration
     }
@@ -9830,8 +9852,9 @@ impl StdHost {
     /// The unknown-call key of a registration whose builder record does not know a value its
     /// inferred declaration carries (`item_declaration_properties`,
     /// `block_declaration_properties`): a facet an unmodelled setter or a copy left unknown, or
-    /// an item whose components 26.3 rejects. `None` when the declaration can be inferred, or
-    /// there is no record (nothing is inferred then).
+    /// an item whose components 26.3 rejects. A `SlabBlock`, `StairBlock` or `WallBlock` not
+    /// proven to be vanilla's counts here too, record or none. `None` when the declaration can be
+    /// inferred, or there is no record (nothing is inferred then).
     fn undeclarable_builder_record(&self, registry: &str, value: &Value) -> Option<&'static str> {
         let marker = expect_ref(value)?;
         match registry {
@@ -9849,17 +9872,24 @@ impl StdHost {
                 )
             }
             "minecraft:block" => {
-                let row = self.block_property_builders.get(marker)?;
-                row.unknown(
-                    facet::DESTROY_TIME
-                        | facet::EXPLOSION_RESISTANCE
-                        | facet::FRICTION
-                        | facet::REQUIRES_TOOL
-                        | facet::OCCLUSION,
-                )
-                .then_some(
-                    "net/minecraft/core/Registry#register minecraft:block: BlockBehaviour$Properties settings the declaration carries are not known",
-                )
+                if self.block_property_builders.get(marker).is_some_and(|row| {
+                    row.unknown(
+                        facet::DESTROY_TIME
+                            | facet::EXPLOSION_RESISTANCE
+                            | facet::FRICTION
+                            | facet::REQUIRES_TOOL
+                            | facet::OCCLUSION,
+                    )
+                }) {
+                    return Some(
+                        "net/minecraft/core/Registry#register minecraft:block: BlockBehaviour$Properties settings the declaration carries are not known",
+                    );
+                }
+                // With or without a record: a slab is never declared as another block.
+                // Nor is a stair or a wall.
+                self.slab_omission(value)
+                    .or_else(|| self.stair_omission(value))
+                    .or_else(|| self.wall_omission(value))
             }
             _ => None,
         }
@@ -9915,8 +9945,13 @@ impl StdHost {
                         && let Some(state) = self.block_state_properties.get(marker)
                     {
                         for (name, property) in state {
-                            // A door template's own: added again, the pack is refused.
-                            if !hotspot_api::blocks::doors::on_template(builder, name) {
+                            // Keep each state property supplied by the template exactly once.
+                            if !hotspot_api::blocks::doors::on_template(builder, name)
+                                && !hotspot_api::blocks::pillars::on_template(builder, name)
+                                && !hotspot_api::blocks::slabs::on_template(builder, name)
+                                && !hotspot_api::blocks::stairs::on_template(builder, name)
+                                && !hotspot_api::blocks::walls::on_template(builder, name)
+                            {
                                 properties.insert(
                                     format!("state_property:{name}"),
                                     format!("{}|{}", property.kind, property.values.join(",")),
@@ -11346,6 +11381,9 @@ impl menu_models::StackOps for StdHost {
     }
 }
 
+/// Owns the player arrays among `StdHost::placement_arrays`; no placement context has this key.
+const PLAYER_ARRAY_OWNER: &str = "player-array";
+
 impl Host for StdHost {
     fn host_array_values(&self, value: &Value) -> Option<(&'static str, Vec<Value>)> {
         let Value::Host(handle) = value else {
@@ -11355,7 +11393,14 @@ impl Host for StdHost {
             .then(|| {
                 self.placement_arrays
                     .get(handle.key())
-                    .map(|(_, values)| ("[Lnet/minecraft/core/Direction;", values.clone()))
+                    .map(|(owner, values)| {
+                        let descriptor = if owner == PLAYER_ARRAY_OWNER {
+                            "[Ljava/lang/Object;"
+                        } else {
+                            "[Lnet/minecraft/core/Direction;"
+                        };
+                        (descriptor, values.clone())
+                    })
             })
             .flatten()
     }
@@ -15400,7 +15445,13 @@ impl Host for StdHost {
                     if let Some(row) = builder_row_mut(&mut self.block_property_builders, &marker) {
                         match (source, plain) {
                             (Some(source), _) => source.write(row, copied),
-                            (None, Some(plain)) => row.copy_known(&plain, copied),
+                            (None, Some(plain)) => {
+                                row.copy_known(&plain, copied);
+                                if let Some(Value::Host(block)) = args.first() {
+                                    row.copied_from =
+                                        Some(builder_settings::CopiedFrom::Jar(block.origin()));
+                                }
+                            }
                             (None, None) => row.mark_unknown(copied),
                         }
                         row.mark_uncarried(omissions);

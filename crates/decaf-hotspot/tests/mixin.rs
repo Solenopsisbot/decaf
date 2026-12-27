@@ -2897,6 +2897,90 @@ public class Nested {
     }
 }
 
+/// Kotlin's `Path.exists`, `writeText` and `readText` as Veinminer's settings use them. With the
+/// file missing after an unknown change, the first write's stream is unknown and the entry stops.
+/// With the file declared, only the read runs, and it sees the declared bytes.
+#[test]
+fn a_declared_settings_file_answers_kotlins_read_after_the_epoch() {
+    let work = work("session-kotlin");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Settings.java",
+        r#"package demo;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.Arrays;
+public class Settings {
+    public static void mark() { System.gc(); }
+    public static void use() throws IOException {
+        Path file = Paths.get("config/Veinminer", new String[0]).resolve("settings.json");
+        if (!Files.exists(file, Arrays.copyOf(new LinkOption[0], 0))) {
+            Files.createDirectories(file.getParent());
+            try (OutputStream out = Files.newOutputStream(file, new OpenOption[0])) {
+                out.write("{}".getBytes(StandardCharsets.UTF_8));
+            }
+            return;
+        }
+        StringWriter text = new StringWriter();
+        InputStream in = Files.newInputStream(file, Arrays.copyOf(new OpenOption[0], 0));
+        try (Reader reader = new InputStreamReader(in, StandardCharsets.UTF_8)) {
+            char[] buffer = new char[8192];
+            for (int n = reader.read(buffer); n >= 0; n = reader.read(buffer)) text.write(buffer, 0, n);
+        }
+        if (!"{\n    \"cooldown\": 20\n}".equals(text.toString())) throw new AssertionError("wrong bytes");
+    }
+}"#,
+    )]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let jar = rt.jar(
+        "settings.jar",
+        json!({"schemaVersion":1,"id":"settings","version":"1","entrypoints":{"main":[
+            "demo.Settings::mark","demo.Settings::use"
+        ]}}),
+        &["demo/Settings"],
+        vec![],
+    );
+    let launch = |args: &[&str]| {
+        rt.run_output(
+            &cwd,
+            &[&jar],
+            "main",
+            &parent,
+            "-Ddecaf.rewrite.cache=off",
+            args,
+        )
+        .0
+    };
+    let missing = launch(&[]);
+    assert_eq!(
+        missing["entrypoint_results"][1]["returned"], false,
+        "{missing}"
+    );
+    assert!(
+        missing["failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("newOutputStream"),
+        "{missing}"
+    );
+    let text = "{\n    \"cooldown\": 20\n}";
+    let declared = format!("Veinminer/settings.json={text}");
+    let rep = launch(&["--fabric-session-config", &declared]);
+    assert_eq!(rep["entrypoint_results"][1]["returned"], true, "{rep}");
+    // A declared file is still a partial launch, and reading it leaves its bytes alone.
+    assert_eq!(rep["verdict"], "ran-partial", "{rep}");
+    let end = &rep["fabric_boot"]["after_entrypoints"];
+    assert_eq!(end["root_unknown"], true, "{rep}");
+    assert_eq!(end["session_files"][0]["bytes"], text.len());
+    assert!(!cwd.join("config").exists());
+}
+
 #[test]
 fn session_config_rejects_stale_bytes_after_unmodelled_writes() {
     let work = work("session-effects");
@@ -14365,6 +14449,332 @@ fn block_initialization_follows_the_loaders_mixin_and_interface_winners() {
             // even when Base is safe. Only the parent changes, so the
             // expected cache miss proves we followed the soft edge.
             run(&[&soft], parent, true, hit);
+        }
+    }
+}
+
+/// Better Archeology reads `DISPENSER_REGISTRY.get(Items.BRUSH)` once for each of its brushes and
+/// registers the answer for that brush. The pack scan excuses only the very `ModItems` that was
+/// read, so this launches that file, byte for byte, with stand-ins for Architectury and for the
+/// mod's own `BACommon`. The stand-ins choose which items reach `ModItems`' listener.
+///
+/// Set `DECAF_BETTER_ARCHEOLOGY_JAR` (betterarcheology-fabric-26.3-1.3.9.jar) and
+/// `DECAF_GRAPH_SHIMS` (the pinned Fabric shims, `facts.txt` beside them) to run it.
+#[test]
+fn better_archeologys_brushes_get_the_vanilla_brush_behavior_until_it_may_be_replaced() {
+    let Some(archeology) = std::env::var_os("DECAF_BETTER_ARCHEOLOGY_JAR").map(PathBuf::from)
+    else {
+        eprintln!("brush behavior test skipped: set DECAF_BETTER_ARCHEOLOGY_JAR");
+        return;
+    };
+    let shims = PathBuf::from(
+        std::env::var_os("DECAF_GRAPH_SHIMS")
+            .expect("DECAF_BETTER_ARCHEOLOGY_JAR is set but DECAF_GRAPH_SHIMS is not"),
+    );
+    const READ: &str =
+        "net/minecraft/world/level/block/DispenserBlock#DISPENSER_REGISTRYLjava/util/Map;";
+    const REGISTER: &str = "net/minecraft/world/level/block/DispenserBlock#registerBehavior(Lnet/minecraft/world/level/ItemLike;Lnet/minecraft/core/dispenser/DispenseItemBehavior;)V";
+    let work = work("brush-behavior");
+    let Some(mut rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.facts = shims.with_file_name("facts.txt");
+    // No other surface answers the brush, so another one would fail below for no clear reason.
+    assert!(
+        fs::read(&rt.facts).unwrap().starts_with(
+            b"# decaf-shims 1 c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd\n"
+        ),
+        "DECAF_GRAPH_SHIMS is not the pinned Fabric surface"
+    );
+    rt.selection_cache = Some(work.0.join("selection-cache"));
+    let mut extra: Vec<PathBuf> = parent_library_jars(&rt.libs)
+        .into_iter()
+        .filter(|p| !rt.libs.contains(p))
+        .collect();
+    extra.push(shims);
+    let mut compile = extra.clone();
+    compile.push(archeology.clone());
+    rt.compile_with(
+        &[
+            (
+                "dev/architectury/registry/registries/RegistrySupplier.java",
+                r#"package dev.architectury.registry.registries;
+public interface RegistrySupplier<T> extends java.util.function.Supplier<T> {
+    void listen(java.util.function.Consumer<T> listener);
+}"#,
+            ),
+            (
+                "dev/architectury/registry/registries/Registrar.java",
+                r#"package dev.architectury.registry.registries;
+public interface Registrar<T> {
+    <E extends T> RegistrySupplier<E> register(net.minecraft.resources.Identifier id, java.util.function.Supplier<E> make);
+}"#,
+            ),
+            (
+                "dev/architectury/registry/registries/RegistrarManager.java",
+                r#"package dev.architectury.registry.registries;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.*;
+public class RegistrarManager {
+    public <T> Registrar<T> get(ResourceKey<Registry<T>> registry) { return new Items<>(); }
+    static final class Items<T> implements Registrar<T> {
+        public <E extends T> RegistrySupplier<E> register(Identifier id, java.util.function.Supplier<E> make) {
+            return new Entry<>(make);
+        }
+    }
+}"#,
+            ),
+            (
+                "dev/architectury/registry/registries/Entry.java",
+                r#"package dev.architectury.registry.registries;
+import java.util.function.*;
+public final class Entry<T> implements RegistrySupplier<T> {
+    /** Keep the listener for the test instead of calling it. */
+    public static boolean hold;
+    public static Consumer<?> held;
+    private final Supplier<T> make;
+    private T value;
+    Entry(Supplier<T> make) { this.make = make; }
+    public T get() { if (value == null) value = make.get(); return value; }
+    public void listen(Consumer<T> listener) {
+        if (hold) held = listener; else listener.accept(get());
+    }
+}"#,
+            ),
+            (
+                "net/Pandarix/BACommon.java",
+                r#"package net.Pandarix;
+import dev.architectury.registry.registries.*;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.*;
+public final class BACommon {
+    public static final java.util.function.Supplier<RegistrarManager> REGISTRIES = RegistrarManager::new;
+    public static Identifier createRLoc(String path) {
+        return Identifier.fromNamespaceAndPath("betterarcheology", path);
+    }
+    public static <T> ResourceKey<T> createRKey(ResourceKey<? extends Registry<T>> registry, String path) {
+        return ResourceKey.create(registry, createRLoc(path));
+    }
+    public static void logRegistryEvent(Registrar<?> registrar) {}
+}"#,
+            ),
+            // `asItem` is what the game keys the map by, so registering this replaces the brush's.
+            (
+                "demo/Alias.java",
+                r#"package demo;
+import net.minecraft.world.item.*;
+public class Alias extends Item {
+    public Alias(Item.Properties properties) { super(properties); }
+    @Override public Item asItem() { return Items.BRUSH; }
+}"#,
+            ),
+            (
+                "demo/Start.java",
+                r#"package demo;
+import dev.architectury.registry.registries.Entry;
+import java.util.function.Consumer;
+import net.Pandarix.item.ModItems;
+import net.minecraft.world.item.*;
+public class Start {
+    @SuppressWarnings("unchecked")
+    private static Consumer<Item> held() {
+        Entry.hold = true;
+        ModItems.register();
+        return (Consumer<Item>) Entry.held;
+    }
+    public static void own() { ModItems.register(); }
+    private static void then(Item first) {
+        Consumer<Item> listener = held();
+        listener.accept(first);
+        listener.accept(ModItems.IRON_BRUSH.get());
+    }
+    public static void vanilla() { then(Items.STICK); }
+    public static void brush() { then(Items.BRUSH); }
+    public static void alias() { then(new Alias(ModItems.propsWithId("alias"))); }
+}"#,
+            ),
+            // Never run. In the game nothing here says that it was not.
+            (
+                "beside/Never.java",
+                r#"package beside;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.block.DispenserBlock;
+public class Never {
+    static void never(Item item) { DispenserBlock.registerBehavior(item, null); }
+}"#,
+            ),
+            // Any array accessor on the state graph makes the launch scan the pack at all.
+            (
+                "demo/mixin/Keys.java",
+                r#"package demo.mixin;
+import net.minecraft.world.level.block.state.properties.Property;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.gen.*;
+@Mixin(targets = "net.minecraft.world.level.block.state.StateHolder")
+public interface Keys { @Accessor("propertyKeys") Property[] demo$keys(); }"#,
+            ),
+            (
+                "demo/mixin/Dispensed.java",
+                r#"package demo.mixin;
+import net.minecraft.core.dispenser.DispenseItemBehavior;
+import net.minecraft.world.level.block.DispenserBlock;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(DispenserBlock.class)
+public abstract class Dispensed {
+    @Inject(method = "getDispenseMethod", at = @At("HEAD"))
+    private void demo$head(CallbackInfoReturnable<DispenseItemBehavior> info) {}
+}"#,
+            ),
+            // It names nothing the pack scan looks for, so only the Mixin gate can refuse it.
+            (
+                "demo/mixin/Keyed.java",
+                r#"package demo.mixin;
+import net.minecraft.world.item.Item;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(Item.class)
+public abstract class Keyed {
+    @Inject(method = "asItem", at = @At("HEAD"), cancellable = true)
+    private void demo$head(CallbackInfoReturnable<Item> info) { info.setReturnValue(null); }
+}"#,
+            ),
+        ],
+        &compile,
+    );
+    // The mod's own files. The scan pins `ModItems`, and the verifier loads its items.
+    let mut zip = zip::ZipArchive::new(fs::File::open(&archeology).unwrap()).unwrap();
+    let real: Vec<(String, Vec<u8>)> = [
+        "net/Pandarix/item/ModItems",
+        "net/Pandarix/item/BetterBrushItem",
+        "net/Pandarix/item/BombItem",
+        "net/Pandarix/item/SoulTotemItem",
+        "net/Pandarix/item/TorrentTotemItem",
+        "net/Pandarix/util/BetterBrushTiers",
+    ]
+    .into_iter()
+    .map(|name| {
+        let entry = format!("{name}.class");
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name(&entry).unwrap(), &mut bytes).unwrap();
+        (entry, bytes)
+    })
+    .collect();
+    let beside = rt.jar(
+        "beside.jar",
+        json!({"schemaVersion":1,"id":"beside","version":"1"}),
+        &["beside/Never"],
+        vec![],
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    // The case, its entrypoint, the Mixin beside `Keys`, the other jar, then how often the map is
+    // read and a behavior registered, and whether every read was answered.
+    for (case, entry, mixin, other, reads, registered, answered) in [
+        ("own", "own", None, None, 3, 3, true),
+        (
+            "another-step-edited",
+            "own",
+            Some("Dispensed"),
+            None,
+            3,
+            3,
+            true,
+        ),
+        ("another-vanilla-item", "vanilla", None, None, 2, 2, true),
+        // The first read is answered. What the listener then registers ends it.
+        ("the-brush-itself", "brush", None, None, 2, 1, false),
+        (
+            "an-item-that-is-the-brush",
+            "alias",
+            None,
+            None,
+            2,
+            1,
+            false,
+        ),
+        ("an-unread-writer", "own", None, Some(&beside), 1, 0, false),
+        (
+            "a-registration-step-edited",
+            "own",
+            Some("Keyed"),
+            None,
+            1,
+            0,
+            false,
+        ),
+    ] {
+        let mut classes = vec![
+            "dev/architectury/registry/registries/RegistrySupplier",
+            "dev/architectury/registry/registries/Registrar",
+            "dev/architectury/registry/registries/RegistrarManager",
+            "dev/architectury/registry/registries/RegistrarManager$Items",
+            "dev/architectury/registry/registries/Entry",
+            "net/Pandarix/BACommon",
+            "demo/Alias",
+            "demo/Start",
+            "demo/mixin/Keys",
+        ];
+        let own_mixin = mixin.map(|name| format!("demo/mixin/{name}"));
+        classes.extend(own_mixin.as_deref());
+        let mixins: Vec<&str> = ["Keys"].into_iter().chain(mixin).collect();
+        let config = json!({"package":"demo.mixin","mixins":mixins,"compatibilityLevel":"JAVA_21"});
+        let mut files: Vec<(&str, Vec<u8>)> = real
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect();
+        files.push(("demo.mixins.json", config.to_string().into_bytes()));
+        let jar = rt.jar(
+            &format!("{case}.jar"),
+            json!({"schemaVersion":1,"id":"betterarcheology","version":"1.3.9",
+                "mixins":["demo.mixins.json"],
+                "entrypoints":{"main":[format!("demo.Start::{entry}")]}}),
+            &classes,
+            files,
+        );
+        let jars: Vec<&Path> = [jar.as_path()]
+            .into_iter()
+            .chain(other.map(PathBuf::as_path))
+            .collect();
+        // The proof is kept with the selection, so the second launch must say the same.
+        for warm in [false, true] {
+            let (report, _, log) = rt.launch_output(&cwd, &jars, "main", &extra);
+            assert_eq!(
+                (
+                    log.contains(" classes scanned"),
+                    log.contains("game mixin gate: cache hit")
+                ),
+                (!warm, warm),
+                "{case}: {log}"
+            );
+            let count = |call: &str| {
+                report["unknown_host_calls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row[0] == call)
+                    .map(|row| row[1].as_u64().unwrap())
+                    .sum::<u64>()
+            };
+            assert_eq!(
+                (count(READ), count(REGISTER)),
+                (reads, registered),
+                "{case}, warm {warm}: {report}\n{log}"
+            );
+            let failed = report["failed"].as_array().unwrap();
+            if answered {
+                assert!(failed.is_empty(), "{case}, warm {warm}: {report}");
+                continue;
+            }
+            // Refused by name, never answered with null: `ModItems` would skip the brush then.
+            assert_eq!(failed.len(), 1, "{case}, warm {warm}: {report}");
+            let why = failed[0].as_str().unwrap();
+            assert!(
+                why.contains("java/util/Map#get(") && why.contains(READ),
+                "{case}, warm {warm}: {why}"
+            );
         }
     }
 }

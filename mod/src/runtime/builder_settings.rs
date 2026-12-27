@@ -337,6 +337,15 @@ pub(crate) mod uncarried {
     }
 }
 
+/// The block a copy factory read a builder's settings from, when it knew them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopiedFrom {
+    /// The vanilla block of this id (`vanilla_copy_sources.rs`).
+    Vanilla(&'static str),
+    /// A mod's own block, by the origin of its handle (`plain_copies.rs`).
+    Jar(u64),
+}
+
 /// A builder's recorded settings and id. Compared by content.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct BuilderSettings {
@@ -361,6 +370,9 @@ pub(crate) struct BuilderSettings {
     /// copy-on-write. `ofLegacyCopy` reads the source block's live properties.
     /// An ordinary registration still sees only the constructor snapshot.
     pub(crate) block_factory: Option<std::num::NonZeroUsize>,
+    /// Set once, by the copy factory. A later setter leaves it: it names the block, and does not
+    /// say that the settings are still that block's (`hotspot_api/blocks/stairs.rs`).
+    pub(crate) copied_from: Option<CopiedFrom>,
 }
 
 impl BuilderSettings {

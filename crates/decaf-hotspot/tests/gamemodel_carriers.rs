@@ -8268,8 +8268,153 @@ public class FloatFields {{
     }
 }
 
+/// A mod's shaped recipe codec (Traveler's Backpack) captures `CraftingBookInfo.MAP_CODEC` and
+/// `ShapedRecipePattern.MAP_CODEC` with the final `forGetter`. Each read counts. Keys, names and
+/// data still refuse, naming the field.
+#[test]
+fn counted_shaped_recipe_map_codecs_register_only_their_final_getter() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-shaped-recipe-map";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/ShapedRecipeFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.world.item.crafting.CraftingRecipe;
+import net.minecraft.world.item.crafting.ShapedRecipePattern;
+public class ShapedRecipeFields {{
+    private record Shaped(CraftingRecipe.CraftingBookInfo book, ShapedRecipePattern pattern, int size) {{}}
+    private static MapCodec<Shaped> recordCodec() {{
+        return RecordCodecBuilder.mapCodec(i -> i.group(
+            CraftingRecipe.CraftingBookInfo.MAP_CODEC.forGetter(Shaped::book),
+            ShapedRecipePattern.MAP_CODEC.forGetter(Shaped::pattern),
+            Codec.INT.fieldOf("size").forGetter(Shaped::size)
+        ).apply(i, Shaped::new));
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let book = "CraftingRecipe$CraftingBookInfo#MAP_CODEC";
+    let pattern = "ShapedRecipePattern#MAP_CODEC";
+    let report = launch(
+        "shaped_fields",
+        r#"
+        var first = recordCodec();
+        var second = recordCodec();
+        if (first == second || !"com.mojang.serialization.codecs.RecordCodecBuilder$2".equals(first.getClass().getName()))
+            throw new AssertionError("expected fresh parent record codecs");
+        CraftingRecipe.CraftingBookInfo.MAP_CODEC.<Shaped>forGetter(v -> { throw new AssertionError("eager getter"); });
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 2, "{report}");
+    for (member, expected) in [(book, 3), (pattern, 2)] {
+        assert!(
+            counts
+                .iter()
+                .any(|(key, n)| key.contains(member) && *n == expected),
+            "{report}"
+        );
+    }
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    let both: &[&str] = &[book, pattern];
+    for (name, code, member, reads, surface) in [
+        (
+            "shaped_unpinned",
+            "recordCodec();",
+            book,
+            &both[..1],
+            &changed,
+        ),
+        (
+            "shaped_name",
+            "CraftingRecipe.CraftingBookInfo.MAP_CODEC.toString();",
+            book,
+            &both[..1],
+            &facts,
+        ),
+        (
+            "shaped_pattern_ops",
+            "ShapedRecipePattern.MAP_CODEC.codec();",
+            pattern,
+            &both[1..],
+            &facts,
+        ),
+        (
+            "shaped_keys",
+            "recordCodec().keys(JavaOps.INSTANCE).toList();",
+            book,
+            both,
+            &facts,
+        ),
+        (
+            "shaped_decode",
+            r#"recordCodec().codec().parse(JavaOps.INSTANCE, java.util.Map.of("size", 1));"#,
+            book,
+            both,
+            &facts,
+        ),
+        (
+            "shaped_encode",
+            "recordCodec().codec().encodeStart(JavaOps.INSTANCE, new Shaped(null, null, 1));",
+            book,
+            both,
+            &facts,
+        ),
+    ] {
+        let report = launch(name, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        let failure = failed[0].as_str().unwrap();
+        assert!(
+            failure.contains(member) && failure.contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), reads.len(), "{name}: {report}");
+        for read in reads {
+            assert!(
+                counts.iter().any(|(key, n)| key.contains(read) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
 /// StructureSettings.CODEC is a stateful MapCodec. Its sole final method
-/// just captures the getter. Other MapCodec fields still refuse on read.
+/// just captures the getter. Unlisted MapCodec fields still refuse on read.
 #[test]
 fn counted_structure_settings_map_codec_registers_only_its_final_getter() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
@@ -17629,6 +17774,95 @@ fn empty_state_predicates_are_exact_defaults_for_their_counted_codec() {
     });
 }
 
+/// ServerCore's `EntityTypeTests` and `ActivationRangeConfig` (1.5.21): a test made by
+/// `EntityTypeTest.forClass` is the game's own value, so a typed array takes it. What is not
+/// modelled still counts, and its placeholder is still refused by the array.
+#[test]
+fn entity_type_tests_for_a_class_are_exact_and_the_rest_count() {
+    const TEST: &str = "net.minecraft.world.level.entity.EntityTypeTest";
+    const ENEMY: &str = "net.minecraft.world.entity.monster.Enemy";
+    let for_class = "EntityTypeTest#forClass(";
+    let for_exact = "EntityTypeTest#forExactClass(";
+    let try_cast = "EntityTypeTest$1#tryCast(";
+    registration_probe("entity-type-test", |launch, facts| {
+        let dir = surface().dir.join("entity-type-test");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+
+        let result = launch(
+            "type_test_exact",
+            &format!(
+                r#"
+            class Foe implements {ENEMY} {{}}
+            {TEST} enemy = {TEST}.forClass((Class) {ENEMY}.class);
+            {TEST}[] stored = {{enemy}};
+            if (stored[0] != enemy || !List.of(stored).contains(enemy)) throw new AssertionError("array");
+            if (enemy.getBaseClass() != {ENEMY}.class) throw new AssertionError("class");
+            // Each call makes a new test.
+            if (enemy == {TEST}.forClass((Class) {ENEMY}.class)) throw new AssertionError("shared");
+            Object foe = new Foe();
+            if (enemy.tryCast(foe) != foe) throw new AssertionError("instance");
+            if (enemy.tryCast("text") != null || enemy.tryCast(null) != null)
+                throw new AssertionError("other");
+        "#
+            ),
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        assert!(hotspot_counts(&result).is_empty(), "{result}");
+
+        for (name, body, member, surface) in [
+            // `forExactClass` is not modelled: a typed array refuses its placeholder, and so does
+            // the exact test's `tryCast`.
+            (
+                "type_test_exact_class",
+                format!("{TEST}[] a = {{{TEST}.forExactClass((Class) {ENEMY}.class)}};"),
+                for_exact,
+                facts,
+            ),
+            (
+                "type_test_placeholder",
+                format!(
+                    "{TEST} t = {TEST}.forClass((Class) {ENEMY}.class); t.tryCast({TEST}.forExactClass((Class) {ENEMY}.class));"
+                ),
+                for_exact,
+                facts,
+            ),
+            // The game throws here.
+            (
+                "type_test_null_class",
+                format!("{TEST} t = {TEST}.forClass((Class) null); t.tryCast(\"x\").toString();"),
+                try_cast,
+                facts,
+            ),
+            (
+                "type_test_unpinned",
+                format!("{TEST}[] a = {{{TEST}.forClass((Class) {ENEMY}.class)}};"),
+                for_class,
+                changed.as_path(),
+            ),
+        ] {
+            let report = launch(name, &body, surface);
+            let failed = report["failed"].as_array().unwrap();
+            assert_eq!(failed.len(), 1, "{name}: {report}");
+            let text = failed[0].as_str().unwrap();
+            assert!(
+                text.contains("unknown value from counted host call") && text.contains(member),
+                "{name}: {report}"
+            );
+            let counts = hotspot_counts(&report);
+            assert_eq!(counts.len(), 1, "{name}: {report}");
+            assert!(
+                counts[0].0.contains(member) && counts[0].1 == 1,
+                "{name}: {report}"
+            );
+        }
+    });
+}
+
 /// Athena's `MultiVariantBlockModel.<clinit>` (4.8.0): the factory, the unknown name and the
 /// mapping each count, and the mapped codec can only be stored.
 #[test]
@@ -19241,6 +19475,163 @@ fn pool_element_codec_admits_only_its_lazy_declarations() {
         ] {
             let name = format!("pool_{name}");
             let report = launch(&name, &format!("{read} {code}"), surface);
+            assert_registration(&name, &report, Some(member), &[(member, 1)]);
+        }
+    });
+}
+
+/// Lithostitched's modifiers from `RemoveStructureSetEntriesModifier` on: records over six more
+/// game codecs. Each read counts, and only DFU's lazy constructors can hold the unknown codec.
+/// `Codec.list` and `Codec.dispatchedMap` store theirs, so those two fields need no permission.
+/// No Mixin is selected here. The gate's own tests cover the pack's.
+#[test]
+fn modifier_codec_constants_admit_only_their_declarations() {
+    const ALIAS: &str =
+        "net.minecraft.world.level.levelgen.structure.pools.alias.PoolAliasBinding.CODEC";
+    const ATTRIBUTE: &str = "net.minecraft.world.attribute.EnvironmentAttributes.CODEC";
+    let alias = "alias/PoolAliasBinding#CODEC";
+    let attribute = "attribute/EnvironmentAttributes#CODEC";
+    let fields = [
+        (
+            "structures",
+            "net.minecraft.world.level.levelgen.structure.Structure.CODEC",
+            "structure/Structure#CODEC",
+        ),
+        (
+            "temperature_modifier",
+            "net.minecraft.world.level.biome.Biome.TemperatureModifier.CODEC",
+            "biome/Biome$TemperatureModifier#CODEC",
+        ),
+        (
+            "grass_color_modifier",
+            "net.minecraft.world.level.biome.BiomeSpecialEffects.GrassColorModifier.CODEC",
+            "biome/BiomeSpecialEffects$GrassColorModifier#CODEC",
+        ),
+        (
+            "timeline",
+            "net.minecraft.world.timeline.Timeline.CODEC",
+            "timeline/Timeline#CODEC",
+        ),
+        (
+            "attributes",
+            "net.minecraft.world.attribute.EnvironmentAttributeMap.CODEC",
+            "attribute/EnvironmentAttributeMap#CODEC",
+        ),
+        (
+            "material_rule",
+            "net.minecraft.world.level.levelgen.material.rule.MaterialRule.HOLDER_CODEC",
+            "rule/MaterialRule#HOLDER_CODEC",
+        ),
+    ];
+    registration_probe("modifier-codec-constants", |launch, facts| {
+        let dir = surface().dir.join("modifier-codec-constants");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let entries: Vec<String> = fields
+            .iter()
+            .map(|(name, field, _)| format!("\"{name}\", {field}"))
+            .collect();
+        let result = launch(
+            "modifier_records",
+            &format!(
+                r#"
+            var codecs = Map.<String, Codec<?>>of({});
+            codecs.forEach((name, codec) -> {{
+                if (!codec.fieldOf(name).keys(JavaOps.INSTANCE).distinct().toList().equals(List.of(name))
+                        || !codec.optionalFieldOf(name).codec().parse(JavaOps.INSTANCE, Map.of())
+                                .getOrThrow().isEmpty())
+                    throw new AssertionError(name);
+            }});
+            record Removed(List<Object> structures) {{}}
+            MapCodec<Removed> removed = RecordCodecBuilder.mapCodec(i -> i.group(
+                    ((Codec<Object>) (Codec) codecs.get("structures")).listOf().fieldOf("structures")
+                            .forGetter(Removed::structures)).apply(i, Removed::new));
+            if (!removed.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("structures"))
+                    || !removed.codec().parse(JavaOps.INSTANCE, Map.of("structures", List.of()))
+                            .getOrThrow().structures().isEmpty())
+                throw new AssertionError("structures");
+            Codec<Object> alias = (Codec<Object>) (Codec) {ALIAS};
+            if (!Codec.list(alias).fieldOf("pool_aliases").codec()
+                    .parse(JavaOps.INSTANCE, Map.of("pool_aliases", List.of())).getOrThrow().isEmpty())
+                throw new AssertionError("pool_aliases");
+            Codec<Object> attribute = (Codec<Object>) (Codec) {ATTRIBUTE};
+            Codec<Map<Object, Object>> tracks = Codec.<Object, Object>dispatchedMap(attribute,
+                    key -> {{ throw new AssertionError("eager value codec"); }});
+            if (!tracks.fieldOf("tracks").codec().parse(JavaOps.INSTANCE, Map.of("tracks", Map.of()))
+                    .getOrThrow().isEmpty())
+                throw new AssertionError("tracks");"#,
+                entries.join(", ")
+            ),
+            facts,
+        );
+        let mut expected: Vec<_> = fields.iter().map(|(_, _, member)| (*member, 1)).collect();
+        expected.extend([(alias, 1), (attribute, 1)]);
+        assert_registration("modifier_records", &result, None, &expected);
+
+        for (id, field, member) in fields {
+            for (name, code, surface) in [
+                ("name", "codec.toString();", facts),
+                ("decode", "codec.parse(JavaOps.INSTANCE, \"a:b\");", facts),
+                (
+                    "encode",
+                    "codec.encodeStart(JavaOps.INSTANCE, null);",
+                    facts,
+                ),
+                (
+                    "present",
+                    "codec.fieldOf(\"m\").codec().parse(JavaOps.INSTANCE, Map.of(\"m\", \"a:b\"));",
+                    facts,
+                ),
+                (
+                    "element",
+                    "codec.listOf().parse(JavaOps.INSTANCE, List.of(\"a:b\"));",
+                    facts,
+                ),
+                ("map", "codec.xmap(x -> x, x -> x);", facts),
+                ("default", "codec.optionalFieldOf(\"m\", 1);", facts),
+                ("unpinned", "codec.listOf();", changed.as_path()),
+            ] {
+                let name = format!("modifier_{id}_{name}");
+                let report = launch(
+                    &name,
+                    &format!("Codec<Object> codec = (Codec<Object>) (Codec) {field}; {code}"),
+                    surface,
+                );
+                assert_registration(&name, &report, Some(member), &[(member, 1)]);
+            }
+        }
+        // The two stored codecs keep every refusal, the lazy defaults included.
+        for (name, field, code, member) in [
+            ("alias_field", ALIAS, "codec.fieldOf(\"m\");", alias),
+            ("alias_list", ALIAS, "codec.listOf();", alias),
+            (
+                "alias_data",
+                ALIAS,
+                "Codec.list(codec).parse(JavaOps.INSTANCE, List.of(\"a:b\"));",
+                alias,
+            ),
+            (
+                "attribute_field",
+                ATTRIBUTE,
+                "codec.fieldOf(\"m\");",
+                attribute,
+            ),
+            (
+                "attribute_data",
+                ATTRIBUTE,
+                "Codec.<Object, Object>dispatchedMap(codec, key -> (Codec) Codec.INT).parse(JavaOps.INSTANCE, Map.of(\"a:b\", 1));",
+                attribute,
+            ),
+        ] {
+            let name = format!("modifier_{name}");
+            let report = launch(
+                &name,
+                &format!("Codec<Object> codec = (Codec<Object>) (Codec) {field}; {code}"),
+                facts,
+            );
             assert_registration(&name, &report, Some(member), &[(member, 1)]);
         }
     });

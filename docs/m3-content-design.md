@@ -169,6 +169,10 @@ at the content root.
   HotSpot declares an exact `DoorBlock` using its set type's plain vanilla door when the
   builder, state definition and set type are proven. Subclasses with their own interactions
   remain undeclared (`hotspot_api/blocks/doors.rs`).
+  An exact `StairBlock` copied from its own base block is declared on `minecraft:stone_stairs`
+  (`hotspot_api/blocks/stairs.rs`).
+  An exact `RotatedPillarBlock` with proven states and settings is declared on
+  `minecraft:purpur_pillar` (`hotspot_api/blocks/pillars.rs`).
   It also declares a mod block built through `BaseEntityBlock(Properties)`, with its proven settings
   and states on the stone template. The block entity, menu and use are not carried, so no item
   places that block (`hotspot_api/blocks/entity_blocks.rs`).

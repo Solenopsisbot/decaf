@@ -1053,6 +1053,8 @@ impl crate::StdHost {
                     || crate::client_surface::is_id_mapper_handle(handle.key())
                     // `PackSource.BUILT_IN`, stored once by the interface's `<clinit>`.
                     || handle.key() == "game/pack-source/BUILT_IN"
+                    // `DispenserBlock.DISPENSER_REGISTRY` holds it.
+                    || handle.key() == crate::dispenser_brush::BRUSH_BEHAVIOR
             }
             // Exact `public static final` game codec fields (`ByteBufCodecs.*`, `ItemStack.*`,
             // `UUIDUtil.*`, `BlockPos.*`, `Identifier.*`, etc.); excludes non-static `opaque_codec`

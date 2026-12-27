@@ -312,6 +312,9 @@ public final class Bridge {
     /** For {@link GameMixins#poiSetTag}: count one undelivered tag. False when it is not modelled. */
     static native boolean recordPoiTag(Object type, Object tag);
 
+    /** For {@link Placeholders#checked}: a {@code Consumable} build this session captured, so not null. */
+    static native boolean consumableBuilt(Object product);
+
     /** For {@link GameMixins#categoryExtended}: a constant whose launch's Mixins are the pinned files. */
     static native boolean categoryExtended(Object category);
 
@@ -330,6 +333,16 @@ public final class Bridge {
 
     /** The game goes on to use a Mixin that can take ids out of a registry unseen. Never throws. */
     static native void exposeRegistryKeys();
+
+    /**
+     * {@code DispenserBlock.DISPENSER_REGISTRY.get(key)} ({@link decaf.rt.placeholder.DispenserBehaviors})
+     * for the vanilla brush, while its entry must be the game's own. Null says only that it is not
+     * known, never that there is none.
+     */
+    public static native Object dispenserBrushBehavior(Object key);
+
+    /** The game goes on from a refused use of that map, and may replace the brush's entry. Never throws. */
+    static native void exposeDispenserBrush();
 
     /**
      * Allocate a bare instance of an audited DFU codec shim class listed in Rust's

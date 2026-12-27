@@ -129,6 +129,8 @@ pub struct PackScan {
     silent_store: Option<String>,
     /// A class that may replace the client's default `Language` ([`crate::default_language`]).
     language_store: Option<String>,
+    /// A class that may write the brush's dispenser behavior ([`crate::dispenser_brush`]).
+    brush_write: Option<String>,
 }
 
 impl PackScan {
@@ -145,6 +147,7 @@ impl PackScan {
             bootstrap: None,
             silent_store: None,
             language_store: None,
+            brush_write: None,
         }
     }
 
@@ -264,6 +267,7 @@ impl PackScan {
         let (mut names_bootstrap, mut names_start) = (false, false);
         let mut source = crate::source_silent::Names::default();
         let mut language = crate::default_language::Names::default();
+        let mut brush = crate::dispenser_brush::Names::default();
         let read = scan_pool_and_hierarchy(bytes, need_hierarchy, |text| {
             mixin |= text == MIXIN.as_bytes();
             // A class reference, or the name `Class.forName` takes. A Mixin's `@Mixin` value
@@ -273,6 +277,7 @@ impl PackScan {
             names_start |= text == b"bootStrap";
             source.text(text);
             language.text(text);
+            brush.text(text);
             // Most texts have no `[`: ask that first, the pack has some 88,000 classes.
             names_array |= text.contains(&b'[')
                 && self
@@ -293,6 +298,9 @@ impl PackScan {
         }
         if self.language_store.is_none() && language.may_replace(bytes) {
             self.language_store = Some(name.to_owned());
+        }
+        if self.brush_write.is_none() && brush.may_write(bytes) {
+            self.brush_write = Some(name.to_owned());
         }
         if let Some((this_class, parents)) = hierarchy
             && !parents.is_empty()
@@ -350,6 +358,9 @@ impl PackScan {
         if let Some(class) = other.language_store {
             self.language_store.get_or_insert(class);
         }
+        if let Some(class) = other.brush_write {
+            self.brush_write.get_or_insert(class);
+        }
         if let Some(why) = other.unread {
             self.fail(why);
         }
@@ -406,6 +417,21 @@ impl PackScan {
         }
         match &self.language_store {
             Some(class) => Err(format!("{class} may replace the default Language")),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether no class of the pack but the ones that were read can write the brush's entry of
+    /// `DispenserBlock.DISPENSER_REGISTRY` by name ([`crate::dispenser_brush`]).
+    pub(crate) fn brush_unwritten(&self) -> Result<(), String> {
+        if let Some(why) = &self.unread {
+            return Err(why.clone());
+        }
+        if self.seen == 0 {
+            return Err("no class was scanned".into());
+        }
+        match &self.brush_write {
+            Some(class) => Err(format!("{class} may write the brush's dispenser behavior")),
             None => Ok(()),
         }
     }
