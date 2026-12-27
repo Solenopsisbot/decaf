@@ -3870,6 +3870,8 @@ mod tests {
             "next_random_source",
             // Counts of entrypoint declarations the runner reached (`lib.rs`).
             "entrypoint_declarations_run",
+            // The optional registry trace retains only names, counts and statuses, no Java handles.
+            "registry_attempts",
             // A Rust login token with no Java references (`game_object.rs`).
             "last_client_join",
             // Membership IDs and cursor offsets. No jar objects or strong iterator roots.

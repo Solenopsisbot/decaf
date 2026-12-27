@@ -2281,9 +2281,14 @@ impl StdHost {
         if !self.client_environment() && r.owner != "java/awt/Color" {
             return None;
         }
-        if r.owner == client_registrations::SELECT_PROPERTIES
-            && r.name == "ID_MAPPER"
-            && !self.select_property_mapper_exact()
+        if r.name == "ID_MAPPER"
+            && match r.owner.as_str() {
+                client_registrations::SELECT_PROPERTIES => !self.select_property_mapper_exact(),
+                client_registrations::CONDITIONAL_PROPERTIES => {
+                    !self.conditional_property_mapper_exact()
+                }
+                _ => false,
+            }
         {
             return None;
         }
@@ -2592,6 +2597,14 @@ impl StdHost {
         if let Some(put) =
             client_registrations::id_mapper_put(&self.client.registrations, r, receiver, args)
         {
+            let put = match put {
+                Err(NativeError::UnknownHostCall(_))
+                    if client_registrations::refused_put_counts(receiver) =>
+                {
+                    Err(self.refuse_client_call(r))
+                }
+                put => put,
+            };
             return Some(put.and_then(|put| {
                 if put.counts {
                     self.unknown_host_call(r)?;

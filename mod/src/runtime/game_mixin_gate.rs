@@ -238,6 +238,10 @@ pub struct SelectedMixin {
     /// Only for a placement's Level.getBlockState. The audited plugin and both
     /// levels of each inherited Mixin must match, see plugin_edits.rs.
     pub(crate) placement_read_kept: bool,
+    /// Only for the three `StructurePlaceSettings` calls of `hotspot_api/place_settings.rs`: this
+    /// is C2ME's Mixin on it, and it, its plugin and what the plugin runs are the files that were
+    /// read (plugin_edits.rs).
+    pub(crate) place_settings_kept: bool,
     /// The super-Mixin this one is opaque for, when that is the only reason
     /// ([`readable_super_mixin`]): its own members are all in the summary. Only
     /// [`StdHost::game_method_untouched`] and [`StdHost::game_field_untouched`] read it. A plugin
@@ -621,6 +625,7 @@ impl Selection {
                 empty_mixin_chain: false,
                 appends_pose: false,
                 placement_read_kept: false,
+                place_settings_kept: false,
                 super_mixin: None,
                 property_code_kept: crate::runtime::hotspot_api::blocks::property_code_kept(
                     &targets,
@@ -3571,10 +3576,27 @@ impl StdHost {
     /// stores, and that class works as in 26.3 (javap). A handler in `bootstrap()`, Serene
     /// Seasons' way to register its own type, changes neither. `Pending`: false.
     pub(crate) fn select_property_mapper_exact(&self) -> bool {
+        self.id_mapper_field_exact(
+            "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperties",
+        )
+    }
+
+    /// [`Self::select_property_mapper_exact`] for `ConditionalItemModelProperties.ID_MAPPER`,
+    /// whose `<clinit>` stores its mapper the same way (javap). Collective's Mixin on the class
+    /// is one `@Accessor` that reads the field, so it changes nothing whether or not its plugin
+    /// lets it apply.
+    pub(crate) fn conditional_property_mapper_exact(&self) -> bool {
+        self.id_mapper_field_exact(
+            "net/minecraft/client/renderer/item/properties/conditional/ConditionalItemModelProperties",
+        )
+    }
+
+    /// The question both ask, of the `static final ID_MAPPER` of `owner`.
+    fn id_mapper_field_exact(&self, owner: &str) -> bool {
         const MAPPER: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper";
         self.game_mixins_told()
             && self.game_static_final_kept(
-                "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperties",
+                owner,
                 "ID_MAPPER",
                 "Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;",
             )
@@ -3842,6 +3864,25 @@ impl StdHost {
         method_and_callees(&r.name, &r.descriptor)
             && (r.owner != "net/minecraft/world/item/Item$Properties"
                 || method_and_callees(CLINIT, "()V"))
+    }
+
+    /// Additional sources of the two fixed stream codecs, beyond the declaring
+    /// class, stream interface and concrete implementation. ItemEnchantments
+    /// creates a map over Enchantment.STREAM_CODEC and ByteBufCodecs.VAR_INT.
+    /// TypedDataComponent constructs its anonymous codec without inputs.
+    pub fn static_stream_inputs_exact(&self, owner: &str) -> bool {
+        match owner {
+            "net/minecraft/core/component/TypedDataComponent" => true,
+            "net/minecraft/world/item/enchantment/ItemEnchantments" => {
+                self.game_class_exact("net/minecraft/network/codec/ByteBufCodecs")
+                    && self.game_static_exact(
+                        "net/minecraft/world/item/enchantment/Enchantment",
+                        "STREAM_CODEC",
+                        "Lnet/minecraft/network/codec/StreamCodec;",
+                    )
+            }
+            _ => false,
+        }
     }
 
     /// Class-level: whether every selected game Mixin on `class` only shadows, reads fields,
@@ -4676,6 +4717,7 @@ mod tests {
                 empty_mixin_chain: false,
                 appends_pose: false,
                 placement_read_kept: false,
+                place_settings_kept: false,
                 super_mixin: None,
                 client_fields: None,
                 main_argument_unread: BTreeSet::new(),
@@ -4758,6 +4800,7 @@ mod tests {
                 empty_mixin_chain: false,
                 appends_pose: false,
                 placement_read_kept: false,
+                place_settings_kept: false,
                 super_mixin: None,
                 client_fields: None,
                 main_argument_unread: BTreeSet::new(),
@@ -5605,6 +5648,111 @@ mod tests {
         ));
         // The older class-level gates see debugify's injector too.
         assert!(!host.pack_mixin_configs(BLOCKS).is_empty());
+    }
+
+    /// Enchantment Descriptions' `addToTooltip` handler cannot change the codec
+    /// `ItemEnchantments.<clinit>` stores, nor can one on the call that builds `CODEC`. A handler
+    /// on the store's own call or on a function the codec holds can. The bridge also asks whether
+    /// a Mixin reshapes the codec's class or `StreamCodec`, whose `apply` that class inherits.
+    #[test]
+    fn static_stream_codecs_survive_only_mixins_off_their_dataflow() {
+        const ENCHANTMENTS: &str = "net/minecraft/world/item/enchantment/ItemEnchantments";
+        const TYPED: &str = "net/minecraft/core/component/TypedDataComponent";
+        const STREAM: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+        let mixin = |name: &str, body: &str| {
+            (
+                format!("demo/{name}.java"),
+                format!(
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(targets = \"net.minecraft.world.item.enchantment.ItemEnchantments\")\n\
+                     public class {name} {{ {body} }}\n"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            mixin(
+                "StreamTooltip",
+                "@Inject(method = \"addToTooltip\", at = @At(value = \"INVOKE\", target = \"Ljava/util/function/Consumer;accept(Ljava/lang/Object;)V\"))\n\
+                 void tip(CallbackInfo ci) { }",
+            ),
+            mixin(
+                "StreamSibling",
+                "@ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lcom/mojang/serialization/codecs/UnboundedMapCodec;xmap(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;\"))\n\
+                 private static java.util.function.Function read(java.util.function.Function old) { return null; }",
+            ),
+            mixin(
+                "StreamGetter",
+                "@ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/network/codec/StreamCodec;composite(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;\"))\n\
+                 private static java.util.function.Function read(java.util.function.Function old) { return null; }",
+            ),
+            mixin(
+                "StreamLambda",
+                "@Overwrite private static Object lambda$static$2(Object value) { return null; }",
+            ),
+            mixin(
+                "StreamNew",
+                "@ModifyArg(method = \"<clinit>\", at = @At(value = \"NEW\"))\n\
+                 private static Object made(Object old) { return null; }",
+            ),
+        ]) else {
+            return;
+        };
+        for (name, owner, exact) in [
+            ("demo/StreamTooltip", ENCHANTMENTS, true),
+            ("demo/StreamSibling", ENCHANTMENTS, true),
+            ("demo/StreamGetter", ENCHANTMENTS, false),
+            ("demo/StreamLambda", ENCHANTMENTS, false),
+            ("demo/StreamNew", ENCHANTMENTS, false),
+            ("demo/StreamTooltip", TYPED, true),
+            ("demo/StreamNew", TYPED, false),
+            (
+                "demo/StreamNew",
+                "net/minecraft/world/item/enchantment/Enchantment",
+                false,
+            ),
+        ] {
+            let host = host(&classes, &[(name, owner)]);
+            assert_eq!(
+                host.game_static_exact(owner, "STREAM_CODEC", STREAM),
+                exact,
+                "{name} on {owner}"
+            );
+        }
+        for (name, target, exact) in [
+            (
+                "demo/StreamTooltip",
+                "net/minecraft/world/item/enchantment/Enchantment",
+                true,
+            ),
+            (
+                "demo/StreamNew",
+                "net/minecraft/world/item/enchantment/Enchantment",
+                false,
+            ),
+            (
+                "demo/StreamNew",
+                "net/minecraft/network/codec/ByteBufCodecs",
+                false,
+            ),
+        ] {
+            let host = host(&classes, &[(name, target)]);
+            assert_eq!(host.static_stream_inputs_exact(ENCHANTMENTS), exact);
+            assert!(host.static_stream_inputs_exact(TYPED));
+            assert!(!host.static_stream_inputs_exact("unknown"));
+        }
+
+        for class in [
+            "net/minecraft/core/component/TypedDataComponent$1",
+            "net/minecraft/network/codec/StreamCodec$7",
+            "net/minecraft/network/codec/StreamCodec",
+        ] {
+            assert!(host(&classes, &[]).game_class_exact(class));
+            let changed = host(&classes, &[("demo/StreamTooltip", class)]);
+            assert!(!changed.game_class_exact(class), "{class}");
+        }
     }
 
     /// lithium's and c2me's `CompoundTag` Mixins replace the map its constructor makes and
@@ -7151,6 +7299,50 @@ mod tests {
         }
     }
 
+    /// The bridge answers `new FileToIdConverter(prefix, extension)` while no Mixin has code in
+    /// that constructor. Collective's handler is in `listMatchingResources`, and Fabric's
+    /// Mixin on the record is an accessor: neither changes what the constructor stores.
+    #[test]
+    fn a_listing_handler_keeps_the_file_converter_constructor() {
+        let target = "net.minecraft.resources.FileToIdConverter";
+        let owner = "net/minecraft/resources/FileToIdConverter";
+        let ctor = "(Ljava/lang/String;Ljava/lang/String;)V";
+        let Some(classes) = classes(&[
+            mixin(
+                "ConverterList",
+                target,
+                "public class ConverterList { @Shadow @Final private String prefix; @Inject(method = \"listMatchingResources\", at = @At(\"RETURN\")) private void hook(CallbackInfo ci) { if (prefix.isEmpty()) return; } }",
+            ),
+            mixin(
+                "ConverterMade",
+                target,
+                "public class ConverterMade { @Shadow @Mutable private String prefix; @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void hook(CallbackInfo ci) { prefix = \"other\"; } }",
+            ),
+            mixin(
+                "ConverterPrefix",
+                target,
+                "public interface ConverterPrefix { @Accessor(\"prefix\") String getDirectoryName(); }",
+            ),
+        ]) else {
+            return;
+        };
+        let both = host(
+            &classes,
+            &[
+                ("demo/ConverterList", owner),
+                ("demo/ConverterPrefix", owner),
+            ],
+        );
+        assert!(both.game_method_exact(owner, "<init>", ctor));
+        // The class-level question is too wide for this pack: it says no.
+        assert!(!both.game_class_exact(owner));
+        let changed = host(&classes, &[("demo/ConverterMade", owner)]);
+        assert!(!changed.game_method_exact(owner, "<init>", ctor));
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.game_method_exact(owner, "<init>", ctor));
+    }
+
     #[test]
     fn a_setter_handler_counts_the_setter_and_the_builder() {
         let Some(classes) = classes(&[]) else {
@@ -7818,6 +8010,84 @@ mod tests {
         let mut host = StdHost::new();
         host.install_game_mixins(GameMixins::Pending);
         assert!(!host.select_property_mapper_exact() && !host.select_property_type_exact());
+    }
+
+    /// Collective's accessor on `ConditionalItemModelProperties`, and code in `bootstrap`, leave
+    /// its mapper answered. Code in the initializer or in the map's `put`, a setter, a Mixin whose
+    /// plugin may edit the class and an incomplete selection do not.
+    #[test]
+    fn conditional_properties_follow_the_mixins_that_edit_them() {
+        const PROPERTIES: &str = "net/minecraft/client/renderer/item/properties/conditional/ConditionalItemModelProperties";
+        const MAPPER: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper";
+        let hook = |name: &str, target: &str, kind: &str, method: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            (
+                "net/minecraft/util/ExtraCodecs.java".into(),
+                "package net.minecraft.util; public class ExtraCodecs { public static class LateBoundIdMapper {} }".into(),
+            ),
+            mixin(
+                "Getter",
+                &PROPERTIES.replace('/', "."),
+                "public interface Getter { @Accessor(\"ID_MAPPER\") static net.minecraft.util.ExtraCodecs.LateBoundIdMapper demo$get() { throw new AssertionError(); } }",
+            ),
+            mixin(
+                "Setter",
+                &PROPERTIES.replace('/', "."),
+                "public interface Setter { @Mutable @Accessor(\"ID_MAPPER\") static void demo$set(net.minecraft.util.ExtraCodecs.LateBoundIdMapper mapper) { throw new AssertionError(); } }",
+            ),
+            hook("Boot", PROPERTIES, "static", "bootstrap"),
+            hook("Init", PROPERTIES, "static", "<clinit>"),
+            hook("MapPut", MAPPER, "", "put"),
+        ]) else {
+            return;
+        };
+        for (name, target, exact) in [
+            ("Getter", PROPERTIES, true),
+            ("Boot", PROPERTIES, true),
+            ("Setter", PROPERTIES, false),
+            ("Init", PROPERTIES, false),
+            ("MapPut", MAPPER, false),
+        ] {
+            let mut host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.conditional_property_mapper_exact(), exact, "{name}");
+            // The two classes are asked about apart; the map's own class is shared.
+            assert_eq!(
+                host.select_property_mapper_exact(),
+                target == PROPERTIES,
+                "{name}"
+            );
+            host.enforce_game_mixin_hooks();
+            assert_eq!(host.conditional_property_mapper_exact(), exact, "{name}");
+        }
+
+        let getter: BTreeMap<String, BTreeSet<String>> =
+            [("demo/Getter".to_owned(), [PROPERTIES.to_owned()].into())].into();
+        let exact = |edited: bool, incomplete: bool| {
+            let mut selection = Selection::build(&getter, Vec::new(), &|n| classes.get(n));
+            if edited {
+                selection.replace_mixins(|_, m| {
+                    Some(Arc::new(m.opaque("its plugin may edit the class".into())))
+                });
+            }
+            if incomplete {
+                selection.mark_incomplete(&[PROPERTIES.to_owned()].into());
+            }
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            host.conditional_property_mapper_exact()
+        };
+        assert!(exact(false, false));
+        assert!(!exact(true, false));
+        assert!(!exact(false, true));
+        assert!(StdHost::new().conditional_property_mapper_exact());
     }
 
     /// Block `Properties` factories (`of`, `ofLegacyCopy`, `ofFullCopy`) run `<init>`, and
@@ -8867,6 +9137,10 @@ mod tests {
         let mut v29 = valid.clone();
         v29[..8].copy_from_slice(b"DCGM0029");
         assert!(Selection::from_bytes(&v29).is_none());
+        // v30 did not record the read Mixin on `StructurePlaceSettings`.
+        let mut v30 = valid.clone();
+        v30[..8].copy_from_slice(b"DCGM0030");
+        assert!(Selection::from_bytes(&v30).is_none());
         // Bad magic, truncated prefixes, and trailing garbage all return None cleanly.
         let mut bad_magic = valid.clone();
         bad_magic[0] ^= 0xff;
@@ -8897,7 +9171,7 @@ mod codec {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const MAGIC: &[u8; 8] = b"DCGM0030";
+    const MAGIC: &[u8; 8] = b"DCGM0031";
 
     struct Encoder {
         intern: HashMap<String, u32>,
@@ -9098,6 +9372,7 @@ mod codec {
             self.bool(m.empty_mixin_chain);
             self.bool(m.appends_pose);
             self.bool(m.placement_read_kept);
+            self.bool(m.place_settings_kept);
             self.opt_string(m.super_mixin.as_deref());
             self.bool(m.client_fields.is_some());
             if let Some(fields) = &m.client_fields {
@@ -9548,6 +9823,7 @@ mod codec {
             let empty_mixin_chain = self.bool()?;
             let appends_pose = self.bool()?;
             let placement_read_kept = self.bool()?;
+            let place_settings_kept = self.bool()?;
             let super_mixin = self.opt_string()?;
             let client_fields = if self.bool()? {
                 Some(self.string_set()?)
@@ -9678,6 +9954,7 @@ mod codec {
                 empty_mixin_chain,
                 appends_pose,
                 placement_read_kept,
+                place_settings_kept,
                 super_mixin,
                 client_fields,
                 main_argument_unread,

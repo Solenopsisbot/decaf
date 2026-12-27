@@ -32,8 +32,8 @@ import java.util.Map;
  * and the tag is unknown from then on. {@link #ints} is the one reader.
  *
  * <p>After a counted call has answered a number, the bridge asks for {@link #PUT_INT_LITERAL}
- * instead: the number is kept only if {@link TagLiterals} shows it, and so is a tag that holds one
- * when {@code ints} reads it.
+ * or {@link #PUT_INT_PROVEN} instead: the number is kept only if {@link TagLiterals} shows it, and
+ * so is a tag that holds one when {@code ints} reads it.
  */
 public final class CompoundTags {
     private CompoundTags() {}
@@ -52,10 +52,12 @@ public final class CompoundTags {
     static final int PUT_INT = 10;
     /** {@code putInt} once a counted call has answered a number. No route has this one. */
     static final int PUT_INT_LITERAL = 11;
+    /** The same, while {@code DyeColor.getId} is exact: a dye constant's id is proven too. */
+    static final int PUT_INT_PROVEN = 12;
 
     /**
      * An entry {@code putInt} made: what {@code IntTag.valueOf(value)} holds. {@code literal} is
-     * whether it was kept by {@link #PUT_INT_LITERAL}.
+     * whether it was kept by {@link #PUT_INT_LITERAL} or {@link #PUT_INT_PROVEN}.
      */
     private record OwnInt(int value, boolean literal) {}
 
@@ -139,8 +141,9 @@ public final class CompoundTags {
                 tags.put(args[0], new OwnInt(value, false));
                 return null;
             case PUT_INT_LITERAL:
+            case PUT_INT_PROVEN:
                 if (!(tags instanceof OwnMap) || !(args[1] instanceof Integer constant)
-                        || !TagLiterals.put(args[0], constant)) return args;
+                        || !TagLiterals.put(args[0], constant, op == PUT_INT_PROVEN)) return args;
                 tags.put(args[0], new OwnInt(constant, true));
                 return null;
             default:
@@ -152,10 +155,11 @@ public final class CompoundTags {
      * The entries of {@code tag} as key, {@code Integer}, key, ... when it is a non-empty tag
      * whose contents are known and all {@code int}s under real keys. Null otherwise. With an
      * {@code int} kept after a counted number, the {@code CustomData.of} being answered must be
-     * one {@link TagLiterals} shows to hold exactly these. Changes nothing, and runs with the
-     * bridge's state held, so it only touches JDK classes and that record.
+     * one {@link TagLiterals} shows to hold exactly these; {@code dyeIds} is whether a dye
+     * constant's id counts as shown. Changes nothing, and runs with the bridge's state held, so it
+     * only touches JDK classes and that record.
      */
-    public static Object[] ints(Object tag) throws IllegalAccessException {
+    public static Object[] ints(Object tag, boolean dyeIds) throws IllegalAccessException {
         if (tag == null || !tag.getClass().getName().equals(COMPOUND)) return null;
         Map<Object, Object> tags = tags(tag);
         if (tags == null || tags.isEmpty()) return null;
@@ -170,7 +174,7 @@ public final class CompoundTags {
             contents.put(key, own.value());
             literal |= own.literal();
         }
-        return literal && !TagLiterals.data(contents) ? null : out.toArray();
+        return literal && !TagLiterals.data(contents, dyeIds) ? null : out.toArray();
     }
 
     private static Object contents(Object tag) throws IllegalAccessException {

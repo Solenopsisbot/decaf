@@ -98,6 +98,17 @@ impl State {
         Ok(env.is_same_object(obj, &field)?.then_some(name))
     }
 
+    /// Whether `DyeColor.getId` of a live constant is answered exactly now. In 26.3 its body is
+    /// `aload_0; getfield id; ireturn`, and the constructor's 6..8 is the only store of that final
+    /// field, from the `int` `<clinit>` passes third (`iconst_0` at 8, ...). A selected Mixin that
+    /// may change any of that leaves it counted. `own_tag_ints.rs` asks too, before it takes such
+    /// an id as proven.
+    pub(super) fn dye_ids_open(&mut self) -> bool {
+        self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+            && self.backend.host().game_class_exact(DYE)
+    }
+
     fn direction_array<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -186,6 +197,19 @@ impl State {
                     return Ok(None);
                 };
                 intern_string(env, literal)?
+            }
+            // `DYE_COMPONENTS` is in declaration order, and each constant's id is its place there.
+            (RouteKind::Virtual, DYE, "getId", "()I", 0) if self.dye_ids_open() => {
+                let Some(name) = self.block_enum_name(env, recv, DYE)? else {
+                    return Ok(None);
+                };
+                let Some(id) = (0..)
+                    .zip(StdHost::DYE_COMPONENTS)
+                    .find_map(|(id, (constant, _, _))| (constant == name).then_some(id))
+                else {
+                    return Ok(None);
+                };
+                boxed_int(env, id)?
             }
             (RouteKind::Virtual, VARIANT, "getRecipeGroup", "()Ljava/lang/String;", 0) => {
                 let Some(name) = self.block_enum_name(env, recv, VARIANT)? else {
@@ -349,10 +373,10 @@ mod tests {
             let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
             // A refused enum field remains bound to the JVM object. Test each
             // synthetic selection with a new session, as on a new launch.
-            let cases = if test == "plane_iterators_walk_the_live_directions" {
-                6
-            } else {
-                1
+            let cases = match test {
+                "plane_iterators_walk_the_live_directions" => 6,
+                "dye_ids_are_the_constructor_arguments" => 5,
+                _ => 1,
             };
             for case in 0..cases {
                 let output = Command::new(std::env::current_exe().unwrap())
@@ -463,6 +487,107 @@ mod tests {
                 crate::java_error(env);
             }
             assert!(count() > before);
+            Ok(())
+        });
+    }
+
+    fn dye_id(env: &mut JNIEnv, dye: &JObject) -> Result<i32, String> {
+        env.call_method(dye, "getId", "()I", &[])
+            .and_then(|v| v.i())
+            .map_err(|_| crate::java_error(env))
+    }
+
+    /// Every constant's id on the pinned shims, then the Mixin selections that may change one.
+    #[test]
+    fn dye_ids_are_the_constructor_arguments() {
+        on_pinned_shims("dye_ids_are_the_constructor_arguments", |env| {
+            // javap of 26.3 DyeColor.<clinit>: each constant's third argument.
+            const IDS: [(&str, i32); 16] = [
+                ("WHITE", 0),
+                ("ORANGE", 1),
+                ("MAGENTA", 2),
+                ("LIGHT_BLUE", 3),
+                ("YELLOW", 4),
+                ("LIME", 5),
+                ("PINK", 6),
+                ("GRAY", 7),
+                ("LIGHT_GRAY", 8),
+                ("CYAN", 9),
+                ("PURPLE", 10),
+                ("BLUE", 11),
+                ("BROWN", 12),
+                ("GREEN", 13),
+                ("RED", 14),
+                ("BLACK", 15),
+            ];
+            for (field, id) in IDS {
+                let constant = dye(env, field);
+                for _ in 0..2 {
+                    assert_eq!(dye_id(env, &constant)?, id, "{field}");
+                }
+            }
+            assert_eq!(count(), 0);
+            assert!(with(|s| s.dye_ids_open()));
+
+            let hooked = || {
+                let rows = [("demo/DyeEdit".to_owned(), [DYE.to_owned()].into())].into();
+                GameMixins::Selected(Selection::build(&rows, vec![], &|_| None).into())
+            };
+            let clean = LaunchMixinDecisions::default;
+            let edit = LaunchMixinDecisions::parse(&[format!("demo/DyeEdit\t1\t{DYE}")])?;
+            let index: usize = std::env::var("DECAF_BLOCK_ENUM_CHILD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let (case, decisions, selection, exact) = [
+                ("pending", clean(), GameMixins::Pending, false),
+                ("dye unknown", clean(), incomplete(DYE), false),
+                ("dye mixed", edit, hooked(), false),
+                ("other class unknown", clean(), incomplete(ARMOR), true),
+                (
+                    "none",
+                    clean(),
+                    GameMixins::Selected(Default::default()),
+                    true,
+                ),
+            ]
+            .into_iter()
+            .nth(index)
+            .unwrap();
+            with(|s| {
+                let host = s.backend.host();
+                host.set_launch_mixin_decisions(decisions);
+                host.install_game_mixins(selection);
+            });
+            assert_eq!(with(|s| s.dye_ids_open()), exact, "{case}");
+            // WHITE's id is also what a counted call makes up, so it must refuse as well.
+            for (field, id) in [("WHITE", 0), ("BROWN", 12)] {
+                let constant = dye(env, field);
+                let before = count();
+                let answer = dye_id(env, &constant);
+                if exact {
+                    assert_eq!(answer?, id, "{case}");
+                    assert_eq!(count(), before, "{case}");
+                } else {
+                    let error = answer.unwrap_err();
+                    assert!(error.contains("DyeColor#getId()"), "{case}: {error}");
+                    assert_eq!(count(), before + 1, "{case}");
+                }
+            }
+
+            // A constant's other numbers stay counted.
+            for (field, getter) in [
+                ("RED", "getTextColor"),
+                ("LIME", "getFireworkColor"),
+                ("CYAN", "getTextureDiffuseColor"),
+            ] {
+                let constant = dye(env, field);
+                let before = count();
+                if env.call_method(&constant, getter, "()I", &[]).is_err() {
+                    crate::java_error(env);
+                }
+                assert!(count() > before, "{getter}");
+            }
             Ok(())
         });
     }

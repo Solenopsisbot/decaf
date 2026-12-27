@@ -42,6 +42,7 @@ mod lanes;
 pub(crate) mod mining_speed;
 mod own_tag_ints;
 pub mod owner_shutdown;
+mod place_settings;
 pub(crate) mod placement;
 mod player_identity;
 mod poi_types;
@@ -4484,8 +4485,8 @@ impl State {
                 "stale cross-session host carrier {cls}"
             )));
         }
-        // json(String) is the only audited producer. A raw constructor
-        // receiver cannot be linked as an ordinary JarObject instead.
+        // `construct_converter` binds the receiver of an audited constructor
+        // before this point. No other receiver can be linked as a JarObject.
         if cls == FILE_TO_ID && allow_unlinked_exact_shim {
             return Err(Fail::Refuse("direct FileToIdConverter construction".into()));
         }
@@ -4892,7 +4893,7 @@ impl State {
         if exact == FILE_TO_ID
             && (!self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts)
-                || !file_to_id::json_parts(handle))
+                || !file_to_id::record_parts(handle))
         {
             return None;
         }
@@ -7666,6 +7667,9 @@ impl State {
             {
                 return Err(Fail::Refuse("invalid file converter invocation".into()));
             }
+            if file_to_id::constructor(route.kind, &route.member) {
+                return self.construct_converter(env, &route, recv, args);
+            }
         }
         if route.member.owner == BLOCK_ITEM_ID {
             let n = args
@@ -8141,6 +8145,10 @@ impl State {
         self.backend.host().clear_tool_material();
         self.backend.account_registration_effects(&route);
         let answer = answer?;
+        // Counted above, and still counted: only what the call returns is known.
+        if self.place_settings_returns_receiver(&route, receiver.as_ref(), &args, &answer) {
+            return Ok(Produced::GlobalObject(env.new_local_ref(recv)?));
+        }
         if block_entities::constructor(&route)
             && let Some(product) = &receiver
             && let Some(array) = boxed
@@ -8841,7 +8849,9 @@ impl Backend {
         // refuses it before it dispatches (`invoke_host_instance`, `HostContext::call`), so
         // nothing runs and nothing more is counted. The refusal names the producing call.
         if let Some(call) = receiver.and_then(placeholder_call) {
-            return Err(Fail::Placeholder(call));
+            let fail = Fail::Placeholder(call);
+            self.note_refused_registry_call(route, receiver, args, &fail);
+            return Err(fail);
         }
         if receiver
             .into_iter()
@@ -9147,6 +9157,8 @@ impl Backend {
                 && r.owner == "net/minecraft/world/phys/Vec3"
                 && r.descriptor == "D"
                 && matches!(r.name.as_str(), "x" | "y" | "z"))
+            // The settings' setters are counted, so a neutral `false` here would deny them.
+            || place_settings::flag(r)
             || matches!(r.owner.as_str(), STYLE | TEXT_COLOR))
         .then_some(counted_before);
         let proven = self.game_effects.permits(r);
@@ -9176,7 +9188,7 @@ impl Backend {
         // w1220 P5: Fabric's entry-added listeners for what this call registered.
         self.account_registration_effects(route);
         // w1220 P5 review: Mixin handlers the answer skipped.
-        self.note_game_mixin_hooked_answer(route, &result, counted_before);
+        self.note_game_mixin_hooked_answer(route, receiver, args, &result, counted_before);
         // Review round 7 (F5, non-blocking 6): a call the host answered directly (not
         // through the model session, whose runtime notes its own counted calls) that counted
         // something sets the io epoch, as every counted call does unless it is file-inert.
@@ -12087,6 +12099,13 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "pinned only for static final field BlockPos.STREAM_CODEC (verified via is_strongly_reachable_handle)",
         ),
         why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/core/component/TypedDataComponent$1",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned only for static final field TypedDataComponent.STREAM_CODEC (verified via is_strongly_reachable_handle)",
+        ),
+        why: "anonymous StreamCodec in the Fabric shims.jar and the 26.3 client (javap); super=Object, no fields, 0 non-shim defaults",
     },
     ExactShimEntry {
         class: "net/minecraft/network/codec/StreamCodec$1",
@@ -15192,6 +15211,7 @@ mod lock_tests {
             "net/minecraft/world/item/ItemStack$2",
             "net/minecraft/core/UUIDUtil$1",
             "net/minecraft/core/BlockPos$1",
+            "net/minecraft/core/component/TypedDataComponent$1",
             "net/minecraft/network/protocol/common/custom/CustomPacketPayload$1",
             "net/minecraft/resources/ResourceKey",
             "net/neoforged/neoforge/attachment/AttachmentType",

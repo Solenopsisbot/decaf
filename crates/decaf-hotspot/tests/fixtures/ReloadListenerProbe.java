@@ -78,7 +78,7 @@ public final class ReloadListenerProbe {
 
         Plain one = new Plain(id("one"));
         out.append("field=").append(thrown(() -> data.registerReloadListener(one))).append('\n');
-        out.append("default=").append(one.getFabricDependencies() == Collections.emptyList()).append('\n');
+        out.append("default=").append(one.getFabricDependencies() == Collections.<Identifier>emptyList()).append('\n');
         out.append("duplicate=").append(thrown(() -> data.registerReloadListener(new Plain(id("one"))))).append('\n');
         out.append("client=").append(thrown(() -> client.registerReloadListener(new Plain(id("one"))))).append('\n');
         one.id = id("two");

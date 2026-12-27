@@ -125,6 +125,16 @@ public final class CustomData {
 } // CustomData
 "#;
 
+/// Answers in Java, so the probe's dyes add no counted call of their own.
+const DYE: &str = r#"package net.minecraft.world.item;
+
+public enum DyeColor {
+    WHITE, ORANGE, MAGENTA, LIGHT_BLUE, YELLOW, LIME, PINK, GRAY,
+    LIGHT_GRAY, CYAN, PURPLE, BLUE, BROWN, GREEN, RED, BLACK;
+    public int getId() { return ordinal(); }
+} // DyeColor
+"#;
+
 const NUMBERS: &str = r#"package demo;
 
 import decaf.rt.Bridge;
@@ -411,6 +421,11 @@ fn a_mods_own_compound_tag_runs_on_its_own_map() {
         "net/minecraft/world/item/component/CustomData.java",
         DATA,
     ));
+    sources.push(write_java(
+        &src,
+        "net/minecraft/world/item/DyeColor.java",
+        DYE,
+    ));
     sources.push(write_java(&src, "demo/Numbers.java", NUMBERS));
     sources.push(write_java(&src, "demo/Probe.java", PROBE));
     sources.push(write_java(&src, "decaf/rt/TagLiteralsProbe.java", LITERALS));
@@ -569,6 +584,16 @@ fn a_mods_own_compound_tag_runs_on_its_own_map() {
             "stored",
             "given",
             "unrecorded",
+            // Proven, but these facts are not the pinned surface, so no dye's id is exact.
+            // `gamemodel_carriers` keeps them on the pinned one.
+            "brown",
+            "named_dye",
+            "any_dye",
+            "chosen_dye",
+            "two_steps",
+            "replaced",
+            "ordinal",
+            "shifted",
         ] {
             let before = counted();
             literals(env, method);

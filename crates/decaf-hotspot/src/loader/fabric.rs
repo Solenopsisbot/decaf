@@ -1892,6 +1892,7 @@ fn resolve(
     // (below), where the ladder records it again under slot `open`.
     if config.epoch_ladder {
         horizon_native_java::epoch_ladder::enable("bootstrap");
+        host.record_registry_attempts("bootstrap");
         // The server's ladder stays as it is. A client's also lists every cause.
         if client {
             horizon_native_java::epoch_ladder::enable_causes("bootstrap callbacks");
@@ -1919,6 +1920,7 @@ fn resolve(
     // is theirs, not the pass's: the ladder records it under slot `checks`.
     if config.epoch_ladder {
         horizon_native_java::epoch_ladder::slot("checks");
+        host.registry_attempts_slot("checks");
     }
     let mut entries = Vec::new();
     let mut entry_failures = BTreeMap::new();

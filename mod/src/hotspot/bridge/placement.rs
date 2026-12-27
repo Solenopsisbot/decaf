@@ -1,4 +1,5 @@
-//! What a mod block reads while [`crate::hotspot::embed::placement`] runs its `getStateForPlacement`.
+//! What a mod block reads while [`crate::hotspot::embed::placement`] runs its `getStateForPlacement` or
+//! `updateShape`.
 //!
 //! The context is the interpreter's own `BlockPlaceContext` snapshot, so the host answers most of
 //! its accessors. This module adds what the host has no answer for, for the one running placement
@@ -10,6 +11,13 @@
 //! * `Level.getBlockState(pos)` goes to the host's own answer for a clicked block, with the state
 //!   the caller read from the live world. A position the caller did not give is left to the
 //!   host, which counts it. So a missing neighbour costs a count only when the mod reads it.
+//!
+//! # `updateShape`
+//!
+//! It gets no context, so only the positions and `Level.getBlockState` apply, by the same rules.
+//! The level is both its `LevelReader` and its `ScheduledTickAccess`, as in the game, and any other
+//! call on it is counted and refused here, whatever the host could answer: that covers every block
+//! write and scheduled tick. Its random argument is [`random_argument`].
 //!
 //! # Mixins
 //!
@@ -40,6 +48,9 @@ const VEC3: &str = "net/minecraft/world/phys/Vec3";
 const DIRECTION_VALUE: &str = "enum/net/minecraft/core/Direction/";
 const LEVEL: &str = "game/level/";
 const GET_STATE: &str = "getBlockState";
+/// The member [`random_argument`] names, and so the text every refusal of its use holds.
+pub(crate) const RANDOM_ARGUMENT: &str =
+    "net/minecraft/world/level/block/state/BlockBehaviour#updateShape(random)";
 /// The classes whose `getBlockState(BlockPos)` a server level's read runs.
 const STATE_READ: [&str; 3] = [
     "net/minecraft/server/level/ServerLevel",
@@ -108,17 +119,34 @@ pub(crate) struct Proofs {
     pub(crate) carpet_idle: bool,
 }
 
-/// The running placement.
+/// The running placement or shape update.
 pub(super) struct Open {
-    context: Value,
+    /// `None` for a shape update.
+    click: Option<Click>,
     /// `game/level/<dimension>`.
     level: String,
-    pos: Value,
-    click: Value,
-    click_location: [f64; 3],
     states: BTreeMap<[i32; 3], ClickedState>,
     facade: Arc<EventFacade>,
     proofs: Proofs,
+}
+
+/// What only a placement has.
+struct Click {
+    context: Value,
+    pos: Value,
+    location: Value,
+    coordinates: [f64; 3],
+}
+
+/// The arguments of one `updateShape` that the host has values for. The random is
+/// [`random_argument`].
+#[derive(Clone, Debug)]
+pub(crate) struct ShapeArgs {
+    pub(crate) level: Value,
+    pub(crate) pos: Value,
+    pub(crate) neighbour_pos: Value,
+    pub(crate) state: Value,
+    pub(crate) neighbour: Value,
 }
 
 /// A state the mod answered, read exactly.
@@ -142,6 +170,32 @@ enum Ask {
     /// A position plus one step: this one, or the argument's.
     Step([i32; 3], Option<[i32; 3]>),
     BlockState,
+    /// Anything else on the level during a shape update: never answered.
+    Forbidden,
+}
+
+/// What stands for `updateShape`'s `RandomSource`. The game passes the level's live stream, which
+/// nobody lent to this call, so there is no exact object to pass. `null` or a source of Decaf's
+/// own would be an answer the mod could act on. This is the bridge's placeholder instead: it can be
+/// forwarded unread, and Java gets a refusal for every use the placeholder guards know
+/// (docs/hotspot/bridge.md, "Placeholders"). No counted call made it, so whoever hands it out must
+/// count such a refusal itself, by [`RANDOM_ARGUMENT`] in its text.
+pub(crate) fn random_argument() -> Value {
+    let (owner, member) = RANDOM_ARGUMENT
+        .split_once('#')
+        .expect("the constant names a member");
+    Value::Host(HostRef::new(
+        HostKind::UnknownValue,
+        serde_json::json!([owner, member, ""]).to_string(),
+    ))
+}
+
+/// The step of a horizontal `direction` value, `None` for every other value.
+pub(crate) fn horizontal_step(direction: &Value) -> Option<[i32; 3]> {
+    let Value::Ref(Some(name)) = direction else {
+        return None;
+    };
+    step(name.strip_prefix(DIRECTION_VALUE)?).filter(|by| by[1] == 0)
 }
 
 /// A position or vector of this placement's own: its identity is its origin, so an equal one made
@@ -190,7 +244,7 @@ fn step(direction: &str) -> Option<[i32; 3]> {
 }
 
 /// Java's `int` sums.
-fn moved(from: [i32; 3], by: [i32; 3]) -> [i32; 3] {
+pub(crate) fn moved(from: [i32; 3], by: [i32; 3]) -> [i32; 3] {
     std::array::from_fn(|axis| from[axis].wrapping_add(by[axis]))
 }
 
@@ -209,8 +263,20 @@ impl Open {
         let Value::Host(handle) = receiver else {
             return None;
         };
+        let click = self.click.as_ref();
+        let of_level = handle.kind() == HostKind::GameLevel && handle.key() == self.level;
+        let state_read = route.kind == RouteKind::Virtual
+            && call
+                == (
+                    GET_STATE,
+                    "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+                );
+        if of_level && click.is_none() && !state_read {
+            return Some(Ask::Forbidden);
+        }
+        let located = click.is_some_and(|click| same(receiver, &click.location));
         if route.kind == RouteKind::InstanceField {
-            return (same(receiver, &self.click) && r.owner == VEC3 && call.1 == "D")
+            return (located && r.owner == VEC3 && call.1 == "D")
                 .then(|| axis(call.0))
                 .flatten()
                 .map(Ask::Coordinate);
@@ -219,8 +285,10 @@ impl Open {
             return None;
         }
         // The context is one key per placement, and never reused.
-        if matches!(&self.context, Value::Host(c) if c.kind() == handle.kind() && c.key() == handle.key())
-        {
+        if click.is_some_and(|click| {
+            matches!(&click.context, Value::Host(c)
+                if c.kind() == handle.kind() && c.key() == handle.key())
+        }) {
             return Some(match call {
                 ("getClickedPos", "()Lnet/minecraft/core/BlockPos;") => Ask::ClickedPos,
                 ("getClickLocation", "()Lnet/minecraft/world/phys/Vec3;") => Ask::ClickLocation,
@@ -234,19 +302,14 @@ impl Open {
                 _ => Ask::Snapshot,
             });
         }
-        if same(receiver, &self.click) {
+        if located {
             return (r.owner == VEC3 && call.1 == "()D")
                 .then(|| axis(call.0))
                 .flatten()
                 .map(Ask::Coordinate);
         }
-        if handle.kind() == HostKind::GameLevel && handle.key() == self.level {
-            return (call
-                == (
-                    "getBlockState",
-                    "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
-                ))
-            .then_some(Ask::BlockState);
+        if of_level {
+            return state_read.then_some(Ask::BlockState);
         }
         // Only this placement makes such a position: no listener runs beside it.
         if handle.is_event_allocation()
@@ -325,6 +388,67 @@ impl State {
         facade: Arc<EventFacade>,
         proofs: Proofs,
     ) -> Result<Value, String> {
+        let (level, name) = self.placement_level(data.level.clone())?;
+        if !data.click_location.iter().all(|x| x.is_finite()) {
+            return Err("the click location is not finite".into());
+        }
+        let ([x, y, z], pos) = (data.click_location, data.clicked_pos);
+        data.level = level;
+        let context = self.backend.host().new_block_place_context(data);
+        self.placement = Some(Open {
+            click: Some(Click {
+                context: context.clone(),
+                pos: own(pos_key(pos)),
+                location: own(format!("client/vec3/{x},{y},{z}")),
+                coordinates: [x, y, z],
+            }),
+            level: name,
+            states,
+            facade,
+            proofs,
+        });
+        Ok(context)
+    }
+
+    /// Start a shape update and answer its arguments. [`Self::close_placement`] ends it. `state`
+    /// and `neighbour` are the event's own, and stay apart from `states`, the live world.
+    #[allow(clippy::too_many_arguments, reason = "one per value the game passes")]
+    pub(crate) fn open_shape(
+        &mut self,
+        level: Value,
+        pos: [i32; 3],
+        neighbour_pos: [i32; 3],
+        state: &ClickedState,
+        neighbour: &ClickedState,
+        states: BTreeMap<[i32; 3], ClickedState>,
+        facade: Arc<EventFacade>,
+        proofs: Proofs,
+    ) -> Result<ShapeArgs, String> {
+        let (level, name) = self.placement_level(level)?;
+        let host = self.backend.host();
+        let mut known = |which: &str, state: &ClickedState| {
+            host.live_block_state(&state.block, &state.properties)
+                .ok_or_else(|| format!("the {which} state is no known state of {}", state.block))
+        };
+        let args = ShapeArgs {
+            level,
+            pos: own(pos_key(pos)),
+            neighbour_pos: own(pos_key(neighbour_pos)),
+            state: known("block's", state)?,
+            neighbour: known("neighbour's", neighbour)?,
+        };
+        self.placement = Some(Open {
+            click: None,
+            level: name,
+            states,
+            facade,
+            proofs,
+        });
+        Ok(args)
+    }
+
+    /// The server level `level` with its key, when a placement or shape update may start on it now.
+    fn placement_level(&mut self, level: Value) -> Result<(Value, String), String> {
         if self.placement.is_some() {
             return Err("another placement is running".into());
         }
@@ -332,7 +456,7 @@ impl State {
         if host.holds_clicked_state() {
             return Err("a listener firing is running".into());
         }
-        let level = host.scope_server_level(data.level.clone());
+        let level = host.scope_server_level(level);
         if self.server_stopped || host.server_views_stopped() || host.closed_level(&level) {
             return Err("the server or its level is closed".into());
         }
@@ -342,32 +466,18 @@ impl State {
             }
             _ => return Err("the placement names no server level".into()),
         };
-        if !data.click_location.iter().all(|x| x.is_finite()) {
-            return Err("the click location is not finite".into());
-        }
-        let ([x, y, z], pos) = (data.click_location, data.clicked_pos);
-        data.level = level;
-        let context = host.new_block_place_context(data);
-        self.placement = Some(Open {
-            context: context.clone(),
-            level: name,
-            pos: own(pos_key(pos)),
-            click: own(format!("client/vec3/{x},{y},{z}")),
-            click_location: [x, y, z],
-            states,
-            facade,
-            proofs,
-        });
-        Ok(context)
+        Ok((level, name))
     }
 
-    /// End the placement. The host counts every later call on its context.
+    /// End the placement or shape update. The host counts every later call on its context.
     pub(crate) fn close_placement(&mut self) {
         if let Some(open) = self.placement.take() {
             let host = self.backend.host();
             // Still set only when a panic left `block_state_at`.
             host.set_game_event_firing(None);
-            host.release_block_place_context(&open.context);
+            if let Some(click) = &open.click {
+                host.release_block_place_context(&click.context);
+            }
         }
     }
 
@@ -450,6 +560,7 @@ impl State {
             Ask::BlockState => self.placement_keeps(&STATE_READ, Some(GET_STATE)),
             // Its own gate is below.
             Ask::Coordinate(_) => true,
+            Ask::Forbidden => false,
         };
         if !kept {
             self.backend.host_calls += 1;
@@ -463,11 +574,21 @@ impl State {
             return Ok(None);
         };
         let value = match ask {
-            Ask::Look | Ask::Snapshot => return Ok(None),
-            Ask::ClickedPos => open.pos.clone(),
-            Ask::ClickLocation => open.click.clone(),
+            Ask::Look | Ask::Snapshot | Ask::Forbidden => return Ok(None),
+            Ask::ClickedPos | Ask::ClickLocation => {
+                let Some(click) = &open.click else {
+                    return Ok(None);
+                };
+                match ask {
+                    Ask::ClickedPos => click.pos.clone(),
+                    _ => click.location.clone(),
+                }
+            }
             Ask::Coordinate(axis) => {
-                let coordinate = open.click_location[axis];
+                let Some(click) = &open.click else {
+                    return Ok(None);
+                };
+                let coordinate = click.coordinates[axis];
                 if self.vec3.closed() || !self.backend.model_context().vec3_coordinates_open() {
                     return Ok(None);
                 }

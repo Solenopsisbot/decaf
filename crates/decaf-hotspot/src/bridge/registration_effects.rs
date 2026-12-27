@@ -133,19 +133,55 @@ impl Backend {
     /// epoch, with the member as its cause (horizon-native-java `game_mixin_hooks.rs`). A
     /// refused call ran nothing; a call that counted is the counted rule's, whose proofs veto
     /// on the same Mixin changes (`game_file_effects`, `Host::declaration_omissions_only`).
+    ///
+    /// The two calls that need no such note, a counted and a refused one, name their operands to
+    /// the opt-in registry record here (horizon-native-java `registry_attempts.rs`), so an
+    /// answered call pays nothing for it.
     pub(super) fn note_game_mixin_hooked_answer(
         &mut self,
         route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
         result: &Result<Value, Fail>,
         counted_before: usize,
     ) {
-        if result.is_ok()
-            && !field_read(route)
-            && self.host().unknown_host_call_count() == counted_before
-            && let Some(session) = self.session.as_mut()
-        {
+        if field_read(route) {
+            return;
+        }
+        if self.host().unknown_host_call_count() != counted_before {
+            self.host().note_counted_registry_operands(
+                &route.member,
+                receiver,
+                args,
+                counted_before,
+            );
+            return;
+        }
+        if let Err(fail) = result {
+            self.note_refused_registry_call(route, receiver, args, fail);
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
             session.enter().note_game_mixin_hooked_answer(&route.member);
         }
+    }
+
+    /// Tell the opt-in registry record of a call that failed with nothing counted.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_refused_registry_call(
+        &mut self,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
+        fail: &Fail,
+    ) {
+        let threw = matches!(
+            fail,
+            Fail::Throw { .. } | Fail::NullRegistry | Fail::NullRegistryTest
+        );
+        self.host()
+            .note_refused_registry_call(&route.member, receiver, args, threw);
     }
 
     /// w1220 P5 re-check (R-P1-2): the hooked-answer rule at route entry, before any answer
@@ -895,6 +931,164 @@ mod tests {
             Some("net/minecraft/world/phys/Vec2#ONE"),
             "a static read"
         );
+    }
+
+    /// Dispatches the recorded registry members, each counted by the host, then a lookup on a
+    /// placeholder registry, which counts nothing. Answers what the bridge answered, the counts,
+    /// the epoch's cause and the record.
+    fn registry_calls(
+        record: bool,
+    ) -> (
+        Vec<String>,
+        Vec<(String, usize)>,
+        Option<String>,
+        Option<Box<horizon_native_java::registry_attempts::RegistryAttempts>>,
+    ) {
+        use horizon_native_java::Host;
+        const REGISTRY: &str = "net/minecraft/core/Registry";
+        const CREATE: &str = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;";
+        let spec = |kind, name: &str, descriptor: &str| RouteSpec {
+            kind,
+            member: member(REGISTRY, name, descriptor),
+        };
+        let mut state = State::new(
+            StdHost::new().with_real_fabric_selection(),
+            Facts::default(),
+        )
+        .with_routes([
+            spec(
+                RouteKind::Virtual,
+                "addAlias",
+                "(Lnet/minecraft/resources/Identifier;Lnet/minecraft/resources/Identifier;)V",
+            ),
+            spec(
+                RouteKind::Virtual,
+                "getOptional",
+                "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+            ),
+            spec(
+                RouteKind::Virtual,
+                "get",
+                "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;",
+            ),
+            spec(
+                RouteKind::Static,
+                "register",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;",
+            ),
+            spec(
+                RouteKind::Static,
+                "registerForHolder",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+            ),
+        ])
+        .unwrap();
+        state.ensure_models_bound().unwrap();
+        let host = state.host();
+        let registry = host
+            .get_static(&member(
+                "net/minecraft/core/registries/BuiltInRegistries",
+                "ITEM",
+                "Lnet/minecraft/core/DefaultedRegistry;",
+            ))
+            .unwrap();
+        let items = host
+            .get_static(&member(
+                "net/minecraft/core/registries/Registries",
+                "ITEM",
+                "Lnet/minecraft/resources/ResourceKey;",
+            ))
+            .unwrap();
+        let id = |text: &str| Value::Host(HostRef::new(HostKind::Identifier, text));
+        let key = host
+            .invoke(
+                &member("net/minecraft/resources/ResourceKey", "create", CREATE),
+                &[items, id("demo:absent")],
+            )
+            .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 0);
+        if record {
+            host.record_registry_attempts("7");
+        }
+        let placeholder =
+            crate::bridge::placeholder_value(&member("demo/A", "registry", "()Ldemo/B;"));
+        let null = Value::Ref(None);
+        let calls = [
+            (0, Some(&registry), vec![id("demo:old"), id("demo:new")]),
+            (1, Some(&registry), vec![id("demo:absent")]),
+            (2, Some(&registry), vec![key.clone()]),
+            // The game throws for a null value, so the host counts both.
+            (3, None, vec![registry.clone(), key.clone(), null.clone()]),
+            (4, None, vec![registry.clone(), id("demo:held"), null]),
+            (2, Some(&placeholder), vec![key]),
+        ];
+        let answers = calls
+            .into_iter()
+            .map(|(at, receiver, args)| {
+                let route = Arc::clone(state.route(at).unwrap());
+                let answer = state.backend.dispatch(&route, receiver, &args, &[]);
+                format!("{answer:?}")
+            })
+            .collect();
+        let counts = state.host().unknown_host_calls();
+        let attempts = state.host().take_registry_attempts();
+        (answers, counts, epoch_cause(&mut state), attempts)
+    }
+
+    /// The registry record names what each counted or refused call was about, and changes no
+    /// answer, count or mark. Revert: without the operands noted after a dispatch every counted
+    /// row is unnamed.
+    #[test]
+    fn the_registry_record_names_each_counted_call_and_changes_nothing() {
+        use horizon_native_java::registry_attempts::{Operand, Status};
+        let (plain, plain_counts, plain_cause, none) = registry_calls(false);
+        let (answers, counts, cause, attempts) = registry_calls(true);
+        assert!(none.is_none());
+        assert_eq!(answers, plain);
+        assert_eq!(counts, plain_counts);
+        assert_eq!(cause, plain_cause);
+        let attempts = attempts.unwrap();
+        assert_eq!((attempts.counted, attempts.refused), (5, 1), "{attempts:?}");
+        for (member, times) in &counts {
+            // The placeholder receiver below is refused under the same get signature,
+            // without a host count. Check it separately from the counted dispatch.
+            let rows = attempts
+                .rows
+                .iter()
+                .filter(|row| row.status == Status::Counted && row.member == *member);
+            assert_eq!(rows.count(), *times, "{member}");
+        }
+        let item = Operand::Registry("minecraft:item".into());
+        let id = |text: &str| Operand::Id(text.into());
+        let key = Operand::Key {
+            registry: Some("minecraft:item".into()),
+            id: Some("demo:absent".into()),
+        };
+        let wanted = [
+            (&item, vec![id("demo:old"), id("demo:new")]),
+            (&item, vec![id("demo:absent")]),
+            (&item, vec![key.clone()]),
+            (&item, vec![key.clone()]),
+            (&item, vec![id("demo:held")]),
+            (
+                &Operand::Placeholder("demo/A#registry()Ldemo/B;".into()),
+                vec![key],
+            ),
+        ];
+        assert_eq!(attempts.rows.len(), wanted.len());
+        for (index, (row, (registry, ids))) in attempts.rows.iter().zip(wanted).enumerate() {
+            let operands = row.operands.as_ref().unwrap_or_else(|| panic!("{row:?}"));
+            assert_eq!((&operands.registry, &operands.ids), (registry, &ids));
+            assert_eq!((row.seq, row.slot.as_str()), (index as u64, "7"));
+            let refused = index == 5;
+            let status = if refused {
+                Status::Refused
+            } else {
+                Status::Counted
+            };
+            assert_eq!(row.status, status, "{row:?}");
+            assert_eq!(row.host_total, if refused { 5 } else { index + 1 });
+        }
     }
 
     /// Stage 1.2's revert proof: on a real-Fabric launch the omission-only registration of an

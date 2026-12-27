@@ -98,6 +98,17 @@ impl State {
         Ok(env.is_same_object(obj, &field)?.then_some(name))
     }
 
+    /// Whether `DyeColor.getId` of a live constant is answered exactly now. In 26.3 its body is
+    /// `aload_0; getfield id; ireturn`, and the constructor's 6..8 is the only store of that final
+    /// field, from the `int` `<clinit>` passes third (`iconst_0` at 8, ...). A selected Mixin that
+    /// may change any of that leaves it counted. `own_tag_ints.rs` asks too, before it takes such
+    /// an id as proven.
+    pub(super) fn dye_ids_open(&mut self) -> bool {
+        self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+            && self.backend.host().game_class_exact(DYE)
+    }
+
     fn direction_array<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -186,6 +197,19 @@ impl State {
                     return Ok(None);
                 };
                 intern_string(env, literal)?
+            }
+            // `DYE_COMPONENTS` is in declaration order, and each constant's id is its place there.
+            (RouteKind::Virtual, DYE, "getId", "()I", 0) if self.dye_ids_open() => {
+                let Some(name) = self.block_enum_name(env, recv, DYE)? else {
+                    return Ok(None);
+                };
+                let Some(id) = (0..)
+                    .zip(StdHost::DYE_COMPONENTS)
+                    .find_map(|(id, (constant, _, _))| (constant == name).then_some(id))
+                else {
+                    return Ok(None);
+                };
+                boxed_int(env, id)?
             }
             (RouteKind::Virtual, VARIANT, "getRecipeGroup", "()Ljava/lang/String;", 0) => {
                 let Some(name) = self.block_enum_name(env, recv, VARIANT)? else {

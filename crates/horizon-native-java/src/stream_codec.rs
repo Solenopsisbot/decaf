@@ -1812,6 +1812,7 @@ const STREAM_CODEC_CLASSES: &[&str] = &[
     "net/minecraft/world/item/ItemStack$2",
     "net/minecraft/core/UUIDUtil$1",
     "net/minecraft/core/BlockPos$1",
+    "net/minecraft/core/component/TypedDataComponent$1",
 ];
 
 fn owns(class: &str) -> bool {

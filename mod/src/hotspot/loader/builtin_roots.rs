@@ -46,8 +46,10 @@
 //! entry names, read from that verified file, make the same kind of names zip. `Plan::open` keeps
 //! the root only on the pinned Fabric surface. Without that input the root stays counted.
 //! In that zip the 21 `data/minecraft/worldgen/structure_set/*.json` entries hold their real bytes
-//! (`ClientVersion::data`), and `JarRoots` lets `Files.readString` alone read them: Moog's
-//! Structure Lib reads every container's structure sets so. A read of any other entry is counted.
+//! (`ClientVersion::data`), and `JarRoots` lets `Files.readString` and `Files.newInputStream` alone
+//! read them: Moog's Structure Lib and Cristel Lib read the game's structure sets so. They are
+//! deflated, as in the real jar, so zipfs opens the same kind of stream over them. A read of any
+//! other entry is counted.
 //!
 //! **Where a jar lies.** The presented install places a mod jar (`/horizon/game/mods/<file>`) and a
 //! nested copy (`/horizon/game/.fabric/processedMods/<name>`); it does not place the loader jar or
@@ -18788,7 +18790,7 @@ fn entries(text: &str) -> impl Iterator<Item = &str> {
 
 /// A zip at `file` holding exactly the entries `names`, in that order: a directory entry (name
 /// ending in `/`) as a directory, every other as a stored file. Each is empty, which `JarRoots`
-/// takes as unknown bytes, but for those in `data`, which hold the bytes given there.
+/// takes as unknown bytes, but for those in `data`, which hold the bytes given there, deflated.
 fn write_names_zip<'a>(
     file: &Path,
     names: impl Iterator<Item = &'a str>,
@@ -18800,13 +18802,19 @@ fn write_names_zip<'a>(
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut filled = 0;
     for name in names {
+        let known = data.iter().find(|(entry, _)| entry == name);
         if name.ends_with('/') {
             zip.add_directory(name, options)
+        } else if known.is_some() {
+            zip.start_file(
+                name,
+                options.compression_method(zip::CompressionMethod::Deflated),
+            )
         } else {
             zip.start_file(name, options)
         }
         .map_err(|e| format!("{}: {name}: {e}", file.display()))?;
-        if let Some((_, bytes)) = data.iter().find(|(entry, _)| entry == name) {
+        if let Some((_, bytes)) = known {
             std::io::Write::write_all(&mut zip, bytes)
                 .map_err(|e| format!("{}: {name}: {e}", file.display()))?;
             filled += 1;

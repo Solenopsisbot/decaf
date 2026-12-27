@@ -842,6 +842,69 @@ fn neoforge_and_fabric_anonymous_stream_codec_numbers_match_loader_layout() {
     }
 }
 
+/// Only the verified reads of these two `STREAM_CODEC` fields have a class. The ordinary read of
+/// each keeps none, so the bridge counts it.
+#[test]
+fn static_stream_codecs_are_exact_only_when_verified() {
+    use crate::runtime::Host;
+
+    const TYPED: &str = "net/minecraft/core/component/TypedDataComponent";
+    const ENCHANTMENTS: &str = "net/minecraft/world/item/enchantment/ItemEnchantments";
+    const SC: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+    let member = |owner: &str, name: &str, descriptor: &str| crate::runtime::MethodRef {
+        owner: owner.into(),
+        name: name.into(),
+        descriptor: descriptor.into(),
+    };
+    let mut host = StdHost::new();
+    let mut seen = Vec::new();
+    for (owner, class) in [
+        (TYPED, "net/minecraft/core/component/TypedDataComponent$1"),
+        (ENCHANTMENTS, "net/minecraft/network/codec/StreamCodec$7"),
+    ] {
+        let r = member(owner, "STREAM_CODEC", SC);
+        let (verified, named) = StdHost::static_stream_codec(&r).unwrap();
+        assert_eq!(named, class);
+        assert_eq!(
+            StdHost::static_stream_codec(&r),
+            Some((verified.clone(), class))
+        );
+        let Value::Host(handle) = &verified else {
+            panic!("{verified:?}");
+        };
+        assert!(handle.canonical());
+        assert_eq!(handle.class(), Some(class));
+        assert!(host.is_strongly_reachable_handle(handle));
+        assert!(crate::runtime::stream_codec::is_stream_codec(&verified));
+        assert!((crate::runtime::stream_codec::STREAM_CODEC_CLASS_SIDE.owns)(class));
+        let ordinary = host.get_static(&r).unwrap();
+        assert_ne!(ordinary, verified, "{r:?}");
+        let Value::Host(ordinary) = &ordinary else {
+            panic!("{ordinary:?}");
+        };
+        assert_eq!(ordinary.class(), None, "{r:?}");
+        seen.push(verified);
+    }
+    assert_ne!(seen[0], seen[1]);
+    for r in [
+        member(TYPED, "STREAM_CODEC", "Ljava/lang/Object;"),
+        member(TYPED, "CODEC", SC),
+        member(ENCHANTMENTS, "CODEC", SC),
+        member(
+            "net/minecraft/world/item/enchantment/Enchantment",
+            "STREAM_CODEC",
+            SC,
+        ),
+        member(
+            "net/minecraft/core/component/DataComponentType",
+            "STREAM_CODEC",
+            SC,
+        ),
+    ] {
+        assert_eq!(StdHost::static_stream_codec(&r), None, "{r:?}");
+    }
+}
+
 /// Only the verified read of `FluidVariant.PACKET_CODEC` has a class and a static lifetime. The
 /// ordinary read of either field stays counted and unclassed.
 #[test]

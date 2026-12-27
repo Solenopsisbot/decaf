@@ -14,6 +14,7 @@ import java.lang.classfile.instruction.LabelTarget;
 import java.lang.classfile.instruction.LoadInstruction;
 import java.lang.classfile.instruction.NewObjectInstruction;
 import java.lang.classfile.instruction.StoreInstruction;
+import java.lang.reflect.AccessFlag;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -25,11 +26,16 @@ import java.util.concurrent.ConcurrentHashMap;
  * Literal {@code int}s a mod puts in a {@code CompoundTag} it has just made, and the
  * {@code CustomData.of} of that tag, in the exact bytes passed to defineClass.
  *
- * <p>The rule is {@link ToolNumbers}'s, with no step into a caller: after a counted 0 no number is
- * known, unless the code shows that it is a constant and that no jump, switch or return came
- * before the call in its method. The key must be a constant too, since a mod can build one from a
- * number. The tag must be one the same method made and has given to nothing but such calls, so
- * its whole contents follow from the code.
+ * <p>The rule is {@link ToolNumbers}'s: after a counted 0 no number is known, unless the code shows
+ * that it is a constant and that no jump, switch or return came before the call in its method. The
+ * key must be a constant too, since a mod can build one from a number. The tag must be one the same
+ * method made and has given to nothing but such calls, so its whole contents follow from the code.
+ *
+ * <p>A number may also be {@code DyeColor.getId()} of a constant the code names, while the bridge
+ * answers that call exactly. The dye may be a parameter that its method never stored to, when that
+ * method's own caller is a recorded call of it that pushes the constant there: Naturalist's
+ * {@code SnailShellBlock.colorData(DyeColor.BROWN)}. One such step is followed, never two, and only
+ * for a dye. An {@code int} parameter stays unknown.
  *
  * <p>{@code of} is checked as well, because a {@code putInt} the mod skipped over a counted 0 never
  * reaches the bridge: only the code before {@code of} shows that there was none.
@@ -39,6 +45,12 @@ final class TagLiterals {
     static final String DATA = "net/minecraft/world/item/component/CustomData";
     static final String PUT_INT = "(Ljava/lang/String;I)V";
     static final String OF = "(L" + TAG + ";)L" + DATA + ";";
+    static final String DYE = "net/minecraft/world/item/DyeColor";
+    private static final String DYE_TYPE = "L" + DYE + ";";
+    /** 26.3's constants. {@code <clinit>} gives each its place here as its {@code id}. */
+    static final List<String> DYES = List.of(
+            "WHITE", "ORANGE", "MAGENTA", "LIGHT_BLUE", "YELLOW", "LIME", "PINK", "GRAY",
+            "LIGHT_GRAY", "CYAN", "PURPLE", "BLUE", "BROWN", "GREEN", "RED", "BLACK");
     private static final StackWalker WALK = StackWalker.getInstance(
             Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
 
@@ -49,16 +61,31 @@ final class TagLiterals {
     record Site(String method, String type, int bci) {}
 
     /** What the code shows about one call. */
-    sealed interface Proof permits Put, Data {}
+    sealed interface Proof permits Put, Data, DyePut, DyeData, Handed {}
     /** {@code putInt(key, value)}. */
     record Put(String key, int value) implements Proof {}
     /** {@code CustomData.of} of a tag that holds exactly these. */
     record Data(Map<String, Integer> contents) implements Proof {}
+    /** {@code putInt(key, dye.getId())}. */
+    record DyePut(String key, DyeId value) implements Proof {}
+    /** {@code CustomData.of} of a tag that holds exactly these, each an Integer or a {@link DyeId}. */
+    record DyeData(Map<String, Object> contents) implements Proof {}
+    /** A call of exactly this method, with the dye constants it is given by parameter position. */
+    record Handed(String owner, String name, String type, Map<Integer, String> dyes) implements Proof {}
+
+    /** A dye the code shows. */
+    sealed interface Dye permits Constant, Parameter {}
+    record Constant(String field) implements Dye {}
+    /** The method's own declared parameter, by position. */
+    record Parameter(int index) implements Dye {}
+    /** What {@code getId()} of that dye answers. */
+    record DyeId(Dye of) {}
 
     private record Literal(Object value) {}
     /** A tag this method made. {@code own} ends when anything else could have reached it. */
     private static final class Made {
-        final Map<String, Integer> contents = new HashMap<>();
+        /** Each an Integer or a {@link DyeId}. */
+        final Map<String, Object> contents = new HashMap<>();
         boolean own = true;
     }
     private static final Object UNKNOWN = new Object();
@@ -68,6 +95,14 @@ final class TagLiterals {
     static boolean putInt(MemberRefEntry ref) {
         return ref.owner().asInternalName().equals(TAG) && ref.name().equalsString("putInt")
                 && ref.type().equalsString(PUT_INT);
+    }
+
+    /** {@code putInt}, or a method that could hand a dye on to one. */
+    static boolean relevant(MemberRefEntry ref) {
+        if (putInt(ref)) return true;
+        String type = ref.type().stringValue();
+        int dye = type.indexOf(DYE_TYPE);
+        return dye >= 0 && dye < type.indexOf(')');
     }
 
     void record(Class<?> type, ClassModel model) {
@@ -89,6 +124,13 @@ final class TagLiterals {
         // As in ToolNumbers, one entry stands for a long or a double too.
         var stack = new ArrayList<Object>();
         var locals = new HashMap<Integer, Object>();
+        int slot = method.flags().has(AccessFlag.STATIC) ? 0 : 1;
+        var types = method.methodTypeSymbol().parameterList();
+        for (int index = 0; index < types.size(); index++) {
+            String type = types.get(index).descriptorString();
+            if (type.equals(DYE_TYPE)) locals.put(slot, new Parameter(index));
+            slot += type.equals("J") || type.equals("D") ? 2 : 1;
+        }
         int offset = 0;
         for (int at = 0; at < elements.size(); at++) {
             var element = elements.get(at);
@@ -122,7 +164,7 @@ final class TagLiterals {
                     var operands = pop(stack, (isStatic ? 0 : 1) + (read ? 0 : 1));
                     if (operands == null) return;
                     escape(operands);
-                    if (read) stack.add(UNKNOWN);
+                    if (read) stack.add(dyeConstant(field) ? new Constant(field.name().stringValue()) : UNKNOWN);
                 }
                 case InvokeDynamicInstruction call -> {
                     var operands = pop(stack, call.typeSymbol().parameterCount());
@@ -141,8 +183,15 @@ final class TagLiterals {
                                 offset), proof);
                     } else if (!emptyTag(call, operands)) {
                         escape(operands);
+                        var handed = handed(call, operands);
+                        if (handed != null) {
+                            sites.put(new Site(method.methodName().stringValue(),
+                                    method.methodType().stringValue(), offset), handed);
+                        }
                     }
-                    if (!call.typeSymbol().returnType().descriptorString().equals("V")) stack.add(UNKNOWN);
+                    if (!call.typeSymbol().returnType().descriptorString().equals("V")) {
+                        stack.add(getId(call) && operands.getFirst() instanceof Dye dye ? new DyeId(dye) : UNKNOWN);
+                    }
                 }
                 default -> {
                     if (ins.opcode() == Opcode.DUP && !stack.isEmpty()) stack.add(stack.getLast());
@@ -153,6 +202,28 @@ final class TagLiterals {
             }
             offset += ins.sizeInBytes();
         }
+    }
+
+    private static boolean dyeConstant(FieldInstruction field) {
+        return field.opcode() == Opcode.GETSTATIC && field.owner().asInternalName().equals(DYE)
+                && field.type().equalsString(DYE_TYPE) && DYES.contains(field.name().stringValue());
+    }
+
+    private static boolean getId(InvokeInstruction call) {
+        return call.opcode() == Opcode.INVOKEVIRTUAL && call.owner().asInternalName().equals(DYE)
+                && call.name().equalsString("getId") && call.type().equalsString("()I");
+    }
+
+    /** The dye constants this call pushes, or null. A virtual call may run an override. */
+    private static Handed handed(InvokeInstruction call, List<Object> operands) {
+        int first = call.opcode() == Opcode.INVOKESTATIC ? 0 : 1;
+        if (first == 1 && call.opcode() != Opcode.INVOKESPECIAL) return null;
+        var dyes = new HashMap<Integer, String>();
+        for (int at = first; at < operands.size(); at++) {
+            if (operands.get(at) instanceof Constant(String field)) dyes.put(at - first, field);
+        }
+        return dyes.isEmpty() ? null : new Handed(call.owner().asInternalName(), call.name().stringValue(),
+                call.type().stringValue(), Map.copyOf(dyes));
     }
 
     /** {@code new CompoundTag()}, which leaves the tag to the method. */
@@ -166,8 +237,12 @@ final class TagLiterals {
     private static Proof proof(InvokeInstruction call, List<Object> operands) {
         if (operands.isEmpty() || !(operands.getFirst() instanceof Made tag) || !tag.own) return null;
         if (call.opcode() == Opcode.INVOKEVIRTUAL && putInt(call.method())) {
-            if (!(operands.get(1) instanceof Literal(String key))
-                    || !(operands.get(2) instanceof Literal(Integer value))) return null;
+            if (!(operands.get(1) instanceof Literal(String key))) return null;
+            if (operands.get(2) instanceof DyeId id) {
+                tag.contents.put(key, id);
+                return new DyePut(key, id);
+            }
+            if (!(operands.get(2) instanceof Literal(Integer value))) return null;
             tag.contents.put(key, value);
             return new Put(key, value);
         }
@@ -175,7 +250,12 @@ final class TagLiterals {
         if (call.opcode() == Opcode.INVOKESTATIC && !call.isInterface()
                 && call.owner().asInternalName().equals(DATA)
                 && call.name().equalsString("of") && call.type().equalsString(OF)) {
-            return new Data(Map.copyOf(tag.contents));
+            var numbers = new HashMap<String, Integer>();
+            tag.contents.forEach((key, value) -> {
+                if (value instanceof Integer number) numbers.put(key, number);
+            });
+            return numbers.size() == tag.contents.size() ? new Data(Map.copyOf(numbers))
+                    : new DyeData(Map.copyOf(tag.contents));
         }
         return null;
     }
@@ -195,36 +275,90 @@ final class TagLiterals {
         return operands;
     }
 
-    /** Whether the {@code putInt} the bridge is answering is a recorded one of this key and value. */
-    static boolean put(Object key, Object value) {
+    /**
+     * Whether the {@code putInt} the bridge is answering is a recorded one of this key and value.
+     * {@code dyeIds} is whether {@code DyeColor.getId} is answered exactly now.
+     */
+    static boolean put(Object key, Object value, boolean dyeIds) {
         return key instanceof String name && value instanceof Integer number
-                && new Put(name, number).equals(running(TAG, "putInt", PUT_INT));
+                && puts(name, number, dyeIds, running(TAG, "putInt", PUT_INT));
     }
 
     /** Whether the {@code CustomData.of} the bridge is answering is a recorded one of these contents. */
-    static boolean data(Map<String, Integer> contents) {
-        return new Data(contents).equals(running(DATA, "of", OF));
+    static boolean data(Map<String, Integer> contents, boolean dyeIds) {
+        return holds(contents, dyeIds, running(DATA, "of", OF));
+    }
+
+    static boolean puts(String key, Integer value, boolean dyeIds, Running call) {
+        if (call == null) return false;
+        return switch (call.proof()) {
+            case Put put -> put.equals(new Put(key, value));
+            case DyePut(String name, DyeId id) ->
+                    dyeIds && name.equals(key) && value.equals(number(id, call.outer()));
+            default -> false;
+        };
+    }
+
+    static boolean holds(Map<String, Integer> contents, boolean dyeIds, Running call) {
+        if (call == null) return false;
+        return switch (call.proof()) {
+            case Data data -> data.contents().equals(contents);
+            case DyeData(Map<String, Object> shown) -> {
+                if (!dyeIds || !shown.keySet().equals(contents.keySet())) yield false;
+                for (var entry : shown.entrySet()) {
+                    Object value = entry.getValue() instanceof DyeId id ? number(id, call.outer()) : entry.getValue();
+                    if (!contents.get(entry.getKey()).equals(value)) yield false;
+                }
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
+    /** The id, or null when the code does not show which constant it is of. */
+    private static Integer number(DyeId id, Handed outer) {
+        String field = switch (id.of()) {
+            case Constant constant -> constant.field();
+            case Parameter parameter -> outer == null ? null : outer.dyes().get(parameter.index());
+        };
+        int at = field == null ? -1 : DYES.indexOf(field);
+        return at < 0 ? null : at;
     }
 
     /**
+     * What is recorded for a call, and for the call of the method it is in: null when that caller
+     * is not recorded, or may have run this method by way of other code.
+     */
+    record Running(Proof proof, Handed outer) {}
+
+    /**
      * What is recorded for the call the bridge is answering, or null. The frame above the
-     * bridge's own must be the shim's method and the next one the mod's. Hidden frames are shown,
+     * bridge's own must be the shim's method and the next ones the mod's. Hidden frames are shown,
      * so a method handle or a reflective call between them is other code.
      */
-    private static Proof running(String owner, String name, String type) {
+    private static Running running(String owner, String name, String type) {
         ModClassLoader loader = Driver.loader;
         TagLiterals recorded = loader != null ? loader.integerBounds.tagLiterals : withoutLoader;
         if (recorded == null || recorded.callers.isEmpty()) return null;
         return WALK.walk(frames -> {
             var above = frames.dropWhile(f -> f.getDeclaringClass() != Bridge.class)
-                    .dropWhile(f -> f.getDeclaringClass() == Bridge.class).limit(2).toList();
+                    .dropWhile(f -> f.getDeclaringClass() == Bridge.class).limit(3).toList();
             if (above.size() < 2) return null;
             var shim = above.get(0);
             if (!shim.getClassName().equals(owner.replace('/', '.')) || !shim.getMethodName().equals(name)
                     || !shim.getDescriptor().equals(type)) return null;
             var mod = above.get(1);
-            return recorded.callers.getOrDefault(mod.getDeclaringClass(), Map.of()).get(
-                    new Site(mod.getMethodName(), mod.getDescriptor(), mod.getByteCodeIndex()));
+            var proof = recorded.site(mod);
+            if (proof == null) return null;
+            boolean followed = above.size() > 2 && recorded.site(above.get(2)) instanceof Handed outer
+                    && outer.owner().replace('/', '.').equals(mod.getClassName())
+                    && outer.name().equals(mod.getMethodName()) && outer.type().equals(mod.getDescriptor());
+            return new Running(proof, followed ? (Handed) recorded.site(above.get(2)) : null);
         });
+    }
+
+    private Proof site(StackWalker.StackFrame frame) {
+        return callers.getOrDefault(frame.getDeclaringClass(), Map.of()).get(
+                new Site(frame.getMethodName(), frame.getDescriptor(), frame.getByteCodeIndex()));
     }
 }

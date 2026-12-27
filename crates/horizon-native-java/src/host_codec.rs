@@ -328,6 +328,66 @@ fn is_verified_variant_stream(key: &str) -> bool {
         )
 }
 
+const STREAM_CODEC: &str = "net/minecraft/network/codec/StreamCodec";
+/// Fourth key value of [`crate::StdHost::static_stream_codec`]'s handles, for the reason
+/// [`VERIFIED_TRANSFER`] is one.
+const VERIFIED_STATIC: &str = "static-stream";
+/// `STREAM_CODEC` owners of 26.3 whose `<clinit>` stores an object of one known class (javap):
+/// `TypedDataComponent` 0..7 stores a new `TypedDataComponent$1`, and `ItemEnchantments` 52..79
+/// the one-component `StreamCodec.composite`, which only makes a `StreamCodec$7`.
+const STATIC_STREAMS: &[(&str, &str)] = &[
+    (
+        "net/minecraft/core/component/TypedDataComponent",
+        "net/minecraft/core/component/TypedDataComponent$1",
+    ),
+    (
+        "net/minecraft/world/item/enchantment/ItemEnchantments",
+        "net/minecraft/network/codec/StreamCodec$7",
+    ),
+];
+
+impl crate::StdHost {
+    /// The value of a [`STATIC_STREAMS`] owner's `STREAM_CODEC` and its exact class. The caller
+    /// must have checked the pinned Fabric surface and the Mixins on the field and the class.
+    pub fn static_stream_codec(r: &crate::MethodRef) -> Option<(Value, &'static str)> {
+        if r.name != "STREAM_CODEC" || r.descriptor != "Lnet/minecraft/network/codec/StreamCodec;" {
+            return None;
+        }
+        let (owner, class) = STATIC_STREAMS.iter().find(|(owner, _)| r.owner == *owner)?;
+        let value = Value::Host(HostRef::of_values(
+            HostKind::OpaqueCodec,
+            &[STREAM_CODEC, *owner, "STREAM_CODEC", VERIFIED_STATIC]
+                .map(|part| Value::Ref(Some(part.to_owned()))),
+        ));
+        Some((value, *class))
+    }
+}
+
+/// The exact class of a [`crate::StdHost::static_stream_codec`] handle's key, `None` for any
+/// other key.
+fn verified_static_stream_class(key: &str) -> Option<&'static str> {
+    if is_opaque_type(key) {
+        return None;
+    }
+    match HostRef::new(HostKind::OpaqueCodec, key)
+        .values()?
+        .as_slice()
+    {
+        [
+            Value::Ref(Some(declared)),
+            Value::Ref(Some(owner)),
+            Value::Ref(Some(name)),
+            Value::Ref(Some(marker)),
+        ] if declared == STREAM_CODEC && name == "STREAM_CODEC" && marker == VERIFIED_STATIC => {
+            STATIC_STREAMS
+                .iter()
+                .find(|(known, _)| owner == known)
+                .map(|(_, class)| *class)
+        }
+        _ => None,
+    }
+}
+
 /// Whether `declared` names a codec type an unmodelled call answers an opaque codec for.
 pub(crate) fn is_opaque_type(declared: &str) -> bool {
     OPAQUE_TYPES.contains(&declared)
@@ -513,6 +573,9 @@ pub(crate) fn opaque_codec_class(key: &str) -> Option<&'static str> {
     if declared == "net/minecraft/network/codec/StreamCodec" {
         if owner == VARIANT_CODECS && is_verified_variant_stream(key) {
             return Some("net/minecraft/network/codec/StreamCodec$8");
+        }
+        if let Some(class) = verified_static_stream_class(key) {
+            return Some(class);
         }
         return crate::game_codecs::vanilla_stream_codec_class(&owner, &name, neoforge);
     }

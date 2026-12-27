@@ -133,8 +133,9 @@ pub(crate) fn register_placement_parts(
     state: &mut State,
     context: &RegistrationContext,
     registrar: &mut dyn mod_api::Registrar,
-    shared: Arc<Mutex<State>>,
+    handle: &crate::game_dispatch::StateHandle,
 ) {
+    let shared = handle.state();
     state.ensure_loaded(context, registration_game_version(context));
     for id in attachable_registrations(&state.jars, context, "minecraft:block") {
         let key = registrar.block_key(&id);
@@ -146,17 +147,18 @@ pub(crate) fn register_placement_parts(
         );
     }
     #[cfg(decaf_hotspot)]
-    register_hotspot_placement_parts(state, context, registrar, &shared);
+    register_hotspot_placement_parts(state, context, registrar, handle);
 }
 
-/// Attaches the same part to the blocks of a pack on HotSpot whose Java placement runs there
-/// (`crate::placement::select`), under the ownership rule of [`attachable_registrations`].
+/// Attaches the same part, and [`crate::JavaShapePart`], to the blocks of a pack on HotSpot whose
+/// Java placement and shape updates run there (`crate::placement::select`), under the ownership
+/// rule of [`attachable_registrations`].
 #[cfg(decaf_hotspot)]
 fn register_hotspot_placement_parts(
     state: &mut State,
     context: &RegistrationContext,
     registrar: &mut dyn mod_api::Registrar,
-    shared: &Arc<Mutex<State>>,
+    handle: &crate::game_dispatch::StateHandle,
 ) {
     let owned = owned_namespaces(context);
     for jar in &mut state.jars {
@@ -174,16 +176,24 @@ fn register_hotspot_placement_parts(
             registrar.block_part(
                 key,
                 crate::JavaPlacementPart {
-                    state: Arc::clone(shared),
+                    state: handle.state(),
+                },
+            );
+            let key = registrar.block_key(id);
+            registrar.block_part(
+                key,
+                crate::JavaShapePart {
+                    state: handle.clone(),
+                    missed: placement.missed(),
                 },
             );
         }
         placement.attached(ids.len());
         if let Some(classes) = &mut row.block_code_not_run {
-            crate::placement::delivered(classes, &ids);
+            crate::placement::delivered(classes, &ids, placement.super_keeps_state());
         }
         log::info!(
-            "{LOG}: attached Java placement on HotSpot to {} block(s): {}",
+            "{LOG}: attached Java placement and shape updates on HotSpot to {} block(s): {}",
             ids.len(),
             placement.json()
         );

@@ -48,7 +48,7 @@ final class IntegerBounds {
                         && ref.name().equalsString("create") && ref.type().equalsString(FACTORY);
                 numbers |= BlockNumbers.setter(ref);
                 tools |= ToolNumbers.relevant(ref);
-                tags |= TagLiterals.putInt(ref);
+                tags |= TagLiterals.relevant(ref);
             }
             if (bounds) {
                 var sites = initializers(model);

@@ -277,6 +277,24 @@ an uncertain selection reaches, in check order. One after `owner` was not reache
 would need a proof of its own. `mixins` is null when the host cannot vouch for the class's full
 list (`crates/decaf-hotspot/src/bridge/entity_refusals.rs`).
 
+It also adds `fabric_registry_attempts`: which registry and ids the unanswered registry calls named.
+It covers `addAlias`, `register` by `ResourceKey`, `registerForHolder`, `getOptional(Identifier)` and
+`get(ResourceKey)` on the game's registry classes
+(`crates/horizon-native-java/src/registry_attempts.rs`).
+
+| Field | Meaning |
+|---|---|
+| `status` | `counted`: the host counted this member. `refused` or `threw`: the dispatch failed and counted nothing |
+| `slot` | `bootstrap`, `checks`, `open`, the entrypoint's index in `entrypoint_results`, or `end` |
+| `host_total` | The host's count of all unknown calls at that moment, which orders a row against other counts |
+| `rewound` | The count was taken back later, so the report's counts lack it |
+| `registry`, `ids` | The operands, in argument order. An alias has two ids. Both are null when the count came from inside another call, or before the dispatch |
+
+An operand is `registry`, `id`, `key`, `placeholder` (the counted call that made it), `null`,
+`unnamed` (its kind only) or `too_long`. The value being registered is never listed. An answered call
+has no row, so the list is not a full log of writes. The first 512 rows are kept. `attempts`,
+`counted`, `refused` and `threw` count every call.
+
 ### Declaring a client (experiment)
 
 `run --kind fabric-client` is never declared by default. `--fabric-tmpdir /tmp` declares it when a
@@ -1109,8 +1127,8 @@ root now carries a kind (`FabricJarKind`, written last on the root handle) that 
   committed index never answers for. With `--fabric-client-version-jar` (the pinned 26.3 client by SHA-256) the names
   zip holds that verified jar's own 34,227 entry names, under the same rules but one: its 21
   `data/minecraft/worldgen/structure_set/*.json` entries hold the jar's real bytes (7,882, digest-pinned in
-  `ClientVersion`), and `Files.readString` of them is the JDK's own. Moog's Structure Lib reads every container's structure
-  sets so. Every other entry is empty and its reads, like every other content or size member, stay counted
+  `ClientVersion`), and `Files.readString` and `Files.newInputStream` of them are the JDK's own (`JarRoots.WHOLE`). Moog's
+  Structure Lib and Cristel Lib read the game's structure sets so. Every other entry is empty and its reads, like every other content or size member, stay counted
   (`JarRoots.filled`). Without the flag, or off the pinned Fabric
   surface, a client's `minecraft` roots stay counted.
   The index answers for its own jar only (integration 1220a). Its header names the jar's SHA-256 (`a362163e…`,
@@ -1149,8 +1167,8 @@ Everything else stays counted:
 - a `Files` call that also names a default-file-system path (a copy out of the jar), which keeps the file model's rule. A
   `Files` member outside the model's list (`walk`, `size`, `newDirectoryStream`, …) over any other path is counted as before;
 - a client launch's `minecraft` roots without its verified jar, `java`'s other than `findPath` (above), and the roots of a mod that is not exact;
-- `toUri` and `getFileSystem` on the `fabricloader` and `minecraft` roots, and content and size reads on the latter, except `readString` of a
-  client's structure sets (above);
+- `toUri` and `getFileSystem` on the `fabricloader` and `minecraft` roots, and content and size reads on the latter, except `readString` and
+  `newInputStream` of a client's structure sets (above);
 - `getClass()` called through a `Path`-typed receiver (`invokeinterface Path.getClass`), as on any path before realpack-r7:
   the `Path` policy passes only its lexical members. Called through `Object` it is the JVM's own and answers
   `jdk.nio.zipfs.ZipPath`;

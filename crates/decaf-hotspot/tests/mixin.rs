@@ -19463,6 +19463,11 @@ public class Main {
         assert_eq!(plain[field], with[field], "{field}");
     }
     assert!(plain.get("fabric_epoch_ladder").is_none(), "{plain}");
+    assert!(plain.get("fabric_registry_attempts").is_none(), "{plain}");
+    assert!(
+        with["fabric_registry_attempts"]["rows"].is_array(),
+        "{with}"
+    );
     // The ladder declares no input for a client.
     assert!(with.get("fabric_declared_launch").is_none(), "{with}");
     assert!(with.get("fabric_tmpdir").is_none(), "{with}");

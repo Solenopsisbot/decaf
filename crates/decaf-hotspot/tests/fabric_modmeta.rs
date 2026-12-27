@@ -4867,6 +4867,165 @@ fn a_counted_vec3_coordinate_cannot_flatten_a_box() {
     assert_vec3_unknown("rebuilt box", &rep, "x");
 }
 
+const PLACE_SETTINGS: &str =
+    "net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings";
+
+/// A probe of `StructurePlaceSettings`: `BODY` with the names it needs, spelled out.
+fn place_settings_probe(inputs: &Inputs, tag: &str, body: &str, mixins: &[(&str, &str)]) -> Value {
+    let names = |text: &str| {
+        text.replace("SETTINGS", &PLACE_SETTINGS.replace('/', "."))
+            .replace(
+                "IGNORE",
+                "net.minecraft.world.level.levelgen.structure.templatesystem.BlockIgnoreProcessor",
+            )
+            .replace("BLOCK.", "net.minecraft.world.level.block.")
+    };
+    let mixins: Vec<_> = mixins
+        .iter()
+        .map(|(name, text)| (*name, names(text)))
+        .collect();
+    let mixins: Vec<_> = mixins
+        .iter()
+        .map(|(name, text)| (*name, text.as_str()))
+        .collect();
+    let with = Vec3Probe {
+        mixins: &mixins,
+        ..Default::default()
+    };
+    let members = names("static class Mine extends SETTINGS {}");
+    vec3_probe(
+        inputs,
+        &format!("settings-{tag}"),
+        &members,
+        &names(body),
+        &with,
+    )
+}
+
+/// How often each member of `StructurePlaceSettings` was counted, by its name.
+fn place_settings_counts(report: &Value) -> BTreeMap<String, u64> {
+    let mut found = BTreeMap::new();
+    for (call, count) in counted(report) {
+        if let Some((_, member)) = call.split_once(&format!("{PLACE_SETTINGS}#")) {
+            let name = member.split('(').next().unwrap();
+            *found.entry(name.to_owned()).or_default() += count;
+        }
+    }
+    found
+}
+
+/// Repurposed Structures' `NbtFeature.<clinit>`: the chain hands back the one object the mod made,
+/// and each of its calls is still counted.
+#[test]
+fn a_mods_place_settings_chain_returns_the_settings_and_stays_counted() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let body = r#"
+        IGNORE ignore = new IGNORE(List.of(BLOCK.Blocks.STRUCTURE_VOID));
+        SETTINGS made = new SETTINGS();
+        SETTINGS other = new SETTINGS();
+        SETTINGS kept = made.setMirror(BLOCK.Mirror.NONE).addProcessor(ignore).setIgnoreEntities(false);
+        if (kept != made) throw new AssertionError("the chain lost its settings");
+        if (made.addProcessor(ignore) != made) throw new AssertionError("an append lost its settings");
+        if (other.addProcessor(ignore) != other || other == made)
+            throw new AssertionError("two settings became one");
+    "#;
+    let rep = place_settings_probe(&inputs, "chain", body, &[]);
+    assert_eq!(rep["failed"], serde_json::json!([]), "{rep}");
+    let want = [
+        ("<init>", 2),
+        ("addProcessor", 3),
+        ("setIgnoreEntities", 1),
+        ("setMirror", 1),
+    ];
+    assert_eq!(
+        place_settings_counts(&rep),
+        BTreeMap::from(want.map(|(name, count)| (name.to_owned(), count))),
+        "{rep}"
+    );
+}
+
+/// What the settings hold is not known, and neither is what any other call or object returns.
+#[test]
+fn place_settings_refuse_what_the_counted_calls_did_not_keep() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    const ACCESSOR: &str = "@Mixin(SETTINGS.class) public interface Named {
+        @Accessor(\"mirror\") BLOCK.Mirror readMirror(); }";
+    let read = |setup: &str, read: &str| {
+        format!(
+            "SETTINGS made = new SETTINGS().setMirror(BLOCK.Mirror.NONE); {setup}
+             throw new AssertionError(\"leaked \" + made.{read});"
+        )
+    };
+    // A use of the object `call` returns.
+    let used = |made: &str, call: &str| {
+        format!(
+            "SETTINGS made = {made}; made.{call}.clearProcessors();
+             throw new AssertionError(\"leaked\");"
+        )
+    };
+    let mirror = "setMirror(BLOCK.Mirror.NONE)";
+    let own = "new SETTINGS()";
+    type RefusalCase<'a> = (&'a str, &'a str, String, &'a [(&'a str, &'a str)]);
+    let cases: [RefusalCase<'_>; 7] = [
+        (
+            "mirror",
+            "getMirror",
+            read("", "getMirror().ordinal()"),
+            &[],
+        ),
+        (
+            "list",
+            "getProcessors",
+            read("", "getProcessors().size()"),
+            &[],
+        ),
+        (
+            "flag",
+            "isIgnoreEntities",
+            read("made.setIgnoreEntities(true);", "isIgnoreEntities()"),
+            &[],
+        ),
+        // Not one of the three.
+        (
+            "rotation",
+            "setRotation",
+            used(own, "setRotation(BLOCK.Rotation.NONE)"),
+            &[],
+        ),
+        // The mod's own class may override anything.
+        ("subclass", "setMirror", used("new Mine()", mirror), &[]),
+        // A processor of a counted read.
+        (
+            "processor",
+            "addProcessor",
+            used(own, "addProcessor(IGNORE.STRUCTURE_BLOCK)"),
+            &[],
+        ),
+        // A Mixin that was not read.
+        (
+            "mixin",
+            "setMirror",
+            used(own, mirror),
+            &[("Named", ACCESSOR)],
+        ),
+    ];
+    for (tag, stopped_by, body, mixins) in cases {
+        let rep = place_settings_probe(&inputs, tag, &body, mixins);
+        let failures = rep["failed"].as_array().unwrap();
+        assert_eq!(failures.len(), 1, "{tag}: {rep}");
+        let failure = failures[0].as_str().unwrap();
+        assert!(failure.contains(&format!("#{stopped_by}(")), "{tag}: {rep}");
+        assert!(!rep.to_string().contains("leaked"), "{tag}: {rep}");
+        let counts = place_settings_counts(&rep);
+        assert_eq!(counts.get(stopped_by), Some(&1), "{tag}: {rep}");
+        assert_eq!(counts.get("clearProcessors"), None, "{tag}: {rep}");
+    }
+}
+
 /// Architectury's `RegistrarImpl.register` drops what `Registry.register` returns and its
 /// supplier reads the entry back with `getValue`. The registry alone keeps the object.
 #[test]

@@ -3018,6 +3018,128 @@ public class Client {
     );
 }
 
+/// Farmer's Delight's `skillet/is_cooking`: a `MapCodec.unit` property put with the answer
+/// discarded. Nothing reads the registration, so each `put` stays counted, and the field no longer
+/// is. A codec under a second id, one that is not a unit codec and a chained `put` each fail their
+/// caller and stay counted.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_conditional_properties_register_and_their_puts_count() {
+    const PUT: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let source = r#"package fx;
+import com.mojang.serialization.MapCodec;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.item.properties.conditional.ConditionalItemModelProperties;
+import net.minecraft.client.renderer.item.properties.conditional.ConditionalItemModelProperty;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.ExtraCodecs.LateBoundIdMapper;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.item.ItemDisplayContext;
+import net.minecraft.world.item.ItemStack;
+@SuppressWarnings({"rawtypes", "unchecked"})
+public class Client {
+    static class Cooking implements ConditionalItemModelProperty {
+        static final MapCodec<Cooking> MAP_CODEC = MapCodec.unit(new Cooking());
+        public boolean get(ItemStack stack, ClientLevel level, LivingEntity owner, int seed, ItemDisplayContext context) {
+            throw new AssertionError("evaluated");
+        }
+        public MapCodec<Cooking> type() { return MAP_CODEC; }
+        public int hashCode() { throw new AssertionError("hashed"); }
+        public String toString() { throw new AssertionError("printed"); }
+    }
+    static Identifier id(String path) { return Identifier.fromNamespaceAndPath("conditionclient", path); }
+    static void check(boolean holds, String what) { if (!holds) throw new AssertionError(what); }
+    public static void cooking() {
+        ConditionalItemModelProperties.ID_MAPPER.put(id("skillet/is_cooking"), Cooking.MAP_CODEC);
+    }
+    public static void registers() {
+        LateBoundIdMapper mapper = ConditionalItemModelProperties.ID_MAPPER;
+        check(mapper == (Object) ConditionalItemModelProperties.ID_MAPPER, "one object per field");
+        mapper.put(id("other"), MapCodec.unit(new Cooking()));
+        String message = null;
+        try { mapper.put(id("absent"), null); } catch (NullPointerException e) { message = e.getMessage(); }
+        check("Value for conditionclient:absent is null".equals(message), message);
+    }
+    public static void alias() {
+        ((LateBoundIdMapper) ConditionalItemModelProperties.ID_MAPPER).put(id("again"), Cooking.MAP_CODEC);
+    }
+    public static void foreign() {
+        ((LateBoundIdMapper) ConditionalItemModelProperties.ID_MAPPER).put(id("foreign"), new Object());
+    }
+    public static void chained() {
+        ((LateBoundIdMapper) ConditionalItemModelProperties.ID_MAPPER)
+            .put(id("chain_one"), MapCodec.unit(new Cooking()))
+            .put(id("chain_two"), MapCodec.unit(new Cooking()));
+    }
+}"#;
+    let run = |entries: Value| {
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "conditionclient",
+            None,
+            Some(("fx/Client.java", source)),
+            json!({ "client": entries }),
+        );
+        client_stage_report(&i, w.path(), &[&jar], None, "fabric-client")
+    };
+    let quiet = |r: &Value| {
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|call| {
+                !call[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("ConditionalItemModelProperties#ID_MAPPER")
+            })
+    };
+    let puts = |r: &Value| {
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|call| call[0] == PUT)
+            .map(|call| call[1].as_u64().unwrap())
+    };
+    let r = run(json!(["fx.Client::cooking", "fx.Client::registers"]));
+    assert_eq!(r["booted"], true, "{}", r["failed"]);
+    assert!(
+        !r["failed"].to_string().contains("fx.Client"),
+        "{}",
+        r["failed"]
+    );
+    assert!(quiet(&r), "{}", r["unknown_host_calls"]);
+    assert_eq!(puts(&r), Some(2), "{}", r["unknown_host_calls"]);
+
+    let r = run(json!([
+        "fx.Client::cooking",
+        "fx.Client::alias",
+        "fx.Client::foreign",
+        "fx.Client::chained"
+    ]));
+    let failed = r["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|failure| failure.as_str().unwrap())
+        .filter(|failure| failure.contains("fx.Client"))
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(
+        failed
+            .iter()
+            .all(|failure| failure.contains("LateBoundIdMapper#put")),
+        "{failed:?}"
+    );
+    assert!(quiet(&r), "{}", r["unknown_host_calls"]);
+    // One each: the registration, the two refusals, and the first of the chain.
+    assert_eq!(puts(&r), Some(4), "{}", r["unknown_host_calls"]);
+}
+
 // Omit the weaver explicitly to exercise both the side gate and unknown rows.
 fn without_weaver(kind: &str, why: &str) {
     let (mut i, w, jar) = fixture("r20fixture", None);

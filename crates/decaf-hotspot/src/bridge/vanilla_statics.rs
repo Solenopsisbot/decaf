@@ -12,6 +12,10 @@
 //!   `transfer.rs` would: the `game/fluid/<id>` handle, one session-pinned JVM object
 //!   (`transfer::static_root`), carried as a subclass of its captured exact class
 //!   (`game_object::exact_registry_class`). Mods read these outside Fabric transfer too.
+//! * `TypedDataComponent.STREAM_CODEC` and `ItemEnchantments.STREAM_CODEC`
+//!   (`StdHost::static_stream_codec`): one session-pinned `TypedDataComponent$1` and one
+//!   `StreamCodec$7`. `apply`, `map` and the factories take that object. Its `encode` and
+//!   `decode` stay counted.
 //! * `FluidVariant.PACKET_CODEC`, Fabric Transfer API 8.0.29's two-component composite
 //!   (`StdHost::fluid_variant_stream_codec`): one session-pinned `StreamCodec$8`. Its `encode` and
 //!   `decode` stay counted.
@@ -47,6 +51,9 @@ impl State {
         recv: &JObject,
         args: Option<&JObjectArray>,
     ) -> Result<Option<Produced<'l>>, Fail> {
+        if let Some(answer) = self.static_stream_answer(env, route, recv, args)? {
+            return Ok(Some(answer));
+        }
         if let Some(answer) = self.fluid_static_answer(env, route, recv, args)? {
             return Ok(Some(answer));
         }
@@ -132,6 +139,43 @@ impl State {
         }
         if !matches!(&value, Value::Host(h) if transfer::static_root(h)) {
             return Ok(None);
+        }
+        let value = self.downgrade_unshimmed_answer(env, route, value)?;
+        self.backend.host_calls += 1;
+        Ok(Some(Produced::Value(value, Arc::clone(&route.result))))
+    }
+
+    /// `TypedDataComponent.STREAM_CODEC` and `ItemEnchantments.STREAM_CODEC`: see the module docs.
+    /// A Mixin that may change the field, the codec's class or `StreamCodec` leaves the read an
+    /// ordinary counted static field.
+    fn static_stream_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        const STREAM_CODEC: &str = "net/minecraft/network/codec/StreamCodec";
+        let r = &route.member;
+        if route.kind != RouteKind::StaticField {
+            return Ok(None);
+        }
+        let Some((value, class)) = StdHost::static_stream_codec(r) else {
+            return Ok(None);
+        };
+        if !self.pinned_fabric_surface()
+            || !self
+                .routes
+                .fact_static_field(&r.owner, &r.name, &r.descriptor)
+            || !self.selected_mixins_leave(&r.owner, &r.name, &r.descriptor, &[class, STREAM_CODEC])
+            || !self.backend.host().static_stream_inputs_exact(&r.owner)
+        {
+            return Ok(None);
+        }
+        if !recv.is_null() || args.is_some_and(|a| !a.is_null()) {
+            return Err(Fail::Refuse(
+                "malformed stream codec static field read".into(),
+            ));
         }
         let value = self.downgrade_unshimmed_answer(env, route, value)?;
         self.backend.host_calls += 1;

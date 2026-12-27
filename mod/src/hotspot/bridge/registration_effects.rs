@@ -133,19 +133,55 @@ impl Backend {
     /// epoch, with the member as its cause (horizon-native-java `game_mixin_hooks.rs`). A
     /// refused call ran nothing; a call that counted is the counted rule's, whose proofs veto
     /// on the same Mixin changes (`game_file_effects`, `Host::declaration_omissions_only`).
+    ///
+    /// The two calls that need no such note, a counted and a refused one, name their operands to
+    /// the opt-in registry record here (horizon-native-java `registry_attempts.rs`), so an
+    /// answered call pays nothing for it.
     pub(super) fn note_game_mixin_hooked_answer(
         &mut self,
         route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
         result: &Result<Value, Fail>,
         counted_before: usize,
     ) {
-        if result.is_ok()
-            && !field_read(route)
-            && self.host().unknown_host_call_count() == counted_before
-            && let Some(session) = self.session.as_mut()
-        {
+        if field_read(route) {
+            return;
+        }
+        if self.host().unknown_host_call_count() != counted_before {
+            self.host().note_counted_registry_operands(
+                &route.member,
+                receiver,
+                args,
+                counted_before,
+            );
+            return;
+        }
+        if let Err(fail) = result {
+            self.note_refused_registry_call(route, receiver, args, fail);
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
             session.enter().note_game_mixin_hooked_answer(&route.member);
         }
+    }
+
+    /// Tell the opt-in registry record of a call that failed with nothing counted.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_refused_registry_call(
+        &mut self,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
+        fail: &Fail,
+    ) {
+        let threw = matches!(
+            fail,
+            Fail::Throw { .. } | Fail::NullRegistry | Fail::NullRegistryTest
+        );
+        self.host()
+            .note_refused_registry_call(&route.member, receiver, args, threw);
     }
 
     /// w1220 P5 re-check (R-P1-2): the hooked-answer rule at route entry, before any answer

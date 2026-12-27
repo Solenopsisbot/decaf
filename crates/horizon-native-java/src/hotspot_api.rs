@@ -5,8 +5,11 @@
 
 pub mod blocks;
 mod own_tag_ints;
+mod place_settings;
 mod vec3;
 pub use own_tag_ints::own_custom_data;
+#[cfg(test)]
+pub(crate) use place_settings::open as place_settings_open;
 #[cfg(test)]
 pub(crate) use vec3::CICADA_SHA256 as CICADA_VEC3_SHA256;
 
@@ -514,6 +517,12 @@ pub fn block_item_components(handle: &HostRef) -> Option<[(Value, Value); 2]> {
         component("minecraft:block", block)?,
         component("minecraft:item", item)?,
     ])
+}
+
+/// What `new FileToIdConverter(prefix, extension)` builds, a fresh record each time. The bridge
+/// proves that the constructor is vanilla's and keeps the two Java strings itself.
+pub fn file_converter(prefix: &str, extension: &str) -> Value {
+    crate::client_reload::converter_of(prefix, extension)
 }
 
 /// The `ResourceLoader` a Fabric `ResourceManagerHelper` delegates to; `None` for anything else.

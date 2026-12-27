@@ -188,8 +188,40 @@ static BLOCK_CALLBACK: std::sync::Mutex<
 static NESTED_DISPATCH_TARGET: std::sync::Mutex<Option<Arc<HorizonJava>>> =
     std::sync::Mutex::new(None);
 
+thread_local! {
+    /// The states whose mutex this thread holds, by the address of the mutex, once per hold
+    /// ([`Held`]). An [`ActiveFrame`]'s is not among them: that frame took the state out of it.
+    static HELD: RefCell<Vec<*const Mutex<State>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Says that this thread holds a state's mutex, for as long as it lives. It locks nothing: it is
+/// what [`StateHandle::lock_unheld`] tells a hook that fires inside the holder's own call into the
+/// game by.
+pub(crate) struct Held(*const Mutex<State>);
+
+impl Held {
+    pub(crate) fn new(state: &Arc<Mutex<State>>) -> Self {
+        let owner = Arc::as_ptr(state);
+        HELD.with(|held| held.borrow_mut().push(owner));
+        Self(owner)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // The thread's locals may be gone already when it ends with the guard.
+        let _ = HELD.try_with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(at) = held.iter().rposition(|owner| *owner == self.0) {
+                held.remove(at);
+            }
+        });
+    }
+}
+
 pub(crate) enum StateGuard<'a> {
     Locked {
+        _held: Held,
         _gate: MutexGuard<'a, ()>,
         state: MutexGuard<'a, State>,
     },
@@ -282,8 +314,8 @@ impl StateHandle {
 
 /// The active frame's state if this thread is inside a dispatch for this state, else the gate
 /// then the state mutex.
-fn lock_parts<'a>(state: &'a Arc<Mutex<State>>, gate: &'a Mutex<()>) -> StateGuard<'a> {
-    let owner_ptr = Arc::as_ptr(state);
+fn lock_parts<'a>(owner: &'a Arc<Mutex<State>>, gate: &'a Mutex<()>) -> StateGuard<'a> {
+    let owner_ptr = Arc::as_ptr(owner);
     let active = ACTIVE_FRAMES.with(|frames| {
         let frames = frames.borrow();
         let frame = frames.last().filter(|frame| frame.0.owner == owner_ptr)?;
@@ -300,10 +332,80 @@ fn lock_parts<'a>(state: &'a Arc<Mutex<State>>, gate: &'a Mutex<()>) -> StateGua
         };
     }
     let gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let state = state
+    let state = owner
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    StateGuard::Locked { _gate: gate, state }
+    StateGuard::Locked {
+        _held: Held::new(owner),
+        _gate: gate,
+        state,
+    }
+}
+
+/// Why [`StateHandle::lock_unheld`] gave no guard.
+#[cfg(decaf_hotspot)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotLocked {
+    /// This thread has the state already, so waiting for it would never end.
+    ThisThread,
+    /// Another thread kept it for the whole wait.
+    Busy,
+}
+
+#[cfg(decaf_hotspot)]
+impl StateHandle {
+    /// Lock as [`Self::lock`] does, for a hook the game may fire from inside a call this mod made
+    /// while it held the state (a block's shape update runs inside `setBlock`).
+    ///
+    /// It never waits on this thread's own hold and never aliases an active frame's state: both are
+    /// [`NotLocked::ThisThread`], at once. Another thread is waited for, but no longer than `wait`,
+    /// so a holder that waits for this thread in turn, or a hold no [`Held`] names, costs one
+    /// `wait` and not the server.
+    pub(crate) fn lock_unheld(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<StateGuard<'_>, NotLocked> {
+        let owner = Arc::as_ptr(&self.state);
+        // Any frame, not the last alone: an outer one of this state holds the gate too.
+        let active = ACTIVE_FRAMES
+            .with(|frames| (frames.borrow().iter()).any(|frame| frame.0.owner == owner));
+        if active || HELD.with(|held| held.borrow().contains(&owner)) {
+            return Err(NotLocked::ThisThread);
+        }
+        let until = std::time::Instant::now() + wait;
+        let gate = lock_until(&self.gate, until)?;
+        let state = lock_until(&self.state, until)?;
+        Ok(StateGuard::Locked {
+            _held: Held::new(&self.state),
+            _gate: gate,
+            state,
+        })
+    }
+}
+
+#[cfg(decaf_hotspot)]
+fn lock_until<T>(
+    mutex: &Mutex<T>,
+    until: std::time::Instant,
+) -> Result<MutexGuard<'_, T>, NotLocked> {
+    let mut tries = 0_u32;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if std::time::Instant::now() >= until {
+            return Err(NotLocked::Busy);
+        }
+        // Most holds are short; a long one is a window of the JVM.
+        if tries < 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        tries = tries.saturating_add(1);
+    }
 }
 
 fn finish_frame(slot: ActiveFrameSlot) -> State {
@@ -1098,6 +1200,69 @@ mod tests {
         *java.lock() = state;
         assert!(java.plan_bits.maybe_contains("java_server_stopped"));
         assert_eq!(stop_dispatch(&java, Phase::Tail).unwrap().callbacks, 1);
+    }
+
+    /// A hook inside this thread's own hold is told so at once, whichever way it holds the state,
+    /// and is not counted as a nested entry: it entered nothing.
+    #[cfg(decaf_hotspot)]
+    #[test]
+    fn a_state_this_thread_has_is_never_waited_for() {
+        let wait = std::time::Duration::from_secs(3600);
+        let refused = |java: &HorizonJava| StateHandle::new(java).lock_unheld(wait).err();
+        let java = HorizonJava::default();
+        let other = HorizonJava::default();
+        assert_eq!(refused(&java), None);
+        {
+            let _guard = java.lock();
+            assert_eq!(refused(&java), Some(NotLocked::ThisThread));
+            assert_eq!(refused(&other), None, "another mod's state is not held");
+        }
+        assert_eq!(refused(&java), None, "the hold ended with its guard");
+        {
+            let _outer = Held::new(&java.state);
+            drop(Held::new(&java.state));
+            assert_eq!(refused(&java), Some(NotLocked::ThisThread));
+        }
+        // Under an active frame, also with another state's frame above it.
+        for owner in [&java, &other] {
+            let frame = ActiveFrame {
+                owner: Arc::as_ptr(&owner.state),
+                state: std::cell::UnsafeCell::new(State::default()),
+                nested_entries: Cell::new(0),
+                refused_reentries: Cell::new(0),
+            };
+            ACTIVE_FRAMES.with(|frames| frames.borrow_mut().push(ActiveFrameSlot(Box::new(frame))));
+            assert_eq!(refused(&java), Some(NotLocked::ThisThread));
+        }
+        for _ in 0..2 {
+            let frame = ACTIVE_FRAMES.with(|frames| frames.borrow_mut().pop().unwrap());
+            assert_eq!(frame.0.nested_entries.get(), 0);
+        }
+        assert_eq!(refused(&java), None);
+    }
+
+    /// Another thread's hold is waited out, or given up on when the wait ends.
+    #[cfg(decaf_hotspot)]
+    #[test]
+    fn another_threads_hold_is_waited_for_and_only_so_long() {
+        use std::time::Duration;
+        let java = HorizonJava::default();
+        let handle = StateHandle::new(&java);
+        let held = Barrier::new(2);
+        let release = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _guard = java.lock();
+                held.wait();
+                release.wait();
+                thread::sleep(Duration::from_millis(20));
+            });
+            held.wait();
+            let gave_up = handle.lock_unheld(Duration::from_millis(5)).err();
+            release.wait();
+            assert_eq!(gave_up, Some(NotLocked::Busy));
+            assert!(handle.lock_unheld(Duration::from_secs(60)).is_ok());
+        });
     }
 
     #[test]

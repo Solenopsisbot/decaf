@@ -1,4 +1,5 @@
-//! The answers of one placement, without a JVM: the bridge's own rules and dispatch on host values.
+//! The answers of one placement or shape update, without a JVM: the bridge's own rules and dispatch
+//! on host values.
 use super::*;
 use crate::facts::Facts;
 use horizon_native_java::{Placer, StdHost};
@@ -11,6 +12,9 @@ const RELATIVE: usize = 4;
 const ABOVE: usize = 5;
 const Y: usize = 6;
 const STATE: usize = 7;
+const WRITE: usize = 8;
+const TICK: usize = 9;
+const RANDOM: usize = 10;
 
 fn state(host: StdHost) -> State {
     let spec = |kind, owner: &str, name: &str, descriptor: &str| RouteSpec {
@@ -66,6 +70,24 @@ fn state(host: StdHost) -> State {
                 "net/minecraft/world/level/Level",
                 "getBlockState",
                 "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+            ),
+            spec(
+                Virtual,
+                "net/minecraft/world/level/LevelWriter",
+                "setBlock",
+                "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z",
+            ),
+            spec(
+                Virtual,
+                "net/minecraft/world/level/ScheduledTickAccess",
+                "scheduleTick",
+                "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;I)V",
+            ),
+            spec(
+                InstanceField,
+                "net/minecraft/world/level/Level",
+                "random",
+                "Lnet/minecraft/util/RandomSource;",
             ),
         ])
         .unwrap();
@@ -210,6 +232,127 @@ fn a_placement_ends_with_its_context() {
     assert_eq!(state.unknown_count(), before + 1);
     // The next one is another context.
     assert!(!same(&open(&mut state, true).unwrap(), &context));
+}
+
+const LOG_Y: &str = "minecraft:oak_log[axis=y]";
+const LOG_X: &str = "minecraft:oak_log[axis=x]";
+const LOG_Z: &str = "minecraft:oak_log[axis=z]";
+
+/// A shape update at the click's position, whose eastern neighbour the live world has as
+/// [`LOG_Y`] and the event as [`LOG_Z`].
+fn open_shape(state: &mut State, own: &str) -> Result<ShapeArgs, String> {
+    let known = |text| ClickedState::parse(text).unwrap();
+    state.open_shape(
+        level(),
+        [3, 64, i32::MIN],
+        [4, 64, i32::MIN],
+        &known(own),
+        &known(LOG_Z),
+        BTreeMap::from([([4, 64, i32::MIN], known(LOG_Y))]),
+        Arc::default(),
+        Proofs::default(),
+    )
+}
+
+#[test]
+fn a_shape_update_keeps_the_events_states_apart_from_the_worlds() {
+    let mut state = state(StdHost::new());
+    let args = open_shape(&mut state, LOG_X).unwrap();
+    let before = state.unknown_count();
+    let placed = |text| Some(Placed::State(ClickedState::parse(text).unwrap()));
+    assert_eq!(state.placed_state(&args.state), placed(LOG_X));
+    assert_eq!(state.placed_state(&args.neighbour), placed(LOG_Z));
+    assert_eq!(pos_of(&args.neighbour_pos), Some([4, 64, i32::MIN]));
+
+    let east = call(&mut state, RELATIVE, &args.pos, &[direction("EAST")]).unwrap();
+    assert_eq!(pos_of(&east), pos_of(&args.neighbour_pos));
+    assert!(!same(&east, &args.neighbour_pos));
+    for at in [east, args.neighbour_pos.clone()] {
+        let live = call(&mut state, STATE, &args.level, &[at]).unwrap();
+        assert_eq!(state.placed_state(&live), placed(LOG_Y));
+    }
+    assert_eq!(state.unknown_count(), before);
+    // Not even the block's own position: the world may not have its state yet.
+    let read = call(&mut state, STATE, &args.level, &[args.pos]);
+    assert!(read.is_err() || state.unknown_count() > before, "{read:?}");
+    state.close_placement();
+}
+
+#[test]
+fn a_shape_update_writes_nothing() {
+    let mut state = state(StdHost::new());
+    let args = open_shape(&mut state, LOG_X).unwrap();
+    for (id, given) in [
+        (
+            WRITE,
+            vec![args.pos.clone(), args.state.clone(), Value::Int(3)],
+        ),
+        (
+            TICK,
+            vec![args.pos.clone(), Value::Ref(None), Value::Int(1)],
+        ),
+        (RANDOM, Vec::new()),
+    ] {
+        let before = state.unknown_count();
+        assert!(matches!(
+            call(&mut state, id, &args.level, &given),
+            Err(Fail::Counted)
+        ));
+        assert_eq!(state.unknown_count(), before + 1);
+    }
+    state.close_placement();
+
+    // A placement leaves such a call to the host, as before.
+    open(&mut state, true).unwrap();
+    let route = Arc::clone(state.route(WRITE as i32).unwrap());
+    let asked = state.placement.as_ref().unwrap().ask(&route, &level());
+    assert_eq!(asked, None);
+    state.close_placement();
+}
+
+#[test]
+fn shape_updates_and_placements_do_not_nest() {
+    let mut state = state(StdHost::new());
+    open_shape(&mut state, LOG_X).unwrap();
+    assert!(open(&mut state, true).is_err());
+    assert!(open_shape(&mut state, LOG_X).is_err());
+    state.close_placement();
+    open(&mut state, true).unwrap();
+    assert!(open_shape(&mut state, LOG_X).is_err());
+    state.close_placement();
+
+    // No block of that id is known, so neither is its state, and nothing stays open.
+    assert!(open_shape(&mut state, "demo:absent[axis=x]").is_err());
+    open_shape(&mut state, LOG_X).unwrap();
+    state.close_placement();
+    state.server_stopped = true;
+    assert!(open_shape(&mut state, LOG_X).is_err());
+}
+
+#[test]
+fn only_horizontal_directions_step() {
+    for (name, by) in [
+        ("NORTH", [0, 0, -1]),
+        ("SOUTH", [0, 0, 1]),
+        ("WEST", [-1, 0, 0]),
+        ("EAST", [1, 0, 0]),
+    ] {
+        assert_eq!(horizontal_step(&direction(name)), Some(by));
+    }
+    for other in [
+        direction("UP"),
+        direction("DOWN"),
+        Value::Ref(None),
+        level(),
+    ] {
+        assert_eq!(horizontal_step(&other), None);
+    }
+}
+
+#[test]
+fn the_random_argument_is_a_placeholder_that_names_itself() {
+    let random = random_argument();
+    assert_eq!(placeholder_call(&random).as_deref(), Some(RANDOM_ARGUMENT));
 }
 
 #[test]

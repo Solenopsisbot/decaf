@@ -1052,12 +1052,20 @@ impl HostContext<'_, '_> {
         if ctor.owner == bases::BED {
             bases::fields(self.runtime.host, mixed, bases::base(bases::BED)?)?;
         }
-        // A mod may construct DoorBlock directly. Such a receiver has no
-        // mod classes to walk, but retain_door needs the same five proven
-        // properties as an inheriting subclass. Keep other direct game
+        // A mod may construct DoorBlock or Block itself. Such a receiver has
+        // no mod classes to walk, but the base's own definition is what an
+        // inheriting subclass gets: a door's five proven properties
+        // (retain_door needs them), and none for Block, whose
+        // createBlockStateDefinition is empty (0) and whose constructor
+        // registers any(), its only state (50..61). Keep other direct game
         // constructors outside the declaration path.
+        let direct = match ctor.owner.as_str() {
+            BLOCK_CLASS => self.loads_game_block_graph(),
+            bases::DOOR => true,
+            _ => false,
+        };
         let fields = if selected.is_none()
-            && (!classes.is_empty() || ctor.owner == bases::DOOR)
+            && (!classes.is_empty() || direct)
             && let Some(base) = bases::base(&ctor.owner)
         {
             // The entire linked superclass chain inherits the base's own
@@ -1222,7 +1230,7 @@ impl StdHost {
     /// * A block a jar registered without any known definition is named the same way as a
     ///   vanilla one: `getBlock()` is the object the jar registered. Nothing else hands out a
     ///   state of such a block. A definition known only as text would, so it is refused.
-    pub(crate) fn live_block_state(
+    pub fn live_block_state(
         &mut self,
         block: &str,
         values: &BTreeMap<String, String>,
@@ -3383,6 +3391,113 @@ mod tests {
                     .unwrap()
                     .unwrap(),
                 default
+            );
+        }
+    }
+
+    /// Stoneworks' `stone_tiles` is a `new Block(properties)`, and its stairs are built from
+    /// that block's default state. Only the game's own `Block` is known without a mod class.
+    #[test]
+    fn verified_block_direct_block_starts_at_its_only_state() {
+        const BUILDER: &str = "block/properties/3";
+        const PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock";
+        let session = |host: StdHost| {
+            HostSession::new(
+                NativeJar::default(),
+                host,
+                std::sync::Arc::new(Routes::default()),
+            )
+        };
+        let declare = |ctx: &mut HostContext<'_, '_>, class: &str, serial: &str, id: bool| {
+            let mut row = BuilderSettings::default();
+            row.set_id(id.then(|| Value::Ref(Some("demo:tiles".into()))));
+            ctx.runtime
+                .host
+                .block_property_builders
+                .insert(BUILDER.into(), row.into());
+            ctx.block_declaration(
+                BlockHooks::default(),
+                &member(class, "<init>", PROPS_CTOR),
+                &Value::Host(HostRef::new(
+                    HostKind::JarObject,
+                    format!("{class}#{serial}"),
+                )),
+                &[Value::Ref(Some(BUILDER.into()))],
+            )
+        };
+        let get = member(BLOCK_CLASS, "defaultBlockState", &format!("(){STATE_DESC}"));
+
+        let mut plain = session(StdHost::with_counted_history());
+        let mut ctx = plain.enter();
+        let mut defaults = Vec::new();
+        for serial in ["07", "08"] {
+            let plan = declare(&mut ctx, BLOCK_CLASS, serial, true).unwrap();
+            assert!(plan.fields().is_empty());
+            let host = &mut ctx.runtime.host;
+            assert!(plan.finish(host, &[]));
+            let owner = format!("{BLOCK_CLASS}#{serial}");
+            let block = Value::Host(host.jvm_block_owners[&owner].block.clone());
+            let state = host.jvm_block_call(&get, &block, &[]).unwrap().unwrap();
+            let Value::Host(handle) = &state else {
+                panic!("typed state")
+            };
+            assert_eq!(handle.kind(), HostKind::JvmBlockState);
+            assert_eq!(
+                host.jvm_block_graph(handle).unwrap().2,
+                std::slice::from_ref(&state)
+            );
+            let (_, any) = definition_and_any(host, &owner);
+            assert_eq!(any, state);
+            let owner_of = member(
+                STATE,
+                "getBlock",
+                "()Lnet/minecraft/world/level/block/Block;",
+            );
+            assert_eq!(
+                host.jvm_block_call(&owner_of, &state, &[]).unwrap(),
+                Some(block)
+            );
+            defaults.push(state);
+        }
+        assert_ne!(defaults[0], defaults[1]);
+        assert_eq!(ctx.host().unknown_host_call_count(), 0);
+        // Block.<init> throws without an id, "Block#7" is no JVM object, and
+        // a pillar has a property nobody read here.
+        for (class, serial, id) in [
+            (BLOCK_CLASS, "09", false),
+            (BLOCK_CLASS, "7", true),
+            (PILLAR, "09", true),
+        ] {
+            assert!(
+                declare(&mut ctx, class, serial, id).is_none(),
+                "{class}#{serial} {id}"
+            );
+        }
+
+        // NeoForge patches Block, and a jar may bring another class.
+        let mut neoforge = StdHost::new();
+        neoforge.neoforge_game_classes = Some(true);
+        assert!(declare(&mut session(neoforge).enter(), BLOCK_CLASS, "07", true).is_none());
+        let sources = [
+            (
+                "net/minecraft/world/level/block/Block.java",
+                "package net.minecraft.world.level.block; public class Block {}",
+            ),
+            (
+                "net/minecraft/world/level/block/state/BlockState.java",
+                "package net.minecraft.world.level.block.state; public class BlockState {}",
+            ),
+        ];
+        let Some(classes) = crate::runtime::mixin_handlers::testing::javac("direct-block", &sources) else {
+            return;
+        };
+        for class in [BLOCK_CLASS, STATE] {
+            let mut host = StdHost::new();
+            host.link_classes("fixture", [ClassFile::parse(&classes[class]).unwrap()])
+                .unwrap();
+            assert!(
+                declare(&mut session(host).enter(), BLOCK_CLASS, "07", true).is_none(),
+                "{class}"
             );
         }
     }

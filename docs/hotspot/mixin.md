@@ -1600,6 +1600,19 @@ file. That Mixin adds `fromVector3d`, which overwrites the fields. Decaf does no
 way of calling it drops the numbers. Any other Mixin on `Vec3`, another Cicada build, or a selection
 that grows late closes the gate.
 
+### `StructurePlaceSettings` setters that return the settings
+
+In 26.3 `setMirror`, `addProcessor` and `setIgnoreEntities` each store or append and return `this`.
+Decaf still counts all three, and the constructor: nothing keeps the mirror, the processors or the
+flag. For settings a mod made with `new`, it does return the settings themselves
+(`crates/decaf-hotspot/src/bridge/place_settings.rs`), so a chain of the three goes on. Every read
+of the settings, `getProcessors` and the `boolean` getters included, counts and refuses.
+
+The gate is `crates/horizon-native-java/src/hotspot_api/place_settings.rs`. It is open without a
+Mixin on the class and under C2ME 0.4.2-alpha.0.126's `MixinStructurePlacementData`, which wraps the
+new list in `Collections.synchronizedList`. That Mixin, its config plugin and the plugin's two
+helpers are matched by SHA-256 (`plugin_edits.rs`). It stays opaque for every other rule.
+
 ### `int`s in a mod's own `CompoundTag`
 
 `putInt` on a tag the mod built, and `CustomData.of` of a tag with nothing else in it, are answered
@@ -1612,6 +1625,9 @@ that grows late closes the gate.
 | `com/ishland/c2me/base/mixin/access/INbtCompound` | `f5417fc43e6cf63ab912edc39406eb1e7df4eeaf01d29c715047384ce55ffc5a` |
 | `com/ishland/c2me/opts/allocs/mixin/MixinNbtCompound` | `4b1dcdca9c67820c318ab295cde6a78dfcee2d7a7c1bec8a60324588da38aaa0` |
 | `net/caffeinemc/mods/lithium/mixin/alloc/nbt/CompoundTagMixin` | `8387f146d1315266fe8fcbf7acc32eba4aa96daa6a4a4ceeda8f022788ae8743` |
+
+A `DyeColor` constant's `getId()` is answered (`bridge/block_enums.rs`), and taken as a proven number
+here, only while no selected Mixin may change `DyeColor` (`StdHost::game_class_exact`).
 
 The first is an empty interface. The other two replace the tag's `HashMap` with an empty fastutil map
 and copy into a new one. They do not touch `putInt`, and a copy holds the same entries. To accept a

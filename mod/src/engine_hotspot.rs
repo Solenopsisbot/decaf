@@ -709,6 +709,7 @@ struct Ran {
 
 /// What the owner thread hands back once the start is done.
 struct Started {
+    reviewed_roofs: bool,
     start: FabricStart,
     /// The pack's host, out of the bridge session (`embed::Session::hand_over`).
     host: StdHost,
@@ -730,6 +731,7 @@ fn loaded(
     owned: &[String],
 ) -> Result<Ran, Vec<JarRow>> {
     let Started {
+        reviewed_roofs,
         start,
         mut host,
         host_calls,
@@ -848,6 +850,9 @@ fn loaded(
         }),
         host.registrations(),
     );
+    if let Some(placement) = &mut row.placement {
+        placement.confirm_loaded(reviewed_roofs, &host);
+    }
     row.start_counting(&host);
     let mut members = Vec::new();
     let mut refused = Vec::new();
@@ -2316,7 +2321,12 @@ fn dispatch(
         let next = session.hand_over(
             |host, host_calls, _| {
                 if let Some(start) = start.take() {
+                    // Inspect only the loader's existing digest table, on its owner thread.
+                    let reviewed_roofs = host.registrations().iter().any(|entry| {
+                        entry.registry == "minecraft:block" && entry.id.starts_with("mcwroofs:")
+                    }) && crate::placement::loaded_sources_match(env);
                     let _ = started.send(Ok(Started {
+                        reviewed_roofs,
                         start,
                         host,
                         host_calls,
@@ -4802,6 +4812,7 @@ mod tests {
         ];
         let pack = supported_pack(&files, false).unwrap();
         let started = |ran| Started {
+            reviewed_roofs: false,
             start: FabricStart {
                 jar: NativeJar::from_bytes(&files[1].1).unwrap(),
                 selected_roots: vec![1, 2],

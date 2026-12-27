@@ -181,10 +181,54 @@ fn entity_builds_json(refusals: Option<&bridge::entity_refusals::Refusals>) -> s
     })
 }
 
-/// Name the slot of both `--fabric-epoch-ladder` diagnostics.
+/// The report's `fabric_registry_attempts` (horizon-native-java `registry_attempts.rs`), in the
+/// ladder's slots. Null when nothing recorded.
+fn registry_attempts_json(
+    attempts: Option<&crate::runtime::registry_attempts::RegistryAttempts>,
+) -> serde_json::Value {
+    use crate::runtime::registry_attempts::{Operand, ROWS, Status};
+    let Some(attempts) = attempts else {
+        return serde_json::Value::Null;
+    };
+    let operand = |operand: &Operand| match operand {
+        Operand::Registry(id) => json!({"registry": id}),
+        Operand::Id(id) => json!({"id": id}),
+        Operand::Key { registry, id } => json!({"key": {"registry": registry, "id": id}}),
+        Operand::Placeholder(member) => json!({"placeholder": member}),
+        Operand::Null => json!({"null": true}),
+        Operand::Unnamed(kind) => json!({"unnamed": kind}),
+        Operand::TooLong => json!({"too_long": true}),
+    };
+    json!({
+        "attempts": attempts.attempts(),
+        "counted": attempts.counted,
+        "refused": attempts.refused,
+        "threw": attempts.threw,
+        "rows": attempts.rows.iter().map(|row| json!({
+            "seq": row.seq,
+            "slot": row.slot,
+            "member": row.member,
+            "status": match row.status {
+                Status::Counted => "counted",
+                Status::Refused => "refused",
+                Status::Threw => "threw",
+            },
+            "host_total": row.host_total,
+            "rewound": row.rewound,
+            // Both null when no returning call explained the count.
+            "registry": row.operands.as_ref().map(|named| operand(&named.registry)),
+            "ids": row.operands.as_ref()
+                .map(|named| named.ids.iter().map(operand).collect::<Vec<_>>()),
+        })).collect::<Vec<_>>(),
+        "rows_kept": ROWS,
+    })
+}
+
+/// Name the slot of every `--fabric-epoch-ladder` diagnostic.
 fn diagnostic_slot(label: &str) {
     crate::runtime::epoch_ladder::slot(label);
     let _ = bridge::try_with(|s| {
+        s.backend.host().registry_attempts_slot(label);
         if let Some(refusals) = &mut s.entity_refusals {
             refusals.slot(label);
         }
@@ -540,6 +584,7 @@ pub(crate) fn run<'vm>(
                 // A session that cannot record leaves the field null and the launch as it was.
                 let _ = bridge::try_with(|s| {
                     s.entity_refusals = Some(bridge::entity_refusals::Refusals::at("open"));
+                    s.backend.host().record_registry_attempts("open");
                 });
             }
             let opened = plan.open(env, &jfacts).and_then(|()| {
@@ -868,6 +913,10 @@ pub(crate) fn run<'vm>(
                     .flatten();
                 report["fabric_entity_build_refusals"] = entity_builds_json(refusals.as_ref());
                 report["fabric_entity_factory_refusals"] = entity_refusals_json(refusals);
+                let attempts = bridge::try_with(|s| s.backend.host().take_registry_attempts())
+                    .ok()
+                    .flatten();
+                report["fabric_registry_attempts"] = registry_attempts_json(attempts.as_deref());
             }
             if args.fabric_config.game_effects.is_some() {
                 report["game_file_selection_sha256"] =

@@ -49,6 +49,7 @@ const CLIENT_SINGLETONS: &[&str] = &[
     "minecraft",
     "camera",
     "chat",
+    "conditional-item-property-id-mapper",
     "debug-overlay",
     "default-language",
     "font",
@@ -534,7 +535,8 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
         (true, "minecraft") => &["net/minecraft/client/Minecraft"],
         (
             true,
-            "item-model-id-mapper"
+            "conditional-item-property-id-mapper"
+            | "item-model-id-mapper"
             | "range-select-id-mapper"
             | "select-item-property-id-mapper"
             | "special-model-renderer-id-mapper",
@@ -1319,6 +1321,10 @@ mod tests {
             ("client/minecraft", HostKind::GameSingleton),
             ("client/default-language", HostKind::GameSingleton),
             ("client/option/fov", HostKind::GameSingleton),
+            (
+                "client/conditional-item-property-id-mapper",
+                HostKind::GameSingleton,
+            ),
             ("client/item-model-id-mapper", HostKind::GameSingleton),
             ("client/range-select-id-mapper", HostKind::GameSingleton),
             (

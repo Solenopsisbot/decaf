@@ -1134,6 +1134,23 @@ impl HostContext<'_, '_> {
             && self.runtime.linked.get(class).is_none()
     }
 
+    /// Whether `Block` and the classes its states are built from are the ones
+    /// this launch's Fabric game provides, with no jar replacing any. A block
+    /// made by `new Block(..)` has no mod class whose superclass chain says
+    /// so. Mixins on them are judged separately ([`Self::block_hooks`]).
+    pub(super) fn loads_game_block_graph(&self) -> bool {
+        let host = &*self.runtime.host;
+        !host.is_neoforge_game_classes()
+            && [BLOCK_CLASS, BEHAVIOUR]
+                .into_iter()
+                .chain(GRAPH_CLASSES)
+                .chain(PROPERTY_CLASSES)
+                .all(|class| {
+                    !host.linked_classes.contains_key(class)
+                        && self.runtime.linked.get(class).is_none()
+                })
+    }
+
     /// Whether a selected Mixin may change the answer `events.rs` gives for
     /// `r` on `receiver` from the block id alone ([`StateAnswer`]). Real Mixin
     /// weaves these classes and the host runs none of it, so the embedder
@@ -2121,6 +2138,108 @@ mod tests {
             .host_mut()
             .install_game_mixins(crate::GameMixins::Selected(std::sync::Arc::new(selection)));
         session.follow_launch_mixin_decisions(crate::LaunchMixinDecisions::parse(&[]).unwrap());
+    }
+
+    /// The default of a `new Block(properties)` under each kind of Mixin on `Block`: answered
+    /// only where no selected handler can replace the one state its constructor registers.
+    #[test]
+    fn a_direct_blocks_default_follows_the_mixins_on_block() {
+        #[derive(Debug, PartialEq)]
+        enum Answer {
+            Known,
+            Unknown,
+            NoGraph,
+        }
+        let plain = "net/minecraft/world/level/block/Block#07";
+        let builder = "block/properties/3";
+        for (body, want) in [
+            (
+                "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { Counter.bump(); }",
+                Answer::Known,
+            ),
+            // Snow! Real Magic's shape: it returns for a state without `layers`, and the
+            // only state of this block has no property.
+            (
+                "@Shadow private BlockState defaultBlockState;\n\
+                 @Inject(method = \"registerDefaultState\", at = @At(\"RETURN\"))\n\
+                 private void h(BlockState state, CallbackInfo ci) {\n\
+                   if (state.hasProperty(Layers.LAYERS)) { this.defaultBlockState = null; }\n\
+                 }",
+                Answer::Known,
+            ),
+            // Without the guard the handler may store anything.
+            (
+                "@Shadow private BlockState defaultBlockState;\n\
+                 @Inject(method = \"registerDefaultState\", at = @At(\"RETURN\"))\n\
+                 private void h(BlockState state, CallbackInfo ci) { this.defaultBlockState = null; }",
+                Answer::Unknown,
+            ),
+            (
+                "@Shadow private BlockState defaultBlockState;\n\
+                 @Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { this.defaultBlockState = null; }",
+                Answer::Unknown,
+            ),
+            (
+                "@org.spongepowered.asm.mixin.gen.Accessor(\"defaultBlockState\") public abstract void put(BlockState s);",
+                Answer::Unknown,
+            ),
+            (
+                "@org.spongepowered.asm.mixin.gen.Invoker(\"registerDefaultState\") public abstract void put(BlockState s);",
+                Answer::Unknown,
+            ),
+            (
+                "@Inject(method = \"defaultBlockState\", at = @At(\"HEAD\"), cancellable = true)\n\
+                 private void h(CallbackInfo ci) { }",
+                Answer::NoGraph,
+            ),
+            (
+                "protected void createBlockStateDefinition(Object builder) {}",
+                Answer::NoGraph,
+            ),
+        ] {
+            let Some(mut session) = probe_session("Block", body) else {
+                return;
+            };
+            let mut ctx = session.enter();
+            let ctor = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            let mut row = BuilderSettings::default();
+            row.set_id(Some(Value::Ref(Some("demo:tiles".into()))));
+            ctx.runtime
+                .host
+                .block_property_builders
+                .insert(builder.into(), row.into());
+            let hooks = ctx.block_hooks(&ctor, &[BEHAVIOUR.to_owned()]).unwrap();
+            let counted = ctx.host().unknown_host_call_count();
+            let object = Value::Host(HostRef::new(HostKind::JarObject, plain));
+            let args = [Value::Ref(Some(builder.into()))];
+            let Some(plan) = ctx.block_declaration(hooks, &ctor, &object, &args) else {
+                assert_eq!(want, Answer::NoGraph, "{body}");
+                continue;
+            };
+            let host = &mut ctx.runtime.host;
+            assert!(plan.finish(host, &[]), "{body}");
+            let get = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "defaultBlockState".into(),
+                descriptor: format!("(){STATE_DESC}"),
+            };
+            let block = Value::Host(host.jvm_block_owners[plain].block.clone());
+            let known = host.jvm_block_call(&get, &block, &[]).unwrap().is_some();
+            let got = if known {
+                Answer::Known
+            } else {
+                Answer::Unknown
+            };
+            assert_eq!(got, want, "{body}");
+            // The constructor's own count stands, and the answer adds none.
+            assert_eq!(host.unknown_host_call_count(), counted, "{body}");
+        }
     }
 
     /// A Mixin on `BlockState` alone leaves the graph unknown. A plain `Block` then still keeps

@@ -453,4 +453,16 @@ net/minecraft/world/level/dimension/DimensionType	read	net/minecraft/world/level
 net/minecraft/world/level/dimension/DimensionType	read	net/minecraft/world/attribute/EnvironmentAttributeMap.EMPTY:Lnet/minecraft/world/attribute/EnvironmentAttributeMap;	CODEC
 net/minecraft/world/level/dimension/DimensionType	read	net/minecraft/core/registries/Registries.TIMELINE:Lnet/minecraft/resources/ResourceKey;	CODEC
 net/minecraft/world/level/dimension/DimensionType	read	net/minecraft/world/clock/WorldClock.CODEC:Lcom/mojang/serialization/Codec;	CODEC
+net/minecraft/world/item/enchantment/Enchantment	producer	<clinit>	STREAM_CODEC
+net/minecraft/world/item/enchantment/Enchantment	read	net/minecraft/core/registries/Registries.ENCHANTMENT:Lnet/minecraft/resources/ResourceKey;	STREAM_CODEC
+net/minecraft/world/item/enchantment/Enchantment	call	net/minecraft/network/codec/ByteBufCodecs.holderRegistry:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;	STREAM_CODEC
+net/minecraft/world/item/enchantment/ItemEnchantments	producer	<clinit>	STREAM_CODEC
+net/minecraft/world/item/enchantment/ItemEnchantments	producer	<init>	STREAM_CODEC
+net/minecraft/world/item/enchantment/ItemEnchantments	producer	lambda$static$2	STREAM_CODEC
+net/minecraft/world/item/enchantment/ItemEnchantments	call	net/minecraft/network/codec/ByteBufCodecs.map:(Ljava/util/function/IntFunction;Lnet/minecraft/network/codec/StreamCodec;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;	STREAM_CODEC
+net/minecraft/world/item/enchantment/ItemEnchantments	call	net/minecraft/network/codec/StreamCodec.composite:(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;	STREAM_CODEC
+net/minecraft/world/item/enchantment/ItemEnchantments	read	net/minecraft/world/item/enchantment/Enchantment.STREAM_CODEC:Lnet/minecraft/network/codec/StreamCodec;	STREAM_CODEC
+net/minecraft/world/item/enchantment/ItemEnchantments	read	net/minecraft/network/codec/ByteBufCodecs.VAR_INT:Lnet/minecraft/network/codec/StreamCodec;	STREAM_CODEC
+net/minecraft/core/component/TypedDataComponent	producer	<clinit>	STREAM_CODEC
+net/minecraft/core/component/TypedDataComponent	call	net/minecraft/core/component/TypedDataComponent$1.<init>:()V	STREAM_CODEC
 ";

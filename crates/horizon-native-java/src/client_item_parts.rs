@@ -180,6 +180,13 @@ impl StdHost {
         self.id_mapper_registrations(IdMapper::SelectProperty)
     }
 
+    /// The boolean item model properties the jar's Java code put into
+    /// `ConditionalItemModelProperties.ID_MAPPER`, likewise. No item definition reads them yet,
+    /// so each `put` was also counted.
+    pub fn client_conditional_properties(&self) -> Vec<(String, Value)> {
+        self.id_mapper_registrations(IdMapper::ConditionalProperty)
+    }
+
     fn id_mapper_registrations(&self, mapper: IdMapper) -> Vec<(String, Value)> {
         crate::client_surface::id_mapper_registrations(&self.client.registrations, mapper)
     }

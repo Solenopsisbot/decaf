@@ -1,4 +1,4 @@
-//! `getStateForPlacement` of a pack on HotSpot, for the sloped roofs of Macaw's Roofs only.
+//! `getStateForPlacement` and `updateShape` of a pack on HotSpot, for the sloped roofs of Macaw's Roofs only.
 //!
 //! The interpreter's blocks get [`crate::JavaPlacementPart`] whatever their class
 //! (`content::register_placement_parts`). A HotSpot pack's blocks got no placement at all, so each
@@ -18,18 +18,34 @@
 //! * a refusal, when Java returned null or threw, as on the interpreter;
 //! * nothing, for every other outcome, as on the interpreter for a counted call: the block's
 //!   template then places its default. Each is counted in the pack's host, logged and tallied.
+//!
+//! The same blocks run their `updateShape` when a neighbour changes ([`reshape`], through
+//! [`crate::JavaShapePart`]). It was read with the same classes: each of the four declares its own
+//! and calls `RoofBlock`'s, all with one body. A horizontal neighbour of the very same block gives
+//! `state.setValue(SHAPE, getStairsShape(level, pos, facing, half))`, which reads the same four
+//! horizontal neighbours from the live level, not the position itself. Every other update goes up
+//! to `BlockBehaviour`'s, which returns the state it was given. Nothing is written and no tick is
+//! scheduled. So an update of the second kind is not sent to the JVM: the block's template
+//! (`minecraft:stone`, the only one the runtime infers) keeps the state as Java would.
+//!
+//! What an update sent to the JVM gives the game: the block's own state with another `shape`, or
+//! the state as it is. Null, a throw and no exact answer all keep the state, because vanilla would
+//! crash on the first two and the hook's air would break the block. Each is counted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use mod_api::{BlockState, LevelHost, LevelSide, PlacementContext};
+use mod_api::{BlockState, Direction, LevelHost, LevelSide, PlacementContext};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::game_dispatch::{NotLocked, StateHandle};
 use crate::hotspot::embed::placement::Placement;
 use crate::runtime::events::ClickedState;
 use crate::runtime::{self, HostKind, HostRef, RegistryEntry, Value};
-use crate::{LOG, State};
+use crate::{LOG, LoadedJar, State};
 
 /// The one mod whose blocks are bound.
 const MOD: &str = "mcwroofs";
@@ -37,7 +53,8 @@ const MOD: &str = "mcwroofs";
 const OVERRIDE: &str = "net/kikoz/mcwroofs/objects/roofs/RoofBlock#getStateForPlacement";
 /// The class declaring it, then the classes that inherit it (none declares it again; javap of
 /// mcw-roofs-2.3.3-mc26.3fabric.jar), each with its class file's SHA-256. All must match: a
-/// changed one may read more of the world than [`neighbours`] hands over.
+/// changed one may read more of the world than [`neighbours`] hands over, or answer an update
+/// [`reshape`] does not send it.
 const REVIEWED: [(&str, &str); 5] = [
     (
         "net/kikoz/mcwroofs/objects/roofs/RoofBlock",
@@ -62,8 +79,11 @@ const REVIEWED: [(&str, &str); 5] = [
 ];
 /// The properties of a sloped roof, all of which the override sets.
 const PROPERTIES: [&str; 3] = ["facing", "half", "shape"];
-/// The most distinct refusals and states a [`Tally`] keeps; later ones are only in the totals.
+/// The most distinct refusals, states and [`Case`]s a [`Tally`] keeps; later ones are only in the
+/// totals.
 const KEPT: usize = 256;
+/// The call counted for a shape update without an exact answer.
+const UNSHAPED: &str = "hotspot: shape update not answered";
 
 /// One jar the pack loaded.
 pub(crate) struct Member<'a> {
@@ -93,9 +113,248 @@ pub(crate) struct Tally {
     /// The states Java answered, and why there was none, each with how often.
     states: BTreeMap<String, usize>,
     reasons: BTreeMap<String, usize>,
+    /// What became of the shape updates.
+    shape: Shape,
+}
+
+/// The shape updates of the bound blocks whose horizontal neighbour is of the same block; no other
+/// is the JVM's. Each is in exactly one of `changed`, `unchanged`, `null`, `threw` and `refused`,
+/// so those add up to `asked`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Shape {
+    /// True only if the uncalled superclass path is also known to keep the state.
+    super_keeps_state: bool,
+    attached: usize,
+    asked: usize,
+    changed: usize,
+    unchanged: usize,
+    null: usize,
+    threw: usize,
+    refused: usize,
+    /// Why the last three have no answer, each with how often.
+    reasons: BTreeMap<String, usize>,
+    /// The updates the JVM was asked, by what they were and gave.
+    cases: BTreeMap<Case, Seen>,
+    /// Those with a case past [`KEPT`].
+    unlisted: usize,
+    /// The updates kept without the mod's state, until [`drain`] adds them to `refused`.
+    missed: Arc<Missed>,
+}
+
+/// One kind of shape update: the block's state and its neighbour's as the game handed them, and
+/// what the block has now.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Case {
+    state: String,
+    direction: String,
+    neighbour: String,
+    outcome: &'static str,
+    became: String,
+}
+
+/// How often a [`Case`] came, and where first and last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Seen {
+    count: usize,
+    first: (String, [i32; 3]),
+    last: (String, [i32; 3]),
+}
+
+impl Shape {
+    /// List `case`. `true` when it is new.
+    fn list(&mut self, case: Case, dimension: &str, pos: [i32; 3]) -> bool {
+        let at = (dimension.to_owned(), pos);
+        if let Some(seen) = self.cases.get_mut(&case) {
+            seen.count += 1;
+            seen.last = at;
+            return false;
+        }
+        if self.cases.len() >= KEPT {
+            self.unlisted += 1;
+            return false;
+        }
+        let seen = Seen {
+            count: 1,
+            first: at.clone(),
+            last: at,
+        };
+        self.cases.insert(case, seen);
+        true
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let overrides: Vec<String> = (REVIEWED.iter().skip(1))
+            .map(|(class, _)| format!("{class}#updateShape"))
+            .collect();
+        let place =
+            |(dimension, pos): &(String, [i32; 3])| json!({ "dimension": dimension, "pos": pos });
+        let cases: Vec<serde_json::Value> = (self.cases.iter())
+            .map(|(case, seen)| {
+                json!({
+                    "state": case.state,
+                    "direction": case.direction,
+                    "neighbour": case.neighbour,
+                    "outcome": case.outcome,
+                    "became": case.became,
+                    "count": seen.count,
+                    "first": place(&seen.first),
+                    "last": place(&seen.last),
+                })
+            })
+            .collect();
+        json!({
+            "overrides": overrides,
+            "super_keeps_state": self.super_keeps_state,
+            "attached": self.attached,
+            "asked": self.asked,
+            "changed": self.changed,
+            "unchanged": self.unchanged,
+            "null": self.null,
+            "threw": self.threw,
+            "refused": self.refused,
+            "reasons": self.reasons,
+            "cases": cases,
+            "unlisted": self.unlisted,
+        })
+    }
+}
+
+/// Shape updates that kept their state because the mod's state could not be had. They are counted
+/// here, outside that state, until someone who has it calls [`drain`].
+#[derive(Debug, Default)]
+pub(crate) struct Missed {
+    this_thread: AtomicUsize,
+    busy: AtomicUsize,
+}
+
+impl Missed {
+    fn note(&self, why: NotLocked, block: &str) {
+        let (count, text) = match why {
+            NotLocked::ThisThread => (&self.this_thread, Self::THIS_THREAD),
+            NotLocked::Busy => (&self.busy, Self::BUSY),
+        };
+        if count.fetch_add(1, Ordering::Relaxed) == 0 {
+            log::warn!(
+                "{LOG}: {block}: shape update not asked on HotSpot, its state stays: {text}"
+            );
+        }
+    }
+
+    const THIS_THREAD: &'static str =
+        "not asked: the update came inside a call this mod made with its state held";
+    const BUSY: &'static str = "not asked: another thread kept this mod's state";
+
+    fn take(&self) -> [(&'static str, usize); 2] {
+        [
+            (
+                Self::THIS_THREAD,
+                self.this_thread.swap(0, Ordering::Relaxed),
+            ),
+            (Self::BUSY, self.busy.swap(0, Ordering::Relaxed)),
+        ]
+    }
+}
+
+impl PartialEq for Missed {
+    fn eq(&self, other: &Self) -> bool {
+        let counts = |missed: &Self| {
+            [&missed.this_thread, &missed.busy].map(|count| count.load(Ordering::Relaxed))
+        };
+        counts(self) == counts(other)
+    }
+}
+
+impl Eq for Missed {}
+
+/// Add the updates kept without the mod's state ([`Missed`]) to the tally and to the host's counted
+/// calls. Whoever reports or resets the counts calls it first.
+pub(crate) fn drain(loaded: &mut LoadedJar) {
+    let Some(placement) = &mut loaded.row.placement else {
+        return;
+    };
+    let shape = &mut placement.shape;
+    for (why, count) in shape.missed.take() {
+        if count == 0 {
+            continue;
+        }
+        shape.asked += count;
+        shape.refused += count;
+        *shape.reasons.entry(why.to_owned()).or_default() += count;
+        for _ in 0..count {
+            loaded.host.note_unknown_game_hook(UNSHAPED);
+        }
+        loaded.row.callback_unknown_host_calls += count;
+    }
+}
+
+/// Require the actual loader of this session to have defined all five reviewed
+/// classes from their original bytes. A missing digest also covers a woven class.
+/// This asks for no new class and never invokes a mod method.
+pub(crate) fn loaded_sources_match(env: &mut jni::JNIEnv<'_>) -> bool {
+    use jni::objects::{JString, JValue};
+    let check = env.with_local_frame(24, |env| -> jni::errors::Result<bool> {
+        let loader = env
+            .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")?
+            .l()?;
+        if loader.is_null() {
+            return Ok(false);
+        }
+        for (name, digest) in REVIEWED {
+            let name = env.new_string(name.replace('/', "."))?;
+            let actual = env
+                .call_method(
+                    &loader,
+                    "sourceDigest",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(name.as_ref())],
+                )?
+                .l()?;
+            if actual.is_null() {
+                return Ok(false);
+            }
+            let actual = JString::from(actual);
+            let text: String = env.get_string(&actual)?.into();
+            if text != digest {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    });
+    if let Err(error) = &check {
+        let _ = env.exception_clear();
+        log::warn!("{LOG}: could not verify the loaded roof classes: {error}");
+    }
+    check.unwrap_or(false)
 }
 
 impl Tally {
+    /// Keep the jar check independent from the actual post-Mixin source check.
+    pub(crate) fn confirm_loaded(&mut self, matched: bool, host: &runtime::StdHost) {
+        const SHAPE_DESCRIPTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/LevelReader;Lnet/minecraft/world/level/ScheduledTickAccess;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/util/RandomSource;)Lnet/minecraft/world/level/block/state/BlockState;";
+        if self.bound.is_empty() {
+            return;
+        }
+        if !matched {
+            let why = "loaded roof classes were missing, woven or unverified";
+            *self.not_bound.entry(why.into()).or_default() += self.bound.len();
+            self.bound = Arc::default();
+            log::warn!("{LOG}: Java roof callbacks withheld: {why}");
+            return;
+        }
+        // Only the unhandled directions or other block types reach super.
+        // Keep those in java_not_run if a Mixin could change that branch.
+        self.shape.super_keeps_state = [
+            "net/minecraft/world/level/block/Block",
+            "net/minecraft/world/level/block/state/BlockBehaviour",
+        ]
+        .iter()
+        .all(|class| host.game_method_exact(class, "updateShape", SHAPE_DESCRIPTOR));
+    }
+
+    pub(crate) fn super_keeps_state(&self) -> bool {
+        self.shape.super_keeps_state
+    }
+
     /// Whether `block` has its Java placement.
     pub(crate) fn covers(&self, block: &str) -> bool {
         self.bound.contains(block)
@@ -106,8 +365,15 @@ impl Tally {
         self.bound.iter().map(String::as_str)
     }
 
+    /// Both parts are on `count` blocks.
     pub(crate) fn attached(&mut self, count: usize) {
         self.attached = count;
+        self.shape.attached = count;
+    }
+
+    /// Where the shape part counts what it could not put in this tally.
+    pub(crate) fn missed(&self) -> Arc<Missed> {
+        Arc::clone(&self.shape.missed)
     }
 
     /// A tally that binds `blocks`, whatever they are.
@@ -133,19 +399,30 @@ impl Tally {
             "left_to_server": self.left_to_server,
             "states": self.states,
             "reasons": self.reasons,
+            "shape": self.shape.json(),
         })
     }
 }
 
-/// Take the placement of `attached` blocks out of the report of Java that does not run
-/// (`content.java_not_run`). A class with one block left out keeps it, and a class with nothing
-/// else to report goes.
-pub(crate) fn delivered(classes: &mut Vec<runtime::UndeliveredBlockCode>, attached: &[String]) {
+/// Take the placement and the `updateShape` of `attached` blocks out of the report of Java that
+/// does not run (`content.java_not_run`). A class with one block left out keeps them, one that
+/// declares another neighbour method keeps that, and a class with nothing else to report goes.
+pub(crate) fn delivered(
+    classes: &mut Vec<runtime::UndeliveredBlockCode>,
+    attached: &[String],
+    super_keeps_state: bool,
+) {
     classes.retain_mut(|class| {
         if !class.blocks.iter().all(|block| attached.contains(block)) {
             return true;
         }
         class.methods.remove("placement");
+        if super_keeps_state && let Some(neighbours) = class.methods.get_mut("neighbours") {
+            neighbours.retain(|method| *method != "updateShape");
+            if neighbours.is_empty() {
+                class.methods.remove("neighbours");
+            }
+        }
         !class.methods.is_empty() || !class.complete()
     });
 }
@@ -285,7 +562,10 @@ fn view<'a>(level: &LevelSide<'a>) -> &'a dyn LevelHost {
 /// The jar (an index into `state.jars`) on HotSpot whose Java places the block of `current`.
 /// `None` for every other block: the interpreter's path answers those as it always did.
 pub(crate) fn covering(state: &State, level: &LevelSide<'_>, current: BlockState) -> Option<usize> {
-    let block = view(level).state_block(current)?;
+    covering_block(state, view(level).state_block(current)?)
+}
+
+fn covering_block(state: &State, block: &str) -> Option<usize> {
     state.jars.iter().position(|jar| {
         let placement = jar.row.placement.as_ref();
         placement.is_some_and(|placement| placement.covers(block))
@@ -389,6 +669,178 @@ pub(crate) fn answer(
     answer
 }
 
+/// One shape update, as the game's hook tells it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Update<'a> {
+    pub(crate) dimension: &'a str,
+    pub(crate) pos: [i32; 3],
+    /// The block's state. It may not be in the world yet, so the block at `pos` is never read.
+    pub(crate) state: BlockState,
+    pub(crate) direction: Direction,
+    pub(crate) neighbour_pos: [i32; 3],
+    /// The neighbour's state when the update was queued. The live one may be another by now, and
+    /// Java is handed both: this as its argument, the live ones as the level's.
+    pub(crate) neighbour: BlockState,
+}
+
+/// Answer the hook for a bound block by running its `updateShape` on the JVM's owner thread while
+/// this thread waits. `None`, before any lock, for an update the reviewed Java hands up to
+/// `BlockBehaviour` (see the module's docs).
+///
+/// It runs inside the game's `setBlock`, which this mod's own code may one day call with its state
+/// held. The state is then left alone and the update keeps the block as it is ([`Missed`]); one held
+/// elsewhere is waited for, up to `wait`.
+pub(crate) fn reshape(
+    shared: &StateHandle,
+    missed: &Missed,
+    wait: Duration,
+    level: &dyn LevelHost,
+    update: &Update<'_>,
+) -> Option<BlockState> {
+    if matches!(update.direction, Direction::Up | Direction::Down) {
+        return None;
+    }
+    let block = level.state_block(update.state)?;
+    if level.state_block(update.neighbour) != Some(block) {
+        return None;
+    }
+    let mut state = match shared.lock_unheld(wait) {
+        Ok(state) => state,
+        Err(why) => {
+            missed.note(why, block);
+            return Some(update.state);
+        }
+    };
+    let at = covering_block(&state, block)?;
+    Some(run_reshape(&mut state, at, level, block, update))
+}
+
+/// [`reshape`] with the state in hand, for a block of `state.jars[at]`: the state the block has now.
+fn run_reshape(
+    state: &mut State,
+    at: usize,
+    level: &dyn LevelHost,
+    block: &str,
+    update: &Update<'_>,
+) -> BlockState {
+    let facade = Arc::new(state.facade());
+    let loaded = &mut state.jars[at];
+    drain(loaded);
+    let before = loaded.host.unknown_host_call_count();
+    let read = |state: BlockState| ClickedState::parse(&level.state_string(state)?);
+    let (own, neighbour) = (read(update.state), read(update.neighbour));
+    let text = |state: &Option<ClickedState>| {
+        (state.as_ref()).map_or_else(
+            || "(not named by the game)".to_owned(),
+            |state| named(&state.block, &state.properties),
+        )
+    };
+    let mut case = Case {
+        state: text(&own),
+        direction: format!("{:?}", update.direction).to_lowercase(),
+        neighbour: text(&neighbour),
+        outcome: "refused",
+        became: text(&own),
+    };
+    let fixed = own.as_ref().map(|own| own.properties.clone());
+    let placed = match (own, neighbour) {
+        (Some(own), Some(neighbour)) => crate::engine_hotspot::placement::reshape(
+            loaded,
+            block,
+            crate::engine_hotspot::placement::Reshape {
+                level: Value::Host(HostRef::new(
+                    HostKind::GameLevel,
+                    format!("game/level/{}", update.dimension),
+                )),
+                pos: update.pos,
+                neighbour_pos: update.neighbour_pos,
+                direction: crate::placement_direction(update.direction),
+                state: own,
+                neighbour,
+                states: neighbours(level, update.pos),
+            },
+            facade,
+        ),
+        _ => Placement::NotRun("the game does not name both states".to_owned()),
+    };
+    let mut now = update.state;
+    let mut unanswered = None;
+    let mut tally = loaded.row.placement.take().unwrap_or_default();
+    let shape = &mut tally.shape;
+    shape.asked += 1;
+    match settle(block, placed) {
+        Settled::State(properties) => {
+            let answer = named(block, &properties);
+            let kept = |name: &str| {
+                (fixed.as_ref()).is_some_and(|own| own.get(name) == properties.get(name))
+            };
+            if !kept("facing") || !kept("half") {
+                unanswered = Some(format!("Java changed more than the shape: {answer}"));
+            } else {
+                let returned = (block.to_owned(), properties);
+                let side = LevelSide::Server(level);
+                match crate::finish_placement_state(side, block, update.state, returned) {
+                    Some(Some(state)) => {
+                        now = state;
+                        case.became = answer;
+                    }
+                    _ => unanswered = Some(format!("the game does not take {answer}")),
+                }
+            }
+            if unanswered.is_some() {
+                shape.refused += 1;
+            } else if now == update.state {
+                shape.unchanged += 1;
+                case.outcome = "unchanged";
+            } else {
+                shape.changed += 1;
+                case.outcome = "changed";
+            }
+        }
+        Settled::Null => {
+            shape.null += 1;
+            case.outcome = "null";
+            unanswered = Some("Java returned null".to_owned());
+        }
+        Settled::Threw(why) => {
+            shape.threw += 1;
+            case.outcome = "threw";
+            unanswered = Some(format!("threw: {why}"));
+        }
+        Settled::Refused(why) => {
+            shape.refused += 1;
+            unanswered = Some(why);
+        }
+    }
+    if let Some(why) = unanswered {
+        if note(&mut shape.reasons, why.clone()) {
+            log::warn!(
+                "{LOG}: {block}: shape update not answered on HotSpot, its state stays \
+                 (logged once): {why}"
+            );
+        }
+        // Counted once, by the bridge or here. A null or a throw too: vanilla would not go on.
+        if loaded.host.unknown_host_call_count() <= before {
+            loaded.host.note_unknown_game_hook(UNSHAPED);
+        }
+    }
+    let line = (case.outcome == "changed").then(|| {
+        format!(
+            "{} beside {} ({}) became {}",
+            case.state, case.neighbour, case.direction, case.became
+        )
+    });
+    if shape.list(case, update.dimension, update.pos)
+        && let Some(line) = line
+    {
+        log::info!("{LOG}: updateShape on HotSpot: {line}");
+    }
+    loaded.row.placement = Some(tally);
+    loaded.row.callback_unknown_host_calls +=
+        loaded.host.unknown_host_call_count().saturating_sub(before);
+    now
+}
+
 /// A placement's outcome once it is held against what a sloped roof can return.
 #[derive(Debug, PartialEq, Eq)]
 enum Settled {
@@ -433,6 +885,21 @@ fn named(block: &str, properties: &BTreeMap<String, String>) -> String {
 mod tests {
     use super::*;
     use crate::runtime::RegistryDeclaration;
+
+    #[test]
+    fn missing_live_digests_withhold_both_roof_callbacks() {
+        let host = runtime::StdHost::new();
+        let mut row = Tally::of(["m:first", "m:second"]);
+        row.confirm_loaded(true, &host);
+        assert_eq!(row.bound().count(), 2);
+        assert!(row.super_keeps_state());
+        let mut refused = Tally::of(["m:first", "m:second"]);
+        refused.confirm_loaded(false, &host);
+        assert_eq!(refused.bound().count(), 0);
+        assert_eq!(refused.not_bound.values().sum::<usize>(), 2);
+        assert!(!refused.super_keeps_state());
+    }
+
     use std::io::Write as _;
 
     const ROOF: &str = "net/kikoz/mcwroofs/objects/roofs/RoofBlock";
@@ -541,7 +1008,7 @@ mod tests {
             class("Part", &["m:a", "m:c"], &["placement"]),
             class("Other", &["m:c"], &["placement", "use"]),
         ];
-        delivered(&mut classes, &["m:a".to_owned(), "m:b".to_owned()]);
+        delivered(&mut classes, &["m:a".to_owned(), "m:b".to_owned()], true);
         assert_eq!(
             classes,
             [
@@ -550,6 +1017,61 @@ mod tests {
                 class("Other", &["m:c"], &["placement", "use"]),
             ]
         );
+    }
+
+    /// `updateShape` shares its group with methods that still don't run.
+    #[test]
+    fn only_update_shape_leaves_the_neighbour_methods_not_run() {
+        let class = |methods: &[&'static str]| runtime::UndeliveredBlockCode {
+            class: "Roof".to_owned(),
+            base: "net/minecraft/world/level/block/Block".to_owned(),
+            blocks: vec!["m:a".to_owned()],
+            methods: BTreeMap::from([
+                ("neighbours", methods.to_vec()),
+                ("placement", vec!["getStateForPlacement"]),
+            ]),
+        };
+        let left = |methods: &[&'static str]| {
+            let mut classes = vec![class(methods)];
+            delivered(&mut classes, &["m:a".to_owned()], true);
+            classes.pop().map(|class| class.methods)
+        };
+        assert_eq!(left(&["updateShape"]), None);
+        assert_eq!(
+            left(&["neighborChanged", "updateShape"]),
+            Some(BTreeMap::from([("neighbours", vec!["neighborChanged"])]))
+        );
+        // A block without its part keeps both in the report.
+        let mut classes = vec![class(&["updateShape"])];
+        delivered(&mut classes, &[], true);
+        assert_eq!(classes, [class(&["updateShape"])]);
+    }
+
+    /// Past the cap a case is only counted, and the list says how many it leaves out.
+    #[test]
+    fn a_full_list_of_cases_says_what_it_leaves_out() {
+        let case = |at: usize| Case {
+            state: format!("m:roof[at={at}]"),
+            direction: "north".to_owned(),
+            neighbour: "m:roof".to_owned(),
+            outcome: "unchanged",
+            became: format!("m:roof[at={at}]"),
+        };
+        let mut shape = Shape::default();
+        for at in 0..KEPT {
+            assert!(shape.list(case(at), "m:level", [0, 0, 0]));
+        }
+        assert!(!shape.list(case(KEPT), "m:level", [0, 0, 0]));
+        assert!(!shape.list(case(0), "m:level", [1, 2, 3]));
+        let report = shape.json();
+        assert_eq!(report["unlisted"], 1);
+        assert_eq!(report["cases"].as_array().unwrap().len(), KEPT);
+        let first = (report["cases"].as_array().unwrap().iter())
+            .find(|case| case["state"] == "m:roof[at=0]")
+            .unwrap();
+        assert_eq!(first["count"], 2);
+        assert_eq!(first["first"]["pos"], json!([0, 0, 0]));
+        assert_eq!(first["last"]["pos"], json!([1, 2, 3]));
     }
 
     #[test]

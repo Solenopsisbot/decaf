@@ -37,6 +37,11 @@ pub(crate) const SELECT_PROPERTIES: &str =
 /// The final record its mapper holds: one component, the `MapCodec` of a `select` model's switch.
 pub(crate) const SELECT_PROPERTY_TYPE: &str =
     "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type";
+/// `ConditionalItemModelProperties`, whose mapper names the boolean properties a `condition`
+/// item model can test. Its mapper is answered only while
+/// [`crate::runtime::StdHost::conditional_property_mapper_exact`] holds.
+pub(crate) const CONDITIONAL_PROPERTIES: &str =
+    "net/minecraft/client/renderer/item/properties/conditional/ConditionalItemModelProperties";
 const SELECT_TYPE_CREATE_DESC: &str = "(Lcom/mojang/serialization/MapCodec;Lcom/mojang/serialization/Codec;)Lnet/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type;";
 const LATE_BOUND_ID_MAPPER: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper";
 const ID_MAPPER_DESC: &str = "Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
@@ -44,8 +49,7 @@ const ID_MAPPER_PUT_DESC: &str =
     "(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
 
 /// The 26.3 client's `static final ExtraCodecs.LateBoundIdMapper ID_MAPPER` fields whose
-/// registrations are recorded. The others (`ConditionalItemModelProperties`,
-/// `ItemTintSources`) stay counted.
+/// registrations are recorded. `ItemTintSources` stays counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdMapper {
     /// `RangeSelectItemModelProperties`: numeric item model properties.
@@ -56,14 +60,17 @@ pub(crate) enum IdMapper {
     SpecialModelRenderer,
     /// `SelectItemModelProperties`: the property types of a `select` item model.
     SelectProperty,
+    /// `ConditionalItemModelProperties`: boolean item model properties.
+    ConditionalProperty,
 }
 
 impl IdMapper {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::RangeSelectProperty,
         Self::ItemModel,
         Self::SpecialModelRenderer,
         Self::SelectProperty,
+        Self::ConditionalProperty,
     ];
 
     /// The class that declares the field.
@@ -75,6 +82,7 @@ impl IdMapper {
                 "net/minecraft/client/renderer/special/SpecialModelRenderers"
             }
             Self::SelectProperty => SELECT_PROPERTIES,
+            Self::ConditionalProperty => CONDITIONAL_PROPERTIES,
         }
     }
 
@@ -86,6 +94,7 @@ impl IdMapper {
             Self::ItemModel => "client/item-model-id-mapper",
             Self::SpecialModelRenderer => "client/special-model-renderer-id-mapper",
             Self::SelectProperty => "client/select-item-property-id-mapper",
+            Self::ConditionalProperty => "client/conditional-item-property-id-mapper",
         }
     }
 
@@ -100,6 +109,7 @@ impl IdMapper {
             Self::ItemModel => "item_model_type",
             Self::SpecialModelRenderer => "special_model_renderer",
             Self::SelectProperty => "select_property",
+            Self::ConditionalProperty => "conditional_property",
         }
     }
 
@@ -153,6 +163,21 @@ impl IdMapper {
                 "local_time",
                 "context_entity_type",
                 "context_dimension",
+                "component",
+            ],
+            Self::ConditionalProperty => &[
+                "custom_model_data",
+                "using_item",
+                "broken",
+                "damaged",
+                "fishing_rod/cast",
+                "has_component",
+                "bundle/has_selected_item",
+                "selected",
+                "carried",
+                "extended_view",
+                "keybind_down",
+                "view_entity",
                 "component",
             ],
         };
@@ -1046,6 +1071,14 @@ fn same_value(value: &HostRef, bound: &Value) -> SameValue {
     }
 }
 
+/// Whether a `put` on `receiver` that [`id_mapper_put`] refuses is counted as well. The
+/// conditional mapper's field used to count on every read; now that the read is answered, an
+/// unsupported use is counted here instead.
+pub(crate) fn refused_put_counts(receiver: &Value) -> bool {
+    crate::runtime::game_object::handle_key(receiver).and_then(IdMapper::of_handle)
+        == Some(IdMapper::ConditionalProperty)
+}
+
 /// 26.3 `ExtraCodecs.LateBoundIdMapper.put(id, value)` on a modelled `ID_MAPPER`:
 /// `Objects.requireNonNull(value, () -> "Value for " + id + " is null")`, then
 /// `idToValue.put(id, value)` on a `HashBiMap`, then `return this`. Nothing is recorded here:
@@ -1104,6 +1137,12 @@ pub(crate) fn id_mapper_put(
         // A type from elsewhere, or no `Type` at all.
         return refuse();
     }
+    let conditional = mapper == IdMapper::ConditionalProperty;
+    if conditional && !is_unit_map(value) {
+        // `HashBiMap` asks the value for its hash. `MapCodec.unit`'s class has `Object`'s
+        // `hashCode` and `equals`; another codec may run a mod's.
+        return refuse();
+    }
     for (other, bound) in id_mapper_entries(state, mapper) {
         // Two types `create` made are equal only when they are one object.
         let same = match bound {
@@ -1124,8 +1163,8 @@ pub(crate) fn id_mapper_put(
         mapper,
         id,
         codec: value.clone(),
-        // No item definition reads a select property from here.
-        counts: replaces_vanilla || select,
+        // No item definition reads a select or conditional property from here.
+        counts: replaces_vanilla || select || conditional,
     }))
 }
 
@@ -1668,6 +1707,112 @@ mod tests {
         }
     }
 
+    /// Farmer's Delight's `skillet/is_cooking`, put as its client entrypoint does.
+    #[test]
+    fn conditional_properties_register_and_every_put_counts() {
+        let mut host = StdHost::new().with_environment_type("CLIENT");
+        let conditional = mapper(&mut host, IdMapper::ConditionalProperty);
+        assert_eq!(
+            mapper(&mut host, IdMapper::ConditionalProperty),
+            conditional
+        );
+        assert!(host.unknown_host_calls().is_empty());
+
+        let cooking = id("farmersdelight:skillet/is_cooking");
+        put(&mut host, &conditional, &cooking, &unit_codec(1)).unwrap();
+        put(&mut host, &conditional, &id("demo:other"), &unit_codec(2)).unwrap();
+        // The held pair again changes nothing, and a new codec takes its id's place.
+        put(&mut host, &conditional, &cooking, &unit_codec(1)).unwrap();
+        put(&mut host, &conditional, &cooking, &unit_codec(3)).unwrap();
+        // The replaced codec is free again.
+        put(
+            &mut host,
+            &conditional,
+            &id("minecraft:broken"),
+            &unit_codec(1),
+        )
+        .unwrap();
+        assert_eq!(
+            host.client_conditional_properties(),
+            [
+                (
+                    "farmersdelight:skillet/is_cooking".to_owned(),
+                    unit_codec(3)
+                ),
+                ("demo:other".to_owned(), unit_codec(2)),
+                ("minecraft:broken".to_owned(), unit_codec(1)),
+            ]
+        );
+        assert!(host.client_item_model_types().is_empty());
+        assert!(host.client_select_properties().is_empty());
+        let put_key = format!("{LATE_BOUND_ID_MAPPER}#put{ID_MAPPER_PUT_DESC}");
+        assert_eq!(host.unknown_host_calls(), [(put_key, 5)]);
+    }
+
+    /// Each refused `put` counts once and records nothing. A `null` codec is the game's own throw.
+    #[test]
+    fn conditional_puts_without_an_exact_answer_count_and_change_nothing() {
+        let mut host = StdHost::new().with_environment_type("CLIENT");
+        let conditional = mapper(&mut host, IdMapper::ConditionalProperty);
+        let codec = unit_codec(1);
+        put(&mut host, &conditional, &id("demo:one"), &codec).unwrap();
+        let held = host.client_conditional_properties();
+        let two = id("demo:two");
+        let null = Value::Ref(None);
+        let refusals = [
+            // The real put throws "value already present: <the property's text>".
+            (two.clone(), codec.clone()),
+            (null.clone(), unit_codec(2)),
+            (object("demo/Id#4"), unit_codec(2)),
+            (two.clone(), object("demo/Codec#5")),
+            (two.clone(), object("java/lang/Object#6")),
+            (two.clone(), object("com/mojang/serialization/MapCodec$2#7")),
+            (
+                two.clone(),
+                object("com/mojang/serialization/codecs/RecordCodecBuilder$2#8"),
+            ),
+            (two.clone(), Value::Int(1)),
+        ];
+        let put_key = format!("{LATE_BOUND_ID_MAPPER}#put{ID_MAPPER_PUT_DESC}");
+        let mut calls = 1;
+        for (key, value) in &refusals {
+            refused(put(&mut host, &conditional, key, value));
+            calls += 1;
+            assert_eq!(host.unknown_host_calls(), [(put_key.clone(), calls)]);
+        }
+        let thrown = put(&mut host, &conditional, &two, &null);
+        assert!(
+            matches!(&thrown, Err(NativeError::UncaughtException { class, message, .. })
+                if class == "java/lang/NullPointerException"
+                    && message.as_deref() == Some("Value for demo:two is null")),
+            "{thrown:?}"
+        );
+        assert_eq!(host.client_conditional_properties(), held);
+        assert_eq!(host.unknown_host_calls(), [(put_key, calls)]);
+    }
+
+    /// As [`select_properties_wait_for_the_launchs_selection`].
+    #[test]
+    fn conditional_properties_wait_for_the_launchs_selection() {
+        let mut pass = StdHost::new().with_environment_type("CLIENT");
+        pass.enforce_game_mixin_hooks();
+        let mut pending = StdHost::new().with_environment_type("CLIENT");
+        pending.install_game_mixins(crate::runtime::GameMixins::Pending);
+        for host in [&mut pass, &mut pending] {
+            let read = host
+                .get_static(&mapper_field(CONDITIONAL_PROPERTIES))
+                .unwrap();
+            assert!(!matches!(&read, Value::Host(h) if is_id_mapper_handle(h.key())));
+            assert_eq!(
+                host.unknown_host_calls(),
+                [(
+                    format!("{CONDITIONAL_PROPERTIES}#ID_MAPPER{ID_MAPPER_DESC}"),
+                    1
+                )]
+            );
+        }
+    }
+
     #[test]
     fn other_mappers_and_servers_stay_counted() {
         let modelled = IdMapper::ALL.map(IdMapper::owner);
@@ -1675,7 +1820,6 @@ mod tests {
             (
                 "CLIENT",
                 &[
-                    "net/minecraft/client/renderer/item/properties/conditional/ConditionalItemModelProperties",
                     "net/minecraft/client/color/item/ItemTintSources",
                     "demo/ItemModels",
                 ][..],

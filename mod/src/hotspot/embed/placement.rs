@@ -7,6 +7,8 @@
 //! could not answer during the run makes the result a [`Placement::Refused`], also when the mod
 //! caught the refusal, because the state it then chose may rest on it.
 //!
+//! [`reshape`] does the same for the block's `updateShape`, for the callers its docs name only.
+//!
 //! What the mod can read is in `bridge/placement.rs`. `BlockItem.place`, `canPlace` and the Mixins on
 //! them are the caller's: this runs one method of one block.
 
@@ -22,8 +24,16 @@ use std::sync::Arc;
 
 const BLOCK: &str = "Lnet/minecraft/world/level/block/Block;";
 const CONTEXT: &str = "Lnet/minecraft/world/item/context/BlockPlaceContext;";
-const METHOD: &str = "getStateForPlacement";
-const DESCRIPTOR: &str = "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/level/block/state/BlockState;";
+const PLACE: &str = "getStateForPlacement";
+const PLACE_DESCRIPTOR: &str = "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/level/block/state/BlockState;";
+
+const LEVEL: &str = "Lnet/minecraft/world/level/Level;";
+const POS: &str = "Lnet/minecraft/core/BlockPos;";
+const DIRECTION: &str = "Lnet/minecraft/core/Direction;";
+const STATE: &str = "Lnet/minecraft/world/level/block/state/BlockState;";
+const RANDOM: &str = "Lnet/minecraft/util/RandomSource;";
+const SHAPE: &str = "updateShape";
+const SHAPE_DESCRIPTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/LevelReader;Lnet/minecraft/world/level/ScheduledTickAccess;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/util/RandomSource;)Lnet/minecraft/world/level/block/state/BlockState;";
 
 /// One placement, as the game has it when `BlockItem` asks the block.
 #[derive(Clone, Debug)]
@@ -40,6 +50,30 @@ pub struct Request<'a> {
     pub facade: Arc<EventFacade>,
 }
 
+/// One shape update, as the game has it when it asks the block. [`reshape`] says who may ask.
+#[derive(Clone, Debug)]
+pub struct ShapeRequest<'a> {
+    /// The block's registry id.
+    pub block: &'a str,
+    /// The server level's `game/level/<dimension>` value.
+    pub level: Value,
+    pub pos: [i32; 3],
+    /// `pos` plus one step in `direction`.
+    pub neighbour_pos: [i32; 3],
+    /// From `pos` to the neighbour, horizontal: `enum/net/minecraft/core/Direction/<NAME>`, as
+    /// [`BlockPlaceContextData::clicked_face`].
+    pub direction: Value,
+    /// The event's own state of the block, with every property. The world may not have it yet.
+    pub state: ClickedState,
+    /// The event's own state of the neighbour, of the same block. The game queued it, so the live
+    /// one in `states` can differ. Neither replaces the other.
+    pub neighbour: ClickedState,
+    /// The live states Java may read, as [`Request::states`].
+    pub states: BTreeMap<[i32; 3], ClickedState>,
+    /// As [`Request::facade`].
+    pub facade: Arc<EventFacade>,
+}
+
 /// What the block answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Placement {
@@ -49,7 +83,7 @@ pub enum Placement {
     State(ClickedState),
     /// The default state of this vanilla block. Its properties are not listed.
     VanillaDefault(String),
-    /// `null`: the block is not placed.
+    /// `null`: the block is not placed. No `updateShape` may answer it.
     Null,
     /// The mod threw, and nothing Decaf counted or refused is behind it.
     Threw(String),
@@ -79,16 +113,62 @@ impl Drop for Running {
 /// Run `request`'s block. On the session's attached thread with the host in the session, as for
 /// [`super::run_listeners`], outside any Java call and any firing, while the server runs.
 pub fn place(env: &mut JNIEnv<'_>, request: Request<'_>) -> Placement {
+    let id = request.block;
+    asked(env, id, PLACE, |env, block, before| {
+        run_place(env, request, block, before)
+    })
+}
+
+/// Run the `updateShape` of `request`'s block: what it returned is the block's new state, and
+/// nothing is written here. When and where to call it is as for [`place`].
+///
+/// # Who may call it
+///
+/// Java gets every argument of the game's call but the last. The game passes the level's live
+/// random stream there, and nobody lends it to this call, so the mod gets a placeholder which
+/// refuses to be used. The answer is therefore exact only for a method that does not read its
+/// random. This function can't see that in a class, so the caller must have proved it: it calls
+/// this only for the four `updateShape` overrides of Macaw's Roofs that were read (`BaseRoof`,
+/// `Lower`, `Steep`, `SteepRoof`), each by the SHA-256 of its class file, and only for a horizontal
+/// neighbour of the same block. On that path they never forward the random either.
+///
+/// # What is enforced
+///
+/// * A vertical or unknown direction, a neighbour position that is not one step that way, or a
+///   state of another block is refused before any code of the mod runs.
+/// * A use of the random is refused in Java, and the update with it, also when the mod caught the
+///   refusal. It is counted here. The placeholder guards see the uses listed in
+///   docs/hotspot/bridge.md, and with them off (`decaf.placeholders.unguarded`) nothing runs.
+///   Storing it or passing it on is no use, and a later use of a stored one is refused but not
+///   counted. That is what the caller's proof covers.
+/// * Of the level only `getBlockState` is answered, from [`ShapeRequest::states`]. Every other call
+///   on it is refused and counted, so no block is written and no tick is scheduled.
+///
+/// Except for [`Placement::State`] the caller keeps the state it had. A `null` or a throw crashes
+/// the game, and neither means air.
+pub fn reshape(env: &mut JNIEnv<'_>, request: ShapeRequest<'_>) -> Placement {
+    let id = request.block;
+    asked(env, id, SHAPE, |env, block, before| {
+        run_shape(env, request, block, before)
+    })
+}
+
+/// Run `method` of the registered block `id` through `run`, and settle what came of it.
+fn asked(
+    env: &mut JNIEnv<'_>,
+    id: &str,
+    method: &str,
+    run: impl FnOnce(&mut JNIEnv<'_>, Value, Marks) -> End,
+) -> Placement {
     let before = match marks() {
         Ok(before) => before,
         Err(why) => return Placement::Refused { why, counted: 0 },
     };
-    let block = match bridge::try_with(|state| state.placement_block(request.block)) {
+    let block = match bridge::try_with(|state| state.placement_block(id)) {
         Ok(Some(block)) => block,
         Ok(None) => {
             return Placement::NotRun(format!(
-                "{} is no block the pack registered with a Java object",
-                request.block
+                "{id} is no block the pack registered with a Java object"
             ));
         }
         Err(fail) => {
@@ -98,17 +178,16 @@ pub fn place(env: &mut JNIEnv<'_>, request: Request<'_>) -> Placement {
             };
         }
     };
-    let id = request.block.to_owned();
     let end = env
         .with_local_frame(32, |env| {
-            Ok::<_, jni::errors::Error>(run(env, request, block, before))
+            Ok::<_, jni::errors::Error>(run(env, block, before))
         })
         // Only the frame's own push or pop fails here.
         .unwrap_or_else(|error| End::Unread(format!("{error}: {}", crate::hotspot::java_error(env))));
-    settled(&id, end, before)
+    settled(id, method, end, before)
 }
 
-fn run(env: &mut JNIEnv<'_>, request: Request<'_>, block: Value, before: Marks) -> End {
+fn run_place(env: &mut JNIEnv<'_>, request: Request<'_>, block: Value, before: Marks) -> End {
     let block = match bridge::java_for_or_why(env, block, BLOCK) {
         Ok(block) => block,
         Err(why) => return unread(env, format!("its block object can't cross: {why}")),
@@ -131,15 +210,132 @@ fn run(env: &mut JNIEnv<'_>, request: Request<'_>, block: Value, before: Marks) 
     let answer = env
         .call_method(
             block.as_obj(),
-            METHOD,
-            DESCRIPTOR,
+            PLACE,
+            PLACE_DESCRIPTOR,
             &[JValue::Object(context.as_obj())],
         )
         .and_then(|answer| answer.l());
     match answer {
         Ok(state) => read(env, &state),
-        Err(error) => threw(env, &error, before),
+        Err(error) => threw(env, PLACE, &error, before),
     }
+}
+
+fn run_shape(env: &mut JNIEnv<'_>, request: ShapeRequest<'_>, block: Value, before: Marks) -> End {
+    if let Some(why) = outside(&request) {
+        return End::Unread(why);
+    }
+    if !guarded(env) {
+        return unread(
+            env,
+            "the placeholder guards its random needs are off".into(),
+        );
+    }
+    let block = match bridge::java_for_or_why(env, block, BLOCK) {
+        Ok(block) => block,
+        Err(why) => return unread(env, format!("its block object can't cross: {why}")),
+    };
+    let proofs = proofs(env);
+    let direction = request.direction;
+    let opened = bridge::try_with_model(|state| {
+        state.open_shape(
+            request.level,
+            request.pos,
+            request.neighbour_pos,
+            &request.state,
+            &request.neighbour,
+            request.states,
+            request.facade,
+            proofs,
+        )
+    })
+    .map_err(|fail| format!("bridge session: {fail:?}"))
+    .and_then(|opened| opened);
+    let args = match opened {
+        Ok(args) => args,
+        Err(why) => return End::Unread(why),
+    };
+    let _running = Running;
+    let mut java = Vec::with_capacity(7);
+    for (what, value, ty) in [
+        ("state", args.state, STATE),
+        ("level", args.level, LEVEL),
+        ("position", args.pos, POS),
+        ("direction", direction, DIRECTION),
+        ("neighbour position", args.neighbour_pos, POS),
+        ("neighbour state", args.neighbour, STATE),
+        ("random", scope::random_argument(), RANDOM),
+    ] {
+        match bridge::java_for_or_why(env, value, ty) {
+            Ok(object) if !object.as_obj().is_null() => java.push(object),
+            Ok(_) => return End::Unread(format!("its {what} crossed as null")),
+            Err(why) => return unread(env, format!("no {what} to hand it: {why}")),
+        }
+    }
+    let [
+        state,
+        level,
+        pos,
+        direction,
+        neighbour_pos,
+        neighbour,
+        random,
+    ] = java.as_slice()
+    else {
+        return End::Unread("its arguments did not all cross".into());
+    };
+    let answer = env
+        .call_method(
+            block.as_obj(),
+            SHAPE,
+            SHAPE_DESCRIPTOR,
+            &[
+                JValue::Object(state.as_obj()),
+                // One object, as in the game: the `LevelReader` is the `ScheduledTickAccess`.
+                JValue::Object(level.as_obj()),
+                JValue::Object(level.as_obj()),
+                JValue::Object(pos.as_obj()),
+                JValue::Object(direction.as_obj()),
+                JValue::Object(neighbour_pos.as_obj()),
+                JValue::Object(neighbour.as_obj()),
+                JValue::Object(random.as_obj()),
+            ],
+        )
+        .and_then(|answer| answer.l());
+    match answer {
+        Ok(state) => read(env, &state),
+        Err(error) => threw(env, SHAPE, &error, before),
+    }
+}
+
+/// Whether mod code was rewritten to refuse the uses of a placeholder that call no method of it.
+fn guarded(env: &mut JNIEnv<'_>) -> bool {
+    env.get_static_field("decaf/rt/sandbox/Rewrite", "GUARDED", "Z")
+        .and_then(|guarded| guarded.z())
+        .unwrap_or(false)
+}
+
+/// Why `request` is not one [`reshape`] may run, `None` when it is.
+fn outside(request: &ShapeRequest<'_>) -> Option<String> {
+    let Some(step) = scope::horizontal_step(&request.direction) else {
+        return Some(format!(
+            "{:?} is no horizontal direction",
+            request.direction
+        ));
+    };
+    if scope::moved(request.pos, step) != request.neighbour_pos {
+        return Some(format!(
+            "the neighbour at {:?} is not one step from {:?} that way",
+            request.neighbour_pos, request.pos
+        ));
+    }
+    [
+        ("state", &request.state.block),
+        ("neighbour", &request.neighbour.block),
+    ]
+    .into_iter()
+    .find(|(_, block)| *block != request.block)
+    .map(|(which, block)| format!("its {which} is of {block}"))
 }
 
 /// The state the block answered.
@@ -161,14 +357,14 @@ fn read(env: &mut JNIEnv<'_>, state: &JObject<'_>) -> End {
 }
 
 /// The end of a call that failed with `error`. The exception is cleared.
-fn threw(env: &mut JNIEnv<'_>, error: &jni::errors::Error, before: Marks) -> End {
+fn threw(env: &mut JNIEnv<'_>, method: &str, error: &jni::errors::Error, before: Marks) -> End {
     if !env.exception_check().unwrap_or(false) {
-        return End::Unread(format!("{METHOD}: {error}"));
+        return End::Unread(format!("{method}: {error}"));
     }
     let exception = env.exception_occurred();
     let _ = env.exception_clear();
     let Ok(exception) = exception else {
-        return End::Unread(format!("{METHOD}: {error}"));
+        return End::Unread(format!("{method}: {error}"));
     };
     let text = text(env, &exception);
     // A `VirtualMachineError` or `LinkageError` is about this JVM, not the mod's answer.
@@ -249,27 +445,39 @@ fn marks() -> Result<Marks, String> {
 }
 
 /// The outcome, once nothing was refused or counted since `before`. A refusal without a count of
-/// its own is counted here, once.
-fn settled(block: &str, end: End, before: Marks) -> Placement {
+/// its own is counted here, once. So are the uses of [`scope::random_argument`], which the bridge
+/// takes for a placeholder's and thinks counted: once for all of this run's.
+fn settled(block: &str, method: &str, end: End, before: Marks) -> Placement {
     let read = bridge::try_with(|state| {
-        (
-            state.context_refusal_at(bridge::current_exec_context(), before.raised),
-            state.unknown_count(),
-        )
+        let context = bridge::current_exec_context();
+        let refusals: Vec<_> = (before.raised..state.context_refusal_count(context))
+            .filter_map(|index| state.context_refusal_at(context, index))
+            .collect();
+        (refusals, state.unknown_count())
     });
-    let (refusal, after) = match read {
+    let (refusals, after) = match read {
         Ok(read) => read,
-        Err(fail) => (Some(format!("bridge session: {fail:?}")), before.counted),
+        Err(fail) => (vec![format!("bridge session: {fail:?}")], before.counted),
     };
-    let counted = after.saturating_sub(before.counted);
+    let mut counted = after.saturating_sub(before.counted);
+    if refusals.iter().any(|why| uses_random(why)) {
+        super::count(format!("{method} of {block}: its random argument was used"));
+        counted += 1;
+    }
+    let refusal = refusals.into_iter().next();
     match concluded(end, refusal, counted) {
         Err((why, true)) => {
-            super::count(format!("{METHOD} of {block}: {why}"));
+            super::count(format!("{method} of {block}: {why}"));
             Placement::Refused { why, counted: 1 }
         }
         Err((why, false)) => Placement::Refused { why, counted },
         Ok(placement) => placement,
     }
+}
+
+/// Whether `refusal` is of a use of [`scope::random_argument`].
+fn uses_random(refusal: &str) -> bool {
+    refusal.contains(scope::RANDOM_ARGUMENT)
 }
 
 /// The rule of [`settled`]: the answer, or why there is none and whether that is still uncounted.

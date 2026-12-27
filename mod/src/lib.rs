@@ -351,6 +351,7 @@ impl mod_api::BlockPart for JavaPlacementPart {
         event: &mut StateForPlacementEvent<'_>,
     ) -> Option<Option<BlockState>> {
         let mut state = self.state.lock().ok()?;
+        let _held = game_dispatch::Held::new(&self.state);
         // A roof of a pack on HotSpot runs its Java there; every other block keeps its path.
         #[cfg(decaf_hotspot)]
         if let Some(at) = placement::covering(&state, &level, event.state) {
@@ -358,6 +359,44 @@ impl mod_api::BlockPart for JavaPlacementPart {
             return placement::answer(&mut state, at, level, dimension, event.state, event.context);
         }
         answer_state_for_placement(&mut state, level, event)
+    }
+}
+
+/// A block of a pack on HotSpot whose Java `updateShape` runs there (`placement::reshape`). A part
+/// of its own: [`JavaPlacementPart`] is on every interpreted block too, and a part subscribes to
+/// each hook it has a method for.
+#[cfg(decaf_hotspot)]
+pub(crate) struct JavaShapePart {
+    state: game_dispatch::StateHandle,
+    missed: Arc<placement::Missed>,
+}
+
+#[cfg(decaf_hotspot)]
+#[mod_api::sunrise_part]
+impl mod_api::BlockPart for JavaShapePart {
+    fn update_shape(
+        &self,
+        level: &mut dyn mod_api::LevelTicksHost,
+        event: &mut mod_api::UpdateShapeEvent,
+    ) -> Option<BlockState> {
+        placement::reshape(
+            &self.state,
+            &self.missed,
+            JAR_BUDGET,
+            &*level,
+            &placement::Update {
+                dimension: dimension_id(event.dimension),
+                pos: [event.pos.x, event.pos.y, event.pos.z],
+                state: event.state,
+                direction: event.direction,
+                neighbour_pos: [
+                    event.neighbour_pos.x,
+                    event.neighbour_pos.y,
+                    event.neighbour_pos.z,
+                ],
+                neighbour: event.neighbour,
+            },
+        )
     }
 }
 
@@ -814,7 +853,12 @@ impl Hooks for HorizonJava {
     /// Register scoped Sunrise block parts (placement and block-use hooks) for Java mod blocks.
     fn register(&self, registrar: &mut dyn Registrar, context: &RegistrationContext) {
         let mut state = self.lock();
-        content::register_placement_parts(&mut state, context, registrar, Arc::clone(&self.state));
+        content::register_placement_parts(
+            &mut state,
+            context,
+            registrar,
+            &game_dispatch::StateHandle::new(self),
+        );
         drop(state);
         content::register_block_parts(
             &self.state,
@@ -4119,6 +4163,8 @@ impl State {
     /// The log line and the report read the row, so both call this first.
     fn sync_counted(&mut self) {
         for jar in &mut self.jars {
+            #[cfg(decaf_hotspot)]
+            placement::drain(jar);
             jar.row.counted_since_start = counted_since(&jar.host, &jar.row.counted_baseline);
         }
     }
@@ -4147,6 +4193,9 @@ impl State {
         self.dig_starts = dig_starts::DigStarts::default();
         self.servers_started = self.servers_started.saturating_add(1);
         for jar in &mut self.jars {
+            // The last server's, so counted before the next one's baseline is taken.
+            #[cfg(decaf_hotspot)]
+            placement::drain(jar);
             // A later server's report counts only its own calls; the first one's counts every
             // call since the jar's start (nothing runs Java between the two but the game's
             // content and command registration, whose calls belong in this report).
@@ -4253,7 +4302,8 @@ struct JarRow {
     map_colors: map_colors::Tally,
     /// Item fuels the game accepted (`item_fuels.rs`).
     item_fuels: item_fuels::Tally,
-    /// The blocks whose Java placement runs on HotSpot, and what it answered (`placement.rs`).
+    /// The blocks whose Java placement and shape updates run on HotSpot, and what they answered
+    /// (`placement.rs`).
     /// Once, on the pack's primary row; `None` for a pack without any such jar.
     #[cfg(decaf_hotspot)]
     placement: Option<placement::Tally>,

@@ -1358,10 +1358,11 @@ public class NamesProbe implements net.fabricmc.api.ModInitializer {
 }
 
 /// Moog's Structure Lib on a client: `getStructureSetJsons("minecraft")` walks the game's structure
-/// sets and reads each with `Files.readString`. The probe compares every one with the pinned client
-/// jar's own bytes, by a digest over name and text, and nothing is counted. Any other content or
-/// size member on them, and `readString` of any other entry, is counted once each: the names zip
-/// does not hold those bytes. Needs the client jar too (`DECAF_FABRIC_CLIENT_JAR`).
+/// sets and reads each with `Files.readString`. Cristel Lib opens each with `Files.newInputStream`
+/// under an `InputStreamReader`. The probe compares every one with the pinned client jar's own
+/// text both ways, and nothing is counted. Any other content or size member on them, and either
+/// read of any other entry, is counted once each: the names zip does not hold those bytes.
+/// Needs the client jar too (`DECAF_FABRIC_CLIENT_JAR`).
 #[test]
 fn a_client_reads_the_games_structure_sets_and_nothing_else() {
     let Some(client) = std::env::var_os("DECAF_FABRIC_CLIENT_JAR").map(PathBuf::from) else {
@@ -1397,6 +1398,35 @@ fn a_client_reads_the_games_structure_sets_and_nothing_else() {
         }
         if (!read.equals(real)) throw new AssertionError(read);"#,
             None,
+        ),
+        (
+            "streams",
+            r#"var read = new java.util.TreeMap<String, String>();
+        for (String name : real.keySet()) {
+            Path file = game.findPath(name.substring(1)).get();
+            var text = new StringBuilder();
+            try (var in = new java.io.InputStreamReader(
+                    Files.newInputStream(file), java.nio.charset.StandardCharsets.UTF_8)) {
+                for (int c; (c = in.read()) >= 0;) text.append((char) c);
+            }
+            read.put(file.toString(), text.toString());
+        }
+        if (!read.equals(real)) throw new AssertionError(read);"#,
+            None,
+        ),
+        (
+            "other_stream",
+            r#"Files.newInputStream(game.findPath("version.json").get());"#,
+            Some(
+                "newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
+            ),
+        ),
+        (
+            "folder_stream",
+            r#"Files.newInputStream(sets);"#,
+            Some(
+                "newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
+            ),
         ),
         (
             "other",
@@ -1464,7 +1494,23 @@ public class SetsProbe implements net.fabricmc.api.ModInitializer {{
         )
         .unwrap();
         let report = launch_client(&inputs, &client, std::slice::from_ref(&probe));
-        assert_eq!(report["failed"], serde_json::json!([]), "{case}: {report}");
+        // A counted String or array cannot carry a placeholder. Its call must refuse
+        // even if the probe discards the result. A stream can carry a placeholder,
+        // and an unused long is counted without stopping the caller.
+        let failures = match case {
+            "other" | "bytes" | "folder" => {
+                let method = format!("java/nio/file/Files#{}", member.unwrap());
+                vec![format!(
+                    "main probe.SetsProbe: {method}: unknown value from counted host call {method} was used"
+                )]
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            report["failed"],
+            serde_json::json!(failures),
+            "{case}: {report}"
+        );
         let files: BTreeMap<String, u64> = counted(&report)
             .into_iter()
             .filter(|(key, _)| key.starts_with("java/nio/file/"))

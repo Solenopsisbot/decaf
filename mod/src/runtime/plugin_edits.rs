@@ -175,6 +175,20 @@ const PLACEMENT_FILES: [(&str, [u8; 32]); 9] = [
         ],
     ),
 ];
+/// C2ME 0.4.2-alpha.0.126's Mixin on `StructurePlaceSettings`, under the plugin of
+/// `PLACEMENT_FILES[6..9]`. At each `RETURN` of the constructor it puts the new object's own
+/// `processors` in a `Collections.synchronizedList`. It has no other handler, and no field of it
+/// carries the annotation its plugin looks for.
+pub(crate) const PLACE_SETTINGS_MIXIN: (&str, [u8; 32]) = (
+    "com/ishland/c2me/fixes/worldgen/threading_issues/mixin/threading/MixinStructurePlacementData",
+    [
+        0x4d, 0x7b, 0xd7, 0xbc, 0x6e, 0x34, 0x98, 0x5a, 0x0e, 0x05, 0xef, 0xe3, 0x23, 0x59, 0x09,
+        0x35, 0xa1, 0x41, 0x65, 0x18, 0xfa, 0x7a, 0xb9, 0x45, 0x74, 0x65, 0x54, 0xda, 0x41, 0x42,
+        0x57, 0xff,
+    ],
+);
+pub(crate) const PLACE_SETTINGS: &str =
+    "net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings";
 const SERVER_LEVEL: &str = "net/minecraft/server/level/ServerLevel";
 const LEVEL: &str = "net/minecraft/world/level/Level";
 const LEVEL_CHUNK: &str = "net/minecraft/world/level/chunk/LevelChunk";
@@ -210,6 +224,24 @@ fn placement_read<'a>(
         && (6..9).all(pinned)
 }
 
+/// Whether `mixin` on `target` is [`PLACE_SETTINGS_MIXIN`] under the one plugin that was read.
+fn place_settings_read<'a>(
+    target: &str,
+    mixin: &str,
+    configs: &PluginConfigs,
+    lookup: &Lookup<'a>,
+) -> bool {
+    let pinned = |(name, hash): (&str, [u8; 32])| {
+        lookup(name).is_some_and(|f| f.name.as_str() == name && sha256(&f.raw) == hash)
+    };
+    target == PLACE_SETTINGS
+        && mixin == PLACE_SETTINGS_MIXIN.0
+        && matches!(configs.plugins.get(mixin), Some(Some(plugins))
+            if plugins.len() == 1 && plugins.contains(PLACEMENT_FILES[6].0))
+        && pinned(PLACE_SETTINGS_MIXIN)
+        && PLACEMENT_FILES[6..9].iter().all(|file| pinned(*file))
+}
+
 impl SelectedMixin {
     /// This row only, for getBlockState at a known position. Callers must
     /// still check the complete launch selection and every other row.
@@ -223,8 +255,8 @@ const MAX_DEPTH: usize = 16;
 
 /// Feed every policy constant of this module into the persistent selection cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"plugin_edits-v4");
-    for (name, digest) in PLACEMENT_FILES {
+    sink(b"plugin_edits-v5");
+    for (name, digest) in PLACEMENT_FILES.into_iter().chain([PLACE_SETTINGS_MIXIN]) {
         sink(name.as_bytes());
         sink(&digest);
     }
@@ -364,6 +396,8 @@ impl Selection {
                 reviewed.placement_read_kept = true;
                 return Some(Arc::new(reviewed));
             }
+            let settings = selected.summary.opaque.is_none()
+                && place_settings_read(target, mixin, configs, lookup);
             let (plugin, why) = edit?;
             let reason = match &plugin {
                 Some(plugin) => format!("config plugin {plugin} may change {target}: {why}"),
@@ -386,6 +420,7 @@ impl Selection {
             let mut edited = selected.opaque(reason);
             edited.appends_pose = appends_pose;
             edited.placement_read_kept = placement;
+            edited.place_settings_kept = settings;
             Some(Arc::new(edited))
         });
         found.sort();
@@ -805,6 +840,7 @@ impl SelectedMixin {
         copy.empty_mixin_chain = false;
         copy.appends_pose = false;
         copy.placement_read_kept = false;
+        copy.place_settings_kept = false;
         copy.super_mixin = None;
         copy
     }
@@ -1020,6 +1056,119 @@ mod tests {
             for dep in deps {
                 check(Some(dep), false, false);
             }
+        }
+    }
+
+    /// The real files: C2ME's Mixin on `StructurePlaceSettings` stays opaque for every other gate
+    /// and opens the one it was read for, unless a byte of it, of its plugin or of what the plugin
+    /// runs differs, or another plugin may edit the class.
+    #[test]
+    #[ignore = "requires DECAF_BLOCK_CACHE_JARS with the pinned C2ME jar"]
+    fn the_settings_mixin_needs_its_file_its_plugin_and_the_plugins_helpers() {
+        use crate::runtime::hotspot_api::place_settings_open;
+        use crate::runtime::{LaunchMixinDecisions, Supplied};
+        use std::io::{Cursor, Read};
+        let dir = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        let jar = std::fs::read(dir.join("c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar")).unwrap();
+        let mut outer = zip::ZipArchive::new(Cursor::new(jar)).unwrap();
+        let mut files = BTreeMap::<String, Vec<u8>>::new();
+        let pins = [
+            PLACE_SETTINGS_MIXIN,
+            PLACEMENT_FILES[6],
+            PLACEMENT_FILES[7],
+            PLACEMENT_FILES[8],
+        ];
+        for (nested, pins) in [
+            (
+                "c2me-fabric-fixes-worldgen-threading-issues-mc26.3-0.4.2-alpha.0.126.jar",
+                &pins[..3],
+            ),
+            (
+                "c2me-fabric-base-mc26.3-0.4.2-alpha.0.126-all.jar",
+                &pins[3..],
+            ),
+        ] {
+            let mut inner = Vec::new();
+            outer
+                .by_name(&format!("META-INF/jars/{nested}"))
+                .unwrap()
+                .read_to_end(&mut inner)
+                .unwrap();
+            let mut inner = zip::ZipArchive::new(Cursor::new(inner)).unwrap();
+            for (name, hash) in pins {
+                let mut bytes = Vec::new();
+                inner
+                    .by_name(&format!("{name}.class"))
+                    .unwrap()
+                    .read_to_end(&mut bytes)
+                    .unwrap();
+                assert_eq!(sha256(&bytes), *hash, "{name}");
+                files.insert((*name).to_owned(), bytes);
+            }
+        }
+        let mixin = PLACE_SETTINGS_MIXIN.0;
+        let package = mixin.rsplit_once('/').unwrap().0.replace('/', ".");
+        let plugin = PLACEMENT_FILES[6].0.replace('/', ".");
+        let check = |changed: Option<&str>, plugins: &[Option<&str>], expected: bool| {
+            let mut files = files.clone();
+            if let Some(name) = changed {
+                // Leave the instructions and signatures alone.
+                let bytes = files.get_mut(name).unwrap();
+                let at = bytes.windows(5).position(|s| s == b".java").unwrap();
+                bytes[at + 1] = b'J';
+            }
+            let classes: BTreeMap<String, ClassFile> = files
+                .iter()
+                .map(|(name, bytes)| (name.clone(), ClassFile::parse(bytes).unwrap()))
+                .collect();
+            let lookup = |name: &str| classes.get(name);
+            let row = SelectedRow {
+                mod_id: "c2me".into(),
+                mixin: mixin.into(),
+                targets: [PLACE_SETTINGS.to_owned()].into_iter().collect(),
+            };
+            let rows = BTreeMap::from([(
+                mixin.to_owned(),
+                BTreeSet::from([PLACE_SETTINGS.to_owned()]),
+            )]);
+            let mut selection = Selection::build(&rows, vec![row], &lookup);
+            let configs: Vec<_> = plugins.iter().map(|p| config(&package, *p)).collect();
+            let plugins = selection.plugin_configs(&configs, &lookup);
+            let scan = PackScan::new([]).watch(plugins.watched());
+            selection.judge_plugins(&plugins, &lookup, &scan);
+            selection.resolve_graph_classes(&lookup, &|name| {
+                files.get(name).cloned().map(Supplied::Mod)
+            });
+            let cached = Selection::from_bytes(&selection.to_bytes()).unwrap();
+            for selection in [selection, cached] {
+                let m = &selection.on(PLACE_SETTINGS)[0];
+                assert_eq!(m.place_settings_kept, expected, "{changed:?} {configs:?}");
+                assert!(!m.keeps_placement_read());
+                assert!(!m.opaque("second edit".into()).place_settings_kept);
+                if expected {
+                    assert!(m.summary.opaque.is_some());
+                }
+                let mut host = StdHost::new();
+                host.set_launch_mixin_decisions(
+                    LaunchMixinDecisions::parse(&[format!("{mixin}\t1\t{PLACE_SETTINGS}")])
+                        .unwrap(),
+                );
+                host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+                let asked = || -> bool { panic!("a selection was handed over") };
+                assert_eq!(
+                    place_settings_open(&host, &asked),
+                    expected,
+                    "{changed:?} {configs:?}"
+                );
+            }
+        };
+        let read = Some(plugin.as_str());
+        check(None, &[read], true);
+        check(None, &[read, Some("other.Plugin")], false);
+        check(None, &[Some("other.Plugin")], false);
+        check(None, &[None], false);
+        for (name, _) in pins {
+            check(Some(name), &[read], false);
         }
     }
 

@@ -110,11 +110,16 @@ pub(crate) fn helper_loader(helper: &Value) -> Option<Value> {
     ))))
 }
 fn converter(prefix: &str) -> Value {
+    converter_of(prefix, ".json")
+}
+/// The record `new FileToIdConverter(prefix, extension)` builds. 26.3's canonical
+/// constructor stores its two arguments and does nothing else.
+pub(crate) fn converter_of(prefix: &str, extension: &str) -> Value {
     Value::Host(HostRef::of_values(
         HostKind::FileToIdConverter,
         &[
             Value::Ref(Some(prefix.to_owned())),
-            Value::Ref(Some(".json".into())),
+            Value::Ref(Some(extension.to_owned())),
         ],
     ))
 }
@@ -859,6 +864,42 @@ mod tests {
             ));
         }
         assert_eq!(host.unknown_host_call_count(), 6);
+    }
+
+    #[test]
+    fn a_constructed_converter_uses_both_of_its_components() {
+        let made = converter_of("textures", ".png");
+        let Value::Host(ref handle) = made else {
+            unreachable!()
+        };
+        assert_eq!(handle.file_converter_parts(), Some(("textures", ".png")));
+        let text = |v: Value| crate::host_ids::identifier_key(&v).map(str::to_owned);
+        let file = id_transform(
+            handle,
+            &crate::host_ids::identifier_of_text("demo:a/b"),
+            true,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(text(file.clone()).as_deref(), Some("demo:textures/a/b.png"));
+        assert_eq!(
+            id_transform(handle, &file, false).ok().and_then(text),
+            Some("demo:a/b".into())
+        );
+        // `json(prefix)` runs this constructor with ".json".
+        assert_eq!(converter_of("textures", ".json"), converter("textures"));
+        assert_ne!(made, converter("textures"));
+        // Listing resources is not modelled, whoever made the record.
+        let mut host = StdHost::with_counted_history();
+        for name in ["listMatchingResources", "listMatchingResourceStacks"] {
+            let call = MethodRef {
+                owner: CONVERTER.into(),
+                name: name.into(),
+                descriptor:
+                    "(Lnet/minecraft/server/packs/resources/ResourceManager;)Ljava/util/Map;".into(),
+            };
+            assert!(host_instance_call(&mut host, &call, &made, &[Value::Ref(None)]).is_none());
+        }
     }
 
     #[test]

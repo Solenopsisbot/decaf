@@ -1115,7 +1115,7 @@ public final class Carriers {
                 && cls.getInterfaces().length == 0 && isSafeFinalShim(owner);
     }
 
-    /** Only the pinned Fabric json(String) factory can initialize these final fields. */
+    /** Only the pinned Fabric json(String) factory and constructor can set these final fields. */
     static boolean isJsonConverterShim(Class<?> cls) {
         try {
             String owner = "net/minecraft/resources/FileToIdConverter";

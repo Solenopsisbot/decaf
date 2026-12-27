@@ -25,8 +25,8 @@ impl ClientVersion {
     const ENTRY: &str = "70444a856374443fbd57e4b23e9acfdd50309b25906ced3e3cf658abf25dd3ae";
     /// SHA-256 of [`Self::names`] over that jar: 34,227 names, each followed by a newline.
     const NAMES: &str = "2616c63acb3493adc5cc4ce248bf3b4307bdcf66625ccfb490197429f72149a6";
-    /// The only entries whose bytes are kept: Moog's Structure Lib reads every mod's structure
-    /// sets with `Files.readString`, the game's own among them.
+    /// The only entries whose bytes are kept: Moog's Structure Lib (`Files.readString`) and
+    /// Cristel Lib (`Files.newInputStream`) read the game's own structure sets.
     const READABLE: &str = "data/minecraft/worldgen/structure_set/";
     /// SHA-256 of [`Self::data`] over that jar: for each of the 21 `.json` entries under
     /// [`Self::READABLE`], in the jar's order, its name, a newline and its 7,882 bytes in all.

@@ -16933,6 +16933,76 @@ public class Converter {{
     );
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
     assert!(hotspot_counts(&report).is_empty(), "{report}");
+    // The record's own constructor, with any extension.
+    let report = launch(
+        "converter_constructor",
+        r#"
+        String a = new String("textures");
+        String e = new String(".png");
+        var made = new FileToIdConverter(a, e);
+        var twin = new FileToIdConverter(a, new String(".png"));
+        if (made.prefix() != a || made.extension() != e || twin.extension() == e
+                || made.getClass() != FileToIdConverter.class)
+            throw new AssertionError("constructor string identities");
+        if (made == twin || !made.equals(twin) || !twin.equals(made)
+                || made.hashCode() != 31 * a.hashCode() + e.hashCode()
+                || !made.toString().equals("FileToIdConverter[prefix=textures, extension=.png]"))
+            throw new AssertionError("constructed record");
+        var json = new FileToIdConverter("textures", ".json");
+        if (!json.equals(FileToIdConverter.json(a)) || !FileToIdConverter.json(a).equals(json)
+                || json.equals(made))
+            throw new AssertionError("constructor and factory");
+        var input = Identifier.parse("demo:foo/bar");
+        var file = made.idToFile(input);
+        if (!file.toString().equals("demo:textures/foo/bar.png") || !made.matches(file)
+                || json.matches(file) || !input.equals(made.fileToId(file)))
+            throw new AssertionError("constructed path round trip");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+    // Moog's Structure Lib's shape. The record is exact. The listener it goes to is still one
+    // counted constructor, and nothing reloads it.
+    let report = launch(
+        "converter_listener",
+        r#"
+        class Pieces extends
+                net.minecraft.server.packs.resources.SimpleJsonResourceReloadListener<String> {
+            static final FileToIdConverter FILES =
+                    new FileToIdConverter("msl_pieces_spawn_counts", ".json");
+            Pieces() { super(com.mojang.serialization.Codec.STRING, FILES); }
+            @Override protected void apply(java.util.Map<Identifier, String> prepared,
+                    net.minecraft.server.packs.resources.ResourceManager manager,
+                    net.minecraft.util.profiling.ProfilerFiller profiler) {
+                throw new AssertionError("a reload ran");
+            }
+        }
+        new Pieces();
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let counts = hotspot_counts(&report);
+    assert!(
+        matches!(counts.as_slice(), [(member, 1)]
+            if member.contains("SimpleJsonResourceReloadListener#<init>(")),
+        "{report}"
+    );
+    // A constructed record lists no resources, and does not hide that it cannot.
+    let report = launch(
+        "converter_listing",
+        r#"new FileToIdConverter("textures", ".png").listMatchingResources(null).size();"#,
+        &facts,
+    );
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+    assert!(
+        hotspot_counts(&report)
+            .iter()
+            .any(|(member, _)| member.contains("FileToIdConverter#listMatchingResources("))
+            || !report["bridge_refusals"].as_array().unwrap().is_empty(),
+        "{report}"
+    );
     let altered = s.dir.join(tag).join("unpinned.txt");
     let mut text = fs::read(&facts).unwrap();
     text.push(b'\n');
@@ -16945,10 +17015,28 @@ public class Converter {{
             "unverified file converter",
         ),
         (
-            "converter_direct",
+            "converter_constructor_unpinned",
             r#"new FileToIdConverter("textures", ".json");"#,
+            &altered,
+            "unverified file converter",
+        ),
+        (
+            "converter_constructor_null_prefix",
+            r#"new FileToIdConverter(null, ".json");"#,
             &facts,
-            "direct FileToIdConverter construction",
+            "missing file converter prefix",
+        ),
+        (
+            "converter_constructor_null_extension",
+            r#"new FileToIdConverter("textures", null);"#,
+            &facts,
+            "missing file converter extension",
+        ),
+        (
+            "converter_constructor_path",
+            r#"new FileToIdConverter("textures", ".PNG");"#,
+            &facts,
+            "unsupported file converter resource path",
         ),
         (
             "converter_null",
@@ -17667,6 +17755,15 @@ fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -
             cp.push(real_libs_dir().unwrap().join(name));
         }
     }
+    if tag == "applied-streams" {
+        for name in [
+            "joml-1.10.9.jar",
+            "netty-buffer-4.2.16.Final.jar",
+            "netty-common-4.2.16.Final.jar",
+        ] {
+            cp.push(real_libs_dir().unwrap().join(name));
+        }
+    }
     cp.push(dir.join("shims.jar"));
     let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
     run_cp.extend(cp.iter().cloned());
@@ -17805,6 +17902,100 @@ fn dye_codec_is_a_distinct_pinned_enum_with_lazy_fields() {
                 report["failed"][0].as_str().unwrap().contains(expected),
                 "{report}"
             );
+        }
+    });
+}
+
+/// Naturalist's snail shell: `component(CUSTOM_DATA, SnailShellBlock.colorData(DyeColor.BROWN))`,
+/// whose tag holds the dye's id, in a launch where a counted call has answered a number.
+#[test]
+fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
+    // `DyeColor.getTextColor` is not modelled. Its refusal is caught in a method of its own, as a
+    // handler ends what `TagLiterals` follows in the method it is in.
+    const SHELL: &str = r#"
+        class Shell {
+            static int zero = 0;
+            static void number() {
+                try {
+                    zero = net.minecraft.world.item.DyeColor.RED.getTextColor();
+                } catch (Throwable counted) {
+                }
+            }
+            static void done() {
+                net.minecraft.world.item.DyeColor.LIME.getFireworkColor();
+            }
+            static net.minecraft.world.item.component.CustomData data(net.minecraft.world.item.DyeColor color) {
+                var tag = new net.minecraft.nbt.CompoundTag();
+                tag.putInt("Color", color.getId());
+                return net.minecraft.world.item.component.CustomData.of(tag);
+            }
+            static net.minecraft.world.item.component.CustomData brown() {
+                return data(net.minecraft.world.item.DyeColor.BROWN);
+            }
+            static net.minecraft.world.item.component.CustomData any() {
+                return data(net.minecraft.world.item.DyeColor.values()[zero]);
+            }
+            static net.minecraft.world.item.component.CustomData chosen() {
+                return data(zero == 0 ? net.minecraft.world.item.DyeColor.WHITE
+                        : net.minecraft.world.item.DyeColor.RED);
+            }
+            static net.minecraft.world.item.component.CustomData shifted() {
+                var tag = new net.minecraft.nbt.CompoundTag();
+                tag.putInt("Color", net.minecraft.world.item.DyeColor.BROWN.getId() + zero);
+                return net.minecraft.world.item.component.CustomData.of(tag);
+            }
+        }
+        Shell.number();
+    "#;
+    registration_probe("dye-id-data", |launch, facts| {
+        let count = |report: &Value, member: &str| -> usize {
+            hotspot_counts(report)
+                .iter()
+                .filter(|(name, _)| name.contains(member))
+                .map(|(_, n)| n)
+                .sum()
+        };
+        let kept = launch(
+            "dye_id_kept",
+            &format!(
+                r#"{SHELL}
+                if (net.minecraft.world.item.DyeColor.BROWN.getId() != 12) throw new AssertionError("id");
+                if (Shell.brown().isEmpty()) throw new AssertionError("empty");
+                Shell.done();
+                "#
+            ),
+            facts,
+        );
+        // The caught refusal may be in `failed`, which would hide an assertion, so the last
+        // statement shows that the probe ran to its end. Nothing between the two counted.
+        assert_eq!(count(&kept, "DyeColor#getTextColor"), 1, "{kept}");
+        assert_eq!(count(&kept, "DyeColor#getFireworkColor"), 1, "{kept}");
+        assert_eq!(hotspot_counts(&kept).len(), 2, "{kept}");
+
+        for case in ["any", "chosen", "shifted"] {
+            let report = launch(
+                &format!("dye_id_{case}"),
+                &format!("{SHELL} Shell.{case}();"),
+                facts,
+            );
+            assert_eq!(count(&report, "DyeColor#getId"), 0, "{case}: {report}");
+            assert_eq!(count(&report, "CompoundTag#putInt"), 1, "{case}: {report}");
+        }
+
+        // On any other surface `getId` itself is refused.
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        let report = launch(
+            "dye_id_unpinned",
+            &format!("{SHELL} Shell.brown(); Shell.done();"),
+            &altered,
+        );
+        assert_eq!(count(&report, "DyeColor#getId"), 1, "{report}");
+        for member in ["CompoundTag#putInt", "DyeColor#getFireworkColor"] {
+            assert_eq!(count(&report, member), 0, "{member}: {report}");
         }
     });
 }
@@ -18537,22 +18728,25 @@ fn inclusive_range_codecs_reach_only_their_name_and_an_alternative() {
             Codec open = RecordCodecBuilder.create(i -> i.group(
                     ((Codec) Codec.INT).fieldOf("min_inclusive").orElse(1).forGetter(unused),
                     ((Codec) Codec.INT).fieldOf("max_inclusive").orElse(2).forGetter(unused)).apply(i, pair));
-            Codec[] ranges = {{ {INT}, {}, {} }};
+            // DFU reads the name internally. Direct mod reads and array storage refuse.
+            Codec ints = {INT};
+            Codec doubles = {};
+            Codec floats = {};
             Codec[] leaves = {{ Codec.INT, Codec.DOUBLE, Codec.FLOAT }};
             var pattern = java.util.regex.Pattern.compile(
                     "net\\.minecraft\\.util\\.ExtraCodecs\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+");
-            var first = pattern.matcher(ranges[0].toString());
-            if (!first.find()) throw new AssertionError("no pair function in " + ranges[0]);
+            String combined = Codec.withAlternative(ints, open).toString();
+            var first = pattern.matcher(combined);
+            if (!first.find()) throw new AssertionError("no pair function in " + combined);
             for (int n = 0; n < 3; n++) {{
-                String seen = Codec.withAlternative(ranges[n], open).toString();
+                Codec range = n == 0 ? ints : (n == 1 ? doubles : floats);
+                String seen = Codec.withAlternative(range, open).toString();
                 String expected = Codec.withAlternative(vanilla.apply(leaves[n]), open).toString();
                 // One call site: the same function in all three.
-                String own = ranges[n].toString();
-                if (!own.equals(vanilla.apply(leaves[n]).toString().replace(pair.toString(), first.group())))
-                    throw new AssertionError(own);
-                if (!seen.equals(expected.replace(vanilla.apply(leaves[n]).toString(), own)))
+                String plain = vanilla.apply(leaves[n]).toString();
+                if (!seen.equals(expected.replace(plain, plain.replace(pair.toString(), first.group()))))
                     throw new AssertionError(seen + " is not " + expected);
-                if (!Codec.withAlternative(ranges[n], open).fieldOf("r").keys(JavaOps.INSTANCE)
+                if (!Codec.withAlternative(range, open).fieldOf("r").keys(JavaOps.INSTANCE)
                         .distinct().toList().equals(List.of("r"))) throw new AssertionError("field");
             }}
         "#,
@@ -18596,6 +18790,8 @@ fn inclusive_range_codecs_reach_only_their_name_and_an_alternative() {
                     "Codec.withAlternative(range, (Codec) Codec.STRING).encodeStart(JavaOps.INSTANCE, 1);",
                     facts,
                 ),
+                ("direct_name", "range.toString();", facts),
+                ("array", "Codec[] stored = { range };", facts),
                 ("parse", "range.parse(JavaOps.INSTANCE, 1);", facts),
                 ("map", "range.xmap(x -> x, x -> x);", facts),
                 (
@@ -18650,6 +18846,226 @@ fn inclusive_range_codecs_reach_only_their_name_and_an_alternative() {
             Some("biome/Biome#CODEC"),
             &[(field, 1), ("biome/Biome#CODEC", 1)],
         );
+    });
+}
+
+/// Lithostitched's `AddBiomeSpawnsModifier` and `AddStructureTemplatesModifier`:
+/// `ExtraCodecs.compactListCodec` over a record codec of its own and over `Identifier.CODEC`. The
+/// result is DFU's own codec, so nothing counts. The element is asked what the game asks, in order.
+#[test]
+fn compact_list_codecs_are_exact_over_a_known_element() {
+    const COMPACT: &str = "net.minecraft.util.ExtraCodecs.compactListCodec";
+    registration_probe("compact-list", |launch, facts| {
+        let result = launch(
+            "compact_exact",
+            &format!(
+                r#"
+            record Spawner(String type, int weight) {{}}
+            Codec<Spawner> spawner = RecordCodecBuilder.create(i -> i.group(
+                    Codec.STRING.fieldOf("type").forGetter(Spawner::type),
+                    Codec.INT.fieldOf("weight").forGetter(Spawner::weight)).apply(i, Spawner::new));
+            for (Codec element : new Codec[] {{ spawner, net.minecraft.resources.Identifier.CODEC, Codec.STRING }}) {{
+                Codec made = {COMPACT}(element);
+                String vanilla = Codec.either(element.listOf(), element).xmap(x -> x, x -> x).toString();
+                if (made.getClass() != Codec.INT.xmap(x -> x, x -> x).getClass() || !made.toString().equals(vanilla)
+                        || !made.toString().equals("EitherCodec[first=ListCodec[" + element + "], second=" + element + "][xmapped]"))
+                    throw new AssertionError(made + " is not " + vanilla);
+                if (made == {COMPACT}(element)) throw new AssertionError("one codec for two calls");
+                if (!made.fieldOf("f").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("f"))
+                        || !made.optionalFieldOf("f").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("f")))
+                    throw new AssertionError("field");
+            }}
+            Codec<List<Spawner>> spawners = {COMPACT}(spawner);
+            Spawner pig = new Spawner("pig", 1), cow = new Spawner("cow", 2);
+            Object one = Map.of("type", "pig", "weight", 1);
+            if (!spawners.parse(JavaOps.INSTANCE, one).getOrThrow().equals(List.of(pig))
+                    || !spawners.parse(JavaOps.INSTANCE, List.of(one)).getOrThrow().equals(List.of(pig))
+                    || !spawners.parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty()
+                    || !spawners.parse(JavaOps.INSTANCE, 7).isError())
+                throw new AssertionError("decode");
+            if (!spawners.encodeStart(JavaOps.INSTANCE, List.of(pig)).getOrThrow().equals(one)
+                    || !(spawners.encodeStart(JavaOps.INSTANCE, List.of(pig, cow)).getOrThrow() instanceof List<?> two)
+                    || two.size() != 2 || !two.get(0).equals(one)
+                    || !(spawners.encodeStart(JavaOps.INSTANCE, List.of()).getOrThrow() instanceof List<?> none)
+                    || !none.isEmpty())
+                throw new AssertionError("encode");
+
+            var asked = new java.util.ArrayList<String>();
+            Codec<Integer> own = new Codec<Integer>() {{
+                public <T> com.mojang.serialization.DataResult<T> encode(Integer value,
+                        com.mojang.serialization.DynamicOps<T> ops, T prefix) {{ throw new AssertionError(); }}
+                public <T> com.mojang.serialization.DataResult<com.mojang.datafixers.util.Pair<Integer, T>> decode(
+                        com.mojang.serialization.DynamicOps<T> ops, T input) {{ throw new AssertionError(); }}
+                public Codec<List<Integer>> listOf() {{ asked.add("list"); return Codec.list(this); }}
+                public String toString() {{ asked.add("name"); return "own"; }}
+            }};
+            {COMPACT}(own);
+            if (!asked.equals(List.of("list", "name", "name"))) throw new AssertionError(asked);
+            class Named extends RuntimeException {{}}
+            var thrown = new Named();
+            try {{
+                {COMPACT}(new Codec<Integer>() {{
+                    public <T> com.mojang.serialization.DataResult<T> encode(Integer value,
+                            com.mojang.serialization.DynamicOps<T> ops, T prefix) {{ throw new AssertionError(); }}
+                    public <T> com.mojang.serialization.DataResult<com.mojang.datafixers.util.Pair<Integer, T>> decode(
+                            com.mojang.serialization.DynamicOps<T> ops, T input) {{ throw new AssertionError(); }}
+                    public String toString() {{ throw thrown; }}
+                }});
+                throw new AssertionError("no throw");
+            }} catch (Named e) {{
+                if (e != thrown) throw new AssertionError("another exception");
+            }}
+            try {{
+                {COMPACT}((Codec<Object>) null);
+                throw new AssertionError("null");
+            }} catch (NullPointerException e) {{
+                if (!"Cannot invoke \"com.mojang.serialization.Codec.listOf()\" because \"elementCodec\" is null"
+                        .equals(e.getMessage())) throw new AssertionError(e.getMessage());
+            }}
+        "#
+            ),
+            facts,
+        );
+        assert_registration("compact_exact", &result, None, &[]);
+
+        // A counted codec inside the element keeps its name and data unknown.
+        let biome = "net.minecraft.world.level.biome.Biome.CODEC";
+        let report = launch(
+            "compact_unknown_name",
+            &format!("{COMPACT}(((Codec<Object>) (Codec) {biome}).listOf());"),
+            facts,
+        );
+        assert_registration(
+            "compact_unknown_name",
+            &report,
+            Some("biome/Biome#CODEC"),
+            &[("biome/Biome#CODEC", 1)],
+        );
+    });
+}
+
+/// Lithostitched's `ConditionProcessor`: `compactListCodec` over `StructureProcessorType.SINGLE_CODEC`
+/// as two record fields, one with a default. The read and the call both count, and only
+/// `fieldOf(String)` accepts the result.
+#[test]
+fn counted_compact_lists_only_permit_a_required_field_of_the_processor_codec() {
+    const COMPACT: &str = "net.minecraft.util.ExtraCodecs.compactListCodec";
+    let call = "util/ExtraCodecs#compactListCodec(Lcom/mojang/serialization/Codec;)";
+    let leaf = "StructureProcessorType#SINGLE_CODEC";
+    let single = "StructureProcessorType.SINGLE_CODEC";
+    registration_probe("compact-processors", |launch, facts| {
+        let dir = surface().dir.join("compact-processors");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let biome = "net.minecraft.world.level.biome.Biome.CODEC";
+        let field = r#"list.fieldOf("then");"#;
+        let beside =
+            format!(r#"{field} {COMPACT}((Codec<Object>) (Codec) {biome}).fieldOf("else");"#);
+        let once = [(leaf, 1), (call, 1)];
+        let shared = [(leaf, 1), (call, 2), ("biome/Biome#CODEC", 1)];
+        let other = [("biome/Biome#CODEC", 1), (call, 1)];
+        for (name, element, body, failure, expected, surface) in [
+            (
+                "compact_record",
+                single,
+                r#"record Branch(Object first, Object second) {}
+                   MapCodec<Branch> map = RecordCodecBuilder.mapCodec(i -> i.group(
+                           list.fieldOf("then").forGetter(v -> { throw new AssertionError("eager getter"); }),
+                           list.fieldOf("else").orElse(List.of()).forGetter(v -> { throw new AssertionError("eager getter"); }))
+                           .apply(i, Branch::new));
+                   if (!map.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("then", "else")))
+                       throw new AssertionError("record");"#,
+                None,
+                &once[..],
+                facts,
+            ),
+            (
+                "compact_name",
+                single,
+                "list.toString();",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "compact_decode",
+                single,
+                "list.parse(JavaOps.INSTANCE, List.of());",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "compact_encode",
+                single,
+                "list.encodeStart(JavaOps.INSTANCE, List.of());",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "compact_present",
+                single,
+                r#"list.fieldOf("then").codec().parse(JavaOps.INSTANCE, Map.of("then", List.of()));"#,
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "compact_list",
+                single,
+                "list.listOf();",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "compact_optional",
+                single,
+                r#"list.optionalFieldOf("then");"#,
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "compact_map",
+                single,
+                "list.xmap(x -> x, x -> x);",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "compact_unpinned",
+                single,
+                field,
+                Some(call),
+                &once[..],
+                changed.as_path(),
+            ),
+            // Any other counted codec leaves the ordinary placeholder, also beside an admitted one.
+            ("compact_biome", biome, field, Some(call), &other[..], facts),
+            (
+                "compact_shared_key",
+                single,
+                beside.as_str(),
+                Some(call),
+                &shared[..],
+                facts,
+            ),
+        ] {
+            let report = launch(
+                name,
+                &format!(
+                    "Codec<Object> list = (Codec<Object>) (Codec) {COMPACT}((Codec<Object>) (Codec) {element}); {body}"
+                ),
+                surface,
+            );
+            assert_registration(name, &report, failure, expected);
+        }
     });
 }
 
@@ -19200,6 +19616,129 @@ fn fluid_variant_codec_is_the_transfer_apis_record() {
                     .any(|(k, n)| k.contains("FluidVariant#CODEC") && *n == 1),
                 "{report}"
             );
+        }
+    });
+}
+
+/// `StreamCodec.apply` on two vanilla statics: Enchanting Infuser's
+/// `ItemEnchantments.STREAM_CODEC.apply(ByteBufCodecs::optional)` in a composite, and Traveler's
+/// Backpack's `TypedDataComponent.STREAM_CODEC.apply(ByteBufCodecs.list()).map(..)`. Building them
+/// counts nothing and runs no callback. Wire operations, an unpinned surface and a field without
+/// a proof still count.
+#[test]
+fn static_stream_codecs_take_an_applied_operation() {
+    const CODECS: &str = r#"
+        final class Shapes {
+            static final net.minecraft.network.codec.StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf,
+                    net.minecraft.world.item.enchantment.ItemEnchantments> ENCHANTMENTS =
+                    net.minecraft.world.item.enchantment.ItemEnchantments.STREAM_CODEC;
+            static final net.minecraft.network.codec.StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf,
+                    net.minecraft.core.component.TypedDataComponent<?>> TYPED =
+                    net.minecraft.core.component.TypedDataComponent.STREAM_CODEC;
+        }
+        record Message(int id, java.util.Optional<net.minecraft.world.item.enchantment.ItemEnchantments> held) {}
+        net.minecraft.network.codec.StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf,
+                java.util.Optional<net.minecraft.world.item.enchantment.ItemEnchantments>> optional =
+                Shapes.ENCHANTMENTS.apply(net.minecraft.network.codec.ByteBufCodecs::optional);
+        net.minecraft.network.codec.StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf, Message> message =
+                net.minecraft.network.codec.StreamCodec.composite(
+                        net.minecraft.network.codec.ByteBufCodecs.VAR_INT, Message::id,
+                        optional, Message::held, Message::new);
+        net.minecraft.network.codec.StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf,
+                List<net.minecraft.core.component.TypedDataComponent<?>>> list =
+                Shapes.TYPED.apply(net.minecraft.network.codec.ByteBufCodecs.list());
+        net.minecraft.network.codec.StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf, String> mapped =
+                list.map(v -> { throw new AssertionError("eager"); }, v -> { throw new AssertionError("eager"); });
+    "#;
+    registration_probe("applied-streams", |launch, facts| {
+        let built = launch(
+            "applied_streams",
+            &format!(
+                r#"{CODECS}
+            if (Shapes.ENCHANTMENTS != net.minecraft.world.item.enchantment.ItemEnchantments.STREAM_CODEC
+                    || Shapes.TYPED != net.minecraft.core.component.TypedDataComponent.STREAM_CODEC
+                    || (Object) Shapes.TYPED == Shapes.ENCHANTMENTS)
+                throw new AssertionError("static identity");
+            Object[] objects = {{Shapes.ENCHANTMENTS, Shapes.TYPED, optional, message, list, mapped}};
+            String[] names = {{"StreamCodec$7", "TypedDataComponent$1", "ByteBufCodecs$25",
+                    "StreamCodec$8", "ByteBufCodecs$26", "StreamCodec$4"}};
+            for (int i = 0; i < names.length; i++)
+                if (!objects[i].getClass().getName().endsWith(names[i]))
+                    throw new AssertionError(names[i] + " is " + objects[i].getClass());
+            // The operation gets the static itself, once, and its answer is the result.
+            int[] calls = {{0}};
+            var same = Shapes.TYPED.apply(codec -> {{
+                calls[0]++;
+                if (codec != (Object) Shapes.TYPED) throw new AssertionError("receiver");
+                return codec;
+            }});
+            if (same != (Object) Shapes.TYPED || calls[0] != 1)
+                throw new AssertionError("apply result");
+            if (Shapes.ENCHANTMENTS.apply(net.minecraft.network.codec.ByteBufCodecs::optional) == (Object) optional)
+                throw new AssertionError("optional allocates");
+        "#
+            ),
+            facts,
+        );
+        assert_eq!(built["failed"], serde_json::json!([]), "{built}");
+        assert!(hotspot_counts(&built).is_empty(), "{built}");
+
+        for (id, operation, member) in [
+            (
+                "applied_static_decode",
+                "Shapes.TYPED.decode(null);",
+                "#decode",
+            ),
+            (
+                "applied_static_encode",
+                "Shapes.ENCHANTMENTS.encode(null, null);",
+                "#encode",
+            ),
+            ("applied_list_decode", "list.decode(null);", "#decode"),
+            (
+                "applied_message_encode",
+                "message.encode(null, null);",
+                "#encode",
+            ),
+        ] {
+            let report = launch(id, &format!("{CODECS}{operation}"), facts);
+            let counts = hotspot_counts(&report);
+            assert!(
+                !counts.is_empty() && counts.iter().all(|(k, _)| k.contains(member)),
+                "{id}: {report}"
+            );
+        }
+
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        for (id, field, member, surface) in [
+            (
+                "applied_enchantments_unpinned",
+                "net.minecraft.world.item.enchantment.ItemEnchantments",
+                "ItemEnchantments#STREAM_CODEC",
+                altered.as_path(),
+            ),
+            (
+                "applied_typed_unpinned",
+                "net.minecraft.core.component.TypedDataComponent",
+                "TypedDataComponent#STREAM_CODEC",
+                altered.as_path(),
+            ),
+            (
+                "applied_unproven",
+                "net.minecraft.world.item.enchantment.Enchantment",
+                "Enchantment#STREAM_CODEC",
+                facts,
+            ),
+        ] {
+            let body = format!(
+                "{field}.STREAM_CODEC.apply(net.minecraft.network.codec.ByteBufCodecs::optional);"
+            );
+            let report = launch(id, &body, surface);
+            assert_registration(id, &report, Some(member), &[(member, 1)]);
         }
     });
 }

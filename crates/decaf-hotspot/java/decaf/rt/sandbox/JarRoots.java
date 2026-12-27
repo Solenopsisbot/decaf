@@ -71,8 +71,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *     name question as it would over the game jar (existence, {@code ..} and {@code //}
  *     normalisation, implicit folders, listing order; compared entry by entry against the real jar
  *     on JDK 25.0.5). Content and size are not the game's: those members are counted too. The one
- *     exception is {@code Files.readString} of an entry the launcher filled with the verified client
- *     jar's own bytes ({@link #filled}).
+ *     exception is {@code Files.readString} and {@code Files.newInputStream} of an entry the
+ *     launcher filled with the verified client jar's own bytes ({@link #filled}).
  * <li>{@code java-home}: {@code java}, whose one root is {@code Paths.get(System.getProperty("java.home"))}
  *     ({@code ModDiscoverer.createJavaMod}), a default-file-system directory. Only {@code findPath}
  *     comes here: an absent name answers {@code Optional.empty()}, as Fabric's does; a name the
@@ -101,7 +101,7 @@ public final class JarRoots {
     /**
      * wave-1220 P2: those whose archive holds only the real jar's entry names ({@code names-only}):
      * every member that reads an entry's bytes or size is counted too ({@link #permits}), but
-     * for {@code readString} of a {@link #filled} entry.
+     * for a {@link #WHOLE} read of a {@link #filled} entry.
      */
     private static final Set<FileSystem> NAMES_ONLY = Collections.newSetFromMap(new IdentityHashMap<>());
     /** The {@code Path} members that print or hand out the archive's own path. */
@@ -113,6 +113,12 @@ public final class JarRoots {
     private static final Set<String> CONTENT = Set.of(
             "readAllBytes", "readString", "readAllLines", "lines", "newInputStream", "newBufferedReader",
             "size", "copy", "move");
+    /**
+     * Those of {@link #CONTENT} that a {@link #filled} entry answers: Moog's Structure Lib reads the
+     * game's structure sets with the first, Cristel Lib with the second. Both hand out the entry's
+     * bytes from its start and nothing else.
+     */
+    private static final Set<String> WHOLE = Set.of("readString", "newInputStream");
     /**
      * Directory streams the JDK opened over {@link #FILE_SYSTEMS} for a mod. Weak, so a stream the
      * mod dropped goes. Every key is a JDK zip directory stream, whose {@code equals} and {@code
@@ -312,7 +318,7 @@ public final class JarRoots {
      * {@link #ours} ({@link #onlyOurs}), may run as the JDK's own here: not when it prints or hands
      * out the archive's path and an operand lies on an {@code unplaced} or {@code names-only} file
      * system, nor when it reads bytes or a size and an operand lies on a {@code names-only} one
-     * (except {@code readString} of a {@link #filled} entry, whose bytes are the game jar's).
+     * (except a {@link #WHOLE} read of a {@link #filled} entry, whose bytes are the game jar's).
      * {@code Models} counts the call then.
      */
     public static boolean permits(String owner, String name, Object[] args) {
@@ -325,7 +331,7 @@ public final class JarRoots {
                 FileSystem fs = ((Path) arg).getFileSystem();
                 if (placing && UNPLACED.contains(fs)) return false;
                 if (content && NAMES_ONLY.contains(fs)
-                        && !(name.equals("readString") && filled((Path) arg))) return false;
+                        && !(WHOLE.contains(name) && filled((Path) arg))) return false;
             }
         }
         return true;

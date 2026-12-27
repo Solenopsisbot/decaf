@@ -537,7 +537,17 @@ public class ModClassLoader extends URLClassLoader {
             Scale.end(Scale.WEAVE);
         }
         boolean unchanged = woven == bytes;
-        if (decaf.rt.sandbox.AsyncFiles.watched(name)) {
+        // The Sunrise roof callbacks are reviewed on the original class bodies.
+        // Like listener proofs, they need a match on both cold and warm loads,
+        // and must decline if Mixin supplied different bytes.
+        if (decaf.rt.sandbox.AsyncFiles.watched(name) || switch (name) {
+            case "net.kikoz.mcwroofs.objects.roofs.RoofBlock",
+                 "net.kikoz.mcwroofs.objects.roofs.BaseRoof",
+                 "net.kikoz.mcwroofs.objects.roofs.Lower",
+                 "net.kikoz.mcwroofs.objects.roofs.Steep",
+                 "net.kikoz.mcwroofs.objects.roofs.SteepRoof" -> true;
+            default -> false;
+        }) {
             sourceDigests.put(name, (unchanged ? "" : WOVEN) + decaf.rt.sandbox.AsyncFiles.digest(woven));
         }
         // Re-review 2 B3: mod bytecode (woven included: a mixin's code lands in its target) that

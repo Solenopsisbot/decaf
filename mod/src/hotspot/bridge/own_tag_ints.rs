@@ -14,7 +14,10 @@
 //! (`HostContext::own_tag_ints_open`). `putInt` also needs a number that is the mod's own: a
 //! counted call answers a made-up `0` that nothing marks, so once one has answered a number
 //! (`StdHost::counted_call_gave_a_number`) a later `putInt` is kept only when the mod's code pushes
-//! its key and number as constants, on a tag the same method made (`decaf.rt.TagLiterals`). `of` a
+//! its key and number as constants, on a tag the same method made (`decaf.rt.TagLiterals`). The
+//! number may be `DyeColor.getId()` of a constant the code names there or in the call of that
+//! method, as Naturalist's snail shell has it, while `State::dye_ids_open` says that `getId` is
+//! answered exactly. `of` a
 //! tag that holds such a number must be proven by the same code, to hold exactly what it holds: a
 //! `putInt` the mod skipped over that `0` would not be seen here. Both proofs read the mod's
 //! bytes as they were defined, after Mixin.
@@ -29,6 +32,8 @@ use crate::runtime::{Nbt, NbtCompound};
 pub(super) const PUT_INT: jint = 10;
 /// `putInt` that is kept only as a proven constant. No row has it.
 const PUT_INT_LITERAL: jint = 11;
+/// The same, or the proven id of a dye constant. No row has it.
+const PUT_INT_PROVEN: jint = 12;
 pub(super) const CUSTOM_DATA: &str = "net/minecraft/world/item/component/CustomData";
 
 /// Whether a counted call has answered a number, asked again only when another one counted.
@@ -62,10 +67,12 @@ impl State {
         if !self.backend.model_context().own_tag_ints_open() {
             return Ok(None);
         }
-        Ok(Some(if self.own_tag_ints.counted {
-            PUT_INT_LITERAL
-        } else {
+        Ok(Some(if !self.own_tag_ints.counted {
             PUT_INT
+        } else if self.dye_ids_open() {
+            PUT_INT_PROVEN
+        } else {
+            PUT_INT_LITERAL
         }))
     }
 
@@ -86,13 +93,14 @@ impl State {
         if env.get_array_length(args)? != 1 || !self.backend.model_context().own_tag_ints_open() {
             return Ok(None);
         }
+        let dye_ids = self.dye_ids_open();
         let tag = env.get_object_array_element(args, 0)?;
         let entries: JObjectArray = env
             .call_static_method(
                 COMPOUND_TAGS_RUNTIME,
                 "ints",
-                "(Ljava/lang/Object;)[Ljava/lang/Object;",
-                &[JValue::Object(&tag)],
+                "(Ljava/lang/Object;Z)[Ljava/lang/Object;",
+                &[JValue::Object(&tag), JValue::Bool(dye_ids.into())],
             )?
             .l()?
             .into();

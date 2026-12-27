@@ -181,10 +181,54 @@ fn entity_builds_json(refusals: Option<&bridge::entity_refusals::Refusals>) -> s
     })
 }
 
-/// Name the slot of both `--fabric-epoch-ladder` diagnostics.
+/// The report's `fabric_registry_attempts` (horizon-native-java `registry_attempts.rs`), in the
+/// ladder's slots. Null when nothing recorded.
+fn registry_attempts_json(
+    attempts: Option<&horizon_native_java::registry_attempts::RegistryAttempts>,
+) -> serde_json::Value {
+    use horizon_native_java::registry_attempts::{Operand, ROWS, Status};
+    let Some(attempts) = attempts else {
+        return serde_json::Value::Null;
+    };
+    let operand = |operand: &Operand| match operand {
+        Operand::Registry(id) => json!({"registry": id}),
+        Operand::Id(id) => json!({"id": id}),
+        Operand::Key { registry, id } => json!({"key": {"registry": registry, "id": id}}),
+        Operand::Placeholder(member) => json!({"placeholder": member}),
+        Operand::Null => json!({"null": true}),
+        Operand::Unnamed(kind) => json!({"unnamed": kind}),
+        Operand::TooLong => json!({"too_long": true}),
+    };
+    json!({
+        "attempts": attempts.attempts(),
+        "counted": attempts.counted,
+        "refused": attempts.refused,
+        "threw": attempts.threw,
+        "rows": attempts.rows.iter().map(|row| json!({
+            "seq": row.seq,
+            "slot": row.slot,
+            "member": row.member,
+            "status": match row.status {
+                Status::Counted => "counted",
+                Status::Refused => "refused",
+                Status::Threw => "threw",
+            },
+            "host_total": row.host_total,
+            "rewound": row.rewound,
+            // Both null when no returning call explained the count.
+            "registry": row.operands.as_ref().map(|named| operand(&named.registry)),
+            "ids": row.operands.as_ref()
+                .map(|named| named.ids.iter().map(operand).collect::<Vec<_>>()),
+        })).collect::<Vec<_>>(),
+        "rows_kept": ROWS,
+    })
+}
+
+/// Name the slot of every `--fabric-epoch-ladder` diagnostic.
 fn diagnostic_slot(label: &str) {
     horizon_native_java::epoch_ladder::slot(label);
     let _ = bridge::try_with(|s| {
+        s.backend.host().registry_attempts_slot(label);
         if let Some(refusals) = &mut s.entity_refusals {
             refusals.slot(label);
         }
@@ -540,6 +584,7 @@ pub(crate) fn run<'vm>(
                 // A session that cannot record leaves the field null and the launch as it was.
                 let _ = bridge::try_with(|s| {
                     s.entity_refusals = Some(bridge::entity_refusals::Refusals::at("open"));
+                    s.backend.host().record_registry_attempts("open");
                 });
             }
             let opened = plan.open(env, &jfacts).and_then(|()| {
@@ -868,6 +913,10 @@ pub(crate) fn run<'vm>(
                     .flatten();
                 report["fabric_entity_build_refusals"] = entity_builds_json(refusals.as_ref());
                 report["fabric_entity_factory_refusals"] = entity_refusals_json(refusals);
+                let attempts = bridge::try_with(|s| s.backend.host().take_registry_attempts())
+                    .ok()
+                    .flatten();
+                report["fabric_registry_attempts"] = registry_attempts_json(attempts.as_deref());
             }
             if args.fabric_config.game_effects.is_some() {
                 report["game_file_selection_sha256"] =
@@ -1176,7 +1225,9 @@ mod stale_surface_tests {
 
 #[cfg(test)]
 mod epoch_ladder_tests {
-    use super::{entity_builds_json, entity_refusals_json, epoch_ladder_json};
+    use super::{
+        entity_builds_json, entity_refusals_json, epoch_ladder_json, registry_attempts_json,
+    };
     use crate::bridge::entity_refusals::{Blocker, BuildState, Companion, Refusals};
     use horizon_native_java::epoch_ladder::{Ladder, Row};
     use serde_json::json;
@@ -1315,6 +1366,62 @@ mod epoch_ladder_tests {
         assert_eq!(
             entity_refusals_json(Some(refusals)),
             json!({"refused": 0, "rows_kept": 64, "rows": []})
+        );
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // `RegistryAttempts` has a private field.
+    fn the_report_names_the_operands_of_a_registry_call() {
+        use horizon_native_java::registry_attempts::{
+            Operand, Operands, RegistryAttempts, Row, Status,
+        };
+        assert_eq!(registry_attempts_json(None), serde_json::Value::Null);
+        let row = |seq, status, operands| Row {
+            seq,
+            slot: "16".into(),
+            member: "demo/R#get()V".into(),
+            status,
+            host_total: 9,
+            rewound: false,
+            operands,
+        };
+        let mut attempts = RegistryAttempts::default();
+        attempts.counted = 1;
+        attempts.refused = 1;
+        attempts.rows = vec![
+            row(0, Status::Counted, None),
+            row(
+                1,
+                Status::Refused,
+                Some(Operands {
+                    registry: Operand::Registry("minecraft:block".into()),
+                    ids: vec![
+                        Operand::Id("demo:a".into()),
+                        Operand::Key {
+                            registry: None,
+                            id: Some("demo:b".into()),
+                        },
+                        Operand::Placeholder("demo/A#a()V".into()),
+                        Operand::Null,
+                        Operand::Unnamed("JarObject".into()),
+                        Operand::TooLong,
+                    ],
+                }),
+            ),
+        ];
+        assert_eq!(
+            registry_attempts_json(Some(&attempts)),
+            json!({"attempts": 2, "counted": 1, "refused": 1, "threw": 0, "rows_kept": 512,
+            "rows": [
+                {"seq": 0, "slot": "16", "member": "demo/R#get()V", "status": "counted",
+                    "host_total": 9, "rewound": false, "registry": null, "ids": null},
+                {"seq": 1, "slot": "16", "member": "demo/R#get()V", "status": "refused",
+                    "host_total": 9, "rewound": false,
+                    "registry": {"registry": "minecraft:block"},
+                    "ids": [{"id": "demo:a"}, {"key": {"registry": null, "id": "demo:b"}},
+                        {"placeholder": "demo/A#a()V"}, {"null": true},
+                        {"unnamed": "JarObject"}, {"too_long": true}]}
+            ]})
         );
     }
 

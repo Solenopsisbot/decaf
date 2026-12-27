@@ -419,6 +419,7 @@ mod reflect_names;
 mod reflect_override;
 mod regex_calls;
 mod regex_matcher;
+pub mod registry_attempts;
 mod registry_contents;
 mod registry_lookup;
 mod registry_paths;
@@ -5416,6 +5417,8 @@ pub struct StdHost {
     /// host callers keep the neutral answer used by existing model callers.
     emit_unknown_value_markers: bool,
     last_unknown_reference_call: Option<(MethodRef, usize)>,
+    /// The opt-in record of counted registry calls (`registry_attempts.rs`).
+    registry_attempts: Option<Box<registry_attempts::RegistryAttempts>>,
     has_unknown_values: bool,
     next_lazy_optional: usize,
     next_fabric_event: usize,
@@ -5844,6 +5847,7 @@ impl StdHost {
             strict_unknown_host_calls: false,
             emit_unknown_value_markers: false,
             last_unknown_reference_call: None,
+            registry_attempts: None,
             has_unknown_values: false,
             next_lazy_optional: 0,
             next_fabric_event: 0,
@@ -6122,6 +6126,9 @@ impl StdHost {
             self.unknown_host_calls.values().sum::<usize>()
         );
         self.last_unknown_reference_call = mark.last_counted;
+        if let Some(attempts) = &mut self.registry_attempts {
+            attempts.rewind(self.unknown_host_calls.total());
+        }
     }
 
     /// The persistent runtime's erroneous-class records (`class_init.rs`): a class whose
@@ -6364,6 +6371,9 @@ impl StdHost {
         // `unknown_host_call_count()` and the per-phase deltas taken from it.
         let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
         self.unknown_host_calls.count(key);
+        if let Some(attempts) = &mut self.registry_attempts {
+            attempts.count(r, self.unknown_host_calls.total());
+        }
         if hotspot_api::resource_key_create(r) {
             // The game made a key. Its name is not known here.
             self.note_unnamed_resource_key();

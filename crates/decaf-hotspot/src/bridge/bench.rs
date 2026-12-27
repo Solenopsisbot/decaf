@@ -3166,6 +3166,39 @@ mod tests {
             );
             env.exception_clear().unwrap();
             assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 8);
+            // `new Block(properties)` has one state, which is its default.
+            // StairBlock's constructor is counted, but takes that live state.
+            let plain = env
+                .new_object(
+                    block_class,
+                    format!("(L{props};)V"),
+                    &[JValue::Object(&builder)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            let only = env
+                .call_method(&plain, "defaultBlockState", format!("()L{STATE};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &only));
+            let def = read_definition(env, &plain).expect("a plain block's definition");
+            let first = env
+                .call_method(&def, "any", any, &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&only, &first).unwrap());
+            let owner = env
+                .call_method(&only, "getBlock", format!("()L{block_class};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&plain, &owner).unwrap());
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 8);
+            env.new_object(
+                "net/minecraft/world/level/block/StairBlock",
+                format!("(L{STATE};L{props};)V"),
+                &[JValue::Object(&only), JValue::Object(&builder)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 9);
             Ok(())
         })
         .unwrap();
@@ -8761,6 +8794,57 @@ mod tests {
                     assert!(why.contains("decaf.rt.Refused"), "{why}");
                     assert_eq!(with(|s| s.unknown_count() + s.refusals.len()), before + 1);
                 }
+                // The constructor keeps both of its arguments, whatever the extension.
+                let ctor = "(Ljava/lang/String;Ljava/lang/String;)V";
+                let init = with(|s| s.routes.declared(owner, "<init>", ctor).unwrap());
+                let suffix = env.new_string(".png").unwrap();
+                let operands = [JValue::Object(&arg), JValue::Object(&suffix)];
+                let made = env
+                    .new_object(owner, ctor, &operands)
+                    .map_err(|_| crate::java_error(env))?;
+                let keeps_arguments = |env: &mut JNIEnv| {
+                    for (name, given) in [("prefix", &arg), ("extension", &suffix)] {
+                        let stored = env
+                            .get_field(&made, name, "Ljava/lang/String;")
+                            .and_then(|v| v.l())
+                            .unwrap();
+                        assert!(env.is_same_object(&stored, given).unwrap());
+                    }
+                };
+                keeps_arguments(env);
+                let linked = super::super::linked_value(env, &made)?.unwrap();
+                assert!(matches!(&linked, Value::Host(h)
+                    if h.file_converter_parts() == Some(("textures", ".png"))));
+                let alias_of_made = super::super::java_for_or_why(env, linked, ty)?;
+                assert!(env.is_same_object(&made, &alias_of_made).unwrap());
+                // Neither kind of live record can be constructed again.
+                for receiver in [&made, &record] {
+                    let before = with(|s| s.unknown_count() + s.refusals.len());
+                    assert!(
+                        env.call_static_method(
+                            "decaf/rt/Bridge",
+                            "call",
+                            "(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                            &[
+                                JValue::Int(init),
+                                JValue::Object(receiver),
+                                JValue::Object(&extra)
+                            ]
+                        )
+                        .is_err()
+                    );
+                    let why = crate::java_error(env);
+                    assert!(why.contains("decaf.rt.Refused"), "{why}");
+                    assert_eq!(with(|s| s.unknown_count() + s.refusals.len()), before + 1);
+                }
+                keeps_arguments(env);
+                // Until the launch's Mixins are known, one may have code in the constructor.
+                use horizon_native_java::GameMixins;
+                with(|s| s.backend.host().install_game_mixins(GameMixins::Pending));
+                assert!(env.new_object(owner, ctor, &operands).is_err());
+                let why = crate::java_error(env);
+                assert!(why.contains("decaf.rt.Refused"), "{why}");
+                with(|s| s.backend.host().install_game_mixins(GameMixins::Absent));
                 if let Some((old, old_value)) = previous.take() {
                     assert!(super::super::java_for_or_why(env, old_value, ty).is_err());
                     assert!(
