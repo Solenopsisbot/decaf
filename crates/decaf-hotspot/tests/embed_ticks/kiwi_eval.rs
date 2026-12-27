@@ -47,6 +47,8 @@ public class X implements ModInitializer {
     static int runs;
     /** Another mod's handler for Kiwi's node. */
     static final Command<CommandSourceStack> FOREIGN = c -> { runs++; return 99; };
+    /** Another mod's `sendSuccess` supplier. */
+    static final java.util.function.Supplier<Object> SUPPLIER = () -> { runs++; return null; };
     @Override public void onInitialize() {
         CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> KiwiCommand.register(dispatcher));
     }
@@ -190,12 +192,23 @@ struct Kiwi<'a, 'l> {
     class: &'a JClass<'l>,
 }
 
-impl Kiwi<'_, '_> {
+impl<'a> Kiwi<'a, '_> {
     /// `/kiwi eval nosuchvar + 1` (two blanks after `eval`) for an operator of level 2.
     fn eval(&mut self, read: &JvmCommands) -> (CommandRan, CommandReply) {
+        self.eval_of(read, UNKNOWN)
+    }
+
+    fn eval_of(&mut self, read: &JvmCommands, expression: &str) -> (CommandRan, CommandReply) {
         let literals = ["kiwi".to_owned(), "eval".to_owned()];
         let usage = "kiwi eval <expression:text>";
-        let request = EvalRequest::checked(usage, &literals, Some(UNKNOWN), 2).unwrap();
+        let request = EvalRequest::checked(usage, &literals, Some(expression), 2).unwrap();
+        let scope = self.scope();
+        let ran = read.run_eval(self.env, scope.source(), &request);
+        assert!(!self.env.exception_check().unwrap(), "{ran:?}");
+        (ran, scope.exit().unwrap())
+    }
+
+    fn scope(&mut self) -> CommandScope<'a> {
         let source = CommandSource {
             name: "Server".into(),
             level: 2,
@@ -206,10 +219,117 @@ impl Kiwi<'_, '_> {
             dedicated: true,
             ..Default::default()
         };
-        let scope = CommandScope::enter(self.session, self.env, source, Arc::new(facade)).unwrap();
-        let ran = read.run_eval(self.env, scope.source(), &request);
-        assert!(!self.env.exception_check().unwrap(), "{ran:?}");
-        (ran, scope.exit().unwrap())
+        CommandScope::enter(self.session, self.env, source, Arc::new(facade)).unwrap()
+    }
+
+    /// Kiwi's own `(source, text) -> source.sendSuccess(() -> text, false)` on a new command, with
+    /// `Component.<factory>("42")`. Whether it returned, and what the command sent.
+    fn sends(&mut self, factory: &str) -> (bool, CommandReply) {
+        let scope = self.scope();
+        let kiwi = mod_class(self.env, "snownee.kiwi.command.KiwiCommand");
+        let component = self
+            .env
+            .find_class("net/minecraft/network/chat/Component")
+            .unwrap();
+        let text = self.env.new_string("42").unwrap();
+        let text = self
+            .env
+            .call_static_method(
+                component,
+                factory,
+                "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+                &[JValue::Object(&text)],
+            )
+            .unwrap()
+            .l()
+            .unwrap();
+        let sent = self.env.call_static_method(
+            kiwi,
+            "lambda$register$5",
+            "(Lnet/minecraft/commands/CommandSourceStack;Lnet/minecraft/network/chat/Component;)V",
+            &[JValue::Object(scope.source()), JValue::Object(&text)],
+        );
+        let returned = self.returned(sent.is_ok());
+        (returned, scope.exit().unwrap())
+    }
+
+    /// `ok`, or `false` with the call's exception cleared.
+    fn returned(&mut self, ok: bool) -> bool {
+        if self.env.exception_check().unwrap() {
+            self.env.exception_clear().unwrap();
+            return false;
+        }
+        ok
+    }
+
+    /// Check Kiwi's plain and styled success replies, then refuse unrelated suppliers.
+    fn successes(&mut self, read: &JvmCommands) {
+        let (returned, reply) = self.sends("literal");
+        assert!(returned && reply.clean, "{reply:?}");
+        assert_eq!(reply.messages.len(), 1, "{reply:?}");
+        assert_eq!(
+            reply.messages[0].kind,
+            MessageKind::Success { broadcast: false }
+        );
+        assert_eq!(reply.messages[0].text.text, "42");
+        assert_eq!(reply.messages[0].text.component, None);
+
+        let (returned, reply) = self.sends("translatable");
+        assert!(!returned && !reply.clean, "{reply:?}");
+        assert!(reply.messages.is_empty(), "{reply:?}");
+
+        // Another mod's supplier is refused before it runs.
+        let scope = self.scope();
+        let supplier = self
+            .env
+            .get_static_field(self.class, "SUPPLIER", "Ljava/util/function/Supplier;")
+            .unwrap()
+            .l()
+            .unwrap();
+        let sent = self.env.call_method(
+            scope.source(),
+            "sendSuccess",
+            "(Ljava/util/function/Supplier;Z)V",
+            &[JValue::Object(&supplier), JValue::Bool(0)],
+        );
+        assert!(!self.returned(sent.is_ok()));
+        let reply = scope.exit().unwrap();
+        assert!(!reply.clean && reply.messages.is_empty(), "{reply:?}");
+        assert_eq!(self.foreign_runs(), 0);
+
+        // Changing the expression must change the result and every copy of
+        // the value. Check the complete component, including the hover text.
+        for (expression, expected) in [("6*7", 42), ("6*8", 48)] {
+            let (ran, reply) = self.eval_of(read, expression);
+            assert!(
+                matches!(ran.end, CommandEnd::Returned(v) if v == expected),
+                "{ran:?} {reply:?}"
+            );
+            assert_eq!(ran.counted, 0, "{ran:?} {reply:?}");
+            assert!(reply.clean, "{reply:?}");
+            assert_eq!(reply.messages.len(), 1, "{reply:?}");
+            let message = &reply.messages[0];
+            assert_eq!(message.kind, MessageKind::Success { broadcast: false });
+            let result = expected.to_string();
+            assert_eq!(message.text.text, result);
+            let component: serde_json::Value = serde_json::from_str(
+                message
+                    .text
+                    .component
+                    .as_deref()
+                    .expect("the style must survive"),
+            )
+            .unwrap();
+            assert_eq!(
+                component,
+                serde_json::json!({
+                    "text": result,
+                    "click_event":{"action":"copy_to_clipboard","value":result},
+                    "hover_event":{"action":"show_text","value":{"translate":"chat.copy.click"}},
+                    "insertion":result
+                })
+            );
+        }
     }
 
     /// Kiwi's handler ran: its error for the unknown name, sent to the source, and its 0.
@@ -273,6 +393,9 @@ fn cases(env: &mut JNIEnv<'_>, session: &Session) {
         class: &class,
     };
 
+    kiwi.runs(&read);
+    kiwi.successes(&read);
+    // Nothing of those stays: the next command is clean again.
     kiwi.runs(&read);
 
     // The node's command was replaced after the walk.

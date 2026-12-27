@@ -62,6 +62,8 @@ pub(crate) mod facet {
     pub(crate) const JUMP_FACTOR: u32 = 1 << 22;
     pub(crate) const RANDOM_TICKS: u32 = 1 << 23;
     pub(crate) const REQUIRES_TOOL: u32 = 1 << 24;
+    /// The constant color `BuilderSettings::map_color` holds (`block_map_color.rs`).
+    pub(crate) const MAP_COLOR: u32 = 1 << 25;
     pub(crate) const ALL: u32 = u32::MAX;
 
     /// The fields MC 26.3 `ofLegacyCopy` copies from its source block that a reader reads
@@ -351,6 +353,8 @@ pub(crate) struct BuilderSettings {
     unknown: u32,
     /// The [`uncarried`] kinds the builder set: what an inferred declaration would drop.
     uncarried: u32,
+    /// The `MapColor` id every state of the block has, when the last `mapColor` proved one.
+    map_color: Option<u8>,
     /// One-based serial of the original block factory builder, preserved by
     /// copy-on-write. `ofLegacyCopy` reads the source block's live properties.
     /// An ordinary registration still sees only the constructor snapshot.
@@ -387,6 +391,19 @@ impl BuilderSettings {
     /// Every [`facet`] whose value the host does not know.
     pub(crate) fn unknown_bits(&self) -> u32 {
         self.unknown
+    }
+
+    /// The proven constant map color, unless a later call may have written another.
+    pub(crate) fn map_color(&self) -> Option<u8> {
+        self.map_color.filter(|_| !self.unknown(facet::MAP_COLOR))
+    }
+
+    /// Store what the last `mapColor` proved. A proven color is known again.
+    pub(crate) fn set_map_color(&mut self, color: Option<u8>) {
+        self.map_color = color;
+        if color.is_some() {
+            self.unknown &= !facet::MAP_COLOR;
+        }
     }
 
     /// The [`uncarried`] kinds the builder set.

@@ -2579,6 +2579,27 @@ impl StdHost {
     /// Whether no selected game Mixin may change the value of `static final owner.field`
     /// (module docs). `Absent`: true; `Pending`: false.
     pub fn game_static_exact(&self, owner: &str, field: &str, descriptor: &str) -> bool {
+        self.static_exact(owner, field, descriptor, ExpressionRule::Each)
+    }
+
+    /// [`Self::game_static_exact`] for a single `Blocks` constant with pinned facts (false without
+    /// them). A `<clinit>` handler on the registration call every block shares passes when its
+    /// expression requires another block's id, which that constant's facts do not read
+    /// ([`ExpressionRule::Whole`]): sodium's `register(BIG_DRIPLEAF, ?, ?)`.
+    pub(crate) fn game_block_static_exact(&self, field: &str) -> bool {
+        const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
+        const BLOCK: &str = "Lnet/minecraft/world/level/block/Block;";
+        fact(BLOCKS, field).is_some()
+            && self.static_exact(BLOCKS, field, BLOCK, ExpressionRule::Whole)
+    }
+
+    fn static_exact(
+        &self,
+        owner: &str,
+        field: &str,
+        descriptor: &str,
+        rule: ExpressionRule,
+    ) -> bool {
         let selection = match &*self.game_mixins {
             GameMixins::Absent => return true,
             GameMixins::Pending => return false,
@@ -2589,7 +2610,7 @@ impl StdHost {
             && selection
                 .on(owner)
                 .iter()
-                .all(|m| static_safe(m, owner, field, descriptor, fact, ExpressionRule::Each))
+                .all(|m| static_safe(m, owner, field, descriptor, fact, rule))
             && fact.is_none_or(|fact| {
                 fact.super_producers.iter().all(|(class, method)| {
                     // A `@Mutable` shadow on a producing superclass also lets the Mixin's
@@ -3018,6 +3039,69 @@ impl StdHost {
                 | DIRECTION_PLANE
                 | HOLDER_REFERENCE_TYPE
         ) || self.game_class_exact(owner)
+    }
+
+    /// Direction.stream in 26.3 passes its private VALUES array to Stream.of.
+    /// The initializer stores values() at 353 and never changes the array. The
+    /// six elements are the same enum objects in declaration order.
+    ///
+    /// The reviewed handlers change yaw and pitch, cache offsets, use VALUES
+    /// for two indexed reads, or compute the nearest direction. None changes
+    /// stream, writes the array or returns the array. Even an additional
+    /// accessor would need review because it could expose a mutable alias.
+    pub fn direction_stream_faces(&self) -> Option<&'static [&'static str]> {
+        const FACES: &[&str] = &["DOWN", "UP", "NORTH", "SOUTH", "WEST", "EAST"];
+        const REVIEWED: &[(&str, [u8; 32])] = &[
+            (
+                "carpet/mixins/DirectionMixin",
+                [
+                    0xfa, 0xe3, 0xa3, 0x9f, 0xe1, 0xe5, 0xa9, 0x94, 0xaa, 0x05, 0xcb, 0xa7, 0x3e,
+                    0x7c, 0x51, 0x9a, 0x4c, 0x15, 0x3e, 0x08, 0xa0, 0x45, 0x77, 0x16, 0x54, 0x69,
+                    0x89, 0xda, 0xb1, 0x55, 0x05, 0x43,
+                ],
+            ),
+            (
+                "net/caffeinemc/mods/lithium/mixin/math/fast_blockpos/DirectionMixin",
+                [
+                    0xb4, 0xc6, 0x69, 0xbb, 0x80, 0x1c, 0xd7, 0xf8, 0x29, 0x47, 0x3a, 0x3b, 0x79,
+                    0xbe, 0x61, 0x4d, 0xb4, 0x5a, 0x1b, 0xd0, 0xa5, 0x62, 0x50, 0x5f, 0x5d, 0xdd,
+                    0x7c, 0x02, 0x69, 0xb4, 0xfb, 0x82,
+                ],
+            ),
+            (
+                "net/caffeinemc/mods/lithium/mixin/math/fast_util/DirectionMixin",
+                [
+                    0x23, 0x48, 0x44, 0x54, 0x12, 0x04, 0x9d, 0x9a, 0xf8, 0xcd, 0x7a, 0x02, 0xe6,
+                    0x3e, 0xb5, 0x90, 0x3b, 0xa0, 0x9b, 0xff, 0xdb, 0x70, 0x11, 0xf2, 0x09, 0x49,
+                    0x8b, 0xb8, 0x03, 0x7b, 0xad, 0x46,
+                ],
+            ),
+            (
+                "net/caffeinemc/mods/sodium/mixin/features/render/immediate/DirectionMixin",
+                [
+                    0x5b, 0x59, 0xa3, 0xc5, 0x54, 0x58, 0xa6, 0x60, 0x51, 0xd9, 0xa3, 0x3d, 0x6b,
+                    0x53, 0xda, 0x91, 0x07, 0xf5, 0x98, 0x37, 0xe5, 0xbc, 0xb2, 0x99, 0x1b, 0x85,
+                    0x98, 0x7c, 0x81, 0xe8, 0x91, 0x04,
+                ],
+            ),
+        ];
+        let edits = self.possible_mixins(DIRECTION)?;
+        if self.linked_classes.contains_key(DIRECTION)
+            || !edits.iter().all(|edit| {
+                let name = edit.summary.mixin.as_str();
+                REVIEWED
+                    .iter()
+                    .any(|(id, digest)| *id == name && self.launch_mixin_is(name, digest))
+                    && self.mixin_plugin_edits_harmless(name)
+            })
+        {
+            return None;
+        }
+        let descriptor = format!("L{DIRECTION};");
+        FACES
+            .iter()
+            .all(|face| self.game_static_exact(DIRECTION, face, &descriptor))
+            .then_some(FACES)
     }
 
     /// The `Direction` constants `Direction$Plane.<plane>.iterator()` walks, in order, or `None`
@@ -4384,9 +4468,10 @@ mod tests {
     }
 
     /// Lootr reads `(BrushableBlock) Blocks.SUSPICIOUS_SAND` and `SUSPICIOUS_GRAVEL` and their brush
-    /// sounds. The 198 pack's selected Mixins on the two classes (debugify's and registry-sync's on
-    /// `Blocks`, axiom's three cancellable `HEAD` handlers on `BrushableBlock`) leave all of it, and
-    /// each Mixin that could change one part counts that part only.
+    /// sounds. The 198 pack's selected Mixins on the two classes (debugify's, registry-sync's and, on
+    /// the client, sodium's on `Blocks`, axiom's three cancellable `HEAD` handlers on
+    /// `BrushableBlock`) leave all of it, and each Mixin that could change one part counts that part
+    /// only.
     #[test]
     fn brushable_blocks_follow_the_mixins_on_blocks_and_their_own_class() {
         const BRUSHABLE: &str = "net/minecraft/world/level/block/BrushableBlock";
@@ -4419,8 +4504,58 @@ mod tests {
                 ),
             )
         };
+        // sodium 0.9.4's `core.model.BlocksMixin` shape: the `Properties` argument of the call that
+        // also registers both blocks here, for the ids its expression names.
+        const REGISTER: &str = "Lnet/minecraft/world/level/block/Blocks;register(Lnet/minecraft/references/BlockItemId;Ljava/util/function/Function;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/minecraft/world/level/block/Block;";
+        let argument = |name: &str, index: usize, ids: &[&str], expressions: &str| {
+            let ids: String = ids
+                .iter()
+                .map(|id| {
+                    format!(
+                        ", @Definition(id = \"{id}\", field = \"Lnet/minecraft/references/BlockItemIds;{id}:Lnet/minecraft/references/BlockItemId;\")"
+                    )
+                })
+                .collect();
+            let (path, body) = mixin(
+                name,
+                "net.minecraft.world.level.block.Blocks",
+                &format!(
+                    "public class {name} {{ @Definitions({{ @Definition(id = \"register\", method = \"{REGISTER}\"){ids} }}) @Expression({expressions}) @ModifyArg(method = \"<clinit>\", at = @At(\"MIXINEXTRAS:EXPRESSION\"), index = {index}) private static {} }}",
+                    if index == 2 {
+                        "BlockBehaviour.Properties edit(BlockBehaviour.Properties original) { return original.noOcclusion(); }"
+                    } else {
+                        "Object edit(Object original) { return original; }"
+                    }
+                ),
+            );
+            let import = "package demo; import com.llamalad7.mixinextras.expression.*; import net.minecraft.world.level.block.state.BlockBehaviour;";
+            (path, body.replacen("package demo;", import, 1))
+        };
         let Some(classes) = classes(&[
+            (
+                "net/minecraft/world/level/block/state/BlockBehaviour.java".into(),
+                "package net.minecraft.world.level.block.state; public class BlockBehaviour { public static class Properties { public Properties noOcclusion() { return this; } } }".into(),
+            ),
             listener("TAIL"),
+            argument(
+                "Dripleaf",
+                2,
+                &["BIG_DRIPLEAF"],
+                "\"register(BIG_DRIPLEAF, ?, ?)\"",
+            ),
+            argument(
+                "SandFactory",
+                1,
+                &["SUSPICIOUS_SAND"],
+                "\"register(SUSPICIOUS_SAND, ?, ?)\"",
+            ),
+            argument("AnyFactory", 1, &["BIG_DRIPLEAF"], "\"register(?, ?, ?)\""),
+            argument(
+                "EitherFactory",
+                1,
+                &["BIG_DRIPLEAF"],
+                "{ \"register(BIG_DRIPLEAF, ?, ?)\", \"register(?, ?, ?)\" }",
+            ),
             hook("Gravity", "tick", "HEAD"),
             hook("Quiet", "getBrushSound", "HEAD"),
             hook("Built", "<init>", "TAIL"),
@@ -4440,6 +4575,7 @@ mod tests {
         let pack = [
             ("demo/CopperSound", BLOCKS),
             ("demo/ListenerTAIL", BLOCKS),
+            ("demo/Dripleaf", BLOCKS),
             ("demo/Gravity", BRUSHABLE),
         ];
         // Whether the class, `getBrushSound` and `getBrushCompletedSound` are answered.
@@ -4449,6 +4585,8 @@ mod tests {
             (Some(("demo/Built", BRUSHABLE)), [true, false, false]),
             (Some(("demo/Sounds", BRUSHABLE)), [true, true, false]),
             (Some(("demo/SandArg", BLOCKS)), [false, false, false]),
+            (Some(("demo/AnyFactory", BLOCKS)), [false, false, false]),
+            (Some(("demo/EitherFactory", BLOCKS)), [false, false, false]),
         ] {
             let mixins: Vec<_> = pack.into_iter().chain(extra).collect();
             let mut host = host(&classes, &mixins);
@@ -4496,6 +4634,17 @@ mod tests {
                 }
             }
         }
+
+        // The same shape naming one of the two ids may replace that block's factory, and no other.
+        let mixins: Vec<_> = pack
+            .into_iter()
+            .chain([("demo/SandFactory", BLOCKS)])
+            .collect();
+        let host = host(&classes, &mixins);
+        assert!(!host.game_block_static_exact("SUSPICIOUS_SAND"));
+        assert!(host.game_block_static_exact("SUSPICIOUS_GRAVEL"));
+        // No pinned facts, no answer.
+        assert!(!host.game_block_static_exact("BIG_DRIPLEAF"));
     }
 
     /// `Properties.ofFullCopy(Blocks.NETHERITE_BLOCK)` reads what `Blocks.<clinit>` built only

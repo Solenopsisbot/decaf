@@ -615,6 +615,7 @@ pub(crate) fn declare_blocks(
     let mut declared = BTreeSet::new();
     let mut count = 0;
     for jar in &mut state.jars {
+        let colors = jar.host.declared_map_colors();
         for declaration in runtime::content::declarations(jar.host.registrations()) {
             let runtime::content::ContentDeclaration::Block(declaration) = declaration else {
                 continue;
@@ -642,6 +643,8 @@ pub(crate) fn declare_blocks(
                 continue;
             }
             let mut block = block_entry(&declaration, &id);
+            let color = colors.get(&id).copied();
+            block.properties.map_color = color;
             block.block_item = declared_link(
                 &jar.row.id,
                 &id,
@@ -654,6 +657,9 @@ pub(crate) fn declare_blocks(
                 continue;
             }
             jar.row.content_blocks += 1;
+            if color.is_some() {
+                jar.row.map_colors.delivered();
+            }
             count += 1;
         }
     }

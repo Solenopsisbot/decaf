@@ -106,8 +106,9 @@ public final class Boundary {
 
     /**
      * {@link #count} for a widened write of an entity builder's {@code dimensions} or
-     * {@code lootTable}. The host first forgets the value it recorded for {@code builder}: the
-     * write is not applied, so nothing built later may use the replaced size or loot table.
+     * {@code lootTable}, or of a block builder's {@code mapColor}. The host first forgets the value
+     * it recorded for {@code builder}: the write is not applied, so nothing built later may use the
+     * replaced size, loot table or color.
      */
     static void countBuilderWrite(Object builder, Object value, String owner, String name, String desc) {
         PluginCalls.counted(owner + "#" + name + desc);
@@ -1547,6 +1548,11 @@ public final class Boundary {
             }
             return switch (plan) {
                 case COUNT -> {
+                    if (owner.startsWith("java/beans/")) {
+                        Object answer = KiwiMetadata.answer(lookup.lookupClass(), isStatic, owner,
+                                name, desc, args);
+                        if (answer != KiwiMetadata.MISS) yield answer;
+                    }
                     if (!isStatic && args[0] instanceof SystemProperties.OverlayProperties table
                             && name.equals("loadFromXML") && desc.equals("(Ljava/io/InputStream;)V")) {
                         table.skippedMutation();

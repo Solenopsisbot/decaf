@@ -64,6 +64,7 @@ mod bigdecimal_slice;
 mod block_entity_types;
 mod block_item_id;
 mod block_item_links;
+pub mod block_map_color;
 mod block_use;
 pub use block_use::{
     BlockHitData, BlockUseContext, BlockUseOutcome, BlockUsePlayerData, BlockUseSide,
@@ -2909,7 +2910,8 @@ pub trait Host {
     }
 
     /// Whether this `putfield` replaced an entity builder's size or loot table. The host has
-    /// then forgotten the value it recorded, and the caller must count the write.
+    /// then forgotten the value it recorded, and the caller must count the write. A block
+    /// builder's map color is forgotten too, but answers `false`: that write is not counted here.
     fn entity_builder_field_written(
         &mut self,
         _receiver: &Value,
@@ -9726,6 +9728,12 @@ impl StdHost {
             "minecraft:block" => {
                 self.block_property_builders.get(marker).map(|builder| {
                     let mut properties = block_declaration_properties(builder);
+                    // The registration counts the requested color either way.
+                    if properties.contains_key(block_map_color::PROPERTY)
+                        && !self.map_color_state_kept()
+                    {
+                        properties.remove(block_map_color::PROPERTY);
+                    }
                     // An intercepted write has already counted. Keep the verified
                     // domains, but never publish any() as an unknown default.
                     let default_known = self.block_default_known(marker);
@@ -10893,6 +10901,7 @@ impl StdHost {
                     (effect, omitted)
                 };
                 self.apply_builder_effect(item, marker, effect, uncarried, r)?;
+                self.note_block_map_color(marker, r, &args);
                 // `useItemDescriptionPrefix()` puts 26.3's default description id back (round 19,
                 // review18 L3): an earlier `overrideDescription` / `useBlockDescriptionPrefix`
                 // no longer stands.
@@ -21734,6 +21743,9 @@ fn block_declaration_properties(builder: &BuilderSettings) -> BTreeMap<String, S
     }
     if builder.contains_key("noOcclusion") {
         properties.insert("occludes".to_owned(), "false".to_owned());
+    }
+    if let Some(color) = builder.map_color() {
+        properties.insert(block_map_color::PROPERTY.to_owned(), color.to_string());
     }
     properties
 }
@@ -35485,14 +35497,16 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         }
     }
 
-    /// Both accessor and bytecode writes supersede any cached field value.
+    /// Both accessor and bytecode writes supersede any cached field value. A write of a block
+    /// builder's map color function is stored as before (`false`): the host only forgets the
+    /// color it recorded.
     fn count_builder_field_write(
         &mut self,
         receiver: &Value,
         r: &MethodRef,
         value: &Value,
     ) -> Result<bool, NativeError> {
-        if entity_builder::written_facet(r).is_none() {
+        if entity_builder::written_facet(r).is_none() && !block_map_color::is_function_field(r) {
             return Ok(false);
         }
         let present = (!is_unknown_value(value)).then_some(!matches!(value, Value::Ref(None)));
@@ -36630,6 +36644,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         };
         host.record(r, Some(receiver), args);
         host.apply_builder_effect(false, marker, SetterEffect::none(), setting, r)?;
+        host.note_block_map_color(marker, r, args);
         // A prior putfield must not answer a stale value after this write.
         // Fall through to the host's counted getfield for this member only.
         self.fields.remove(&key);

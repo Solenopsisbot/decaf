@@ -82,6 +82,31 @@ impl State {
         Ok(env.is_same_object(obj, &field)?.then_some(name))
     }
 
+    fn direction_array<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        faces: &[&str],
+    ) -> Result<Option<JObjectArray<'l>>, Fail> {
+        let desc = format!("L{DIRECTION};");
+        if !faces
+            .iter()
+            .all(|face| self.routes.fact_static_field(DIRECTION, face, &desc))
+        {
+            return Ok(None);
+        }
+        self.require_initialized(DIRECTION)?;
+        let array = env.new_object_array(faces.len() as i32, DIRECTION, JObject::null())?;
+        for (index, face) in (0..).zip(faces) {
+            let constant = env.get_static_field(DIRECTION, *face, &desc)?.l()?;
+            if constant.is_null() {
+                return Ok(None);
+            }
+            env.set_object_array_element(&array, index, &constant)?;
+            env.delete_local_ref(constant)?;
+        }
+        Ok(Some(array))
+    }
+
     pub(super) fn block_enum_answer<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -90,8 +115,10 @@ impl State {
         args: Option<&JObjectArray>,
     ) -> Result<Option<JObject<'l>>, Fail> {
         let r = &route.member;
-        if !matches!(r.owner.as_str(), VARIANT | GROUP | ARMOR | DYE | PLANE)
-            || !self.facts.pinned_fabric_surface()
+        if !matches!(
+            r.owner.as_str(),
+            VARIANT | GROUP | ARMOR | DYE | PLANE | DIRECTION
+        ) || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
             return Ok(None);
@@ -177,6 +204,21 @@ impl State {
                 }
                 result
             }
+            (RouteKind::Static, DIRECTION, "stream", "()Ljava/util/stream/Stream;", 0) => {
+                let Some(faces) = self.backend.host().direction_stream_faces() else {
+                    return Ok(None);
+                };
+                let Some(array) = self.direction_array(env, faces)? else {
+                    return Ok(None);
+                };
+                env.call_static_method(
+                    "java/util/stream/Stream",
+                    "of",
+                    "([Ljava/lang/Object;)Ljava/util/stream/Stream;",
+                    &[JValue::Object(&array)],
+                )?
+                .l()?
+            }
             // `Iterators.forArray(this.faces)` and nothing else. The launch's
             // own Guava makes the iterator, so its class, its cursor and what
             // `next` and `remove` throw are Guava's. Each call makes a new one.
@@ -187,25 +229,11 @@ impl State {
                 let Some(faces) = self.backend.host().direction_plane_faces(&name) else {
                     return Ok(None);
                 };
-                let desc = format!("L{DIRECTION};");
-                if !faces
-                    .iter()
-                    .all(|face| self.routes.fact_static_field(DIRECTION, face, &desc))
-                {
-                    return Ok(None);
-                }
-                self.require_initialized(DIRECTION)?;
                 self.require_initialized(ITERATORS)?;
                 self.require_initialized(ARRAY_ITERATOR)?;
-                let array = env.new_object_array(faces.len() as i32, DIRECTION, JObject::null())?;
-                for (index, face) in (0..).zip(faces) {
-                    let constant = env.get_static_field(DIRECTION, *face, &desc)?.l()?;
-                    if constant.is_null() {
-                        return Ok(None);
-                    }
-                    env.set_object_array_element(&array, index, &constant)?;
-                    env.delete_local_ref(constant)?;
-                }
+                let Some(array) = self.direction_array(env, faces)? else {
+                    return Ok(None);
+                };
                 env.call_static_method(
                     ITERATORS,
                     "forArray",
@@ -428,6 +456,42 @@ mod tests {
         env.call_method(iterator, "remove", "()V", &[])
             .map(|_| ())
             .map_err(|_| crate::java_error(env))
+    }
+
+    #[test]
+    fn direction_stream_yields_each_live_constant_in_order() {
+        on_pinned_shims(
+            "direction_stream_yields_each_live_constant_in_order",
+            |env| {
+                let before = count();
+                for _ in 0..2 {
+                    let stream = env
+                        .call_static_method(DIRECTION, "stream", "()Ljava/util/stream/Stream;", &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    let array = env
+                        .call_method(&stream, "toArray", "()[Ljava/lang/Object;", &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    let array = JObjectArray::from(array);
+                    assert_eq!(env.get_array_length(&array).unwrap(), 6);
+                    for (i, name) in (0..).zip(["DOWN", "UP", "NORTH", "SOUTH", "WEST", "EAST"]) {
+                        let obj = env.get_object_array_element(&array, i).unwrap();
+                        let expected = constant(env, DIRECTION, name);
+                        assert!(env.is_same_object(obj, expected).unwrap());
+                    }
+                }
+                assert_eq!(count(), before);
+                with(|s| s.backend.host().install_game_mixins(GameMixins::Pending));
+                let _ =
+                    env.call_static_method(DIRECTION, "stream", "()Ljava/util/stream/Stream;", &[]);
+                if env.exception_check().unwrap() {
+                    env.exception_clear().unwrap();
+                }
+                assert_eq!(count(), before + 1);
+                Ok(())
+            },
+        );
     }
 
     /// Both planes on the pinned shims: the live constants in `<clinit>`'s order, Guava's

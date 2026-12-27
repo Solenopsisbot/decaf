@@ -851,6 +851,9 @@ mod tests {
             "chat_value_identity" => {
                 sources.push(crate_dir.join("tests/fixtures/chat/ChatValues.java"))
             }
+            "click_to_copy_text" => {
+                sources.push(crate_dir.join("tests/fixtures/chat/ClickToCopy.java"))
+            }
             "break_listeners_share_one_position"
             | "vanilla_entity_type_identity"
             | "vanilla_entity_type_selection_at_set_construction"
@@ -871,6 +874,7 @@ mod tests {
                 | "verified_block_graph_matches_live_shim_reads"
                 | "verified_custom_property_factory_graph"
                 | "chat_value_identity"
+                | "click_to_copy_text"
                 | "w1220_entity_data_accessor_identity"
                 | "review_w1220_p4_define_id_on_an_interface_is_not_answered"
                 | "voxel_shape_for_all_boxes"
@@ -899,7 +903,7 @@ mod tests {
             }
         }
         assert!(javac.status().unwrap().success());
-        if test == "chat_value_identity" {
+        if matches!(test, "chat_value_identity" | "click_to_copy_text") {
             assert!(
                 !out.join("net/minecraft/network/chat").exists(),
                 "compiled chat stubs"
@@ -3197,6 +3201,189 @@ mod tests {
         }
         attachment.detach().unwrap();
         // SAFETY: all installations have closed and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// `MutableComponent.withStyle(UnaryOperator)` and the two events of a click-to-copy text, on
+    /// the pinned shims (`bridge/chat_events.rs`).
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn click_to_copy_text() {
+        use super::super::chat_events::ChatEvent;
+        const FIXTURE: &str = "decaf/rt/ClickToCopy";
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("click_to_copy_text", Some(&dir)) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let host = StdHost::with_counted_history().with_environment_type("SERVER");
+            let _session = install(State::try_new(host, facts)?);
+            let marks = || with(|s| (s.unknown_count(), s.refusals.len()));
+
+            let events = env
+                .call_static_method(FIXTURE, "exact", "()[Ljava/lang/Object;", &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(marks(), (0, 0));
+            let events = JObjectArray::from(events);
+            let copy = env.get_object_array_element(&events, 0).unwrap();
+            let show = env.get_object_array_element(&events, 1).unwrap();
+            let shown = env.get_object_array_element(&events, 2).unwrap();
+            let own = env.get_object_array_element(&events, 3).unwrap();
+            with(|s| {
+                assert!(matches!(
+                    s.chat_event(env, &copy).unwrap(),
+                    Some(ChatEvent::CopyToClipboard(text)) if text == "42"
+                ));
+                let Some(ChatEvent::ShowText(text)) = s.chat_event(env, &show).unwrap() else {
+                    panic!("no hover text")
+                };
+                // The very component, so what is appended to it later shows.
+                let text = s.encode_value(env, text, "Ljava/lang/Object;").unwrap();
+                assert!(env.is_same_object(&text, &shown).unwrap());
+                // A mod's own Component has no text here, and a component is no event.
+                assert!(s.chat_event(env, &own).unwrap().is_none());
+                assert!(s.chat_event(env, &shown).unwrap().is_none());
+            });
+            assert_eq!(marks(), (0, 0));
+
+            // `KUtil.clickToCopy`, and all that a style must do with the events.
+            const MUTABLE: &str = "Lnet/minecraft/network/chat/MutableComponent;";
+            let text = env
+                .call_static_method(FIXTURE, "linked", format!("(){MUTABLE}"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let collections = with(|s| s.backend.host().collection_count());
+            env.call_static_method(FIXTURE, "garbage", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            super::super::collection_point()?;
+            assert!(with(|s| s.backend.host().collection_count()) > collections);
+            env.call_static_method(
+                FIXTURE,
+                "collected",
+                format!("({MUTABLE})V"),
+                &[JValue::Object(&text)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            with(|s| {
+                let value = s.decode_value(env, &text, MUTABLE).unwrap();
+                let sent = s.backend.host().styled_literal(&value).unwrap();
+                assert_eq!(sent.text, "42");
+                assert_eq!(
+                    sent.component.as_deref(),
+                    Some(
+                        r#"{"text":"42","click_event":{"action":"copy_to_clipboard","value":"42"},"hover_event":{"action":"show_text","value":{"translate":"chat.copy.click"}},"insertion":"42"}"#
+                    )
+                );
+            });
+            assert_eq!(marks(), (0, 0));
+
+            // The host keeps a text after Java dropped every object of it.
+            for cycle in [false, true] {
+                let text = env
+                    .call_static_method(
+                        FIXTURE,
+                        "hostKept",
+                        format!("(Z){MUTABLE}"),
+                        &[JValue::Bool(cycle.into())],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let value = with(|s| {
+                    let value = s.decode_value(env, &text, MUTABLE).unwrap();
+                    s.backend.host().retain(&value);
+                    value
+                });
+                let gone = env.new_weak_ref(&text).unwrap().unwrap();
+                env.delete_local_ref(text).unwrap();
+                for _ in 0..4 {
+                    env.call_static_method("java/lang/System", "gc", "()V", &[])
+                        .unwrap();
+                }
+                assert!(gone.is_garbage_collected(env).unwrap(), "cycle {cycle}");
+                let Value::Host(component) = &value else {
+                    panic!("{value:?}")
+                };
+                // The style crosses before its component does.
+                let style = with(|s| {
+                    let style = s
+                        .backend
+                        .host()
+                        .stored_component_style(component)
+                        .cloned()
+                        .unwrap();
+                    s.encode_value(env, style, "Lnet/minecraft/network/chat/Style;")
+                        .unwrap()
+                });
+                let text = with(|s| s.encode_value(env, value.clone(), MUTABLE).unwrap());
+                let stored = env
+                    .call_method(&text, "getStyle", "()Lnet/minecraft/network/chat/Style;", &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&stored, &style).unwrap(), "cycle {cycle}");
+                env.call_static_method(
+                    FIXTURE,
+                    "madeAgain",
+                    format!("({MUTABLE}Z)V"),
+                    &[JValue::Object(&text), JValue::Bool(cycle.into())],
+                )
+                .map_err(|_| crate::java_error(env))?;
+                with(|s| {
+                    assert!(s.chat_events_in_progress.is_empty());
+                    s.backend.host().release(&value);
+                });
+            }
+            assert_eq!(marks(), (0, 0));
+
+            env.call_static_method(FIXTURE, "keepLinked", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(marks(), (0, 0));
+
+            // Each is counted or refused, and leaves the component's style as it was.
+            for case in [
+                "otherClick",
+                "ownHover",
+                "otherHover",
+                "nullValues",
+                "nullOperator",
+                "nullStyle",
+                "notAStyle",
+            ] {
+                let before = marks();
+                env.call_static_method(FIXTURE, case, "()V", &[])
+                    .map_err(|_| crate::java_error(env))?;
+                assert_ne!(marks(), before, "{case}");
+            }
+
+            // A Mixin that may change `withStyle`, an event or `Style`: none of them runs here.
+            with(|s| {
+                s.backend
+                    .host()
+                    .install_game_mixins(horizon_native_java::GameMixins::Pending)
+            });
+            for case in [
+                "operatorKept",
+                "constructorKept",
+                "withEventKept",
+                "getEventKept",
+            ] {
+                let before = marks();
+                env.call_static_method(FIXTURE, case, "()V", &[])
+                    .map_err(|_| crate::java_error(env))?;
+                assert_ne!(marks(), before, "{case}");
+            }
+            with(|s| assert!(s.chat_event(env, &copy).unwrap().is_none()));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: no active session or attached thread remains.
         unsafe { vm.destroy() }.unwrap();
         std::fs::remove_dir_all(out).unwrap();
     }

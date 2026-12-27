@@ -2064,6 +2064,11 @@ mod tests {
                 "Block",
                 "@Inject(method=\"playerDestroy\", at=@At(\"HEAD\")) private void broken(CallbackInfo ci) {}",
             ),
+            // The block's settings stand, but not the color its states copy.
+            (
+                "targets=\"net.minecraft.world.level.block.state.BlockBehaviour$BlockStateBase\", value=BlockState",
+                "@Inject(method=\"getMapColor\", at=@At(\"HEAD\")) private void read(CallbackInfo ci) {}",
+            ),
             (
                 "Block",
                 "@Inject(method=\"<init>\", at=@At(\"TAIL\")) private void made(CallbackInfo ci) {}",
@@ -2118,6 +2123,7 @@ mod tests {
                 let row = std::sync::Arc::make_mut(row.unwrap());
                 row.set_id(Some(Value::Ref(Some("demo:metal".into()))));
                 assert!(row.insert("destroyTime".into(), "5.0".into()));
+                row.set_map_color(Some(13));
 
                 let before = ctx.host().unknown_host_call_count();
                 let hooks = ctx.block_hooks(&ctor, &[BEHAVIOUR.to_owned()]).unwrap();
@@ -2134,7 +2140,7 @@ mod tests {
                 assert!(!ctx.retain_plain_block(&known, &ctor, &object(plain), &builder));
 
                 let kept = ctx.retain_plain_block(&hooks, &ctor, &object(plain), &builder);
-                assert_eq!(kept, launch && i < 2, "launch={launch} {}", cases[i].1);
+                assert_eq!(kept, launch && i < 3, "launch={launch} {}", cases[i].1);
                 assert_eq!(ctx.host().unknown_host_call_count(), before + 1);
 
                 let block = object(plain);
@@ -2145,6 +2151,8 @@ mod tests {
                     continue;
                 };
                 assert_eq!(properties["hardness"], "5.0");
+                let color = properties.get("map_color").map(String::as_str);
+                assert_eq!(color, (i < 2).then_some("13"), "{}", cases[i].1);
                 assert!(!properties.keys().any(|key| key.contains("state")));
                 assert!(host.has_unknown_block_state_definition(plain));
                 let state = MethodRef {

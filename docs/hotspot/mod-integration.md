@@ -1343,14 +1343,12 @@ walks the tree into them:
 - **Gaps.** Each of the walk's gaps is counted under `hotspot: command tree: <gap>`, once per
   occurrence.
 
-### Running a command: counted
+### Running a command
 
-A player can see every usage. Running one ends in a counted refusal:
-
-- the counted call is `hotspot: command run: no CommandSourceStack to hand it`;
-- the player sees the usage refused with "the HotSpot engine has no CommandSourceStack to hand it yet".
-
-The command needs a `CommandSourceStack` carrier, and that's routed to game models.
+The game passes parsed arguments and the source's permission level to
+`engine_hotspot/command_dispatch.rs`. The only supported HotSpot routes are the two
+Kiwi 26.3.2 eval callbacks described below. A visible usage can still be refused
+when the bridge cannot supply the context its callback reads.
 
 ### Fabric registration with 195 inputs
 
@@ -1427,7 +1425,7 @@ holds until a `CommandSourceStack` carrier lets the engine evaluate a predicate 
 ### The running command's source
 
 `embed::command_source::CommandScope` gives the embedder a real `CommandSourceStack` for one command.
-`engine_hotspot::run_command` doesn't use it yet: it still counts and refuses every usage.
+The game opens this scope on the owner thread after it verifies the dispatch request.
 
 - **Lifetime.** `CommandScope::enter(&session, env, source, facade)` opens the command, `source()` is
   the Java object for Brigadier's own `CommandContext`, and `exit()` answers `CommandReply { messages,
@@ -1435,9 +1433,19 @@ holds until a `CommandSourceStack` carrier lets the engine evaluate a predicate 
   between. A dropped scope closes the command and discards its messages. Commands don't nest.
 - **Identity.** Each run has a new object of the exact shim class, and one object throughout. Nothing
   pins it. `Carriers.isServerObjectShim` checks the bytes of the class and its four interfaces.
-- **What it answers.** `sendFailure(Component)` with an unstyled literal without siblings. Every other
-  member, and every call that is handed the source, is counted and refused. That includes
-  `sendSuccess`, `sendSystemMessage`, `getServer`, `permissions` and the `with*` methods.
+- **What it answers.** `sendFailure(Component)`, and `sendSuccess(Supplier, false)` for the supplier
+  `/kiwi eval` makes. Both take a literal without siblings. Failure text must be unstyled.
+  Success text may carry a fully represented style. Every other member and every other call
+  that is handed the source, is counted and refused. That includes `sendSystemMessage`, `getServer`,
+  `permissions` and the `with*` methods.
+- **Suppliers.** 26.3 runs a `sendSuccess` supplier only when its text goes somewhere, which the source
+  here can't tell. So only a supplier whose run can't be noticed is run: `KiwiEval.supplied` checks
+  Kiwi's by the class's SHA-256 and the lambda's target (`aload_0; areturn`). Others are counted.
+- **Styled results.** The JVM runs the mod's own `withStyle(UnaryOperator)` callback.
+  The bridge keeps the copy action, show-text hover and insertion on the live style.
+  Delivery asks Sunrise to decode the whole component. Rejected or incomplete component
+  conversions are counted and no text is sent. This does not prove the client handled
+  the user's click.
 - **After the command** the source is stale: a call on it is counted and refused, and it can't cross
   again. A server stop or start ends the run too, and `exit()` then answers an error.
 - **A refused run sends nothing more.** `/kiwi eval` catches `Throwable` and sends the exception's text,
@@ -1445,7 +1453,7 @@ holds until a `CommandSourceStack` carrier lets the engine evaluate a predicate 
   run, `sendFailure` is refused too and `clean` is false. The embedder must then fail the command, even
   if it returned normally. A `LinkageError` from a shim gap is not counted when it is thrown, so a mod
   that catches one can still report it.
-- **Mixins.** `sendFailure` is refused if a selected Mixin runs in it or may store the `silent` or
+- **Mixins.** `sendFailure` or `sendSuccess` is refused if a selected Mixin runs in it or may store the `silent` or
   `source` fields, or while the selection isn't known. Fabric's own `CommandSourceStackMixin`
   (`fabric-permission-api-v1`) passes: its selector `/^with/ desc=/CommandSourceStack;$/` is decided by
   the description alone (`game_mixin_gate::returns_elsewhere`). As for `PlayerList.isOp`, what a Mixin
@@ -1456,8 +1464,9 @@ holds until a `CommandSourceStack` carrier lets the engine evaluate a predicate 
   alone (they call it only on a source they are making), and no class that names both the source class and
   `silent`. No other Mixin on the class may open or store `silent` either, in a constructor included.
   Another Carpet build, or an add-on that calls the setter, stays counted.
-- **Delivery.** The messages are `MessageKind::Failure`. The game's own `sendFailure` adds the red style
-  and asks the source whether it accepts failures.
+- **Delivery.** The messages are `MessageKind::Failure`, and `MessageKind::Success` without the
+  broadcast. The game's own `sendFailure` adds the red style and asks the source whether it accepts
+  failures; its `sendSuccess` asks whether the source is silent and accepts successes.
 
 ### What it waits on (routed by the coordinator)
 
@@ -2209,4 +2218,4 @@ The JVM owner keeps the walked Brigadier nodes, commands and dispatcher. At serv
 
 Only the two eval callbacks from Kiwi 26.3.2 have a proof for the available context. The path, required permission level, source permission, live nodes, handler, original class digest and absence of changes to the handler are checked. The expression is the exact greedy argument parsed by Sunrise. The handler can ask for its source and that argument. The helper in the Brigadier source directory is part of the full game build. Standalone JDK tests that omit the game's libraries do not load it.
 
-The running source accepts an unstyled literal failure with no siblings. A caught bridge refusal still fails the command, and later text from that command is discarded. Replies already recorded before a refused operation keep their order. Styled success messages, arbitrary commands without a proven context, and registration that stops earlier in initialization remain unsupported. Command execution does not supply a missing registration.
+The running source accepts an unstyled literal failure with no siblings. A caught bridge refusal still fails the command, and later text from that command is discarded. Replies already recorded before a refused operation keep their order. A successful result requires a clean command window. Other handlers without a proven context still refuse. Command execution does not supply a missing registration.

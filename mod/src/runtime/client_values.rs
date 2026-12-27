@@ -7,16 +7,30 @@
 //! it: `client/style/` then the colour (`§6`, or `§#rrggbb` for an RGB one),
 //! then each flag set (`§l` bold, `§o` italic, `§n` underlined, `§m`
 //! strikethrough, `§k` obfuscated; `§!l` for an explicit `false`), then `§?`
-//! when the style holds a field the model does not keep (a click or hover
-//! event, an insertion, a font, a shadow colour). Such a style's `equals`,
-//! `hashCode` and `toString` are counted. The empty key is `Style.EMPTY`,
-//! which every style without fields is (`Style.checkEmptyAfterChange`).
+//! when the style holds a field the model does not keep (a font, a shadow
+//! colour, any other event). Such a style's `equals`, `hashCode` and
+//! `toString` are counted. Then `§click:<text>` for a
+//! `ClickEvent.CopyToClipboard`, `§hover:<marker>` for a `HoverEvent.ShowText`
+//! of the component with that marker, and `§insert:<text>`, with `%` and `§`
+//! in the texts escaped. The empty key is `Style.EMPTY`, which every style
+//! without fields is (`Style.checkEmptyAfterChange`).
+//!
+//! A component can change, so a hover's key names the object and not its
+//! text: a style with one compares only with a style that holds the same
+//! component, or that differs elsewhere. Its `hashCode` and `toString`, and
+//! two different components, are counted.
 
 use crate::runtime::Value;
 use crate::runtime::hash_map_order::{identifier_hash, java_string_hash};
 
 pub(crate) const STYLE: &str = "client/style/";
 pub(crate) const TEXT_COLOR: &str = "client/text-color/";
+/// A `ClickEvent.CopyToClipboard`, then its text as it is.
+pub(crate) const COPY_EVENT: &str = "client/click-event/copy/";
+/// A `HoverEvent.ShowText`, then its component's marker (`host_component::marker`).
+pub(crate) const TEXT_EVENT: &str = "client/hover-event/text/";
+pub(crate) const COPY_CLASS: &str = "net/minecraft/network/chat/ClickEvent$CopyToClipboard";
+pub(crate) const SHOW_CLASS: &str = "net/minecraft/network/chat/HoverEvent$ShowText";
 pub(crate) const CATEGORY: &str = "key-category/";
 pub(crate) const VEC3: &str = "client/vec3/";
 /// A `Vec3` the server façade made (`facade_distance.rs`): the same value under a key of its own,
@@ -127,14 +141,28 @@ impl Colour {
     }
 }
 
+/// `text` as one code of a style key.
+fn escape(text: &str) -> String {
+    text.replace('%', "%25").replace('§', "%A7")
+}
+
+fn unescape(text: &str) -> String {
+    text.replace("%A7", "§").replace("%25", "%")
+}
+
 /// A `Style`'s fields as its key spells them.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Style {
     pub(crate) colour: Option<Colour>,
     /// [`FLAGS`]' values: `None` unset, else the `Boolean`.
     pub(crate) flags: [Option<bool>; 5],
     /// A field the model does not keep.
     pub(crate) extra: bool,
+    /// The text a `ClickEvent.CopyToClipboard` copies.
+    pub(crate) click: Option<String>,
+    /// The marker of the component a `HoverEvent.ShowText` shows.
+    pub(crate) hover: Option<String>,
+    pub(crate) insertion: Option<String>,
 }
 
 impl Style {
@@ -142,6 +170,16 @@ impl Style {
     pub(crate) fn parse(codes: &str) -> Option<Self> {
         let mut style = Self::default();
         for code in codes.split('§').skip(1) {
+            if let Some((name, text)) = code.split_once(':') {
+                let field = match name {
+                    "click" => &mut style.click,
+                    "hover" => &mut style.hover,
+                    "insert" => &mut style.insertion,
+                    _ => return None,
+                };
+                *field = Some(unescape(text));
+                continue;
+            }
             match code {
                 "?" => style.extra = true,
                 _ if code.starts_with('#')
@@ -177,7 +215,22 @@ impl Style {
         if self.extra {
             codes.push_str("§?");
         }
+        for (name, text) in [
+            ("click", &self.click),
+            ("hover", &self.hover),
+            ("insert", &self.insertion),
+        ] {
+            if let Some(text) = text {
+                codes.push_str(&format!("§{name}:{}", escape(text)));
+            }
+        }
         codes
+    }
+
+    /// Whether it holds an event or an insertion. Only a handle its producer
+    /// made (`HostRef::text_style`) may answer for one.
+    pub(crate) fn is_rich(&self) -> bool {
+        self.click.is_some() || self.hover.is_some() || self.insertion.is_some()
     }
 
     /// `applyFormat`/`applyLegacyFormat` with the `ChatFormatting` of `code`
@@ -205,11 +258,14 @@ impl Style {
             colour: self.colour.or(other.colour),
             flags: std::array::from_fn(|i| self.flags[i].or(other.flags[i])),
             extra: self.extra || other.extra,
+            click: self.click.or(other.click),
+            hover: self.hover.or(other.hover),
+            insertion: self.insertion.or(other.insertion),
         }
     }
 
     fn text(&self) -> Option<String> {
-        if self.extra {
+        if self.extra || self.hover.is_some() {
             return None;
         }
         let mut parts: Vec<String> = self
@@ -224,36 +280,54 @@ impl Style {
                 None => {}
             }
         }
+        if let Some(text) = &self.click {
+            parts.push(format!("clickEvent={}", copy_event_text(text)));
+        }
+        if let Some(text) = &self.insertion {
+            parts.push(format!("insertion={text}"));
+        }
         Some(format!("{{{}}}", parts.join(",")))
     }
 
     /// `Objects.hash(color, shadowColor, bold, italic, underlined,
     /// strikethrough, obfuscated, clickEvent, hoverEvent, insertion)`.
     pub(crate) fn hash(&self) -> Option<i32> {
-        if self.extra {
+        if self.extra || self.hover.is_some() {
             return None;
         }
         let boolean = |value: Option<bool>| value.map_or(0, |v| if v { 1231 } else { 1237 });
+        let text = |value: &Option<String>| value.as_deref().map_or(0, java_string_hash);
         let fields = [self.colour.map_or(0, Colour::hash), 0]
             .into_iter()
             .chain(self.flags.map(boolean))
-            .chain([0, 0, 0]);
+            // A record of one field hashes as the field.
+            .chain([text(&self.click), 0, text(&self.insertion)]);
         Some(fields.fold(1i32, |hash, field| {
             hash.wrapping_mul(31).wrapping_add(field)
         }))
     }
 
     /// `Style.equals`: the colours by `TextColor.equals` (the value), the
-    /// flags by `Boolean`.
+    /// flags by `Boolean`, the click and the insertion by their texts. `None`
+    /// when only the texts of two different hover components could tell.
     pub(crate) fn same(&self, other: &Self) -> Option<bool> {
         if self.extra || other.extra {
             return None;
         }
-        Some(
-            self.colour.map(Colour::value) == other.colour.map(Colour::value)
-                && self.flags == other.flags,
-        )
+        let same = self.colour.map(Colour::value) == other.colour.map(Colour::value)
+            && self.flags == other.flags
+            && self.click == other.click
+            && self.insertion == other.insertion;
+        match (&self.hover, &other.hover) {
+            (Some(a), Some(b)) if same && a != b => None,
+            (a, b) => Some(same && a == b),
+        }
     }
+}
+
+/// `ClickEvent.CopyToClipboard.toString()`, a record's.
+fn copy_event_text(text: &str) -> String {
+    format!("CopyToClipboard[value={text}]")
 }
 
 /// A coordinate token that keeps a NaN's payload across a host handle.
@@ -302,6 +376,9 @@ pub(crate) fn to_string(key: &str) -> Option<String> {
     if let Some(code) = key.strip_prefix(TEXT_COLOR) {
         return Some(Colour::parse(code)?.text());
     }
+    if let Some(text) = key.strip_prefix(COPY_EVENT) {
+        return Some(copy_event_text(text));
+    }
     if let Some(id) = key.strip_prefix(CATEGORY) {
         return Some(format!("Category[id={id}]"));
     }
@@ -321,6 +398,9 @@ pub(crate) fn hash_code(key: &str) -> Option<i32> {
     }
     if let Some(code) = key.strip_prefix(TEXT_COLOR) {
         return Some(Colour::parse(code)?.hash());
+    }
+    if let Some(text) = key.strip_prefix(COPY_EVENT) {
+        return Some(java_string_hash(text));
     }
     // A record of one `Identifier`: the identifier's hash.
     if let Some(id) = key.strip_prefix(CATEGORY) {
@@ -345,6 +425,8 @@ fn family_class(key: &str) -> Option<&'static str> {
     [
         (STYLE, "net/minecraft/network/chat/Style"),
         (TEXT_COLOR, "net/minecraft/network/chat/TextColor"),
+        (COPY_EVENT, COPY_CLASS),
+        (TEXT_EVENT, SHOW_CLASS),
         (CATEGORY, "net/minecraft/client/KeyMapping$Category"),
         (VEC3, "net/minecraft/world/phys/Vec3"),
         (SERVER_VEC3, "net/minecraft/world/phys/Vec3"),
@@ -365,6 +447,10 @@ pub(crate) fn equals(key: &str, other_key: Option<&str>, other: &Value) -> Optio
         let foreign = crate::runtime::jar_object::object_class(other) == Some(class);
         return Some((!foreign).then_some(false));
     };
+    // The same component equals itself. Another one needs both texts.
+    if key.starts_with(TEXT_EVENT) {
+        return Some((key == other_key).then_some(true));
+    }
     Some(
         match (key.strip_prefix(STYLE), other_key.strip_prefix(STYLE)) {
             (Some(a), Some(b)) => Style::parse(a)
@@ -407,6 +493,92 @@ pub(crate) fn canonical(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key gives back exactly the fields it was made of, whatever the texts hold.
+    #[test]
+    fn a_rich_style_key_keeps_every_text_apart() {
+        let texts = [
+            "",
+            "42",
+            "§l",
+            "%A7",
+            "%25A7§",
+            "a:b",
+            "§insert:x",
+            "é\n\"%",
+        ];
+        for click in texts {
+            for insertion in texts {
+                let style = Style {
+                    colour: Some(Colour::Legacy('6')),
+                    click: Some(click.into()),
+                    hover: Some("net/minecraft/network/chat/MutableComponent#7".into()),
+                    insertion: Some(insertion.into()),
+                    ..Style::default()
+                };
+                assert_eq!(Style::parse(&style.codes()), Some(style));
+            }
+        }
+        assert_eq!(Style::parse("§open:x"), None);
+        assert_eq!(
+            Style::parse("§l").map(|style| style.codes()).as_deref(),
+            Some("§l")
+        );
+    }
+
+    /// 26.3's `Style.equals`, `hashCode` (`Objects.hash` of ten fields, without the font) and
+    /// `toString`, computed by hand from the bytecode.
+    #[test]
+    fn events_and_insertion_take_part_in_the_object_methods() {
+        let key = |codes: &str| format!("{STYLE}{codes}");
+        let none = Value::Ref(None);
+        let same = |a: &str, b: &str| equals(&key(a), Some(&key(b)), &none).unwrap();
+
+        // `"42".hashCode()` is 1662 and a record of it hashes the same. 31^10 as an `int` is the
+        // hash of ten nulls.
+        let nulls = 31i32.wrapping_pow(10);
+        assert_eq!(hash_code(&key("")), Some(nulls));
+        assert_eq!(
+            hash_code(&key("§click:42")),
+            Some(nulls.wrapping_add(1662 * 31 * 31))
+        );
+        assert_eq!(
+            hash_code(&key("§insert:42")),
+            Some(nulls.wrapping_add(1662))
+        );
+        assert_eq!(
+            to_string(&key("§6§!l§click:42§insert:a%A7")).as_deref(),
+            Some("{color=gold,!bold,clickEvent=CopyToClipboard[value=42],insertion=a§}")
+        );
+
+        assert_eq!(same("§click:42", "§click:42"), Some(true));
+        assert_eq!(same("§click:42", "§click:43"), Some(false));
+        assert_eq!(same("§click:42", "§insert:42"), Some(false));
+        assert_eq!(same("§insert:", ""), Some(false));
+        // The same component is equal whatever it holds now. Two may be.
+        assert_eq!(same("§hover:C#1", "§hover:C#1"), Some(true));
+        assert_eq!(same("§hover:C#1", "§hover:C#2"), None);
+        assert_eq!(same("§hover:C#1", ""), Some(false));
+        assert_eq!(same("§l§hover:C#1", "§hover:C#2"), Some(false));
+        assert_eq!(hash_code(&key("§hover:C#1")), None);
+        assert_eq!(to_string(&key("§hover:C#1")), None);
+
+        let copy = format!("{COPY_EVENT}42");
+        assert_eq!(
+            to_string(&copy).as_deref(),
+            Some("CopyToClipboard[value=42]")
+        );
+        assert_eq!(hash_code(&copy), Some(1662));
+        assert_eq!(equals(&copy, Some(&copy), &none), Some(Some(true)));
+        let other = format!("{COPY_EVENT}43");
+        assert_eq!(equals(&copy, Some(&other), &none), Some(Some(false)));
+        let shows = |marker: &str| format!("{TEXT_EVENT}{marker}");
+        let (one, two) = (shows("C#1"), shows("C#2"));
+        assert_eq!(equals(&one, Some(&one), &none), Some(Some(true)));
+        assert_eq!(equals(&one, Some(&two), &none), Some(None));
+        assert_eq!(equals(&one, Some(&copy), &none), Some(Some(false)));
+        assert_eq!((hash_code(&one), to_string(&one)), (None, None));
+    }
 
     /// `Vec3` as the façade keys it (`client_surface::vec3`), against vanilla
     /// 26.3 on Java 25: `new Vec3(1, -2.5, 1e7)` prints `(1.0, -2.5, 1.0E7)`

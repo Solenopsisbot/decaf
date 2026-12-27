@@ -2413,6 +2413,8 @@ impl StdHost {
         if let Some(text) = crate::game_object::text(receiver)
             && (text.starts_with("client/style/")
                 || text.starts_with("client/text-color/")
+                || text.starts_with(crate::client_values::COPY_EVENT)
+                || text.starts_with(crate::client_values::TEXT_EVENT)
                 || text.starts_with("enum/net/minecraft/ChatFormatting/"))
             && (matches!(receiver, Value::Host(_))
                 || text.starts_with("enum/net/minecraft/ChatFormatting/"))

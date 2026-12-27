@@ -102,7 +102,8 @@ public final class AsyncFiles {
      * {@link decaf.rt.MiningSpeeds} and the full runtime’s {@code decaf.rt.KiwiEval}. */
     public static boolean watched(String binaryName) {
         return binaryName.equals(OUTER) || binaryName.equals(HANDLER) || JnaPlatform.watched(binaryName)
-                || decaf.rt.MiningSpeeds.watched(binaryName) || binaryName.equals(KIWI_COMMAND);
+                || decaf.rt.MiningSpeeds.watched(binaryName) || binaryName.equals(KIWI_COMMAND)
+                || KiwiMetadata.watched(binaryName);
     }
 
     /** The SHA-256 of a watched class's bytes as read from its jar, before any weave. */

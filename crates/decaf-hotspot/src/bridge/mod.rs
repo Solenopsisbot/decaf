@@ -21,6 +21,7 @@ mod block_enums;
 mod block_items;
 mod block_records;
 mod block_states;
+mod chat_events;
 mod chat_values;
 mod colors;
 pub(crate) mod command_source;
@@ -230,6 +231,8 @@ pub struct State {
     /// NeoForge's `DeferredWorkQueue.tasks` deque so `.thenRun` chains survive GC without ever
     /// removing entries from `self.handles`).
     deferred_pins: BTreeMap<usize, DeferredPin>,
+    /// The chat events whose Java object is being made again ([`chat_events`]).
+    chat_events_in_progress: Vec<u64>,
     /// Per-session pinned JVM-side DFU static `final` `Codec`/`MapCodec` constants
     /// materialized by `decaf.rt.DfuCodecs.build(owner, name)` so repeated reads keep exact
     /// reference identity (`==`) under GC and are released when `State` drops.
@@ -831,6 +834,9 @@ enum Fast {
     UtilMake { consumer: bool },
     /// A live Java Function, with the original argument and fallback.
     MapOrDefault,
+    /// `MutableComponent.withStyle(UnaryOperator)`, or a member of a click or hover event a mod
+    /// made ([`chat_events`]).
+    Chat(chat_events::FastChat),
     /// A `ListTag` member run on the shim's own Java list ([`list_tag`]).
     ListTag(ListOp),
     /// A `CompoundTag` member run on the shim's own Java map, by its [`COMPOUND_TAG_OPS`]
@@ -842,6 +848,8 @@ enum Fast {
     /// A Fabric attachment holder member or `AttachmentRegistry.create*`, which run a mod's
     /// lambdas (`attachment_targets`).
     Attachment(attachment_targets::FastAttachment),
+    /// `CommandSourceStack.sendSuccess`, whose supplier is Java ([`command_source::send_success`]).
+    SendSuccess,
 }
 
 /// The routes the `call` native answers in Java ([`Fast`]): the declared rows [`install`]
@@ -982,7 +990,7 @@ const LIST_TAG_OPS: &[(&str, &str, ListOp)] = &[
 ];
 
 /// The declared rows of 26.3's callback helpers and of [`LIST_TAG_OPS`] in `routes`, and of
-/// [`GSON_READ_OPS`] on the pinned Fabric surface (`pinned`).
+/// [`GSON_READ_OPS`] and `sendSuccess` on the pinned Fabric surface (`pinned`).
 fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
     let make = [(MAKE_SUPPLIER, false), (MAKE_CONSUMER, true)]
         .into_iter()
@@ -1014,6 +1022,12 @@ fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
                     .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
                     .map(|id| (id, Fast::GsonRead(op)))
             });
+    // The chat rows are for the pinned surface only too.
+    let chat = chat_events::fast_rows(routes)
+        .into_iter()
+        .filter(|_| pinned)
+        .map(|(id, op)| (id, Fast::Chat(op)));
+    let gson_read = gson_read.chain(chat);
     let map_or_default = routes
         .declared(
             "net/minecraft/Optionull",
@@ -1025,11 +1039,20 @@ fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
     let attachments = attachment_targets::fast_rows(routes)
         .into_iter()
         .map(|(id, op)| (id, Fast::Attachment(op)));
+    let send_success = routes
+        .declared(
+            command_source::COMMAND_SOURCE,
+            "sendSuccess",
+            horizon_native_java::brigadier::SEND_SUCCESS,
+        )
+        .filter(|&id| pinned && routes.get(id).is_some_and(|r| r.kind == RouteKind::Virtual))
+        .map(|id| (id, Fast::SendSuccess));
     make.chain(list_tag)
         .chain(compound_tag)
         .chain(gson_read)
         .chain(map_or_default)
         .chain(attachments)
+        .chain(send_success)
         .collect()
 }
 
@@ -2431,6 +2454,7 @@ impl State {
             level_view_owner: None,
             servers_started: 0,
             deferred_pins: BTreeMap::new(),
+            chat_events_in_progress: Vec::new(),
             dfu_static_codecs: HashMap::new(),
             block_record_roots: HashMap::new(),
             initialized: HashSet::new(),
@@ -5582,6 +5606,9 @@ impl State {
         {
             return Err(Fail::Refuse("unverified file converter".into()));
         }
+        if chat_events::is_chat_event(&value) {
+            return self.encode_chat_event(env, &value, ty);
+        }
         let chat = self.require_chat_value(env, &value, ty)?;
         if matches!(&value, Value::Host(h) if matches!(h.kind(), HostKind::ResourceKey | HostKind::TagKey))
         {
@@ -5876,17 +5903,25 @@ impl State {
         } else {
             None
         };
-        // Preserve the style -> colour edge in the JVM heap too. A weak
-        // handle alone would let GC collect an RGB object while its style
-        // was still live. Resolve it before allocating a style on a retry.
-        let colour = if carrier == STYLE
+        // Preserve the style -> colour and style -> event edges in the JVM heap
+        // too. A weak handle alone would let GC collect an RGB object while its
+        // style was still live. Resolve them before allocating a style on a retry.
+        let style_links = if carrier == STYLE
             && let Value::Host(handle) = &value
-            && let Some(colour) = handle.style_colour()
         {
-            Some(self.encode_value(env, Value::Host(colour.clone()), chat_values::COLOUR_DESC)?)
+            self.style_links(env, handle)?
         } else {
-            None
+            Vec::new()
         };
+        // A hover text whose own style is this one has made it meanwhile.
+        if !style_links.is_empty()
+            && let Some(made) = self.live_chat_object(env, &value)?
+        {
+            if !self.is_instance_of(env, &made, declared)? {
+                return Err(Fail::Refuse(format!("{carrier} does not implement {ty}")));
+            }
+            return Ok(made);
+        }
         let (obj, same_class) = {
             let class = &self.carriers[carrier];
             debug_assert!(
@@ -6027,14 +6062,9 @@ impl State {
                 .ok_or_else(|| Fail::Refuse("missing file converter prefix".into()))?;
             file_to_id::initialize(env, &obj, &value, prefix)?;
         }
-        if let Some(colour) = colour {
-            env.set_field(
-                &obj,
-                "color",
-                chat_values::COLOUR_DESC,
-                JValue::Object(&colour),
-            )?;
-            env.delete_local_ref(colour)?;
+        for (field, descriptor, held) in style_links {
+            env.set_field(&obj, field, descriptor, JValue::Object(&held))?;
+            env.delete_local_ref(held)?;
         }
         if !same_class && !self.is_instance_of(env, &obj, declared)? {
             let class_name = &self.carriers[carrier].class;
@@ -12043,6 +12073,11 @@ extern "system" fn call<'l>(
                     }
                 });
             }
+            Some(Fast::Chat(op)) => {
+                if let Some(answer) = chat_events::fast(&mut env, id, op, &recv, &args) {
+                    return answer;
+                }
+            }
             // A `ListTag` member whose body is one call on its list runs that call on the
             // shim's own list, unless it hands the call back to the route.
             Some(Fast::ListTag(op)) => {
@@ -12069,7 +12104,11 @@ extern "system" fn call<'l>(
                     return answer;
                 }
             }
-            None => {}
+            // Otherwise the route counts and refuses it.
+            Some(Fast::SendSuccess) if command_source::send_success(&mut env, id, &recv, &args) => {
+                return std::ptr::null_mut();
+            }
+            Some(Fast::SendSuccess) | None => {}
         }
     }
     native_object(
@@ -14932,6 +14971,8 @@ mod door_host_epoch_tests {
     }
 }
 
+#[cfg(test)]
+mod chat_event_tests;
 #[cfg(test)]
 mod compound_tag_tests;
 #[cfg(test)]

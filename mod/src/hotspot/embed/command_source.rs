@@ -24,8 +24,10 @@ use std::sync::Arc;
 /// What a command did ([`CommandScope::exit`]).
 #[derive(Debug)]
 pub struct CommandReply {
-    /// What it sent, in order: [`MessageKind::Failure`] with a plain literal only.
+    /// What it sent, in order: [`MessageKind::Failure`] or [`MessageKind::Success`] without the
+    /// broadcast, each with a plain literal only.
     ///
+    /// [`MessageKind::Success`]: crate::runtime::brigadier::MessageKind::Success
     /// [`MessageKind::Failure`]: crate::runtime::brigadier::MessageKind::Failure
     pub messages: Vec<CommandMessage>,
     /// Whether nothing was counted or refused during the run. If not, treat the command as

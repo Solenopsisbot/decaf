@@ -103,7 +103,7 @@ pub(crate) fn plain(json: &Json) -> String {
     out
 }
 
-fn is_plain_string_arg(text: &str) -> bool {
+pub(crate) fn is_plain_string_arg(text: &str) -> bool {
     !(text.starts_with("enum/") && !crate::runtime::value_class::is_plain_string(text))
         && !text.starts_with("string-builder/")
         && !crate::runtime::stream_pipeline::is_stream_marker(text)

@@ -590,7 +590,21 @@ state property or the audited block constructors. Generic host dispatch
 counts and refuses it, including the mapColor(DyeColor) overload.
 A direct host call to this setter counts the unmodeled function.
 
-The inferred block declaration omits these settings, so the native SDK
+One of them reaches the game. `mapColor(MapColor)` with a captured 26.3
+constant gives every state that color, so on Fabric the declaration records
+its id and the mod passes it as Sunrise's `BlockProperties.map_color`
+(`block_map_color.rs`, `mod/src/map_colors.rs`). The registration is still
+counted, since the runtime alone delivers nothing. The jar row's
+`content.map_colors` splits that count into `delivered` and `undelivered`.
+The color is left out, and the count kept, unless the launch's Mixin selection
+is complete and leaves alone everything between the builder and
+`BlockState.getMapColor`: the constructors of the block and state classes, the
+getter, and the `properties` and `mapColor` fields. This is asked at the
+registration and again at the declaration. A direct write of the builder's
+`mapColor` field also drops the color until a later `mapColor(MapColor)`. Its
+own count is as before.
+
+The inferred block declaration omits the other settings, so the native SDK
 uses the template values. Each successful inference counts each affected
 kind once, even after repeated writes. A copy retains possible omissions
 from the source block's construction settings and any later counted
@@ -702,6 +716,8 @@ server jar gives that class and, for both getters of each block, the very
 BRUSH_SAND or BRUSH_GRAVEL object that Blocks.<clinit> passed twice. Neither
 block uses a _COMPLETED event. The selected game Mixins on Blocks,
 BrushableBlock and SoundEvents gate the class and each getter separately.
+A Blocks.<clinit> handler whose expression requires another block's id, such as
+Sodium's register(BIG_DRIPLEAF, ?, ?), cannot match either registration.
 The bridge checks the class and interface digests before it allocates the
 exact class. Without them the block keeps the carrier whose cast is counted.
 A jar's own BrushableBlock has none of these answers.
@@ -1443,3 +1459,21 @@ Three interleaved pairs compared the guarded JNI boundary with a control that ca
 | `List.size` | 237.1 | 234.2 |
 
 The registered `StartLevelTick` listener from Collective took 1.533 µs from Java and 1.901 µs when fired from Rust, with lane stubs.
+
+
+### Kiwi metadata and direction streams
+
+Kiwi 26.3.2 uses the bundled SnakeYAML reader to decode jar metadata. The bridge
+constructs descriptors for the three properties of `KiwiAnnotationData` only in
+that exact reader and loader, with both class digests checked. The bridge never
+invokes bean discovery. It counts other requests. The local comparison in
+`crates/decaf-hotspot/tests/fixtures/kiwi_metadata/check.py` uses the JDK as an
+independent reference and compares all entries in the Kiwi and Snow Real Magic
+metadata. It requires the pinned jars and the production driver on the test machine.
+
+`Direction.stream()` uses a fresh JDK stream over the six live direction constants,
+in declaration order. The pinned game initializes its private array from `values()`.
+The four reviewed direction Mixins leave the array and stream method intact. An
+unreviewed Mixin, a changed digest or incomplete selection leaves the call counted.
+Neither this stream nor a successful metadata comparison shows that the mod
+completed initialization.

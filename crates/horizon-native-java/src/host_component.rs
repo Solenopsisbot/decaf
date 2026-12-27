@@ -114,6 +114,7 @@ pub struct ComponentState {
     pub(crate) base: Map<String, Json>,
     /// The exact Style supplied to setStyle or built by withStyle(Style).
     /// A key or component JSON cannot reconstruct its Java identity.
+    /// Its hover text is read from here, live: `base` holds [`hover_stub`].
     pub(crate) style: Option<Value>,
     /// Siblings appended in place (`MutableComponent.append`), each a component handle.
     pub(crate) siblings: Vec<Value>,
@@ -309,9 +310,43 @@ fn normalize_codec_json(json: Json) -> Json {
     }
 }
 
+/// What a component's `base` holds for its style's `HoverEvent.ShowText`. The
+/// component it shows may still change, so a read adds it as it is then.
+/// Vanilla's codec refuses this without its `value`, and so does a read that
+/// finds no such style: a hover text is never dropped or read stale.
+pub(crate) fn hover_stub() -> Json {
+    Json::Object(Map::from_iter([("action".to_owned(), "show_text".into())]))
+}
+
+fn is_hover_stub(event: &Json) -> bool {
+    event.as_object().is_some_and(|event| {
+        event.len() == 1 && event.get("action").and_then(Json::as_str) == Some("show_text")
+    })
+}
+
+/// The component the hover event of `style` shows.
+fn shown_by(style: &Value) -> Option<&Value> {
+    match style {
+        Value::Host(handle) => handle.style_hover()?.hover_component(),
+        _ => None,
+    }
+}
+
+/// Whether `style` holds an event object.
+fn has_event(style: &Value) -> bool {
+    matches!(style, Value::Host(handle)
+        if handle.style_click().is_some() || handle.style_hover().is_some())
+}
+
 /// Both views traverse the same live graph. Only codec output collapses
 /// bare literals and preserves Java-formatted non-finite numbers.
 trait Resolved: Sized {
+    /// Whether a style's event objects may be written. The codec's text has
+    /// one member order, and the order of an event's `action` is not known
+    /// here (DFU's `KeyDispatchCodec` writes it).
+    const EVENTS: bool;
+    /// This node as a hover event's `value`.
+    fn into_event(self) -> Option<Json>;
     fn existing(value: Json) -> Self;
     fn argument_len(&self) -> usize;
     fn assemble(base: Map<String, Json>, with: Option<Vec<Self>>, extra: Option<Vec<Self>>)
@@ -319,6 +354,12 @@ trait Resolved: Sized {
 }
 
 impl Resolved for Json {
+    const EVENTS: bool = true;
+
+    fn into_event(self) -> Option<Json> {
+        Some(self)
+    }
+
     fn existing(value: Json) -> Self {
         value
     }
@@ -336,16 +377,25 @@ impl Resolved for Json {
     }
 }
 
+/// Where a resolved component goes in the one that holds it.
+#[derive(Clone, Copy)]
+enum Place {
+    Hover,
+    Argument,
+    Sibling,
+}
+
 /// One unfinished component. Borrow its direct children from the state
 /// table, so a deep path never clones lists of yet-unvisited siblings.
 struct Frame<'a, T> {
     marker: &'a str,
     base: Map<String, Json>,
+    hover: Option<&'a Value>,
     args: std::slice::Iter<'a, Value>,
     siblings: std::slice::Iter<'a, Value>,
     with: Vec<T>,
     extra: Vec<T>,
-    as_argument: bool,
+    place: Place,
 }
 
 /// Walk the component graph in Java order without consuming one native
@@ -358,9 +408,9 @@ fn resolve_component<'a, T: Resolved>(
 ) -> Option<T> {
     let mut budget = MAX_JSON_BYTES;
     let mut path: Vec<Frame<'a, T>> = Vec::new();
-    let mut next = Some((value, false));
+    let mut next = Some((value, Place::Sibling));
     loop {
-        if let Some((child, as_argument)) = next.take() {
+        if let Some((child, place)) = next.take() {
             let key = marker(handle_of(child)?);
             if path.len() > MAX_DEPTH || path.iter().any(|frame| frame.marker == key) {
                 return None;
@@ -370,6 +420,13 @@ fn resolve_component<'a, T: Resolved>(
                 Some(state) => state.base.clone(),
                 None => state_of(child, None)?.base,
             };
+            let style = state.and_then(|state| state.style.as_ref());
+            let hover = style.and_then(shown_by);
+            if base.get("hover_event").is_some_and(is_hover_stub) != hover.is_some()
+                || (!T::EVENTS && style.is_some_and(has_event))
+            {
+                return None;
+            }
             let args = state.and_then(|state| state.args.as_deref());
             let siblings = state
                 .map(|state| state.siblings.as_slice())
@@ -397,17 +454,22 @@ fn resolve_component<'a, T: Resolved>(
             path.push(Frame {
                 marker: key,
                 base,
+                hover,
                 args: args.unwrap_or_default().iter(),
                 siblings: siblings.iter(),
                 with: Vec::new(),
                 extra,
-                as_argument,
+                place,
             });
         }
         let frame = path.last_mut()?;
+        if let Some(shown) = frame.hover.take() {
+            next = Some((shown, Place::Hover));
+            continue;
+        }
         if let Some(arg) = frame.args.next() {
             if is_component(arg) {
-                next = Some((arg, true));
+                next = Some((arg, Place::Argument));
             } else {
                 let item = argument(arg)?;
                 budget = budget.checked_sub(item.argument_len() + 1)?;
@@ -416,7 +478,7 @@ fn resolve_component<'a, T: Resolved>(
             continue;
         }
         if let Some(sibling) = frame.siblings.next() {
-            next = Some((sibling, false));
+            next = Some((sibling, Place::Sibling));
             continue;
         }
         let finished = path.pop()?;
@@ -426,10 +488,13 @@ fn resolve_component<'a, T: Resolved>(
         let Some(parent) = path.last_mut() else {
             return Some(node);
         };
-        if finished.as_argument {
-            parent.with.push(node);
-        } else {
-            parent.extra.push(node);
+        match finished.place {
+            Place::Argument => parent.with.push(node),
+            Place::Sibling => parent.extra.push(node),
+            Place::Hover => {
+                let event = parent.base.get_mut("hover_event")?.as_object_mut()?;
+                event.insert("value".to_owned(), node.into_event()?);
+            }
         }
     }
 }
@@ -579,6 +644,12 @@ fn order_codec_entries(
 }
 
 impl Resolved for CodecJson {
+    const EVENTS: bool = false;
+
+    fn into_event(self) -> Option<Json> {
+        None
+    }
+
     fn existing(value: Json) -> Self {
         Self::from_normalized_json(value)
     }

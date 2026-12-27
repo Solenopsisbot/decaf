@@ -476,7 +476,7 @@ impl CommandText {
     /// state in `states`, read when the message is sent), or a string's own
     /// text. `None` for a component no read can resolve (past the bound or
     /// a cycle): the caller counts it rather than sending other text.
-    fn of(value: &Value, states: &crate::host_component::States) -> Option<Self> {
+    pub(crate) fn of(value: &Value, states: &crate::host_component::States) -> Option<Self> {
         let json = crate::facade_text::json_now(value, Some(states));
         if json.is_none() && crate::host_component::is_component(value) {
             return None;
@@ -577,6 +577,8 @@ pub struct OpenCommand {
 }
 
 const SOURCE_STACK: &str = "net/minecraft/commands/CommandSourceStack";
+/// `CommandSourceStack.sendSuccess`'s descriptor.
+pub const SEND_SUCCESS: &str = "(Ljava/util/function/Supplier;Z)V";
 
 /// A run whose Java code the embedder executes itself (Decaf's HotSpot engine). The
 /// interpreter's own runs are [`NativeJar::run_command`]'s.
@@ -678,36 +680,77 @@ impl StdHost {
         {
             return false;
         }
-        let (Value::Host(handle), [message]) = (receiver, args) else {
+        let [message] = args else {
             return false;
         };
-        if !self.owns_command_source(handle)
-            // A set `Style` is kept beside the JSON, so ask for it by itself.
-            || crate::host_component::state_of(message, Some(&self.component_states))
-                .is_none_or(|state| state.style.is_some())
-            // A selected Mixin that runs in the method, or may store what it reads, changes it.
-            || !self.game_method_unselected(SOURCE_STACK, &r.name, &r.descriptor)
-            || !self.source_silent_kept()
-            || !self.game_final_field_kept(
+        self.running_source_sends(r, receiver)
+            && self.queue_command_literal(message, MessageKind::Failure)
+    }
+
+    /// Whether `source.sendSuccess(supplier, broadcast)` is a call [`Self::send_command_success`]
+    /// may finish. Asked before the supplier runs; changes nothing.
+    ///
+    /// Only without the broadcast. `broadcastToAdmins` reads the display name, two game rules and
+    /// the player list, and a Mixin may change any of them.
+    pub fn admits_command_success(&self, r: &MethodRef, receiver: &Value, broadcast: bool) -> bool {
+        r.owner == SOURCE_STACK
+            && r.name == "sendSuccess"
+            && r.descriptor == SEND_SUCCESS
+            && !broadcast
+            && self.running_source_sends(r, receiver)
+    }
+
+    /// Queue the text a `sendSuccess(supplier, false)` got from its supplier, or answer `false`
+    /// having changed nothing: the caller must then count and refuse the call.
+    ///
+    /// Accept a literal only if its full style is represented by the outgoing component.
+    /// The game asks the source whether it is silent and accepts
+    /// successes when the embedder delivers the [`MessageKind::Success`]. The supplier has run by
+    /// then, so the caller owes that running it can't be noticed.
+    pub fn send_command_success(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        message: &Value,
+    ) -> bool {
+        self.admits_command_success(r, receiver, false)
+            && self.queue_command_literal(message, MessageKind::Success { broadcast: false })
+    }
+
+    /// Whether `receiver` is the open run's own source and `r`, one of its `send*` methods, runs
+    /// as in 26.3: a selected Mixin that runs in it, or may store what it reads, changes it.
+    fn running_source_sends(&self, r: &MethodRef, receiver: &Value) -> bool {
+        matches!(receiver, Value::Host(handle) if self.owns_command_source(handle))
+            && self.game_method_unselected(SOURCE_STACK, &r.name, &r.descriptor)
+            && self.source_silent_kept()
+            && self.game_final_field_kept(
                 SOURCE_STACK,
                 "source",
                 "Lnet/minecraft/commands/CommandSource;",
             )
-        {
-            return false;
-        }
-        let Some(text) = CommandText::of(message, &self.component_states) else {
-            return false;
+    }
+
+    /// Queue a literal without siblings. Only success replies can include a style.
+    fn queue_command_literal(&mut self, message: &Value, kind: MessageKind) -> bool {
+        let text = match kind {
+            MessageKind::Success { broadcast: false } => self.styled_literal(message),
+            MessageKind::Failure => {
+                // Error delivery only supports an unstyled literal. Its colour is
+                // applied by the command source.
+                if crate::host_component::state_of(message, Some(&self.component_states))
+                    .is_none_or(|state| state.style.is_some())
+                {
+                    return false;
+                }
+                CommandText::of(message, &self.component_states)
+                    .filter(|t| !t.translate && t.component.is_none())
+            }
+            _ => None,
         };
-        !text.translate
-            && text.component.is_none()
-            && self
-                .brigadier
-                .queue(Pending::Text(CommandMessage {
-                    kind: MessageKind::Failure,
-                    text,
-                }))
-                .is_ok()
+        let Some(text) = text else { return false };
+        self.brigadier
+            .queue(Pending::Text(CommandMessage { kind, text }))
+            .is_ok()
     }
 }
 
@@ -3628,6 +3671,83 @@ mod tests {
             std::slice::from_ref(&literal)
         ));
         assert!(h.close_command_source(run).unwrap().is_empty());
+    }
+
+    fn send_success() -> MethodRef {
+        MethodRef {
+            owner: SOURCE_STACK.into(),
+            name: "sendSuccess".into(),
+            descriptor: SEND_SUCCESS.into(),
+        }
+    }
+
+    #[test]
+    fn an_embedders_command_accepts_a_bare_literal_success_without_the_broadcast() {
+        let mut h = host();
+        let (run, source) = open(&mut h);
+        let r = send_success();
+        assert!(h.admits_command_success(&r, &source, false));
+        // To the operators too: other methods, which nothing here vouches for.
+        assert!(!h.admits_command_success(&r, &source, true));
+        assert!(!h.admits_command_success(&send_failure(), &source, false));
+        assert!(!h.admits_command_success(&r, &Value::Ref(None), false));
+
+        // What Kiwi's `KUtil.clickToCopy` makes of its result, whole and field by field.
+        let fields = [
+            (
+                "click_event",
+                serde_json::json!({"action": "copy_to_clipboard", "value": "42"}),
+            ),
+            (
+                "hover_event",
+                serde_json::json!({"action": "show_text", "value": {"translate": "chat.copy.click"}}),
+            ),
+            ("insertion", serde_json::json!("42")),
+            ("color", serde_json::json!("green")),
+        ];
+        let mut lossy = vec![
+            crate::host_component::translatable("chat.copy.click"),
+            Value::Ref(None),
+            marker("42".into()),
+        ];
+        for chosen in (0..fields.len())
+            .map(|at| at..at + 1)
+            .chain(std::iter::once(0..3))
+        {
+            let styled = crate::host_component::literal("42");
+            crate::host_component::change(
+                &mut h.component_states,
+                &styled,
+                &crate::facade_text::argument,
+                |state| {
+                    for (key, value) in &fields[chosen] {
+                        state.base.insert((*key).to_owned(), value.clone());
+                    }
+                },
+            )
+            .unwrap();
+            lossy.push(styled);
+        }
+        for message in &lossy {
+            assert!(!h.send_command_success(&r, &source, message), "{message:?}");
+        }
+
+        let literal = crate::host_component::literal("42");
+        assert!(h.send_command_success(&r, &source, &literal));
+        h.install_game_mixins(crate::GameMixins::Pending);
+        assert!(!h.admits_command_success(&r, &source, false));
+        assert!(!h.send_command_success(&r, &source, &literal));
+        h.install_game_mixins(crate::GameMixins::Selected(Default::default()));
+        assert!(h.admits_command_success(&r, &source, false));
+        assert_eq!(
+            h.close_command_source(run).unwrap(),
+            [CommandMessage {
+                kind: MessageKind::Success { broadcast: false },
+                ..failure("42")
+            }]
+        );
+        assert!(!h.admits_command_success(&r, &source, false));
+        assert!(!h.send_command_success(&r, &source, &literal));
     }
 
     #[test]

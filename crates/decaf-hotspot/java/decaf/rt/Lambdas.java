@@ -270,11 +270,22 @@ public final class Lambdas {
      * recorded name is then not the method that runs.
      */
     static boolean calls(Object lambda, String source, String iface, String owner, String name, String desc) {
+        return calls(lambda, false, source, iface, owner, name, desc);
+    }
+
+    /** {@link #calls}, for a lambda that captures something. What it captured is not checked. */
+    static boolean callsCapturing(Object lambda, String source, String iface, String owner, String name,
+            String desc) {
+        return calls(lambda, true, source, iface, owner, name, desc);
+    }
+
+    private static boolean calls(Object lambda, boolean captures, String source, String iface, String owner,
+            String name, String desc) {
         Site s;
         synchronized (SITES) {
             s = SITES.get(lambda.getClass());
         }
-        return s != null && !s.fresh && s.source.equals(source) && s.ifaceName.equals(iface)
+        return s != null && s.fresh == captures && s.source.equals(source) && s.ifaceName.equals(iface)
                 && s.targetName != null && s.targetName.equals(name) && s.targetDesc.equals(desc)
                 && s.targetOwnerOrOverride.equals(owner);
     }

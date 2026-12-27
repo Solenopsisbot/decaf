@@ -270,6 +270,7 @@ impl State {
         if !matches!(route.member.owner.as_str(), STYLE | TEXT_COLOR) {
             self.check_component_field(env)?;
         }
+        self.check_style_event_member(&route.member)?;
         if matches!(route.kind, RouteKind::Static | RouteKind::StaticField) && !receiver.is_null() {
             return Err(Fail::Refuse("static route has a receiver".into()));
         }
@@ -287,6 +288,7 @@ impl State {
                 self.check_chat_argument(env, &route.member.owner, param, &obj)?;
                 env.delete_local_ref(obj)?;
             }
+            self.link_style_event(env, &route.member, args)?;
         }
         Ok(())
     }
@@ -302,6 +304,7 @@ impl State {
         if !matches!(route.member.owner.as_str(), STYLE | TEXT_COLOR) {
             self.check_component_field(env)?;
         }
+        self.check_style_event_member(&route.member)?;
         for (param, &arg) in route.params.iter().zip(args) {
             if arg != 0 && param.starts_with(['L', '[']) {
                 let obj = self.object_for(env, arg)?;

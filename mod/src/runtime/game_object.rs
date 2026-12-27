@@ -128,6 +128,7 @@ fn client_kind(rest: &str) -> HostKind {
         "item" | "block" | "block-entity-type" | "mob-effect" | "effect-holder" | "attribute"
         | "particle-type" => HostKind::GameRegistryObject,
         "style" | "text-color" | "vec3" | "awt-color" => HostKind::GameValue,
+        "click-event" | "hover-event" => HostKind::GameValue,
         "input-key" => HostKind::GameValue,
         "stack" if key == "empty" => HostKind::GameValue,
         // `stack`, `effect`, and the per-frame `gui-graphics`, `pose`,
@@ -556,6 +557,16 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
         (true, "block-entity-type") => &["net/minecraft/world/level/block/entity/BlockEntityType"],
         (true, "style") => &["net/minecraft/network/chat/Style"],
         (true, "text-color") => &["net/minecraft/network/chat/TextColor"],
+        (true, "click-event") => &[
+            crate::runtime::client_values::COPY_CLASS,
+            "net/minecraft/network/chat/ClickEvent",
+            "java/lang/Record",
+        ],
+        (true, "hover-event") => &[
+            crate::runtime::client_values::SHOW_CLASS,
+            "net/minecraft/network/chat/HoverEvent",
+            "java/lang/Record",
+        ],
         (_, "key-category") => &["net/minecraft/client/KeyMapping$Category"],
         (_, "vec3") => &["net/minecraft/world/phys/Vec3"],
         (true, "awt-color") => &["java/awt/Color"],
@@ -771,7 +782,10 @@ pub(crate) const VALUE_METHODS: Methods = Methods {
         }
         identity_instance_of(handle, wanted, hierarchy)
     },
-    ..IDENTITY_METHODS
+    // A style's hover text is a component, whose state only its own jar's host has.
+    crosses_jars: |handle, crosses| {
+        handle.chat_value_class().is_none() || handle.held().iter().all(crosses)
+    },
 };
 
 /// Whether two handles of one value key are one object: the client's

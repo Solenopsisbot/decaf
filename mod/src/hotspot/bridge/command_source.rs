@@ -1,10 +1,17 @@
 //! The source of the one mod command that is running (`CommandSourceStack`), for
 //! `embed::command_source`.
 //!
-//! It names an object, never a copy of vanilla's fields. One member is answered:
-//! `sendFailure(Component)` with a bare literal, on the running command's own source
-//! (`StdHost::send_command_failure`). Every other call that receives a source, as receiver or
-//! argument, is counted and refused in `Backend::dispatch_answer`.
+//! It names an object, never a copy of vanilla's fields. Two members are answered, on the running
+//! command's own source, for a literal with no siblings. They are `sendFailure(Component)`
+//! (`StdHost::send_command_failure`) and `sendSuccess(Supplier, false)` ([`send_success`]). Every
+//! other call that receives a source, as receiver or argument, is counted and refused in
+//! `Backend::dispatch_answer`.
+//!
+//! **Only Kiwi's supplier runs.** 26.3 runs a `sendSuccess` supplier only when its text goes
+//! somewhere, and the source here doesn't say (it may be silent, or a command block that keeps no
+//! output). `decaf.rt.KiwiEval.supplied` therefore accepts the one supplier whose run can't be
+//! noticed, the one `/kiwi eval` makes, and the game decides where the text goes when it is
+//! delivered.
 //!
 //! **A run that was refused sends nothing more.** A mod may catch `Throwable` around its command
 //! and report it (`/kiwi eval` does), and `decaf.rt.Refused` is one. Its text would then reach
@@ -15,6 +22,8 @@ use crate::runtime::brigadier::{CommandMessage, CommandSource, OpenCommand};
 use crate::runtime::events::EventFacade;
 
 pub(super) const COMMAND_SOURCE: &str = "net/minecraft/commands/CommandSourceStack";
+const SOURCE_DESC: &str = "Lnet/minecraft/commands/CommandSourceStack;";
+const COMPONENT_DESC: &str = "Lnet/minecraft/network/chat/Component;";
 
 /// Everything counted or refused so far, by each of the places that keep it.
 type Marks = (usize, usize, usize, usize);
@@ -34,7 +43,112 @@ pub(super) fn is_source(value: &Value) -> bool {
     matches!(value, Value::Host(handle) if handle.kind() == HostKind::CommandSource)
 }
 
+/// `source.sendSuccess(supplier, false)` for `/kiwi eval`. `true` when it was answered (or a panic
+/// left its exception pending); `false` when no message was queued and no exception is pending:
+/// the route then counts and refuses the call.
+///
+/// The supplier runs on the calling thread with no bridge state borrowed. What was checked before
+/// is checked again after it.
+pub(super) fn send_success<'l>(
+    env: &mut JNIEnv<'l>,
+    id: i32,
+    receiver: &JObject<'l>,
+    args: &JObjectArray<'l>,
+) -> bool {
+    let sent = crate::hotspot::native::boundary(env, false, |env| {
+        run_send_success(env, id, receiver, args).unwrap_or_else(|_| {
+            // `KiwiEval$NotRun`, or no such class in a runtime without Brigadier.
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            false
+        })
+    });
+    sent || env.exception_check().unwrap_or(true)
+}
+
+fn run_send_success<'l>(
+    env: &mut JNIEnv<'l>,
+    id: i32,
+    receiver: &JObject<'l>,
+    args: &JObjectArray<'l>,
+) -> Result<bool, Fail> {
+    if receiver.is_null() || args.is_null() || env.get_array_length(args)? != 2 {
+        return Ok(false);
+    }
+    let supplier = env.get_object_array_element(args, 0)?;
+    let broadcast = env.get_object_array_element(args, 1)?;
+    let admitted = retrying(env, |state, env| {
+        state.admit_success(env, id, receiver, &broadcast)
+    })?;
+    let Some((session, source)) = admitted else {
+        return Ok(false);
+    };
+    let message = env
+        .call_static_method(
+            "decaf/rt/KiwiEval",
+            "supplied",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[JValue::Object(&supplier)],
+        )?
+        .l()?;
+    retrying(env, |state, env| {
+        state.finish_success(env, id, session, &source, &message)
+    })
+}
+
 impl State {
+    /// The session and the source of a `sendSuccess` whose supplier may be asked for its text.
+    fn admit_success(
+        &mut self,
+        env: &mut JNIEnv,
+        id: i32,
+        receiver: &JObject,
+        broadcast: &JObject,
+    ) -> Result<Option<(u64, Value)>, Fail> {
+        self.ensure_models_bound()?;
+        let route = Arc::clone(self.route(id)?);
+        if self.command.is_none() {
+            return Ok(None);
+        }
+        let source = self.decode_value(env, receiver, SOURCE_DESC)?;
+        let Value::Int(broadcast) = self.decode_value(env, broadcast, "Z")? else {
+            return Ok(None);
+        };
+        let admitted = route.kind == RouteKind::Virtual
+            && is_source(&source)
+            && self.command_clean()
+            && self
+                .backend
+                .host()
+                .admits_command_success(&route.member, &source, broadcast != 0);
+        Ok(admitted.then_some((self.session_id, source)))
+    }
+
+    fn finish_success(
+        &mut self,
+        env: &mut JNIEnv,
+        id: i32,
+        session: u64,
+        source: &Value,
+        message: &JObject,
+    ) -> Result<bool, Fail> {
+        if session != self.session_id {
+            return Ok(false);
+        }
+        let route = Arc::clone(self.route(id)?);
+        let message = self.decode_value(env, message, COMPONENT_DESC)?;
+        let sent = self.command_clean()
+            && self
+                .backend
+                .host()
+                .send_command_success(&route.member, source, &message);
+        if sent {
+            self.backend.host_calls += 1;
+        }
+        Ok(sent)
+    }
+
     fn command_marks(&mut self) -> Marks {
         (
             self.unknown_count(),

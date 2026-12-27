@@ -369,6 +369,7 @@ mod level_random;
 mod live_menu;
 #[cfg(test)]
 mod live_menu_tests;
+mod map_colors;
 #[cfg(test)]
 mod menu_screen_tests;
 mod runtime;
@@ -3546,13 +3547,15 @@ fn refuse(usage: &str, reason: String) -> Box<Text> {
 /// Puts a finished Java command's replies where vanilla puts them: the originating source for
 /// `sendSuccess`/`sendFailure`, `system` (see [`system_message_route`]) for
 /// `source.sendSystemMessage`, a named player for a direct `ServerPlayer.sendSystemMessage`.
-/// A reply with no exact route goes to `on_unbridged` (counted) and is not sent. Answers the
-/// command's result for the executor:
+/// A reply with no exact route, or whose component the game does not take whole (see
+/// [`mod_text`]), goes to `on_unbridged` (counted) and is not sent; the others still are. Answers
+/// the command's result for the executor:
 ///
 /// * `Command.run` returned: that `int`, as vanilla's executor result;
 /// * a `CommandSyntaxException`: a failure with its message, which the game sends as vanilla's
 ///   `CommandSourceStack.handleError` does (`sendFailure`, red, regardless of
-///   `sendCommandFeedback`), and which `execute store` records as a failure;
+///   `sendCommandFeedback`), and which `execute store` records as a failure; a message that
+///   can't cross is counted, and `command.failed` takes its place;
 /// * refused by the runtime (a call it does not model): a failure with `command.failed`, the
 ///   text vanilla sends for an exception it did not expect, never a made-up result.
 fn deliver(
@@ -3565,34 +3568,47 @@ fn deliver(
     mut on_unbridged: impl FnMut(&str),
 ) -> Result<i32, Box<Text>> {
     for message in messages {
-        let text = mod_text(&message.text);
+        // The route comes first: a line that goes nowhere is not converted, and one with no exact
+        // route is counted once, for that.
+        let player = match message.kind {
+            MessageKind::Success { .. } | MessageKind::Failure => None,
+            MessageKind::System => match system {
+                SystemRoute::Silent => continue,
+                SystemRoute::Player(player) => Some(player),
+                SystemRoute::Unknown(reason) => {
+                    on_unbridged(reason);
+                    continue;
+                }
+            },
+            MessageKind::Player(uuid) => match host.player(uuid) {
+                Some(player) => Some(player),
+                // Java holds that `ServerPlayer`; this host can't name it, and the source is
+                // not where Java sent the line.
+                None => {
+                    on_unbridged("ServerPlayer.sendSystemMessage: the player is not on");
+                    continue;
+                }
+            },
+        };
+        let text = match mod_text(&*host, &message.text) {
+            Ok(text) => text,
+            Err(reason) => {
+                on_unbridged(reason);
+                continue;
+            }
+        };
         // Each reply goes through the call that is vanilla's own method: `sendSuccess(text,
         // broadcastToAdmins)` is `feedback` with the same flag (its `broadcast_to_admins` since
         // 3d34bbe63d: `true` also tells operators and the log), `sendFailure` is `failure`
         // (red, shown regardless of `sendCommandFeedback`), and a `sendSystemMessage` is a
         // player's `tell` where vanilla's goes to a player.
-        match message.kind {
-            MessageKind::Success { broadcast } => {
-                let _ = host.commands().feedback(text, broadcast);
-            }
-            MessageKind::Failure => {
-                let _ = host.commands().failure(text);
-            }
-            MessageKind::System => match system {
-                SystemRoute::Silent => {}
-                SystemRoute::Player(player) => {
-                    let _ = player.tell(host, text);
-                }
-                SystemRoute::Unknown(reason) => on_unbridged(reason),
-            },
-            MessageKind::Player(uuid) => match host.player(uuid) {
-                Some(player) => {
-                    let _ = player.tell(host, text);
-                }
-                // Java holds that `ServerPlayer`; this host can't name it, and the source is
-                // not where Java sent the line.
-                None => on_unbridged("ServerPlayer.sendSystemMessage: the player is not on"),
-            },
+        let sent = match (player, message.kind) {
+            (Some(player), _) => player.tell(host, text).map(|_| ()),
+            (None, MessageKind::Success { broadcast }) => host.commands().feedback(text, broadcast),
+            (None, _) => host.commands().failure(text),
+        };
+        if sent.is_err() {
+            on_unbridged("command reply: the game refused the text");
         }
     }
     match outcome {
@@ -3605,7 +3621,10 @@ fn deliver(
         }
         CommandOutcome::Syntax(text) => {
             log::warn!("{LOG}: {id}: /{usage} had a syntax error");
-            Err(Box::new(mod_text(&text)))
+            Err(Box::new(mod_text(&*host, &text).unwrap_or_else(|reason| {
+                on_unbridged(reason);
+                Text::translate("command.failed", Vec::new())
+            })))
         }
         CommandOutcome::Refused(reason) => {
             log::warn!("{LOG}: {id}: /{usage} refused: {reason}");
@@ -3614,8 +3633,6 @@ fn deliver(
     }
 }
 
-/// A command text as the mod API's component. A translation key stays a key; styled component
-/// JSON is flattened to its plain text, which the runtime already carries beside it.
 /// A `tick(BooleanSupplier hasTimeLeft)` argument: the supplier is not modelled, so a call on it
 /// refuses (the firing fails, counted) rather than answering a made-up time.
 fn has_time_supplier() -> Arg {
@@ -3625,12 +3642,42 @@ fn has_time_supplier() -> Arg {
     ))
 }
 
-fn mod_text(text: &CommandText) -> Text {
-    if text.translate {
+/// A command text as the mod API's component. A bare literal or translation key is built here.
+/// Anything with a style, arguments or siblings is [`CommandText::component`], read by the game's
+/// own component codec (`TextHost::text_from_json`).
+///
+/// `Err` is the reason to count: the codec did not take the JSON, or kept part of it only as
+/// metadata it does not understand. The plain text beside the JSON is never used instead, since
+/// it lacks what the Java command put in its reply.
+fn mod_text(host: &dyn ServerHost, text: &CommandText) -> Result<Text, &'static str> {
+    if let Some(json) = &text.component {
+        return match host.text_from_json(json) {
+            Ok(Some(text)) if fully_understood(&text) => Ok(text),
+            Ok(Some(_)) => Err("command reply: the component has fields the game does not know"),
+            Ok(None) => Err("command reply: the component JSON is not a valid component"),
+            Err(_) => Err("command reply: the component JSON could not be converted"),
+        };
+    }
+    Ok(if text.translate {
         Text::translate(&text.text, Vec::new())
     } else {
         Text::literal(text.text.clone())
+    })
+}
+
+/// Whether no component of the tree (children, arguments, hover text) holds unknown fields. The
+/// API keeps those as `metadata` instead of refusing them, so a style the game would not show
+/// (`clickEvent`, before 1.21.5) would otherwise pass for a converted one.
+fn fully_understood(text: &Text) -> bool {
+    let known = |tag: &mod_api::Tag| matches!(tag, mod_api::Tag::Compound(map) if map.is_empty());
+    let mut pending = vec![text];
+    while let Some(text) = pending.pop() {
+        if !known(&text.metadata) || !known(&text.style.metadata) {
+            return false;
+        }
+        text.visit_children(|child| pending.push(child));
     }
+    true
 }
 
 /// One open level as the façade carries it, or `None` when the host does not give both clocks.
@@ -4129,6 +4176,8 @@ struct JarRow {
     /// Every call counted since then, by name ([`State::sync_counted`]): the bridges' too,
     /// whose own tallies (`block_use`, `callbacks`) count only some.
     counted_since_start: BTreeMap<String, usize>,
+    /// Block map colors the game accepted (`map_colors.rs`).
+    map_colors: map_colors::Tally,
 }
 
 /// A host's counted calls by name.
@@ -4183,6 +4232,7 @@ impl JarRow {
             counted_at_start: BTreeMap::new(),
             counted_baseline: BTreeMap::new(),
             counted_since_start: BTreeMap::new(),
+            map_colors: map_colors::Tally::default(),
         }
     }
 
@@ -4264,6 +4314,7 @@ impl JarRow {
             "content": {
                 "blocks": self.content_blocks,
                 "items": self.content_items,
+                "map_colors": self.map_colors.json(&self.counted_at_start),
                 "skipped": self.content_skipped.iter().map(|(namespace, (blocks, items))| {
                     json!({ "namespace": namespace, "blocks": blocks, "items": items })
                 }).collect::<Vec<_>>(),
@@ -4530,6 +4581,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             counted_at_start: BTreeMap::new(),
             counted_baseline: BTreeMap::new(),
             counted_since_start: BTreeMap::new(),
+            map_colors: map_colors::Tally::default(),
         });
     }
     let unknown = host.unknown_host_call_count();
@@ -4565,6 +4617,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             counted_at_start: BTreeMap::new(),
             counted_baseline: BTreeMap::new(),
             counted_since_start: BTreeMap::new(),
+            map_colors: map_colors::Tally::default(),
         },
         jar,
         host,
@@ -6909,12 +6962,15 @@ mod tests {
     }
 
     /// A server host whose `Commands` records each line it is handed, whose players' `tell` is
-    /// recorded, and which knows one online player.
+    /// recorded, and which knows one online player. Its `text_from_json` answers `parsed` for the
+    /// exact JSON (else "not a component") and records what it was asked.
     struct CommandLinesHost {
         lines: CommandLines,
         none: NoServices,
         told: Vec<(u128, Text)>,
         online: PlayerRef,
+        parsed: BTreeMap<String, Result<Option<Text>, mod_api::TextFormError>>,
+        asked: std::cell::RefCell<Vec<String>>,
     }
 
     /// The one player `CommandLinesHost` knows.
@@ -6928,20 +6984,24 @@ mod tests {
                 lines: CommandLines {
                     send_command_feedback,
                     sent: Vec::new(),
+                    refuses: None,
                 },
                 none: NoServices,
                 told: Vec::new(),
                 online: online_player(),
+                parsed: BTreeMap::new(),
+                asked: std::cell::RefCell::default(),
             }
         }
     }
 
     /// `(channel, text, broadcast_to_admins)` per line that reached a player source; `failure`
     /// has no broadcast flag. With `send_command_feedback` off a success line reaches no one,
-    /// as the game's `feedback` does for a player source.
+    /// as the game's `feedback` does for a player source. With `refuses` set, both calls answer it.
     struct CommandLines {
         send_command_feedback: bool,
         sent: Vec<(&'static str, Text, bool)>,
+        refuses: Option<mod_api::TextFormError>,
     }
 
     impl mod_api::Commands for CommandLines {
@@ -6950,6 +7010,9 @@ mod tests {
             line: Text,
             broadcast_to_admins: bool,
         ) -> Result<(), mod_api::TextFormError> {
+            if let Some(error) = self.refuses.clone() {
+                return Err(error);
+            }
             if self.send_command_feedback {
                 self.sent.push(("feedback", line, broadcast_to_admins));
             }
@@ -6957,6 +7020,9 @@ mod tests {
         }
 
         fn failure(&mut self, line: Text) -> Result<(), mod_api::TextFormError> {
+            if let Some(error) = self.refuses.clone() {
+                return Err(error);
+            }
             self.sent.push(("failure", line, false));
             Ok(())
         }
@@ -6981,7 +7047,13 @@ mod tests {
             (uuid == self.online.uuid()).then_some(self.online)
         }
     }
-    mod_api::impl_host_areas!(CommandLinesHost, except(players));
+    impl mod_api::prelude::TextHost for CommandLinesHost {
+        fn text_from_json(&self, json: &str) -> Result<Option<Text>, mod_api::TextFormError> {
+            self.asked.borrow_mut().push(json.to_owned());
+            self.parsed.get(json).cloned().unwrap_or(Ok(None))
+        }
+    }
+    mod_api::impl_host_areas!(CommandLinesHost, except(players, text));
     impl mod_api::ServerHost for CommandLinesHost {
         fn backend_mut(&mut self) -> Option<mod_api::BackendMutRef<'_>> {
             use mod_api::__private::game::BackendMutRefOf;
@@ -7041,18 +7113,227 @@ mod tests {
         messages: &[CommandMessage],
     ) -> (CommandLinesHost, Vec<String>) {
         let mut host = CommandLinesHost::new(send_command_feedback);
-        let mut counted = Vec::new();
-        let result = deliver(
-            &mut host,
-            "demo",
-            "demo",
-            system,
-            CommandOutcome::Returned(0),
-            messages,
-            |reason| counted.push(reason.to_owned()),
-        );
+        let (result, counted) =
+            deliver_on(&mut host, system, CommandOutcome::Returned(0), messages);
         assert_eq!(result, Ok(0));
         (host, counted)
+    }
+
+    /// `deliver` on `host`: its answer, and the reasons it counted.
+    fn deliver_on(
+        host: &mut CommandLinesHost,
+        system: SystemRoute,
+        outcome: CommandOutcome,
+        messages: &[CommandMessage],
+    ) -> (Result<i32, Box<Text>>, Vec<String>) {
+        let mut counted = Vec::new();
+        let result = deliver(host, "demo", "demo", system, outcome, messages, |reason| {
+            counted.push(reason.to_owned())
+        });
+        (result, counted)
+    }
+
+    /// `42` as Kiwi's `KUtil.clickToCopy` builds it: click to copy, hover text, insertion.
+    const COPY_JSON: &str = r#"{"text":"42","click_event":{"action":"copy_to_clipboard","value":"42"},"hover_event":{"action":"show_text","value":{"translate":"chat.copy.click"}},"insertion":"42"}"#;
+
+    /// [`COPY_JSON`] as the mod API's component.
+    fn copy_text() -> Text {
+        let mut text = Text::literal("42");
+        text.style.click = Some(mod_api::text::TextClick::CopyToClipboard("42".to_owned()));
+        text.style.hover = Some(mod_api::text::TextHover::Text(Box::new(Text::translate(
+            "chat.copy.click",
+            Vec::new(),
+        ))));
+        text.style.insertion = Some("42".to_owned());
+        text
+    }
+
+    /// A reply whose component is `json`, with its plain text beside it as the runtime sends it.
+    fn styled_line(kind: MessageKind, json: &str) -> CommandMessage {
+        let mut line = command_line(kind, "42");
+        line.text.component = Some(json.to_owned());
+        line
+    }
+
+    /// A styled reply is the component the game read from its exact JSON, on every route, with
+    /// its click, hover and insertion; the plain text beside it is not sent.
+    #[test]
+    fn a_styled_reply_keeps_its_click_hover_and_insertion_on_every_route() {
+        let mut host = CommandLinesHost::new(true);
+        host.parsed
+            .insert(COPY_JSON.to_owned(), Ok(Some(copy_text())));
+        let (result, counted) = deliver_on(
+            &mut host,
+            SystemRoute::Player(online_player()),
+            CommandOutcome::Returned(42),
+            &[
+                styled_line(MessageKind::Success { broadcast: false }, COPY_JSON),
+                styled_line(MessageKind::Success { broadcast: true }, COPY_JSON),
+                styled_line(MessageKind::Failure, COPY_JSON),
+                styled_line(MessageKind::System, COPY_JSON),
+                styled_line(MessageKind::Player(0x2a), COPY_JSON),
+            ],
+        );
+        assert_eq!(result, Ok(42));
+        assert!(counted.is_empty(), "{counted:?}");
+        assert_eq!(
+            host.lines.sent,
+            vec![
+                ("feedback", copy_text(), false),
+                ("feedback", copy_text(), true),
+                ("failure", copy_text(), false),
+            ]
+        );
+        assert_eq!(host.told, vec![(0x2a, copy_text()), (0x2a, copy_text())]);
+        assert_eq!(*host.asked.borrow(), vec![COPY_JSON; 5]);
+    }
+
+    /// A component the game can't read, or reads with fields it does not know at any depth, is
+    /// counted once and not sent, not even as its plain text. The replies around it still go out
+    /// and the command keeps its result.
+    #[test]
+    fn a_styled_reply_the_game_does_not_take_whole_is_counted_and_not_sent() {
+        use mod_api::{Tag, TextFormError};
+        let unknown = || Tag::compound([("clickEvent", Tag::Int(1))]);
+        let mut opaque_root = copy_text();
+        opaque_root.metadata = unknown();
+        let mut opaque_style = copy_text();
+        opaque_style.style.metadata = unknown();
+        let mut opaque_child = Text::literal("child");
+        opaque_child.style.metadata = unknown();
+        let mut opaque_hover = copy_text();
+        opaque_hover.style.hover = Some(mod_api::text::TextHover::Text(Box::new(
+            Text::literal("hover").append(opaque_child.clone()),
+        )));
+        let opaque_argument = Text::translate("key", vec![opaque_child]);
+        for parsed in [
+            Ok(None),
+            Err(TextFormError::Unavailable),
+            Err(TextFormError::Malformed),
+            Err(TextFormError::TooDeep),
+            Ok(Some(opaque_root)),
+            Ok(Some(opaque_style)),
+            Ok(Some(opaque_hover)),
+            Ok(Some(opaque_argument)),
+        ] {
+            for kind in [
+                MessageKind::Success { broadcast: true },
+                MessageKind::Failure,
+                MessageKind::System,
+                MessageKind::Player(0x2a),
+            ] {
+                let mut host = CommandLinesHost::new(true);
+                host.parsed.insert(COPY_JSON.to_owned(), parsed.clone());
+                let (result, counted) = deliver_on(
+                    &mut host,
+                    SystemRoute::Player(online_player()),
+                    CommandOutcome::Returned(3),
+                    &[
+                        command_line(MessageKind::Failure, "before"),
+                        styled_line(kind, COPY_JSON),
+                        command_line(MessageKind::Failure, "after"),
+                    ],
+                );
+                assert_eq!(result, Ok(3));
+                assert_eq!(counted.len(), 1, "{parsed:?} {kind:?}: {counted:?}");
+                assert!(host.told.is_empty(), "{parsed:?} {kind:?}");
+                assert_eq!(
+                    host.lines.sent,
+                    vec![
+                        ("failure", Text::literal("before"), false),
+                        ("failure", Text::literal("after"), false),
+                    ],
+                    "{parsed:?} {kind:?}"
+                );
+            }
+        }
+    }
+
+    /// A bare literal or key never goes through the JSON reader, and a line vanilla sends nowhere
+    /// or with no exact route is not converted, so its component can't be counted as well.
+    #[test]
+    fn plain_and_unrouted_replies_do_not_read_component_json() {
+        let mut key = command_line(MessageKind::Failure, "commands.help.failed");
+        key.text.translate = true;
+        let (host, counted) = deliver_lines(
+            true,
+            SystemRoute::Silent,
+            &[
+                command_line(MessageKind::Failure, "{\"text\":\"no\"}"),
+                key,
+                styled_line(MessageKind::System, COPY_JSON),
+            ],
+        );
+        assert_eq!(
+            host.lines.sent,
+            vec![
+                ("failure", Text::literal("{\"text\":\"no\"}"), false),
+                (
+                    "failure",
+                    Text::translate("commands.help.failed", Vec::new()),
+                    false
+                ),
+            ]
+        );
+        assert!(host.told.is_empty() && counted.is_empty());
+        assert!(host.asked.borrow().is_empty());
+
+        let (host, counted) = deliver_lines(
+            true,
+            SystemRoute::Unknown("no route"),
+            &[
+                styled_line(MessageKind::System, COPY_JSON),
+                styled_line(MessageKind::Player(0x99), COPY_JSON),
+            ],
+        );
+        assert!(host.lines.sent.is_empty() && host.told.is_empty());
+        assert_eq!(counted.len(), 2, "{counted:?}");
+        assert_eq!(counted[0], "no route");
+        assert!(host.asked.borrow().is_empty());
+    }
+
+    /// A text the source's own call refuses was not delivered, so it is counted.
+    #[test]
+    fn a_reply_the_command_source_refuses_is_counted() {
+        let mut host = CommandLinesHost::new(true);
+        host.parsed
+            .insert(COPY_JSON.to_owned(), Ok(Some(copy_text())));
+        host.lines.refuses = Some(mod_api::TextFormError::TooDeep);
+        let (result, counted) = deliver_on(
+            &mut host,
+            SystemRoute::Silent,
+            CommandOutcome::Returned(0),
+            &[
+                styled_line(MessageKind::Success { broadcast: false }, COPY_JSON),
+                styled_line(MessageKind::Failure, COPY_JSON),
+            ],
+        );
+        assert_eq!(result, Ok(0));
+        assert_eq!(counted.len(), 2, "{counted:?}");
+        assert!(host.lines.sent.is_empty());
+    }
+
+    /// A syntax error's message keeps its style too; one that can't cross is counted and fails
+    /// with `command.failed`, not with its plain text.
+    #[test]
+    fn a_styled_syntax_error_keeps_its_style_or_is_counted() {
+        for (parsed, expected, count) in [
+            (Ok(Some(copy_text())), copy_text(), 0),
+            (Ok(None), Text::translate("command.failed", Vec::new()), 1),
+        ] {
+            let mut host = CommandLinesHost::new(true);
+            host.parsed.insert(COPY_JSON.to_owned(), parsed);
+            let message = styled_line(MessageKind::Failure, COPY_JSON).text;
+            let (result, counted) = deliver_on(
+                &mut host,
+                SystemRoute::Silent,
+                CommandOutcome::Syntax(message),
+                &[],
+            );
+            assert_eq!(result, Err(Box::new(expected)));
+            assert_eq!(counted.len(), count, "{counted:?}");
+            assert!(host.lines.sent.is_empty());
+        }
     }
 
     /// Each Java reply reaches the source through vanilla's own method's service call:

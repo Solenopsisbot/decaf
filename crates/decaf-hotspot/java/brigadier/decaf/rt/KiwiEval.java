@@ -12,6 +12,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Kiwi 26.3.2's server {@code /kiwi eval} and {@code /kiwi eval <expression>}, run without the
@@ -55,6 +56,12 @@ public final class KiwiEval {
     private static final String HELP = "lambda$register$3";
     private static final String EVAL = "lambda$register$4";
     private static final String ARGUMENT = "expression";
+    /** {@code (source, text) -> source.sendSuccess(() -> text, false)}, which makes the supplier. */
+    private static final String SEND = "snownee/kiwi/command/KiwiCommand#lambda$register$5";
+    private static final String SUPPLIER = "java.util.function.Supplier";
+    private static final String SUPPLIED = "lambda$register$6";
+    private static final String GET =
+            "(Lnet/minecraft/network/chat/Component;)Lnet/minecraft/network/chat/Component;";
 
     /** Refused before the handler started: none of the mod's code ran, and nothing was counted. */
     public static final class NotRun extends Exception {
@@ -100,23 +107,48 @@ public final class KiwiEval {
         return result;
     }
 
+    /**
+     * The text of {@code eval}'s {@code sendSuccess}, from its supplier.
+     *
+     * <p>26.3's {@code sendSuccess} runs the supplier only when the text goes somewhere, and whether it
+     * does (a silent source, {@code sendCommandFeedback}, a command block's output) is not all known
+     * here. For this one supplier it doesn't matter: in the pinned bytes {@code lambda$register$6} is
+     * {@code aload_0; areturn}, so nobody can tell whether it ran. Any other supplier is refused.
+     *
+     * @throws NotRun when it isn't that supplier. It did not run
+     */
+    public static Object supplied(Object supplier) throws NotRun {
+        if (!(supplier instanceof Supplier<?> text)) throw new NotRun("not a Supplier");
+        requireKiwi(supplier, "supplier");
+        if (!Lambdas.callsCapturing(supplier, SEND, SUPPLIER, OWNER, SUPPLIED, GET)) {
+            throw new NotRun("the supplier does not call " + OWNER + "." + SUPPLIED);
+        }
+        return text.get();
+    }
+
     /** {@code command} is Kiwi's own lambda over {@code method}, made by the pinned, unwoven bytes. */
     private static void requireHandler(Object command, String method) throws NotRun {
+        if (Driver.loader == null) throw new NotRun("there is no mod class loader");
+        if (!(command instanceof Command<?>)) throw new NotRun("not a Brigadier Command");
+        requireKiwi(command, "command");
+        if (!Lambdas.calls(command, REGISTER, COMMAND, OWNER, method, RUN)) {
+            throw new NotRun("the command does not call " + OWNER + "." + method);
+        }
+    }
+
+    /** {@code lambda}, a {@code what}, was made by the pinned, unwoven bytes of {@code KiwiCommand}. */
+    private static void requireKiwi(Object lambda, String what) throws NotRun {
         ModClassLoader loader = Driver.loader;
         if (loader == null) throw new NotRun("there is no mod class loader");
-        if (!(command instanceof Command<?>)) throw new NotRun("not a Brigadier Command");
-        Class<?> type = command.getClass();
+        Class<?> type = lambda.getClass();
         // A hidden nestmate can only be made with KiwiCommand's own lookup, so by its own code.
         Class<?> host = type.getNestHost();
         if (!type.isHidden() || host == type || host.getClassLoader() != loader || !host.getName().equals(OWNER)) {
-            throw new NotRun("the command is not a lambda of " + OWNER);
+            throw new NotRun("the " + what + " is not a lambda of " + OWNER);
         }
         // Null for a class a Mixin changed.
         if (!SHA256.equals(loader.sourceDigest(OWNER))) {
             throw new NotRun(OWNER + " is not Kiwi 26.3.2's, unchanged");
-        }
-        if (!Lambdas.calls(command, REGISTER, COMMAND, OWNER, method, RUN)) {
-            throw new NotRun("the command does not call " + OWNER + "." + method);
         }
     }
 

@@ -16,8 +16,6 @@
 //! which nothing here knows: its getters stay counted.
 use crate::runtime::{Host, HostKind, HostRef, MethodRef, StdHost, Value};
 
-const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
-const BLOCK_DESC: &str = "Lnet/minecraft/world/level/block/Block;";
 const BRUSHABLE_BLOCK: &str = "net/minecraft/world/level/block/BrushableBlock";
 const CONSTRUCTOR: &str = "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundEvent;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
 const SOUND_EVENTS: &str = "net/minecraft/sounds/SoundEvents";
@@ -50,7 +48,7 @@ impl StdHost {
             && self
                 .observed_registry_entry("minecraft:block", id)
                 .is_none()
-            && self.game_static_exact(BLOCKS, field, BLOCK_DESC))
+            && self.game_block_static_exact(field))
         .then_some(BRUSHABLE_BLOCK)
     }
 
@@ -97,6 +95,9 @@ impl StdHost {
 mod tests {
     use super::*;
     use crate::runtime::{GameMixins, NativeError};
+
+    const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
+    const BLOCK_DESC: &str = "Lnet/minecraft/world/level/block/Block;";
 
     fn member(owner: &str, name: &str, descriptor: &str) -> MethodRef {
         MethodRef {

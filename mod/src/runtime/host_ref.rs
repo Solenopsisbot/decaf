@@ -126,9 +126,13 @@ enum Payload {
     CreatedProperty(crate::runtime::hotspot_api::blocks::created::Created),
     FoodBuild(crate::runtime::food_builder::Snapshot),
     // A typed producer, never a parse of a key. A style holds the actual
-    // TextColor it stores. This chain has at most one edge.
+    // TextColor and events it stores. None of those holds a style.
     TextColor,
-    Style(Option<HostRef>),
+    Style(StyleObjects),
+    /// A `ClickEvent.CopyToClipboard`, whose text is in the key.
+    CopyToClipboard,
+    /// A `HoverEvent.ShowText`, whose component is the one held value.
+    ShowText,
     /// The object a game `public static final` field holds, named `Owner.FIELD`
     /// (`BlockPos.ZERO`). Only the producer of that field's read attaches it, so two
     /// handles carrying the same root are that one object; a key decoded from text, or
@@ -141,6 +145,14 @@ enum Payload {
     /// The `BlockPos` of one `ServerboundPlayerActionPacket`. Only a firing makes one; a key
     /// decoded from text never has it.
     DigPosition(DigPacket),
+}
+
+/// The objects a proven `Style` stores. Its insertion is in the key.
+#[derive(Clone, Default)]
+pub(crate) struct StyleObjects {
+    pub(crate) colour: Option<HostRef>,
+    pub(crate) click: Option<HostRef>,
+    pub(crate) hover: Option<HostRef>,
 }
 
 /// Which action the packet of a [`Payload::DigPosition`] carried.
@@ -4019,26 +4031,93 @@ impl HostRef {
         Some(handle)
     }
 
-    /// A fresh builder result or Style.EMPTY. Colours are the original
-    /// objects, including as inherited by applyTo or a flag change.
+    /// `new ClickEvent.CopyToClipboard(text)`.
+    pub(crate) fn copy_to_clipboard(text: &str) -> Self {
+        let key = format!("{}{text}", crate::runtime::client_values::COPY_EVENT);
+        let mut handle = Self::new(HostKind::GameValue, key);
+        handle.payload = Some(Arc::new(Payload::CopyToClipboard));
+        handle
+    }
+
+    /// `new HoverEvent.ShowText(component)`. It holds the component itself,
+    /// which may change later.
+    pub(crate) fn show_text(component: &Value) -> Option<Self> {
+        let Value::Host(shown) = component else {
+            return None;
+        };
+        if shown.kind() != HostKind::Component {
+            return None;
+        }
+        let marker = crate::runtime::host_component::marker(shown);
+        let key = format!("{}{marker}", crate::runtime::client_values::TEXT_EVENT);
+        let mut handle = Self::new(HostKind::GameValue, key);
+        handle.payload = Some(Arc::new(Payload::ShowText));
+        handle.held = Some(Arc::new(vec![component.clone()]));
+        Some(handle)
+    }
+
+    /// The text a proven `ClickEvent.CopyToClipboard` copies.
+    pub(crate) fn copied_text(&self) -> Option<&str> {
+        match self.payload.as_deref() {
+            Some(Payload::CopyToClipboard) => {
+                self.key().strip_prefix(crate::runtime::client_values::COPY_EVENT)
+            }
+            _ => None,
+        }
+    }
+
+    /// The component a proven `HoverEvent.ShowText` holds.
+    pub fn hover_component(&self) -> Option<&Value> {
+        match self.payload.as_deref() {
+            Some(Payload::ShowText) => self.held().first(),
+            _ => None,
+        }
+    }
+
+    /// The marker of [`Self::hover_component`].
+    pub(crate) fn hover_marker(&self) -> Option<&str> {
+        match self.hover_component()? {
+            Value::Host(shown) => Some(crate::runtime::host_component::marker(shown)),
+            _ => None,
+        }
+    }
+
+    /// A fresh builder result or Style.EMPTY. Colours and events are the
+    /// original objects, including as inherited by applyTo or a flag change.
+    /// `None` when they are not the ones `fields` names.
     pub(crate) fn text_style(
-        fields: crate::runtime::client_values::Style,
-        colour: Option<&Self>,
+        fields: &crate::runtime::client_values::Style,
+        objects: StyleObjects,
     ) -> Option<Self> {
         use crate::runtime::client_values::{STYLE, Style, TEXT_COLOR};
         let codes = fields.codes();
-        if fields.extra || Style::parse(&codes) != Some(fields) {
+        if fields.extra || Style::parse(&codes).as_ref() != Some(fields) {
             return None;
         }
-        match (fields.colour, colour) {
+        match (fields.colour, &objects.colour) {
             (None, None) => {}
             (Some(value), Some(handle))
                 if matches!(handle.payload.as_deref(), Some(Payload::TextColor))
                     && handle.key().strip_prefix(TEXT_COLOR)? == value.code() => {}
             _ => return None,
         }
+        match (&fields.click, &objects.click) {
+            (None, None) => {}
+            (Some(text), Some(event)) if event.copied_text() == Some(text.as_str()) => {}
+            _ => return None,
+        }
+        match (&fields.hover, &objects.hover) {
+            (None, None) => {}
+            (Some(marker), Some(event)) if event.hover_marker() == Some(marker.as_str()) => {}
+            _ => return None,
+        }
         let mut handle = Self::new(HostKind::GameValue, format!("{STYLE}{codes}"));
-        handle.payload = Some(Arc::new(Payload::Style(colour.cloned())));
+        // What the collector and the unknown-value walk follow to the component.
+        handle.held = objects
+            .hover
+            .as_ref()
+            .map(|event| Arc::new(vec![Value::Host(event.clone())]));
+        handle.payload = Some(Arc::new(Payload::Style(objects)));
         Some(handle)
     }
 
@@ -4048,6 +4127,8 @@ impl HostRef {
         match self.payload.as_deref() {
             Some(Payload::TextColor) => Some("net/minecraft/network/chat/TextColor"),
             Some(Payload::Style(_)) => Some("net/minecraft/network/chat/Style"),
+            Some(Payload::CopyToClipboard) => Some(crate::runtime::client_values::COPY_CLASS),
+            Some(Payload::ShowText) => Some(crate::runtime::client_values::SHOW_CLASS),
             _ => None,
         }
     }
@@ -4055,8 +4136,24 @@ impl HostRef {
     /// The object a proven Style stores. The JVM carrier must keep it
     /// reachable over the lifetime of the style, including across a GC.
     pub fn style_colour(&self) -> Option<&Self> {
+        self.style_objects()?.colour.as_ref()
+    }
+
+    /// The `ClickEvent.CopyToClipboard` a proven Style stores, to be kept
+    /// reachable like its colour.
+    pub fn style_click(&self) -> Option<&Self> {
+        self.style_objects()?.click.as_ref()
+    }
+
+    /// The `HoverEvent.ShowText` a proven Style stores, to be kept reachable
+    /// like its colour, and so must [`Self::hover_component`] be.
+    pub fn style_hover(&self) -> Option<&Self> {
+        self.style_objects()?.hover.as_ref()
+    }
+
+    pub(crate) fn style_objects(&self) -> Option<&StyleObjects> {
         match self.payload.as_deref() {
-            Some(Payload::Style(colour)) => colour.as_ref(),
+            Some(Payload::Style(objects)) => Some(objects),
             _ => None,
         }
     }

@@ -372,15 +372,18 @@ public final class Tweaks {
      * counted call answers (a placeholder that refuses on use, a zero, or nothing), never the
      * member's real value: Decaf's surface does not have the widened member.
      *
-     * <p>The host models an entity builder's size and loot table, so a write of either field also
-     * names its builder ({@link Boundary#countBuilderWrite}). The emitted site is the same as before.
+     * <p>The host models an entity builder's size and loot table and a block builder's map color, so
+     * a write of one of these fields also names its builder ({@link Boundary#countBuilderWrite}). The
+     * emitted site is the same as before. The map color's site may name a mod's subclass as its owner,
+     * so its owner is not compared: the host finds the builder itself.
      */
     public static CallSite counted(MethodHandles.Lookup caller, String ignored, MethodType type,
             String owner, String name, String desc, int instance) {
         Class<?> result = type.returnType();
-        if (instance != 0 && result == void.class && owner.equals("net/minecraft/world/entity/EntityType$Builder")
-                && ((name + desc).equals("dimensions:Lnet/minecraft/world/entity/EntityDimensions;")
-                        || (name + desc).equals("lootTable:Lnet/minecraft/resources/DependantName;"))) {
+        if (instance != 0 && result == void.class && ((name + desc).equals("mapColor:Ljava/util/function/Function;")
+                || owner.equals("net/minecraft/world/entity/EntityType$Builder")
+                        && ((name + desc).equals("dimensions:Lnet/minecraft/world/entity/EntityDimensions;")
+                                || (name + desc).equals("lootTable:Lnet/minecraft/resources/DependantName;")))) {
             MethodHandle write = MethodHandles.insertArguments(BUILDER_WRITE, 2, owner, name, desc);
             return new ConstantCallSite(MethodHandles.filterArguments(write, 0, REQUIRE_RECEIVER).asType(type));
         }
