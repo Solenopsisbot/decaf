@@ -4342,6 +4342,63 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), expected);
     }
 
+    /// The main hand travels as the break's own fact. `held`, which any listener's reads would
+    /// answer from, stays empty.
+    #[test]
+    fn a_break_delivers_the_main_hand_apart_from_the_held_items() {
+        use crate::live_menu_tests::{UUID, breaking_axe_host};
+        use runtime::events::{Durability, EventContext};
+        let _serial = serial();
+        let event = GameEvent::BlockBreakBefore;
+        let listeners = vec![listener(event)];
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&seen);
+        install_mock_observed(listeners.clone(), usize::MAX, false, false, move |fire| {
+            if fire.boundary.is_none() {
+                let ctx = &fire.firing.context;
+                let hand = ctx.break_hand.as_ref();
+                received.lock().unwrap().push((
+                    hand.map(|hand| (hand.stack.item.clone(), hand.durability)),
+                    ctx.held.is_some(),
+                ));
+            }
+        });
+        let java = crate::HorizonJava::default();
+        {
+            let mut state = java.state.lock().unwrap();
+            state.loaded = true;
+            state.jars.push(pack_jar("axe.jar", listeners));
+        }
+        for player in [UUID, UUID + 1] {
+            java.fire_bridged(
+                Some(&mut breaking_axe_host()),
+                crate::Lifecycle::None,
+                event,
+                false,
+                EventContext {
+                    player: Some(player),
+                    pos: Some([2, 65, 4]),
+                    level: Some("minecraft:overworld".into()),
+                    block: Some("minecraft:oak_log".into()),
+                    ..EventContext::default()
+                },
+                |_| true,
+            );
+        }
+        shutdown();
+        let worn = Durability::Worn {
+            max: 250,
+            damage: 7,
+        };
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (Some(("minecraft:iron_axe".to_owned(), worn)), false),
+                (None, false)
+            ]
+        );
+    }
+
     /// JourneyMap asks every online player's `isShiftKeyDown()` at the tick's start, so the firing
     /// the pack receives carries both players' flags, read again for each tick.
     #[test]
@@ -4798,6 +4855,12 @@ mod tests {
         let mut state = State::default();
         let mut jar = pack_jar("member-pack.jar", Vec::new());
         jar.row.reason = Some("entrypoint(s) failed: main b.B: no".into());
+        let accepted = std::sync::Arc::make_mut(&mut jar.row.accepted);
+        accepted.blocks.push("b:post".into());
+        accepted.items.extend(["a:tool".into(), "b:post".into()]);
+        accepted.item_fuels.push("b:post".into());
+        jar.row.item_fuels.proven(1);
+        jar.row.item_fuels.delivered();
         state.jars.push(jar);
         state.pack_members.push(PackMember {
             file: "member-b.jar".into(),
@@ -4836,6 +4899,19 @@ mod tests {
             .unwrap();
         assert_eq!(member["pack"], "member-pack.jar");
         assert_eq!(member["verdict"], "refused");
+        assert_eq!(member["content"]["blocks"], 1);
+        assert_eq!(member["content"]["items"], 2);
+        assert!(member["content"].get("accepted").is_none());
+        let primary = &report["jars"][0];
+        assert_eq!(primary["file"], member["pack"]);
+        assert_eq!(
+            primary["content"]["accepted"],
+            serde_json::json!({
+                "blocks": ["b:post"],
+                "items": ["a:tool", "b:post"],
+                "item_fuels": ["b:post"]
+            })
+        );
         // A member whose pack is gone has no row.
         state.jars.clear();
         assert_eq!(state.member_rows().count(), 0);

@@ -712,6 +712,30 @@ pub(crate) fn breaking_player_host(
     host
 }
 
+/// [`breaking_player_host`] with a worn iron axe in the selected slot and a torch in the off hand.
+#[cfg(decaf_hotspot)]
+pub(crate) fn breaking_axe_host() -> impl ServerHost {
+    let mut host = axe_host();
+    let mut axe = host.stack("minecraft:iron_axe", 1);
+    axe.set_damage(7);
+    host.world.inventory[0] = Some(axe);
+    host.world.inventory[40] = Some(host.stack("minecraft:torch", 1));
+    host
+}
+
+/// A host that knows an iron axe, as the item report describes it, and a torch.
+fn axe_host() -> MenuTestHost {
+    let mut host = MenuTestHost::new(&["minecraft:iron_axe", "minecraft:torch"], &[]);
+    for (component, value) in [("minecraft:max_damage", 250), ("minecraft:damage", 0)] {
+        host.fake.registries.item_component(
+            "minecraft:iron_axe",
+            component,
+            mod_api::Tag::Int(value),
+        );
+    }
+    host
+}
+
 fn saved_tags(tags: &[&str]) -> Vec<mod_api::Tag> {
     tags.iter()
         .map(|tag| mod_api::Tag::String((*tag).into()))
@@ -2034,6 +2058,65 @@ fn an_attack_reads_only_a_main_hand_that_holds_something() {
     host.selected = Some(3);
     host.present = false;
     assert_eq!(attacking_hand(&host, UUID), None);
+}
+
+/// A break's main hand is the live selected slot, with what its own components say of its wear. The
+/// tags and the block states this host does not serve stay unread, not empty.
+#[test]
+fn a_break_reads_the_selected_stack_and_its_wear() {
+    use crate::runtime::events::{BreakHand, Durability, FacadeStack};
+    use crate::server_facts::breaking_hand;
+    use mod_api::{Compound, Tag};
+    let mut host = axe_host();
+    host.selected = Some(3);
+    assert_eq!(breaking_hand(&host, UUID), None);
+    let axe = host.stack("minecraft:iron_axe", 1);
+    let worn = |damage| Durability::Worn { max: 250, damage };
+    let mut hurt = axe.clone();
+    hurt.set_damage(7);
+    let mut cleared = hurt.clone();
+    cleared.clear_damage();
+    let patched = |id: &str, value: Tag| {
+        let mut stack = axe.clone();
+        stack
+            .set_components([(id.into(), value)].into_iter().collect::<Compound>())
+            .unwrap();
+        stack
+    };
+    let unit = || Tag::Compound(Compound::default());
+    for (stack, durability) in [
+        (axe.clone(), worn(0)),
+        (hurt, worn(7)),
+        (cleared, Durability::None),
+        (patched("minecraft:unbreakable", unit()), Durability::None),
+        (patched("!minecraft:max_damage", unit()), Durability::None),
+        (
+            patched("minecraft:max_damage", Tag::Int(9)),
+            Durability::Worn { max: 9, damage: 0 },
+        ),
+        (host.stack("minecraft:torch", 1), Durability::None),
+    ] {
+        let item = stack.item().id(&host).unwrap().to_owned();
+        host.world.inventory[3] = Some(stack);
+        let expected = BreakHand {
+            stack: FacadeStack { item, count: 1 },
+            tags: None,
+            durability,
+            cuts_oak_log: None,
+        };
+        assert_eq!(breaking_hand(&host, UUID), Some(expected));
+    }
+    assert_eq!(breaking_hand(&host, UUID + 1), None);
+    host.unreadable = Some(3);
+    assert_eq!(breaking_hand(&host, UUID), None);
+    host.unreadable = None;
+    for selected in [None, Some(9)] {
+        host.selected = selected;
+        assert_eq!(breaking_hand(&host, UUID), None);
+    }
+    host.selected = Some(3);
+    host.present = false;
+    assert_eq!(breaking_hand(&host, UUID), None);
 }
 
 /// A click's state is the live level's own at that position, whole, or none.

@@ -210,18 +210,19 @@ impl crate::runtime::StdHost {
     ///   its argument (the holder is popped), which `EntityType$Builder.build` allocated in
     ///   that call. An edit of `BuiltInRegistries`, `MappedRegistry` or `Holder$Reference` can
     ///   make this throw. It cannot choose the reference the field gets.
-    /// * That it did not throw: `Main` reaches the entrypoint hook only after
+    /// * That it did not throw: either side's `Main` reaches the entrypoint hook only after
     ///   `Bootstrap.bootStrap`, whose body reads `EntityTypes.PLAYER`. That read throws unless
     ///   the class is initialized. The body is skipped only after an earlier call, which
-    ///   [`crate::runtime::Selection::prove_bootstrap`] and the call counter exclude.
+    ///   [`crate::runtime::Selection::prove_bootstrap`] and the call counter exclude. The client's hook
+    ///   is in `Minecraft.<init>`, so its answer starts with its entrypoints
+    ///   ([`crate::runtime::StdHost::bootstrap_completed`]).
     pub(crate) fn entity_constants_ready(&self) -> bool {
-        crate::runtime::Host::mixin_side(self) == crate::runtime::MixinSide::Server
-            && self.neoforge_game_classes != Some(true)
+        self.neoforge_game_classes != Some(true)
             && !self.static_keys.pre_launch
             && self.key_owner_initialized(crate::runtime::entity_builder::ENTITY_TYPES)
             && !self.entity_owner_hooked(crate::runtime::entity_builder::ENTITY_TYPES)
             && self.entity_products_distinct()
-            && self.server_bootstrap_completed()
+            && self.bootstrap_completed()
     }
 }
 
@@ -576,6 +577,78 @@ mod tests {
         // An open target that no step of the proof reads leaves the answer.
         let level = Some("?\tnet/minecraft/world/level/Level");
         assert!(launched(&[MAPPED], level, &quiet).get_static(&frog).is_ok());
+    }
+
+    /// ServerCore 1.5.21's `main` entrypoint on a client: `BreedingCap.<clinit>` reads FROG,
+    /// TADPOLE and FROG and hands the last two to `Set.of`, which calls `equals`. The registry
+    /// is edited, so the keys stay counted.
+    #[test]
+    fn client_entity_fields_answer_from_the_first_entrypoint_on() {
+        const MAIN: &str = "net/minecraft/client/main/Main";
+        let quiet = pack(&["demo/Mod"]);
+        let frog = member(OWNER, "FROG", DESC);
+        let client = |targets: &[&str], scan: &crate::runtime::PackScan| {
+            edited(targets, scan).with_environment_type("CLIENT")
+        };
+        let mut host = client(&[MAPPED], &quiet);
+        counted(host.get_static(&frog));
+        assert_eq!(host.unknown_host_call_count(), 1);
+        host.begin_client_entrypoints();
+        for _ in 0..2 {
+            let mut read = |name: &str| host.get_static(&member(OWNER, name, DESC)).unwrap();
+            let (key, tadpole, frog) = (read("FROG"), read("TADPOLE"), read("FROG"));
+            assert!(reference(&tadpole).is_entity_constant());
+            assert_eq!(reference(&key).same_object(reference(&frog)), Some(true));
+            assert_eq!(
+                reference(&tadpole).same_object(reference(&frog)),
+                Some(false)
+            );
+            assert_eq!(host.unknown_host_call_count(), 1);
+            // The object stays the field's after the entrypoints.
+            host.finish_client_entrypoints();
+        }
+        let value = host.get_static(&frog).unwrap();
+        counted(reverse(&mut host, &value));
+
+        // Each premise, taken away alone.
+        let running = |mut host: StdHost| {
+            host.begin_client_entrypoints();
+            host
+        };
+        for owner in [
+            OWNER,
+            TYPE,
+            "net/minecraft/world/entity/EntityType$Builder",
+            "net/minecraft/core/Registry",
+            "net/minecraft/server/Bootstrap",
+            MAIN,
+        ] {
+            counted(running(client(&[MAPPED, owner], &quiet)).get_static(&frog));
+        }
+        let server_main = "net/minecraft/server/Main";
+        assert!(
+            running(client(&[MAPPED, server_main], &quiet))
+                .get_static(&frog)
+                .is_ok()
+        );
+        for scan in [
+            pack(&["net/minecraft/server/Bootstrap", "bootStrap"]),
+            crate::runtime::PackScan::new(Vec::new()),
+        ] {
+            counted(running(client(&[MAPPED], &scan)).get_static(&frog));
+        }
+        let start = member("net/minecraft/server/Bootstrap", "bootStrap", "()V");
+        let mut called = running(client(&[MAPPED], &quiet));
+        counted(called.invoke(&start, &[]));
+        counted(called.get_static(&frog));
+        let mut early = running(client(&[MAPPED], &quiet));
+        early.set_resource_key_pre_launch(true);
+        counted(early.get_static(&frog));
+        let mut pending = running(client(&[MAPPED], &quiet));
+        pending.install_game_mixins(crate::runtime::GameMixins::Pending);
+        counted(pending.get_static(&frog));
+        let open = launched(&[MAPPED], Some("?\tnet/minecraft/client/main/Main"), &quiet);
+        counted(running(open.with_environment_type("CLIENT")).get_static(&frog));
     }
 
     #[test]

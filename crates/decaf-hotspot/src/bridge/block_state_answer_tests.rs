@@ -180,3 +180,52 @@ fn a_mixin_on_a_blocks_default_state_counts_it() {
         }
     }
 }
+
+/// LostCities sets a side of a vine's default state. The answer crosses as the `BlockState`
+/// it is, although `setValue` declares `Object`. Without the pinned release's facts, or on a
+/// block whose states are not known, the call keeps its counted route.
+#[test]
+fn a_vine_side_crosses_as_a_block_state() {
+    let set = "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;";
+    let mut state = State::new(StdHost::with_counted_history(), Facts::default())
+        .with_routes([RouteSpec {
+            kind: RouteKind::Virtual,
+            member: MethodRef {
+                owner: "net/minecraft/world/level/block/state/BlockState".into(),
+                name: "setValue".into(),
+                descriptor: set.into(),
+            },
+        }])
+        .unwrap();
+    state.ensure_models_bound().unwrap();
+    let object = |key: &str| Value::Host(HostRef::new(HostKind::GameRegistryObject, key));
+    let vine = object("game/default-block-state/minecraft:vine");
+    let args = [
+        Value::Host(HostRef::new(HostKind::BlockStateProperty, "WEST")),
+        Value::Boxed(horizon_native_java::Boxed::Boolean(true)),
+    ];
+    let route = Arc::clone(state.route(0).unwrap());
+    let calls = state.backend.host_calls;
+    assert_eq!(state.vanilla_state_set(&route, &vine, &args), None);
+    let stone = object("game/default-block-state/minecraft:stone");
+    assert_eq!(
+        state
+            .backend
+            .vanilla_state_set(&route.member, &stone, &args),
+        None
+    );
+    assert_eq!(state.backend.host_calls, calls);
+    let (answer, ty) = state
+        .backend
+        .vanilla_state_set(&route.member, &vine, &args)
+        .unwrap();
+    assert_eq!(
+        answer,
+        object(
+            "game/block-state/minecraft:vine[east=false,north=false,south=false,up=false,west=true]"
+        )
+    );
+    assert_eq!(&*ty, "Lnet/minecraft/world/level/block/state/BlockState;");
+    assert_eq!(state.backend.host_calls, calls + 1);
+    assert_eq!(state.host().unknown_host_call_count(), 0);
+}

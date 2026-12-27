@@ -297,7 +297,7 @@ const DISTANT_HORIZONS_REFMAP: Pinned = (
     "f4b996acdfa3d0fd6221526be63a78ebe9667dd6d41c2b5a1592691559124f75",
 );
 
-const PINS: &[Pin] = &[
+pub(crate) const PINS: &[Pin] = &[
     // Cicada 0.15.3. Removes `final` from the coordinates and adds two methods. Its interface
     // has two default methods and no initializer.
     Pin {

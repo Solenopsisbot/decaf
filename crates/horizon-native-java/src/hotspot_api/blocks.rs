@@ -20,6 +20,7 @@ mod mixins;
 pub(crate) mod poi_states;
 pub(crate) mod selected;
 mod super_definition;
+mod vanilla_states;
 // For the pinned class hashes `crate::graph_mixins` checks.
 pub(crate) mod sha256;
 pub(crate) use client_graph::declared_statics_kept;
@@ -2537,6 +2538,17 @@ mod tests {
                 "EnumProperty",
                 "DOUBLE_BLOCK_HALF",
             ),
+            (bases::PIPE, "NORTH", "BooleanProperty", "NORTH"),
+            (bases::PIPE, "EAST", "BooleanProperty", "EAST"),
+            (bases::PIPE, "SOUTH", "BooleanProperty", "SOUTH"),
+            (bases::PIPE, "WEST", "BooleanProperty", "WEST"),
+            (bases::PIPE, "UP", "BooleanProperty", "UP"),
+            (bases::PIPE, "DOWN", "BooleanProperty", "DOWN"),
+            (bases::VINE, "UP", "BooleanProperty", "UP"),
+            (bases::VINE, "NORTH", "BooleanProperty", "NORTH"),
+            (bases::VINE, "EAST", "BooleanProperty", "EAST"),
+            (bases::VINE, "SOUTH", "BooleanProperty", "SOUTH"),
+            (bases::VINE, "WEST", "BooleanProperty", "WEST"),
         ] {
             let field_ref = member(
                 owner,

@@ -166,11 +166,20 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String], mixin_rows: &[String])
 /// Only with the live proof the entity factories need (`State::category_extension`), and before
 /// any entrypoint can initialize the enum. `LaunchAccess.extendEnum` declines when the class was
 /// already defined. The host models the constants only once the JVM has them. In every other case
-/// the enum keeps its eight.
+/// the enum keeps its eight. Whenever a Mixin is on the enum, stderr says which it was, unless the
+/// proven Mixins add no constant.
 pub(crate) fn extend_categories(env: &mut JNIEnv) {
     let edit = match crate::bridge::try_with(|s| s.category_extension(env)) {
-        Ok(Some(edit)) => edit,
-        Ok(None) | Err(_) => return,
+        Ok(Ok(Some(edit))) => edit,
+        Ok(Ok(None)) => return,
+        Ok(Err((check, class))) => {
+            eprintln!("decaf: MobCategory keeps its own constants: {check}: {class}");
+            return;
+        }
+        Err(fail) => {
+            eprintln!("decaf: MobCategory keeps its own constants: {fail:?}");
+            return;
+        }
     };
     let mut extend = || -> Result<bool, String> {
         let names: Vec<String> = edit.added_constants().map(str::to_owned).collect();
@@ -202,10 +211,20 @@ pub(crate) fn extend_categories(env: &mut JNIEnv) {
             &[JValue::Object(&surface)],
         )
         .map_err(|_| crate::java_error(env))?;
-        crate::bridge::try_with(|s| s.extend_categories(&edit)).map_err(|e| format!("{e:?}"))
+        // The JVM has the constants now, so this is no launch that kept its own.
+        crate::bridge::try_with(|s| s.extend_categories(&edit))
+            .map_err(|e| format!("{e:?}"))?
+            .then_some(true)
+            .ok_or_else(|| "the selection changed".to_owned())
     };
     match extend() {
-        Ok(true) => {}
+        Ok(true) => {
+            let names: Vec<&str> = edit.added_constants().collect();
+            eprintln!(
+                "decaf: MobCategory has added constants: {}",
+                names.join(" ")
+            );
+        }
         Ok(false) => eprintln!("decaf: MobCategory keeps its own constants: no private surface"),
         Err(error) => eprintln!("decaf: MobCategory's added constants are not modelled: {error}"),
     }
@@ -526,7 +545,7 @@ fn build_or_load<'a>(
         report_arrays(&mut selection, &accessors, &scan);
     }
     if let Err(why) = selection.prove_bootstrap(&scan) {
-        eprintln!("decaf: game mixin gate: an earlier server bootstrap is not excluded: {why}");
+        eprintln!("decaf: game mixin gate: an earlier bootstrap is not excluded: {why}");
     }
     // Record only names actually consulted, including classes expected to be absent.
     // A parent-only change cannot be detected from the mod jar hashes.
@@ -1864,6 +1883,7 @@ mod tests {
                 b"DCGM0020",
                 b"DCGM0021",
                 b"DCGM0022",
+                b"DCGM0028",
                 b"DCGMA013",
             ] {
                 previous[..8].copy_from_slice(old);

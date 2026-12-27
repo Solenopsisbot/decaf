@@ -18,6 +18,7 @@ const ROTATED_PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock
 const DIRECTIONAL: &str = "net/minecraft/world/level/block/DirectionalBlock";
 const HORIZONTAL: &str = "net/minecraft/world/level/block/HorizontalDirectionalBlock";
 pub(super) const PIPE: &str = "net/minecraft/world/level/block/PipeBlock";
+pub(super) const VINE: &str = "net/minecraft/world/level/block/VineBlock";
 pub(super) const PIPE_CTOR: &str =
     "(FLnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
 /// The BlockStateProperties fields in PipeBlock.PROPERTY_BY_DIRECTION (`<clinit>` 0..81).
@@ -250,6 +251,7 @@ pub(super) fn registers_only_in_constructors(class: &str) -> bool {
             | DOUBLE_PLANT
             | VEGETATION
             | LANTERN
+            | VINE
             | TURTLE_EGG
             | FENCE
             | ROTATED_PILLAR
@@ -290,6 +292,19 @@ const ALIASES: &[(&str, &str, &str, &str, &str)] = &[
     (BED, "PART", ENUM, ABSTRACT_BED, "PART"),
     (BED, "OCCUPIED", BOOLEAN, ABSTRACT_BED, "OCCUPIED"),
     (BED, "FACING", ENUM, ABSTRACT_BED, "FACING"),
+    // PipeBlock.<clinit> 0..33.
+    (PIPE, "NORTH", BOOLEAN, PROPERTIES, "NORTH"),
+    (PIPE, "EAST", BOOLEAN, PROPERTIES, "EAST"),
+    (PIPE, "SOUTH", BOOLEAN, PROPERTIES, "SOUTH"),
+    (PIPE, "WEST", BOOLEAN, PROPERTIES, "WEST"),
+    (PIPE, "UP", BOOLEAN, PROPERTIES, "UP"),
+    (PIPE, "DOWN", BOOLEAN, PROPERTIES, "DOWN"),
+    // VineBlock.<clinit> 0..27. It extends Block and declares no DOWN.
+    (VINE, "UP", BOOLEAN, PIPE, "UP"),
+    (VINE, "NORTH", BOOLEAN, PIPE, "NORTH"),
+    (VINE, "EAST", BOOLEAN, PIPE, "EAST"),
+    (VINE, "SOUTH", BOOLEAN, PIPE, "SOUTH"),
+    (VINE, "WEST", BOOLEAN, PIPE, "WEST"),
 ];
 
 /// The captured BlockStateProperties value a base's static alias holds, under
@@ -375,6 +390,8 @@ pub(super) const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
     // FenceBlock.NORTH and the rest resolve to CrossCollisionBlock's.
     ("net/minecraft/world/level/block/FenceBlock", &[]),
     (PIPE, &[]),
+    // 30..64 filters PipeBlock's map into PROPERTY_BY_DIRECTION.
+    (VINE, &[("lambda$static$0", "(Ljava/util/Map$Entry;)Z")]),
     ("net/minecraft/world/level/block/BaseEntityBlock", &[]),
     ("net/minecraft/world/level/block/AbstractChestBlock", &[]),
     ("net/minecraft/world/level/block/EntityBlock", &[]),

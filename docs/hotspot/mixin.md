@@ -1653,6 +1653,11 @@ This answers nothing else about the enum. The added interfaces still refuse
 directory (`DECAF_ARCHIVE_MODE`, a reusable VM), or when a config plugin already loaded the enum, it keeps the eight
 vanilla constants, still without a count ([open items](#open-items)).
 
+Stderr has one line about it when a Mixin is on the enum: `MobCategory has added constants: <names>`,
+`keeps its own constants: <reason>` with the first check that failed, or `added constants are not
+modelled: <reason>`. No line means that no Mixin is on the enum or that the proven ones add no constant.
+A launch with an enum Mixin there and no line ran a build without this step.
+
 ### `Vec3`, `Util` and `UUIDUtil` Mixins that leave the entity builder alone
 
 The same two factories build a default `EntityDimensions` with all its attachment points. That runs the
@@ -1717,6 +1722,11 @@ uses bytecode checks and comparisons with woven classes on JDK 25.
 `Registries.elementsDirPath` and `tagsDirPath` have a list of their own (`registry_paths.rs`). It answers a `minecraft`
 registry that `Registries` declares, and only when no Mixin but the two in the table may have code in those methods,
 `registryDirPath`, `ResourceKey.identifier` or `Identifier.getPath`. Any other key counts.
+
+`Util.makeDescriptionId` (`description_id.rs`) is answered for a string or null prefix and an identifier the host holds
+or null. No Mixin may have code in it. With an identifier, no Mixin but the three on `Identifier` in the table may have
+code in `getNamespace`, `getPath` or the constructor, or store either string. A counted argument still counts, and so
+does the call on NeoForge.
 
 The entity build path requires registry sync to delay the freeze through the current
 main, client or server entrypoint (`State::entity_types_open`). Other phases count as

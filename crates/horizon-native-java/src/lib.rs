@@ -100,6 +100,7 @@ mod concurrent_sync;
 pub mod content;
 mod declarations_content;
 pub mod dependencies;
+mod description_id;
 mod dfu_codec;
 pub use dfu_codec::DfuCodecResult;
 mod dfu_either;
@@ -139,6 +140,7 @@ mod fabric_resource_conditions;
 mod fabric_version;
 mod facade_abilities;
 mod facade_attributes;
+mod facade_break_hand;
 mod facade_break_mode;
 mod facade_distance;
 mod facade_frame;
@@ -13413,31 +13415,34 @@ impl Host for StdHost {
             return fabric_version::parse_client(args, next_object).map(Ok);
         }
         let mut numbers = jar_object::Numbers::new(next_object);
-        let answer = if let Some(answer) =
-            self.entity_builder_allocating_call(r, receiver, args, &mut numbers)
-        {
-            Some(answer)
-        } else {
-            let answer = match receiver {
-                None => entity_registration::static_call(
-                    &mut self.entity_registration,
-                    r,
-                    args,
-                    Some(&mut numbers),
-                ),
-                Some(receiver) => entity_registration::instance_call(
-                    &mut self.entity_registration,
-                    r,
-                    receiver,
-                    args,
-                    Some(&mut numbers),
-                ),
+        let answer =
+            if let Some(answer) = self.select_property_call(r, receiver, args, &mut numbers) {
+                Some(answer)
+            } else if let Some(answer) =
+                self.entity_builder_allocating_call(r, receiver, args, &mut numbers)
+            {
+                Some(answer)
+            } else {
+                let answer = match receiver {
+                    None => entity_registration::static_call(
+                        &mut self.entity_registration,
+                        r,
+                        args,
+                        Some(&mut numbers),
+                    ),
+                    Some(receiver) => entity_registration::instance_call(
+                        &mut self.entity_registration,
+                        r,
+                        receiver,
+                        args,
+                        Some(&mut numbers),
+                    ),
+                };
+                if let Some(Ok(ref value)) = answer {
+                    self.entity_builder_observe_registration_call(r, receiver, args, value);
+                }
+                answer
             };
-            if let Some(Ok(ref value)) = answer {
-                self.entity_builder_observe_registration_call(r, receiver, args, value);
-            }
-            answer
-        };
         if let Some(class) = numbers.take_exhausted() {
             self.note_allocation_numbers_exhausted(&class);
         }
@@ -34458,14 +34463,14 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                 // A retired reader holds nothing (`io_reader_retired`).
                 if !self.io_chain_counted(&marker) {
                     let canonical = host_path::sandbox_canonical(&path);
-                    self.io_paths
-                        .insert(Self::io_open_reader_key(&canonical), canonical);
+                    self.io_leave_reader_open(&marker, canonical);
                 }
             } else {
                 self.io_mark_file_unknown(&path);
             }
             self.io_paths.insert(Self::io_poisoned_key(&marker), path);
         }
+        self.io_sweep_text_readers();
         self.host.store_persistent_io_state(
             std::mem::take(&mut self.io_paths),
             std::mem::take(&mut self.io_files),
@@ -39949,6 +39954,151 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         self.io_paths.contains_key(&Self::io_open_reader_key(path))
     }
 
+    /// The `io_paths` row that marks `marker` as a text reader over a declared session config
+    /// file ([`Self::io_note_text_reader`]). A reader without the row never shares its file.
+    const IO_TEXT_READER: &'static str = "?text-reader:";
+
+    fn io_text_reader_key(marker: &str) -> String {
+        format!("{}{marker}", Self::IO_TEXT_READER)
+    }
+
+    /// Kept beside [`Self::io_open_reader_key`] while every reader left open on `path` had an
+    /// [`Self::IO_TEXT_READER`] row with the same contents. The path starts with `/`, so this
+    /// is never the key of another path.
+    fn io_left_text_reader_key(path: &str) -> String {
+        format!("?open-reader:text:{path}")
+    }
+
+    /// What identifies the bytes of the UTF-8 file at canonical `path` in the two rows above.
+    /// The leading NUL keeps a mod that uses such a key as a path from getting a usable one.
+    fn io_text_identity(&self, path: &str) -> Option<String> {
+        use std::fmt::Write as _;
+        let bytes = self
+            .io_file_bytes
+            .get(path)
+            .map(Vec::as_slice)
+            .or_else(|| self.io_files.get(path).map(String::as_bytes))?;
+        std::str::from_utf8(bytes).ok()?;
+        let mut identity = String::from("\0");
+        for byte in hotspot_api::blocks::sha256::sha256(bytes) {
+            let _ = write!(identity, "{byte:02x}");
+        }
+        Some(identity)
+    }
+
+    /// Whether `r` opens a text reader on the file it names: a `FileReader`, or
+    /// `Files.newBufferedReader`.
+    fn io_text_read_open(r: &MethodRef) -> bool {
+        match (r.owner.as_str(), r.name.as_str()) {
+            ("java/io/FileReader", "<init>") => Self::io_constructor_names_file(r),
+            ("java/nio/file/Files", "newBufferedReader") => true,
+            _ => false,
+        }
+    }
+
+    /// Record that `r` opened reader `marker` over canonical `path`, when it is a text reader
+    /// over a declared session config file. Any other open drops a row a reused marker left.
+    fn io_note_text_reader(&mut self, r: &MethodRef, marker: &str, path: &str) {
+        let identity = (Self::io_text_read_open(r) && self.host.session_config_file(path))
+            .then(|| self.io_text_identity(path))
+            .flatten();
+        let key = Self::io_text_reader_key(marker);
+        match identity {
+            Some(identity) => {
+                self.io_paths.insert(key, identity);
+            }
+            None => {
+                self.io_paths.remove(&key);
+            }
+        }
+    }
+
+    /// The contents the text reader at the root of `marker`'s chain opened, if it has a row.
+    fn io_text_reader_row(&self, marker: &str) -> Option<&String> {
+        self.io_paths
+            .get(&Self::io_text_reader_key(self.io_stream_root(marker)))
+    }
+
+    /// Record that read stream `marker` over canonical `path` was left open
+    /// ([`Self::io_open_reader_key`]), and whether only text readers of the same bytes were.
+    fn io_leave_reader_open(&mut self, marker: &str, path: String) {
+        let identity = self.io_text_reader_row(marker).cloned();
+        let first = !self.io_reader_left_open(&path);
+        let key = Self::io_left_text_reader_key(&path);
+        match identity {
+            Some(identity) if first || self.io_paths.get(&key) == Some(&identity) => {
+                self.io_paths.insert(key, identity);
+            }
+            _ => {
+                self.io_paths.remove(&key);
+            }
+        }
+        self.io_paths.insert(Self::io_open_reader_key(&path), path);
+    }
+
+    /// Whether canonical `path` is a declared session config file that only text readers of its
+    /// present bytes hold, `except` aside. JDK 25 gives each open its own descriptor, position
+    /// and decoder, and a reader changes nothing, so `Files.exists` and another text reader
+    /// answer as with no reader open. Use the ordinary per-file check for a declared copy.
+    /// It survives a global epoch but never a direct mark on the file or on an ancestor.
+    pub(crate) fn io_only_text_readers_open_on(&self, path: &str, except: Option<&str>) -> bool {
+        if !self.host.session_config_file(path)
+            || self.io_file_unknown(path)
+            || self.io_open_writer_on(path, except)
+        {
+            return false;
+        }
+        let Some(identity) = self.io_text_identity(path) else {
+            return false;
+        };
+        let left = !self.io_reader_left_open(path)
+            || self.io_paths.get(&Self::io_left_text_reader_key(path)) == Some(&identity);
+        left && self.io_streams_open_on(path, except).iter().all(|marker| {
+            self.io_read_only_chain(marker) && self.io_text_reader_row(marker) == Some(&identity)
+        })
+    }
+
+    /// End the exception of [`Self::io_only_text_readers_open_on`] for every reader now over
+    /// canonical `path`: a call off the dispatch thread named the file or used its stream. The
+    /// readers still hold the file, and their own calls answer as before.
+    pub(crate) fn io_withdraw_text_readers(&mut self, path: &str) {
+        if !self.host.session_config_file(path) {
+            return;
+        }
+        let markers: Vec<String> = self
+            .io_stream_paths
+            .iter()
+            .chain(self.io_paths.iter())
+            .filter(|(marker, open)| open.as_str() == path && !marker.starts_with('?'))
+            .map(|(marker, _)| marker.clone())
+            .collect();
+        for marker in markers {
+            self.io_paths.remove(&Self::io_text_reader_key(&marker));
+        }
+        self.io_paths.remove(&Self::io_left_text_reader_key(path));
+    }
+
+    /// Drop the text reader rows whose stream has no row any more (collected, or closed before
+    /// a nested run): object numbers may be used again.
+    fn io_sweep_text_readers(&mut self) {
+        use std::ops::Bound;
+        let stale: Vec<String> = self
+            .io_paths
+            .range::<str, _>((Bound::Included(Self::IO_TEXT_READER), Bound::Unbounded))
+            .map(|(key, _)| key)
+            .take_while(|key| key.starts_with(Self::IO_TEXT_READER))
+            .filter(|key| {
+                !self
+                    .io_paths
+                    .contains_key(&key[Self::IO_TEXT_READER.len()..])
+            })
+            .cloned()
+            .collect();
+        for key in stale {
+            self.io_paths.remove(&key);
+        }
+    }
+
     /// Fileio round 11: whether the stream `marker` and everything it wraps only read: its
     /// innermost stream is a `FileInputStream` (`Files.newInputStream`'s included), a
     /// `FileReader`, a reader `Files.newBufferedReader` opened, or a `Scanner`, and nothing in
@@ -40055,6 +40205,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
             self.scanners.remove(&marker);
         }
         self.io_paths.remove(&Self::io_open_reader_key(path));
+        self.io_paths.remove(&Self::io_left_text_reader_key(path));
     }
 
     /// Fileio round 11b (NB2): the write-open `marker` over `path` succeeded. If only readers
@@ -40642,7 +40793,9 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     ///    `createDirectory` of an existing one). A directory that already exists answers
     ///    `createDirectories`, `mkdir`, `mkdirs` and `delete`;
     /// 3. any stream other than the one it is made on is open over a path it names (rule
-    ///    4): a read, a stat, a second open and a change alike;
+    ///    4): a read, a stat, a second open and a change alike, but for a write-open over
+    ///    readers, and `Files.exists` or a text reader over a declared session config file
+    ///    that only text readers hold ([`Self::io_only_text_readers_open_on`]);
     /// 4. it lists, walks or deletes a directory below which a path is unknown;
     /// 5. a path it names is unknown, or lies below an unknown path
     ///    ([`Self::io_file_unknown`]; after the epoch, every path). Only `close` answers
@@ -40892,7 +41045,13 @@ impl<'jar, H: Host> Runtime<'jar, H> {
             .filter(|entry| !entry.stream && self.io_stream_open_on(&entry.canonical, except))
             .map(|entry| entry.canonical.clone())
             .collect();
+        let beside_text_readers = (Self::io_text_read_open(r)
+            || (owner, name) == ("java/nio/file/Files", "exists"))
+            && held
+                .iter()
+                .all(|path| self.io_only_text_readers_open_on(path, except));
         if !held.is_empty()
+            && !beside_text_readers
             && (!Self::io_write_open(r)
                 || !held
                     .iter()
@@ -41577,6 +41736,8 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                     self.string_readers.insert(marker.to_owned(), text);
                     // Round 4, rule 4: a reader over a seeded resource is a stream too.
                     self.io_register_stream(marker, path);
+                    // A resource is no known file: this only drops a reused marker's row.
+                    self.io_note_text_reader(r, marker, path);
                     return Ok(());
                 }
                 return Err(NativeError::UncaughtException {
@@ -41599,6 +41760,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         self.io_paths.insert(marker.to_owned(), path.to_owned());
         self.string_readers.insert(marker.to_owned(), text);
         self.io_register_stream(marker, path);
+        self.io_note_text_reader(r, marker, path);
         Ok(())
     }
 

@@ -132,7 +132,11 @@ methods, and nothing in it names a mod.
    a held one is not known and one of 26.3's own property ids. `ItemModels.ID_MAPPER` and
    `SpecialModelRenderers.ID_MAPPER` record the same way (`client_item_model_types`,
    `client_special_model_renderers`), where replacing a built-in type also counts; nothing
-   builds or draws those types yet. The mod registers each id; Sunrise's decoder runs the jar's
+   builds or draws those types yet. `SelectItemModelProperties.ID_MAPPER` records
+   (`client_select_properties`) only what `SelectItemModelProperty.Type.create` answered, a new
+   type over `MapCodec.unit` and a DFU primitive or enum codec, and counts every `put`, since no
+   item definition reads it. It and `create` are answered only when the launch's installed Mixin
+   selection leaves their code alone, so a `bootstrap` handler, which runs before that, counts. The mod registers each id; Sunrise's decoder runs the jar's
    `MapCodec` on the node map (`NativeJar::decode_range_select_property`, as `dispatchMap`
    reads it) and the bound callback runs `get` on the item-part `ItemStack` façade
    (`NativeJar::range_select_property_value`; a level or holder present is an object whose

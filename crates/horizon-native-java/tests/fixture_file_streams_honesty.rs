@@ -588,6 +588,78 @@ fn round4_any_open_stream_counts_other_calls_on_its_file() {
     );
 }
 
+const SHARED_READERS: &str = r#"package demo;
+import java.io.*;
+import java.nio.file.*;
+public class SharedReaders {
+    static final Path HELD = Path.of("config", "held.json");
+    public static String share() throws IOException {
+        BufferedReader first = Files.newBufferedReader(HELD);
+        String out = first.readLine();
+        out += Files.exists(HELD) ? "|there|" : "|missing|";
+        BufferedReader second = new BufferedReader(new FileReader(HELD.toFile()));
+        out += second.readLine() + "|" + first.readLine() + "|";
+        second.close();
+        return out + Files.newBufferedReader(HELD).readLine();
+    }
+    public static String bytes() throws IOException {
+        new FileInputStream(HELD.toFile());
+        return Files.newBufferedReader(HELD).readLine();
+    }
+    public static String whole() throws IOException {
+        Files.newBufferedReader(HELD);
+        return Files.readString(HELD);
+    }
+}"#;
+
+/// The interpreter's side of the text reader exception (rule 4): readers left open, in this
+/// invocation or an earlier one, share a declared file, and nothing else does.
+#[test]
+fn text_readers_share_only_a_declared_config_file() {
+    let f = javac_fixture::Fixture::build(
+        "shared-text-readers",
+        &[("demo/SharedReaders.java", SHARED_READERS)],
+    );
+    let run = |declared: bool, methods: &[&str]| {
+        let mut host = f.jar.seed_host(StdHost::new());
+        let files = [("held.json".to_owned(), "one\ntwo".to_owned())].into();
+        let session = declared
+            .then(|| "held.json".to_owned())
+            .into_iter()
+            .collect();
+        host.seed_fabric_files(&files, &session).unwrap();
+        let before = host.unknown_host_call_count();
+        let texts: Vec<String> = methods
+            .iter()
+            .map(|name| {
+                answer(f.jar.invoke_method_with_args(
+                    "demo/SharedReaders",
+                    name,
+                    "()Ljava/lang/String;",
+                    None,
+                    &[],
+                    &mut host,
+                ))
+            })
+            .collect();
+        (texts, host.unknown_host_call_count() - before)
+    };
+    let shared = "one|there|one|two|one".to_owned();
+    assert_eq!(
+        run(true, &["share", "share"]),
+        (vec![shared.clone(), shared], 0)
+    );
+    for (declared, methods) in [
+        (false, &["share"][..]),
+        (true, &["bytes"][..]),
+        (true, &["whole"][..]),
+        // The byte reader is counted beside the text readers `share` left.
+        (true, &["share", "bytes"][..]),
+    ] {
+        assert!(run(declared, methods).1 > 0, "{declared}, {methods:?}");
+    }
+}
+
 /// R3-H5, R3-M2 and rule 2: a leading `./`, an inner `.`, a 256-byte name (JDK 25: "File
 /// name too long") and a path over 4095 bytes are counted, never answered lexically.
 #[test]

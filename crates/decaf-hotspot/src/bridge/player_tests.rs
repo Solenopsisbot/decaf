@@ -29,6 +29,7 @@ use jni::objects::{GlobalRef, JString, JValue};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod break_window;
 mod frame_window;
 
 fn java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -240,7 +241,7 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
         ),
         (
             "net/minecraft/world/entity/player/Player.java",
-            "package net.minecraft.world.entity.player;\npublic abstract class Player extends net.minecraft.world.entity.Entity { }\n",
+            "package net.minecraft.world.entity.player;\npublic abstract class Player extends net.minecraft.world.entity.Entity {\n    public net.minecraft.world.item.ItemStack getMainHandItem() { return (net.minecraft.world.item.ItemStack) decaf.rt.Bridge.call(14, this, new Object[0]); }\n}\n",
         ),
         (
             "net/minecraft/server/level/ServerPlayer.java",
@@ -386,6 +387,8 @@ import decaf.rt.Bridge;
 public final class ItemStack {
     public boolean isEmpty() { return Bridge.unZ(Bridge.call(9, this, new Object[0])); }
     public String toString() { return (String) Bridge.call(10, this, new Object[0]); }
+    public int getDamageValue() { return Bridge.unI(Bridge.call(15, this, new Object[0])); }
+    public void shrink(int count) { Bridge.call(16, this, new Object[] { count }); }
 } // ItemStack
 "#;
 
@@ -481,6 +484,18 @@ fn facts() -> Facts {
             "entityTags",
             "()Ljava/util/Set;",
         ),
+        // Routes 14 to 16: a breaking player's main hand.
+        (
+            "net/minecraft/world/entity/player/Player",
+            "getMainHandItem",
+            "()Lnet/minecraft/world/item/ItemStack;",
+        ),
+        (
+            "net/minecraft/world/item/ItemStack",
+            "getDamageValue",
+            "()I",
+        ),
+        ("net/minecraft/world/item/ItemStack", "shrink", "(I)V"),
     ] {
         facts.push_member(false, false, owner, name, descriptor);
     }

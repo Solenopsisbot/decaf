@@ -32,6 +32,26 @@ use crate::{
     JARS, JarRow, LOG, LoadedJar, State, bootstrap_jars, jar_id, prepare_jar, run_prepared,
 };
 
+/// Only operations the game's registration event accepted, in event order.
+/// A pack shares one host, so these identifiers belong to the pack as a whole.
+/// A successful declaration says nothing about later callbacks or item use.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Accepted {
+    pub(crate) blocks: Vec<String>,
+    pub(crate) items: Vec<String>,
+    pub(crate) item_fuels: Vec<String>,
+}
+
+impl Accepted {
+    pub(crate) fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "blocks": self.blocks,
+            "items": self.items,
+            "item_fuels": self.item_fuels,
+        })
+    }
+}
+
 /// Run a registered jar block's vanilla placement override. The game hook
 /// supplies a resolved Sunrise placement snapshot; the runtime owns the
 /// `BlockPlaceContext` façade and returns the canonical Java `BlockState`.
@@ -699,7 +719,7 @@ pub(crate) fn declare_blocks(
                 log::warn!("{LOG}: {}: block {id} refused by game: {error}", jar.row.id);
                 continue;
             }
-            jar.row.content_blocks += 1;
+            Arc::make_mut(&mut jar.row.accepted).blocks.push(id);
             if color.is_some() {
                 jar.row.map_colors.delivered();
             }
@@ -774,7 +794,10 @@ pub(crate) fn declare_items(
                 log::warn!("{LOG}: {}: item {id} refused by game: {error}", jar.row.id);
                 continue;
             }
+            let accepted = Arc::make_mut(&mut jar.row.accepted);
+            accepted.items.push(id.clone());
             if fuel.is_some() {
+                accepted.item_fuels.push(id.clone());
                 jar.row.item_fuels.delivered();
             }
             let speed = runtime::measured_mining_speed(jar.host.registrations(), &id);
@@ -797,7 +820,6 @@ pub(crate) fn declare_items(
             if !defaults.is_empty() {
                 state.tool_defaults.0.insert(id, defaults);
             }
-            jar.row.content_items += 1;
             count += 1;
         }
     }

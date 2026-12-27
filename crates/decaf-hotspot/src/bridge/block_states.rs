@@ -207,6 +207,23 @@ pub(super) fn state_handle(handle: &HostRef) -> bool {
     )
 }
 
+impl Backend {
+    /// A proved `setValue` on a vanilla block's state and the type it crosses as: the member
+    /// declares `Object`, and the state it returns is a `BlockState`.
+    pub(super) fn vanilla_state_set(
+        &mut self,
+        member: &MethodRef,
+        state: &Value,
+        args: &[Value],
+    ) -> Option<(Value, Arc<str>)> {
+        let answer = self
+            .model_context()
+            .vanilla_state_set(member, state, args)?;
+        self.host_calls += 1;
+        Some((answer, STATE_DESC.into()))
+    }
+}
+
 impl State {
     fn captured_property_shim(env: &mut JNIEnv, class: &str) -> Result<bool, Fail> {
         let name = env.new_string(class)?;
@@ -516,6 +533,9 @@ impl State {
             return Ok(None);
         };
         let typed = state_handle(handle);
+        if handle.kind() == HostKind::GameRegistryObject {
+            return Ok(self.vanilla_state_set(route, value, args));
+        }
         if !typed
             && !(java_allocated(value)
                 && matches!(
@@ -579,6 +599,25 @@ impl State {
             self.backend.host().forget_default(value);
         }
         Ok(None)
+    }
+
+    /// `setValue` on a vanilla block's state, with the gates of [`Self::block_answer`].
+    /// `None` keeps the ordinary counted path.
+    pub(super) fn vanilla_state_set(
+        &mut self,
+        route: &Route,
+        state: &Value,
+        args: &[Value],
+    ) -> Option<(Value, Arc<str>)> {
+        if route.kind != RouteKind::Virtual
+            || route.is_constructor
+            || route.member.name != "setValue"
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+        {
+            return None;
+        }
+        self.backend.vanilla_state_set(&route.member, state, args)
     }
 
     /// `BlockState.hashCode()` on a verified state, with the same gates as

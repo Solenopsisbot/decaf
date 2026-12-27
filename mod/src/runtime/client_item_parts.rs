@@ -174,6 +174,12 @@ impl StdHost {
         self.id_mapper_registrations(IdMapper::SpecialModelRenderer)
     }
 
+    /// The select property types the jar's Java code put into `SelectItemModelProperties.ID_MAPPER`,
+    /// likewise. No item definition reads them yet, so each `put` was also counted.
+    pub fn client_select_properties(&self) -> Vec<(String, Value)> {
+        self.id_mapper_registrations(IdMapper::SelectProperty)
+    }
+
     fn id_mapper_registrations(&self, mapper: IdMapper) -> Vec<(String, Value)> {
         crate::runtime::client_surface::id_mapper_registrations(&self.client.registrations, mapper)
     }

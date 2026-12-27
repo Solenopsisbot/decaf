@@ -688,6 +688,11 @@ fn with_model<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) 
     }
 }
 
+/// Whether this call comes from a worker or a task window, not the dispatch thread itself.
+fn off_dispatch() -> bool {
+    bridge::current_exec_context() != bridge::ExecContextId::Thread(0)
+}
+
 fn with_worker_model<R>(
     env: &mut JNIEnv<'_>,
     f: impl FnOnce(&mut bridge::State) -> R,
@@ -1039,6 +1044,14 @@ extern "system" fn model<'l>(
                         .collect();
                     (paths, !ctx.read_only_file_call(&call))
                 });
+                // Rule 4: text readers share a declared file on the dispatch thread only.
+                if off_dispatch()
+                    && let Some((paths, _)) = &access
+                {
+                    for path in paths {
+                        s.model_context().withdraw_text_readers(path);
+                    }
+                }
                 let answer = model_answer(s, &call, files, values);
                 // Review round 5: a counted model call sets the epoch unless it is file-inert.
                 // `Models` hands this native only a `File`'s or `Path`'s text, a URI, a text
@@ -1140,6 +1153,9 @@ fn model_answer(
         // (rule 4, `HostContext::whole_file_write_over_readers`); its readers retire below.
         let write = call.owner == "java/nio/file/Files"
             && matches!(call.name.as_str(), "write" | "writeString");
+        // `Files.exists` beside the text readers of a declared session config file answers
+        // (rule 4, `HostContext::only_text_readers_open_on_path`).
+        let exists = call.owner == "java/nio/file/Files" && call.name == "exists";
         let mut under = false;
         let mut retire = Vec::new();
         for text in path_operands(call, &values) {
@@ -1151,6 +1167,7 @@ fn model_answer(
                 ctx.whole_file_change_under_stream(text)
             } else {
                 ctx.stream_open_on_path(text)
+                    && !(exists && ctx.only_text_readers_open_on_path(text))
             };
         }
         if under {
@@ -1377,7 +1394,16 @@ extern "system" fn io<'l>(
                     _ => None,
                 };
                 let before = s.host().unknown_host_call_count();
+                // Rule 4: a worker's call ends the sharing of a declared file by text readers,
+                // before the call (it joins none) and after (none joins what it opened).
+                let worker_file = path.clone().filter(|_| off_dispatch());
+                if let Some(path) = &worker_file {
+                    s.model_context().withdraw_text_readers(path);
+                }
                 let result = stream_call(s, access, &call, receiver, &forgotten, &operands);
+                if let Some(path) = &worker_file {
+                    s.model_context().withdraw_text_readers(path);
+                }
                 if s.host().unknown_host_call_count() > before {
                     bridge::attribute_member(s, &call);
                 }

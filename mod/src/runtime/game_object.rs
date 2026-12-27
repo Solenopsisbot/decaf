@@ -58,6 +58,7 @@ const CLIENT_SINGLETONS: &[&str] = &[
     "options",
     "particle-provider-registry",
     "range-select-id-mapper",
+    "select-item-property-id-mapper",
     "special-model-renderer-id-mapper",
     "texture-manager",
     "user",
@@ -532,7 +533,10 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
         (true, "minecraft") => &["net/minecraft/client/Minecraft"],
         (
             true,
-            "item-model-id-mapper" | "range-select-id-mapper" | "special-model-renderer-id-mapper",
+            "item-model-id-mapper"
+            | "range-select-id-mapper"
+            | "select-item-property-id-mapper"
+            | "special-model-renderer-id-mapper",
         ) => &["net/minecraft/util/ExtraCodecs$LateBoundIdMapper"],
         (true, "level") => &[
             "net/minecraft/client/multiplayer/ClientLevel",
@@ -1315,6 +1319,10 @@ mod tests {
             ("client/option/fov", HostKind::GameSingleton),
             ("client/item-model-id-mapper", HostKind::GameSingleton),
             ("client/range-select-id-mapper", HostKind::GameSingleton),
+            (
+                "client/select-item-property-id-mapper",
+                HostKind::GameSingleton,
+            ),
             (
                 "client/special-model-renderer-id-mapper",
                 HostKind::GameSingleton,

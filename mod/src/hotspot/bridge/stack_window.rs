@@ -1,4 +1,4 @@
-//! The stacks an attack listener reads and provably keeps no reference to.
+//! The stacks an attack or a break listener reads and provably keeps no reference to.
 //!
 //! An event stack ([`HostRef::event_stack_item`](crate::runtime::HostRef)) is one object for
 //! its firing. At the next attack the game may hold the same object or an equal new one, and the
@@ -12,6 +12,11 @@
 //! of `isEmpty()` or `is(Object)`. Once it returns, no Java code can reach the stacks made for
 //! it, so none can compare them with a later one. Their handles are then released, as a stopped
 //! server's are. No two objects are claimed to be the same, or different.
+//!
+//! FallingTree's `PlayerBlockBreakEvents.BEFORE` listener is the other one. Its whole use of a
+//! stack was read (`decaf.rt.StackCallbacks`): it wraps it in locals and passes it to calls of the
+//! game's. For a break the proof also opens the read itself: `getMainHandItem()` answers no
+//! listener without a window ([`StdHost::admit_break_hand`](crate::runtime::StdHost)).
 //!
 //! **Only what was made for that listener.** A stack that already had an object when the listener
 //! started was handed to other code, which may hold it: it stays, and refuses as before. While the
@@ -36,13 +41,15 @@ pub(crate) fn open(
     event: GameEvent,
     callback: &JObject<'_>,
 ) -> Option<StackWindow> {
-    if event != GameEvent::AttackEntity {
-        return None;
-    }
+    let proof = match event {
+        GameEvent::AttackEntity => "keepsNoStack",
+        GameEvent::BlockBreakBefore => "breakKeepsNoStack",
+        _ => return None,
+    };
     let keeps_none = env
         .call_static_method(
             "decaf/rt/StackCallbacks",
-            "keepsNoStack",
+            proof,
             "(Ljava/lang/Object;)Z",
             &[JValue::Object(callback)],
         )
@@ -51,7 +58,11 @@ pub(crate) fn open(
         let _ = env.exception_clear();
         return None;
     };
-    begin_if_verified(keeps_none)
+    let window = begin_if_verified(keeps_none)?;
+    if event == GameEvent::BlockBreakBefore {
+        window.admit_break_hand();
+    }
+    Some(window)
 }
 
 pub(super) fn begin_if_verified(keeps_none: bool) -> Option<StackWindow> {
@@ -61,6 +72,13 @@ pub(super) fn begin_if_verified(keeps_none: bool) -> Option<StackWindow> {
         Some(StackWindow(()))
     } else {
         None
+    }
+}
+
+impl StackWindow {
+    /// Let the listener read the breaking player's main hand until the window closes.
+    pub(super) fn admit_break_hand(&self) {
+        let _ = try_with(|state| state.backend.host().admit_break_hand(true));
     }
 }
 
@@ -84,9 +102,13 @@ impl State {
 
     /// End the window, releasing the handles of the stacks made in it when `release`.
     pub(super) fn end_stack_window(&mut self, release: bool) {
-        if let Some(made) = self.stack_window.take()
-            && release
-        {
+        let Some(made) = self.stack_window.take() else {
+            return;
+        };
+        if self.backend.host_ref().is_some() {
+            self.backend.host().admit_break_hand(false);
+        }
+        if release {
             self.release_server_handles(&made);
         }
     }

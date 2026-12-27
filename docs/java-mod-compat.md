@@ -703,7 +703,9 @@ generation moves on at `restoreFrom` and at logout, as a new `ServerPlayer` woul
   empty. `isShiftKeyDown()` of any listed player is that player's own shift-key flag as the game read it for the
   firing (`facade_stance.rs`); a player it gave none for refuses. While `PlayerBlockBreakEvents.BEFORE` runs, the breaking player's
   `entityTags()` is one live set per body that answers `contains`, `size` and `isEmpty` from the game's saved tags;
-  its order, copies and writes refuse (`facade_tags.rs`). `isInvisibleTo(player)` between listed players follows
+  its order, copies and writes refuse (`facade_tags.rs`). `getMainHandItem()` answers there only for a listener proven to
+  keep no stack, on HotSpot (FallingTree's, by its classes' SHA-256): the item, its live tags, its durability and
+  whether it is the right tool for an oak log (`facade_break_hand.rs`). `isInvisibleTo(player)` between listed players follows
   vanilla's order (a spectating viewer, a shared team that sees friendly invisibles, the target's flag) from facts read
   the same way (`facade_visibility.rs`); one it needs and the game did not settle refuses. During an attack on a `minecraft:item_frame` or `minecraft:glow_item_frame`, the target's `getItem()`,
   `isNoGravity()`, `isInvisible()` and `isInvulnerable()` are what the game read as the attack started, and on HotSpot

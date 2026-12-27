@@ -30,14 +30,22 @@ const STREAM_CODEC: &str = "net/minecraft/network/codec/StreamCodec";
 /// properties an item definition's `range_dispatch` can use (26.3 client jar).
 const RANGE_SELECT_PROPERTIES: &str =
     "net/minecraft/client/renderer/item/properties/numeric/RangeSelectItemModelProperties";
+/// `SelectItemModelProperties`. Its mapper is answered only while
+/// [`crate::runtime::StdHost::select_property_mapper_exact`] holds.
+pub(crate) const SELECT_PROPERTIES: &str =
+    "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperties";
+/// The final record its mapper holds: one component, the `MapCodec` of a `select` model's switch.
+pub(crate) const SELECT_PROPERTY_TYPE: &str =
+    "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type";
+const SELECT_TYPE_CREATE_DESC: &str = "(Lcom/mojang/serialization/MapCodec;Lcom/mojang/serialization/Codec;)Lnet/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type;";
 const LATE_BOUND_ID_MAPPER: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper";
 const ID_MAPPER_DESC: &str = "Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
 const ID_MAPPER_PUT_DESC: &str =
     "(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
 
 /// The 26.3 client's `static final ExtraCodecs.LateBoundIdMapper ID_MAPPER` fields whose
-/// registrations are recorded. The others (`SelectItemModelProperties`,
-/// `ConditionalItemModelProperties`, `ItemTintSources`) stay counted.
+/// registrations are recorded. The others (`ConditionalItemModelProperties`,
+/// `ItemTintSources`) stay counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdMapper {
     /// `RangeSelectItemModelProperties`: numeric item model properties.
@@ -46,13 +54,16 @@ pub(crate) enum IdMapper {
     ItemModel,
     /// `SpecialModelRenderers`: special model renderer types.
     SpecialModelRenderer,
+    /// `SelectItemModelProperties`: the property types of a `select` item model.
+    SelectProperty,
 }
 
 impl IdMapper {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
         Self::RangeSelectProperty,
         Self::ItemModel,
         Self::SpecialModelRenderer,
+        Self::SelectProperty,
     ];
 
     /// The class that declares the field.
@@ -63,6 +74,7 @@ impl IdMapper {
             Self::SpecialModelRenderer => {
                 "net/minecraft/client/renderer/special/SpecialModelRenderers"
             }
+            Self::SelectProperty => SELECT_PROPERTIES,
         }
     }
 
@@ -73,6 +85,7 @@ impl IdMapper {
             Self::RangeSelectProperty => "client/range-select-id-mapper",
             Self::ItemModel => "client/item-model-id-mapper",
             Self::SpecialModelRenderer => "client/special-model-renderer-id-mapper",
+            Self::SelectProperty => "client/select-item-property-id-mapper",
         }
     }
 
@@ -86,6 +99,7 @@ impl IdMapper {
             Self::RangeSelectProperty => "range_select_property",
             Self::ItemModel => "item_model_type",
             Self::SpecialModelRenderer => "special_model_renderer",
+            Self::SelectProperty => "select_property",
         }
     }
 
@@ -128,6 +142,18 @@ impl IdMapper {
                 "trident",
                 "decorated_pot",
                 "end_cube",
+            ],
+            Self::SelectProperty => &[
+                "custom_model_data",
+                "main_hand",
+                "charge_type",
+                "trim_material",
+                "block_state",
+                "display_context",
+                "local_time",
+                "context_entity_type",
+                "context_dimension",
+                "component",
             ],
         };
         id.strip_prefix("minecraft:")
@@ -232,10 +258,21 @@ pub(crate) struct State {
     /// a second one is a duplicate, but it names no menu type and is no registration.
     null_menu_screen: bool,
     static_values: BTreeMap<String, Value>,
+    /// The `SelectItemModelProperty.Type`s [`create_select_type`] made: key to origin. Not roots:
+    /// a registered one is held by its registration.
+    select_types: BTreeMap<String, u64>,
     pub(crate) model_data: model_layers::State,
 }
 
 impl State {
+    /// Whether `handle` is an object [`create_select_type`] made here, not one that names the
+    /// class or spells its key.
+    pub(crate) fn owns_select_type(&self, handle: &HostRef) -> bool {
+        !self.select_types.is_empty()
+            && handle.kind() == HostKind::JarObject
+            && self.select_types.get(handle.key()) == Some(&handle.origin())
+    }
+
     pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
         fn push<'a>(out: &mut Vec<&'a str>, v: &'a Value) {
             crate::runtime::heap::visit_value_texts(v, |t| out.push(t));
@@ -850,15 +887,116 @@ pub(crate) fn instance(
     Some(Ok(Value::Void))
 }
 
+/// DFU 10.0.21's `MapCodec.unit` (`MapCodec$10`).
+fn is_unit_map(value: &Value) -> bool {
+    crate::runtime::dfu_codec::is_unit_map(value)
+        || matches!(value, Value::Host(h) if h.kind() == HostKind::JarObject
+            && h.class() == Some("com/mojang/serialization/MapCodec$10"))
+}
+
+/// `Codec$n`, the anonymous `PrimitiveCodec`s of DFU 10.0.21's `Codec` (javap).
+const PRIMITIVE_CODEC_CLASSES: [&str; 11] = [
+    "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
+];
+/// The `Codec` fields that hold them.
+const PRIMITIVE_CODEC_FIELDS: [&str; 11] = [
+    "BOOL",
+    "BYTE",
+    "SHORT",
+    "INT",
+    "LONG",
+    "FLOAT",
+    "DOUBLE",
+    "STRING",
+    "BYTE_BUFFER",
+    "INT_STREAM",
+    "LONG_STREAM",
+];
+
+/// A codec whose own methods run no mod code when others are composed over it: DFU 10.0.21's
+/// eleven `PrimitiveCodec` constants (`Codec$9` to `Codec$19`, constant `toString`) and an
+/// `EnumCodec` (`Object`'s `toString`). `Codec.xmap` calls `toString()` on what it wraps, so any
+/// other codec may reach a mod's method.
+fn is_leaf_codec(value: &Value) -> bool {
+    let Value::Host(handle) = value else {
+        return false;
+    };
+    match handle.kind() {
+        HostKind::JarObject => handle.class().is_some_and(|class| {
+            class == "net/minecraft/util/StringRepresentable$EnumCodec"
+                || class
+                    .strip_prefix("com/mojang/serialization/Codec$")
+                    .is_some_and(|n| PRIMITIVE_CODEC_CLASSES.contains(&n))
+        }),
+        HostKind::DfuCodec => {
+            crate::runtime::dfu_codec::static_constant_parts(handle).is_some_and(|(owner, name)| {
+                owner == "com/mojang/serialization/Codec"
+                    && PRIMITIVE_CODEC_FIELDS.contains(&name.as_str())
+            })
+        }
+        _ => false,
+    }
+}
+
+/// 26.3 `SelectItemModelProperty.Type.create(map, codec)` (javap): `new Type(mapCodec(...))`, a
+/// new object each time. The builder runs at once, but over a unit map and a leaf codec it only
+/// composes codecs. `None`, so counted, for any other operand. The caller asks
+/// [`crate::runtime::StdHost::select_property_type_exact`] first.
+pub(crate) fn create_select_type(
+    state: &mut State,
+    r: &MethodRef,
+    args: &[Value],
+    numbers: &mut crate::runtime::jar_object::Numbers<'_>,
+) -> Option<Result<Value, NativeError>> {
+    if r.owner != SELECT_PROPERTY_TYPE
+        || r.name != "create"
+        || r.descriptor != SELECT_TYPE_CREATE_DESC
+        || !matches!(args, [map, codec] if is_unit_map(map) && is_leaf_codec(codec))
+        || state.select_types.len() >= crate::runtime::property_builder_row_cap()
+    {
+        return None;
+    }
+    let made = numbers.handle(SELECT_PROPERTY_TYPE);
+    if let Ok(Value::Host(handle)) = &made {
+        state
+            .select_types
+            .insert(handle.key().to_owned(), handle.origin());
+    }
+    Some(made)
+}
+
+/// A call on a type [`create_select_type`] made. The record's `equals` compares two
+/// `RecordCodecBuilder$2`, whose `equals` is `Object`'s, so only the same object is equal. Its
+/// component, hash and text are not modelled: refused, never a neutral answer.
+pub(crate) fn select_type_call(
+    state: &State,
+    r: &MethodRef,
+    receiver: &HostRef,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    if r.name == "equals" && r.descriptor == "(Ljava/lang/Object;)Z" {
+        match args {
+            [Value::Ref(None)] => return Ok(Value::Int(0)),
+            [Value::Host(other)] if state.owns_select_type(other) => {
+                if let Some(same) = receiver.same_object(other) {
+                    return Ok(Value::Int(i32::from(same)));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(NativeError::UnknownHostCall(r.clone()))
+}
+
 /// What a `put` the model can answer does ([`id_mapper_put`]).
 #[derive(Debug)]
 pub(crate) struct IdMapperPut {
     mapper: IdMapper,
     id: String,
     codec: Value,
-    /// The id is one the mapper's own `bootstrap()` binds. The vanilla codec it replaces is not
-    /// held, so the caller counts the call.
-    pub(crate) replaces_vanilla: bool,
+    /// The caller counts the call as well: the id is one the mapper's own `bootstrap()` binds,
+    /// whose vanilla codec is not held, or nothing reads this mapper's registrations.
+    pub(crate) counts: bool,
 }
 
 /// How `value.equals(bound)` answers for a value a mapper already holds.
@@ -961,8 +1099,22 @@ pub(crate) fn id_mapper_put(
         // property is not modelled.
         return refuse();
     }
+    let select = mapper == IdMapper::SelectProperty;
+    if select && !state.owns_select_type(codec) {
+        // A type from elsewhere, or no `Type` at all.
+        return refuse();
+    }
     for (other, bound) in id_mapper_entries(state, mapper) {
-        match same_value(codec, bound) {
+        // Two types `create` made are equal only when they are one object.
+        let same = match bound {
+            Value::Host(held) if select => match codec.same_object(held) {
+                Some(true) => SameValue::Yes,
+                Some(false) => SameValue::No,
+                None => SameValue::Unknown,
+            },
+            _ => same_value(codec, bound),
+        };
+        match same {
             SameValue::No => {}
             SameValue::Yes if other == id => {}
             SameValue::Yes | SameValue::Unknown => return refuse(),
@@ -972,7 +1124,8 @@ pub(crate) fn id_mapper_put(
         mapper,
         id,
         codec: value.clone(),
-        replaces_vanilla,
+        // No item definition reads a select property from here.
+        counts: replaces_vanilla || select,
     }))
 }
 
@@ -1341,6 +1494,180 @@ mod tests {
         assert!(host.client_range_select_properties().is_empty());
     }
 
+    fn select_create() -> MethodRef {
+        MethodRef {
+            owner: SELECT_PROPERTY_TYPE.into(),
+            name: "create".into(),
+            descriptor: SELECT_TYPE_CREATE_DESC.into(),
+        }
+    }
+
+    /// The real call path: the host's allocating door, then the plain (counting) one.
+    fn create(host: &mut StdHost, next: &mut usize, map: &Value, codec: &Value) -> Value {
+        let args = [map.clone(), codec.clone()];
+        match host.allocating_call(&select_create(), None, &args, next) {
+            Some(answer) => answer.unwrap(),
+            None => host.invoke(&select_create(), &args).unwrap(),
+        }
+    }
+
+    fn owned(host: &StdHost, value: &Value) -> bool {
+        matches!(value, Value::Host(h) if host.owns_select_property_type(h))
+    }
+
+    /// Travelers Backpack's (`Codec.INT`) and Lootr's (an `EnumCodec`) types, put as they do.
+    #[test]
+    fn select_property_types_register_and_every_put_counts() {
+        let mut host = StdHost::new().with_environment_type("CLIENT");
+        let mut next = 40;
+        let int = object("com/mojang/serialization/Codec$12#2");
+        let choice = object("net/minecraft/util/StringRepresentable$EnumCodec#3");
+        let hose = create(&mut host, &mut next, &unit_codec(1), &int);
+        let config = create(&mut host, &mut next, &unit_codec(1), &choice);
+        assert_eq!(next, 42);
+        assert!(owned(&host, &hose) && owned(&host, &config));
+        // The key alone is not the object.
+        let Value::Host(handle) = &hose else {
+            unreachable!()
+        };
+        assert!(!host.owns_select_property_type(&HostRef::new(HostKind::JarObject, handle.key())));
+        let select = mapper(&mut host, IdMapper::SelectProperty);
+        assert!(host.unknown_host_calls().is_empty());
+
+        let modes = id("travelersbackpack:hose_modes");
+        put(&mut host, &select, &modes, &hose).unwrap();
+        put(&mut host, &select, &id("lootr:config"), &config).unwrap();
+        // The held pair again changes nothing, and a new type takes its id's place.
+        put(&mut host, &select, &modes, &hose).unwrap();
+        let other = create(&mut host, &mut next, &unit_codec(1), &int);
+        put(&mut host, &select, &modes, &other).unwrap();
+        // The replaced type is free again, and a built-in id is one more counted put.
+        put(&mut host, &select, &id("minecraft:local_time"), &hose).unwrap();
+        assert_eq!(
+            host.client_select_properties(),
+            [
+                ("travelersbackpack:hose_modes".to_owned(), other),
+                ("lootr:config".to_owned(), config),
+                ("minecraft:local_time".to_owned(), hose),
+            ]
+        );
+        assert!(host.client_item_model_types().is_empty());
+        let put_key = format!("{LATE_BOUND_ID_MAPPER}#put{ID_MAPPER_PUT_DESC}");
+        assert_eq!(host.unknown_host_calls(), [(put_key, 5)]);
+    }
+
+    #[test]
+    fn select_property_puts_without_an_exact_answer_change_nothing() {
+        let mut host = StdHost::new().with_environment_type("CLIENT");
+        let mut next = 40;
+        let int = object("com/mojang/serialization/Codec$12#2");
+        let hose = create(&mut host, &mut next, &unit_codec(1), &int);
+        let select = mapper(&mut host, IdMapper::SelectProperty);
+        put(&mut host, &select, &id("demo:one"), &hose).unwrap();
+        let held = host.client_select_properties();
+        let counts = host.unknown_host_calls();
+        // The real put throws "value already present: <Type's text>".
+        refused(put(&mut host, &select, &id("demo:two"), &hose));
+        for foreign in [
+            object(&format!("{SELECT_PROPERTY_TYPE}#07")),
+            object("java/lang/Object#8"),
+            unit_codec(1),
+        ] {
+            refused(put(&mut host, &select, &id("demo:two"), &foreign));
+        }
+        refused(put(&mut host, &select, &Value::Ref(None), &hose));
+        let null = put(&mut host, &select, &id("demo:two"), &Value::Ref(None));
+        assert!(
+            matches!(&null, Err(NativeError::UncaughtException { class, message, .. })
+                if class == "java/lang/NullPointerException"
+                    && message.as_deref() == Some("Value for demo:two is null")),
+            "{null:?}"
+        );
+        assert_eq!(host.client_select_properties(), held);
+        assert_eq!(host.unknown_host_calls(), counts);
+    }
+
+    /// `xmap` asks the codec for its text, which may be a mod's method.
+    #[test]
+    fn select_types_over_other_operands_stay_counted() {
+        let mut host = StdHost::new().with_environment_type("CLIENT");
+        let mut next = 40;
+        let int = object("com/mojang/serialization/Codec$12#2");
+        let null = Value::Ref(None);
+        let mut calls = 0;
+        for (map, codec) in [
+            (object("demo/Map#1"), int.clone()),
+            (null.clone(), int.clone()),
+            (unit_codec(1), object("demo/Codec#4")),
+            (unit_codec(1), object("com/mojang/serialization/Codec$8#4")),
+            (unit_codec(1), object("com/mojang/serialization/Codec$20#4")),
+            (unit_codec(1), null),
+        ] {
+            let made = create(&mut host, &mut next, &map, &codec);
+            assert!(!owned(&host, &made), "{made:?}");
+            calls += 1;
+        }
+        let key = format!("{SELECT_PROPERTY_TYPE}#create{SELECT_TYPE_CREATE_DESC}");
+        assert_eq!(host.unknown_host_calls(), [(key, calls)]);
+        assert_eq!(next, 40);
+        // A server has no such class.
+        let mut server = StdHost::new().with_environment_type("SERVER");
+        let made = create(&mut server, &mut next, &unit_codec(1), &int);
+        assert!(!owned(&server, &made));
+    }
+
+    #[test]
+    fn a_select_types_equality_is_its_identity_and_the_rest_is_refused() {
+        let mut host = StdHost::new().with_environment_type("CLIENT");
+        let mut next = 40;
+        let int = object("com/mojang/serialization/Codec$12#2");
+        let a = create(&mut host, &mut next, &unit_codec(1), &int);
+        let b = create(&mut host, &mut next, &unit_codec(1), &int);
+        let mut call = |name: &str, descriptor: &str, args: &[Value]| {
+            let r = MethodRef {
+                owner: SELECT_PROPERTY_TYPE.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            };
+            host.allocating_call(&r, Some(&a), args, &mut next).unwrap()
+        };
+        const EQUALS: &str = "(Ljava/lang/Object;)Z";
+        for (other, equal) in [(a.clone(), 1), (b, 0), (Value::Ref(None), 0)] {
+            assert_eq!(call("equals", EQUALS, &[other]).unwrap(), Value::Int(equal));
+        }
+        let foreign = object(&format!("{SELECT_PROPERTY_TYPE}#07"));
+        for result in [
+            call("equals", EQUALS, &[foreign]),
+            call("hashCode", "()I", &[]),
+            call("toString", "()Ljava/lang/String;", &[]),
+            call("switchCodec", "()Lcom/mojang/serialization/MapCodec;", &[]),
+        ] {
+            assert!(
+                matches!(result, Err(NativeError::UnknownHostCall(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    /// Before the launch's selection is installed (`Pending`, or the HotSpot embedder's
+    /// bootstrap pass, which enforces hooks it does not know yet) nothing shows the class is
+    /// unedited: both calls count as they did.
+    #[test]
+    fn select_properties_wait_for_the_launchs_selection() {
+        let mut pass = StdHost::new().with_environment_type("CLIENT");
+        pass.enforce_game_mixin_hooks();
+        let mut pending = StdHost::new().with_environment_type("CLIENT");
+        pending.install_game_mixins(crate::runtime::GameMixins::Pending);
+        for host in [&mut pass, &mut pending] {
+            let read = host.get_static(&mapper_field(SELECT_PROPERTIES)).unwrap();
+            assert!(!matches!(&read, Value::Host(h) if is_id_mapper_handle(h.key())));
+            let int = object("com/mojang/serialization/Codec$12#2");
+            let made = create(host, &mut 40, &unit_codec(1), &int);
+            assert!(!owned(host, &made));
+            assert_eq!(host.unknown_host_call_count(), 2);
+        }
+    }
+
     #[test]
     fn other_mappers_and_servers_stay_counted() {
         let modelled = IdMapper::ALL.map(IdMapper::owner);
@@ -1348,7 +1675,6 @@ mod tests {
             (
                 "CLIENT",
                 &[
-                    "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperties",
                     "net/minecraft/client/renderer/item/properties/conditional/ConditionalItemModelProperties",
                     "net/minecraft/client/color/item/ItemTintSources",
                     "demo/ItemModels",

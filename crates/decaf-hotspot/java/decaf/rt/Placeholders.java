@@ -577,6 +577,14 @@ public final class Placeholders {
     /** One result of Climate.ParameterList.codec and the biome field it was made from. */
     private record ClimateList(Object codec, Object map) {}
 
+    private static final String RANGE_FIELD =
+            "net/minecraft/util/InclusiveRange#INTLcom/mojang/serialization/Codec;";
+    private static final String RANGE_CODEC = "net/minecraft/util/InclusiveRange"
+            + "#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+
+    /** One result of InclusiveRange.codec and the DFU primitive codec it was made from. */
+    private record RangeCodec(Object codec, Object element, WeightScope scope) {}
+
     private static boolean weightedScope(Object object, long epoch) {
         if (object == null) return false;
         synchronized (MARKS) {
@@ -610,6 +618,7 @@ public final class Placeholders {
         if (call.equals(WEIGHT_ELEMENTS)) return makeWeightedElements(key, call, source);
         if (call.equals(WEIGHT_NONEMPTY)) return makeWeightedNonEmpty(key, call, source, epoch);
         if (call.equals(CLIMATE_CODEC)) return makeClimateList(key, call, source);
+        if (call.equals(RANGE_CODEC)) return makeRange(key, call, source, epoch);
         try {
             Class<?> builder = Driver.classFor(WEIGHT_BUILDER);
             Class<?> list = Driver.classFor(WEIGHTED);
@@ -754,6 +763,43 @@ public final class Placeholders {
         }
     }
 
+    /**
+     * InclusiveRange.codec(Codec) ends in Codec.comapFlatMap, a non-null Codec$2 whose name DFU
+     * makes from the element's alone. Only that name is known, and Codec.withAlternative(Codec)
+     * reads it. Every conversion stays unknown. Only the bridge calls this, for a primitive codec
+     * of the parent DFU, after counting the call.
+     */
+    private static Object makeRange(String key, String call, Object element, long epoch) {
+        try {
+            Object result = make(Class.forName("com.mojang.serialization.Codec", false,
+                    Placeholders.class.getClassLoader()), key, call, false);
+            if (result != null && DfuCodecs.rangeElement(element)) {
+                captures(result, new RangeCodec(result, element,
+                        new WeightScope(epoch, new WeakReference<>(Driver.loader))));
+            }
+            return result;
+        } catch (Exception | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    /** The exact name of InclusiveRange.INT or of one live result of InclusiveRange.codec, or null. */
+    private static String rangeText(Object self, Object data) {
+        if (!Bridge.isDispatchThread() || decaf.rt.sandbox.ModThreads.inTaskWindow()) return null;
+        try {
+            if (data instanceof RangeCodec r) {
+                return r.codec() == self && r.scope().active(Carriers.factsEpoch())
+                        ? DfuCodecs.rangeText(r.element()) : null;
+            }
+            return data == null && RANGE_FIELD.equals(callOf(self))
+                    && DfuCodecs.admittedCodecField(self, false) ? DfuCodecs.rangeText(null) : null;
+        } catch (Throwable unavailable) {
+            if (unavailable instanceof VirtualMachineError fatal) throw fatal;
+            // Unavailable parent implementation. Preserve the counted refusal.
+            return null;
+        }
+    }
+
     /** The one use of such a result: Codec.fieldOf(String), while the biome codec is live. */
     private static boolean climateListField(Object self, Object data, String site) {
         return data instanceof ClimateList c && c.codec() == self
@@ -887,7 +933,8 @@ public final class Placeholders {
             "net/minecraft/client/resources/model/sprite/Material#CODECLcom/mojang/serialization/Codec;";
 
     public static String codecText(Object self, Object data, String site) {
-        String name = !(data instanceof Mapping m) ? knownText(self)
+        String name = data instanceof RangeCodec ? rangeText(self, data)
+                : !(data instanceof Mapping m) ? knownText(self)
                 : Bridge.isDispatchThread() && !decaf.rt.sandbox.ModThreads.inTaskWindow()
                         && mapped(self, m) ? m.name() : null;
         if (name == null) throw used(self, site);
@@ -901,6 +948,7 @@ public final class Placeholders {
             try {
                 return switch (callOf(self)) {
                     case SET_FIELD -> DfuCodecs.structureSetText();
+                    case RANGE_FIELD -> rangeText(self, null);
                     case "net/minecraft/util/ExtraCodecs#VECTOR3FLcom/mojang/serialization/Codec;" ->
                         DfuCodecs.vectorText();
                     case "net/minecraft/nbt/CompoundTag#CODECLcom/mojang/serialization/Codec;" ->
@@ -945,7 +993,10 @@ public final class Placeholders {
     private static final String RGB_FIELD =
             "net/minecraft/util/ExtraCodecs#STRING_RGB_COLORLcom/mojang/serialization/Codec;";
 
-    public static void checkAlternative(Object self, String site) {
+    /** Codec$2 inherits this default, which reads both names through EitherCodec and keeps the
+     * codecs. A range codec whose name is unavailable refuses here, before the other is asked. */
+    public static void checkAlternative(Object self, Object data, String site) {
+        if (rangeText(self, data) != null) return;
         if (!RGB_FIELD.equals(callOf(self)) || !DfuCodecs.admittedCodecField(self, false))
             throw used(self, site);
     }
@@ -1911,8 +1962,9 @@ public final class Placeholders {
                         && descriptor.equals("(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;")) {
                     MethodTypeDesc signature = MethodTypeDesc.ofDescriptor(descriptor);
                     cb.withMethodBody(method.getName(), signature, ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC,
-                            code -> code.aload(0).ldc(site).invokestatic(SELF, "checkAlternative", MethodTypeDesc.of(
-                                    java.lang.constant.ConstantDescs.CD_void, CD_Object, CD_String))
+                            code -> code.aload(0).aload(0).getfield(carrier, MAPPING, CD_Object).ldc(site)
+                                    .invokestatic(SELF, "checkAlternative", MethodTypeDesc.of(
+                                            java.lang.constant.ConstantDescs.CD_void, CD_Object, CD_Object, CD_String))
                                     .aload(0).aload(1).invokespecial(declared, method.getName(), signature, true).areturn());
                     continue;
                 }

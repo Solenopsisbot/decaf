@@ -1312,7 +1312,8 @@ Two distinct properties govern cross-thread file-model operations:
 - **Honesty:** Every answer served by the VFS model must be **a legal JDK 25 execution outcome**.
   Because every `Boundary.model` (file) and `Boundary.io` call serializes on `STATE.lock()`, the
   VFS has a single total linear order; any read or write served in that order is a legal real-Java
-  interleaving (and `sandbox.md` rule 4 already counts any call on a path held open by a stream).
+  interleaving (and `sandbox.md` rule 4 already counts any call on a path held open by a stream;
+  its exception for text readers of a declared file covers the dispatch thread only).
 - **Determinism:** Even when an answer is legal for *one* interleaving, an unsynchronized write on
   one thread racing a read on another can return different legal answers across machines or runs.
 

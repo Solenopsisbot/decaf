@@ -523,9 +523,27 @@ marked unknown in the default model, so calls on them are counted. See
 4. **One stream, nothing else.** While any stream is open on a file (a reader or writer of
    any kind: `FileInputStream`, `newBufferedWriter`'s, `PrintWriter(File)`, `Scanner(File)`, a
    reader over a seeded resource, a stream whose constructor was counted), every other call
-   naming that file is counted: a read, a stat, a change, a second open. One exception
-   (fileio round 11, Packet Fixer's `Properties` loaded through a `Files.newInputStream` it
-   never closes, then saved): a **write-open** (`FileOutputStream`/`FileWriter` naming a file,
+   naming that file is counted: a read, a stat, a change, a second open. There are two
+   exceptions.
+
+   *Text readers of a declared file* (MidnightConfig opens its file again under a reader it
+   never closed). While only text readers (`FileReader`, `Files.newBufferedReader`) hold a
+   `--fabric-session-config` file, `Files.exists` and another such reader are answered
+   (`Runtime::io_only_text_readers_open_on`). JDK 25 gives each open its own descriptor,
+   position and decoder, and a reader changes nothing. Each reader keeps its own position,
+   and closing one leaves the others holding the file. A reader that is never closed holds
+   it for good, whether or not Java has collected it. The file must be known, and its bytes
+   must be those every one of the readers opened. The usual per-file rule for declared
+   session copies applies across a global epoch. A direct mark on the file or parent
+   invalidates the answer. Undeclared files, other operations (`Files.size`, `File.exists`,
+   `Files.readString`) and conflicts with byte streams, scanners or writers remain
+   counted. On HotSpot a call on the file off the
+   dispatch thread ends the exception until the readers open at that point are closed or
+   retired.
+
+   *Writes over readers* (fileio round 11, Packet Fixer's `Properties` loaded through a
+   `Files.newInputStream` it never closes, then saved): a **write-open**
+   (`FileOutputStream`/`FileWriter` naming a file,
    `Files.newOutputStream`, `newBufferedWriter`) over a file that only **readers** hold
    (read-only chains rooted at `FileInputStream`, `FileReader`, `BufferedReader` or `Scanner`,
    a reader left open by an earlier invocation included) goes ahead. On Linux a read
@@ -583,8 +601,10 @@ marked unknown in the default model, so calls on them are counted. See
    A stream still open when `persist_io_state` runs leaves its file unknown and is poisoned (a
    `?poisoned:<marker>` row): every later call on it is counted. A read-only chain left open
    (round 11) changed nothing in its file, so it leaves an `?open-reader:<path>` row instead:
-   the file stays known, every call naming it is still counted under rule 4, and a later
-   write-open retires the row as above. A stream's `io_paths` row outlives its invocation but
+   the file stays known, every call naming it is still counted under rule 4 (the exception
+   for text readers of a declared file holds here too, by a second row,
+   `?open-reader:text:<path>`), and a later write-open retires the rows as above.
+   A stream's `io_paths` row outlives its invocation but
    its closed state does not, so rule 4 sees an earlier invocation's stream only if it was left
    open (its `?poisoned:` row, round 11b): a writer opened and closed in an earlier invocation
    holds nothing. HotSpot's streams are Java
@@ -1221,7 +1241,7 @@ call before the interpreter sees it.
 
   | Call | Answered when |
   |---|---|
-  | `FileInputStream(String\|File)`, `FileReader(String\|File)`, `FileReader(…, UTF_8)` | the file is known, exists, is no directory, no other stream is open on it, and (`FileReader`) its bytes are UTF-8 |
+  | `FileInputStream(String\|File)`, `FileReader(String\|File)`, `FileReader(…, UTF_8)` | the file is known, exists, is no directory, no other stream is open on it (`FileReader`: but for text readers of a declared file, rule 4), and (`FileReader`) its bytes are UTF-8 |
   | `FileOutputStream(String\|File)`, `FileOutputStream(…, false)` | writes are on, the path is an existing file or a new one in a known directory, and no other stream is open on it |
   | `FileWriter(String\|File[, boolean])`, `FileWriter(…, UTF_8[, boolean])` | as `FileOutputStream`, and an append starts from a known file whose bytes are UTF-8 |
   | `Files.newBufferedReader(p[, UTF_8])` | a `BufferedReader` over the `FileReader` stand-in for `p` (a missing file answers the model's `NoSuchFileException`) |
@@ -1250,7 +1270,8 @@ call before the interpreter sees it.
   (`bridge::State::counted_streams`). The whole-file `Files`/`File` models run through the
   interpreter's gate in their own runtime; `Boundary.model` counts a whole-file call under a
   stream the session holds open before it gets there (rule 4), but for a whole-file write
-  over a file only readers hold, which goes ahead and retires them (round 11b).
+  over a file only readers hold, which goes ahead and retires them (round 11b), and
+  `Files.exists` on a declared file only text readers hold.
 - *Interpreter.* `Files.newOutputStream(p).write(int)` (`OutputStream#write(I)V`) writes the
   byte at the stream's position, as the bulk writes do.
 - **Sessions.** `FileStreams`' collected-marker queue is JVM-wide, and a JVM can host one

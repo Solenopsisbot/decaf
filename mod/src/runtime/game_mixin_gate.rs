@@ -252,6 +252,9 @@ pub struct SelectedMixin {
     /// It is the pinned `Biome` codec wrapper ([`LAZY_BIOME_CODEC_FILES`]). Only
     /// [`StdHost::game_biome_codec_kept`] reads it.
     lazy_biome_codec: bool,
+    /// It targets `Item` and its file, from the mods' own jars, is one of
+    /// `item_fuel::CONSTRUCTOR_READ`. Only [`StdHost::item_constructor_read`] reads it.
+    pub(crate) item_constructor_read: bool,
     /// Writes of CODEC in the handler refer only to fields declared by unrelated
     /// mod classes. Does not discharge a truncated walk or any other check.
     separate_biome_codecs: bool,
@@ -633,6 +636,9 @@ impl Selection {
                 late_client_injector: targets.contains(MINECRAFT_CLASS)
                     && lookup(mixin).is_some_and(|f| late_client_injector(mixin, f)),
                 lazy_biome_codec: targets.contains(BIOME_CLASS) && lazy_biome_codec(mixin, lookup),
+                item_constructor_read: targets.contains(crate::runtime::ITEM_CLASS)
+                    && lookup(mixin)
+                        .is_some_and(|file| crate::runtime::item_fuel::constructor_file_read(mixin, file)),
                 main_argument_unread: lookup(mixin)
                     .filter(|_| targets.contains(CLIENT_MAIN))
                     .map(argument_unread)
@@ -721,7 +727,7 @@ impl Selection {
         unproved
     }
 
-    /// Record whether the server's `Main` makes the first `Bootstrap.bootStrap` call. Unproved
+    /// Record whether the side's own `Main` makes the first `Bootstrap.bootStrap` call. Unproved
     /// until a scan of the pack says so.
     pub fn prove_bootstrap(&mut self, scan: &PackScan) -> Result<(), String> {
         let proof = scan.bootstrap_once();
@@ -2193,9 +2199,30 @@ fn block_class_fact() -> &'static FieldFact {
     })
 }
 
+/// The `Blocks` methods 26.3 has lambdas of (javap: all 436 are `lambda$<method>$<n>` of one of
+/// these; javac writes `static` for `<clinit>`).
+const BLOCKS_LAMBDA_METHODS: [&str; 7] = [
+    "litBlockEmission",
+    "logProperties",
+    "netherStemProperties",
+    "registerLegacyStair",
+    "registerStair",
+    "static",
+    "waterloggedMapColor",
+];
+
+/// Whether `name` may be one of `Blocks`' own lambdas, whatever its number.
+fn names_blocks_lambda(name: &str) -> bool {
+    name.strip_prefix("lambda$")
+        .and_then(|rest| rest.rsplit_once('$'))
+        .is_some_and(|(method, _)| BLOCKS_LAMBDA_METHODS.contains(&method))
+}
+
 /// Whether `m`, on `Blocks`, leaves the block `Blocks.<field>` holds of the class vanilla made it.
 /// A handler on a registration in `<clinit>` must name another block's id: each registration reads
 /// one, its own. An id constant that has not its field's name (`WHEAT_CROP`) names no one block.
+/// A merged method replaces a factory only under a name `Blocks` has: the lambda in Fabric
+/// registry sync's `BlocksMixin.initShapeCache` is a new method there.
 fn keeps_block_class(m: &SelectedMixin, field: &str) -> bool {
     let another = |t: &Target| t.name != field && crate::runtime::vanilla_blocks::is_field(&t.name);
     let id_class = |owner: &str| {
@@ -2238,7 +2265,7 @@ fn keeps_block_class(m: &SelectedMixin, field: &str) -> bool {
         }
         Role::Overwrite => !lambda(&member.name),
         Role::Merged => {
-            !lambda(&member.name)
+            !names_blocks_lambda(&member.name)
                 || m.unique
                     .contains(&(member.name.clone(), member.descriptor.clone()))
         }
@@ -2822,12 +2849,27 @@ impl StdHost {
             })
     }
 
-    /// Whether reaching the server's entrypoints proves that `Bootstrap.bootStrap` ran its body
+    /// Whether reaching the side's entrypoints proves that `Bootstrap.bootStrap` ran its body
     /// to the end once: nothing calls it before `Main`, no edit skips its body, and no edit of
     /// `Main` replaces the call.
-    pub(crate) fn server_bootstrap_completed(&self) -> bool {
+    ///
+    /// The server's `Main.main` calls it before Loader's hook. On the client that hook is in
+    /// `Minecraft.<init>`, whose only call in the 26.3 client is `client.main.Main.main` bci 1548.
+    /// No path of `main` gets there unless the call at bci 762 returned: what that call throws
+    /// goes to the handler at bci 1448, which returns. So the client has the proof from its first
+    /// `main` or `client` entrypoint on ([`Self::begin_client_entrypoints`]), and not before.
+    pub(crate) fn bootstrap_completed(&self) -> bool {
         const BOOTSTRAP: &str = "net/minecraft/server/Bootstrap";
         const FLAG: &str = "isBootstrapped";
+        let main = match crate::runtime::Host::mixin_side(self) {
+            crate::runtime::MixinSide::Server => "net/minecraft/server/Main",
+            crate::runtime::MixinSide::Client
+                if self.client.phase != crate::runtime::client_surface::ClientPhase::Unstated =>
+            {
+                CLIENT_MAIN
+            }
+            crate::runtime::MixinSide::Client => return false,
+        };
         let GameMixins::Selected(selection) = self.game_mixins() else {
             return false;
         };
@@ -2849,13 +2891,11 @@ impl StdHost {
                         })
                 })
             })
-            && self
-                .possible_mixins("net/minecraft/server/Main")
-                .is_some_and(|edits| {
-                    edits.iter().all(|m| {
-                        method_runs(m, "main", "([Ljava/lang/String;)V", Some("bootStrap"), true)
-                    })
+            && self.possible_mixins(main).is_some_and(|edits| {
+                edits.iter().all(|m| {
+                    method_runs(m, "main", "([Ljava/lang/String;)V", Some("bootStrap"), true)
                 })
+            })
     }
 
     /// Whether no selected game Mixin may change the value of `static final owner.field`
@@ -3352,6 +3392,33 @@ impl StdHost {
             && self.game_static_exact(CLIMATE_POINT_CLASS, "CODEC", "Lcom/mojang/serialization/Codec;")
     }
 
+    /// Whether no selected game Mixin has code in what `InclusiveRange.codec(Codec)` runs in 26.3
+    /// (javap) before it returns, so DFU's name for its result is the one those methods build.
+    /// `lambda$intervalCodec$3` declares the record form. The other lambdas run only when data is
+    /// converted, which stays refused. `Absent`: true; `Pending`: false.
+    pub fn inclusive_range_codec_exact(&self) -> bool {
+        const EXTRA: &str = "net/minecraft/util/ExtraCodecs";
+        [
+            (
+                "net/minecraft/util/InclusiveRange",
+                "codec",
+                "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+            ),
+            (
+                EXTRA,
+                "intervalCodec",
+                "(Lcom/mojang/serialization/Codec;Ljava/lang/String;Ljava/lang/String;Ljava/util/function/BiFunction;Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;",
+            ),
+            (
+                EXTRA,
+                "lambda$intervalCodec$3",
+                "(Lcom/mojang/serialization/Codec;Ljava/lang/String;Ljava/lang/String;Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/kinds/App;",
+            ),
+        ]
+        .into_iter()
+        .all(|(owner, name, descriptor)| self.game_method_unselected(owner, name, descriptor))
+    }
+
     /// Whether `BuiltInRegistries.acquireBootstrapRegistrationLookup(registry)` now returns a new
     /// `MappedRegistry$1` over `registry`, as in 26.3 (javap): the registry is one of vanilla's
     /// built-in ones, `validateWrite` passes because the freeze is still ahead
@@ -3411,6 +3478,91 @@ impl StdHost {
                 owner,
                 "lambda$static$0",
                 "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/kinds/App;",
+            )
+    }
+
+    /// Whether the selection says what this launch's Mixins do. The HotSpot embedder's bootstrap
+    /// pass runs with none installed yet (`Absent`) but with the hooks enforced, which its own
+    /// launch settles later: `Absent` proves nothing there.
+    fn game_mixins_told(&self) -> bool {
+        !(self.game_mixin_hooks_enforced && matches!(&*self.game_mixins, GameMixins::Absent))
+    }
+
+    /// Whether `SelectItemModelProperties.ID_MAPPER` is the `LateBoundIdMapper` its `<clinit>`
+    /// stores, and that class works as in 26.3 (javap). A handler in `bootstrap()`, Serene
+    /// Seasons' way to register its own type, changes neither. `Pending`: false.
+    pub(crate) fn select_property_mapper_exact(&self) -> bool {
+        const MAPPER: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper";
+        self.game_mixins_told()
+            && self.game_static_final_kept(
+                "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperties",
+                "ID_MAPPER",
+                "Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;",
+            )
+            && self.game_class_exact(MAPPER)
+            && self.game_method_unselected(
+                MAPPER,
+                "put",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;",
+            )
+    }
+
+    /// Whether no selected game Mixin has code in what `SelectItemModelProperty.Type.create`
+    /// runs in the game before it returns (javap of 26.3), or changes the record it makes. What
+    /// runs only on data (`validateCases`, the list lambdas) is not asked about. `Pending`: false.
+    pub(crate) fn select_property_type_exact(&self) -> bool {
+        const TYPE: &str =
+            "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type";
+        const CASE: &str = "net/minecraft/client/renderer/item/SelectItemModel$SwitchCase";
+        const EXTRA: &str = "net/minecraft/util/ExtraCodecs";
+        const OF_CODEC: &str = "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+        self.game_mixins_told()
+            && [
+                TYPE,
+                CASE,
+                // `xmap` reads an enum codec's text.
+                "net/minecraft/util/StringRepresentable$EnumCodec",
+                "net/minecraft/util/StringRepresentable$StringRepresentableCodec",
+            ]
+            .into_iter()
+            .all(|class| self.game_class_exact(class))
+            && [
+                (
+                    TYPE,
+                    "create",
+                    "(Lcom/mojang/serialization/MapCodec;Lcom/mojang/serialization/Codec;)Lnet/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type;",
+                ),
+                (
+                    TYPE,
+                    "lambda$create$0",
+                    "(Lcom/mojang/serialization/MapCodec;Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/kinds/App;",
+                ),
+                (
+                    TYPE,
+                    "createCasesFieldCodec",
+                    "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/MapCodec;",
+                ),
+                (TYPE, "equals", "(Ljava/lang/Object;)Z"),
+                (CASE, "codec", OF_CODEC),
+                (
+                    CASE,
+                    "lambda$codec$0",
+                    "(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/kinds/App;",
+                ),
+                (EXTRA, "compactListCodec", OF_CODEC),
+                (
+                    EXTRA,
+                    "compactListCodec",
+                    "(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                ),
+                (EXTRA, "nonEmptyList", OF_CODEC),
+            ]
+            .into_iter()
+            .all(|(owner, name, descriptor)| self.game_method_unselected(owner, name, descriptor))
+            && self.game_static_final_kept(
+                "net/minecraft/client/renderer/item/ItemModels",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
             )
     }
 
@@ -3579,6 +3731,20 @@ impl StdHost {
                 .as_ref()
                 .and_then(|classes| classes.mixins.get(mixin))
                 .is_some_and(|(found, _)| found == digest),
+            _ => false,
+        }
+    }
+
+    /// Whether `mixin` is selected for `Item` and its file in the mods' own jars, which real Fabric
+    /// weaves, is one of `item_fuel::CONSTRUCTOR_READ`. Unlike [`Self::launch_mixin_is`] this holds
+    /// while the parent class path has a Decaf shim of the same name, as it has for a Fabric API
+    /// Mixin: the summary and the hash are both of the original.
+    pub(crate) fn item_constructor_read(&self, mixin: &str) -> bool {
+        match &*self.game_mixins {
+            GameMixins::Selected(selection) => selection
+                .on(crate::runtime::ITEM_CLASS)
+                .iter()
+                .any(|m| m.item_constructor_read && m.summary.mixin == mixin),
             _ => false,
         }
     }
@@ -4436,6 +4602,7 @@ mod tests {
                 main_argument_unread: BTreeSet::new(),
                 late_client_injector: false,
                 lazy_biome_codec: false,
+                item_constructor_read: false,
                 separate_biome_codecs: false,
             };
             let mut host = StdHost::new();
@@ -4460,7 +4627,8 @@ mod tests {
     /// accepted rows are the shapes the pinned 198 pack selects. On the real 26.3 classes a
     /// replaced `Registry.register` result, a merged `equals` and a skipped bootstrap body each
     /// make `Set.of(TADPOLE, FROG)` or the field read throw. The other refused shapes remove a
-    /// step of the proof. A shared `build` result alone made the bootstrap itself fail.
+    /// step of the proof. A shared `build` result alone made the bootstrap itself fail. Each side
+    /// gives the same answer, with its own `Main`, once its entrypoints run.
     #[test]
     fn entity_constants_follow_the_value_and_the_bootstrap_not_the_mod() {
         use crate::runtime::mixin_handlers::Effects;
@@ -4471,12 +4639,13 @@ mod tests {
         const MAIN: &str = "net/minecraft/server/Main";
         let invoke = |target: &str| Point::Invoke(Some(target.to_owned()));
         let injector = |kind: &str| Role::Injector(kind.to_owned());
-        let ready = |target: &str,
-                     role: Role,
-                     method: &str,
-                     point: Point,
-                     cancellable: bool,
-                     effects: Effects| {
+        let ready_on = |client: bool,
+                        target: &str,
+                        role: Role,
+                        method: &str,
+                        point: Point,
+                        cancellable: bool,
+                        effects: Effects| {
             let accessor = role == Role::Accessor;
             let named = matches!(role, Role::Merged | Role::Overwrite);
             let summary = MixinSummary {
@@ -4515,6 +4684,7 @@ mod tests {
                 main_argument_unread: BTreeSet::new(),
                 late_client_injector: false,
                 lazy_biome_codec: false,
+                item_constructor_read: false,
                 separate_biome_codecs: false,
             };
             let selection = Selection {
@@ -4522,13 +4692,36 @@ mod tests {
                 bootstrap_once: true,
                 ..Selection::default()
             };
-            // `StdHost` defaults to the client, whose fields stay counted whatever is edited.
-            let mut host = StdHost::new().with_environment_type("SERVER");
+            let side = if client { "CLIENT" } else { "SERVER" };
+            let mut host = StdHost::new().with_environment_type(side);
             // Not certain on purpose: the rule holds whether or not the Mixin was applied.
             let row = format!("demo/M\t0\t{target}");
             host.set_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(&[row]).unwrap());
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            if client {
+                // Before the client's first entrypoint its bootstrap may not have run.
+                assert!(!host.entity_constants_ready(), "{target}");
+                host.begin_client_entrypoints();
+            }
             host.entity_constants_ready()
+        };
+        let ready = |target: &str,
+                     role: Role,
+                     method: &str,
+                     point: Point,
+                     cancellable: bool,
+                     effects: Effects| {
+            let [server, client] = [false, true].map(|client| {
+                let target = if client && target == MAIN {
+                    CLIENT_MAIN
+                } else {
+                    target
+                };
+                let (role, point, effects) = (role.clone(), point.clone(), effects.clone());
+                ready_on(client, target, role, method, point, cancellable, effects)
+            });
+            assert_eq!(server, client, "{target} {role:?} {method}");
+            server
         };
         let fetch = "Lnet/minecraft/util/Util;fetchChoiceType(Lcom/mojang/datafixers/DSL$TypeReference;Ljava/lang/String;)Lcom/mojang/datafixers/types/Type;";
         let freeze = "Lnet/minecraft/core/registries/BuiltInRegistries;bootStrap()V";
@@ -4641,6 +4834,22 @@ mod tests {
             false,
             writes
         ));
+
+        // Each side reads its own `Main`. The other one never runs.
+        for (client, target, holds) in [
+            (true, CLIENT_MAIN, false),
+            (true, MAIN, true),
+            (false, MAIN, false),
+            (false, CLIENT_MAIN, true),
+        ] {
+            let (redirect, call) = (injector("Redirect"), invoke(&start));
+            let none = Effects::default();
+            assert_eq!(
+                ready_on(client, target, redirect, "main", call, false, none),
+                holds,
+                "client {client}: {target}"
+            );
+        }
     }
 
     #[test]
@@ -6278,6 +6487,12 @@ mod tests {
         };
         let Some(classes) = classes(&[
             listener("TAIL"),
+            // Fabric registry sync's `BlocksMixin`: javac puts the listener's body in
+            // `lambda$initShapeCache$0`, a merged method without `@Unique`.
+            on(
+                "ShapeCache",
+                "@Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void initShapeCache(CallbackInfo ci) { Runnable added = () -> demo.Absent.call(); added.run(); }",
+            ),
             argument(
                 "AnyFactory",
                 &format!("value = \"INVOKE\", target = \"{REGISTER}\""),
@@ -6292,11 +6507,28 @@ mod tests {
             ),
             expression("LitterFactory", "LEAF_LITTER", "register(BLOCK, ?, ?)"),
             expression("StoneFactory", "STONE", "register(BLOCK, ?, ?)"),
+            expression("Dripleaf", "BIG_DRIPLEAF", "register(BLOCK, ?, ?)"),
             expression("CropFactory", "WHEAT_CROP", "register(BLOCK, ?, ?)"),
             expression("EveryFactory", "STONE", "register(?, ?, ?)"),
             on(
                 "Lambda",
                 "@Overwrite private static Object lambda$static$44(Object made) { return made; }",
+            ),
+            on(
+                "MergedLambda",
+                "private static Object lambda$static$44(Object made) { return made; }",
+            ),
+            on(
+                "StairLambda",
+                "private static Object lambda$registerStair$0(Object made) { return made; }",
+            ),
+            on(
+                "UniqueLambda",
+                "@Unique private static Object lambda$static$44(Object made) { return made; }",
+            ),
+            on(
+                "LambdaHook",
+                "@Inject(method = \"lambda$other$0\", at = @At(\"HEAD\")) private static void hook(CallbackInfo ci) {}",
             ),
             on(
                 "Register",
@@ -6316,9 +6548,15 @@ mod tests {
             (Some("demo/CropFactory"), false),
             (Some("demo/EveryFactory"), false),
             (Some("demo/Lambda"), false),
+            // A merged method is judged by whether `Blocks` has its name. An injector is not:
+            // any lambda it names counts.
+            (Some("demo/ShapeCache"), true),
+            (Some("demo/UniqueLambda"), true),
+            (Some("demo/MergedLambda"), false),
+            (Some("demo/StairLambda"), false),
+            (Some("demo/LambdaHook"), false),
             (Some("demo/Register"), false),
         ] {
-            // The first two are what the 198 pack selects on `Blocks`.
             let mixins: Vec<_> = ["demo/CopperSound", "demo/ListenerTAIL"]
                 .into_iter()
                 .chain(extra)
@@ -6334,6 +6572,27 @@ mod tests {
             ] {
                 assert!(!host.game_block_class_exact(id), "{extra:?} {id}");
             }
+        }
+        // The shapes of the three Mixins the 198 pack selects on `Blocks`: Debugify, Fabric
+        // registry sync and Sodium. Two of them name a block each.
+        let lambda = classes["demo/ShapeCache"]
+            .methods
+            .iter()
+            .any(|m| m.name.as_str() == "lambda$initShapeCache$0");
+        assert!(lambda, "javac named the listener's lambda otherwise");
+        let pack = host(
+            &classes,
+            &["demo/CopperSound", "demo/ShapeCache", "demo/Dripleaf"].map(|name| (name, BLOCKS)),
+        );
+        for (id, exact) in [
+            ("minecraft:stone", true),
+            ("minecraft:deepslate", true),
+            ("minecraft:netherrack", true),
+            (LITTER, true),
+            ("minecraft:raw_copper_block", false),
+            ("minecraft:big_dripleaf", false),
+        ] {
+            assert_eq!(pack.game_block_class_exact(id), exact, "{id}");
         }
         let mut host = StdHost::new();
         assert!(host.game_block_class_exact(LITTER));
@@ -7118,6 +7377,58 @@ mod tests {
         assert!(!pending.climate_list_codec_exact());
     }
 
+    /// `InclusiveRange.codec` keeps its name only while no handler sits in what it runs, and `INT`
+    /// also needs its own `<clinit>` unchanged.
+    #[test]
+    fn inclusive_range_codecs_follow_the_mixins_in_their_factory() {
+        const RANGE: &str = "net/minecraft/util/InclusiveRange";
+        const EXTRA: &str = "net/minecraft/util/ExtraCodecs";
+        const DESC: &str = "Lcom/mojang/serialization/Codec;";
+        let hook = |name: &str, target: &str, method: &str| {
+            let kind = if name == "Inside" { "" } else { "static " };
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private {kind}void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            hook("Factory", RANGE, "codec"),
+            hook("Stored", RANGE, "<clinit>"),
+            hook("Inside", RANGE, "isValueInRange"),
+            hook("Interval", EXTRA, "intervalCodec"),
+            hook("Fields", EXTRA, "lambda$intervalCodec$3"),
+            hook("Every", EXTRA, "*"),
+            hook("Decoded", EXTRA, "lambda$intervalCodec$4"),
+            hook("Vector", EXTRA, "lambda$static$0"),
+        ]) else {
+            return;
+        };
+        for (name, target, factory, field) in [
+            ("Factory", RANGE, false, None),
+            ("Stored", RANGE, true, Some(false)),
+            ("Inside", RANGE, true, None),
+            ("Interval", EXTRA, false, Some(true)),
+            ("Fields", EXTRA, false, Some(true)),
+            ("Every", EXTRA, false, Some(true)),
+            ("Decoded", EXTRA, true, Some(true)),
+            ("Vector", EXTRA, true, Some(true)),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.inclusive_range_codec_exact(), factory, "{name}");
+            if let Some(field) = field {
+                assert_eq!(host.game_static_exact(RANGE, "INT", DESC), field, "{name}");
+            }
+        }
+        assert!(StdHost::new().inclusive_range_codec_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.inclusive_range_codec_exact());
+        assert!(!pending.game_static_exact(RANGE, "INT", DESC));
+    }
+
     /// ModernFix's `method = "*"` redirect passes on `Climate.ParameterPoint` by its bytes alone.
     /// The same handler in other bytes, whatever the name, leaves the ordinary placeholder.
     #[test]
@@ -7276,6 +7587,90 @@ mod tests {
             assert!(StdHost::new().model_map_codec_exact(owner), "{owner}");
             assert!(!pending.model_map_codec_exact(owner), "{owner}");
         }
+    }
+
+    /// Serene Seasons' `bootstrap` handler leaves the select property mapper and `Type.create`
+    /// answered; code in the initializer, the map's class or the factory does not.
+    #[test]
+    fn select_properties_follow_the_mixins_that_edit_them() {
+        const SELECT: &str =
+            "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperties";
+        const TYPE: &str =
+            "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type";
+        const MAPPER: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper";
+        const CASE: &str = "net/minecraft/client/renderer/item/SelectItemModel$SwitchCase";
+        const EXTRA: &str = "net/minecraft/util/ExtraCodecs";
+        const MODELS: &str = "net/minecraft/client/renderer/item/ItemModels";
+        // Name, target, static handler, method, mapper exact, type exact.
+        let rows = [
+            ("Season", SELECT, "static", "bootstrap", true, true),
+            ("SelectInit", SELECT, "static", "<clinit>", false, true),
+            ("MapPut", MAPPER, "", "put", false, true),
+            ("TypeCreate", TYPE, "static", "create", true, false),
+            ("TypeKeys", TYPE, "static", "lambda$create$0", true, false),
+            ("CaseCodec", CASE, "static", "codec", true, false),
+            (
+                "ListCodec",
+                EXTRA,
+                "static",
+                "compactListCodec",
+                true,
+                false,
+            ),
+            (
+                "OtherCodec",
+                EXTRA,
+                "static",
+                "catchDecoderException",
+                true,
+                true,
+            ),
+            ("ModelInit", MODELS, "static", "<clinit>", true, false),
+            ("ModelBoot", MODELS, "static", "bootstrap", true, true),
+        ];
+        let mut sources: Vec<_> = rows
+            .iter()
+            .map(|(name, target, kind, method, ..)| {
+                mixin(
+                    name,
+                    &target.replace('/', "."),
+                    &format!(
+                        "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                    ),
+                )
+            })
+            .collect();
+        sources.push((
+            "net/minecraft/util/ExtraCodecs.java".into(),
+            "package net.minecraft.util; public class ExtraCodecs { public static class LateBoundIdMapper {} }".into(),
+        ));
+        sources.push(mixin(
+            "SelectSet",
+            &SELECT.replace('/', "."),
+            "public interface SelectSet { @Mutable @Accessor(\"ID_MAPPER\") static void demo$set(net.minecraft.util.ExtraCodecs.LateBoundIdMapper mapper) { throw new AssertionError(); } }",
+        ));
+        let Some(classes) = classes(&sources) else {
+            return;
+        };
+        let rows = rows
+            .iter()
+            .map(|&(name, target, _, _, mapper, made)| (name, target, mapper, made))
+            .chain([("SelectSet", SELECT, false, true)]);
+        for (name, target, mapper, made) in rows {
+            let mut host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.select_property_mapper_exact(), mapper, "{name}");
+            assert_eq!(host.select_property_type_exact(), made, "{name}");
+            // An installed selection is what the enforced hooks wait for.
+            host.enforce_game_mixin_hooks();
+            assert_eq!(host.select_property_mapper_exact(), mapper, "{name}");
+        }
+        let mut host = StdHost::new();
+        assert!(host.select_property_mapper_exact() && host.select_property_type_exact());
+        host.enforce_game_mixin_hooks();
+        assert!(!host.select_property_mapper_exact() && !host.select_property_type_exact());
+        let mut host = StdHost::new();
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.select_property_mapper_exact() && !host.select_property_type_exact());
     }
 
     /// Block `Properties` factories (`of`, `ofLegacyCopy`, `ofFullCopy`) run `<init>`, and
@@ -8178,6 +8573,7 @@ mod tests {
                 assert_eq!(before.main_argument_unread, after.main_argument_unread);
                 assert_eq!(before.late_client_injector, after.late_client_injector);
                 assert_eq!(before.lazy_biome_codec, after.lazy_biome_codec);
+                assert_eq!(before.item_constructor_read, after.item_constructor_read);
                 assert_eq!(before.separate_biome_codecs, after.separate_biome_codecs);
                 assert_eq!(before.summary.members.len(), after.summary.members.len());
                 for (a, b) in before.summary.members.iter().zip(&after.summary.members) {
@@ -8314,6 +8710,10 @@ mod tests {
         let mut v27 = valid.clone();
         v27[..8].copy_from_slice(b"DCGM0027");
         assert!(Selection::from_bytes(&v27).is_none());
+        // v28 did not record the `Item` constructor Mixins known by their own files.
+        let mut v28 = valid.clone();
+        v28[..8].copy_from_slice(b"DCGM0028");
+        assert!(Selection::from_bytes(&v28).is_none());
         // Bad magic, truncated prefixes, and trailing garbage all return None cleanly.
         let mut bad_magic = valid.clone();
         bad_magic[0] ^= 0xff;
@@ -8344,7 +8744,7 @@ mod codec {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const MAGIC: &[u8; 8] = b"DCGM0028";
+    const MAGIC: &[u8; 8] = b"DCGM0029";
 
     struct Encoder {
         intern: HashMap<String, u32>,
@@ -8553,6 +8953,7 @@ mod codec {
             self.pairs(&m.main_argument_unread);
             self.bool(m.late_client_injector);
             self.bool(m.lazy_biome_codec);
+            self.bool(m.item_constructor_read);
             self.bool(m.separate_biome_codecs);
             let s = &*m.summary;
             self.string(&s.mixin);
@@ -9002,6 +9403,7 @@ mod codec {
             let main_argument_unread = self.pairs()?;
             let late_client_injector = self.bool()?;
             let lazy_biome_codec = self.bool()?;
+            let item_constructor_read = self.bool()?;
             let separate_biome_codecs = self.bool()?;
             let mixin = self.string()?;
             let targets_len = self.len()?;
@@ -9127,6 +9529,7 @@ mod codec {
                 main_argument_unread,
                 late_client_injector,
                 lazy_biome_codec,
+                item_constructor_read,
                 separate_biome_codecs,
                 summary: Arc::new(MixinSummary {
                     mixin,

@@ -18345,6 +18345,149 @@ fn worldgen_codec_constants_admit_only_their_declarations() {
     });
 }
 
+/// Lithostitched's `LithostitchedCodecs.<clinit>`: `Codec.withAlternative` over `InclusiveRange.INT`
+/// and two results of `InclusiveRange.codec`. DFU reads each name at once. The expected text is
+/// DFU's own for the graph `ExtraCodecs.intervalCodec` builds, with that method's `Pair::of`
+/// identity put in. The read and each call count, and no data is ever converted.
+#[test]
+fn inclusive_range_codecs_reach_only_their_name_and_an_alternative() {
+    const INT: &str = "net.minecraft.util.InclusiveRange.INT";
+    let field = "net/minecraft/util/InclusiveRange#INT";
+    let call = "net/minecraft/util/InclusiveRange#codec(Lcom/mojang/serialization/Codec;)";
+    let made = |element: &str| format!("net.minecraft.util.InclusiveRange.codec({element})");
+    registration_probe("inclusive-range", |launch, facts| {
+        let result = launch(
+            "range_alternatives",
+            &format!(
+                r#"
+            java.util.function.Function unused = value -> {{ throw new AssertionError("eager mapping"); }};
+            java.util.function.BiFunction pair = (a, b) -> {{ throw new AssertionError("eager pair"); }};
+            java.util.function.Function<Codec, Codec> vanilla = leaf -> {{
+                Codec list = Codec.list(leaf).comapFlatMap(unused, unused);
+                Codec record = RecordCodecBuilder.create(i -> i.group(
+                        leaf.fieldOf("min_inclusive").forGetter(unused),
+                        leaf.fieldOf("max_inclusive").forGetter(unused)).apply(i, pair)).comapFlatMap(unused, unused);
+                return Codec.either(leaf, Codec.withAlternative(list, record)).comapFlatMap(unused, unused);
+            }};
+            Codec open = RecordCodecBuilder.create(i -> i.group(
+                    ((Codec) Codec.INT).fieldOf("min_inclusive").orElse(1).forGetter(unused),
+                    ((Codec) Codec.INT).fieldOf("max_inclusive").orElse(2).forGetter(unused)).apply(i, pair));
+            Codec[] ranges = {{ {INT}, {}, {} }};
+            Codec[] leaves = {{ Codec.INT, Codec.DOUBLE, Codec.FLOAT }};
+            var pattern = java.util.regex.Pattern.compile(
+                    "net\\.minecraft\\.util\\.ExtraCodecs\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+");
+            var first = pattern.matcher(ranges[0].toString());
+            if (!first.find()) throw new AssertionError("no pair function in " + ranges[0]);
+            for (int n = 0; n < 3; n++) {{
+                String seen = Codec.withAlternative(ranges[n], open).toString();
+                String expected = Codec.withAlternative(vanilla.apply(leaves[n]), open).toString();
+                // One call site: the same function in all three.
+                String own = ranges[n].toString();
+                if (!own.equals(vanilla.apply(leaves[n]).toString().replace(pair.toString(), first.group())))
+                    throw new AssertionError(own);
+                if (!seen.equals(expected.replace(vanilla.apply(leaves[n]).toString(), own)))
+                    throw new AssertionError(seen + " is not " + expected);
+                if (!Codec.withAlternative(ranges[n], open).fieldOf("r").keys(JavaOps.INSTANCE)
+                        .distinct().toList().equals(List.of("r"))) throw new AssertionError("field");
+            }}
+        "#,
+                made("Codec.DOUBLE"),
+                made("Codec.FLOAT"),
+            ),
+            facts,
+        );
+        assert_registration(
+            "range_alternatives",
+            &result,
+            None,
+            &[(field, 1), (call, 2)],
+        );
+
+        let dir = surface().dir.join("inclusive-range");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let own = r#"new Codec<Integer>() {
+            public <T> com.mojang.serialization.DataResult<T> encode(Integer value,
+                    com.mojang.serialization.DynamicOps<T> ops, T prefix) { throw new AssertionError(); }
+            public <T> com.mojang.serialization.DataResult<com.mojang.datafixers.util.Pair<Integer, T>> decode(
+                    com.mojang.serialization.DynamicOps<T> ops, T input) { throw new AssertionError(); }
+        }"#;
+        let alternative = "Codec.withAlternative(range, (Codec) Codec.STRING);";
+        for (origin, source, member) in [
+            ("field", INT.to_string(), field),
+            ("call", made("Codec.DOUBLE"), call),
+        ] {
+            for (name, code, surface) in [
+                (
+                    "decode",
+                    "Codec.withAlternative(range, (Codec) Codec.STRING).parse(JavaOps.INSTANCE, 1);",
+                    facts,
+                ),
+                (
+                    "encode",
+                    "Codec.withAlternative(range, (Codec) Codec.STRING).encodeStart(JavaOps.INSTANCE, 1);",
+                    facts,
+                ),
+                ("parse", "range.parse(JavaOps.INSTANCE, 1);", facts),
+                ("map", "range.xmap(x -> x, x -> x);", facts),
+                (
+                    "function",
+                    "range.withAlternative(Codec.STRING, x -> x);",
+                    facts,
+                ),
+                ("unpinned", alternative, changed.as_path()),
+            ] {
+                let id = format!("range_{origin}_{name}");
+                let report = launch(
+                    &id,
+                    &format!("Codec<Object> range = (Codec<Object>) (Codec) {source}; {code}"),
+                    surface,
+                );
+                assert_registration(&id, &report, Some(member), &[(member, 1)]);
+            }
+        }
+        // Any other element leaves the ordinary placeholder, also beside an admitted one.
+        for (id, before, element, count) in [
+            ("range_long", "", "Codec.LONG", 1),
+            ("range_mapped", "", "Codec.INT.xmap(x -> x, x -> x)", 1),
+            ("range_own", "", own, 1),
+            (
+                "range_shared_key",
+                "Codec.withAlternative((Codec) net.minecraft.util.InclusiveRange.codec(Codec.FLOAT), Codec.STRING);",
+                "Codec.LONG",
+                2,
+            ),
+        ] {
+            let report = launch(
+                id,
+                &format!(
+                    "{before} Codec<Object> range = (Codec<Object>) (Codec) {}; {alternative}",
+                    made(element)
+                ),
+                facts,
+            );
+            assert_registration(id, &report, Some(call), &[(call, count)]);
+        }
+        // The other operand's name is still DFU's to read.
+        let report = launch(
+            "range_unknown_second",
+            &format!(
+                "Codec.withAlternative((Codec) {INT}, (Codec) net.minecraft.world.level.biome.Biome.CODEC);"
+            ),
+            facts,
+        );
+        assert_registration(
+            "range_unknown_second",
+            &report,
+            Some("biome/Biome#CODEC"),
+            &[(field, 1), ("biome/Biome#CODEC", 1)],
+        );
+    });
+}
+
 /// Lithostitched's `AddPoints` and `DispatchAlternateLayout`: `Climate.ParameterList.codec` over
 /// `Biome.CODEC.fieldOf("biome")` as a required record field. The read and the call both count,
 /// and only `fieldOf` accepts the result.

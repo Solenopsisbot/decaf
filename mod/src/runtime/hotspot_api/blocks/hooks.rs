@@ -1214,15 +1214,7 @@ impl HostContext<'_, '_> {
         bases: &[String],
     ) -> Result<BlockHooks, NativeError> {
         let chain = self.judged_chain(ctor, bases);
-        let hooks = if let Some(known) = self.known_block_hooks(&chain) {
-            known
-        } else {
-            let (hooks, settled) = self.judge_block_hooks(&chain);
-            if settled {
-                self.keep_block_hooks(chain, &hooks);
-            }
-            hooks
-        };
+        let hooks = self.settled_block_hooks(chain);
         // Every constructor counts, whether or not its verdict was known.
         if hooks.graph {
             self.record_unknown_host_call(ctor)?;
@@ -1236,6 +1228,45 @@ impl HostContext<'_, '_> {
             }
         }
         Ok(hooks)
+    }
+
+    /// The kept verdict for `chain`, or the one proved now. Counts nothing.
+    fn settled_block_hooks(&mut self, chain: Chain) -> BlockHooks {
+        if let Some(known) = self.known_block_hooks(&chain) {
+            return known;
+        }
+        let (hooks, settled) = self.judge_block_hooks(&chain);
+        if settled {
+            self.keep_block_hooks(chain, &hooks);
+        }
+        hooks
+    }
+
+    /// The verdict for the game's own block of `class`, a direct `Block` subclass made by
+    /// its `(Properties)` constructor. No constructor runs here, so nothing is counted. A
+    /// jar's replacement of any class the states come from is a changed graph.
+    pub(super) fn vanilla_block_hooks(&mut self, class: &str) -> BlockHooks {
+        let bases = [class, BLOCK_CLASS, BEHAVIOUR].map(str::to_owned);
+        let linked = &self.runtime.host.linked_classes;
+        if bases
+            .iter()
+            .map(String::as_str)
+            .chain(GRAPH_CLASSES)
+            .chain(PROPERTY_CLASSES)
+            .any(|class| linked.contains_key(class))
+        {
+            return BlockHooks {
+                graph: true,
+                ..Default::default()
+            };
+        }
+        let ctor = MethodRef {
+            owner: class.into(),
+            name: "<init>".into(),
+            descriptor: PROPS_CTOR.into(),
+        };
+        let chain = self.judged_chain(&ctor, &bases);
+        self.settled_block_hooks(chain)
     }
 
     /// All a verdict takes from one constructor.
@@ -1360,6 +1391,14 @@ mod tests {
         (
             "net/minecraft/world/level/block/LanternBlock.java",
             "package net.minecraft.world.level.block; public class LanternBlock extends Block { public static final Object HANGING = null; public boolean canSurvive() { return false; } }",
+        ),
+        (
+            "net/minecraft/world/level/block/PipeBlock.java",
+            "package net.minecraft.world.level.block; public abstract class PipeBlock extends Block {}",
+        ),
+        (
+            "net/minecraft/world/level/block/VineBlock.java",
+            "package net.minecraft.world.level.block; public class VineBlock extends Block { public boolean canSurvive() { return false; } }",
         ),
         (
             "net/minecraft/world/level/block/TurtleEggBlock.java",
@@ -6259,5 +6298,113 @@ mod tests {
         assert_eq!(ask(&mut session), (true, 0));
         session.follow_launch_mixin_decisions(LaunchMixinDecisions::default());
         assert_eq!(ask(&mut session).1, 1);
+    }
+
+    /// What `Blocks.VINE.defaultBlockState().setValue(BlockStateProperties.WEST, true)` answers,
+    /// and that asking counted nothing.
+    fn vine_west(session: &mut HostSession) -> Option<Value> {
+        let mut ctx = session.enter();
+        let before = ctx.host().unknown_host_call_count();
+        let answer = ctx.vanilla_state_set(
+            &MethodRef {
+                owner: STATE.into(),
+                name: "setValue".into(),
+                descriptor: SET.into(),
+            },
+            &crate::runtime::game_object::server_value("game/default-block-state/minecraft:vine".into()),
+            &[
+                Value::Host(HostRef::new(HostKind::BlockStateProperty, "WEST")),
+                Value::Boxed(crate::runtime::Boxed::Boolean(true)),
+            ],
+        );
+        assert_eq!(ctx.host().unknown_host_call_count(), before);
+        answer
+    }
+
+    /// A Mixin that may change the vine's states, its default, or where its properties come
+    /// from leaves `setValue` to the counted path. One that changes none of them does not.
+    #[test]
+    fn a_vanilla_state_change_needs_unhooked_states() {
+        let inject = |method: &str, body: &str| {
+            format!(
+                "@Inject(method = \"{method}\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) {{ {body} }}"
+            )
+        };
+        let on_register = |body: &str| {
+            format!(
+                "@Inject(method = \"registerDefaultState\", at = @At(\"RETURN\"))\n\
+                 private void h(BlockState state, CallbackInfo ci) throws Exception {{ {body} }}"
+            )
+        };
+        let clinit = "@Inject(method = \"<clinit>\", at = @At(\"TAIL\"))\n\
+             private static void h(CallbackInfo ci) { }";
+        for (target, body, answered) in [
+            (
+                "net.minecraft.world.level.block.VineBlock",
+                inject("canSurvive", ""),
+                true,
+            ),
+            ("Block", inject("playerDestroy", ""), true),
+            // Snow! Real Magic!'s shape: it returns at once without "layers".
+            (
+                "Block",
+                on_register("if (state.hasProperty(Layers.LAYERS)) { Counter.bump(); }"),
+                true,
+            ),
+            (
+                "Block",
+                on_register("if (state.hasProperty(Layers.LAYERS)) { Helper.poke(this); }"),
+                true,
+            ),
+            ("Block", on_register("Counter.bump();"), false),
+            ("Block", inject("createBlockStateDefinition", ""), false),
+            (
+                "net.minecraft.world.level.block.VineBlock",
+                inject("createBlockStateDefinition", ""),
+                false,
+            ),
+            (
+                "net.minecraft.world.level.block.VineBlock",
+                inject("<init>", ""),
+                false,
+            ),
+            (
+                "net.minecraft.world.level.block.VineBlock",
+                clinit.to_owned(),
+                false,
+            ),
+            (
+                "net.minecraft.world.level.block.PipeBlock",
+                clinit.to_owned(),
+                false,
+            ),
+            (
+                "net.minecraft.world.level.block.state.properties.BlockStateProperties",
+                clinit.to_owned(),
+                false,
+            ),
+            ("StateHolder", inject("setValue", ""), false),
+            ("BlockState", inject("setValue", ""), false),
+        ] {
+            let Some(mut session) = probe_session(target, &body) else {
+                return;
+            };
+            let expected = answered.then(|| {
+                crate::runtime::game_object::server_value(
+                    "game/block-state/minecraft:vine\
+                     [east=false,north=false,south=false,up=false,west=true]"
+                        .into(),
+                )
+            });
+            // The second answer is the memo's.
+            for _ in 0..2 {
+                assert_eq!(vine_west(&mut session), expected, "{target}: {body}");
+            }
+            session
+                .host_mut()
+                .install_game_mixins(crate::runtime::GameMixins::Pending);
+            assert_eq!(vine_west(&mut session), None, "{target}: {body}");
+        }
     }
 }

@@ -186,7 +186,7 @@ fn cut(class: &[u8]) -> Vec<u8> {
 }
 
 /// `class` with one more constant, which nothing names: the same code, other bytes.
-fn with_a_spare_constant(class: &[u8]) -> Vec<u8> {
+pub(super) fn with_a_spare_constant(class: &[u8]) -> Vec<u8> {
     let (_, end) = pool(class);
     let count = u16::try_from(u2(class, 8) + 1).unwrap();
     [
@@ -199,7 +199,7 @@ fn with_a_spare_constant(class: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(super) fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 

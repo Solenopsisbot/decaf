@@ -1893,25 +1893,32 @@ impl State {
     }
 
     /// The proof that the launch's Mixins add constants to `MobCategory` and change nothing else
-    /// its initializer does: the one both factories need, checked the same way. `None` when no
-    /// Mixin adds one, or when any check fails.
-    pub(crate) fn category_extension(&mut self, env: &mut JNIEnv) -> Option<CategoryCapacityEdit> {
-        // Eight constants, in the order the overlay keeps, are the pinned surface's.
-        if !self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts) {
-            return None;
-        }
-        let checked = self.ensure_models_bound().and_then(|()| {
-            if !block_entities::owner_known(env, MOB_CATEGORY)
-                || !self.mixin_targeted(env, &[MOB_CATEGORY])?
-            {
-                return Ok(None);
+    /// its initializer does: the one both factories need, checked the same way. `Ok(None)` when no
+    /// Mixin is on the enum, or the proven ones add no constant. `Err` is the first check that
+    /// fails and the class it is about, as for a factory.
+    pub(crate) fn category_extension(
+        &mut self,
+        env: &mut JNIEnv,
+    ) -> Result<Option<CategoryCapacityEdit>, (&'static str, String)> {
+        let mut check = || -> Result<Result<Option<CategoryCapacityEdit>, _>, Fail> {
+            if !self.mixin_targeted(env, &[MOB_CATEGORY])? {
+                return Ok(Ok(None));
+            }
+            // Eight constants, in the order the overlay keeps, are the pinned surface's.
+            if !self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts) {
+                return Ok(Err(("surface_unpinned", MOB_CATEGORY.to_owned())));
+            }
+            self.ensure_models_bound()?;
+            if !block_entities::owner_known(env, MOB_CATEGORY) {
+                return Ok(Err(("owner_unknown", MOB_CATEGORY.to_owned())));
             }
             let edit = self.live_category_edit(env, &category_factory(), &mut Vec::new())?;
-            Ok(edit.ok().filter(|edit| edit.enum_extension().is_some()))
-        });
+            Ok(edit.map(|edit| edit.enum_extension().is_some().then_some(edit)))
+        };
+        let checked = check();
         checked.unwrap_or_else(|_| {
             block_entities::clear_pending_exception(env);
-            None
+            Err(("query_failed", MOB_CATEGORY.to_owned()))
         })
     }
 

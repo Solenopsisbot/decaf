@@ -2667,7 +2667,8 @@ public final class ModList {
     );
 }
 
-/// `SelectItemModelProperties`' mapper is unavailable: run the handler through argument
+/// The bootstrap pass runs before the launch's Mixin selection is known, so
+/// `SelectItemModelProperties`' mapper is unavailable in it: run the handler through argument
 /// evaluation, and count only a rejected terminal put with discarded result.
 /// `SpecialModelRenderers`' mapper is modelled: the same handler registers, and nothing counts.
 #[test]
@@ -2868,7 +2869,7 @@ public class Client {
         mapper.put(id("alias_one"), codec);
         mapper.put(id("alias_two"), codec);
     }
-    public static void unmodelled() {
+    public static void foreign() {
         ((LateBoundIdMapper) SelectItemModelProperties.ID_MAPPER).put(id("select"), new Object());
     }
 }"#;
@@ -2878,7 +2879,7 @@ public class Client {
         "mapperclient",
         None,
         Some(("fx/Client.java", source)),
-        json!({"client":["fx.Client::registers","fx.Client::aliases","fx.Client::unmodelled"]}),
+        json!({"client":["fx.Client::registers","fx.Client::aliases","fx.Client::foreign"]}),
     );
     // main-client selects a client environment but only runs main.
     let r = client_stage_report(&i, w.path(), &[&jar], None, "fabric-client");
@@ -2917,9 +2918,103 @@ public class Client {
         failed[0].contains("LateBoundIdMapper#put") && !failed[0].contains("SelectItem"),
         "{failed:?}"
     );
+    // The select mapper takes only what `Type.create` made.
     assert!(
-        failed[1].contains("SelectItemModelProperties#ID_MAPPER"),
+        failed[1].contains("LateBoundIdMapper#put") && !failed[1].contains("ID_MAPPER"),
         "{failed:?}"
+    );
+}
+
+/// Travelers Backpack's and Lootr's select properties: `Type.create` over a unit map and a
+/// primitive or enum codec, put with the answer discarded. Nothing reads the registrations, so
+/// each `put` stays counted, and nothing else is. What the model cannot answer fails its caller.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_select_properties_register_and_their_puts_count() {
+    const PUT: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let source = r#"package fx;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import net.minecraft.client.renderer.item.properties.select.SelectItemModelProperties;
+import net.minecraft.client.renderer.item.properties.select.SelectItemModelProperty;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.ExtraCodecs.LateBoundIdMapper;
+import net.minecraft.util.StringRepresentable;
+@SuppressWarnings({"rawtypes", "unchecked"})
+public class Client {
+    enum Choice implements StringRepresentable {
+        ONE;
+        public String getSerializedName() { return "one"; }
+    }
+    static final Codec CHOICE = StringRepresentable.fromEnum(Choice::values);
+    static final SelectItemModelProperty.Type NUMBER = type(Codec.INT);
+    static final SelectItemModelProperty.Type CHOSEN = type(CHOICE);
+    static SelectItemModelProperty.Type type(Codec codec) {
+        return SelectItemModelProperty.Type.create((MapCodec) MapCodec.unit(new Object()), codec);
+    }
+    static Identifier id(String path) { return Identifier.fromNamespaceAndPath("selectclient", path); }
+    static void check(boolean holds, String what) { if (!holds) throw new AssertionError(what); }
+    public static void registers() {
+        LateBoundIdMapper mapper = SelectItemModelProperties.ID_MAPPER;
+        check(mapper == (Object) SelectItemModelProperties.ID_MAPPER, "one object per field");
+        check(NUMBER != null && NUMBER != CHOSEN, "two types");
+        check(((Object) NUMBER).getClass() == SelectItemModelProperty.Type.class, "class");
+        check(NUMBER.equals(NUMBER) && !NUMBER.equals(CHOSEN) && !NUMBER.equals(null), "equals");
+        mapper.put(id("number"), NUMBER);
+        mapper.put(id("chosen"), CHOSEN);
+        mapper.put(id("number"), NUMBER);
+        String message = null;
+        try { mapper.put(id("absent"), null); } catch (NullPointerException e) { message = e.getMessage(); }
+        check("Value for selectclient:absent is null".equals(message), message);
+    }
+    public static void alias() {
+        ((LateBoundIdMapper) SelectItemModelProperties.ID_MAPPER).put(id("again"), NUMBER);
+    }
+    public static void text() { String.valueOf((Object) CHOSEN); }
+}"#;
+    let run = |entries: Value| {
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "selectclient",
+            None,
+            Some(("fx/Client.java", source)),
+            json!({ "client": entries }),
+        );
+        client_stage_report(&i, w.path(), &[&jar], None, "fabric-client")
+    };
+    let r = run(json!(["fx.Client::registers"]));
+    assert_eq!(r["booted"], true, "{}", r["failed"]);
+    assert!(
+        !r["failed"].to_string().contains("fx.Client"),
+        "{}",
+        r["failed"]
+    );
+    let calls = r["unknown_host_calls"].as_array().unwrap();
+    assert!(calls.contains(&json!([PUT, 3])), "{calls:?}");
+    for quiet in [
+        "SelectItemModelProperties#ID_MAPPER",
+        "SelectItemModelProperty$Type#",
+    ] {
+        assert!(
+            calls
+                .iter()
+                .all(|call| !call[0].as_str().unwrap().contains(quiet)),
+            "{quiet}: {calls:?}"
+        );
+    }
+    let r = run(json!([
+        "fx.Client::registers",
+        "fx.Client::alias",
+        "fx.Client::text"
+    ]));
+    let failed = r["failed"].to_string();
+    assert!(failed.contains("LateBoundIdMapper#put"), "{failed}");
+    assert!(
+        failed.contains("SelectItemModelProperty$Type#toString"),
+        "{failed}"
     );
 }
 
@@ -4420,6 +4515,18 @@ fn run_entity_probe_flags(
     api: Option<&Path>,
     flags: &[&str],
 ) -> Value {
+    run_entity_probe_output(inputs, root, jar, kind, api, flags).0
+}
+
+/// The report and stderr.
+fn run_entity_probe_output(
+    inputs: &Inputs,
+    root: &Path,
+    jar: &Path,
+    kind: &str,
+    api: Option<&Path>,
+    flags: &[&str],
+) -> (Value, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
         .env("DECAF_JVM_OPTS", "-XX:+UseSerialGC -Xmx160m")
         .current_dir(root)
@@ -4438,11 +4545,14 @@ fn run_entity_probe_flags(
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    out.stdout
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let report = out
+        .stdout
         .split(|&b| b == b'\n')
         .rev()
         .find_map(|line| serde_json::from_slice(line).ok())
-        .unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    (report, stderr)
 }
 
 const ENTITY_DECISION: &str = r#"package fx;
@@ -4777,7 +4887,8 @@ fn category_trio(source: &str, extra: &str, loader: &str, plugin: Option<&str>) 
     category_probe(source, extra, loader, plugin, &["of", "nothing", "cast"])
 }
 
-/// [`category_trio`] with these methods of the probe as its `preLaunch` entrypoints.
+/// [`category_trio`] with these methods of the probe as its `preLaunch` entrypoints. The report
+/// gets the lines stderr has about the enum's constants, as `category_lines`.
 fn category_probe(
     source: &str,
     extra: &str,
@@ -4887,7 +4998,11 @@ import org.spongepowered.asm.mixin.injection.callback.*;
     }
     let jar = root.join("probe.jar");
     fs::write(&jar, zip(files)).unwrap();
-    let r = run_entity_probe(&inputs, root, &jar, "preLaunch,main", None);
+    let (mut r, stderr) = run_entity_probe_output(&inputs, root, &jar, "preLaunch,main", None, &[]);
+    r["category_lines"] = stderr
+        .lines()
+        .filter(|line| line.starts_with("decaf: MobCategory"))
+        .collect();
     if plugin.is_none() {
         for mixin in ["Carpet", "Core", "Friends"] {
             assert_eq!(
@@ -4948,6 +5063,11 @@ fn entity_probe_category_trio_leaves_the_factories_alone() {
 fn entity_probe_category_extension_adds_the_mixins_constants() {
     let r = category_probe(CATEGORY_TRIO, "", ">=0.19.0", None, &["added"]);
     assert_eq!(r["failed"], json!([]), "{r}");
+    assert_eq!(
+        r["category_lines"],
+        json!(["decaf: MobCategory has added constants: GLARES RASCALS"]),
+        "{r}"
+    );
     assert_eq!(r["unknown_host_call_count"], 0, "{r}");
     // Two of the Mixins hook the capacity, so an added constant's stays counted.
     let r = category_probe(CATEGORY_TRIO, "", ">=0.19.0", None, &["capacity"]);
@@ -4994,6 +5114,19 @@ fn entity_probe_category_extension_needs_the_proof() {
     ] {
         let r = category_probe(source, "", loader, plugin, &["vanilla"]);
         assert_eq!(r["failed"], json!([]), "{what}: {r}");
+        let lines = r["category_lines"].as_array().unwrap();
+        // The refusing plugin may leave the enum without a Mixin, and then nothing is said.
+        assert!(
+            lines.len() == 1 || what == "plugin leaves it out" && lines.is_empty(),
+            "{what}: {r}"
+        );
+        for line in lines {
+            let line = line.as_str().unwrap();
+            assert!(
+                line.starts_with("decaf: MobCategory keeps its own constants: "),
+                "{what}: {line}"
+            );
+        }
     }
 }
 

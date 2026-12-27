@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::runtime::{
-    Host, ITEM_CLASS, ITEM_PROPERTIES_CLASS, ITEM_PROPERTIES_DESC, MethodRef, RegistryDeclaration,
-    StdHost, Value, builder_row_mut, expect_ref, game_object, host_ids, jar_object,
-    vanilla_registry_keys,
+    ClassFile, Host, ITEM_CLASS, ITEM_PROPERTIES_CLASS, ITEM_PROPERTIES_DESC, MethodRef,
+    RegistryDeclaration, StdHost, Value, builder_row_mut, expect_ref, game_object, host_ids,
+    jar_object, vanilla_registry_keys,
 };
 
 /// The component's id.
@@ -278,12 +278,24 @@ const OWN_ITEMS_ONLY: (&str, &str) = (
     "e39c3de7eb7275d3fa9d19aef317e01db709dba48c29c2deb83e0f8cf91a9b72",
 );
 
+/// Whether `file`, the mods' own copy of `mixin`, is one of [`CONSTRUCTOR_READ`].
+pub(crate) fn constructor_file_read(mixin: &str, file: &ClassFile) -> bool {
+    file.name == mixin
+        && CONSTRUCTOR_READ.iter().any(|(name, hex)| {
+            *name == mixin
+                && crate::runtime::graph_mixins::digest(hex)
+                    == Some(crate::runtime::hotspot_api::blocks::sha256::sha256(&file.raw))
+        })
+}
+
 impl StdHost {
     /// Whether `item` has the fuel its builder's record holds, as far as the launch's Mixins go:
     /// no selected Mixin may have code in or in place of one of [`METHODS`] or of `Item.<init>`,
     /// change the speed multiplier's key, nor open one of [`FIELDS`] for a later store. The
     /// constructor handlers of [`CONSTRUCTOR_READ`] and [`OWN_ITEMS_ONLY`] are known by the class
-    /// file the launch gives real Mixin.
+    /// file the launch gives real Mixin. Fabric API's has a Decaf shim of the same name on the
+    /// parent class path, so the loader has no one answer for it: it is known by the file in the
+    /// mods' jars, the one real Fabric weaves ([`Self::item_constructor_read`]).
     ///
     /// `false` while the selection is pending, incomplete or changed since it was read.
     fn item_fuel_kept(&self, item: &Value) -> bool {
@@ -297,7 +309,8 @@ impl StdHost {
             .and_then(|marker| jar_object::key_class(marker))
             .is_some_and(|class| class.starts_with("net/minecraft/"));
         let constructor = |mixin: &str| {
-            CONSTRUCTOR_READ.into_iter().any(|pin| is(pin, mixin))
+            self.item_constructor_read(mixin)
+                || CONSTRUCTOR_READ.into_iter().any(|pin| is(pin, mixin))
                 || vanilla_class && is(OWN_ITEMS_ONLY, mixin)
         };
         !self.is_neoforge_game_classes()
@@ -364,7 +377,7 @@ mod tests {
     use crate::runtime::builder_settings::uncarried;
     use crate::runtime::hotspot_api::blocks::selected::{LaunchClasses, MixinInterfaces};
     use crate::runtime::mixin_handlers::testing::javac;
-    use crate::runtime::{ClassFile, GameMixins, HostKind, HostRef, Selection, content, identifier_value};
+    use crate::runtime::{GameMixins, HostKind, HostRef, Selection, content, identifier_value};
     use std::collections::BTreeSet;
 
     const TYPE_AND_VALUE: &str =
@@ -872,5 +885,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `mixins` after `edit` of each selected Mixin.
+    fn edited(
+        mixins: GameMixins,
+        edit: impl Fn(&crate::runtime::game_mixin_gate::SelectedMixin) -> crate::runtime::game_mixin_gate::SelectedMixin,
+    ) -> Selection {
+        let GameMixins::Selected(selection) = mixins else {
+            panic!("no selection");
+        };
+        let mut selection = Arc::into_inner(selection).unwrap();
+        selection.replace_mixins(|_, mixin| Some(Arc::new(edit(mixin))));
+        selection
+    }
+
+    /// The parent's shim of Fabric API's Mixin leaves the loader without an answer, so the launch
+    /// has no digest for it. The hash of the mods' own file lets it pass, also from the cache;
+    /// another file of that name, and one whose plugin may edit `Item`, withhold the fuel.
+    #[test]
+    fn a_shimmed_constructor_mixin_passes_by_the_mods_own_file() {
+        let body = "@Inject(method = \"<init>\", at = @At(\"RETURN\")) \
+                    private void h(CallbackInfo ci) {}";
+        let name = CONSTRUCTOR_READ[0].0;
+        for (pinned, veto, kept) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            for cached in [false, true] {
+                let Some(mixins) = one_mixin(name, ITEM_CLASS, body, None) else {
+                    return;
+                };
+                let mut selection = edited(mixins, |mixin| {
+                    // Compiled here, so not the pinned bytes.
+                    assert!(!mixin.item_constructor_read);
+                    let mut mixin = if veto {
+                        mixin.opaque("its plugin may edit Item".into())
+                    } else {
+                        mixin.clone()
+                    };
+                    mixin.item_constructor_read = pinned;
+                    mixin
+                });
+                if cached {
+                    selection = Selection::from_bytes(&selection.to_bytes()).unwrap();
+                }
+                assert_eq!(
+                    declares_wood(GameMixins::Selected(selection.into()), BLOCK_ITEM),
+                    kept,
+                    "pinned {pinned} veto {veto} cached {cached}"
+                );
+            }
+        }
+    }
+
+    /// The pin stands for one file under one name.
+    #[test]
+    #[ignore = "requires DECAF_FABRIC_ITEM_API_JAR for fabric-item-api-v1 14.8.3 (26.3)"]
+    fn the_real_fabric_item_mixin_matches_its_pin() {
+        let path = std::env::var_os("DECAF_FABRIC_ITEM_API_JAR").unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let name = CONSTRUCTOR_READ[0].0;
+        let mut bytes = Vec::new();
+        let mut entry = zip.by_name(&format!("{name}.class")).unwrap();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+        let file = ClassFile::parse(&bytes).unwrap();
+        assert!(constructor_file_read(name, &file));
+        assert!(!constructor_file_read(CONSTRUCTOR_READ[1].0, &file));
+        let classes = BTreeMap::from([(name.to_owned(), file)]);
+        // No loader answer at all, as under the shim.
+        let selected = |target: &str| selection(&classes, &[(name, target)]);
+        assert!(selected(ITEM_CLASS).on(ITEM_CLASS)[0].item_constructor_read);
+        assert!(!selected(FUEL).on(FUEL)[0].item_constructor_read);
+        assert!(declares_wood(
+            GameMixins::Selected(selected(ITEM_CLASS).into()),
+            BLOCK_ITEM
+        ));
     }
 }

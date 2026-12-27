@@ -353,6 +353,9 @@ pub(crate) fn static_call(
     if let Some(path) = crate::registry_paths::static_call(host, r, args) {
         return Some(Ok(path));
     }
+    if let Some(id) = crate::description_id::static_call(host, r, args) {
+        return Some(Ok(id));
+    }
     match (r.owner.as_str(), r.name.as_str()) {
         ("net/minecraft/resources/ResourceKey", "createRegistryKey")
             if r.descriptor

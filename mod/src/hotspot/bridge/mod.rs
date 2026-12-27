@@ -48,6 +48,7 @@ mod poi_types;
 mod registration_effects;
 mod registration_lookup;
 mod registry_keys;
+mod reload_listeners;
 mod root_stream;
 mod routes;
 mod schema_flag;
@@ -880,6 +881,8 @@ enum Fast {
     /// A Fabric attachment holder member or `AttachmentRegistry.create*`, which run a mod's
     /// lambdas (`attachment_targets`).
     Attachment(attachment_targets::FastAttachment),
+    /// Fabric's registration of a mod's identified reload listener ([`reload_listeners`]).
+    Reload(reload_listeners::FastReload),
     /// `CommandSourceStack.sendSuccess`, whose supplier is Java ([`command_source::send_success`]).
     SendSuccess,
 }
@@ -1114,6 +1117,10 @@ fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
     let attachments = attachment_targets::fast_rows(routes)
         .into_iter()
         .map(|(id, op)| (id, Fast::Attachment(op)));
+    let reloads = reload_listeners::fast_rows(routes)
+        .into_iter()
+        .filter(|_| pinned)
+        .map(|(id, op)| (id, Fast::Reload(op)));
     let send_success = routes
         .declared(
             command_source::COMMAND_SOURCE,
@@ -1127,6 +1134,7 @@ fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
         .chain(gson_read)
         .chain(map_or_default)
         .chain(attachments)
+        .chain(reloads)
         .chain(send_success)
         .collect()
 }
@@ -4902,6 +4910,14 @@ impl State {
         {
             return None;
         }
+        // Only what the host made for `Type.create`. A mod's own `new Type(...)` is a Java
+        // object already.
+        if exact == SELECT_PROPERTY_TYPE
+            && (!self.pinned_fabric_surface()
+                || !self.backend.host().owns_select_property_type(handle))
+        {
+            return None;
+        }
         if exact == REGISTRY_BUILDER
             && (handle.kind() != HostKind::RegistryBuilder || !self.pinned_fabric_surface())
         {
@@ -4921,6 +4937,7 @@ impl State {
     /// sources eligible here are the actual pinned SpawnerData map codec and,
     /// for the `Codec` overload, the live counted `BlockState.CODEC` placeholder.
     /// `Climate.ParameterList.codec` takes the same way for a field of `Biome.CODEC`.
+    /// So does `InclusiveRange.codec` for three of DFU's own primitive codecs.
     /// Any other operand takes the ordinary counted call.
     fn counted_weighted<'l>(
         &mut self,
@@ -4959,6 +4976,24 @@ impl State {
                         .call_static_method(
                             "decaf/rt/Placeholders",
                             "biomeField",
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&arg)],
+                        )?
+                        .z()?
+                {
+                    return Ok(None);
+                }
+                arg
+            }
+            (RouteKind::Static, "codec", Some(arg)) if r.owner == INCLUSIVE_RANGE => {
+                // The game names the element codec inside this call. Only DFU's
+                // own INT, DOUBLE and FLOAT, by identity, are known here.
+                if !recv.is_null()
+                    || !self.backend.host().inclusive_range_codec_exact()
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/DfuCodecs",
+                            "rangeElement",
                             "(Ljava/lang/Object;)Z",
                             &[JValue::Object(&arg)],
                         )?
@@ -5618,7 +5653,8 @@ impl State {
             && ((is_entity_type_handle(handle) && !self.verified_entity_type(handle))
                 || ((requires_exact_shim(handle.kind()) || is_chat_handle(handle))
                     && !self.is_bound_color_record(&answer)
-                    && self.exact_shim_class(handle).is_none()))
+                    && self.exact_shim_class(handle).is_none())
+                || (host_select_type(&answer) && self.exact_shim_class(handle).is_none()))
             && !(matches!(handle.kind(), HostKind::DfuCodec | HostKind::OpaqueCodec)
                 && self.is_exact_dfu_codec(env, handle)?)
         {
@@ -5792,6 +5828,12 @@ impl State {
             && self.exact_shim_class(handle).is_none()
         {
             return Err(Fail::Refuse("unverified consumable builder".into()));
+        }
+        if let Value::Host(handle) = &value
+            && host_select_type(&value)
+            && self.exact_shim_class(handle).is_none()
+        {
+            return Err(Fail::Refuse("unverified select property type".into()));
         }
         if let Value::Host(handle) = &value
             && matches!(handle.kind(), HostKind::MapColor | HostKind::SoundType)
@@ -6368,6 +6410,18 @@ impl State {
             {
                 return Err(Fail::Refuse("unaudited consumable builder shim".into()));
             }
+            if carrier == SELECT_PROPERTY_TYPE
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isSelectPropertyTypeShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited select property type shim".into()));
+            }
             if carrier == REGISTRY_BUILDER
                 && !env
                     .call_static_method(
@@ -6767,6 +6821,8 @@ impl State {
         // a registration default.
         // StatePropertiesPredicate 25..43 stores Codec.xmap over another
         // xmap of UnboundedMapCodec, which inherits it (Codec$2).
+        // InclusiveRange.INT 0..6 stores codec(Codec.INT), a Codec$2 from
+        // Codec.comapFlatMap at ExtraCodecs.intervalCodec bci 89.
         // A selected Mixin that could change the stored codec leaves the
         // read an ordinary counted placeholder.
         let biome = field.owner == "net/minecraft/world/level/biome/Biome"
@@ -6797,6 +6853,7 @@ impl State {
                     )
                     | ("net/minecraft/world/level/levelgen/VerticalAnchor", "CODEC")
                     | ("net/minecraft/world/level/dimension/DimensionType", "CODEC")
+                    | (INCLUSIVE_RANGE, "INT")
             );
         let compound = field.owner == "net/minecraft/nbt/CompoundTag" && field.name == "CODEC";
         // Unit.<clinit> 19..25 stores MapCodec.unitCodec(INSTANCE). It gets
@@ -6812,6 +6869,9 @@ impl State {
                     .backend
                     .host()
                     .game_static_exact(field.owner, field.name, field.desc)
+                // Its admission also reveals its name, which the factory builds.
+                && (field.owner != INCLUSIVE_RANGE
+                    || self.backend.host().inclusive_range_codec_exact())
         };
         if (declaration || unit) && !unchanged {
             return Ok(());
@@ -6926,6 +6986,7 @@ impl State {
                 | WEIGHTED_BUILD_CALL
                 | WEIGHTED_BUILDER_CALL
                 | CLIMATE_LIST_CALL
+                | INCLUSIVE_RANGE_CALL
         ) && let Some(id) = self.handles.id(&value)
         {
             let obj = self.object_for(env, id)?;
@@ -8548,6 +8609,13 @@ fn java_allocated(value: &Value) -> bool {
     }))
 }
 
+/// A `SelectItemModelProperty.Type` a model answered, not one a mod constructed.
+fn host_select_type(value: &Value) -> bool {
+    matches!(value, Value::Host(h) if h.kind() == HostKind::JarObject
+        && h.class() == Some(SELECT_PROPERTY_TYPE))
+        && !java_allocated(value)
+}
+
 /// Whether `value` is the enum constant whose host value is `constant`. The
 /// interpreter identifies two reference texts by their text and two handles by
 /// `same_object`; a constant arrives as either (`Dist.DEDICATED_SERVER` is a text).
@@ -9038,6 +9106,7 @@ impl Backend {
                 || h.is_vanilla_sound_holder()
                 || self.host().verified_rule_handle(h)
                 || self.host().is_tool_material_constant(h)
+                || self.host().owns_select_property_type(h)
                 || (h.kind() == HostKind::Registry && r.name == "containsKey"
                     && self.host().is_simple_registry(&Value::Host(h.clone())))
                 || (h.kind() == HostKind::JarObject
@@ -10488,6 +10557,8 @@ const WEIGHTED_ELEMENTS_CALL: &str = "net/minecraft/util/random/WeightedList#cod
 const WEIGHTED_NONEMPTY_CALL: &str = "net/minecraft/util/random/WeightedList#nonEmptyCodec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
 const CLIMATE_LIST: &str = "net/minecraft/world/level/biome/Climate$ParameterList";
 const CLIMATE_LIST_CALL: &str = "net/minecraft/world/level/biome/Climate$ParameterList#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
+const INCLUSIVE_RANGE: &str = "net/minecraft/util/InclusiveRange";
+const INCLUSIVE_RANGE_CALL: &str = "net/minecraft/util/InclusiveRange#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_DESC: &str =
     "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 
@@ -10513,15 +10584,17 @@ fn weighted_method(route: &Route) -> bool {
             CLIMATE_LIST,
             "codec",
             "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
-        ) | (
-            WEIGHTED_LIST,
-            "builder",
-            "()Lnet/minecraft/util/random/WeightedList$Builder;"
-        ) | (
-            WEIGHTED_BUILDER,
-            "build",
-            "()Lnet/minecraft/util/random/WeightedList;"
-        )
+        ) | (INCLUSIVE_RANGE, "codec", WEIGHTED_ELEMENTS_DESC)
+            | (
+                WEIGHTED_LIST,
+                "builder",
+                "()Lnet/minecraft/util/random/WeightedList$Builder;"
+            )
+            | (
+                WEIGHTED_BUILDER,
+                "build",
+                "()Lnet/minecraft/util/random/WeightedList;"
+            )
     )
 }
 
@@ -11520,6 +11593,13 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
         why: "fdcd7c055 final Object subclass, no interfaces, routed Object methods verified by Carriers.isCustomDataShim",
     },
     ExactShimEntry {
+        class: SELECT_PROPERTY_TYPE,
+        pin: PinPolicy::ValueObject(
+            "fresh per Type.create, held by the mod's static and by its registration",
+        ),
+        why: "Fabric fdcd7c055 only, final Record, no interfaces, routed Object methods verified by Carriers.isSelectPropertyTypeShim",
+    },
+    ExactShimEntry {
         class: BLOCK_ITEM_ID,
         pin: PinPolicy::ValueObject("fresh per create, holds its two interned keys while live"),
         why: "Fabric fdcd7c055 final Record, no interfaces, routed Object methods and ResourceKey identity verified by Carriers.isBlockItemIdShim",
@@ -11693,6 +11773,8 @@ const WEATHERING_CHEST: &str = "net/minecraft/world/level/block/WeatheringCopper
 const BRUSHABLE_BLOCK: &str = "net/minecraft/world/level/block/BrushableBlock";
 const COLOR_COLLECTION: &str = "net/minecraft/world/level/block/ColorCollection";
 const CONSUMABLE_BUILDER: &str = "net/minecraft/world/item/component/Consumable$Builder";
+const SELECT_PROPERTY_TYPE: &str =
+    "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type";
 const REGISTRY_BUILDER: &str = "net/fabricmc/fabric/api/event/registry/FabricRegistryBuilder";
 const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 
@@ -12754,6 +12836,11 @@ extern "system" fn call<'l>(
                 if let attachment_targets::FastAnswer::Answered(answer) =
                     attachment_targets::fast(&mut env, id, op, &recv, &args)
                 {
+                    return answer;
+                }
+            }
+            Some(Fast::Reload(op)) => {
+                if let Some(answer) = reload_listeners::fast(&mut env, id, op, &recv, &args) {
                     return answer;
                 }
             }

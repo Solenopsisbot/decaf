@@ -24,7 +24,8 @@ pub(crate) struct LaunchClasses {
     /// Lookups which cannot justify a type answer ([`unproved`] ones included).
     /// Distinguish these from unrelated classes outside the loader walk.
     pub(crate) unresolved: BTreeSet<String>,
-    /// The mod classes the pinned Mixins of `registry_paths` run, by the hash of their file.
+    /// The mod classes the pinned Mixins of `registry_paths` and `description_id` run, by the hash
+    /// of their file.
     pub(crate) helpers: BTreeMap<String, [u8; 32]>,
 }
 

@@ -94,6 +94,21 @@ fn helper(pack: &Value) -> Option<Value> {
         &[Value::Ref(Some(pack_name(pack)?.to_owned()))],
     )))
 }
+
+/// `ResourceManagerHelperImpl.resourceLoader`: the constructor's `ResourceLoader.get(type)`.
+pub(crate) fn helper_loader(helper: &Value) -> Option<Value> {
+    let Value::Host(handle) = helper else {
+        return None;
+    };
+    if handle.kind() != HostKind::FabricResourceManagerHelper {
+        return None;
+    }
+    let pack = handle.values()?;
+    let name = crate::expect_ref(pack.first()?)?;
+    crate::host_fabric_runtime::resource_loader(&Value::Ref(Some(format!(
+        "enum/net/minecraft/server/packs/PackType/{name}"
+    ))))
+}
 fn converter(prefix: &str) -> Value {
     Value::Host(HostRef::of_values(
         HostKind::FileToIdConverter,
@@ -791,6 +806,22 @@ pub(crate) fn runtime_instance_call<H: Host>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_names_the_loader_of_its_own_pack_type() {
+        for name in ["CLIENT_RESOURCES", "SERVER_DATA"] {
+            let pack = Value::Ref(Some(format!(
+                "enum/net/minecraft/server/packs/PackType/{name}"
+            )));
+            let loader = helper_loader(&helper(&pack).unwrap());
+            assert!(loader.is_some());
+            assert_eq!(loader, crate::host_fabric_runtime::resource_loader(&pack));
+            // Only a helper has one.
+            assert_eq!(helper_loader(&loader.unwrap()), None);
+        }
+        assert_eq!(helper_loader(&Value::Ref(None)), None);
+    }
+
     #[test]
     fn converter_null_prefix_and_unqualified_handles_count() {
         let mut host = StdHost::new().with_strict_unknown_host_calls();

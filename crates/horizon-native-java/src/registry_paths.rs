@@ -19,7 +19,7 @@
 //!   sets the return value to the one it already has. The code that looks in the list is the mod's,
 //!   so its files are pinned as well. It reads fields and compares identifiers.
 use crate::graph_mixins::digest;
-use crate::helper_mixins::{Pin, pinned};
+use crate::helper_mixins::{BUILD_PINS, Pin, pinned};
 use crate::host_ids::{IDENTIFIER, RESOURCE_KEY, resource_key_parts};
 use crate::{GameMixins, Host, MethodRef, StdHost, Supplied, Value, vanilla_registries};
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,15 +95,21 @@ pub(crate) fn helpers(
         mixins,
         supplied,
     ));
+    // `description_id.rs` reads the strings of an identifier past these.
+    files.extend(helpers_of(
+        BUILD_PINS.iter().filter(|pin| pin.target == IDENTIFIER),
+        mixins,
+        supplied,
+    ));
     files
 }
 
-fn helpers_of(
-    pins: &[Pin],
+pub(crate) fn helpers_of<'p>(
+    pins: impl IntoIterator<Item = &'p Pin>,
     mixins: &BTreeSet<String>,
     supplied: &dyn Fn(&str) -> Option<Supplied>,
 ) -> BTreeMap<String, [u8; 32]> {
-    pins.iter()
+    pins.into_iter()
         .filter(|pin| mixins.contains(pin.mixin))
         .flat_map(|pin| pin.used)
         .filter_map(|&(name, _)| match supplied(name)? {
@@ -158,7 +164,7 @@ fn path(pins: &'static [Pin], host: &StdHost, r: &MethodRef, args: &[Value]) -> 
 }
 
 /// Whether the launch has exactly the files of the pin for `mixin` on `owner`.
-fn known(pins: &'static [Pin], host: &StdHost, owner: &str, mixin: &str) -> bool {
+pub(crate) fn known(pins: &'static [Pin], host: &StdHost, owner: &str, mixin: &str) -> bool {
     let GameMixins::Selected(selection) = host.game_mixins() else {
         return false;
     };

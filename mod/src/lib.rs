@@ -2537,13 +2537,15 @@ impl HorizonJava {
                     server_facts::interaction_ranges(host, uuid);
             }
             // The breaking player's game mode and pose, for `isCreative()` and `isCrouching()`
-            // (`facade_break_mode.rs`), and their tags, for `entityTags()` (`facade_tags.rs`).
+            // (`facade_break_mode.rs`), their tags, for `entityTags()` (`facade_tags.rs`), and
+            // their main hand, for a listener that may read it (`facade_break_hand.rs`).
             if event == GameEvent::BlockBreakBefore
                 && let Some(uuid) = context.player
             {
                 context.break_creative = server_facts::player_creative(host, uuid);
                 context.break_crouching = server_facts::player_crouching(host, uuid);
                 context.break_tags = server_facts::player_tags(host, uuid);
+                context.break_hand = server_facts::breaking_hand(host, uuid);
             }
             // The players' `Abilities` as they stand at this firing, for `getAbilities()`
             // (`server_facts::player_abilities`), who is an operator, for `isOp`, who holds
@@ -4223,8 +4225,7 @@ struct JarRow {
     commands_refused_at_registration: usize,
     /// Content declarations this jar contributed to the game (milestone 3). Zero for a refused
     /// jar, and for a jar whose registrations the content vocabulary cannot carry.
-    content_blocks: usize,
-    content_items: usize,
+    accepted: Arc<content::Accepted>,
     /// Typed declarations in a namespace the mod does not own, by namespace: (blocks, items).
     /// The game's declaration fence would refuse them, so they are skipped; a baked content
     /// package of that namespace declares them instead.
@@ -4305,8 +4306,7 @@ impl JarRow {
             entity_interact_try_empty_hand: 0,
             commands_translated: 0,
             commands_refused_at_registration: 0,
-            content_blocks: 0,
-            content_items: 0,
+            accepted: Arc::default(),
             content_skipped: BTreeMap::new(),
             block_code_not_run: None,
             filtered_game_mixins: None,
@@ -4418,8 +4418,8 @@ impl JarRow {
                 "since_start_count": self.counted_since_start.values().sum::<usize>(),
             },
             "content": {
-                "blocks": self.content_blocks,
-                "items": self.content_items,
+                "blocks": self.accepted.blocks.len(),
+                "items": self.accepted.items.len(),
                 "map_colors": self.map_colors.json(&self.counted_at_start),
                 "item_fuels": self.item_fuels.json(),
                 "skipped": self.content_skipped.iter().map(|(namespace, (blocks, items))| {
@@ -4697,8 +4697,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             entity_interact_try_empty_hand: 0,
             commands_translated: 0,
             commands_refused_at_registration: 0,
-            content_blocks: 0,
-            content_items: 0,
+            accepted: Arc::default(),
             content_skipped: BTreeMap::new(),
             block_code_not_run: None,
             filtered_game_mixins: None,
@@ -4739,8 +4738,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             entity_interact_try_empty_hand: 0,
             commands_translated: 0,
             commands_refused_at_registration: 0,
-            content_blocks: 0,
-            content_items: 0,
+            accepted: Arc::default(),
             content_skipped: BTreeMap::new(),
             block_code_not_run: None,
             filtered_game_mixins: None,
@@ -4783,6 +4781,9 @@ fn report_json(state: &State, client: &client::State) -> serde_json::Value {
         .iter()
         .map(|jar| {
             let mut row = jar.row.json();
+            // Pack members already name this primary file. Do not duplicate the id
+            // lists on each row or imply that a jar registered the entire pack.
+            row["content"]["accepted"] = jar.row.accepted.json();
             let stats = jar.host.attachment_stats();
             if stats.types > 0 {
                 row["attachments"] = attachments::stats_json(&stats);

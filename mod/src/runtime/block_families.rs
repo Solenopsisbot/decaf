@@ -371,7 +371,8 @@ QUARTZ_BRICKS";
     }
 
     /// Any Mixin on the four family classes withholds the answers, even one that adds nothing.
-    /// On the block classes only an `equals` or `hashCode` does.
+    /// On the block classes only an `equals` or `hashCode` does, and on `Blocks` only what may
+    /// change the block a constant holds.
     #[test]
     fn a_mixin_that_may_change_a_family_withholds_it() {
         const BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
@@ -379,6 +380,10 @@ QUARTZ_BRICKS";
         const HASH: &str = "public int hashCode() { return 1; }";
         const EQUALS: &str = "public boolean equals(Object other) { return true; }";
         const OTHER: &str = "public int demo$other() { return 1; }";
+        const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
+        // The body is in `lambda$demo$listener$0`, a method `Blocks` does not have.
+        const LISTENER: &str = "private static Runnable demo$listener() { return () -> {}; }";
+        const FACTORY: &str = "private static Object lambda$static$0(Object made) { return made; }";
         // Name, target, body, and whether STONE's and DEEPSLATE's families stay answered.
         let cases = [
             ("Families", FAMILIES, "", false, false),
@@ -391,6 +396,8 @@ QUARTZ_BRICKS";
             ("PillarEquals", PILLAR, EQUALS, true, false),
             ("BlockOther", BLOCK_CLASS, OTHER, true, true),
             ("BehaviourOther", BEHAVIOUR, OTHER, true, true),
+            ("BlocksListener", BLOCKS, LISTENER, true, true),
+            ("BlocksFactory", BLOCKS, FACTORY, false, false),
         ];
         let sources: Vec<(String, String)> = cases
             .iter()

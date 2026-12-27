@@ -738,6 +738,27 @@ public final class Carriers {
         }
     }
 
+    // Fabric fdcd7c055. The record Type.create makes. Its component stays null: every reader of
+    // it is a routed stub.
+    static boolean isSelectPropertyTypeShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type";
+            Class<?> codec = load("com/mojang/serialization/MapCodec");
+            if (cls == null || cls != load(owner) || !cls.isRecord() || cls.getSuperclass() != Record.class
+                    || !Modifier.isFinal(cls.getModifiers()) || cls.getInterfaces().length != 0
+                    || !isSafeFinalShim(owner)
+                    || !pinnedClass(cls, "f062deced32ad7b318dfc8398cb3026a3decc9feb145858843f1ede2dcc58a74")) {
+                return false;
+            }
+            var components = cls.getRecordComponents();
+            return components.length == 1 && components[0].getName().equals("switchCodec")
+                    && components[0].getType() == codec
+                    && shimDeclaresMethod(owner, "switchCodec", "()" + codec.descriptorString());
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Fabric fdcd7c055. The exact bytes cover the routed getters,
     // factories and Object methods, and Style's private final color field.
     static boolean isChatValueShim(Class<?> cls) {

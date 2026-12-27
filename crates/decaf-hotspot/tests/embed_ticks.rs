@@ -47,6 +47,8 @@ mod client_tasks;
 mod command_order;
 #[path = "embed_ticks/command_run.rs"]
 mod command_run;
+#[path = "embed_ticks/falling_tree.rs"]
+mod falling_tree;
 #[path = "embed_ticks/kiwi_attack.rs"]
 mod kiwi_attack;
 #[path = "embed_ticks/kiwi_eval.rs"]

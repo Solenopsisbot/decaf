@@ -66,6 +66,7 @@ pub struct ServerLevels {
     pub epoch: u64,
     pub ordered: Vec<(String, u32)>,
 }
+pub use crate::runtime::facade_break_hand::{BreakHand, Durability};
 pub use crate::runtime::facade_world::{FacadeStack, HeldItems};
 
 /// One game event the game can fire, whatever loader named it.
@@ -1910,6 +1911,10 @@ pub struct EventContext {
     /// `Entity.entityTags()` of the current body (`facade_tags.rs`). An empty set was read;
     /// `None` refuses the read (counted).
     pub break_tags: Option<std::collections::BTreeSet<String>>,
+    /// What the breaking player's main hand holds (`facade_break_hand.rs`), apart from `held`:
+    /// only a listener the embedder admits reads it ([`StdHost::admit_break_hand`]). `None`
+    /// refuses the read (counted), whether the slot was empty or not read.
+    pub break_hand: Option<BreakHand>,
     /// The `BlockPos` `destroyBlock` was given, when the hook knows the break ends a dig begun by
     /// an earlier packet ([`HostRef::dig_stop_pos`]). `BEFORE` and `CANCELED` of that break
     /// share it. `None` leaves the position's identity unknown.
@@ -1957,9 +1962,12 @@ pub struct EventFiring {
     /// The same for a call that could have changed what a block click's or an attack's player holds
     /// (`facade_held.rs`).
     pub(crate) hand_call_unanswered: bool,
-    /// Which block click or attack this is, in its stacks' keys (`facade_held.rs`); 0 for one that is
-    /// none, or carries no hands.
+    /// Which block click, attack or break this is, in its stacks' keys (`facade_held.rs`,
+    /// `facade_break_hand.rs`); 0 for one that is none, or carries no hands.
     pub(crate) click: u64,
+    /// The running listener may read `context.break_hand` ([`StdHost::admit_break_hand`]). Only
+    /// ever set on the host's copy of the firing, which [`GameListener::leave`] drops.
+    pub(crate) break_hand_admitted: bool,
     /// What `getItem()` of the attacked item frame answers every listener (`facade_frame.rs`).
     pub(crate) frame_stack: Option<Value>,
     /// The visibility write the listeners left for the game. An embedder that says
@@ -2044,7 +2052,9 @@ impl EventFiring {
     pub fn new(event: GameEvent, facade: Arc<EventFacade>, context: EventContext) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static CLICKS: AtomicU64 = AtomicU64::new(1);
-        let click = if crate::runtime::facade_held::owns(event) && context.held.is_some() {
+        let click = if crate::runtime::facade_held::owns(event) && context.held.is_some()
+            || event == GameEvent::BlockBreakBefore && context.break_hand.is_some()
+        {
             CLICKS.fetch_add(1, Ordering::Relaxed)
         } else {
             0
@@ -2074,6 +2084,7 @@ impl EventFiring {
             player_call_unanswered: false,
             hand_call_unanswered: false,
             click,
+            break_hand_admitted: false,
             frame_stack,
             frame_write: FrameWrite::None,
             client_join: (event == GameEvent::ClientJoin).then(|| Arc::new(())),
@@ -2596,14 +2607,15 @@ impl StdHost {
     }
 
     /// Whether the running firing carries a clicked block's state, a player's position, a block
-    /// click's hands, a breaking player's game mode, pose or tags, an attacked item frame, or the
-    /// players' shift keys or visibility, so that
+    /// click's hands, a breaking player's game mode, pose, tags or main hand, an attacked item
+    /// frame, or the players' shift keys or visibility, so that
     /// [`Self::note_unanswered_world_call`] has something to guard.
     pub fn holds_clicked_state(&self) -> bool {
         self.game_event.as_deref().is_some_and(|firing| {
             firing.context.clicked.is_some()
                 || holds_position(firing)
                 || crate::runtime::facade_held::holds_hands(firing)
+                || crate::runtime::facade_break_hand::holds_hand(firing)
                 || firing.context.break_creative.is_some()
                 || firing.context.break_crouching.is_some()
                 || firing.context.break_tags.is_some()
@@ -2974,6 +2986,14 @@ impl StdHost {
                 .is_some_and(|firing| firing.event == GameEvent::BlockBreakBefore)
         {
             let answer = self.breaking_player_tags(receiver, r, args);
+            return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
+        }
+        // The breaking player's main hand, for a listener that may read it
+        // (`facade_break_hand.rs`).
+        if let Facade::Player(uuid) = &kind
+            && self.reads_break_hand(r)
+        {
+            let answer = self.breaking_hand_item(receiver, *uuid, r, args);
             return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
         }
         // Whether a listed player is invisible to another (`facade_visibility.rs`).
@@ -3383,6 +3403,9 @@ impl StdHost {
             return Some(crate::runtime::facade_world::border_answer(text, bounds, r, args));
         }
         if let Some(answer) = self.frame_stack_call(text, r, args) {
+            return Some(answer);
+        }
+        if let Some(answer) = self.breaking_stack_call(text, r, args) {
             return Some(answer);
         }
         if let Some(answer) = self.clicked_stack_call(text, r, args) {

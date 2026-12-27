@@ -134,7 +134,9 @@ absent here. The copy therefore stays usable across a global comparison
 failure, even though it can differ from what Fabric would read. Direct
 unknown marks on the file or a parent, stream conflicts and the usual strict
 path rules still apply. The config directory, a nested file's own directories,
-siblings and descendants get no exception. A counted file mutation invalidates
+siblings and descendants get no exception. While only text readers hold the file,
+`Files.exists` and further text readers can use the same known session bytes,
+including after a global comparison failure ([sandbox.md](sandbox.md), rule 4). A counted file mutation invalidates
 the affected session files.
 When the destination is unknown, every session file becomes uncertain.
 Merely creating their parent directory cannot replace the files inside it.

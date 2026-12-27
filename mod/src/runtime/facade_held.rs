@@ -34,6 +34,9 @@
 //! known. The off hand is not read. Kiwi's `KUtil.onAttackEntity` then asks the stack
 //! `is(Items.END_PORTAL_FRAME)`, which is `TypedInstance.is(T)`: `typeHolder().value() == value`.
 //! It answers for an item the host names; any other object refuses.
+//!
+//! **A block break** (`BlockBreakBefore`) is `facade_break_hand.rs`'s: only a listener that is
+//! proven to keep no stack reads the main hand there.
 
 use crate::runtime::events::{EventFiring, GameEvent};
 use crate::runtime::facade_world::{
@@ -141,7 +144,7 @@ pub(crate) fn item_class(class: &str) -> bool {
 }
 
 /// The player, the click and whether it is the off hand, of a stack made here.
-fn parts(text: &str) -> Option<(u128, u64, bool)> {
+pub(crate) fn parts(text: &str) -> Option<(u128, u64, bool)> {
     let (uuid, rest) = text.strip_prefix(STACK)?.split_once("/click/")?;
     let (click, hand) = rest.split_once('/')?;
     let off = match hand {
@@ -215,6 +218,7 @@ impl StdHost {
             && self
                 .clicked_hand(uuid, off)
                 .flatten()
+                .or_else(|| self.break_stack_of(uuid).filter(|_| !off))
                 .is_some_and(|stack| handle.event_stack_item() == Some(stack.item.as_str()))
     }
 
@@ -247,7 +251,7 @@ impl StdHost {
 
     /// Whether no Mixin of the launch may change what `r`, the read of one hand, answers for a
     /// server player; `empty` is whether the hand holds nothing.
-    fn hand_read_kept(&self, r: &MethodRef, off: bool, empty: bool) -> bool {
+    pub(crate) fn hand_read_kept(&self, r: &MethodRef, off: bool, empty: bool) -> bool {
         let none = |_: &str| false;
         let better_combat = |mixin: &str| (!off || empty) && self.better_combat_known(mixin);
         RECEIVERS.iter().all(|owner| {

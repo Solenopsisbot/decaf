@@ -516,6 +516,11 @@ pub fn block_item_components(handle: &HostRef) -> Option<[(Value, Value); 2]> {
     ])
 }
 
+/// The `ResourceLoader` a Fabric `ResourceManagerHelper` delegates to; `None` for anything else.
+pub fn resource_helper_loader(helper: &Value) -> Option<Value> {
+    crate::runtime::client_reload::helper_loader(helper)
+}
+
 /// Registry.register and registerForHolder with an Identifier intern the same key as
 /// ResourceKey.create(registry.key(), identifier) before delegating.
 pub fn registration_key(registry: &Value, identifier: &Value) -> Option<Value> {
@@ -786,7 +791,7 @@ impl Runtime<'_, StdHost> {
                 if reader {
                     // A retired reader held nothing (`Runtime::io_reader_retired`).
                     if !self.io_chain_counted(marker) {
-                        self.io_paths.insert(Self::io_open_reader_key(&path), path);
+                        self.io_leave_reader_open(marker, path);
                     }
                 } else {
                     self.io_mark_file_unknown(&path);
@@ -838,6 +843,7 @@ impl Runtime<'_, StdHost> {
             self.counted_text_objects.remove(key);
         }
         self.io_paths.remove(marker);
+        self.io_paths.remove(&Self::io_text_reader_key(marker));
     }
 }
 
@@ -963,9 +969,14 @@ impl HostContext<'_, '_> {
     }
 
     /// Whether an open for reading `path` is answered: a known regular file, nothing else
-    /// open over it, and, for text, bytes that are UTF-8 the model can hold exactly.
+    /// open over it, and, for text, bytes that are UTF-8 the model can hold exactly. A text
+    /// open may join the text readers of a declared session config file
+    /// (`Runtime::io_only_text_readers_open_on`).
     fn stream_read_open(&mut self, path: &str, text: bool) -> bool {
-        if self.runtime.io_file_unknown(path) || self.stream_open_on(path, None) {
+        if self.runtime.io_file_unknown(path)
+            || (self.stream_open_on(path, None)
+                && !(text && self.runtime.io_only_text_readers_open_on(path, None)))
+        {
             return false;
         }
         match self.stream_file_bytes(path) {
@@ -1587,6 +1598,20 @@ impl HostContext<'_, '_> {
     pub fn stream_open_on_path(&self, path: &str) -> bool {
         let path = host_path::sandbox_canonical(path);
         self.stream_open_on(&path, None)
+    }
+
+    /// Whether only text readers of its present bytes hold the declared session config file at
+    /// `path` (`Runtime::io_only_text_readers_open_on`): `Files.exists` then answers.
+    pub fn only_text_readers_open_on_path(&self, path: &str) -> bool {
+        let path = host_path::sandbox_canonical(path);
+        self.runtime.io_only_text_readers_open_on(&path, None)
+    }
+
+    /// A call off the dispatch thread named the file at `path` or used a stream on it: the
+    /// readers now over it no longer share it (`Runtime::io_withdraw_text_readers`).
+    pub fn withdraw_text_readers(&mut self, path: &str) {
+        let path = host_path::sandbox_canonical(path);
+        self.runtime.io_withdraw_text_readers(&path);
     }
 
     /// Fileio round 11b (ferrite-core's config save over the input stream it never closed):
@@ -3285,6 +3310,254 @@ mod tests {
             0,
             "nothing asked, nothing counted"
         );
+    }
+
+    const HELD: &str = "/horizon/game/config/held.json";
+
+    /// A session with `held.json` declared and `plain.json` only supplied.
+    fn held_session() -> HostSession {
+        let mut host = StdHost::new();
+        host.seed_fabric_files(
+            &BTreeMap::from([
+                ("held.json".into(), "abc".into()),
+                ("plain.json".into(), "abc".into()),
+            ]),
+            &BTreeSet::from(["held.json".into()]),
+        )
+        .unwrap();
+        HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()))
+    }
+
+    fn io_member(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    /// Open `path` as the sandbox does: the verdict, then the member. `None`: it is counted.
+    fn open_stream(ctx: &mut HostContext<'_, '_>, owner: &str, path: &str) -> Option<Value> {
+        let open = io_member(owner, "<init>", "(Ljava/lang/String;)V");
+        let args = [Value::Ref(Some(path.into()))];
+        if ctx.stream_verdict(true, &open, None, &args) != StreamVerdict::Answer {
+            return None;
+        }
+        let before = ctx.host().unknown_host_call_count();
+        let stream = ctx.allocate(owner).unwrap();
+        ctx.retain(&stream);
+        ctx.call_member(Access::Constructor, open, Some(&stream), &args)
+            .unwrap();
+        assert_eq!(ctx.host().unknown_host_call_count(), before, "{owner}");
+        Some(stream)
+    }
+
+    fn open_text(ctx: &mut HostContext<'_, '_>) -> Option<Value> {
+        open_stream(ctx, "java/io/FileReader", HELD)
+    }
+
+    /// One `FileReader.read()`; `None` when it is counted.
+    fn read_text(ctx: &mut HostContext<'_, '_>, stream: &Value) -> Option<Value> {
+        let read = io_member("java/io/FileReader", "read", "()I");
+        let key = expect_ref(stream).unwrap().clone();
+        if ctx.stream_verdict(false, &read, Some(&key), &[]) != StreamVerdict::Answer {
+            return None;
+        }
+        Some(
+            ctx.call_member(Access::Virtual, read, Some(stream), &[])
+                .unwrap(),
+        )
+    }
+
+    fn close_stream(ctx: &mut HostContext<'_, '_>, owner: &str, stream: &Value) {
+        let close = io_member(owner, "close", "()V");
+        ctx.call_member(Access::Virtual, close, Some(stream), &[])
+            .unwrap();
+    }
+
+    #[test]
+    fn text_readers_share_a_declared_file_with_their_own_positions() {
+        let mut session = held_session();
+        let first;
+        {
+            let mut ctx = session.enter();
+            let before = ctx.host().unknown_host_call_count();
+            first = open_text(&mut ctx).unwrap();
+            assert_eq!(read_text(&mut ctx, &first), Some(Value::Int(97)));
+            assert!(ctx.only_text_readers_open_on_path("config/held.json"));
+            let second = open_text(&mut ctx).unwrap();
+            assert_eq!(read_text(&mut ctx, &second), Some(Value::Int(97)));
+            assert_eq!(read_text(&mut ctx, &first), Some(Value::Int(98)));
+            assert_eq!(read_text(&mut ctx, &second), Some(Value::Int(98)));
+            close_stream(&mut ctx, "java/io/FileReader", &second);
+            // Closing one leaves the other open, readable and holding the file.
+            assert!(ctx.stream_open_on_path(HELD));
+            assert_eq!(read_text(&mut ctx, &second), None);
+            assert_eq!(read_text(&mut ctx, &first), Some(Value::Int(99)));
+            assert_eq!(read_text(&mut ctx, &first), Some(Value::Int(-1)));
+            assert_eq!(ctx.host().unknown_host_call_count(), before);
+        }
+        // The rows and positions outlive a collection point.
+        session.collection_point().unwrap();
+        let mut ctx = session.enter();
+        let third = open_text(&mut ctx).unwrap();
+        assert_eq!(read_text(&mut ctx, &third), Some(Value::Int(97)));
+        assert_eq!(read_text(&mut ctx, &first), Some(Value::Int(-1)));
+        close_stream(&mut ctx, "java/io/FileReader", &first);
+        assert!(ctx.stream_open_on_path(HELD));
+        close_stream(&mut ctx, "java/io/FileReader", &third);
+        assert!(!ctx.stream_open_on_path(HELD));
+    }
+
+    /// A reader Java collected unclosed is not closed: the file stays held, by text readers
+    /// only, so the answer does not depend on when the collector ran.
+    #[test]
+    fn a_global_epoch_keeps_an_independently_owned_copy() {
+        let mut session = held_session();
+        let mut ctx = session.enter();
+        let first = open_text(&mut ctx).unwrap();
+        assert_eq!(read_text(&mut ctx, &first), Some(Value::Int(97)));
+        ctx.note_counted_call(
+            &io_member("demo/Plugin", "skipped", "()V"),
+            OperandTier::Other,
+        );
+        assert!(ctx.runtime.io_file_unknown("/"));
+        assert!(!ctx.runtime.io_file_unknown(HELD));
+        assert!(ctx.only_text_readers_open_on_path(HELD));
+        let second = open_text(&mut ctx).unwrap();
+        assert_eq!(read_text(&mut ctx, &first), Some(Value::Int(98)));
+        assert_eq!(read_text(&mut ctx, &second), Some(Value::Int(97)));
+        ctx.mark_file_unknown(HELD);
+        assert!(!ctx.only_text_readers_open_on_path(HELD));
+        assert!(open_text(&mut ctx).is_none());
+    }
+
+    #[test]
+    fn a_collected_text_reader_still_holds_and_still_shares() {
+        let mut session = held_session();
+        let mut ctx = session.enter();
+        for _ in 0..2 {
+            let leaked = open_text(&mut ctx).unwrap();
+            ctx.forget_stream(&leaked);
+            assert!(ctx.stream_open_on_path(HELD));
+            assert!(ctx.only_text_readers_open_on_path(HELD));
+        }
+        assert_eq!(open_stream(&mut ctx, "java/io/FileInputStream", HELD), None);
+        // A write-open retires the lot. The readers after it see the new bytes.
+        let live = open_text(&mut ctx).unwrap();
+        let output = open_stream(&mut ctx, "java/io/FileOutputStream", HELD).unwrap();
+        assert_eq!(read_text(&mut ctx, &live), None);
+        assert_eq!(open_text(&mut ctx), None, "a writer holds the file");
+        let write = io_member("java/io/FileOutputStream", "write", "(I)V");
+        ctx.call_member(Access::Virtual, write, Some(&output), &[Value::Int(122)])
+            .unwrap();
+        close_stream(&mut ctx, "java/io/FileOutputStream", &output);
+        for _ in 0..2 {
+            let fresh = open_text(&mut ctx).unwrap();
+            assert_eq!(read_text(&mut ctx, &fresh), Some(Value::Int(122)));
+        }
+        assert_eq!(read_text(&mut ctx, &live), None);
+    }
+
+    /// A byte reader left open beside a text reader ends the exception, in either order.
+    #[test]
+    fn a_collected_byte_reader_ends_the_text_exception() {
+        for text_first in [true, false] {
+            let mut session = held_session();
+            let mut ctx = session.enter();
+            let bytes = open_stream(&mut ctx, "java/io/FileInputStream", HELD).unwrap();
+            assert!(!ctx.only_text_readers_open_on_path(HELD));
+            // Two readers of unlike kinds are never open together through the verdict, so the
+            // text one is made directly.
+            let text = ctx.allocate("java/io/FileReader").unwrap();
+            ctx.retain(&text);
+            let open = io_member("java/io/FileReader", "<init>", "(Ljava/lang/String;)V");
+            let key = expect_ref(&text).unwrap().clone();
+            ctx.runtime
+                .io_open_reader(&open, &key, HELD, true, None)
+                .unwrap();
+            let order = if text_first {
+                [&text, &bytes]
+            } else {
+                [&bytes, &text]
+            };
+            for stream in order {
+                ctx.forget_stream(stream);
+            }
+            assert!(ctx.stream_open_on_path(HELD));
+            assert!(!ctx.only_text_readers_open_on_path(HELD));
+            assert_eq!(open_text(&mut ctx), None, "text first: {text_first}");
+        }
+    }
+
+    #[test]
+    fn every_other_open_file_keeps_its_one_stream() {
+        // Only supplied, not declared.
+        let plain = "/horizon/game/config/plain.json";
+        let mut session = held_session();
+        let mut ctx = session.enter();
+        open_stream(&mut ctx, "java/io/FileReader", plain).unwrap();
+        assert!(!ctx.only_text_readers_open_on_path(plain));
+        assert_eq!(open_stream(&mut ctx, "java/io/FileReader", plain), None);
+
+        // Another kind of stream on either side.
+        for (held, next) in [
+            ("java/io/FileInputStream", "java/io/FileReader"),
+            ("java/io/FileReader", "java/io/FileInputStream"),
+            ("java/io/FileOutputStream", "java/io/FileReader"),
+            ("java/io/FileWriter", "java/io/FileReader"),
+        ] {
+            let mut session = held_session();
+            let mut ctx = session.enter();
+            open_stream(&mut ctx, held, HELD).unwrap();
+            assert_eq!(open_stream(&mut ctx, next, HELD), None, "{held}, {next}");
+        }
+
+        type Change = fn(&mut HostContext<'_, '_>);
+        let changes: [(&str, Change); 5] = [
+            ("unknown file", |ctx| ctx.mark_file_unknown(HELD)),
+            ("unknown parent", |ctx| {
+                ctx.mark_path_unknown("/horizon/game/config")
+            }),
+            ("unknown root file contents", |ctx| {
+                ctx.mark_file_unknown("/")
+            }),
+            ("worker", |ctx| {
+                ctx.withdraw_text_readers("config/held.json")
+            }),
+            ("other bytes", |ctx| {
+                let bytes = b"abd".to_vec();
+                ctx.runtime.io_file_bytes.insert(HELD.into(), bytes);
+            }),
+        ];
+        for (name, change) in changes {
+            for collected in [false, true] {
+                let mut session = held_session();
+                let mut ctx = session.enter();
+                let reader = open_text(&mut ctx).unwrap();
+                if collected {
+                    ctx.forget_stream(&reader);
+                }
+                assert!(ctx.only_text_readers_open_on_path(HELD), "{name}");
+                change(&mut ctx);
+                assert!(ctx.stream_open_on_path(HELD), "{name}");
+                assert!(!ctx.only_text_readers_open_on_path(HELD), "{name}");
+                assert_eq!(open_text(&mut ctx), None, "{name}, {collected}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_file_shares_again_once_its_readers_are_closed() {
+        let mut session = held_session();
+        let mut ctx = session.enter();
+        let reader = open_text(&mut ctx).unwrap();
+        ctx.withdraw_text_readers(HELD);
+        assert_eq!(read_text(&mut ctx, &reader), Some(Value::Int(97)));
+        assert_eq!(open_text(&mut ctx), None);
+        close_stream(&mut ctx, "java/io/FileReader", &reader);
+        open_text(&mut ctx).unwrap();
+        open_text(&mut ctx).unwrap();
     }
 
     #[test]

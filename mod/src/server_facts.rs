@@ -28,6 +28,9 @@
 //!   `isCreative()` in a `BEFORE` listener ([`player_creative`], `runtime/facade_break_mode.rs`).
 //! - **Breaking player's tags.** `EntityRef::tags` of the same player's current body, for
 //!   `entityTags()` ([`player_tags`], `runtime/facade_tags.rs`).
+//! - **Breaking player's main hand.** The same player's selected hotbar slot, with the item's live
+//!   tags, its durability and whether it is the right tool for an oak log ([`breaking_hand`],
+//!   `runtime/facade_break_hand.rs`).
 //! - **Interaction ranges.** The clicking player's own `block_interaction_range` and
 //!   `entity_interaction_range`, value and base ([`interaction_ranges`],
 //!   `runtime/facade_attributes.rs`).
@@ -55,11 +58,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mod_api::{Hand, Host, ItemKey, ItemStack, PlayerRef, ScoreHolder, ServerHost};
+use mod_api::{
+    BlockMetadata, Hand, Host, HostBlockStates, ItemKey, ItemStack, PlayerRef, ScoreHolder,
+    ServerHost, Tag,
+};
 
 use crate::runtime::events::{
-    FacadeAbilities, FacadeFrame, FacadeRange, FacadeStack, FacadeTeam, FacadeVisibility,
-    GameRuleValue, HeldItems, ServerFacts,
+    BreakHand, Durability, FacadeAbilities, FacadeFrame, FacadeRange, FacadeStack, FacadeTeam,
+    FacadeVisibility, GameRuleValue, HeldItems, ServerFacts,
 };
 
 /// The interpreter's virtual game folder (`FabricLoader.getGameDir()`).
@@ -658,6 +664,84 @@ pub(crate) fn attacking_hand(host: &dyn ServerHost, uuid: u128) -> Option<HeldIt
         })
     })
     .flatten()
+}
+
+/// What the player `uuid` breaks a block with: the stack in the selected hotbar slot of their live
+/// inventory. As at an attack ([`attacking_hand`]), a slot that gives none, empty or unreadable, is
+/// `None`, which refuses the read. Of the stack's further facts, one the host does not give is left
+/// out and refuses alone. Best-effort, as in [`player_abilities`].
+pub(crate) fn breaking_hand(host: &dyn ServerHost, uuid: u128) -> Option<BreakHand> {
+    static HAND: AtomicBool = AtomicBool::new(false);
+    static TAGS: AtomicBool = AtomicBool::new(false);
+    static DURABILITY: AtomicBool = AtomicBool::new(false);
+    static TOOL: AtomicBool = AtomicBool::new(false);
+    let (held, stack) = read_or_warn("PlayerRef::with_inventory", &HAND, || {
+        let player = host.player(uuid)?;
+        let selected = u32::try_from(player.selected_slot(host)?).ok()?;
+        if selected >= 9 {
+            return None;
+        }
+        let held = player
+            .with_inventory(host, |view| view.get(selected)?.project())
+            .flatten()?;
+        let stack = facade_stack(host, held.item(), held.count())?;
+        Some((held, stack))
+    })
+    .flatten()?;
+    let tags = read_or_warn("Tags::item_tags", &TAGS, || {
+        let tags = host.tags().item_tags(held.item())?;
+        Some(tags.iter().map(ToString::to_string).collect())
+    })
+    .flatten();
+    let durability = read_or_warn("ItemsHost::item_default_component", &DURABILITY, || {
+        durability(host, &held)
+    })
+    .unwrap_or_default();
+    let cuts_oak_log = read_or_warn("BlockStates::is_correct_tool_for_drops", &TOOL, || {
+        let states = host.block_states();
+        let oak = states
+            .default_state(states.key("minecraft:oak_log")?)
+            .ok()?;
+        states.is_correct_tool_for_drops(&held, oak)
+    })
+    .flatten();
+    Some(BreakHand {
+        stack,
+        tags,
+        durability,
+        cuts_oak_log,
+    })
+}
+
+/// `ItemStack.isDamageableItem()` of `stack`, with its maximum and stored damage: the stack's own
+/// component patch over its item's defaults. A value that is no plain number is unknown.
+fn durability(host: &dyn ServerHost, stack: &ItemStack) -> Durability {
+    let component = |id: &str| -> Option<Tag> {
+        if let Some(patch) = stack.components().map(|components| components.as_nbt()) {
+            if patch.contains_key(&format!("!{id}").as_str().into()) {
+                return None;
+            }
+            if let Some(value) = patch.get(&id.into()) {
+                return Some(value.clone());
+            }
+        }
+        host.item_default_component(stack.item(), id)
+    };
+    let max = component("minecraft:max_damage");
+    // Damage is carried apart from the patch, which only says that it was removed.
+    let damage = match stack.damage_component() {
+        Some(damage) => i32::try_from(damage).ok().map(Tag::Int),
+        None => component("minecraft:damage"),
+    };
+    if stack.damage_component().is_some() && damage.is_none() {
+        return Durability::Unknown;
+    }
+    match (max, damage) {
+        (None, _) | (_, None) => Durability::None,
+        _ if component("minecraft:unbreakable").is_some() => Durability::None,
+        (Some(Tag::Int(max)), Some(Tag::Int(damage))) => Durability::Worn { max, damage },
+        _ => Durability::Unknown,
+    }
 }
 
 /// Pose of the server player's body at the start of this break.

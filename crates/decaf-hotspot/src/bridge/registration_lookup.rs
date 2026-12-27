@@ -78,26 +78,44 @@ impl State {
         Ok(known)
     }
 
-    /// Whether `registry` is a built-in registry that still takes entries, of a class whose
-    /// `createRegistrationLookup` is known.
-    fn open_registry(&mut self, env: &mut JNIEnv, registry: &JObject) -> Result<bool, Fail> {
-        if registry.is_null() || !self.entity_types_open() {
-            return Ok(false);
+    /// Why `registry` is not a built-in registry that still takes entries, of a class whose
+    /// `createRegistrationLookup` is known. `None`: it is one.
+    fn registry_blocker(
+        &mut self,
+        env: &mut JNIEnv,
+        registry: &JObject,
+    ) -> Result<Option<&'static str>, Fail> {
+        if registry.is_null() {
+            return Ok(Some("a null registry"));
+        }
+        if !self.entity_types_open() {
+            return Ok(Some("outside the window before the delayed freeze"));
         }
         let value = self.decode_value(env, registry, "Ljava/lang/Object;")?;
         if !self.backend.host().registration_lookup_exact(&value) {
-            return Ok(false);
+            return Ok(Some("the host's registry, freeze or Mixin check"));
         }
         let Value::Host(handle) = &value else {
-            return Ok(false);
+            return Ok(Some("not a host registry"));
         };
         if !handle.canonical() || !self.backend.host().is_strongly_reachable_handle(handle) {
-            return Ok(false);
+            return Ok(Some("a registry without a lasting identity"));
         }
         if !matches!(self.exact_shim_class(handle), Some(REGISTRY | DEFAULTED)) {
-            return Ok(false);
+            return Ok(Some("a registry of an unproven class"));
         }
-        self.is_instance_of(env, registry, REGISTRY)
+        if !self.is_instance_of(env, registry, REGISTRY)? {
+            return Ok(Some("a Java object that is not a MappedRegistry"));
+        }
+        Ok(None)
+    }
+
+    /// The host counts the factory because of `why`. Said only under the epoch ladder: it changes
+    /// no answer.
+    fn lookup_declined(why: &str) {
+        if horizon_native_java::epoch_ladder::on() {
+            eprintln!("decaf: {ACQUIRE} declined: {why}");
+        }
     }
 
     /// Answers the factory, and the members of the lookup it made. `None` leaves the call to the
@@ -120,22 +138,33 @@ impl State {
         } else {
             return Ok(None);
         };
-        if route.kind != expected
-            || self.backend.host_only
-            || !self.facts.pinned_fabric_surface()
-            || !self.routes.uses_facts(&self.facts)
-            || !self.lookup_surface(env)?
-        {
+        let blocker = if route.kind != expected {
+            Some("another route kind")
+        } else if self.backend.host_only {
+            Some("host only")
+        } else if !self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts) {
+            Some("facts that are not the pinned ones")
+        } else if !self.lookup_surface(env)? {
+            Some("a shim class that is not the pinned one")
+        } else {
+            None
+        };
+        if let Some(why) = blocker {
+            if factory {
+                Self::lookup_declined(why);
+            }
             return Ok(None);
         }
         let args = args.filter(|a| !a.is_null());
         let arity = args.map_or(Ok(0), |a| env.get_array_length(a))? as usize;
         if factory {
             let Some(args) = args.filter(|_| arity == 1 && recv.is_null()) else {
+                Self::lookup_declined("other operands");
                 return Ok(None);
             };
             let registry = env.get_object_array_element(args, 0)?;
-            if !self.open_registry(env, &registry)? {
+            if let Some(why) = self.registry_blocker(env, &registry)? {
+                Self::lookup_declined(why);
                 return Ok(None);
             }
             self.backend.host_calls += 1;
@@ -168,7 +197,9 @@ impl State {
                 return Ok(None);
             };
             let registry = env.get_object_array_element(args, 0)?;
-            if !self.open_registry(env, &registry)? || !self.is_instance_of(env, recv, LOOKUP)? {
+            if self.registry_blocker(env, &registry)?.is_some()
+                || !self.is_instance_of(env, recv, LOOKUP)?
+            {
                 return Ok(None);
             }
             env.set_field(recv, "this$0", REGISTRY_DESC, JValue::Object(&registry))?;

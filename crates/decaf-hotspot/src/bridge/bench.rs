@@ -7740,9 +7740,9 @@ mod tests {
         std::fs::remove_dir_all(out).unwrap();
     }
 
-    /// ServerCore's `BreedingCap` initializer under edited registries. The two sessions differ
-    /// only in whether an earlier `Bootstrap.bootStrap` call is excluded. The key stays unknown in
-    /// both: the 26.3 registry answers `minecraft:pig` for FROG under such an edit.
+    /// ServerCore's `BreedingCap` initializer under edited registries, on each side. A side's two
+    /// sessions differ only in whether an earlier `Bootstrap.bootStrap` call is excluded. The key
+    /// stays unknown in all: the 26.3 registry answers `minecraft:pig` for FROG under such an edit.
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn edited_registry_entity_constants_at_set_construction() {
@@ -7765,11 +7765,15 @@ mod tests {
         // SAFETY: all JNI references stay within this attachment.
         let mut env = unsafe { attachment.raw_env() };
         crate::sandbox::register(&mut env).unwrap();
-        for proven in [true, false] {
+        for (side, proven) in [
+            ("SERVER", true),
+            ("SERVER", false),
+            ("CLIENT", true),
+            ("CLIENT", false),
+        ] {
             super::super::scope(&mut env, |env| {
                 let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
-                // The host defaults to the client, which has no bootstrap proof.
-                let host = StdHost::with_counted_history().with_environment_type("SERVER");
+                let host = StdHost::with_counted_history().with_environment_type(side);
                 let _session = install(State::try_new(host, facts)?);
                 with(|s| {
                     let edit = "demo/RegistryEdit";
@@ -7785,6 +7789,8 @@ mod tests {
                     }
                     assert_eq!(selection.prove_bootstrap(&scan).is_ok(), proven);
                     host.install_game_mixins(GameMixins::Selected(selection.into()));
+                    // As the loader does before a `main` entrypoint. A server ignores it.
+                    host.begin_client_entrypoints();
                 });
                 let mut read = |field: &str| {
                     env.call_static_method(
@@ -7819,6 +7825,25 @@ mod tests {
                     .map_err(|_| crate::java_error(env))?;
                 let size = env.call_method(&set, "size", "()I", &[]).unwrap();
                 assert_eq!(size.i().unwrap(), 2);
+                let map = env
+                    .call_static_method(
+                        "java/util/Map",
+                        "of",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;",
+                        &[JValue::Object(&key), JValue::Object(&set)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let types = env
+                    .call_method(
+                        &map,
+                        "get",
+                        "(Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[JValue::Object(&frog)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&types, &set).unwrap());
                 assert!(env.is_same_object(&key, &frog).unwrap());
                 assert!(!env.is_same_object(&tadpole, &frog).unwrap());
                 with(|s| assert_eq!(s.backend.host().unknown_host_call_count(), 0));

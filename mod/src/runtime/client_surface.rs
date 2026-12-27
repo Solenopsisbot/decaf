@@ -2214,6 +2214,42 @@ impl StdHost {
         }
     }
 
+    /// `SelectItemModelProperty.Type.create`, and calls on the objects it made
+    /// (`client_registrations.rs`). `None` leaves the call to the host, which counts it.
+    pub(crate) fn select_property_call(
+        &mut self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+        numbers: &mut crate::runtime::jar_object::Numbers<'_>,
+    ) -> Option<Result<Value, NativeError>> {
+        match receiver {
+            None => {
+                if r.owner != client_registrations::SELECT_PROPERTY_TYPE
+                    || !self.client_environment()
+                    || !self.select_property_type_exact()
+                {
+                    return None;
+                }
+                let state = &mut self.client.registrations;
+                client_registrations::create_select_type(state, r, args, numbers)
+            }
+            Some(Value::Host(handle)) if self.owns_select_property_type(handle) => {
+                let state = &self.client.registrations;
+                Some(client_registrations::select_type_call(
+                    state, r, handle, args,
+                ))
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// Whether `handle` is a `SelectItemModelProperty.Type` this host made for `Type.create`:
+    /// the only ones a bridge may give a Java object.
+    pub fn owns_select_property_type(&self, handle: &HostRef) -> bool {
+        self.client.registrations.owns_select_type(handle)
+    }
+
     /// A static field the client surface answers: input types, key
     /// categories, and the fields of the `Minecraft` and `Options` stand-ins
     /// (an instance field of a host object reaches the host as a static read
@@ -2240,6 +2276,12 @@ impl StdHost {
         // `java.awt.Color` is a JDK singleton family even on a server host;
         // model both the upper- and lower-case field spellings everywhere.
         if !self.client_environment() && r.owner != "java/awt/Color" {
+            return None;
+        }
+        if r.owner == client_registrations::SELECT_PROPERTIES
+            && r.name == "ID_MAPPER"
+            && !self.select_property_mapper_exact()
+        {
             return None;
         }
         if let Some(value) = client_registrations::static_field(&mut self.client.registrations, r) {
@@ -2523,7 +2565,7 @@ impl StdHost {
             client_registrations::id_mapper_put(&self.client.registrations, r, receiver, args)
         {
             return Some(put.and_then(|put| {
-                if put.replaces_vanilla {
+                if put.counts {
                     self.unknown_host_call(r)?;
                 }
                 client_registrations::record_id_mapper_put(&mut self.client.registrations, put);

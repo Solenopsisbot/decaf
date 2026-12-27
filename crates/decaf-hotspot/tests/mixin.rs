@@ -2607,6 +2607,201 @@ public class Session {
     assert!(!cwd.join("config").exists());
 }
 
+/// MidnightConfig's shape (Repurposed Structures): `loadValuesFromJson` never closes its reader,
+/// and a second `init` opens the file again. Each reader has its own position on a real JVM, and
+/// closing one leaves the others open. Only a declared file on the dispatch thread answers so.
+#[test]
+fn text_readers_share_a_declared_session_config() {
+    let work = work("session-readers");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Readers.java",
+        r#"package demo;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+public class Readers {
+    static final Path HELD = Path.of("config", "held.json");
+    static final Path PLAIN = Path.of("config", "plain.json");
+    static BufferedReader first;
+    static Closeable other;
+    static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
+    static BufferedReader open(Path path) throws IOException { return Files.newBufferedReader(path); }
+    public static void share() throws Exception {
+        first = open(HELD);
+        check("one".equals(first.readLine()), "first");
+        check(Files.exists(HELD), "exists");
+        BufferedReader second = Files.newBufferedReader(HELD, StandardCharsets.UTF_8);
+        check("one".equals(second.readLine()), "second");
+        FileReader a = new FileReader(HELD.toFile());
+        FileReader b = new FileReader("config/held.json");
+        check(a.read() == 'o' && a.read() == 'n' && b.read() == 'o' && a.read() == 'e' && b.read() == 'n', "positions");
+        a.close();
+        check(b.read() == 'e', "b after a closed");
+        second.close();
+        check("two".equals(first.readLine()) && first.readLine() == null, "first after second closed");
+    }
+    // `first` and `b` are still open here, or already collected.
+    public static void later() throws Exception {
+        check(Files.exists(HELD), "exists later");
+        try (BufferedReader again = open(HELD)) {
+            check("one".equals(again.readLine()) && "two".equals(again.readLine()), "again");
+        }
+        check(first.readLine() == null, "first later");
+    }
+    public static void rewrite() throws Exception {
+        try (Writer out = Files.newBufferedWriter(HELD)) { out.write("new"); }
+        first = open(HELD);
+        try (BufferedReader again = open(HELD)) {
+            check("new".equals(again.readLine()) && "new".equals(first.readLine()), "new bytes");
+        }
+    }
+    // A counted boolean reaches the mod as false, and other counted values may be refused.
+    // Only the file's real answer is reported.
+    static void real(Object value, Object answer) {
+        if (answer.equals(value)) throw new AssertionError("OBSERVED " + value);
+    }
+    public static void plain() throws Exception {
+        first = open(PLAIN);
+        real(Files.exists(PLAIN), true);
+    }
+    public static void plainOpen() throws Exception {
+        first = open(PLAIN);
+        real(open(PLAIN).readLine(), "one");
+    }
+    public static void size() throws Exception {
+        first = open(HELD);
+        real(Files.size(HELD), 7L);
+    }
+    public static void fileExists() throws Exception {
+        first = open(HELD);
+        real(HELD.toFile().exists(), true);
+    }
+    public static void whole() throws Exception {
+        first = open(HELD);
+        real(Files.readString(HELD), "one\ntwo");
+    }
+    public static void bytes() throws Exception {
+        first = open(HELD);
+        real(new FileInputStream(HELD.toFile()).read(), (int) 'o');
+    }
+    public static void underBytes() throws Exception {
+        other = new FileInputStream(HELD.toFile());
+        real(Files.exists(HELD), true);
+    }
+    public static void underWriter() throws Exception {
+        other = new FileWriter(HELD.toFile());
+        real(Files.exists(HELD), true);
+    }
+    public static void epoch() throws Exception {
+        System.gc();
+        first = open(HELD);
+        check("one".equals(first.readLine()), "a declared file is read under the epoch");
+        check(Files.exists(HELD), "known copy still exists");
+        try (BufferedReader again = open(HELD)) {
+            check("one".equals(again.readLine()), "independent under epoch");
+            check("two".equals(first.readLine()), "original reader still positioned");
+        }
+    }
+    public static void worker() throws Exception {
+        first = open(HELD);
+        boolean[] answer = {false};
+        Thread thread = new Thread(() -> {
+            try { answer[0] = Files.exists(HELD); } catch (Throwable refused) {}
+        });
+        thread.start();
+        thread.join();
+        real(answer[0], true);
+        real(Files.exists(HELD), true);
+    }
+    public static void workerReader() throws Exception {
+        Thread thread = new Thread(() -> {
+            try { first = open(HELD); } catch (Throwable refused) {}
+        });
+        thread.start();
+        thread.join();
+        check(first != null, "the worker opened the file");
+        real(Files.exists(HELD), true);
+    }
+}"#,
+    )]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let launch = |methods: &[&str]| {
+        let main: Vec<String> = methods
+            .iter()
+            .map(|method| format!("demo.Readers::{method}"))
+            .collect();
+        let jar = rt.jar(
+            &format!("readers-{}.jar", methods[0]),
+            json!({"schemaVersion":1,"id":"readers","version":"1","entrypoints":{"main":main}}),
+            &["demo/Readers"],
+            vec![],
+        );
+        let args = [
+            "--fabric-session-config",
+            "held.json=one\ntwo",
+            "--fabric-config",
+            "plain.json=one",
+        ];
+        let opts = "-Ddecaf.rewrite.cache=off";
+        rt.run_output(&cwd, &[&jar], "main", &parent, opts, &args).0
+    };
+
+    let shared = launch(&["share", "later", "rewrite"]);
+    assert_eq!(shared["failed"], json!([]), "{shared}");
+    for index in 0..3 {
+        assert_eq!(
+            shared["entrypoint_results"][index]["returned"], true,
+            "{shared}"
+        );
+    }
+    // The declaration is counted. No Java call is.
+    let calls = shared["unknown_host_calls"].to_string();
+    assert!(calls.contains("session config files"), "{shared}");
+    assert!(!calls.contains("java/"), "{shared}");
+    let end = &shared["fabric_boot"]["after_entrypoints"];
+    assert_eq!(end["root_unknown"], false, "{shared}");
+    // No reader was closed on the mod's behalf: the file is still reported as open.
+    assert!(end["session_files"][0]["bytes"].is_null(), "{shared}");
+
+    let epoch = launch(&["epoch"]);
+    assert_eq!(epoch["failed"], json!([]), "{epoch}");
+    assert_eq!(
+        epoch["fabric_boot"]["after_entrypoints"]["root_unknown"], true,
+        "{epoch}"
+    );
+    let exists = "java/nio/file/Files#exists(";
+    assert!(
+        !epoch["unknown_host_calls"].to_string().contains(exists),
+        "{epoch}"
+    );
+    for (method, call) in [
+        ("plain", exists),
+        ("plainOpen", exists),
+        ("size", "java/nio/file/Files#size("),
+        ("fileExists", "java/io/File#exists("),
+        ("whole", "java/nio/file/Files#readString("),
+        ("bytes", "java/io/FileInputStream#<init>("),
+        ("underBytes", exists),
+        ("underWriter", exists),
+        ("worker", exists),
+        ("workerReader", exists),
+    ] {
+        let report = launch(&[method]);
+        assert_eq!(observed(&report), "", "{method}, {report}");
+        let failed = report["failed"].to_string();
+        assert!(!failed.contains("AssertionError"), "{method}, {report}");
+        let calls = report["unknown_host_calls"].to_string();
+        assert!(calls.contains(call), "{method}, {report}");
+    }
+    assert!(!cwd.join("config").exists());
+}
+
 /// Serilum's Collective keeps every config in `config/serilum`: it reads the file whole, makes
 /// the directory and writes the file back. Only the declared files answer after the epoch, and
 /// the real `config` folder of the process is neither read nor written.

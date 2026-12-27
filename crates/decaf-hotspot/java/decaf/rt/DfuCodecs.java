@@ -348,6 +348,8 @@ public final class DfuCodecs {
         Object conditionNameCodec;
         Object processorNameCodec;
         String rgbName;
+        final IdentityHashMap<Object, String> rangeNames = new IdentityHashMap<>();
+        Object intervalPair;
         Object compoundNameCodec;
         Object materialNameCodec;
         OptionalDefault emptyComponents;
@@ -4956,6 +4958,70 @@ public final class DfuCodecs {
                 return state.particleNameCodec.toString();
             }
             default -> { return null; }
+        }
+    }
+
+    private static final String INCLUSIVE_RANGE = "net/minecraft/util/InclusiveRange";
+
+    /** Whether {@code element} is the parent DFU's own Codec.INT, DOUBLE or FLOAT object. Their
+     * names are constants, and no mod code runs in them. */
+    static boolean rangeElement(Object element) {
+        if (element == null) return false;
+        try {
+            Class<?> codec = Class.forName("com.mojang.serialization.Codec", true, DfuCodecs.class.getClassLoader());
+            return element == codec.getField("INT").get(null) || element == codec.getField("DOUBLE").get(null)
+                    || element == codec.getField("FLOAT").get(null);
+        } catch (ReflectiveOperationException | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    // 26.3 InclusiveRange.codec 0..23 and ExtraCodecs.intervalCodec 0..94. DFU formats this
+    // private graph once, into the outer Codec$2's name String. No getter or conversion is part
+    // of it. The record function is: UnitDecoder prints Pair::of, which lambda$intervalCodec$3
+    // bci 35 links once for every range, so link the same reference with ExtraCodecs as caller.
+    // A null element is the Codec.INT that InclusiveRange.<clinit> 0..3 passes.
+    static String rangeText(Object element) throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codec = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Object leaf = element == null ? codec.getField("INT").get(null) : element;
+        if (!rangeElement(leaf)) return null;
+        SessionState state = session();
+        synchronized (state.rangeNames) {
+            String known = state.rangeNames.get(leaf);
+            if (known != null) return known;
+            if (!Carriers.isShim(Driver.classFor(INCLUSIVE_RANGE)) || !Carriers.isShim(Driver.classFor(EXTRA_CODECS))
+                    || !Carriers.pinnedClass(Driver.classFor(INCLUSIVE_RANGE),
+                            "91f3f2a5a692f6098be0985806bf599eb3bc5f72e339929d66286bd766cf0a96")
+                    || !Carriers.pinnedClass(Driver.classFor(EXTRA_CODECS),
+                            "0a539c7381fdf89200466117e5e908ae43b5b2272eed689e71f4f27e546c95fb")
+                    || !pinnedRegistrationDefaults(codec) || !recordPairAvailable(parent)
+                    || !Carriers.pinnedClass(Class.forName("com.mojang.serialization.codecs.EitherCodec", false, parent),
+                            "2f3827571901f4a2e5535e9090c8610890764c800ebc3147bfcba60299668db3")) return null;
+            Function<Object, Object> unused = value -> {
+                throw Bridge.countAndRefuse(INCLUSIVE_RANGE, "codec",
+                        "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;", "codec name conversion");
+            };
+            if (state.intervalPair == null) {
+                Class<?> pair = Class.forName("com.mojang.datafixers.util.Pair", false, parent);
+                MethodHandles.Lookup lookup = ownerLookup(EXTRA_CODECS);
+                MethodType of = MethodType.methodType(pair, Object.class, Object.class);
+                state.intervalPair = java.lang.invoke.LambdaMetafactory.metafactory(lookup, "apply",
+                        MethodType.methodType(BiFunction.class),
+                        MethodType.methodType(Object.class, Object.class, Object.class),
+                        lookup.findStatic(pair, "of", of), of).getTarget().invoke();
+            }
+            Method read = codec.getMethod("comapFlatMap", Function.class, Function.class);
+            Method field = codec.getMethod("fieldOf", String.class);
+            Object list = invokeUnwrapped(read, invokeUnwrapped(codec.getMethod("list", codec), null, leaf),
+                    unused, unused);
+            Object record = invokeUnwrapped(read, recordPair(invokeUnwrapped(field, leaf, "min_inclusive"), unused,
+                    invokeUnwrapped(field, leaf, "max_inclusive"), unused, state.intervalPair), unused, unused);
+            Object both = invokeUnwrapped(codec.getMethod("withAlternative", codec, codec), null, list, record);
+            Object either = invokeUnwrapped(codec.getMethod("either", codec, codec), null, leaf, both);
+            String name = invokeUnwrapped(read, either, unused, unused).toString();
+            state.rangeNames.put(leaf, name);
+            return name;
         }
     }
 
