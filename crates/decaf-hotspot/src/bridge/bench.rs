@@ -4002,6 +4002,26 @@ mod tests {
                 EventFiring::new(GameEvent::BlockBreakBefore, Default::default(), context);
             let refused = state(env, &mut independent).unwrap_err();
             assert!(refused.contains("unresolved host identity"), "{refused}");
+            // Use a separate id from the preceding id-only negative control.
+            let mut known = EventContext {
+                pos: Some([154, 200, 172]),
+                block: Some("minecraft:gold_block".into()),
+                break_snapshot: horizon_native_java::events::ClickedState::parse(
+                    "minecraft:gold_block",
+                ),
+                ..EventContext::default()
+            };
+            let mut one = EventFiring::new(
+                GameEvent::BlockBreakBefore,
+                Default::default(),
+                known.clone(),
+            );
+            known.pos = Some([155, 200, 172]);
+            let mut two = EventFiring::new(GameEvent::BlockBreakBefore, Default::default(), known);
+            let a = state(env, &mut one)?;
+            let b = state(env, &mut two)?;
+            assert!(!a.is_null() && !is_placeholder(env, &a));
+            assert!(env.is_same_object(&a, &b).unwrap());
             let mut held = Vec::new();
             let mut x = 152;
             for (event, at) in [

@@ -182,6 +182,9 @@ struct MenuTestHost {
     /// `is_spectator` and `is_invisible` of the player and of the guest.
     spectators: [Option<bool>; 2],
     invisible: [Option<bool>; 2],
+    /// `is_creative` of the player.
+    creative: Option<bool>,
+    crouching: Option<bool>,
     /// The scoreboard; `None` as one the game cannot read.
     board: Option<TestBoard>,
     selected: Option<usize>,
@@ -256,6 +259,8 @@ impl MenuTestHost {
             shift_keys: [Some(false); 2],
             spectators: [Some(false); 2],
             invisible: [Some(false); 2],
+            creative: Some(false),
+            crouching: None,
             board: None,
             selected: Some(0),
             unreadable: None,
@@ -688,6 +693,15 @@ impl Players for PlayerPair {
 #[cfg(decaf_hotspot)]
 pub(crate) fn two_player_host(shift_keys: [Option<bool>; 2]) -> impl ServerHost {
     MenuTestHost::with_guest(shift_keys)
+}
+
+/// One player whose creative mode may be unavailable during a break.
+#[cfg(decaf_hotspot)]
+pub(crate) fn breaking_player_host(mode: Option<bool>, crouching: Option<bool>) -> impl ServerHost {
+    let mut host = MenuTestHost::new(&[], &[]);
+    host.creative = mode;
+    host.crouching = crouching;
+    host
 }
 
 /// Two online players with these invisible flags, for the HotSpot engine's tests.
@@ -1148,6 +1162,9 @@ fn command_selection_resolves_each_body_once_and_distinguishes_incarnations() {
 }
 
 impl mod_api::prelude::EntityStanceBackend for MenuTestHost {
+    fn entity_is_crouching(&self, entity: EntityRef) -> Option<bool> {
+        self.crouching.filter(|_| entity_id(entity) == ENTITY_ID)
+    }
     fn entity_is_shift_key_down(&self, entity: EntityRef) -> Option<bool> {
         self.shift_keys[usize::from(entity_id(entity) == GUEST_ENTITY_ID)]
     }
@@ -1222,7 +1239,7 @@ impl mod_api::prelude::PlayerModesBackend for MenuTestHost {
         Some(false)
     }
     fn player_is_creative(&self, _player: PlayerRef) -> Option<bool> {
-        Some(false)
+        self.creative
     }
     fn player_abilities(&self, _player: PlayerRef) -> Option<mod_api::PlayerAbilities> {
         Some(
@@ -1832,6 +1849,36 @@ fn a_click_reads_the_online_players_base_and_effective_range_separately() {
     assert_eq!(interaction_ranges(&host, UUID + 1), (None, None));
     host.present = false;
     assert_eq!(interaction_ranges(&host, UUID), (None, None));
+}
+
+/// A missing pose stays unknown even when the key flag is present.
+#[test]
+fn a_break_pose_does_not_use_the_shift_key() {
+    use crate::server_facts::player_crouching;
+    let mut host = MenuTestHost::new(&[], &[]);
+    for pose in [Some(true), Some(false), None] {
+        host.crouching = pose;
+        host.shift_keys[0] = Some(pose != Some(true));
+        assert_eq!(player_crouching(&host, UUID), pose);
+        assert_eq!(player_crouching(&host, UUID + 1), None);
+    }
+    host.crouching = Some(true);
+    host.present = false;
+    assert_eq!(player_crouching(&host, UUID), None);
+}
+
+#[test]
+fn a_break_reads_the_online_players_mode() {
+    use crate::server_facts::player_creative;
+    let mut host = MenuTestHost::new(&[], &[]);
+    for mode in [Some(true), Some(false), None] {
+        host.creative = mode;
+        assert_eq!(player_creative(&host, UUID), mode);
+        assert_eq!(player_creative(&host, UUID + 1), None);
+    }
+    host.creative = Some(true);
+    host.present = false;
+    assert_eq!(player_creative(&host, UUID), None);
 }
 
 /// A block click's hands are the live inventory's selected slot and off hand. An empty hand is

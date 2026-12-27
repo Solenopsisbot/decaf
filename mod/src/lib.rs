@@ -2481,6 +2481,13 @@ impl HorizonJava {
                 (context.block_range, context.entity_range) =
                     server_facts::interaction_ranges(host, uuid);
             }
+            // The breaking player's game mode, for `isCreative()` (`facade_break_mode.rs`).
+            if event == GameEvent::BlockBreakBefore
+                && let Some(uuid) = context.player
+            {
+                context.break_creative = server_facts::player_creative(host, uuid);
+                context.break_crouching = server_facts::player_crouching(host, uuid);
+            }
             // The players' `Abilities` as they stand at this firing, for `getAbilities()`
             // (`server_facts::player_abilities`), who is an operator, for `isOp`, who holds
             // sneak, for `isShiftKeyDown()`, and who is seen by whom, for `isInvisibleTo`. Not at
@@ -2899,14 +2906,20 @@ impl HorizonJava {
         face: Option<[i32; 3]>,
         off_hand: Option<bool>,
     ) -> EventContext {
-        let block = host
-            .block_state_string(state)
+        let serialized = host.block_state_string(state);
+        let block = serialized
+            .as_deref()
             .map(|state| state.split('[').next().unwrap_or_default().to_owned());
+        let break_snapshot = match (face, serialized.as_deref()) {
+            (None, Some(text)) => ClickedState::parse(text),
+            _ => None,
+        };
         EventContext {
             level: acting_level(host),
             player: self.acting_player(host),
             pos: Some(pos),
             block,
+            break_snapshot,
             face,
             off_hand,
             ..EventContext::default()
@@ -2976,6 +2989,7 @@ fn destroyed_block_context(
 ) -> EventContext {
     EventContext {
         block_entity: Some(block_entity.is_some()),
+        break_snapshot: None,
         ..block
     }
 }
@@ -5634,6 +5648,20 @@ mod tests {
                 assert_eq!(context.pos, Some([4, 64, -2]));
                 assert_eq!(context.block.as_deref(), Some("minecraft:oak_log"));
                 assert_eq!(context.face, face);
+                assert_eq!(
+                    context.break_snapshot,
+                    if face.is_none() {
+                        ClickedState::parse("minecraft:oak_log[axis=y]")
+                    } else {
+                        None
+                    }
+                );
+                assert!(context.clicked.is_none());
+                assert!(
+                    destroyed_block_context(context, None)
+                        .break_snapshot
+                        .is_none()
+                );
             }
         }
     }

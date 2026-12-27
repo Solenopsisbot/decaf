@@ -24,6 +24,8 @@
 //! - **Abilities.** `PlayerRef::abilities` of every online player (Sunrise's `player_abilities`,
 //!   the server player's own `Abilities`), read at each firing that has a server host, for
 //!   `Player.getAbilities()` (`runtime/facade_abilities.rs`).
+//! - **Breaking player's mode.** `PlayerRef::is_creative` of the player breaking a block, for
+//!   `isCreative()` in a `BEFORE` listener ([`player_creative`], `runtime/facade_break_mode.rs`).
 //! - **Interaction ranges.** The clicking player's own `block_interaction_range` and
 //!   `entity_interaction_range`, value and base ([`interaction_ranges`],
 //!   `runtime/facade_attributes.rs`).
@@ -618,6 +620,26 @@ pub(crate) fn clicked_hands(
             // Not read for a block click, so `isCreative()` stays refused there.
             creative: None,
         })
+    })
+    .flatten()
+}
+
+/// Pose of the server player's body at the start of this break.
+pub(crate) fn player_crouching(host: &dyn ServerHost, uuid: u128) -> Option<bool> {
+    static CROUCH: AtomicBool = AtomicBool::new(false);
+    read_or_warn("EntityRef::is_crouching", &CROUCH, || {
+        crate::sunrise_compat::player_entity(host.player(uuid)?, host)?.is_crouching(host)
+    })
+    .flatten()
+}
+
+/// `Player.isCreative()` of the player `uuid` as a block break starts, from the server player's own
+/// game mode. `None`, which refuses the read (counted), for a player who is not online or whose
+/// mode the host does not give. Best-effort, as in [`player_abilities`].
+pub(crate) fn player_creative(host: &dyn ServerHost, uuid: u128) -> Option<bool> {
+    static CREATIVE: AtomicBool = AtomicBool::new(false);
+    read_or_warn("PlayerRef::is_creative", &CREATIVE, || {
+        host.player(uuid)?.is_creative(host)
     })
     .flatten()
 }

@@ -3919,6 +3919,71 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["PlayerLeft 42", "shutdown"]);
     }
 
+    /// Exercise the dispatch boundary as well as the isolated SDK and JVM reads.
+    #[test]
+    fn a_break_delivers_the_current_mode_and_snapshot_without_inventory() {
+        use crate::live_menu_tests::{UUID, breaking_player_host};
+        use runtime::events::{ClickedState, EventContext};
+        let _serial = serial();
+        let event = GameEvent::BlockBreakBefore;
+        let listeners = vec![listener(event)];
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&seen);
+        install_mock_observed(listeners.clone(), usize::MAX, false, false, move |fire| {
+            if fire.boundary.is_none() {
+                let ctx = &fire.firing.context;
+                received.lock().unwrap().push((
+                    ctx.player,
+                    ctx.break_creative,
+                    ctx.break_crouching,
+                    ctx.break_snapshot.clone(),
+                    ctx.held.is_some() || ctx.clicked.is_some(),
+                ));
+            }
+        });
+        let java = crate::HorizonJava::default();
+        {
+            let mut state = java.state.lock().unwrap();
+            state.loaded = true;
+            state.jars.push(pack_jar("break.jar", listeners));
+        }
+        let mut expected = Vec::new();
+        for (player, mode, answer, text) in [
+            (UUID, Some(true), Some(true), "minecraft:iron_block"),
+            (UUID, Some(false), Some(false), "minecraft:oak_log[axis=y]"),
+            (UUID, None, None, "minecraft:iron_block"),
+            (UUID + 1, Some(true), None, "minecraft:iron_block"),
+        ] {
+            let pose = mode.map(|v| !v);
+            let mut host = breaking_player_host(mode, pose);
+            let snapshot = ClickedState::parse(text).unwrap();
+            expected.push((
+                Some(player),
+                answer,
+                answer.map(|v| !v),
+                Some(snapshot.clone()),
+                false,
+            ));
+            java.fire_bridged(
+                Some(&mut host),
+                crate::Lifecycle::None,
+                event,
+                false,
+                EventContext {
+                    player: Some(player),
+                    pos: Some([2, 65, 4]),
+                    level: Some("minecraft:overworld".into()),
+                    block: Some(snapshot.block.clone()),
+                    break_snapshot: Some(snapshot),
+                    ..EventContext::default()
+                },
+                |_| true,
+            );
+        }
+        shutdown();
+        assert_eq!(*seen.lock().unwrap(), expected);
+    }
+
     /// JourneyMap asks every online player's `isShiftKeyDown()` at the tick's start, so the firing
     /// the pack receives carries both players' flags, read again for each tick.
     #[test]

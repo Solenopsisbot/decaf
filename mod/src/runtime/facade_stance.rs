@@ -27,7 +27,7 @@ use crate::runtime::game_object::handle_key;
 use crate::runtime::{MethodRef, StdHost, Value};
 
 /// `ServerPlayer` and its superclasses down to the class that declares the method.
-const RECEIVERS: [&str; 5] = [
+pub(crate) const RECEIVERS: [&str; 5] = [
     "net/minecraft/server/level/ServerPlayer",
     "net/minecraft/world/entity/player/Player",
     "net/minecraft/world/entity/Avatar",

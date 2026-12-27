@@ -1092,16 +1092,8 @@ impl GameListener {
                     .map(|pos @ [x, y, z]| (pos, marker(format!("block-pos/{x},{y},{z}"))));
             }
         }
-        // Fabric captures the state once and passes it unchanged to each listener.
-        // A matching block id on another break says nothing about its state identity.
-        if self.shape == Some(Shape::BlockBreak)
-            && firing.break_state.as_ref().map(|(id, _)| id) != firing.context.block.as_ref()
-        {
-            firing.break_state = firing
-                .context
-                .block
-                .as_ref()
-                .map(|id| (id.clone(), block_state_marker(id)));
+        if self.shape == Some(Shape::BlockBreak) {
+            firing.prepare_break_state(host);
         }
         let arguments = match self.shape {
             Some(shape) => fabric_arguments(shape, firing)?
@@ -1818,6 +1810,9 @@ pub struct EventContext {
     /// The block id at `pos` (`minecraft:stone`), for a Fabric block-break
     /// callback's `BlockState`. `None` when the host hook does not name it.
     pub block: Option<String>,
+    /// Complete serialization of the break hook's supplied state. Absence of a
+    /// property list in the separate `block` id conveys no such information.
+    pub break_snapshot: Option<ClickedState>,
     /// A `UseBlock`'s state at `pos` in `level`, read from the live world as the click fired
     /// ([`StdHost::clicked_block_state`]). `None` (a chunk that isn't loaded, a host that can't
     /// name the state) refuses the read.
@@ -1869,6 +1864,12 @@ pub struct EventContext {
     pub block_range: Option<FacadeRange>,
     /// The same for `minecraft:entity_interaction_range`.
     pub entity_range: Option<FacadeRange>,
+    /// `Player.isCreative()` of the `player` breaking a block, read by the game as a
+    /// `BlockBreakBefore` starts (`facade_break_mode.rs`). It carries nothing about their hands,
+    /// which `held` would. `None` refuses the read (counted).
+    pub break_creative: Option<bool>,
+    /// Pose of the current body. A player can hold Shift without crouching.
+    pub break_crouching: Option<bool>,
 }
 
 /// One firing of one event, carried across every listener of every jar.
@@ -1895,7 +1896,7 @@ pub struct EventFiring {
     /// Fabric's BlockPos while an attack or break is being delivered.
     dig_pos: Option<([i32; 3], Value)>,
     /// The single BlockState argument of this BEFORE, AFTER or CANCELED event.
-    break_state: Option<(String, Value)>,
+    break_state: Option<(String, bool, Value)>,
     /// The running listener made a call that could have changed the clicked block and had no
     /// answer ([`StdHost::note_unanswered_world_call`]). The host's copy of the firing carries
     /// this, and [`GameListener::leave`] drops it: the call changed nothing in the live world,
@@ -1917,6 +1918,37 @@ pub struct EventFiring {
 }
 
 impl EventFiring {
+    /// Fabric passes the same state to every listener. A state with no
+    /// properties is the sole state of its block, so a fully serialized
+    /// vanilla state like this can also be recognized on the next break.
+    /// Keep the per-event marker if the host only supplied the id, if the
+    /// state has properties, or if the hook reports the removed state (AFTER).
+    fn prepare_break_state(&mut self, host: &mut StdHost) {
+        let Some(block) = self.context.block.as_deref() else {
+            self.break_state = None;
+            return;
+        };
+        let sole = self.context.break_snapshot.as_ref().filter(|state| {
+            matches!(
+                self.event,
+                GameEvent::BlockBreakBefore | GameEvent::BlockBreakCanceled
+            ) && state.block == block
+                && state.properties.is_empty()
+                && crate::vanilla_blocks::is_vanilla_id(block)
+        });
+        if self
+            .break_state
+            .as_ref()
+            .is_some_and(|(id, known, _)| id == block && *known == sole.is_some())
+        {
+            return;
+        }
+        let value = sole
+            .and_then(|state| host.live_block_state(block, &state.properties))
+            .unwrap_or_else(|| block_state_marker(block));
+        self.break_state = Some((block.to_owned(), sole.is_some(), value));
+    }
+
     pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
         for object in self
             .objects
@@ -1924,7 +1956,7 @@ impl EventFiring {
             .map(|(_, o)| o)
             .chain(&self.block_hit)
             .chain(self.dig_pos.iter().map(|(_, value)| value))
-            .chain(self.break_state.iter().map(|(_, value)| value))
+            .chain(self.break_state.iter().map(|(_, _, value)| value))
         {
             crate::heap::visit_value_texts(object, |t| out.push(t));
         }
@@ -2473,13 +2505,16 @@ impl StdHost {
     }
 
     /// Whether the running firing carries a clicked block's state, a player's position, a block
-    /// click's hands or the players' shift keys or visibility, so that
+    /// click's hands, a breaking player's game mode, or the players' shift keys or visibility, so
+    /// that
     /// [`Self::note_unanswered_world_call`] has something to guard.
     pub fn holds_clicked_state(&self) -> bool {
         self.game_event.as_deref().is_some_and(|firing| {
             firing.context.clicked.is_some()
                 || holds_position(firing)
                 || crate::facade_held::holds_hands(firing)
+                || firing.context.break_creative.is_some()
+                || firing.context.break_crouching.is_some()
                 || !firing.facade.player_shift_keys.is_empty()
                 || !firing.facade.player_visibility.is_empty()
         })
@@ -2551,6 +2586,11 @@ impl StdHost {
                 || receiver.into_iter().chain(args).any(stack)
             {
                 firing.hand_call_unanswered = true;
+            }
+            if firing.context.break_crouching.is_some()
+                && on(|owner| owner.starts_with("net/minecraft/network/syncher/"))
+            {
+                firing.player_call_unanswered = true;
             }
             if on(scoreboard_class) {
                 firing.player_call_unanswered = true;
@@ -2811,6 +2851,17 @@ impl StdHost {
             && crate::facade_stance::is_read(r)
         {
             let answer = self.player_shift_key(receiver, *uuid, r, args);
+            return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
+        }
+        // Mode and pose of the breaking player.
+        if let Facade::Player(uuid) = &kind
+            && crate::facade_break_mode::is_read(r)
+            && self
+                .game_event
+                .as_deref()
+                .is_some_and(|firing| firing.event == GameEvent::BlockBreakBefore)
+        {
+            let answer = self.breaking_player_fact(receiver, *uuid, r, args);
             return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
         }
         // Whether a listed player is invisible to another (`facade_visibility.rs`).
@@ -3839,7 +3890,7 @@ fn fabric_arguments(shape: Shape, firing: &EventFiring) -> Result<Vec<Value>, Na
         firing
             .break_state
             .as_ref()
-            .map(|(_, state)| state.clone())
+            .map(|(_, _, state)| state.clone())
             .unwrap_or_else(|| missing("block state"))
     };
     let face = face_name(context.face);
@@ -4348,6 +4399,60 @@ mod tests {
                 Value::Host(read(&mut firing, &mut one)),
                 marker("game/unknown/block position".into())
             );
+        }
+    }
+
+    #[test]
+    fn only_a_complete_single_state_break_reuses_the_default() {
+        let read = |firing: &mut EventFiring| {
+            let listener = GameListener::fabric_in_jvm(firing.event, Value::Int(0)).unwrap();
+            let mut host = StdHost::new();
+            let call = listener.enter(firing, &mut host).unwrap().unwrap();
+            let arg = call.arguments[3].clone();
+            listener.leave(call, firing, &mut host);
+            let Value::Host(state) = arg else {
+                panic!("{arg:?}")
+            };
+            state
+        };
+        let make = |event, id: &str, text: &str| {
+            EventFiring::new(
+                event,
+                Default::default(),
+                EventContext {
+                    pos: Some([155, 200, 172]),
+                    block: Some(id.to_owned()),
+                    break_snapshot: ClickedState::parse(text),
+                    ..Default::default()
+                },
+            )
+        };
+        let iron = "minecraft:iron_block";
+        let before = GameEvent::BlockBreakBefore;
+        let mut firing = make(before, iron, iron);
+        let a = read(&mut firing);
+        assert_eq!(a.key(), "game/default-block-state/minecraft:iron_block");
+        let mut later = make(GameEvent::BlockBreakCanceled, iron, iron);
+        later.context.pos = Some([150, 200, 164]);
+        assert_eq!(a.same_object(&read(&mut later)), Some(true));
+        firing.context.break_snapshot = None;
+        let missing = read(&mut firing);
+        assert_eq!(missing.same_object(&a), None);
+        assert_eq!(missing.same_object(&read(&mut firing)), Some(true));
+        firing.context.break_snapshot = ClickedState::parse(iron);
+        assert_eq!(a.same_object(&read(&mut firing)), Some(true));
+        for (event, id, state) in [
+            (before, iron, "minecraft:iron_block[bad]"),
+            (before, iron, "minecraft:gold_block"),
+            (before, "minecraft:oak_log", "minecraft:oak_log[axis=y]"),
+            (before, "example:rock", "example:rock"),
+            (GameEvent::BlockBreakAfter, iron, iron),
+        ] {
+            let mut event1 = make(event, id, state);
+            let first = read(&mut event1);
+            assert_eq!(first.key(), format!("game/block-state/{id}"));
+            assert_eq!(first.same_object(&read(&mut event1)), Some(true));
+            assert_eq!(first.same_object(&read(&mut make(event, id, state))), None);
         }
     }
 

@@ -137,6 +137,7 @@ mod fabric_resource_conditions;
 mod fabric_version;
 mod facade_abilities;
 mod facade_attributes;
+mod facade_break_mode;
 mod facade_distance;
 mod facade_held;
 mod facade_identity;
