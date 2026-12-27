@@ -3971,6 +3971,37 @@ mod tests {
                 with(|s| listener.leave(call, firing, s.backend.host()));
                 pos
             };
+            let state = |env: &mut JNIEnv, firing: &mut EventFiring| {
+                let listener = GameListener::fabric_in_jvm(firing.event, Value::Int(0)).unwrap();
+                let call = with(|s| listener.enter(firing, s.backend.host()))
+                    .unwrap()
+                    .unwrap();
+                let value = super::super::java_for_or_why(
+                    env,
+                    call.arguments[3].clone(),
+                    "Lnet/minecraft/world/level/block/state/BlockState;",
+                );
+                with(|s| listener.leave(call, firing, s.backend.host()));
+                value
+            };
+            let context = EventContext {
+                pos: Some([153, 200, 172]),
+                block: Some("minecraft:iron_block".into()),
+                ..EventContext::default()
+            };
+            let mut before = EventFiring::new(
+                GameEvent::BlockBreakBefore,
+                Default::default(),
+                context.clone(),
+            );
+            let a = state(env, &mut before)?;
+            let b = state(env, &mut before)?;
+            assert!(!a.is_null() && !is_placeholder(env, &a));
+            assert!(env.is_same_object(&a, &b).unwrap());
+            let mut independent =
+                EventFiring::new(GameEvent::BlockBreakBefore, Default::default(), context);
+            let refused = state(env, &mut independent).unwrap_err();
+            assert!(refused.contains("unresolved host identity"), "{refused}");
             let mut held = Vec::new();
             let mut x = 152;
             for (event, at) in [

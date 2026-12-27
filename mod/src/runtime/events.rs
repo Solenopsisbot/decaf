@@ -1085,11 +1085,23 @@ impl GameListener {
             // Fabric passes one position to all listeners of this firing. A separate
             // event at equal coordinates need not have received the same Java object.
             if firing.dig_pos.as_ref().map(|(pos, _)| *pos) != firing.context.pos {
+                firing.break_state = None;
                 firing.dig_pos = firing
                     .context
                     .pos
                     .map(|pos @ [x, y, z]| (pos, marker(format!("block-pos/{x},{y},{z}"))));
             }
+        }
+        // Fabric captures the state once and passes it unchanged to each listener.
+        // A matching block id on another break says nothing about its state identity.
+        if self.shape == Some(Shape::BlockBreak)
+            && firing.break_state.as_ref().map(|(id, _)| id) != firing.context.block.as_ref()
+        {
+            firing.break_state = firing
+                .context
+                .block
+                .as_ref()
+                .map(|id| (id.clone(), block_state_marker(id)));
         }
         let arguments = match self.shape {
             Some(shape) => fabric_arguments(shape, firing)?
@@ -1882,6 +1894,8 @@ pub struct EventFiring {
     block_hit: Option<Value>,
     /// Fabric's BlockPos while an attack or break is being delivered.
     dig_pos: Option<([i32; 3], Value)>,
+    /// The single BlockState argument of this BEFORE, AFTER or CANCELED event.
+    break_state: Option<(String, Value)>,
     /// The running listener made a call that could have changed the clicked block and had no
     /// answer ([`StdHost::note_unanswered_world_call`]). The host's copy of the firing carries
     /// this, and [`GameListener::leave`] drops it: the call changed nothing in the live world,
@@ -1910,6 +1924,7 @@ impl EventFiring {
             .map(|(_, o)| o)
             .chain(&self.block_hit)
             .chain(self.dig_pos.iter().map(|(_, value)| value))
+            .chain(self.break_state.iter().map(|(_, value)| value))
         {
             crate::runtime::heap::visit_value_texts(object, |t| out.push(t));
         }
@@ -1933,6 +1948,7 @@ impl EventFiring {
             objects: Vec::new(),
             block_hit: None,
             dig_pos: None,
+            break_state: None,
             world_call_unanswered: false,
             player_call_unanswered: false,
             hand_call_unanswered: false,
@@ -3820,10 +3836,10 @@ fn fabric_arguments(shape: Shape, firing: &EventFiring) -> Result<Vec<Value>, Na
             .unwrap_or_else(|| missing("block position"))
     };
     let block_state = || {
-        context
-            .block
-            .as_deref()
-            .map(block_state_marker)
+        firing
+            .break_state
+            .as_ref()
+            .map(|(_, state)| state.clone())
             .unwrap_or_else(|| missing("block state"))
     };
     let face = face_name(context.face);
@@ -4332,6 +4348,56 @@ mod tests {
                 Value::Host(read(&mut firing, &mut one)),
                 marker("game/unknown/block position".into())
             );
+        }
+    }
+
+    #[test]
+    fn a_break_keeps_its_own_block_state_argument() {
+        for event in [
+            GameEvent::BlockBreakBefore,
+            GameEvent::BlockBreakAfter,
+            GameEvent::BlockBreakCanceled,
+        ] {
+            let context = EventContext {
+                block: Some("minecraft:iron_block".into()),
+                pos: Some([153, 200, 172]),
+                ..Default::default()
+            };
+            let mut firing = EventFiring::new(event, Default::default(), context.clone());
+            let read = |firing: &mut EventFiring, host: &mut StdHost| {
+                let listener = GameListener::fabric_in_jvm(event, Value::Int(0)).unwrap();
+                let call = listener.enter(firing, host).unwrap().unwrap();
+                let val = call.arguments[3].clone();
+                listener.leave(call, firing, host);
+                let Value::Host(state) = val else {
+                    panic!("{val:?}")
+                };
+                state
+            };
+            let mut host = StdHost::new();
+            let first = read(&mut firing, &mut host);
+            assert_eq!(first.key(), "game/block-state/minecraft:iron_block");
+            let second = read(&mut firing, &mut StdHost::new());
+            assert_eq!(first.same_object(&second), Some(true));
+            let next = read(
+                &mut EventFiring::new(event, Default::default(), context),
+                &mut host,
+            );
+            assert_eq!(first.same_object(&next), None);
+            firing.context.pos = Some([151, 200, 168]);
+            assert_eq!(first.same_object(&read(&mut firing, &mut host)), None);
+            firing.context.block = Some("minecraft:stone".into());
+            assert_eq!(
+                read(&mut firing, &mut host).key(),
+                "game/block-state/minecraft:stone"
+            );
+            firing.context.block = None;
+            assert_eq!(
+                Value::Host(read(&mut firing, &mut host)),
+                marker("game/unknown/block state".into())
+            );
+            firing.context.block = Some("minecraft:iron_block".into());
+            assert_eq!(first.same_object(&read(&mut firing, &mut host)), None);
         }
     }
 
@@ -4945,13 +5011,21 @@ mod tests {
                 },
             )
         };
-        let without = fabric_arguments(Shape::BlockBreak, &firing(Some(false))).unwrap();
+        let arguments = |mut firing: EventFiring| {
+            let mut host = StdHost::new();
+            let listener = GameListener::fabric_in_jvm(firing.event, Value::Int(0)).unwrap();
+            let call = listener.enter(&mut firing, &mut host).unwrap().unwrap();
+            let args = call.arguments.clone();
+            listener.leave(call, &mut firing, &mut host);
+            args
+        };
+        let without = arguments(firing(Some(false)));
         assert_eq!(without[0], level_marker("minecraft:the_nether"));
         assert_eq!(without[1], player_marker(&EventFacade::default(), 7));
         assert_eq!(without[3], block_state_marker("minecraft:chest"));
         assert_eq!(without[4], Value::Ref(None));
 
-        let with = fabric_arguments(Shape::BlockBreak, &firing(Some(true))).unwrap();
+        let with = arguments(firing(Some(true)));
         assert_eq!(with[4], marker("game/unknown/block-entity".into()));
         let mut host = StdHost::new();
         host.game_event = Some(Box::new(firing(Some(true))));
