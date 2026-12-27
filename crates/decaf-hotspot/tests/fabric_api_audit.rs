@@ -160,10 +160,18 @@ public final class Main implements net.fabricmc.api.ModInitializer {
     }
     if let Some(body) = plugin {
         meta["mixins"] = json!(["fx.mixins.json"]);
-        let config = if body == "mixin" {
-            sources.push(write(&src.join("fx/mixin/LookupMixin.java"), r#"package fx.mixin;
-@org.spongepowered.asm.mixin.Mixin(targets = "net.fabricmc.fabric.impl.lookup.ApiLookupImpl", remap = false)
-public abstract class LookupMixin {}"#));
+        let target = match body {
+            "mixin" => Some("net.fabricmc.fabric.impl.lookup.ApiLookupImpl"),
+            _ => body.strip_prefix("mixin "),
+        };
+        let config = if let Some(target) = target {
+            sources.push(write(
+                &src.join("fx/mixin/LookupMixin.java"),
+                &r#"package fx.mixin;
+@org.spongepowered.asm.mixin.Mixin(targets = "TARGET", remap = false)
+public abstract class LookupMixin {}"#
+                    .replace("TARGET", target),
+            ));
             json!({"mixins":["LookupMixin"]})
         } else {
             sources.push(write(
@@ -3054,6 +3062,79 @@ fn client_transfer_initialization() {
     }
 }
 
+fn mod_event_mod(inputs: &Inputs, work: &Path, mode: &str, plugin: Option<&str>) -> PathBuf {
+    fixture_mod(
+        work,
+        inputs,
+        "eventfixture",
+        plugin,
+        Some((
+            "fx/ModEventProbe.java",
+            include_str!("fixtures/ModEventProbe.java"),
+        )),
+        json!({"main":[format!("fx.ModEventProbe${mode}")]}),
+    )
+}
+
+/// An event for a mod's own callback type: its factory, listener arrays and invoker are the
+/// mod's own objects, on both sides, and nothing about it is counted.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn mod_event_invokers_are_the_factorys_own() {
+    let inputs = inputs();
+    for report in [client_report, server_report] {
+        let work = tempfile::tempdir().unwrap();
+        let jar = mod_event_mod(&inputs, work.path(), "Followed", None);
+        let r = report(&inputs, work.path(), &[&jar]);
+        let (failed, returned) = fixture_rows(&r, "fx.ModEventProbe$Followed");
+        assert_eq!(failed, Vec::<String>::new());
+        assert_eq!(returned, [true], "{}", r["failed"]);
+        for row in r["unknown_host_calls"].as_array().unwrap() {
+            let key = row[0].as_str().unwrap();
+            assert!(
+                !key.starts_with("net/fabricmc/fabric/api/event/Event"),
+                "{row}"
+            );
+        }
+    }
+}
+
+/// What the JVM does not follow keeps the refused, counted invoker.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn unsupported_mod_events_still_refuse_their_invoker() {
+    let inputs = inputs();
+    for (mode, plugin) in [
+        ("Phase", None),
+        ("Ordering", None),
+        ("Foreign", None),
+        (
+            "Mixed",
+            Some("mixin net.fabricmc.fabric.impl.base.event.ArrayBackedEvent"),
+        ),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let jar = mod_event_mod(&inputs, work.path(), mode, plugin);
+        let r = client_report(&inputs, work.path(), &[&jar]);
+        let (failed, returned) = fixture_rows(&r, &format!("fx.ModEventProbe${mode}"));
+        assert_eq!(returned, [false], "{mode}: {}", r["failed"]);
+        assert_eq!(failed.len(), 1, "{mode}: {failed:?}");
+        assert!(
+            failed[0].contains("kind: FabricInvoker") && failed[0].contains("no shim class"),
+            "{mode}: {failed:?}"
+        );
+        assert!(
+            r["bridge_refusals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row.to_string().contains("FabricInvoker")),
+            "{mode}: {}",
+            r["bridge_refusals"]
+        );
+    }
+}
+
 /// A lookup module with other bytes is not the proven one. The registration must refuse by
 /// name; a mod must never go on as if its provider had been kept.
 #[test]
@@ -3708,6 +3789,9 @@ public class Reg {
     assert_eq!(server.counted(REGISTER), 1);
     let early = launch(&i, work, "early", &i.api, &jar, "preLaunch");
     assert_eq!(early.counted(REGISTER), 1);
+    // The pinned registry sync alone is no proof on a client: this selection was not reviewed.
+    let client = launch_report(&i, work, "client", &i.api, &jar, "main-client");
+    assert_eq!(client.counted(REGISTER), 1, "{}", client.report);
 
     let mut archive = ZipArchive::new(fs::File::open(&i.api).unwrap()).unwrap();
     let mut files = Vec::new();

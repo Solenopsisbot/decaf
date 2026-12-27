@@ -852,6 +852,19 @@ A class on no path counts as well. The JVM raises `NoClassDefFoundError` where b
 
 The H8 facts snapshot records loader counts before serializing, distinguishes the interpreted bootstrap phase from entrypoints and includes `nested_entrypoints`. With H6 present, the stage checks the trusted sandbox refusal counter around each invocation. A mod that catches a sandbox exception still leaves a failed stage. H1 owns the VM attachment, native boundary and shutdown after the archive directory drops.
 
+### Events a mod makes
+
+`EventFactory.createArrayBacked(type, factory)` with a callback type the mod's own loader defines keeps the mod's real objects on HotSpot (`decaf/rt/fabric/ModEvents`). The host still allocates the event and records each registration. After that, with the bridge state released, the JVM runs the mod's factory on a typed listener array. It runs once with an empty array before the event is returned, and once per `register`, as `ArrayBackedEvent` of fabric-api-base 2.1.0 does. `invoker()` answers the factory's last result, by identity. A listener or factory exception reaches the mod unchanged. A factory that throws during `register` leaves the listener in place and the old invoker current, as on Fabric.
+
+This needs the pinned transfer module set, whose first module is fabric-api-base, and the five event classes' own digests. No mixin may target those classes, except C2ME's pinned `IArrayBackedEvent`, which only reads the listener array. `invoker()` still refuses these cases with "no shim class".
+
+* an event that saw `addPhaseOrdering` or a phase other than `Event.DEFAULT_PHASE`, because the bridge lacks Fabric's phase sort
+* the three-argument `createArrayBacked(type, empty, factory)` and `createWithPhases`
+* a callback type from the game, a library or the JDK
+* a factory from `EventFactory.invoker`, and Fabric API's own events.
+
+Puzzles Lib 26.3.19 builds its invokers with `Proxy.newProxyInstance(EventFactory.class.getClassLoader(), ...)`. On Fabric that loader is Knot. Here it is the parent shims' loader, which cannot see the mod's callback, so the first factory call would throw. `ModEvents.adapt` replaces that class constant with Puzzles Lib's own class, whose loader is the mod loader, in the one class with the pinned bytes.
+
 ### ModContainer metadata
 
 A mod that asks its container for its metadata or origin (`ModContainer#getMetadata`, `#getOrigin`) gets the object Fabric Loader 0.20.1 builds, or the call is counted. On HotSpot every call on a container dispatches through the shim `ModContainerImpl`, so a call names that class as its owner. Before `hotspot-modmeta` (2026-12-09) no host arm matched it, and every such call was a counted placeholder (real-pack row 4 in [scale.md](scale.md)).

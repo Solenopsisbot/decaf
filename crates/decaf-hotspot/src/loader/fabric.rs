@@ -500,8 +500,14 @@ impl Plan {
             && let Some(path) = self.client_registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
         {
-            crate::bridge::try_with(|s| s.install_delayed_freeze(true))
-                .map_err(|e| format!("installing delayed registry freeze: {e:?}"))?;
+            let simple = client_simple_registry_plan(&self.paths, &self.mixin_rows);
+            crate::bridge::try_with(|s| {
+                s.install_delayed_freeze(true);
+                if simple {
+                    s.admit_client_simple_registries();
+                }
+            })
+            .map_err(|e| format!("installing delayed registry freeze: {e:?}"))?;
         }
         Ok(())
     }
@@ -759,6 +765,48 @@ fn root_plan(paths: &[String], rows: &[String]) -> Option<String> {
             digest.update([0]);
         }
     }
+    Some(format!("{:x}", digest.finalize()))
+}
+
+/// The 26.3 client pack (198 launch jars, 389 selected with nested ones) whose every class
+/// was scanned for code that can reach `BuiltInRegistries.registerSimple` and the registrations that
+/// follow it. Two plain libraries (asyncutil 0.1.0, exp4j 0.4.8) come in two builds of one version.
+/// Either may be selected, so each choice has its digest.
+///
+/// What the review found, with every Mixin of these archives counted whether or not it applies:
+/// * `registerSimple` has one handler, TerraBlender's, which acts only on `MATERIAL_RULE_TYPE`.
+///   `internalRegister` and `checkBootstrapCalled` have none.
+/// * the handlers in `MappedRegistry.<init>` and `register` bind the value, run entry-added
+///   listeners, keep private side tables, or run Wover's element watchers, whose only key is
+///   its biome data registry. None changes the new registry's entries or its identity.
+/// * no class asks for the root registry's entry-added event. A refused entrypoint could otherwise
+///   have hidden a listener, so the archives without Mixins are pinned as well.
+const CLIENT_SIMPLE_REGISTRY_PATHS: usize = 389;
+const CLIENT_SIMPLE_REGISTRY_PLANS: [&str; 4] = [
+    "04045f0ec472a45b099e4ee4a319dcd0f96be8fcd440b0f22c061a3fcdab2277",
+    "03b52d76e4ba5430b53ab50bc927de5a454795778c069716bd8d51f572dd19a5",
+    "4de2bd7b00cf8019a342c5bc5e13fceba64bf57768e34921a59fbb13e5282d83",
+    "e66231a6cb5a33d41d0c8b9f6e82d73dd2b02f61455bd83c402cfbf51e1af0ff",
+];
+
+/// Whether this client is the reviewed selection: every archive in class-path order, then
+/// [`root_plan`]. The count is checked first, so another pack hashes nothing.
+fn client_simple_registry_plan(paths: &[String], rows: &[String]) -> bool {
+    paths.len() == CLIENT_SIMPLE_REGISTRY_PATHS
+        && selection_plan(paths, rows)
+            .is_some_and(|plan| CLIENT_SIMPLE_REGISTRY_PLANS.contains(&plan.as_str()))
+}
+
+fn selection_plan(paths: &[String], rows: &[String]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for path in paths {
+        let archive = fs::File::open(path)
+            .and_then(crate::file_digest::hash)
+            .ok()?;
+        digest.update(archive);
+    }
+    digest.update(root_plan(paths, rows)?.as_bytes());
     Some(format!("{:x}", digest.finalize()))
 }
 
@@ -4447,6 +4495,35 @@ mod tests {
         assert_ne!(root_plan(&paths, &rows).unwrap(), digest);
         rows[3] = "1".into();
         assert_eq!(root_plan(&paths, &rows), None);
+    }
+
+    #[test]
+    fn selection_plan_pins_archives_without_mixins() {
+        let w = tempfile::tempdir().unwrap();
+        let mut paths = ["mixin.jar", "plain.jar"].map(|name| {
+            let path = w.path().join(name);
+            fs::write(&path, name).unwrap();
+            path.to_string_lossy().into_owned()
+        });
+        let mut rows = ["a", "a.json", "10000", "0"].map(String::from);
+        let digest = selection_plan(&paths, &rows).unwrap();
+        // The plain archive has no config row, so only this digest sees it change.
+        let mixins = root_plan(&paths, &rows).unwrap();
+        fs::write(&paths[1], b"listener").unwrap();
+        assert_eq!(root_plan(&paths, &rows).unwrap(), mixins);
+        assert_ne!(selection_plan(&paths, &rows).unwrap(), digest);
+        fs::write(&paths[1], b"plain.jar").unwrap();
+        assert_eq!(selection_plan(&paths, &rows).unwrap(), digest);
+        assert_ne!(selection_plan(&paths[..1], &rows).unwrap(), digest);
+        rows[2] = "17000".into();
+        assert_ne!(selection_plan(&paths, &rows).unwrap(), digest);
+        rows[2] = "10000".into();
+        paths.swap(0, 1);
+        rows[3] = "1".into();
+        assert_ne!(selection_plan(&paths, &rows).unwrap(), digest);
+        fs::remove_file(&paths[0]).unwrap();
+        assert_eq!(selection_plan(&paths, &rows), None);
+        assert!(!client_simple_registry_plan(&paths, &rows));
     }
 
     #[test]

@@ -3717,6 +3717,14 @@ public final class BeProbe {
             with(|s| {
                 s.install_delayed_freeze(true);
                 s.set_registry_initialization(true);
+                // A reviewed client also admits registerSimple there. It proves no holder: the
+                // counts below stay.
+                assert!(!s.simple_registry_phase());
+                s.admit_client_simple_registries();
+                assert!(s.simple_registry_phase());
+                s.set_registry_initialization(false);
+                assert!(!s.simple_registry_phase());
+                s.set_registry_initialization(true);
             });
             let client = env
                 .new_object(OWNER, BE_INIT_DESC, &init)
@@ -3732,6 +3740,11 @@ public final class BeProbe {
             let _ = crate::java_error(env);
             assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), before + 4);
             with(|s| {
+                // A new plan withdraws the admission.
+                s.install_registry_sync(false);
+                s.admit_client_simple_registries();
+                s.set_registry_initialization(true);
+                assert!(!s.simple_registry_phase());
                 s.install_registry_sync(true);
                 s.set_registry_initialization(true);
             });

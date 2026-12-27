@@ -48,7 +48,13 @@ public final class LambdaCastsProbe {
 
     /** Answers how many refusals the mod loader's run raised. */
     public static int run(String jar, String facts) throws Exception {
-        GameMixins.install(List.of(new GameMixins.Missing("ducks", "ducks.WidgetMixin", "game.Widget", Set.of(FOCUS))));
+        // Lithium repeats Iterable on SortedArraySet. The JDK superclass already
+        // implements it, via Set and Collection. Lambda creation needs no weaving.
+        GameMixins.install(List.of(
+                new GameMixins.Missing("ducks", "ducks.WidgetMixin", "game.Widget", Set.of(FOCUS)),
+                new GameMixins.Missing("ducks", "ducks.SortedMixin", "game.Widget$Sorted",
+                        Set.of("java/lang/Iterable"))));
+        GameMixins.requireWoven("java/lang/Iterable", "lambda");
         Driver.open(new String[] {jar}, facts);
         Class<?> mod = Class.forName("mod.LambdaCasts", true, Driver.loader);
         try (var plain = new URLClassLoader(new URL[] {Path.of(jar).toUri().toURL()},

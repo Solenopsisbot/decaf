@@ -13,8 +13,16 @@ use std::{fs, process::Command, time::Duration};
 
 const PROBE: &str = include_str!("fixtures/gamemixins/LambdaCastsProbe.java");
 const MOD: &str = include_str!("fixtures/gamemixins/LambdaCasts.java");
-const GAME: &str =
-    "package game; public class Widget { public static class Button extends Widget {} }";
+const GAME: &str = r#"
+    package game;
+    public class Widget {
+        public static class Button extends Widget {}
+        public static class Sorted extends java.util.AbstractSet<Object> {
+            public int size() { return 0; }
+            public java.util.Iterator<Object> iterator() { return java.util.Collections.emptyIterator(); }
+        }
+    }
+"#;
 
 #[test]
 fn an_added_interface_is_checked_when_the_lambda_runs() {

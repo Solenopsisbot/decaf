@@ -187,6 +187,9 @@ pub struct State {
     delayed_freeze: bool,
     /// Inside a Fabric main initializer that runs before that freeze.
     before_freeze: bool,
+    /// The loader reviewed this whole client selection for `registerSimple`
+    /// ([`State::admit_client_simple_registries`]). `registry_initialization` stays unset there.
+    client_simple_registries: bool,
     root_walk: root_stream::Walk,
     /// `SharedConstants.CHECK_DATA_FIXER_SCHEMA`, the one game field a mod may store.
     schema_flag: schema_flag::SchemaFlag,
@@ -2441,6 +2444,7 @@ impl State {
             registry_initialization: None,
             delayed_freeze: false,
             before_freeze: false,
+            client_simple_registries: false,
             root_walk: root_stream::Walk::Unknown,
             schema_flag: Default::default(),
             server_class: None,
@@ -2851,6 +2855,21 @@ impl State {
     pub(crate) fn install_delayed_freeze(&mut self, selected: bool) {
         self.delayed_freeze = selected;
         self.before_freeze = false;
+        self.client_simple_registries = false;
+    }
+
+    /// Admit `registerSimple`, and nothing else that needs `install_registry_sync`, on a client
+    /// whose exact selection was reviewed (`loader::fabric::client_simple_registry_plan`). Call
+    /// after `install_delayed_freeze`, which withdraws it.
+    pub(crate) fn admit_client_simple_registries(&mut self) {
+        self.client_simple_registries = self.delayed_freeze;
+    }
+
+    /// Inside a main initializer that may install a new simple registry: a server with the
+    /// pinned registry sync, or a reviewed client before its delayed freeze.
+    fn simple_registry_phase(&self) -> bool {
+        self.registry_initialization == Some(true)
+            || (self.client_simple_registries && self.before_freeze)
     }
 
     pub(crate) fn set_registry_initialization(&mut self, active: bool) {
@@ -2866,7 +2885,7 @@ impl State {
     /// back through normal counted dispatch, including placeholder checks.
     fn register_simple(&mut self, env: &mut JNIEnv, args: &[Value]) -> Result<Option<Value>, Fail> {
         const SAM: &str = "net/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap";
-        if self.registry_initialization != Some(true)
+        if !self.simple_registry_phase()
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -7700,6 +7719,11 @@ impl State {
             if let Some(result) = self.converter_read(env, &route, receiver.as_ref(), &answer)? {
                 return Ok(result);
             }
+        }
+        if let Some(listener) =
+            self.mod_event_listener(env, &route, receiver.as_ref(), recv, boxed, &answer)?
+        {
+            return Ok(listener);
         }
         Ok(produced(self, &route, id, stored, answer))
     }

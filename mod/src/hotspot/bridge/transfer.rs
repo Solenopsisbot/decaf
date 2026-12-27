@@ -4,6 +4,7 @@
 use super::*;
 
 const TRANSFER: &str = "decaf/rt/fabric/TransferApi";
+const MOD_EVENTS: &str = "decaf/rt/fabric/ModEvents";
 const BLOCK_LOOKUP: &str = "net/fabricmc/fabric/api/lookup/v1/block/BlockApiLookup";
 const ITEM_LOOKUP: &str = "net/fabricmc/fabric/api/lookup/v1/item/ItemApiLookup";
 const LOOKUP_MAP: &str = "net/fabricmc/fabric/api/lookup/v1/custom/ApiLookupMap";
@@ -60,6 +61,17 @@ pub(crate) enum Call<'l> {
         component: JObject<'l>,
         factory: JObject<'l>,
     },
+    /// An event for a mod's own callback type: its first factory call.
+    ModEvent {
+        value: Value,
+        component: JObject<'l>,
+        factory: JObject<'l>,
+    },
+    /// A listener the host has already recorded for such an event.
+    ModListener {
+        event: JObject<'l>,
+        listener: JObject<'l>,
+    },
     Factory {
         operation: i32,
         args: JObject<'l>,
@@ -101,6 +113,42 @@ impl<'l> Call<'l> {
                     JValue::Object(&initial),
                 )?;
                 Ok(event)
+            }
+            Self::ModEvent {
+                value,
+                component,
+                factory,
+            } => {
+                let events = env
+                    .call_static_method(
+                        MOD_EVENTS,
+                        "create",
+                        "(Ljava/lang/Class;Ljava/util/function/Function;)Ljava/lang/Object;",
+                        &[JValue::Object(&component), JValue::Object(&factory)],
+                    )?
+                    .l()?;
+                let event = retrying(env, |state, env| {
+                    state.encode_value(env, value.clone(), "Lnet/fabricmc/fabric/api/event/Event;")
+                })?;
+                // Null: an event Decaf cannot follow. Its `invoker()` stays refused.
+                if !events.is_null() {
+                    env.set_field(
+                        &event,
+                        "decaf$combinedState",
+                        "Ljava/lang/Object;",
+                        JValue::Object(&events),
+                    )?;
+                }
+                Ok(event)
+            }
+            Self::ModListener { event, listener } => {
+                env.call_static_method(
+                    MOD_EVENTS,
+                    "register",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                    &[JValue::Object(&event), JValue::Object(&listener)],
+                )?;
+                Ok(JObject::null())
             }
             Self::Factory { operation, args } => Ok(env
                 .call_static_method(
@@ -145,6 +193,29 @@ fn nullable_kind(value: &Value, kind: HostKind) -> bool {
     matches!(value, Value::Ref(None)) || matches!(value, Value::Host(h) if h.kind() == kind)
 }
 
+fn event_state<'l>(env: &mut JNIEnv<'l>, event: &JObject) -> Result<JObject<'l>, Fail> {
+    Ok(env
+        .get_field(event, "decaf$combinedState", "Ljava/lang/Object;")?
+        .l()?)
+}
+
+fn unsupported(env: &mut JNIEnv, event: &JObject) -> Result<bool, Fail> {
+    Ok(env.get_field(event, "unsupported", "Z")?.z()?)
+}
+
+fn default_phase(phase: &Value) -> bool {
+    matches!(phase, Value::Host(h)
+        if matches!(h.kind(), HostKind::Identifier | HostKind::FabricStaticIdentifier)
+            && h.key() == "fabric:default")
+}
+
+fn null_operand(message: &str) -> Fail {
+    Fail::Throw {
+        class: "java/lang/NullPointerException".into(),
+        message: Some(message.into()),
+    }
+}
+
 impl State {
     pub(crate) fn supports_transfer_api(&self) -> bool {
         self.facts.pinned_fabric_surface() && self.routes.uses_facts(&self.facts)
@@ -172,15 +243,18 @@ impl State {
             {
                 let args = arguments(env, args, 2)?;
                 let ty = env.get_object_array_element(args, 0)?;
-                if !env
-                    .call_static_method(
-                        TRANSFER,
-                        "combinedType",
-                        "(Ljava/lang/Object;)Z",
-                        &[JValue::Object(&ty)],
-                    )?
-                    .z()?
-                {
+                let mut has_type = |owner: &str, name: &str| -> Result<bool, Fail> {
+                    Ok(env
+                        .call_static_method(
+                            owner,
+                            name,
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&ty)],
+                        )?
+                        .z()?)
+                };
+                let combined = has_type(TRANSFER, "combinedType")?;
+                if !combined && !has_type(MOD_EVENTS, "component")? {
                     return Ok(None);
                 }
                 if !recv.is_null() {
@@ -199,10 +273,18 @@ impl State {
                 if !matches!(&value, Value::Host(h) if h.kind() == HostKind::FabricEvent) {
                     return Ok(Some(Produced::Value(value, Arc::clone(&route.result))));
                 }
-                return Ok(Some(Produced::Transfer(Call::CombinedEvent {
-                    value,
-                    component: ty,
-                    factory,
+                return Ok(Some(Produced::Transfer(if combined {
+                    Call::CombinedEvent {
+                        value,
+                        component: ty,
+                        factory,
+                    }
+                } else {
+                    Call::ModEvent {
+                        value,
+                        component: ty,
+                        factory,
+                    }
                 })));
             }
             RouteKind::Static => {
@@ -245,9 +327,10 @@ impl State {
                         "invoker" | "register" | "addPhaseOrdering"
                     )
                 {
-                    let state = env
-                        .get_field(recv, "decaf$combinedState", "Ljava/lang/Object;")?
-                        .l()?;
+                    let state = event_state(env, recv)?;
+                    if !state.is_null() && self.is_instance_of(env, &state, MOD_EVENTS)? {
+                        return self.mod_event_answer(env, route, event, state, args);
+                    }
                     if !state.is_null() {
                         let state = JObjectArray::from(state);
                         if event.name == "invoker" && event.descriptor == "()Ljava/lang/Object;" {
@@ -317,6 +400,95 @@ impl State {
             )))));
         }
         Ok(Some(Produced::Value(value, Arc::clone(&route.result))))
+    }
+
+    /// `member` on an event whose listeners the JVM keeps. None leaves the call to the host: a
+    /// registration it must record first ([`Self::mod_event_listener`]), or an event used in a
+    /// way Decaf does not follow, whose `invoker()` the host's marker answer then refuses.
+    fn mod_event_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        member: &MethodRef,
+        event: JObject<'l>,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        if unsupported(env, &event)? {
+            return Ok(None);
+        }
+        if member.name == "invoker" {
+            arguments(env, args, 0)?;
+            self.backend.host_calls += 1;
+            return Ok(Some(Produced::GlobalObject(
+                env.get_field(&event, "invoker", "Ljava/lang/Object;")?
+                    .l()?,
+            )));
+        }
+        let last = route.params.len().saturating_sub(1);
+        let mut followed = member.name == "register";
+        if followed {
+            // Fabric checks the phase, then the listener, before it changes anything.
+            let args = arguments(env, args, route.params.len())?;
+            let decoded = self.args(env, args, &route.params, None)?;
+            Door::Host.refuse_placeholder_arguments(&decoded)?;
+            if last == 1 && matches!(decoded[0], Value::Ref(None)) {
+                return Err(null_operand(
+                    "Tried to register a listener for a null phase!",
+                ));
+            }
+            let listener = env.get_object_array_element(args, last as i32)?;
+            if listener.is_null() {
+                return Err(null_operand("Tried to register a null listener!"));
+            }
+            followed = last == 0 || default_phase(&decoded[0]);
+            let ty = env.get_field(&event, "type", "Ljava/lang/Class;")?.l()?;
+            if followed && !env.is_instance_of(&listener, JClass::from(ty))? {
+                // The typed array refuses it: ArrayStoreException, and nothing to record.
+                return Ok(Some(Produced::Transfer(Call::ModListener {
+                    event,
+                    listener,
+                })));
+            }
+        }
+        if !followed {
+            env.set_field(&event, "unsupported", "Z", JValue::Bool(1))?;
+        }
+        Ok(None)
+    }
+
+    /// The registration the host has just recorded, for the JVM's own listener array.
+    pub(super) fn mod_event_listener<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        receiver: Option<&Value>,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+        answer: &Value,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        if !matches!(receiver, Some(Value::Host(h)) if h.kind() == HostKind::FabricEvent)
+            || !matches!(answer, Value::Void)
+            || !self.supports_transfer_api()
+        {
+            return Ok(None);
+        }
+        let member = route.host_member(receiver);
+        if member.owner != "net/fabricmc/fabric/api/event/Event" || member.name != "register" {
+            return Ok(None);
+        }
+        let event = event_state(env, recv)?;
+        if event.is_null()
+            || !self.is_instance_of(env, &event, MOD_EVENTS)?
+            || unsupported(env, &event)?
+        {
+            return Ok(None);
+        }
+        let args = arguments(env, args, route.params.len())?;
+        let listener = env.get_object_array_element(args, route.params.len() as i32 - 1)?;
+        Ok(Some(Produced::Transfer(Call::ModListener {
+            event,
+            listener,
+        })))
     }
 }
 

@@ -160,6 +160,10 @@ final class FabricClassLoader extends ModClassLoader {
     final long transferEpoch;
     private final boolean blockEntities;
     final boolean verifiedBlockEntities;
+    /** The event classes {@link ModEvents} follows are the selected ones. */
+    final boolean modEvents;
+    /** {@link ModEvents}'s answer about the launch's settled mixins, once asked. */
+    volatile Boolean modEventMixins;
 
     // Fabric API 0.168.0+26.3. This plugin reads the selected mods' custom
     // metadata lazily. The generated parent shim cannot run that code and
@@ -330,6 +334,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v2" : "")
                         + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
                         + "\nstatic-invokers-v2"
+                        + (transfer ? "\nmod-events-v1" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-v2-" + LatticeVersion.DIGEST : "")
                         + (clientVersion == null ? "" : "\nimblocker-protocol-v1-" + IMBlockerVersion.DIGEST)
@@ -359,6 +364,7 @@ final class FabricClassLoader extends ModClassLoader {
                 : TransferApi.verify(this) && decaf.rt.Bridge.apiEpoch() > 0 ? decaf.rt.Bridge.apiEpoch() : -1;
         this.blockEntities = transfer && blockEntities;
         verifiedBlockEntities = this.blockEntities && transferEpoch > 0 && BlockEntityBuilders.verify(this);
+        modEvents = transferEpoch > 0 && ModEvents.verify(this);
         int total = 0;
         for (String[] list : lists) total += list.length;
         counts = new AtomicIntegerArray(total);
@@ -536,6 +542,7 @@ final class FabricClassLoader extends ModClassLoader {
                 && !LatticeVersion.DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
             throw decaf.rt.Bridge.refuse(name + ": selected Lattice plugin changed");
         }
+        if (modEvents) result = ModEvents.adapt(name, result);
         return verifiedBlockEntities ? BlockEntityBuilders.adapt(name, result) : result;
     }
 

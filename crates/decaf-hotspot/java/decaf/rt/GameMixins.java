@@ -183,8 +183,9 @@ public final class GameMixins {
     private static final String UNREAD = "?";
 
     private static void collect(String name, Set<String> names) {
-        // No JDK type is a game mixin's target, nor extends one.
-        if (!names.add(name) || name.startsWith("java/")) return;
+        // Keep following JDK parents. A game target can inherit a repeated
+        // interface (such as Iterable) through its library superclass.
+        if (!names.add(name) || name.equals("java/lang/Object")) return;
         try (var in = GameMixins.class.getResourceAsStream("/" + name + ".class")) {
             if (in == null) {
                 names.add(UNREAD);
