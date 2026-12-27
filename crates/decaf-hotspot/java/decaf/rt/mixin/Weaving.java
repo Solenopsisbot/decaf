@@ -39,6 +39,12 @@ public interface Weaving {
         default boolean shimAccessor(String mod, String path, String name) { return false; }
 
         /**
+         * Whether {@code name} (its class file is {@code mixin}) holds only static invokers of
+         * methods one parent shim declares. Its generated proxies count that method and refuse.
+         */
+        default boolean shimInvoker(String name, byte[] mixin) { return false; }
+
+        /**
          * Counted class loads the loader has made on this thread so far (a class H5a counts
          * and still defines). The weaver adds them to {@code Counted.total()}, which counts
          * calls, around selection.

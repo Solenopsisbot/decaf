@@ -1,4 +1,5 @@
-//! 26.3 methods whose operands and results are already JVM constants.
+//! 26.3 methods whose operands are already JVM constants, and whose results are such
+//! constants or a library object over them.
 //! Match the live parent field, so a name in another loader cannot qualify.
 use super::*;
 
@@ -7,6 +8,10 @@ const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorType";
 const DYE: &str = "net/minecraft/world/item/DyeColor";
 const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
 const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
+const PLANE: &str = "net/minecraft/core/Direction$Plane";
+const DIRECTION: &str = "net/minecraft/core/Direction";
+const ITERATORS: &str = "com/google/common/collect/Iterators";
+const ARRAY_ITERATOR: &str = "com/google/common/collect/Iterators$ArrayItr";
 
 // BlockFamily.Variant.<clinit> passes the recipeGroup literal as the
 // third constructor argument. Notably the CUSTOM variants reuse literals.
@@ -85,7 +90,7 @@ impl State {
         args: Option<&JObjectArray>,
     ) -> Result<Option<JObject<'l>>, Fail> {
         let r = &route.member;
-        if !matches!(r.owner.as_str(), VARIANT | GROUP | ARMOR | DYE)
+        if !matches!(r.owner.as_str(), VARIANT | GROUP | ARMOR | DYE | PLANE)
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -172,6 +177,43 @@ impl State {
                 }
                 result
             }
+            // `Iterators.forArray(this.faces)` and nothing else. The launch's
+            // own Guava makes the iterator, so its class, its cursor and what
+            // `next` and `remove` throw are Guava's. Each call makes a new one.
+            (RouteKind::Virtual, PLANE, "iterator", "()Ljava/util/Iterator;", 0) => {
+                let Some(name) = self.block_enum_name(env, recv, PLANE)? else {
+                    return Ok(None);
+                };
+                let Some(faces) = self.backend.host().direction_plane_faces(&name) else {
+                    return Ok(None);
+                };
+                let desc = format!("L{DIRECTION};");
+                if !faces
+                    .iter()
+                    .all(|face| self.routes.fact_static_field(DIRECTION, face, &desc))
+                {
+                    return Ok(None);
+                }
+                self.require_initialized(DIRECTION)?;
+                self.require_initialized(ITERATORS)?;
+                self.require_initialized(ARRAY_ITERATOR)?;
+                let array = env.new_object_array(faces.len() as i32, DIRECTION, JObject::null())?;
+                for (index, face) in (0..).zip(faces) {
+                    let constant = env.get_static_field(DIRECTION, *face, &desc)?.l()?;
+                    if constant.is_null() {
+                        return Ok(None);
+                    }
+                    env.set_object_array_element(&array, index, &constant)?;
+                    env.delete_local_ref(constant)?;
+                }
+                env.call_static_method(
+                    ITERATORS,
+                    "forArray",
+                    "([Ljava/lang/Object;)Lcom/google/common/collect/UnmodifiableIterator;",
+                    &[JValue::Object(&array)],
+                )?
+                .l()?
+            }
             _ => return Ok(None),
         };
         self.backend.host_calls += 1;
@@ -183,7 +225,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::vm::{Vm, VmConfig};
-    use horizon_native_java::{GameMixins, Selection};
+    use horizon_native_java::{GameMixins, LaunchMixinDecisions, Selection};
     use std::process::Command;
 
     // javap of 26.3 DyeColor.<clinit>: each constant's name and fourth argument.
@@ -224,10 +266,9 @@ mod tests {
         with(|s| s.backend.host().unknown_host_call_count())
     }
 
-    /// Every constant's three text getters on the pinned shims, then the Mixin
-    /// selections that may change them, and a getter nothing here answers.
-    #[test]
-    fn dye_text_is_the_constants_own_literal() {
+    /// Run `body` in a session on the pinned shims, in a process of its own: a process
+    /// holds one HotSpot VM. `test` is the calling test's name.
+    fn on_pinned_shims(test: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
         let (Ok(shims), Ok(cp)) = (
             std::env::var("DECAF_MODMETA_SHIMS"),
             std::env::var("DECAF_FABRIC_CP"),
@@ -236,23 +277,28 @@ mod tests {
             eprintln!("skipped: needs the production Fabric shims and runtime");
             return;
         };
-        // A process holds one HotSpot VM.
-        if std::env::var_os("DECAF_DYE_TEXT_CHILD").is_none() {
-            let name = format!(
-                "{}::dye_text_is_the_constants_own_literal",
-                module_path!().split_once("::").unwrap().1
-            );
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
-                .env("DECAF_DYE_TEXT_CHILD", "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if std::env::var_os("DECAF_BLOCK_ENUM_CHILD").is_none() {
+            let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+            // A refused enum field remains bound to the JVM object. Test each
+            // synthetic selection with a new session, as on a new launch.
+            let cases = if test == "plane_iterators_walk_the_live_directions" {
+                6
+            } else {
+                1
+            };
+            for case in 0..cases {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &name, "--nocapture"])
+                    .env("DECAF_BLOCK_ENUM_CHILD", case.to_string())
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
             return;
         }
         let facts = Facts::read(&format!("{shims}/facts.txt")).unwrap();
@@ -272,6 +318,25 @@ mod tests {
         let result = scope(&mut env, |env| {
             crate::sandbox::register(env)?;
             let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            body(env)
+        });
+        attachment.detach().unwrap();
+        // SAFETY: the only attachment is gone.
+        unsafe { vm.destroy() }.unwrap();
+        result.unwrap();
+    }
+
+    fn incomplete(class: &str) -> GameMixins {
+        let mut selection = Selection::default();
+        selection.mark_incomplete(&[class.to_owned()].into());
+        GameMixins::Selected(selection.into())
+    }
+
+    /// Every constant's three text getters on the pinned shims, then the Mixin
+    /// selections that may change them, and a getter nothing here answers.
+    #[test]
+    fn dye_text_is_the_constants_own_literal() {
+        on_pinned_shims("dye_text_is_the_constants_own_literal", |env| {
             for (field, literal) in LITERALS {
                 let constant = dye(env, field);
                 let expected = intern_string(env, literal).unwrap();
@@ -298,11 +363,6 @@ mod tests {
             }
             assert_eq!(count(), 0);
 
-            let incomplete = |class: &str| {
-                let mut selection = Selection::default();
-                selection.mark_incomplete(&[class.to_owned()].into());
-                GameMixins::Selected(selection.into())
-            };
             let constant = dye(env, "LIGHT_BLUE");
             let expected = intern_string(env, "light_blue").unwrap();
             for (selection, exact) in [
@@ -337,9 +397,146 @@ mod tests {
             assert!(count() > before);
             Ok(())
         });
-        attachment.detach().unwrap();
-        // SAFETY: the only attachment is gone.
-        unsafe { vm.destroy() }.unwrap();
-        result.unwrap();
+    }
+
+    fn constant<'l>(env: &mut JNIEnv<'l>, owner: &str, field: &str) -> JObject<'l> {
+        env.get_static_field(owner, field, format!("L{owner};"))
+            .unwrap()
+            .l()
+            .unwrap()
+    }
+
+    fn iterator<'l>(env: &mut JNIEnv<'l>, plane: &JObject) -> Result<JObject<'l>, String> {
+        env.call_method(plane, "iterator", "()Ljava/util/Iterator;", &[])
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))
+    }
+
+    fn has_next(env: &mut JNIEnv, iterator: &JObject) -> Result<bool, String> {
+        env.call_method(iterator, "hasNext", "()Z", &[])
+            .and_then(|v| v.z())
+            .map_err(|_| crate::java_error(env))
+    }
+
+    fn next<'l>(env: &mut JNIEnv<'l>, iterator: &JObject) -> Result<JObject<'l>, String> {
+        env.call_method(iterator, "next", "()Ljava/lang/Object;", &[])
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))
+    }
+
+    fn remove(env: &mut JNIEnv, iterator: &JObject) -> Result<(), String> {
+        env.call_method(iterator, "remove", "()V", &[])
+            .map(|_| ())
+            .map_err(|_| crate::java_error(env))
+    }
+
+    /// Both planes on the pinned shims: the live constants in `<clinit>`'s order, Guava's
+    /// own ends and refusals, a new cursor per call, then the selections that leave the
+    /// call counted, and a method of the plane nothing here answers.
+    #[test]
+    fn plane_iterators_walk_the_live_directions() {
+        on_pinned_shims("plane_iterators_walk_the_live_directions", |env| {
+            const GUAVA: &str = "com/google/common/collect/UnmodifiableListIterator";
+            const EXHAUSTED: &str = "java.util.NoSuchElementException";
+            const UNSUPPORTED: &str = "java.lang.UnsupportedOperationException";
+            let calls = with(|s| s.backend.host_calls);
+            // javap of 26.3 Direction$Plane.<clinit>, 12..34 and 69..76.
+            for (plane, faces) in [
+                ("HORIZONTAL", &["NORTH", "EAST", "SOUTH", "WEST"][..]),
+                ("VERTICAL", &["UP", "DOWN"][..]),
+            ] {
+                let plane = constant(env, PLANE, plane);
+                let walked = iterator(env, &plane)?;
+                let untouched = iterator(env, &plane)?;
+                assert!(env.is_instance_of(&walked, GUAVA).unwrap());
+                assert!(!env.is_same_object(&walked, &untouched).unwrap());
+                assert_eq!(remove(env, &walked).unwrap_err(), UNSUPPORTED);
+                for face in faces {
+                    assert!(has_next(env, &walked)?, "{face}");
+                    let answer = next(env, &walked)?;
+                    let expected = constant(env, DIRECTION, face);
+                    assert!(env.is_same_object(&answer, &expected).unwrap(), "{face}");
+                    // Refused after `next` too, and the cursor stays.
+                    assert_eq!(remove(env, &walked).unwrap_err(), UNSUPPORTED);
+                }
+                for _ in 0..2 {
+                    assert!(!has_next(env, &walked)?);
+                    assert_eq!(next(env, &walked).unwrap_err(), EXHAUSTED);
+                }
+                let first = next(env, &untouched)?;
+                let expected = constant(env, DIRECTION, faces[0]);
+                assert!(env.is_same_object(&first, &expected).unwrap());
+            }
+            assert_eq!(count(), 0);
+            // One call per `iterator()`. The walk itself never enters the bridge.
+            assert_eq!(with(|s| s.backend.host_calls), calls + 4);
+
+            let plane = constant(env, PLANE, "HORIZONTAL");
+            let hooked = || {
+                let rows = [("demo/PlaneEdit".to_owned(), [PLANE.to_owned()].into())].into();
+                GameMixins::Selected(Selection::build(&rows, vec![], &|_| None).into())
+            };
+            let clean = LaunchMixinDecisions::default;
+            let edit = LaunchMixinDecisions::parse(&[format!("demo/PlaneEdit\t1\t{PLANE}")])?;
+            let index: usize = std::env::var("DECAF_BLOCK_ENUM_CHILD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let (case, decisions, selection, exact) = [
+                ("pending", clean(), GameMixins::Pending, false),
+                ("plane unknown", clean(), incomplete(PLANE), false),
+                ("direction unknown", clean(), incomplete(DIRECTION), false),
+                ("plane mixed", edit, hooked(), false),
+                ("other class unknown", clean(), incomplete(ARMOR), true),
+                (
+                    "none",
+                    clean(),
+                    GameMixins::Selected(Default::default()),
+                    true,
+                ),
+            ]
+            .into_iter()
+            .nth(index)
+            .unwrap();
+            with(|s| {
+                let host = s.backend.host();
+                host.set_launch_mixin_decisions(decisions);
+                host.install_game_mixins(selection);
+                assert_eq!(
+                    host.direction_plane_faces("HORIZONTAL").is_some(),
+                    exact,
+                    "{case}"
+                );
+            });
+            let before = count();
+            let answer = iterator(env, &plane);
+            if exact {
+                let answer = answer?;
+                assert!(env.is_instance_of(&answer, GUAVA).unwrap(), "{case}");
+                assert_eq!(count(), before, "{case}");
+            } else {
+                // Refuse either the counted receiver or use of a counted iterator.
+                let error = answer
+                    .and_then(|unknown| has_next(env, &unknown))
+                    .unwrap_err();
+                assert!(
+                    error.contains("Direction$Plane#iterator()"),
+                    "{case}: {error}"
+                );
+                assert_eq!(count(), before + 1, "{case} {error}");
+            }
+            // Only ask about another member while the receiver is known.
+            if exact {
+                let before = count();
+                if env
+                    .call_method(&plane, "stream", "()Ljava/util/stream/Stream;", &[])
+                    .is_err()
+                {
+                    crate::java_error(env);
+                }
+                assert!(count() > before);
+            }
+            Ok(())
+        });
     }
 }

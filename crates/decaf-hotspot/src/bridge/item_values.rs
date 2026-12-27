@@ -160,8 +160,8 @@ const MODIFIER_CTOR: &str = "(Lnet/minecraft/resources/Identifier;DLnet/minecraf
 /// global reference keeps that object, and so its identity, for the whole session, as the static
 /// field keeps it for the game's.
 ///
-/// `entity_surface`, `identity_surface` and `holder_surface` are the pinned-surface checks of
-/// `entity_data.rs`, `player_identity.rs` and `holder_references.rs`, kept here so the session has one field for all.
+/// `entity_surface`, `identity_surface`, `holder_surface` and `poi_surface` are the pinned-surface
+/// checks of `entity_data.rs`, `player_identity.rs`, `holder_references.rs` and `poi_types.rs`, kept here so the session has one field for all.
 #[derive(Default)]
 pub(super) struct Session {
     surface: Option<bool>,
@@ -169,6 +169,7 @@ pub(super) struct Session {
     pub(super) entity_surface: Option<bool>,
     pub(super) identity_surface: Option<bool>,
     pub(super) holder_surface: Option<bool>,
+    pub(super) poi_surface: Option<bool>,
 }
 
 pub(crate) enum Call<'l> {

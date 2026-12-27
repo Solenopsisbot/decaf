@@ -2631,7 +2631,7 @@ impl StdHost {
     /// (JVMS `putfield`), so a merged handler can only after a `@Mutable` shadow or accessor took
     /// `final` off. What a Mixin does in the constructors is [`Self::game_method_exact`]'s
     /// question. `Absent`: true; `Pending`: false.
-    pub(crate) fn game_final_field_kept(&self, owner: &str, name: &str, descriptor: &str) -> bool {
+    pub fn game_final_field_kept(&self, owner: &str, name: &str, descriptor: &str) -> bool {
         match &*self.game_mixins {
             GameMixins::Absent => true,
             GameMixins::Pending => false,
@@ -2839,6 +2839,32 @@ impl StdHost {
                 | DIRECTION_PLANE
                 | HOLDER_REFERENCE_TYPE
         ) || self.game_class_exact(owner)
+    }
+
+    /// The `Direction` constants `Direction$Plane.<plane>.iterator()` walks, in order, or `None`
+    /// when this launch may change them. The caller proves the receiver is that constant.
+    ///
+    /// javap `-c -p` of 26.3: the method is `Iterators.forArray(this.faces)`. `<clinit>` (0..54,
+    /// 57..93) passes the constructor these arrays, `Direction` first (12..34, 69..76), and the
+    /// constructor's `putfield` is the only store of the `private final` field. No method hands
+    /// the array out. `Direction.<clinit>` never reads the plane, and stores its six constants
+    /// before it runs anything else, so no element is `null` whichever class starts first.
+    ///
+    /// Any Mixin on the plane closes this, even one [`class_safe`] allows: an accessor alone
+    /// could hand out the array for a mod to write. Each constant must also be the one 26.3
+    /// declares ([`Self::game_static_exact`]).
+    pub fn direction_plane_faces(&self, plane: &str) -> Option<&'static [&'static str]> {
+        let faces: &'static [&'static str] = match plane {
+            "HORIZONTAL" => &["NORTH", "EAST", "SOUTH", "WEST"],
+            "VERTICAL" => &["UP", "DOWN"],
+            _ => return None,
+        };
+        let descriptor = format!("L{DIRECTION};");
+        (!self.entity_owner_hooked(DIRECTION_PLANE)
+            && faces
+                .iter()
+                .all(|face| self.game_static_exact(DIRECTION, face, &descriptor)))
+        .then_some(faces)
     }
 
     /// A captured vanilla `TagKey`/`ResourceKey` static (`vanilla_values::captured_tag_static`,
@@ -4638,6 +4664,53 @@ mod tests {
             1
         );
         assert!(!hooked.game_enum_exact(DIRECTION_PLANE));
+    }
+
+    /// `Direction$Plane.iterator()` walks 26.3's faces in `<clinit>`'s order. Any Mixin on the
+    /// plane closes it, an accessor for the array included, and so does one on `Direction` that
+    /// may change its constants. One that keeps them (`DirSteps`, lithium's shape) does not.
+    #[test]
+    fn plane_faces_follow_the_selection() {
+        let plain = StdHost::new();
+        assert_eq!(
+            plain.direction_plane_faces("HORIZONTAL"),
+            Some(&["NORTH", "EAST", "SOUTH", "WEST"][..])
+        );
+        assert_eq!(
+            plain.direction_plane_faces("VERTICAL"),
+            Some(&["UP", "DOWN"][..])
+        );
+        assert_eq!(plain.direction_plane_faces("horizontal"), None);
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert_eq!(pending.direction_plane_faces("VERTICAL"), None);
+
+        let Some(classes) = classes(&[mixin(
+            "PlaneFaces",
+            "net.minecraft.core.Direction$Plane",
+            "public interface PlaneFaces { @Accessor(\"faces\") Object[] faces(); }",
+        )]) else {
+            return;
+        };
+        for (mixin, target, kept) in [
+            ("demo/DirSteps", DIRECTION, true),
+            ("demo/DirStaticCache", DIRECTION, false),
+            ("demo/DirData", DIRECTION, false),
+            ("demo/PlaneHook", DIRECTION_PLANE, false),
+            ("demo/PlaneFaces", DIRECTION_PLANE, false),
+        ] {
+            let mut host = host(&classes, &[(mixin, target)]);
+            host.set_launch_mixin_decisions(
+                crate::runtime::LaunchMixinDecisions::parse(&[format!("{mixin}\t1\t{target}")]).unwrap(),
+            );
+            for plane in ["HORIZONTAL", "VERTICAL"] {
+                assert_eq!(
+                    host.direction_plane_faces(plane).is_some(),
+                    kept,
+                    "{mixin} {plane}"
+                );
+            }
+        }
     }
 
     /// `Holder$Reference$Type`'s constants are its enum markers in declaration order, counted

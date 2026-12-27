@@ -17,7 +17,8 @@ use super::StdHost;
 /// `setValue`, `trySetValue`, and `getValue` of anything but an `Integer` above 127.
 /// False for a Mixin, version or helper class the proof does not know.
 ///
-/// Only [`super::hooks`]' graph rule may ask. ferritecore boxes an `Integer` above 127 anew
+/// Only [`super::hooks`] may ask: its graph rule, and its rule for `getBlock` of a state known by
+/// its block id. ferritecore boxes an `Integer` above 127 anew
 /// on every `getValue`, vanilla keeps one box, so `StdHost::state_value` answers none of
 /// those. `isAir` is not covered.
 pub(super) fn proven(host: &StdHost, target: &str, mixin: &str) -> bool {

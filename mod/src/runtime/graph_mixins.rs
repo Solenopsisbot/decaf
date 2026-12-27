@@ -1061,8 +1061,17 @@ mod tests {
             "package other; @org.spongepowered.asm.mixin.Mixin(net.minecraft.world.level.block.state.StateDefinition.class) public abstract class Idle {}",
         ),
         (
+            "other/ReflectingState.java",
+            "package other; @org.spongepowered.asm.mixin.Mixin(net.minecraft.world.level.block.state.StateHolder.class) public abstract class ReflectingState { void initializeNeighbors(Object[][] n) throws Exception { Class.forName(\"java.lang.Object\"); } }",
+        ),
+        (
             "other/IdleHolder.java",
             "package other; @org.spongepowered.asm.mixin.Mixin(net.minecraft.world.level.block.state.StateHolder.class) public abstract class IdleHolder {}",
+        ),
+        // ferritecore's shape: an equivalent method that reaches reflection.
+        (
+            "solo/ReflectingHolder.java",
+            "package solo; @org.spongepowered.asm.mixin.Mixin(net.minecraft.world.level.block.state.StateHolder.class) public abstract class ReflectingHolder { void initializeNeighbors(Object[][] n) throws Exception { Class.forName(\"java.lang.Object\"); } }",
         ),
         (
             "other/fast/HolderAccess.java",
@@ -1627,17 +1636,20 @@ mod tests {
 
         /// Whether it counts `getBlock` of a vanilla block's default state.
         fn block_answer_counts(&self) -> bool {
+            self.state_answer_counts("getBlock", "()Lnet/minecraft/world/level/block/Block;")
+        }
+
+        /// Whether it counts this answer of a vanilla block's default state.
+        fn state_answer_counts(&self, name: &str, descriptor: &str) -> bool {
             let mut session = self.session();
-            let get_block = MethodRef {
+            let answer = MethodRef {
                 owner: format!("{STATE}BlockState"),
-                name: "getBlock".into(),
-                descriptor: "()Lnet/minecraft/world/level/block/Block;".into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
             };
             let state = "game/default-block-state/minecraft:stone";
             let state = crate::runtime::game_object::server_value(state.into());
-            session
-                .enter()
-                .block_state_answer_hooked(&get_block, &state)
+            session.enter().block_state_answer_hooked(&answer, &state)
         }
 
         fn with(&self, change: impl FnOnce(&mut Self)) -> Self {
@@ -2754,6 +2766,47 @@ mod tests {
         let drifted = solo_only.with(|l| l.files.get_mut("solo/SoloMixin").unwrap().push(0));
         assert_eq!(drifted.refused(), "solo: solo/SoloMixin is another version");
         assert!(drifted.counts());
+    }
+
+    /// ferritecore's `FastMapStateHolderMixin` on a click: the proof names `getBlock`, so a proven
+    /// Mixin leaves it answered whatever its code reaches. It says nothing about `isAir`.
+    #[test]
+    fn a_proven_state_mixin_keeps_get_block_and_not_is_air() {
+        let Some(good) = launch() else { return };
+        const MIXIN: &str = "solo/ReflectingHolder";
+        let answers = |l: &Launch| {
+            (
+                l.block_answer_counts(),
+                l.state_answer_counts("isAir", "()Z"),
+            )
+        };
+        let unpinned = good.with(|l| l.selected = vec![(MIXIN, HOLDER)]);
+        assert_eq!(unpinned.judge().0.graph_proven(), 0);
+        assert_eq!(answers(&unpinned), (true, true));
+
+        let pinned = unpinned.with(|l| {
+            l.pins += &format!(
+                "group\tholder\nrecognise\t{HOLDER}\t{MIXIN}\nclass\t{MIXIN}\t{}\ntoken\tsolo\n",
+                hex(&l.files[MIXIN])
+            );
+        });
+        let (selection, refused) = pinned.judge();
+        assert_eq!((selection.graph_proven(), refused), (1, vec![]));
+        assert!(!pinned.counts());
+        assert_eq!(answers(&pinned), (false, true));
+
+        // Another version, an editing plugin, an incomplete selection, or an unknown Mixin with
+        // the same reach beside it: counted again.
+        let drifted = pinned.with(|l| l.files.get_mut(MIXIN).unwrap().push(0));
+        assert!(drifted.block_answer_counts());
+        let edited =
+            pinned.with(|l| l.configs[2] = config("solo", Some("fast.EditingPlugin"), None));
+        assert!(edited.block_answer_counts());
+        let incomplete = pinned.with(|l| l.incomplete = Some(HOLDER));
+        assert!(incomplete.block_answer_counts());
+        let beside = pinned.with(|l| l.selected.push(("other/ReflectingState", HOLDER)));
+        assert_eq!(beside.judge().0.graph_proven(), 1);
+        assert!(beside.block_answer_counts());
     }
 
     /// ModernFix's `PropertyMixin` shape: a constructor handler and an overwrite on a property class

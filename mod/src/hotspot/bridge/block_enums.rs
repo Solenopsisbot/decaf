@@ -1,4 +1,5 @@
-//! 26.3 methods whose operands and results are already JVM constants.
+//! 26.3 methods whose operands are already JVM constants, and whose results are such
+//! constants or a library object over them.
 //! Match the live parent field, so a name in another loader cannot qualify.
 use super::*;
 
@@ -7,6 +8,10 @@ const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorType";
 const DYE: &str = "net/minecraft/world/item/DyeColor";
 const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
 const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
+const PLANE: &str = "net/minecraft/core/Direction$Plane";
+const DIRECTION: &str = "net/minecraft/core/Direction";
+const ITERATORS: &str = "com/google/common/collect/Iterators";
+const ARRAY_ITERATOR: &str = "com/google/common/collect/Iterators$ArrayItr";
 
 // BlockFamily.Variant.<clinit> passes the recipeGroup literal as the
 // third constructor argument. Notably the CUSTOM variants reuse literals.
@@ -85,7 +90,7 @@ impl State {
         args: Option<&JObjectArray>,
     ) -> Result<Option<JObject<'l>>, Fail> {
         let r = &route.member;
-        if !matches!(r.owner.as_str(), VARIANT | GROUP | ARMOR | DYE)
+        if !matches!(r.owner.as_str(), VARIANT | GROUP | ARMOR | DYE | PLANE)
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -171,6 +176,43 @@ impl State {
                     return Ok(None);
                 }
                 result
+            }
+            // `Iterators.forArray(this.faces)` and nothing else. The launch's
+            // own Guava makes the iterator, so its class, its cursor and what
+            // `next` and `remove` throw are Guava's. Each call makes a new one.
+            (RouteKind::Virtual, PLANE, "iterator", "()Ljava/util/Iterator;", 0) => {
+                let Some(name) = self.block_enum_name(env, recv, PLANE)? else {
+                    return Ok(None);
+                };
+                let Some(faces) = self.backend.host().direction_plane_faces(&name) else {
+                    return Ok(None);
+                };
+                let desc = format!("L{DIRECTION};");
+                if !faces
+                    .iter()
+                    .all(|face| self.routes.fact_static_field(DIRECTION, face, &desc))
+                {
+                    return Ok(None);
+                }
+                self.require_initialized(DIRECTION)?;
+                self.require_initialized(ITERATORS)?;
+                self.require_initialized(ARRAY_ITERATOR)?;
+                let array = env.new_object_array(faces.len() as i32, DIRECTION, JObject::null())?;
+                for (index, face) in (0..).zip(faces) {
+                    let constant = env.get_static_field(DIRECTION, *face, &desc)?.l()?;
+                    if constant.is_null() {
+                        return Ok(None);
+                    }
+                    env.set_object_array_element(&array, index, &constant)?;
+                    env.delete_local_ref(constant)?;
+                }
+                env.call_static_method(
+                    ITERATORS,
+                    "forArray",
+                    "([Ljava/lang/Object;)Lcom/google/common/collect/UnmodifiableIterator;",
+                    &[JValue::Object(&array)],
+                )?
+                .l()?
             }
             _ => return Ok(None),
         };

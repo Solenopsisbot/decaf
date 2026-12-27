@@ -37,6 +37,7 @@ mod lanes;
 pub(crate) mod mining_speed;
 pub mod owner_shutdown;
 mod player_identity;
+mod poi_types;
 mod registration_effects;
 mod root_stream;
 mod routes;
@@ -7193,6 +7194,9 @@ impl State {
         {
             return Ok(answer);
         }
+        if let Some(answer) = self.poi_type_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
         if let Some(answer) =
             self.player_identity_answer(env, &route, receiver.as_ref(), recv, args)?
         {
@@ -7376,6 +7380,14 @@ impl State {
         }
         if let Some(hash) = self.state_identity_hash(env, &route, receiver.as_ref(), recv, &args)? {
             return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
+        }
+        if let Some(same) =
+            self.state_identity_equals(env, &route, receiver.as_ref(), recv, boxed, &args)?
+        {
+            return Ok(Produced::Value(
+                Value::Int(same.into()),
+                Arc::clone(&route.result),
+            ));
         }
         if route.member.owner == FILE_TO_ID && route.member.name == "json" {
             match args.as_slice() {
@@ -8961,6 +8973,8 @@ pub(crate) enum Produced<'l> {
     ItemValue(item_values::Call<'l>),
     /// A mod's own `Holder$Reference` (`holder_references.rs`), run with the state released.
     HolderReference(holder_references::Call<'l>),
+    /// A mod's own `PoiType` (`poi_types.rs`), run with the state released.
+    PoiType(poi_types::Call<'l>),
     /// `SynchedEntityData.defineId` and its accessor (`entity_data.rs`), run released.
     EntityData(entity_data::Call<'l>),
     /// `VoxelShape.forAllBoxes`: the mod's consumer, run with the state released.
@@ -10112,6 +10126,15 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::HolderReference(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::PoiType(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {

@@ -612,6 +612,41 @@ impl State {
         Ok(Some(hash))
     }
 
+    /// `BlockState.equals(Object)` on a verified state, with the gates of
+    /// [`Self::state_identity_hash`]. 26.3 `StateHolder.equals` is final and is
+    /// `Object.equals`, so the answer is whether both references are one
+    /// object. Only `null` and another verified state are compared: each
+    /// verified state has one Java object. `None` keeps the counted path.
+    pub(super) fn state_identity_equals(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        receiver: Option<&Value>,
+        recv: &JObject,
+        raw: Option<&JObjectArray>,
+        args: &[Value],
+    ) -> Result<Option<bool>, Fail> {
+        let (Some(state), Some(raw)) = (receiver, raw.filter(|raw| !raw.is_null())) else {
+            return Ok(None);
+        };
+        if route.kind != RouteKind::Virtual
+            || route.is_constructor
+            || route.member.name != "equals"
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self
+                .backend
+                .host()
+                .jvm_state_equals_call(&route.member, state, args)
+        {
+            return Ok(None);
+        }
+        let other = env.get_object_array_element(raw, 0)?;
+        let same = env.is_same_object(recv, &other)?;
+        self.backend.host_calls += 1;
+        Ok(Some(same))
+    }
+
     /// `StateDefinition.getPossibleStates()` on a verified definition, with
     /// the same gates as [`Self::block_answer`]. Counts the answered call and
     /// leaves the list to [`Self::possible_states`], which may be retried.

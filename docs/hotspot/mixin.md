@@ -586,7 +586,8 @@ changes vanilla's answer, so an answer kept with it holds without it too. The we
 nothing there, but a row the index lacks (a config a plugin added during selection) leaves every such gate counting.
 
 Two answers about a graph class come from outside that reading (`hotspot_api/blocks/equivalent.rs`, backed by
-`graph_mixins.rs`): `proven` lets the graph rule, and no other, skip a mixin shown to rebuild the graph as vanilla does,
+`graph_mixins.rs`): `proven` lets the graph rule, and the `getBlock` rule for a state known by its block id, skip a
+mixin shown to rebuild the graph as vanilla does (`isAir` and `defaultBlockState` still read it),
 and `plugin_edits_harmless` counts a class whose mixin brings a config plugin that edits it in `preApply` or `postApply`
 ("State graph Mixins that change no answer" below).
 
@@ -1068,6 +1069,23 @@ The real fields are private static final maps with vanilla registrations. No pop
 The first map operation refuses. Changed accessor bytes retain the ordinary filter.
 `fabric_api_audit::client_accessor_proxies_count_the_actual_maps` takes the two original interfaces from
 the 198 pack directory in `DECAF_CLIENT_MODS` and tests both original and changed targets.
+
+**Static invoker proxies.** An interface mixin that holds only public static `@Invoker` methods goes to Mixin even
+though its game target stays in the parent. Without it, the first call failed on `IllegalClassLoadError` for the
+interface, which Fabric loads (Balm's `PoiTypesAccessor` under Waystones). `StaticInvoker` accepts the interface by
+shape, not by digest, when all of these hold:
+- it names one target, and that target is a parent shim;
+- the shim declares every invoked method, static and with the invoker's exact descriptor. The name is the
+  `@Invoker` value, or Mixin's own inflection of `callFoo` or `invokeFoo`;
+- it has no field, superinterface or other Mixin, MixinExtras or Fabric annotation;
+- its config has no `plugin`, `parent` or `refmap`, and no `mixin.refmap.json` is on the path, since a refmap can
+  rename the invoked method.
+
+Mixin still selects it and generates the proxy. The proxy's call to the synthetic target method becomes a count of
+the real game method followed by `Refused`. The host never ran that method, so a `void` invoker doesn't return
+either. Selection still records the target's missing interface, so a cast or type test against it refuses as before.
+Constructor invokers, instance invokers and every other shape stay filtered. Tested by
+`fabric_api_audit::static_invoker_proxies_refuse_at_the_call` and `balm_poi_invoker_refuses_at_the_call`.
 
 **The same CreativeCore accessor on a dedicated server (P8, w1220).** `creativecore.fabric.mixins.json` lists the
 accessor under `mixins`, so a 26.3 server selects it too, with the same pin. There the counted read of

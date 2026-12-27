@@ -350,7 +350,7 @@ final class Configs {
                     softRoutes.putIfAbsent(name, new LeftOut(modId, name, required, path));
                 }
                 if (compat >= 0 && (weaves(name)
-                        || (applies && owners.shimAccessor(modId, path, name)))) {
+                        || (applies && (owners.shimAccessor(modId, path, name) || shimInvoker(config, name))))) {
                     kept.add(entry);
                     if (applies) {
                         keptHere++;
@@ -509,6 +509,20 @@ final class Configs {
         }
         gameModCache.put(target, result);
         return result;
+    }
+
+    /**
+     * Whether the loader refuses every proxy of static invoker mixin {@code name} at its call
+     * ({@link Weaving.Owners#shimInvoker}). A refmap can rename the invoked method, and a plugin
+     * or a parent config can supply one, so a config with any of them keeps the ordinary filter.
+     */
+    private boolean shimInvoker(JsonObject config, String name) {
+        if (config.has("plugin") || config.has("parent") || config.has("refmap")) return false;
+        try {
+            return owners.shimInvoker(name, Service.classBytes(name));
+        } catch (IOException | ClassNotFoundException unreadable) {
+            return false;
+        }
     }
 
     /** Whether the mixin class {@code name} goes to Mixin (class docs). */

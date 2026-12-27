@@ -5,6 +5,7 @@ import net.minecraft.world.item.DyeColor;
 import net.minecraft.core.Direction;
 import net.minecraft.util.StringRepresentable;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import net.minecraft.world.entity.ai.village.poi.PoiType;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.PipeBlock;
 import net.minecraft.world.level.block.state.BlockBehaviour;
@@ -246,9 +247,15 @@ public final class FactoryBlock extends Block {
         for (BlockState state : set) {
             if (state.hashCode() != System.identityHashCode(state)) throw new AssertionError("state hash");
         }
+        // StateHolder.equals is Object.equals, whichever states share a hash.
+        BlockState next = all.get(all.get(0) == one ? 1 : 0);
+        if (!one.equals(one) || one.equals(next) || next.equals(one) || one.equals(null)
+                || all.indexOf(next) != (all.get(0) == next ? 0 : 1)) {
+            throw new AssertionError("state equals");
+        }
+        poiType(set, one, next);
         // The block keeps the object, so the hash holds across a collection.
         int at = 0;
-        // Not indexOf, which calls equals on states that differ.
         while (all.get(at) != one) ++at;
         int hash = one.hashCode();
         one = null;
@@ -258,6 +265,50 @@ public final class FactoryBlock extends Block {
         if (block.getStateDefinition().getPossibleStates().get(at).hashCode() != hash) {
             throw new AssertionError("state hash after a collection");
         }
+    }
+
+    /** Waystones' {@code new PoiType(set, 1, 1)}: Set.copyOf in the record's own field. */
+    private static void poiType(java.util.Set<BlockState> set, BlockState one, BlockState other) {
+        var copied = new PoiType(set, 1, 2);
+        var states = copied.matchingStates();
+        if (states == set || states != copied.matchingStates() || !states.equals(set)
+                || copied.maxTickets() != 1 || copied.validRange() != 2 || !copied.is(other)) {
+            throw new AssertionError("poi type");
+        }
+        // The copy is the record's own: a later change to the mod's set does not reach it.
+        var mutable = new java.util.HashSet<>(java.util.List.of(one));
+        var single = new PoiType(mutable, 0, 1);
+        mutable.add(other);
+        if (single.matchingStates().size() != 1 || !single.is(one) || single.is(other)) {
+            throw new AssertionError("poi type copy");
+        }
+        // Set.copyOf hands an immutable set back.
+        var fixed = java.util.Set.of(one, other);
+        if (new PoiType(fixed, 1, 1).matchingStates() != fixed
+                || !new PoiType(java.util.Set.of(), 1, 1).matchingStates().isEmpty()) {
+            throw new AssertionError("immutable poi type");
+        }
+    }
+
+    public static final class OddSet extends java.util.HashSet<BlockState> {
+        @Override
+        public Object[] toArray() {
+            ++observations;
+            return super.toArray();
+        }
+    }
+
+    /** One constructor call. The caller reads the counts: only "states" may be answered. */
+    public static void poiTypeOf(String kind, Block block) {
+        BlockState state = block.getStateDefinition().any();
+        java.util.Set<BlockState> set = switch (kind) {
+            case "states" -> new java.util.HashSet<>();
+            case "subclass" -> new OddSet();
+            case "null" -> new java.util.HashSet<>(java.util.Collections.singleton(null));
+            default -> throw new AssertionError(kind);
+        };
+        set.add(state);
+        new PoiType(set, 1, 1);
     }
 
     private static com.google.common.collect.ImmutableList<BlockState> allStates(Block block, int size) {

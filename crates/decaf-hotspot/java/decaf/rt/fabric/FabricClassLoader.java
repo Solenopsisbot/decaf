@@ -178,6 +178,8 @@ final class FabricClassLoader extends ModClassLoader {
     /** P8: a 26.3 dedicated server, where CreativeCore's pinned accessor is selected as well. */
     private final boolean serverMaps;
     private final Map<String, ClientMapAccessor> accessors = new HashMap<>();
+    /** Static invokers of parent shim methods, by {@link StaticInvoker#key} of the generated proxy. */
+    private final Map<String, StaticInvoker> invokers = new HashMap<>();
 
     private static boolean selectsIndigo(String side, String[] rows) {
         if (!"CLIENT".equals(side)) return false;
@@ -327,6 +329,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (localOptions ? "\nlocal-server-options" : "")
                         + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v2" : "")
                         + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
+                        + "\nstatic-invokers-v1"
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-v2-" + LatticeVersion.DIGEST : "")
                         + (clientVersion == null ? "" : "\nimblocker-protocol-v1-" + IMBlockerVersion.DIGEST)
@@ -388,6 +391,28 @@ final class FabricClassLoader extends ModClassLoader {
                     return false;
                 }
                 accessors.put(getter.source(), getter);
+                return true;
+            }
+            @Override public boolean shimInvoker(String name, byte[] mixin) {
+                // Fabric API's own mixins have separate rules (TransferApi, the audit).
+                if (!(clientMods || serverMaps) || name.startsWith("net.fabricmc.")
+                        || owner(name) != Weaving.MOD) return false;
+                Map<String, StaticInvoker> found;
+                try {
+                    found = StaticInvoker.read(ClassFile.of().parse(mixin), target -> {
+                        if (!isShim(target) || owner(target.replace('/', '.')) != Weaving.PARENT) return null;
+                        try (var in = getParent().getResourceAsStream(target + ".class")) {
+                            return in == null ? null : ClassFile.of().parse(in.readAllBytes());
+                        } catch (IOException unreadable) {
+                            return null;
+                        }
+                    });
+                } catch (IllegalArgumentException malformed) {
+                    return false;
+                }
+                // Mixin falls back to this refmap when a config names none.
+                if (found.isEmpty() || findResource("mixin.refmap.json") != null) return false;
+                invokers.putAll(found);
                 return true;
             }
             @Override public long countedLoads() { return COUNTED_LOADS.get()[0]; }
@@ -760,6 +785,7 @@ final class FabricClassLoader extends ModClassLoader {
         if (kuma && ClientKeyAccessor.relevant(element)) return true;
         if (!(element instanceof InvokeInstruction call)) return false;
         return (!accessors.isEmpty() && ClientMapAccessor.proxyCall(call))
+                || (!invokers.isEmpty() && StaticInvoker.proxyCall(call))
                 || launchArgumentsQuery(call)
                 || entrypointQuery(call, "getEntrypoints")
                 || entrypointQuery(call, "getEntrypointContainers")
@@ -777,6 +803,13 @@ final class FabricClassLoader extends ModClassLoader {
                 var getter = accessors.get(source);
                 if (getter != null && getter.target().equals(call.owner().asInternalName())) {
                     getter.emit(code, serverMaps);
+                    return;
+                }
+            }
+            if (!invokers.isEmpty() && StaticInvoker.proxyCall(call)) {
+                var invoker = invokers.get(StaticInvoker.key(source, call.type().stringValue()));
+                if (invoker != null && invoker.target().equals(call.owner().asInternalName())) {
+                    invoker.emit(code, source);
                     return;
                 }
             }

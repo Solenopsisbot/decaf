@@ -1459,6 +1459,7 @@ mod tests {
                 "$Slot",
                 "$Terminal",
                 "$Cable",
+                "$OddSet",
                 "$Arrayed",
                 "$Shelf",
                 "$Borrowed",
@@ -1808,6 +1809,35 @@ mod tests {
                     "{step} {suffix}"
                 );
             }
+            // A set the bridge cannot copy without running mod code, one the game itself would
+            // refuse, and a record or state a Mixin may have changed keep the counted constructor.
+            let poi_type_counts = |env: &mut JNIEnv, kind: &str| {
+                let kind = env.new_string(kind).unwrap();
+                let before = with(|state| state.backend.host().unknown_host_call_count());
+                let made = env.call_static_method(
+                    sample,
+                    "poiTypeOf",
+                    format!("(Ljava/lang/String;L{block};)V"),
+                    &[
+                        JValue::Object(&kind),
+                        JValue::Object(large.as_ref().unwrap()),
+                    ],
+                );
+                if made.is_err() {
+                    let _ = crate::java_error(env);
+                }
+                with(|state| state.backend.host().unknown_host_call_count()) - before
+            };
+            assert_eq!(poi_type_counts(env, "states"), 0);
+            assert_eq!(poi_type_counts(env, "subclass"), 1);
+            assert_eq!(poi_type_counts(env, "null"), 1);
+            with(|state| {
+                state
+                    .backend
+                    .host()
+                    .install_game_mixins(horizon_native_java::GameMixins::Pending)
+            });
+            assert!(poi_type_counts(env, "states") > 0);
             assert_eq!(
                 env.get_static_field(sample, "observations", "I")
                     .unwrap()

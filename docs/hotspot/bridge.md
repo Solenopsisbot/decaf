@@ -425,6 +425,13 @@ A slot may also name a constant element of a mod's own `static final`
 property array. The bridge reads that element from the live array after the
 vanilla constructor call. A null array or element, an index past the end and
 an array of another runtime class than its field declares publish nothing.
+A mod's own scalar property field may lack `final` if the class whose
+definition reads it declares it and stores it exactly once, in its own
+`<clinit>`. The bridge reads the object the field holds at the constructor
+call, so an earlier store by another class is seen and a null field publishes
+nothing. A second store, a store in any other method, a `putstatic` method
+handle, a non-final array and a non-final field of any other class stay
+refused.
 An explicit superclass call is accepted only when the 26.3 capture proves
 that the direct vanilla superclass inherits Block's empty implementation.
 The bridge checks selected mixins on the constructor owner, JVM bases,
@@ -468,7 +475,24 @@ the block alive from any state. This graph needs no session pin.
 overrides it. The graph above keeps the object, so the number holds for the
 life of the block. A selected Mixin on `hashCode` of `StateHolder`,
 `BlockStateBase` or `BlockState` counts the constructor. States known only by
-text, and `equals` and `toString` on any state, keep their counts.
+text, and `toString` on any state, keep their counts.
+
+`equals(Object)` on a verified state answers whether both references are one
+object, because 26.3 `StateHolder.equals` is final and only calls
+`Object.equals`. It is answered for `null` and for another verified state, and
+counted for any other operand. A selected Mixin on `equals` of those three
+classes counts the constructor too. `Set.copyOf` needs this whenever two
+states land in one slot.
+
+A mod's own `new PoiType(states, tickets, range)` (`poi_types.rs`) keeps the real
+`Set.copyOf(states)` and both numbers in the record's fields. The set must be a
+`HashSet`, `LinkedHashSet`, or JDK or Guava immutable set of exactly that class,
+and hold only verified states. Any other set keeps the counted constructor.
+`matchingStates()` and `is(verified state)` then answer from the fields, and
+`maxTickets()` and `validRange()` do when no counted number had been answered
+before the constructor. `game_method_exact` gates each member, so lootr's and
+wover's handlers on `is` count that call alone. `NONE`, `equals`, `hashCode`,
+`toString` and all of `PoiTypes` stay counted.
 
 `StateDefinition.getPossibleStates()` on a verified definition answers its one
 `ImmutableList`, as the 26.3 method returns its `states` field. The states are
@@ -601,6 +625,21 @@ the SoundType fields referenced by the captured block sets and woods keep
 distinct Java identities throughout the bridge session. Inferred declarations
 continue to count omitted sound and color settings. Other unaudited field
 reads remain counted.
+
+### Direction.Plane iteration on Fabric
+
+`Direction.Plane.iterator()` is `Iterators.forArray(faces)` in 26.3. The bridge
+fills a `Direction[]` from the live shim constants and calls that Guava method,
+so the mod holds Guava's own iterator. `HORIZONTAL` walks NORTH, EAST, SOUTH,
+WEST and `VERTICAL` walks UP, DOWN. `next()` past the end throws
+`NoSuchElementException`, `remove()` always throws
+`UnsupportedOperationException`, and every call starts a new cursor. The walk
+does not enter the bridge again.
+
+The receiver must be the shim's own constant on the pinned surface. Any
+selected Mixin on `Direction.Plane`, or one on `Direction` not proved to keep
+its constants, leaves the call counted. The plane's `stream()`, `length()`,
+`shuffledCopy()` and random picks stay counted.
 
 ### Sound references and JVM-owned records on Fabric
 

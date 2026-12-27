@@ -131,10 +131,12 @@ impl BlockHooks {
             | "trySetValue"
             | "setValueInternal"
             | "lambda$createMultiPropertyStates$0" => self.graph = true,
-            // The bridge answers a verified state's `hashCode` as 26.3
-            // `StateHolder` does, with `Object.hashCode`. Only these classes
-            // decide it. A block's or a property's own is never answered.
-            "hashCode" if matches!(target, HOLDER | STATE_BASE | STATE) => self.graph = true,
+            // The bridge answers a verified state's `hashCode` and `equals` as
+            // 26.3 `StateHolder` does, with `Object`'s. Only these classes
+            // decide them. A block's or a property's own is never answered.
+            "hashCode" | "equals" if matches!(target, HOLDER | STATE_BASE | STATE) => {
+                self.graph = true
+            }
             _ => {}
         }
     }
@@ -514,7 +516,9 @@ impl StateAnswer {
     /// of [`Self::methods`]' classes, may change this answer:
     ///
     /// * a member on one of the methods, one that stores the field (an accessor
-    ///   setter too) or is reflective, or merged code left unread;
+    ///   setter too) or is reflective, or merged code left unread. With
+    ///   `reflection_kept` every reflective operation was reviewed and none
+    ///   reaches the field ([`Review::reflection_kept`]); the other rules stay;
     /// * an injector in a state's constructor that can replace a value it
     ///   stores: any but `@Inject`, unless every point is an `INVOKE` other
     ///   than the super constructor's (its result reaches neither field). A
@@ -527,6 +531,7 @@ impl StateAnswer {
         target: &str,
         summary: &mixin_handlers::MixinSummary,
         file: Option<&ClassFile>,
+        reflection_kept: bool,
     ) -> bool {
         if summary.opaque.is_some() {
             return true;
@@ -552,7 +557,8 @@ impl StateAnswer {
                 }
             };
             on_method
-                || member.effects.reflective()
+                || member.effects.cut
+                || (member.effects.reflective() && !reflection_kept)
                 || (self.kind == Decided::Air && calls_air(target, &member.effects))
                 || (member.effects.writes.iter().any(|write| {
                     write.name == field && write.descriptor == descriptor && on_target(&write.owner)
@@ -1136,7 +1142,7 @@ impl HostContext<'_, '_> {
                 Some(
                     !self.runtime.host.block_plugins_harmless(target)
                         || selected.iter().any(|mixin| {
-                            // `proven` is about the graph, not these answers.
+                            // `proven` covers `getBlock` alone of these answers (below).
                             !self.graph_proofs(target, mixin).plugin_harmless
                                 || changes(&mixin_handlers::summarize(mixin, &lookup), mixin)
                         }),
@@ -1145,7 +1151,18 @@ impl HostContext<'_, '_> {
         let mut changed = false;
         for (target, _) in answer.methods {
             changed |= judge(target, &|summary, mixin| {
-                answer.changed_by(target, summary, lookup(mixin))
+                // The state graph's two reviews say `getBlock` stays vanilla's: the
+                // equivalence proof names it, and the reviewed reflection stores no
+                // field of a state. Neither was asked about `isAir` or a default.
+                if answer.kind != Decided::Owner {
+                    return answer.changed_by(target, summary, lookup(mixin), false);
+                }
+                if self.graph_proofs(target, mixin).proven {
+                    return false;
+                }
+                let review = Review::for_mixin(self, target, mixin);
+                let kept = review.reflection_kept();
+                answer.changed_by(target, &review.summary, lookup(mixin), kept)
             })?;
         }
         if answer.kind == Decided::Air {
@@ -3044,14 +3061,19 @@ mod tests {
                cir.setReturnValue(7);\n\
              }";
         let merged = "public int hashCode() { return 7; }";
+        let equals = "@Inject(method = \"equals\", at = @At(\"HEAD\"), cancellable = true)\n\
+             private void h(Object other, org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Boolean> cir) {\n\
+               cir.setReturnValue(true);\n\
+             }";
         // The control: the same members on a class whose hash is not a state's.
         let Some(control) = graph_for("StateDefinition", inject) else {
             return;
         };
         assert!(!control);
         assert_eq!(graph_for("StateDefinition", merged), Some(false));
+        assert_eq!(graph_for("StateDefinition", equals), Some(false));
         for target in ["StateHolder", "BlockBehaviour.BlockStateBase", "BlockState"] {
-            for body in [inject, merged] {
+            for body in [inject, merged, equals] {
                 assert_eq!(graph_for(target, body), Some(true), "{target}: {body}");
             }
         }
@@ -3228,6 +3250,55 @@ mod tests {
             let block = crate::game_object::server_value("game/block/minecraft:stone".into());
             assert!(!block_state_answer(&air, &block));
             assert!(!ctx.block_state_answer_hooked(&air, &block));
+        }
+    }
+
+    /// A reviewed reflection excuses only itself: unread code, a store of the
+    /// owner and a handler on the method still change `getBlock`. A Mixin no
+    /// review names is hooked by its reflection, as before.
+    #[test]
+    fn a_reviewed_reflection_excuses_nothing_else() {
+        let Some(mut session) = probe_session(
+            "BlockBehaviour.BlockStateBase",
+            "@Inject(method = \"getMapColor\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) throws Exception { Helper.poke(this); }",
+        ) else {
+            return;
+        };
+        let ctx = session.enter();
+        assert!(answers_hooked(&ctx)[0]);
+        let lookup = |name: &str| ctx.runtime.mixin_class(name);
+        let summary = mixin_handlers::summarize("demo/Probe", &lookup);
+        assert!(summary.members.iter().any(|m| m.effects.reflective()));
+        let changed = |summary: &mixin_handlers::MixinSummary, kept| {
+            GET_BLOCK.changed_by(STATE_BASE, summary, lookup("demo/Probe"), kept)
+        };
+        assert!(changed(&summary, false));
+        assert!(!changed(&summary, true));
+        let with = |edit: &dyn Fn(&mut mixin_handlers::MemberSummary)| {
+            let mut summary = (*summary).clone();
+            let handler = summary.members.iter_mut().find(|m| m.name == "h");
+            edit(handler.unwrap());
+            changed(&summary, true)
+        };
+        assert!(with(&|m| m.effects.cut = true));
+        assert!(with(&|m| {
+            m.selectors = vec![mixin_handlers::Selector::Exact {
+                name: "getBlock".into(),
+                descriptor: None,
+            }];
+        }));
+        for owner in [
+            mixin_handlers::Owner::Target,
+            mixin_handlers::Owner::Class(HOLDER.into()),
+        ] {
+            assert!(with(&|m| {
+                m.effects.writes.insert(mixin_handlers::FieldKey {
+                    owner: owner.clone(),
+                    name: "owner".into(),
+                    descriptor: "Ljava/lang/Object;".into(),
+                });
+            }));
         }
     }
 

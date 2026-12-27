@@ -6060,3 +6060,258 @@ public final class Versions {
         }
     }
 }
+
+const POI_STATES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes#registerBlockStates(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";
+
+fn poi_calls(r: &Value) -> u64 {
+    r["unknown_host_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row[0] == POI_STATES)
+        .map(|row| row[1].as_u64().unwrap())
+        .sum()
+}
+
+/// A mod's static `@Invoker` interface loads as on Fabric. Its proxy counts the private game
+/// method and refuses, on both sides: the host never ran that method, so the call must not
+/// return. Shapes the shim cannot vouch for keep Mixin's own load refusal.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn static_invoker_proxies_refuse_at_the_call() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let header = r#"package fx.invoke;
+import java.util.Set;
+import net.minecraft.core.Holder;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.gen.Invoker;
+"#;
+    let src = w.path().join("src");
+    let mut sources = Vec::new();
+    for (name, body) in [
+        // Balm's shape (an inflected name) and Friends and Foes' (an explicit one).
+        (
+            "Inflected",
+            "@Invoker static void callRegisterBlockStates(Holder<?> h, Set<?> s) { throw new AssertionError(); }",
+        ),
+        (
+            "Named",
+            "@Invoker(\"registerBlockStates\") static void other(Holder<?> h, Set<?> s) { throw new AssertionError(); }",
+        ),
+        // No such method, and a descriptor the shim does not declare.
+        (
+            "Absent",
+            "@Invoker(\"registerNothing\") static void other(Holder<?> h, Set<?> s) { throw new AssertionError(); }",
+        ),
+        (
+            "Shape",
+            "@Invoker(\"registerBlockStates\") static void other(Set<?> s) { throw new AssertionError(); }",
+        ),
+        // One unsupported method keeps the whole interface out.
+        (
+            "Mixed",
+            "@Invoker(\"registerBlockStates\") static void other(Holder<?> h, Set<?> s) { throw new AssertionError(); }
+             @Invoker(\"registerNothing\") static void nothing() { throw new AssertionError(); }",
+        ),
+    ] {
+        sources.push(write(
+            &src.join(format!("fx/invoke/{name}.java")),
+            &format!("{header}@Mixin(value = PoiTypes.class, remap = false) public interface {name} {{ {body} }}"),
+        ));
+    }
+    sources.push(write(
+        &src.join("fx/Calls.java"),
+        r#"package fx;
+import fx.invoke.*;
+public class Calls {
+    // Reached only if a refused void call returned.
+    private static void returned() { throw new AssertionError("invoker returned"); }
+    public static void inflected() { Inflected.callRegisterBlockStates(null, null); returned(); }
+    public static void named() { Named.other(null, null); returned(); }
+    // The parent shim still lacks the interface Fabric adds to PoiTypes.
+    public static void observed() {
+        Inflected.class.isAssignableFrom(net.minecraft.world.entity.ai.village.poi.PoiTypes.class);
+        returned();
+    }
+    public static void absent() { Absent.other(null, null); returned(); }
+    public static void shape() { Shape.other(null); returned(); }
+    public static void mixed() { Mixed.other(null, null); returned(); }
+}"#,
+    ));
+    let classes = w.path().join("classes");
+    javac(&i.cp, &sources, &classes);
+    let jar = |file: &str, listed: &[&str], entries: &[&str], refmap: bool| {
+        let mut config = json!({"required":true, "package":"fx.invoke",
+            "compatibilityLevel":"JAVA_21", "mixins":listed});
+        if refmap {
+            config["refmap"] = json!("fx.refmap.json");
+        }
+        let entries: Vec<String> = entries.iter().map(|e| format!("fx.Calls::{e}")).collect();
+        let mut files = vec![
+            (
+                "fabric.mod.json".to_owned(),
+                json!({"schemaVersion":1, "id":"invokerprobe", "version":"1",
+                    "mixins":["fx.invoke.json"], "entrypoints":{"main":entries}})
+                .to_string()
+                .into_bytes(),
+            ),
+            ("fx.invoke.json".to_owned(), config.to_string().into_bytes()),
+            ("fx.refmap.json".to_owned(), br#"{"mappings":{}}"#.to_vec()),
+        ];
+        for class in listed
+            .iter()
+            .map(|n| format!("fx/invoke/{n}.class"))
+            .chain(["fx/Calls.class".to_owned()])
+        {
+            let bytes = fs::read(classes.join(&class)).unwrap();
+            files.push((class, bytes));
+        }
+        let path = w.path().join(file);
+        fs::write(&path, zip(files)).unwrap();
+        path
+    };
+    let text = |e: &Value| e.as_str().unwrap().to_owned();
+
+    let exact = jar(
+        "exact.jar",
+        &["Inflected", "Named"],
+        &["inflected", "named", "observed"],
+        false,
+    );
+    for r in [
+        server_report(&i, w.path(), &[&exact]),
+        client_report(&i, w.path(), &[&exact]),
+    ] {
+        assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 3, "{}", r["failed"]);
+        assert_eq!(poi_calls(&r), 2, "{}", r["unknown_host_calls"]);
+        for source in [
+            "fx/invoke/Inflected#callRegisterBlockStates",
+            "fx/invoke/Named#other",
+        ] {
+            let refusal =
+                format!("{source}: unknown value from counted host call {POI_STATES} was used");
+            assert!(
+                failed.iter().any(|e| text(e).contains(&refusal)),
+                "{refusal}: {}",
+                r["failed"]
+            );
+        }
+        assert!(
+            failed
+                .iter()
+                .any(|e| text(e).contains("unwoven game interface")
+                    && text(e).contains("fx.invoke.Inflected")),
+            "{}",
+            r["failed"]
+        );
+        assert!(
+            !failed.iter().any(|e| text(e).contains("invoker returned")),
+            "{}",
+            r["failed"]
+        );
+    }
+
+    // Unsupported shapes, and a refmap that could rename the target, stay filtered.
+    let other = jar(
+        "other.jar",
+        &["Absent", "Shape", "Mixed"],
+        &["absent", "shape", "mixed"],
+        false,
+    );
+    let refmap = jar(
+        "refmap.jar",
+        &["Inflected", "Named"],
+        &["inflected", "named"],
+        true,
+    );
+    for (path, count) in [(&other, 3), (&refmap, 2)] {
+        let r = server_report(&i, w.path(), &[path]);
+        assert_eq!(
+            r["mixin"]["failed_transformations"], count,
+            "{}",
+            r["failed"]
+        );
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), count, "{}", r["failed"]);
+        assert!(
+            failed
+                .iter()
+                .all(|e| text(e).contains("IllegalClassLoadError")),
+            "{}",
+            r["failed"]
+        );
+        assert_eq!(poi_calls(&r), 0, "{}", r["unknown_host_calls"]);
+    }
+}
+
+/// Balm 26.3.0.4's original `PoiTypesAccessor`, which Waystones reaches when it registers its
+/// point of interest.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn balm_poi_invoker_refuses_at_the_call() {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let name = "net/blay09/mods/balm/fabric/internal/mixin/PoiTypesAccessor.class";
+    let mut bytes = Vec::new();
+    ZipArchive::new(fs::File::open(dir.join("balm-fabric-26.3-26.3.0.4.jar")).unwrap())
+        .unwrap()
+        .by_name(name)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let config = "balm.fabric.mixins.json";
+    let balm = w.path().join("balm.jar");
+    fs::write(
+        &balm,
+        zip(vec![
+            (
+                "fabric.mod.json".to_owned(),
+                json!({"schemaVersion":1, "id":"balm", "version":"1", "mixins":[config]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                config.to_owned(),
+                json!({"required":true, "package":"net.blay09.mods.balm.fabric.internal.mixin",
+                    "compatibilityLevel":"JAVA_21", "mixins":["PoiTypesAccessor"]})
+                .to_string()
+                .into_bytes(),
+            ),
+            (name.to_owned(), bytes),
+        ]),
+    )
+    .unwrap();
+    let runtime = i.cp.clone();
+    i.cp.push_str(&format!(":{}", balm.display()));
+    let probe = fixture_mod(
+        w.path(),
+        &i,
+        "poiprobe",
+        None,
+        Some((
+            "fx/Access.java",
+            r#"package fx;
+import net.blay09.mods.balm.fabric.internal.mixin.PoiTypesAccessor;
+public class Access {
+    public static void states() { PoiTypesAccessor.callRegisterBlockStates(null, null); }
+}"#,
+        )),
+        json!({"main":["fx.Access::states"]}),
+    );
+    i.cp = runtime;
+    let r = client_report(&i, w.path(), &[&balm, &probe]);
+    assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{}", r["failed"]);
+    assert!(
+        failed[0].as_str().unwrap().contains(POI_STATES),
+        "{}",
+        r["failed"]
+    );
+    assert_eq!(poi_calls(&r), 1, "{}", r["unknown_host_calls"]);
+}

@@ -466,8 +466,13 @@ fn declared_source(
             .iter()
             .find(|f| f.name == field.name && f.descriptor == field.descriptor)
         {
-            if found.access & 0x18 != 0x18 || (found.access & 1 == 0 && current.name != class.name)
-            {
+            let own = current.name == class.name;
+            let fixed = match found.access & 0x18 {
+                0x18 => true,
+                0x08 => own && property_type(&field.descriptor) && stored_once(current, field),
+                _ => false,
+            };
+            if !fixed || (found.access & 1 == 0 && !own) {
                 return None;
             }
             return Some(PropertySource::Static {
@@ -510,6 +515,62 @@ fn declared_source(
         ..field.clone()
     };
     bases::alias(host, mixed, &inherited).map(PropertySource::Captured)
+}
+
+/// Whether `class` stores its non-final static `field` exactly once, in its
+/// own `<clinit>`: a property whose author left out `final` (Farmer's
+/// Delight's `OrganicCompostBlock.COMPOSTING`). Only asked for a field the
+/// class's own createBlockStateDefinition reads.
+///
+/// Another class can still store a field it can see. This does not claim
+/// otherwise and assumes no value: the bridge reads the object the field
+/// holds during the constructor call that reads it in the real game (at
+/// `Block.<init>` 29), as it reads an element of a mutable array. A selected
+/// Mixin injecting into a constructor of the chain is a graph hook, and then
+/// nothing is published. A later store leaves a built definition with the object it was built from,
+/// in the game too. A null field names no property.
+///
+/// A store anywhere else in the class, a second one, a method handle that
+/// stores it, or code this cannot read is refused.
+fn stored_once(class: &ClassFile, field: &MethodRef) -> bool {
+    const PUT_STATIC: u8 = 4;
+    let same = |r: &MethodRef| r.name == field.name && r.descriptor == field.descriptor;
+    let by_handle = class.pool.iter().any(|entry| {
+        matches!(entry, crate::runtime::Cp::MethodHandle { reference_kind, reference_index }
+            if *reference_kind == PUT_STATIC
+                && !class.field_ref_cached(*reference_index).is_ok_and(|r| !same(r)))
+    });
+    if !class.meta.reparsable || by_handle {
+        return false;
+    }
+    let mut stores = 0;
+    for method in &class.methods {
+        let Some(code) = method.code.as_deref() else {
+            continue;
+        };
+        let mut pc = 0;
+        while pc < code.len() {
+            if code[pc] == 0xb3 {
+                let Some(&[hi, lo]) = code.get(pc + 1..pc + 3) else {
+                    return false;
+                };
+                let Ok(stored) = class.field_ref_cached(u16::from_be_bytes([hi, lo])) else {
+                    return false;
+                };
+                if same(stored) {
+                    if method.name != "<clinit>" || stored.owner != class.name {
+                        return false;
+                    }
+                    stores += 1;
+                }
+            }
+            let Some(len) = crate::runtime::reference_identity::instruction_length(code, pc) else {
+                return false;
+            };
+            pc += len;
+        }
+    }
+    stores == 1
 }
 
 /// A shared holder class: `getstatic Holder.P` where `Holder` is a mod class
@@ -1252,9 +1313,29 @@ impl StdHost {
             && r.name == "hashCode"
             && r.descriptor == "()I"
             && args.is_empty()
-            && matches!(receiver, Value::Host(handle)
-                if handle.kind() == HostKind::JvmBlockState
-                    && self.jvm_block_owner(handle).is_some())
+            && self.jvm_verified_state(receiver)
+    }
+
+    /// Whether `value` is a state of a verified definition: the graph then has
+    /// exactly one Java object for it.
+    pub fn jvm_verified_state(&self, value: &Value) -> bool {
+        matches!(value, Value::Host(handle)
+            if handle.kind() == HostKind::JvmBlockState
+                && self.jvm_block_owner(handle).is_some())
+    }
+
+    /// Whether this is exactly `equals(Object)` on a verified block state, with
+    /// `null` or another verified state. 26.3 `StateHolder.equals` is final and
+    /// only calls `Object.equals`. As for [`Self::jvm_state_hash_call`], the
+    /// bridge compares the Java objects and a selected Mixin on the method
+    /// leaves the block without verified states.
+    pub fn jvm_state_equals_call(&self, r: &MethodRef, receiver: &Value, args: &[Value]) -> bool {
+        matches!(r.owner.as_str(), HOLDER | hooks::STATE_BASE | STATE)
+            && r.name == "equals"
+            && r.descriptor == "(Ljava/lang/Object;)Z"
+            && self.jvm_verified_state(receiver)
+            && matches!(args, [other]
+                if matches!(other, Value::Ref(None)) || self.jvm_verified_state(other))
     }
 
     /// Only a bounded, complete definition can be materialized. Keep every
@@ -2409,6 +2490,208 @@ mod tests {
         assert!(lookup(&mixed, "demo/Holder", "SHAPE", prop).is_none());
     }
 
+    /// Farmer's Delight's OrganicCompostBlock declares its property `public
+    /// static` without `final`, and the forms next to it, from javac's own
+    /// bytecode.
+    #[test]
+    fn verified_block_own_property_may_lack_final_when_stored_once() {
+        const PACKAGE: &str = "net/minecraft/world/level/block/state/properties";
+        let Some(classes) = crate::runtime::mixin_handlers::testing::javac(
+            "stored-once",
+            &[
+                (
+                    "net/minecraft/world/level/block/state/properties/Property.java",
+                    "package net.minecraft.world.level.block.state.properties; public class Property {}",
+                ),
+                (
+                    "net/minecraft/world/level/block/state/properties/IntegerProperty.java",
+                    "package net.minecraft.world.level.block.state.properties; public class IntegerProperty extends Property {\n\
+                     public static IntegerProperty create(String name, int min, int max) { return new IntegerProperty(); } }",
+                ),
+                (
+                    "net/minecraft/world/level/block/state/StateDefinition.java",
+                    "package net.minecraft.world.level.block.state; import net.minecraft.world.level.block.state.properties.Property;\n\
+                     public class StateDefinition { public static class Builder { public Builder add(Property... p) { return this; } } }",
+                ),
+                (
+                    "net/minecraft/world/level/block/Block.java",
+                    "package net.minecraft.world.level.block; import net.minecraft.world.level.block.state.StateDefinition;\n\
+                     public class Block { protected void createBlockStateDefinition(StateDefinition.Builder b) {} }",
+                ),
+                (
+                    "demo/Holder.java",
+                    "package demo; import net.minecraft.world.level.block.state.properties.IntegerProperty;\n\
+                     public class Holder { public static IntegerProperty OPEN = IntegerProperty.create(\"open\", 0, 7); }",
+                ),
+                (
+                    "demo/Cases.java",
+                    "package demo; import net.minecraft.world.level.block.Block;\n\
+                     import net.minecraft.world.level.block.state.StateDefinition;\n\
+                     import net.minecraft.world.level.block.state.properties.IntegerProperty;\n\
+                     public class Cases {\n\
+                       public static class Compost extends Block {\n\
+                         public static IntegerProperty P = IntegerProperty.create(\"composting\", 0, 7);\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); super.createBlockStateDefinition(b); } }\n\
+                       public static class Hidden extends Block {\n\
+                         private static IntegerProperty P = IntegerProperty.create(\"p\", 0, 7);\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Extends extends Compost {\n\
+                         public static final IntegerProperty Q = IntegerProperty.create(\"q\", 0, 7);\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(Q); super.createBlockStateDefinition(b); } }\n\
+                       public static class Inherits extends Compost {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Foreign extends Block {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(Holder.OPEN); } }\n\
+                       public static class Unset extends Block {\n\
+                         public static IntegerProperty P;\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Twice extends Block {\n\
+                         public static IntegerProperty P = IntegerProperty.create(\"p\", 0, 7);\n\
+                         static { P = IntegerProperty.create(\"p\", 0, 3); }\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Resets extends Block {\n\
+                         public static IntegerProperty P = IntegerProperty.create(\"p\", 0, 7);\n\
+                         static void reset() { P = null; }\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Constructed extends Block {\n\
+                         public static IntegerProperty P = IntegerProperty.create(\"p\", 0, 7);\n\
+                         public Constructed() { P = IntegerProperty.create(\"p\", 0, 3); }\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Lambda extends Block {\n\
+                         public static IntegerProperty P = IntegerProperty.create(\"p\", 0, 7);\n\
+                         public static Runnable LATER = () -> P = null;\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Array extends Block {\n\
+                         public static IntegerProperty[] P = new IntegerProperty[1];\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P[0]); } }\n\
+                     }",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let parse = |name: &str| ClassFile::parse(&classes[name]).unwrap();
+        let mut host = StdHost::new();
+        host.link_classes("fixture", [parse("demo/Holder")])
+            .unwrap();
+        let discover = |chain: &[&str]| {
+            let files: Vec<_> = chain
+                .iter()
+                .map(|name| parse(&format!("demo/Cases${name}")))
+                .collect();
+            let files: Vec<_> = files.iter().collect();
+            let method = files[0]
+                .methods
+                .iter()
+                .find(|m| m.name == "createBlockStateDefinition" && m.descriptor == OVERRIDE)
+                .unwrap();
+            declaration_fields(&host, &pack(&host), &files, 0, method)
+        };
+        for (chain, expected) in [
+            (&["Compost"][..], &[(0, "P")][..]),
+            (&["Hidden"][..], &[(0, "P")][..]),
+            // The superclass's own definition reads the superclass's own field.
+            (&["Extends", "Compost"][..], &[(0, "Q"), (1, "P")][..]),
+        ] {
+            let found = discover(chain).unwrap_or_else(|| panic!("{chain:?}"));
+            assert_eq!(found.len(), expected.len(), "{chain:?}");
+            for (source, &(depth, name)) in found.iter().zip(expected) {
+                let owner = format!("demo/Cases${}", chain[depth]);
+                assert!(
+                    matches!(source, PropertySource::Static { depth: at, field }
+                        if *at == depth && field.owner == owner && field.name == name),
+                    "{chain:?} {name}"
+                );
+                assert_eq!(
+                    source.declared(),
+                    Some(format!("L{PACKAGE}/IntegerProperty;").as_str())
+                );
+            }
+        }
+        // Read by another class, never stored, stored twice, stored outside
+        // `<clinit>` (a method, the constructor, a lambda), or an array.
+        for chain in [
+            &["Inherits", "Compost"][..],
+            &["Foreign"][..],
+            &["Unset"][..],
+            &["Twice"][..],
+            &["Resets"][..],
+            &["Constructed"][..],
+            &["Lambda"][..],
+            &["Array"][..],
+        ] {
+            assert!(discover(chain).is_none(), "{chain:?}");
+        }
+    }
+
+    /// OrganicCompostBlock.<init> 5..23: `registerDefaultState(super
+    /// .defaultBlockState().setValue(COMPOSTING, 0))`. The definition alone
+    /// does not answer the read: a live default hook still refuses it.
+    #[test]
+    fn verified_block_constructor_reads_its_default_only_past_a_noop_hook() {
+        let int = "net/minecraft/world/level/block/state/properties/IntegerProperty";
+        let create = member(int, "create", &format!("(Ljava/lang/String;II)L{int};"));
+        let args = [
+            Value::Ref(Some("composting".into())),
+            Value::Int(0),
+            Value::Int(7),
+        ];
+        let owner = "demo/Compost#01";
+        let get = member(BLOCK_CLASS, "defaultBlockState", &format!("(){STATE_DESC}"));
+        for (guard, answered) in [
+            (Some("layers"), true),
+            (Some("composting"), false),
+            (None, false),
+        ] {
+            let mut host = StdHost::new();
+            let composting = factory(17, &create, &args).unwrap();
+            let declaration = || {
+                let mut declaration = plan(owner, &[]);
+                declaration.vanilla_base = BLOCK_CLASS.into();
+                declaration.register_hook = true;
+                declaration.conditional_property = guard.map(str::to_string);
+                declaration.fields = vec![PropertySource::Static {
+                    depth: 0,
+                    field: member("demo/Compost", "COMPOSTING", &format!("L{int};")),
+                }];
+                declaration
+            };
+            // A field still null at the constructor call names no property.
+            assert!(!declaration().finish(&mut host, &[Value::Ref(None)]));
+            assert!(!host.block_state_properties.contains_key(owner));
+            assert!(declaration().finish(&mut host, std::slice::from_ref(&composting)));
+            let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+            let default = host.jvm_block_call(&get, &block, &[]).unwrap();
+            assert_eq!(default.is_some(), answered, "{guard:?}");
+            let Some(default) = default else { continue };
+            let zero = Value::Boxed(Boxed::Integer(0));
+            let state = host
+                .jvm_block_call(
+                    &member(STATE, "setValue", SET),
+                    &default,
+                    &[composting, zero],
+                )
+                .unwrap()
+                .unwrap();
+            // Block.<init> registered any(), whose first value is 0 already.
+            assert_eq!(state, default);
+            let put = member(
+                BLOCK_CLASS,
+                "registerDefaultState",
+                &format!("({STATE_DESC})V"),
+            );
+            assert_eq!(
+                host.jvm_block_call(&put, &block, &[state]).unwrap(),
+                Some(Value::Void)
+            );
+            let Value::Host(state) = &default else {
+                panic!()
+            };
+            assert_eq!(host.block_states[state.key()].1["composting"], "0");
+            assert_eq!(host.jvm_block_graph(state).unwrap().2.len(), 8);
+        }
+    }
+
     /// VillagersPlus's AlchemistTableBlock.createBlockStateDefinition 0..61
     /// and the forms next to it, from javac's own bytecode.
     #[test]
@@ -3102,6 +3385,53 @@ mod tests {
             assert!(host.jvm_possible_states_call(&call, &def, &[]).is_none());
             assert!(host.jvm_possible_state(handle, 0).is_none());
         }
+    }
+
+    #[test]
+    fn verified_block_equals_calls_need_two_verified_states() {
+        let mut host = StdHost::new();
+        let owner = "demo/Table#01";
+        assert!(plan(owner, &["LIT"]).finish(&mut host, &[property("LIT")]));
+        let (def, first) = definition_and_any(&mut host, owner);
+        let desc = "(Ljava/lang/Object;)Z";
+        let null = Value::Ref(None);
+        for class in [HOLDER, hooks::STATE_BASE, STATE] {
+            let call = member(class, "equals", desc);
+            for other in [&first, &null] {
+                assert!(host.jvm_state_equals_call(&call, &first, std::slice::from_ref(other)));
+            }
+            // The host itself never compares.
+            assert_eq!(
+                host.jvm_block_call(&call, &first, std::slice::from_ref(&first))
+                    .unwrap(),
+                None
+            );
+        }
+        let call = member(HOLDER, "equals", desc);
+        let one = std::slice::from_ref(&first);
+        for wrong in [
+            member("java/lang/Object", "equals", desc),
+            member(DEFINITION, "equals", desc),
+            member(HOLDER, "equals", "(Ljava/lang/Object;)I"),
+            member(HOLDER, "hashCode", "()I"),
+        ] {
+            assert!(
+                !host.jvm_state_equals_call(&wrong, &first, one),
+                "{wrong:?}"
+            );
+        }
+        assert!(!host.jvm_state_equals_call(&call, &first, &[]));
+        assert!(!host.jvm_state_equals_call(&call, &first, &[first.clone(), first.clone()]));
+        let Value::Host(state) = &first else { panic!() };
+        let fake = Value::Host(HostRef::new(state.kind(), state.key()));
+        let text = Value::Ref(Some(state.key().to_owned()));
+        for other in [&def, &fake, &text] {
+            assert!(!host.jvm_verified_state(other));
+            assert!(!host.jvm_state_equals_call(&call, other, one));
+            assert!(!host.jvm_state_equals_call(&call, &first, std::slice::from_ref(other)));
+        }
+        host.unknown_block_state_definitions.insert(owner.into());
+        assert!(!host.jvm_state_equals_call(&call, &first, one));
     }
 
     #[test]

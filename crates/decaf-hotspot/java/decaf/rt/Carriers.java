@@ -374,6 +374,18 @@ public final class Carriers {
         }
     }
 
+    // bridge/poi_types.rs: the record keeps its copied set and both numbers in its real fields.
+    static boolean isPoiTypeSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/world/entity/ai/village/poi/PoiType", "0b192b0c44c7552c9d19278d9653f8baabdca26830466ed1ad3470b9b2063233"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     private static boolean pinnedSurface(String[][] pins) throws Exception {
         for (String[] pin : pins) {
             var cls = load(pin[0]);
