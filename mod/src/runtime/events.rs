@@ -1911,6 +1911,10 @@ pub struct EventContext {
     /// `Entity.entityTags()` of the current body (`facade_tags.rs`). An empty set was read;
     /// `None` refuses the read (counted).
     pub break_tags: Option<std::collections::BTreeSet<String>>,
+    /// Every block tag the live server binds as a `BlockBreakBefore` starts, and whether it holds
+    /// `block` (`facade_block_tags.rs`). `None`, and a tag that is not listed, refuse the read
+    /// (counted): neither says that the block is outside the tag.
+    pub break_block_tags: Option<Arc<BTreeMap<String, bool>>>,
     /// What the breaking player's main hand holds (`facade_break_hand.rs`), apart from `held`:
     /// only a listener the embedder admits reads it ([`StdHost::admit_break_hand`]). `None`
     /// refuses the read (counted), whether the slot was empty or not read.
@@ -2033,6 +2037,16 @@ impl EventFiring {
             .and_then(|state| host.live_block_state(block, &state.properties))
             .unwrap_or_else(|| block_state_marker(block));
         self.break_state = Some((block.to_owned(), whole.cloned(), value));
+    }
+
+    /// Whether `state` is the `BlockState` this firing hands its listeners, for the block
+    /// `context` is about, and the running listener made no call without an answer that could have
+    /// changed the world.
+    pub(crate) fn hands_out_state(&self, state: &Value) -> bool {
+        !self.world_call_unanswered
+            && self.break_state.as_ref().is_some_and(|(block, _, given)| {
+                given == state && self.context.block.as_ref() == Some(block)
+            })
     }
 
     pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
@@ -2607,8 +2621,8 @@ impl StdHost {
     }
 
     /// Whether the running firing carries a clicked block's state, a player's position, a block
-    /// click's hands, a breaking player's game mode, pose, tags or main hand, an attacked item
-    /// frame, or the players' shift keys or visibility, so that
+    /// click's hands, a breaking player's game mode, pose, tags or main hand, a broken block's
+    /// tags, an attacked item frame, or the players' shift keys or visibility, so that
     /// [`Self::note_unanswered_world_call`] has something to guard.
     pub fn holds_clicked_state(&self) -> bool {
         self.game_event.as_deref().is_some_and(|firing| {
@@ -2619,6 +2633,7 @@ impl StdHost {
                 || firing.context.break_creative.is_some()
                 || firing.context.break_crouching.is_some()
                 || firing.context.break_tags.is_some()
+                || firing.context.break_block_tags.is_some()
                 || firing.attacks_frame()
                 || !firing.facade.player_shift_keys.is_empty()
                 || !firing.facade.player_visibility.is_empty()
@@ -2850,6 +2865,13 @@ impl StdHost {
                 // kind (`server_values.rs`), answered before here.
                 _ => Err(NativeError::UnknownHostCall(r.clone())),
             });
+        }
+        // Whether the block being broken is in a tag (`facade_block_tags.rs`). Any other state,
+        // and a tag the game did not give, go on to the refusal below.
+        if crate::runtime::facade_block_tags::is_read(r)
+            && let Some(answer) = self.broken_block_in_tag(receiver, r, args)
+        {
+            return Some(Ok(answer));
         }
         // A `BlockState` value known by its block id: a firing's block (its
         // properties unknown), a clicked block's state (its properties in

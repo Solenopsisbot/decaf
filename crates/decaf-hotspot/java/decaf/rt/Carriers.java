@@ -1121,6 +1121,24 @@ public final class Carriers {
     }
 
     /**
+     * The class of {@code BlockItemStateProperties.EMPTY} and of what its {@code with} makes. The
+     * {@code properties} field stays null: every reader of it is a routed stub.
+     */
+    static boolean isBlockItemStatePropertiesShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/world/item/component/BlockItemStateProperties";
+            Class<?> tooltip = load("net/minecraft/world/item/component/TooltipProvider");
+            return cls == load(owner) && isSafeFinalShim(owner)
+                    && cls.isRecord() && cls.getSuperclass() == Record.class
+                    && cls.getInterfaces().length == 1 && cls.getInterfaces()[0] == tooltip
+                    && pinnedClass(cls, "f27d40313356ecd3814a12f438d2f3e68f00e604be27cd5c72320a3276e4599b")
+                    && pinnedClass(tooltip, "a45261d985b5c3ad8359a569aef89a2466b03921d2b8cee3ac73e565f502f746");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    /**
      * A final {@code CustomData} with no interface, whose {@code Object} methods are all bridge
      * stubs. Its {@code tag} field stays null: every reader of it is a stub too.
      */

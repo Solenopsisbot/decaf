@@ -897,6 +897,7 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/IntegerBoundsProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/BlockNumbersProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/items/ToolNumbersProbe.java"));
+                javac.arg(crate_dir.join("tests/fixtures/items/StateLiteralsProbe.java"));
             } else if test == "verified_block_graph_matches_live_shim_reads" {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/VerifiedBlock.java"));
             } else if test == "w1220_entity_data_accessor_identity"
@@ -2160,6 +2161,10 @@ mod tests {
                 .call_static_method("decaf/rt/ToolNumbersProbe", "verify", "()V", &[])
                 .map_err(|_| crate::java_error(env));
             assert!(numbers.is_ok(), "literal tool numbers: {numbers:?}");
+            let states = env
+                .call_static_method("decaf/rt/StateLiteralsProbe", "verify", "()V", &[])
+                .map_err(|_| crate::java_error(env));
+            assert!(states.is_ok(), "literal block state values: {states:?}");
             let classes = [
                 "",
                 "$Mode",
@@ -2748,7 +2753,8 @@ mod tests {
             let chest = "fixture/blocks/VerifiedBlock$Chest";
             let holder = "fixture/blocks/VerifiedBlock$Holder";
             let shared = "fixture/blocks/VerifiedBlock$Shared";
-            let classes = [sample, impure, inputs, chest, holder, shared].map(|name| {
+            let faces = "fixture/blocks/VerifiedBlock$Faces";
+            let classes = [sample, impure, inputs, chest, holder, shared, faces].map(|name| {
                 horizon_native_java::ClassFile::parse(
                     &std::fs::read(out.join(format!("{name}.class"))).unwrap(),
                 )
@@ -3203,6 +3209,50 @@ mod tests {
             )
             .map_err(|_| crate::java_error(env))?;
             assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 9);
+            // MultifaceSpreadeableBlock's constructor is counted, once. The default it
+            // registers is known: dry, and already the state `setValue` would answer.
+            let star = env
+                .new_object(faces, format!("(L{props};)V"), &[JValue::Object(&builder)])
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 10);
+            let dry = env
+                .call_method(&star, "defaultBlockState", format!("()L{STATE};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &dry));
+            let water = env
+                .call_static_method(
+                    "net/minecraft/world/level/block/MultifaceBlock",
+                    "$decaf$get$WATERLOGGED",
+                    format!("()L{package}/BooleanProperty;"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let same = env
+                .call_method(
+                    &dry,
+                    "setValue",
+                    &set,
+                    &[JValue::Object(&water), JValue::Object(&off)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&dry, &same).unwrap());
+            env.call_method(
+                &star,
+                "registerDefaultState",
+                format!("(L{STATE};)V"),
+                &[JValue::Object(&same)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            let def = read_definition(env, &star).expect("the inherited definition");
+            let wet = env
+                .call_method(&def, "any", any, &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!env.is_same_object(&dry, &wet).unwrap());
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 10);
             Ok(())
         })
         .unwrap();
@@ -7134,6 +7184,7 @@ mod tests {
             "AGE_3",
             "DUSTED",
             "ROTATION_16",
+            "LEVEL_HONEY",
             "LayeredCauldronBlock.LEVEL",
         ] {
             let handle = HostRef::new(HostKind::BlockStateProperty, key);
@@ -7409,6 +7460,7 @@ mod tests {
                     // The same domain as AGE_3: `held` below proves a separate JVM object.
                     ("DUSTED", "IntegerProperty", "IntegerProperty{name=dusted, clazz=class java.lang.Integer, values=[0, 1, 2, 3]}"),
                     ("ROTATION_16", "IntegerProperty", "IntegerProperty{name=rotation, clazz=class java.lang.Integer, values=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]}"),
+                    ("LEVEL_HONEY", "IntegerProperty", "IntegerProperty{name=honey_level, clazz=class java.lang.Integer, values=[0, 1, 2, 3, 4, 5]}"),
                     ("HATCH", "IntegerProperty", "IntegerProperty{name=hatch, clazz=class java.lang.Integer, values=[0, 1, 2]}"),
                     ("EGGS", "IntegerProperty", "IntegerProperty{name=eggs, clazz=class java.lang.Integer, values=[1, 2, 3, 4]}"),
                     ("HORIZONTAL_FACING", "EnumProperty", "EnumProperty{name=facing, clazz=class net.minecraft.core.Direction, values=[north, south, west, east]}"),

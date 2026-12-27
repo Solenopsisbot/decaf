@@ -622,6 +622,25 @@ every signature at once, including private ones that name authlib and jtracy,
 which the shim class path does not carry. `Carriers` then reads the names, flags
 and descriptors from the shim's own class file.
 
+### Boolean options built in an entrypoint
+
+Crawl builds `new OptionInstance(caption, noTooltip(), text, BOOLEAN_VALUES, false,
+listener)` in its client entrypoint. `noTooltip()` and `BOOLEAN_VALUES` stay counted and
+their results stay unknown. 26.3's constructor stores both and reads only
+`values.codec()`, a record getter, so this one constructor may take these two unknown
+values (`StdHost::captures_option_arguments`). Every other unknown argument is refused, as
+is every later use of the two. The rule needs a client entrypoint, a boxed `Boolean` as the
+initial value, and a Mixin selection that leaves the constructor, `noTooltip()`,
+`BOOLEAN_VALUES` and the `value` field alone (`StdHost::option_model_exact`).
+
+`get()` answers the initial value until the entrypoints end. `Options` is built after them
+and may load a saved value, so later reads are counted, as is `get()` after a `set`. The
+tooltip, the text function and the listener are never called.
+
+A `ToggleKeyMapping` constructor is still counted. If every Mixin on the class is in
+`KEY_MIXINS`, the host also keeps the name, key and category it passes to `KeyMapping`,
+so `registerKeyMapping` can list it. Its pressed and toggled state is not modelled.
+
 ### IMBlocker 7.3.4 protocol input
 
 For a standalone `run --kind fabric-client --fabric-production-client` with the

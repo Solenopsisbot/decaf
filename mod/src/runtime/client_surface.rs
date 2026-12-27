@@ -766,6 +766,33 @@ const VANILLA_CATEGORIES: &[&str] = &[
 ];
 
 const KEY_MAPPING: &str = "net/minecraft/client/KeyMapping";
+/// 26.3's subclass of [`KEY_MAPPING`] for keys that can toggle. Both constructors hand name, input
+/// type, code and category to `KeyMapping`'s unchanged, then store `needsToggle` and
+/// `shouldRestore`.
+const TOGGLE_MAPPING: &str = "net/minecraft/client/ToggleKeyMapping";
+const TOGGLE_INITS: [&str; 2] = [
+    "(Ljava/lang/String;ILnet/minecraft/client/KeyMapping$Category;Ljava/util/function/BooleanSupplier;Z)V",
+    "(Ljava/lang/String;Lcom/mojang/blaze3d/platform/InputConstants$Type;ILnet/minecraft/client/KeyMapping$Category;Ljava/util/function/BooleanSupplier;Z)V",
+];
+
+pub(crate) const OPTION_INSTANCE: &str = "net/minecraft/client/OptionInstance";
+pub(crate) const OPTION_ENUM: &str = "net/minecraft/client/OptionInstance$Enum";
+/// `new OptionInstance(caption, tooltip, toString, values, initialValue, onValueUpdate)`.
+pub(crate) const OPTION_INIT: &str = "(Ljava/lang/String;Lnet/minecraft/client/OptionInstance$TooltipSupplier;Lnet/minecraft/client/OptionInstance$CaptionBasedToString;Lnet/minecraft/client/OptionInstance$ValueSet;Ljava/lang/Object;Lnet/minecraft/client/OptionInstance$ValueUpdateListener;)V";
+/// The constructor [`OPTION_INIT`] delegates to, with `values.codec()`.
+pub(crate) const OPTION_CODEC_INIT: &str = "(Ljava/lang/String;Lnet/minecraft/client/OptionInstance$TooltipSupplier;Lnet/minecraft/client/OptionInstance$CaptionBasedToString;Lnet/minecraft/client/OptionInstance$ValueSet;Lcom/mojang/serialization/Codec;Ljava/lang/Object;Lnet/minecraft/client/OptionInstance$ValueUpdateListener;)V";
+/// `OptionInstance.noTooltip()`: a lambda that captures nothing, never `null`.
+pub(crate) const NO_TOOLTIP: (&str, &str) = (
+    "noTooltip",
+    "()Lnet/minecraft/client/OptionInstance$TooltipSupplier;",
+);
+/// `OptionInstance.BOOLEAN_VALUES`: a record `<clinit>` stores, never `null`.
+pub(crate) const BOOLEAN_VALUES: (&str, &str) = (
+    "BOOLEAN_VALUES",
+    "Lnet/minecraft/client/OptionInstance$Enum;",
+);
+const MAX_OPTIONS: usize = 256;
+
 const KEY_CATEGORY: &str = "net/minecraft/client/KeyMapping$Category";
 /// fabric-key-mapping-api-v1 2.1.1's one Mixin on [`KEY_CATEGORY`], by its class file's SHA-256.
 /// Its only handler sorts `SORT_ORDER` with [`CATEGORY_COMPARATOR`] at `register`'s return. It
@@ -816,8 +843,10 @@ const INPUT_KEY: &str = "com/mojang/blaze3d/platform/InputConstants$Key";
 /// [`KEY_MAPPING`], none but Kuma's names a `kuma$` member, Kuma's interface or a constructor, and
 /// every selector is a literal name of the game's own. So Kuma's four fields hold what its
 /// initializer and its interface's setters store. On [`INPUT_CONSTANTS`] and its `Key` none hooks
-/// `getKey`, `getOrCreate`, a constructor or an initializer.
-pub(crate) const KEY_MIXINS: [(&str, &str, &str); 19] = [
+/// `getKey`, `getOrCreate`, a constructor or an initializer. On [`TOGGLE_MAPPING`] neither hooks a
+/// constructor: Controlify's initializer stores only its own `@Unique` field and its handler is in
+/// `setDown`, Fabric's is in `release`.
+pub(crate) const KEY_MIXINS: [(&str, &str, &str); 21] = [
     (
         KEY_MAPPING,
         "com/frikinjay/dungeonconfig/mixin/client/KeyMappingMixin",
@@ -912,6 +941,16 @@ pub(crate) const KEY_MIXINS: [(&str, &str, &str); 19] = [
         INPUT_KEY,
         "me/shedaniel/rei/mixin/fabric/MixinInputConstantsKey",
         "9ba99e101c6ddc291f5fc8fd21b42ccf788e7b155a2e81657c38ea48a2ce9f96",
+    ),
+    (
+        TOGGLE_MAPPING,
+        "dev/isxander/controlify/mixins/feature/bind/ToggleKeyMappingMixin",
+        "d324b8d2822ecd35d4b19b001f3bb9e584bbde0f11e05256b2f963136dd68b34",
+    ),
+    (
+        TOGGLE_MAPPING,
+        "net/fabricmc/fabric/mixin/client/keymapping/ToggleKeyMappingMixin",
+        "9454a251ac84d80c3572b26002a9f85a62518ad59306a55d4d129d94628b3982",
     ),
 ];
 
@@ -1376,6 +1415,9 @@ const IDENTITY: Pose = [1.0, 1.0, 0.0, 0.0];
 pub(crate) struct ClientState {
     /// `KeyMapping` object marker → its constructor's arguments.
     key_inits: BTreeMap<String, KeyInit>,
+    /// `OptionInstance` object marker → its value, for the options an entrypoint built
+    /// ([`StdHost::captures_option_arguments`]) and nothing has set since.
+    options: BTreeMap<String, Value>,
     pub(crate) registrations: client_registrations::State,
     /// `KeyMapping.Category` object marker → its identifier.
     categories: BTreeMap<String, String>,
@@ -1456,6 +1498,8 @@ impl ClientState {
                 crate::runtime::heap::visit_value_texts(category, |t| out.push(t));
             }
         }
+        // Their values are boxed booleans, which hold no text.
+        out.extend(self.options.keys().map(String::as_str));
         self.registrations.root_texts(out);
         for (marker, id) in &self.categories {
             out.push(marker.as_str());
@@ -2020,6 +2064,7 @@ impl StdHost {
             INPUT_TYPE,
             INPUT_KEY,
             KEY_EVENT,
+            TOGGLE_MAPPING,
         ]
         .contains(&owner)
         {
@@ -2045,6 +2090,87 @@ impl StdHost {
             || edits
                 .iter()
                 .any(|edit| edit.summary.mixin == KUMA_KEY_MIXIN))
+    }
+
+    /// Whether this is `new OptionInstance(caption, tooltip, toString, BOOLEAN_VALUES, value,
+    /// listener)` in a client entrypoint, a call that only stores its arguments. 26.3's constructor
+    /// reads one of them, `values.codec()`, a record getter of `BOOLEAN_VALUES`. It never calls the
+    /// tooltip, the text function or the listener.
+    ///
+    /// `BOOLEAN_VALUES` and `noTooltip()` are counted, so both arguments are unknown values. This
+    /// call may take those two and no other: neither can be `null`, and storing one observes
+    /// nothing. They stay unknown, so any later use is still refused.
+    ///
+    /// Asked before the call and after it, so it holds for an option already recorded.
+    pub fn captures_option_arguments(
+        &self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> bool {
+        if r.owner != OPTION_INSTANCE || r.name != "<init>" || r.descriptor != OPTION_INIT {
+            return false;
+        }
+        let Some(object) = receiver
+            .filter(|value| crate::runtime::jar_object::object_class(value) == Some(OPTION_INSTANCE))
+            .and_then(crate::runtime::jar_object::object_key)
+        else {
+            return false;
+        };
+        let [caption, tooltip, text, values, initial, listener] = args else {
+            return false;
+        };
+        let is = |value: &Value, (name, descriptor): (&str, &str)| {
+            crate::runtime::unknown_value_call(value).is_some_and(|call| {
+                call.owner == OPTION_INSTANCE && call.name == name && call.descriptor == descriptor
+            })
+        };
+        let known = |value: &Value| crate::runtime::unknown_value_call(value).is_none();
+        let recorded = &self.client.options;
+        self.client_environment()
+            && self.client.phase == ClientPhase::Entrypoints
+            && !self.client.in_frame()
+            && matches!(caption, Value::Ref(Some(_)))
+            && (known(tooltip) || is(tooltip, NO_TOOLTIP))
+            && known(text)
+            && is(values, BOOLEAN_VALUES)
+            && matches!(initial, Value::Boxed(crate::runtime::Boxed::Boolean(_)))
+            && known(listener)
+            && (recorded.len() < MAX_OPTIONS || recorded.contains_key(object))
+            && self.option_model_exact()
+    }
+
+    /// The members of an `OptionInstance` this host knows: the constructor above, and `get()`
+    /// until the entrypoints end. `Options` is built after them and may load the option's saved
+    /// value, so from then on `get()` is counted like every other member.
+    fn option_call(
+        &mut self,
+        object: &str,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Value> {
+        match (r.name.as_str(), r.descriptor.as_str()) {
+            ("<init>", _) if self.captures_option_arguments(r, Some(receiver), args) => {
+                let initial = args.get(4)?.clone();
+                self.client.options.insert(object.to_owned(), initial);
+                Some(Value::Void)
+            }
+            ("get", "()Ljava/lang/Object;")
+                if self.client.phase == ClientPhase::Entrypoints
+                    && !self.client.in_frame()
+                    && self.option_model_exact()
+                    && self.game_method_unselected(OPTION_INSTANCE, &r.name, &r.descriptor) =>
+            {
+                self.client.options.get(object).cloned()
+            }
+            // Counted: it validates the value and may call the listener. The value is unknown.
+            ("set", _) => {
+                self.client.options.remove(object);
+                None
+            }
+            _ => None,
+        }
     }
 
     /// Registration-only client APIs, in the order the jar called them.
@@ -2899,8 +3025,24 @@ impl StdHost {
         if let Some(value) = crate::runtime::client_frame::hit_call(text, r) {
             return Some(Ok(value));
         }
+        if r.owner == OPTION_INSTANCE
+            && crate::runtime::jar_object::object_class(receiver) == Some(OPTION_INSTANCE)
+            && let Some(value) = self.option_call(text, r, receiver, args)
+        {
+            return Some(Ok(value));
+        }
         // Constructors record their arguments against the new object.
         if r.name == "<init>" {
+            // The arguments `KeyMapping`'s own constructor gets, enough to register the mapping.
+            // The call goes on to be counted: nothing models the toggle supplier or the state.
+            if r.owner == TOGGLE_MAPPING
+                && TOGGLE_INITS.contains(&r.descriptor.as_str())
+                && crate::runtime::jar_object::object_class(receiver) == Some(TOGGLE_MAPPING)
+                && self.key_mixins_reviewed(TOGGLE_MAPPING)
+                && let Some(init) = key_init(&r.descriptor, args, &self.client.categories)
+            {
+                self.client.key_inits.insert(text.clone(), init);
+            }
             if r.owner == KEY_MAPPING {
                 if let Some(init) = key_init(&r.descriptor, args, &self.client.categories) {
                     self.client.key_inits.insert(text.clone(), init);
@@ -3230,6 +3372,14 @@ impl StdHost {
             }
             ("getKey", "()Lcom/mojang/blaze3d/platform/InputConstants$Key;") => {
                 marker(init.key.clone())
+            }
+            // Its key is not tracked past its constructor.
+            ("same", "(Lnet/minecraft/client/KeyMapping;)Z")
+                if args.first().is_some_and(|value| {
+                    crate::runtime::jar_object::object_class(value) == Some(TOGGLE_MAPPING)
+                }) =>
+            {
+                return Some(Err(NativeError::UnknownHostCall(r.clone())));
             }
             ("same", "(Lnet/minecraft/client/KeyMapping;)Z") => flag(
                 args.first()
@@ -5436,6 +5586,187 @@ mod tests {
         server.begin_client_entrypoints();
         server.accept_client_tasks();
         assert!(server.submit_client_task(&submit, &[task(1)]).is_none());
+    }
+
+    fn jar_object(key: &str) -> Value {
+        Value::Host(HostRef::new(HostKind::JarObject, key))
+    }
+
+    fn unknown((name, descriptor): (&str, &str)) -> Value {
+        crate::runtime::unknown_value(&method(OPTION_INSTANCE, name, descriptor))
+    }
+
+    fn option_arguments() -> [Value; 6] {
+        [
+            Value::Ref(Some("key.crawl".into())),
+            unknown(NO_TOOLTIP),
+            jar_object("demo/Text#0"),
+            unknown(BOOLEAN_VALUES),
+            Value::Boxed(crate::runtime::Boxed::Boolean(false)),
+            jar_object("demo/Listener#0"),
+        ]
+    }
+
+    #[test]
+    fn a_boolean_option_keeps_its_value_until_the_entrypoints_end() {
+        let init = method(OPTION_INSTANCE, "<init>", OPTION_INIT);
+        let get = method(OPTION_INSTANCE, "get", "()Ljava/lang/Object;");
+        let set = method(OPTION_INSTANCE, "set", "(Ljava/lang/Object;)V");
+        let option = jar_object("net/minecraft/client/OptionInstance#0");
+        let args = option_arguments();
+        let mut host = StdHost::new();
+        host.begin_client_entrypoints();
+        // Through the door that refuses unknown arguments, and without a count of its own.
+        let counted = host.unknown_host_call_count();
+        let made = crate::runtime::Host::invoke_instance(&mut host, &init, &option, &args);
+        assert!(matches!(made, Ok(Value::Void)), "{made:?}");
+        assert_eq!(host.unknown_host_call_count(), counted);
+        assert!(host.captures_option_arguments(&init, Some(&option), &args));
+        let value = |host: &mut StdHost| host.client_call(&get, &option, &[]);
+        assert!(matches!(
+            value(&mut host),
+            Some(Ok(Value::Boxed(crate::runtime::Boxed::Boolean(false))))
+        ));
+        // An option this host did not see built, and a member nothing models.
+        let other = jar_object("net/minecraft/client/OptionInstance#1");
+        assert!(host.client_call(&get, &other, &[]).is_none());
+        let codec = method(
+            OPTION_INSTANCE,
+            "codec",
+            "()Lcom/mojang/serialization/Codec;",
+        );
+        assert!(host.client_call(&codec, &option, &[]).is_none());
+
+        // `Options` may load another value once the entrypoints are done.
+        let mut later = host.clone();
+        later.finish_client_entrypoints();
+        assert!(value(&mut later).is_none());
+        assert!(!later.captures_option_arguments(&init, Some(&option), &args));
+        // A selection not read yet may change `get`.
+        let mut pending = host.clone();
+        pending.install_game_mixins(crate::runtime::GameMixins::Pending);
+        assert!(value(&mut pending).is_none());
+        // `set` is counted, and what it left is unknown.
+        let stored = [Value::Boxed(crate::runtime::Boxed::Boolean(true))];
+        assert!(host.client_call(&set, &option, &stored).is_none());
+        assert!(value(&mut host).is_none());
+    }
+
+    #[test]
+    fn an_option_takes_only_the_two_unknown_arguments_it_stores() {
+        let init = method(OPTION_INSTANCE, "<init>", OPTION_INIT);
+        let option = jar_object("net/minecraft/client/OptionInstance#0");
+        let refused = |host: &mut StdHost, option: &Value, args: &[Value]| {
+            matches!(
+                crate::runtime::Host::invoke_instance(host, &init, option, args),
+                Err(NativeError::UnknownValueUsed { .. })
+            )
+        };
+        let mut host = StdHost::new();
+        host.begin_client_entrypoints();
+        let args = option_arguments();
+        assert!(!refused(&mut host.clone(), &option, &args));
+        // Each argument replaced by another unknown value.
+        for index in 0..args.len() {
+            let mut args = option_arguments();
+            args[index] = unknown(("values", "()Lnet/minecraft/client/OptionInstance$ValueSet;"));
+            assert!(refused(&mut host, &option, &args), "argument {index}");
+        }
+        // The two in each other's place, no caption, an initial value that is not a boolean.
+        let mut swapped = option_arguments();
+        swapped.swap(1, 3);
+        assert!(refused(&mut host, &option, &swapped));
+        for index in [0, 4] {
+            let mut args = option_arguments();
+            args[index] = Value::Ref(None);
+            assert!(refused(&mut host, &option, &args), "argument {index}");
+        }
+        // A mod's own subclass.
+        assert!(refused(&mut host, &jar_object("demo/Option#0"), &args));
+
+        // Before the entrypoints, after them, and on a server.
+        assert!(refused(&mut StdHost::new(), &option, &args));
+        let mut after = host.clone();
+        after.finish_client_entrypoints();
+        assert!(refused(&mut after, &option, &args));
+        let mut server = StdHost::new().with_environment_type("SERVER");
+        server.begin_client_entrypoints();
+        assert!(refused(&mut server, &option, &args));
+        // A selection not read yet.
+        host.install_game_mixins(crate::runtime::GameMixins::Pending);
+        assert!(refused(&mut host, &option, &args));
+    }
+
+    #[test]
+    fn a_toggle_mapping_registers_with_the_key_it_was_given() {
+        const CONTROLIFY: &str =
+            "dev/isxander/controlify/mixins/feature/bind/ToggleKeyMappingMixin";
+        const FABRIC: &str = "net/fabricmc/fabric/mixin/client/keymapping/ToggleKeyMappingMixin";
+        let both = [(CONTROLIFY, TOGGLE_MAPPING, 1), (FABRIC, TOGGLE_MAPPING, 1)];
+        let toggle = jar_object("net/minecraft/client/ToggleKeyMapping#0");
+        let register = |host: &mut StdHost, descriptor: &str| {
+            let category = host
+                .client_static(&method(
+                    KEY_CATEGORY,
+                    "MOVEMENT",
+                    "Lnet/minecraft/client/KeyMapping$Category;",
+                ))
+                .unwrap()
+                .unwrap();
+            let mut args = vec![Value::Ref(Some("key.crawl".into()))];
+            if descriptor == TOGGLE_INITS[1] {
+                args.push(marker(format!("enum/{INPUT_TYPE}/KEYBOARD")));
+            }
+            args.extend([
+                Value::Int(6),
+                category,
+                jar_object("demo/Get#0"),
+                Value::Int(0),
+            ]);
+            // Not answered: the constructor stays a counted call.
+            let init = method(TOGGLE_MAPPING, "<init>", descriptor);
+            assert!(host.client_call(&init, &toggle, &args).is_none());
+            host.client_invoke(
+                &method(
+                    KEY_HELPER,
+                    "registerKeyMapping",
+                    "(Lnet/minecraft/client/KeyMapping;)Lnet/minecraft/client/KeyMapping;",
+                ),
+                std::slice::from_ref(&toggle),
+            )
+            .unwrap()
+            .unwrap();
+        };
+        for descriptor in TOGGLE_INITS {
+            let mut host = key_host(&both, &[CONTROLIFY, FABRIC], &[]);
+            register(&mut host, descriptor);
+            assert_eq!(
+                host.client_key_mappings(),
+                &[ClientKeyMapping {
+                    marker: "net/minecraft/client/ToggleKeyMapping#0".into(),
+                    name: "key.crawl".into(),
+                    default_key: "key.keyboard.c".into(),
+                    category: "minecraft:movement".into(),
+                    source: "KeyMappingHelper.registerKeyMapping",
+                }]
+            );
+            assert!(host.client_refused_registrations().is_empty());
+            // Its state is not a plain mapping's.
+            for name in ["isDown", "consumeClick"] {
+                let read = method(TOGGLE_MAPPING, name, "()Z");
+                assert!(host.client_call(&read, &toggle, &[]).is_none(), "{name}");
+            }
+        }
+        // Another build of either Mixin, or one never read, may change what the constructor gets.
+        let other = ("test/Other", TOGGLE_MAPPING, 1);
+        for mut host in [
+            key_host(&both, &[FABRIC], &[]),
+            key_host(&[both[0], both[1], other], &[CONTROLIFY, FABRIC], &[]),
+        ] {
+            register(&mut host, TOGGLE_INITS[0]);
+            assert!(host.client_key_mappings().is_empty());
+            assert_eq!(host.client_refused_registrations().len(), 1);
+        }
     }
 
     #[test]

@@ -742,6 +742,58 @@ pub fn named_vanilla_block(value: &Value) -> Option<(&str, Option<&'static str>)
     crate::vanilla_blocks::is_vanilla_id(id).then(|| (id, crate::vanilla_blocks::block_class(id)))
 }
 
+impl HostContext<'_, '_> {
+    /// Whether the vanilla block `value` is proven not to be an instance of `wanted`, a class of
+    /// the launch's jars (`getBlock() instanceof RoofBlock` on air).
+    ///
+    /// An object is an instance of a class that is no interface only if that class is on its
+    /// superclass chain. So this needs the block's exact class, that class's whole chain in 26.3,
+    /// and that this launch left the chain alone. A Mixin can add an interface but not change a
+    /// superclass; only a config plugin that edits the class itself could, or a jar that replaces
+    /// it. An interface, a Mixin class (never a loaded type), a class no jar holds, and a launch
+    /// without a settled selection prove nothing.
+    pub(crate) fn vanilla_block_lacks_class(&self, value: &Value, wanted: &str) -> bool {
+        use crate::host_ref::ClassHierarchy as _;
+        const ROOT: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
+        const MIXIN: &str = "Lorg/spongepowered/asm/mixin/Mixin;";
+        let Some((id, Some(exact))) = named_vanilla_block(value) else {
+            return false;
+        };
+        let host = &*self.runtime.host;
+        if !matches!(host.game_mixins(), crate::GameMixins::Selected(_))
+            || host.is_neoforge_game_classes()
+            || !host.game_block_class_exact(id)
+        {
+            return false;
+        }
+        let Some(file) = self.runtime.class(wanted) else {
+            return false;
+        };
+        if self.runtime.is_interface(wanted) != Some(false)
+            || file.annotations.iter().any(|a| a.descriptor == MIXIN)
+        {
+            return false;
+        }
+        let mut class = exact;
+        loop {
+            if class == wanted
+                || self.runtime.class(class).is_some()
+                || host.linked_classes.contains_key(class)
+                // `None` while some Mixin of the launch on `class` may be unseen.
+                || host.possible_mixins(class).is_none()
+                || !host.target_unedited(class)
+            {
+                return false;
+            }
+            match crate::vanilla_block_use_methods::superclass(class) {
+                Some(superclass) => class = superclass,
+                // The table's root extends `Object`. A class the table lacks proves nothing.
+                None => return class == ROOT,
+            }
+        }
+    }
+}
+
 impl StdHost {
     /// The launch also indexes interface injections which the runtime class
     /// Mixin list alone would miss.
@@ -1043,6 +1095,13 @@ impl HostContext<'_, '_> {
             return None;
         }
         if ctor.owner == cross_collision::CLASS && !cross_collision::shapes_inherited(&classes) {
+            return None;
+        }
+        if matches!(
+            ctor.owner.as_str(),
+            bases::MULTIFACE | bases::MULTIFACE_SPREADEABLE
+        ) && !bases::multiface_calls_inherited(&classes)
+        {
             return None;
         }
         let mixed = &self.mixed_sources();
@@ -2285,6 +2344,57 @@ mod tests {
         assert_eq!(host.jvm_block_call(&get, &block, &[]).unwrap(), Some(again));
     }
 
+    /// What MultifaceBlock's constructor registers.
+    const MULTIFACE_OFF: [(&str, &str); 7] = [
+        ("down", "false"),
+        ("up", "false"),
+        ("north", "false"),
+        ("south", "false"),
+        ("west", "false"),
+        ("east", "false"),
+        ("waterlogged", "false"),
+    ];
+
+    /// A mod's own definition on MultifaceBlock: an added property keeps its first value, and
+    /// one without a face or WATERLOGGED is not answered.
+    #[test]
+    fn verified_block_multiface_default_needs_every_face() {
+        let owner = "demo/Star#01";
+        let base = bases::base(bases::MULTIFACE_SPREADEABLE).unwrap();
+        let finish = |host: &mut StdHost, fields: &[&str]| {
+            let mut declaration = plan(owner, fields);
+            declaration.vanilla_base = base.class.into();
+            let values: Vec<_> = fields.iter().map(|field| property(field)).collect();
+            declaration.finish(host, &values)
+        };
+        for missing in base.properties {
+            let partial: Vec<_> = base
+                .properties
+                .iter()
+                .copied()
+                .filter(|field| field != missing)
+                .collect();
+            assert!(!finish(&mut StdHost::new(), &partial), "{missing}");
+        }
+        let mut fields = base.properties.to_vec();
+        fields.push("LIT");
+        let mut host = StdHost::new();
+        assert!(finish(&mut host, &fields));
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        let get = member(base.class, "defaultBlockState", &format!("(){STATE_DESC}"));
+        let Some(Value::Host(initial)) = host.jvm_block_call(&get, &block, &[]).unwrap() else {
+            panic!("no vanilla default")
+        };
+        let row = &host.block_states[initial.key()].1;
+        assert_eq!(row.len(), 8);
+        for (name, value) in MULTIFACE_OFF.into_iter().chain([("lit", "true")]) {
+            assert_eq!(row[name], value, "{name}");
+        }
+        // An unanswered write ends what is known.
+        host.forget_default(&block);
+        assert_eq!(host.jvm_block_call(&get, &block, &[]).unwrap(), None);
+    }
+
     #[test]
     fn verified_block_vanilla_bases_pin_definitions_and_defaults() {
         let get = |base: &str| {
@@ -2323,6 +2433,8 @@ mod tests {
                 16,
                 &[("facing", "north"), ("part", "foot"), ("occupied", "false")][..],
             ),
+            (bases::MULTIFACE, 128, &MULTIFACE_OFF[..]),
+            (bases::MULTIFACE_SPREADEABLE, 128, &MULTIFACE_OFF[..]),
         ] {
             for hooked in [false, true] {
                 let owner = "sample/Base#01";
@@ -2552,11 +2664,29 @@ mod tests {
             (bases::PIPE, "WEST", "BooleanProperty", "WEST"),
             (bases::PIPE, "UP", "BooleanProperty", "UP"),
             (bases::PIPE, "DOWN", "BooleanProperty", "DOWN"),
+            (
+                bases::MULTIFACE,
+                "WATERLOGGED",
+                "BooleanProperty",
+                "WATERLOGGED",
+            ),
+            (
+                bases::MULTIFACE_SPREADEABLE,
+                "WATERLOGGED",
+                "BooleanProperty",
+                "WATERLOGGED",
+            ),
             (bases::VINE, "UP", "BooleanProperty", "UP"),
             (bases::VINE, "NORTH", "BooleanProperty", "NORTH"),
             (bases::VINE, "EAST", "BooleanProperty", "EAST"),
             (bases::VINE, "SOUTH", "BooleanProperty", "SOUTH"),
             (bases::VINE, "WEST", "BooleanProperty", "WEST"),
+            (
+                bases::BEEHIVE,
+                "HONEY_LEVEL",
+                "IntegerProperty",
+                "LEVEL_HONEY",
+            ),
         ] {
             let field_ref = member(
                 owner,

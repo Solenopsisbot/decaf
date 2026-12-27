@@ -1871,6 +1871,9 @@ const SELF_CONSTRUCTING: &[&str] = &[
 ///   `WallBlock.<clinit>` copies `UP`, the four sides and `WATERLOGGED` and builds its maps
 ///   and shapes with `Map.of`, Guava, `Block.column`/`boxZ` and `Shapes.rotateHorizontal`.
 ///   Neither runs an own method or lambda, nor constructs its own class.
+/// * `BeehiveBlock`, whose `HONEY_LEVEL` is another alias. `<clinit>` makes its codec with
+///   `simpleCodec`, copies two properties and stores a number. It runs no own method either; the
+///   codec's constructor handle is only stored.
 /// * `Direction`, whose `EnumProperty` answers P3's `created/enums.rs` refuses while the class
 ///   is in the pack map. `<clinit>` constructs the six constants and runs `$values`, `values`
 ///   (the codec's supplier), `get3DDataValue`/`get2DDataValue` and `getAxis` (the id maps and
@@ -1883,6 +1886,7 @@ const SELF_CONSTRUCTING: &[&str] = &[
 const PINNED_REACH: &[(&str, bool, &[(&str, &str)])] = &[
     ("net/minecraft/world/level/block/TurtleEggBlock", false, &[]),
     ("net/minecraft/world/level/block/WallBlock", false, &[]),
+    ("net/minecraft/world/level/block/BeehiveBlock", false, &[]),
     (
         DIRECTION,
         true,
@@ -2815,6 +2819,35 @@ impl StdHost {
             && self
                 .possible_mixins(MINECRAFT_CLASS)
                 .is_some_and(|mixins| mixins.iter().all(|m| client_drain_kept(m)))
+    }
+
+    /// Whether `OptionInstance`'s constructor only stores its arguments, `noTooltip()` and
+    /// `BOOLEAN_VALUES` are vanilla's, and the option's `value` changes only in vanilla's own
+    /// methods: no Mixin that may apply has code in any of those, stores `value` or adds a setter
+    /// for it. An accessor of another field does not matter.
+    pub(crate) fn option_model_exact(&self) -> bool {
+        use crate::client_surface::{
+            BOOLEAN_VALUES, NO_TOOLTIP, OPTION_CODEC_INIT, OPTION_ENUM, OPTION_INIT,
+            OPTION_INSTANCE,
+        };
+        const VALUE: (&str, &str) = ("value", "Ljava/lang/Object;");
+        self.possible_mixins(OPTION_INSTANCE).is_some_and(|mixins| {
+            mixins.iter().all(|m| {
+                method_blocker(m, OPTION_INSTANCE, "<init>", None).is_none()
+                    && !m
+                        .summary
+                        .members
+                        .iter()
+                        .any(|member| member.effects.may_write(VALUE.0, VALUE.1))
+            })
+        }) && self.game_method_unselected(OPTION_INSTANCE, "<init>", OPTION_INIT)
+            && self.game_method_unselected(OPTION_INSTANCE, "<init>", OPTION_CODEC_INIT)
+            && self.game_method_unselected(OPTION_INSTANCE, NO_TOOLTIP.0, NO_TOOLTIP.1)
+            && self.game_final_field_kept(OPTION_INSTANCE, VALUE.0, VALUE.1)
+            && self.game_static_final_kept(OPTION_INSTANCE, BOOLEAN_VALUES.0, BOOLEAN_VALUES.1)
+            && self
+                .possible_mixins(OPTION_ENUM)
+                .is_some_and(<[_]>::is_empty)
     }
 
     /// 26.3's Main.main sets the name immediately before creating Minecraft.
@@ -5415,6 +5448,107 @@ mod tests {
         assert!(!decided("OwnField", true, false));
     }
 
+    /// An option's constructor and value stand under the accessors real packs select (C2ME's
+    /// setters of `values` and `codec`, Sodium's and YACL's getters) and under nothing that may
+    /// change them.
+    #[test]
+    fn the_option_model_follows_what_its_mixins_name() {
+        use crate::client_surface::{OPTION_ENUM, OPTION_INSTANCE};
+        let mixin = |name: &str, body: &str| {
+            (
+                format!("demo/{name}.java"),
+                format!(
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.gen.Accessor;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(targets = \"net.minecraft.client.OptionInstance\")\n\
+                     public abstract class {name} {{ {body} }}\n"
+                ),
+            )
+        };
+        let inject = |name: &str, method: &str| {
+            mixin(
+                name,
+                &format!(
+                    "@Inject(method = \"{method}\", at = @At(\"HEAD\")) \
+                     private void hook(CallbackInfo ci) {{}}"
+                ),
+            )
+        };
+        let kept = [
+            mixin(
+                "OtherSetters",
+                "@Mutable @Accessor(\"values\") abstract void setValues(Object o); \
+                 @Mutable @Accessor(\"codec\") abstract void setCodec(Object o);",
+            ),
+            mixin("Getter", "@Accessor(\"value\") abstract Object raw();"),
+            inject("Elsewhere", "createButton"),
+        ];
+        let changed = [
+            mixin(
+                "ValueSetter",
+                "@Accessor(\"value\") abstract void setRaw(Object o);",
+            ),
+            mixin(
+                "ValueStore",
+                "@Shadow private Object value; \
+                 @Inject(method = \"createButton\", at = @At(\"HEAD\")) \
+                 private void hook(CallbackInfo ci) { value = null; }",
+            ),
+            mixin(
+                "ValuesConstant",
+                "@Mutable @Accessor(\"BOOLEAN_VALUES\") \
+                 static void set(Object o) { throw new AssertionError(); }",
+            ),
+            inject("Constructor", "<init>"),
+            inject("Tooltip", "noTooltip"),
+            inject("Initializer", "<clinit>"),
+        ];
+        let extra: Vec<_> = kept.iter().chain(&changed).cloned().collect();
+        let Some(classes) = classes(&extra) else {
+            return;
+        };
+        let host = |name: &str, target: &str, readable: bool| {
+            let mixin = format!("demo/{name}");
+            let lookup = |class: &str| {
+                classes
+                    .get(class)
+                    .filter(|_| readable || !class.starts_with("demo/"))
+            };
+            let selected = [(mixin.clone(), [target.to_owned()].into())].into();
+            let mut host = StdHost::new();
+            host.set_launch_mixin_decisions(
+                crate::LaunchMixinDecisions::parse(&[format!("{mixin}\t0\t{target}")]).unwrap(),
+            );
+            host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::build(
+                &selected,
+                Vec::new(),
+                &lookup,
+            ))));
+            host
+        };
+        let name = |path: &str| path["demo/".len()..path.len() - ".java".len()].to_owned();
+        for (path, _) in &kept {
+            let host = host(&name(path), OPTION_INSTANCE, true);
+            assert!(host.option_model_exact(), "{path}");
+        }
+        for (path, _) in &changed {
+            let host = host(&name(path), OPTION_INSTANCE, true);
+            assert!(!host.option_model_exact(), "{path}");
+        }
+        // An unread Mixin, any Mixin on the value set's record, a late or pending selection.
+        assert!(!host("Getter", OPTION_INSTANCE, false).option_model_exact());
+        assert!(!host("Elsewhere", OPTION_ENUM, true).option_model_exact());
+        let mut late = host("Getter", OPTION_INSTANCE, true);
+        late.note_late_selection();
+        assert!(!late.option_model_exact());
+        let mut pending = host("Getter", OPTION_INSTANCE, true);
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.option_model_exact());
+    }
+
     /// A submitted task waits for the first `runTick` under Mixins that only add code around the
     /// queue, and under none that may change the queue, its thread or its one drain.
     #[test]
@@ -7647,6 +7781,42 @@ mod tests {
         let mut cancel = host(&classes, &[("demo/EggClinit", &egg)]);
         assert!(!cancel.pack_mixin_configs(&egg).is_empty());
         assert_eq!(get(&mut cancel, &egg, "HATCH", &integer).1, 1);
+    }
+
+    /// `BeehiveBlock.HONEY_LEVEL` under a Mixin on `useItemOn`, as Subtle Effects and BCLib have
+    /// one, and under one that can stop `<clinit>`.
+    #[test]
+    fn the_beehive_keeps_its_honey_level_under_a_use_hook() {
+        let hook = |name: &str, method: &str, modifier: &str| {
+            mixin(
+                name,
+                "net.minecraft.world.level.block.BeehiveBlock",
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {modifier} void stop(CallbackInfo ci) {{}} }}"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            hook("HiveUse", "useItemOn", ""),
+            hook("HiveClinit", "<clinit>", "static"),
+        ]) else {
+            return;
+        };
+        let hive = "net/minecraft/world/level/block/BeehiveBlock";
+        let integer = "Lnet/minecraft/world/level/block/state/properties/IntegerProperty;";
+        let mut plain = StdHost::new();
+        let (honey, counted) = get(&mut plain, hive, "HONEY_LEVEL", integer);
+        assert!(
+            matches!(&honey, Value::Host(h) if h.key() == "LEVEL_HONEY") && counted == 0,
+            "{honey:?}"
+        );
+        let mut kept = host(&classes, &[("demo/HiveUse", hive)]);
+        assert!(kept.pack_mixin_configs(hive).is_empty());
+        assert_eq!(get(&mut kept, hive, "HONEY_LEVEL", integer), (honey, 0));
+
+        let mut cancel = host(&classes, &[("demo/HiveClinit", hive)]);
+        assert!(!cancel.pack_mixin_configs(hive).is_empty());
+        assert_eq!(get(&mut cancel, hive, "HONEY_LEVEL", integer).1, 1);
     }
 
     /// `Direction` has a pinned reach ([`PINNED_REACH`]) and [`keeps_with_own_fields`]:

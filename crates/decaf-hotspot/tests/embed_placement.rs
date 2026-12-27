@@ -17,6 +17,8 @@
 //!   pending;
 //! * `guesses`: the mod reads a position the caller left out, swallows everything and answers its
 //!   default state. That is [`Placement::Refused`], and counted;
+//! * `ignores`: the same read with its answer unused, so nothing is refused in Java. The count
+//!   alone refuses the placement, and the reason names the method;
 //! * an id nobody registered is [`Placement::NotRun`], and a stopped server refuses.
 //!
 //! The shape updates all ask a `place/Shaped`, one registered block per case:
@@ -192,6 +194,22 @@ public final class Guesses extends Turned {
 "#,
     ),
     (
+        "place/Ignores",
+        r#"package place;
+import net.minecraft.world.item.context.BlockPlaceContext;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.block.state.BlockState;
+public final class Ignores extends Turned {
+    Ignores(BlockBehaviour.Properties properties) { super(properties); }
+    @Override public BlockState getStateForPlacement(BlockPlaceContext context) {
+        context.getLevel().getBlockState(context.getClickedPos().above());
+        System.out.println("ignores ran");
+        return defaultBlockState();
+    }
+}
+"#,
+    ),
+    (
         "place/Shaped",
         r#"package place;
 import net.minecraft.core.BlockPos;
@@ -280,6 +298,8 @@ public final class Main implements ModInitializer {
         register(throwing, new Throws(named(throwing)));
         var guesses = key("guesses");
         register(guesses, new Guesses(named(guesses)));
+        var ignores = key("ignores");
+        register(ignores, new Ignores(named(ignores)));
         for (String does : new String[] {"shape_live", "shape_same", "shape_null", "shape_throws",
                 "shape_forwards", "shape_random", "shape_tests_random", "shape_writes", "shape_ticks",
                 "shape_far"}) {
@@ -536,7 +556,7 @@ fn run(inputs: &Inputs, jar: &Path) -> Vec<(&'static str, Ran)> {
         (EAST, "place:neighbour[facing=south,lit=false]"),
         (WEST, "place:neighbour[facing=east,lit=true]"),
     ];
-    let cases: [(&'static str, &str, World<'_>); 9] = [
+    let cases: [(&'static str, &str, World<'_>); 10] = [
         ("position", "place:position", &[]),
         ("height", "place:height", &[]),
         ("neighbour", "place:neighbour", &sides),
@@ -545,6 +565,7 @@ fn run(inputs: &Inputs, jar: &Path) -> Vec<(&'static str, Ran)> {
         ("after the throw", "place:position", &[]),
         // The sides are known, and the position above the click is not.
         ("guesses", "place:guesses", &sides),
+        ("ignores", "place:ignores", &sides),
         ("after the refusal", "place:position", &[]),
         ("unregistered", "place:absent", &[]),
     ];
@@ -688,6 +709,18 @@ fn a_mod_block_places_its_own_exact_state_or_says_why_not() {
         "the refusal names the read: {why}: {:?}",
         guesses.counted
     );
+
+    let ignores = of("ignores");
+    assert_eq!(ignores.console, ["ignores ran"]);
+    let Placement::Refused { why, counted: 1 } = &ignores.placement else {
+        panic!("not refused for one call: {:?}", ignores.placement);
+    };
+    assert!(
+        why.starts_with("1 calls without an exact answer while it ran [counted: net/minecraft/")
+            && why.contains("#getBlockState(Lnet/minecraft/core/BlockPos;)"),
+        "{why}"
+    );
+    assert_eq!(ignores.counted.values().sum::<usize>(), 1, "{ignores:?}");
 
     for (case, names) in [
         ("shape_random", "random argument"),

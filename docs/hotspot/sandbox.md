@@ -2066,6 +2066,10 @@ On HotSpot (`crates/decaf-hotspot/src/bridge/mod.rs`, `is_identity_hashed_regist
 
 Carriers whose real class overrides (or may override) `hashCode()` stay counted: `BlockState` (`game/block-state/`, `game/default-block-state/`, which inherits `StateHolder#hashCode()`), `Registry` (`game/registry/`), `DataComponentType` (`game/data-component-type/`), and `Holder` (`client/effect-holder/`).
 
+### `SoundType` constants (Sound Physics Remastered)
+
+`SoundTypes.<clinit>` puts `SoundType.WOOD` and the rest into a `HashMap`. The 131 captured constants answer `Object#hashCode()` with the identity hash of their one session-pinned object, on the pinned Fabric surface only (`State::keeps_sound_type_hash`). 26.3 `SoundType` extends `Object` and overrides neither `hashCode` nor `equals`. The answer needs a finished Mixin selection in which nothing targets `SoundType`: even a `@Unique` method could override `Object#hashCode()`. Otherwise it stays counted, as do the constants' sounds, volume and pitch, and `MapColor`'s hash.
+
 ## `commons-io` `IOUtils#toString` on jar resources (`carpet`)
 
 `fabric-carpet` (`carpet.script.Module`) reads bundled `.sc` script resources via `Class.getClassLoader().getResourceAsStream(path)` and decodes them with `org.apache.commons.io.IOUtils.toString(InputStream, StandardCharsets.UTF_8)`. Previously, `org/apache/commons/io/` was wholly `Family.COUNT`, which counted `IOUtils#toString` and advanced the file epoch.

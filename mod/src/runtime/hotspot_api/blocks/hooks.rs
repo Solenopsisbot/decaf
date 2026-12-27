@@ -131,6 +131,16 @@ impl BlockHooks {
             | "trySetValue"
             | "setValueInternal"
             | "lambda$createMultiPropertyStates$0" => self.graph = true,
+            // What else MultifaceBlock builds its definition and default with
+            // (`bases`). getShapeForEachState and makeShapes choose neither.
+            "isFaceSupported" | "getFaceProperty" | "getDefaultMultifaceState"
+                if matches!(
+                    target,
+                    super::bases::MULTIFACE | super::bases::MULTIFACE_SPREADEABLE
+                ) =>
+            {
+                self.graph = true
+            }
             // The bridge answers a verified state's `hashCode` and `equals` as
             // 26.3 `StateHolder` does, with `Object`'s. Only these classes
             // decide them. A block's or a property's own is never answered.
@@ -1414,6 +1424,14 @@ mod tests {
             "package net.minecraft.world.level.block; public abstract class PipeBlock extends Block {}",
         ),
         (
+            "net/minecraft/world/level/block/MultifaceBlock.java",
+            "package net.minecraft.world.level.block; public class MultifaceBlock extends Block { public static final Object WATERLOGGED = null; protected boolean isFaceSupported(net.minecraft.core.Direction d) { return true; } protected Object getShapeForEachState(Object f) { return f; } public boolean canBeReplaced() { return false; } }",
+        ),
+        (
+            "net/minecraft/world/level/block/MultifaceSpreadeableBlock.java",
+            "package net.minecraft.world.level.block; public abstract class MultifaceSpreadeableBlock extends MultifaceBlock {}",
+        ),
+        (
             "net/minecraft/world/level/block/VineBlock.java",
             "package net.minecraft.world.level.block; public class VineBlock extends Block { public boolean canSurvive() { return false; } }",
         ),
@@ -1510,6 +1528,18 @@ mod tests {
         (
             "demo/ResetBlock.java",
             "package demo; public class ResetBlock extends net.minecraft.world.level.block.Block implements Resettable { public void reset() { registerDefaultState(null); } }",
+        ),
+        (
+            "demo/Star.java",
+            "package demo; public class Star extends net.minecraft.world.level.block.MultifaceSpreadeableBlock { private Object makeShapes() { return null; } }",
+        ),
+        (
+            "demo/Floor.java",
+            "package demo; public class Floor extends Star { protected boolean isFaceSupported(net.minecraft.core.Direction d) { return d == net.minecraft.core.Direction.DOWN; } }",
+        ),
+        (
+            "demo/Shaped.java",
+            "package demo; public class Shaped extends Star { protected Object getShapeForEachState(Object f) { registerDefaultState(null); return f; } }",
         ),
         (
             "demo/Layers.java",
@@ -2242,6 +2272,142 @@ mod tests {
         }
     }
 
+    /// The default of `demo/{name}`, a mod's subclass of MultifaceSpreadeableBlock, right after the
+    /// vanilla constructor. `None` when it is not known. Nothing asked here may count.
+    fn multiface_default(
+        session: &mut HostSession,
+        name: &str,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        use super::super::bases;
+        let builder = "block/properties/3";
+        let mut ctx = session.enter();
+        let mut chain = vec!["demo/Star".to_owned()];
+        if name != "Star" {
+            chain.insert(0, format!("demo/{name}"));
+        }
+        chain.extend(chain_of(&[
+            bases::MULTIFACE_SPREADEABLE,
+            bases::MULTIFACE,
+            BLOCK_CLASS,
+            BEHAVIOUR,
+        ]));
+        let mut row = BuilderSettings::default();
+        row.set_id(Some(Value::Ref(Some("demo:star".into()))));
+        ctx.runtime
+            .host
+            .block_property_builders
+            .insert(builder.into(), row.into());
+        let ctor = block_ctor(bases::MULTIFACE_SPREADEABLE);
+        let hooks = ctx.block_hooks(&ctor, &chain).unwrap();
+        let counted = ctx.host().unknown_host_call_count();
+        let owner = format!("demo/{name}#07");
+        let object = Value::Host(HostRef::new(HostKind::JarObject, owner.as_str()));
+        let args = [Value::Ref(Some(builder.into()))];
+        let plan = ctx.block_declaration(hooks, &ctor, &object, &args)?;
+        let values: Vec<_> = plan
+            .fields()
+            .iter()
+            .map(|source| match source {
+                PropertySource::Captured(value) => value.clone(),
+                _ => panic!("not the game's own property"),
+            })
+            .collect();
+        let host = &mut ctx.runtime.host;
+        assert!(plan.finish(host, &values));
+        let get = MethodRef {
+            owner: bases::MULTIFACE_SPREADEABLE.into(),
+            name: "defaultBlockState".into(),
+            descriptor: format!("(){STATE_DESC}"),
+        };
+        let block = Value::Host(host.jvm_block_owners[&owner].block.clone());
+        let answer = host.jvm_block_call(&get, &block, &[]).unwrap();
+        assert_eq!(host.unknown_host_call_count(), counted);
+        let Value::Host(state) = answer? else {
+            panic!("typed state")
+        };
+        Some(host.block_states[state.key()].1.clone())
+    }
+
+    /// A mod's MultifaceSpreadeableBlock starts with every face off and dry, unless a class of
+    /// its own or a Mixin may change what MultifaceBlock's constructor adds or registers.
+    #[test]
+    fn a_multiface_subclass_starts_with_every_face_off() {
+        const FACES: &str = "net.minecraft.world.level.block.MultifaceBlock";
+        const SPREADS: &str = "net.minecraft.world.level.block.MultifaceSpreadeableBlock";
+        const PIPE: &str = "net.minecraft.world.level.block.PipeBlock";
+        for (target, body, known) in [
+            (
+                FACES,
+                "@Inject(method = \"canBeReplaced\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { ci.hashCode(); }",
+                true,
+            ),
+            (
+                FACES,
+                "@Inject(method = \"isFaceSupported\", at = @At(\"HEAD\"), cancellable = true)\n\
+                 private void h(CallbackInfo ci) { }",
+                false,
+            ),
+            (
+                FACES,
+                "@Inject(method = \"getDefaultMultifaceState\", at = @At(\"RETURN\"), cancellable = true)\n\
+                 private static void h(CallbackInfo ci) { }",
+                false,
+            ),
+            (
+                FACES,
+                "@Inject(method = \"getFaceProperty\", at = @At(\"RETURN\"), cancellable = true)\n\
+                 private static void h(CallbackInfo ci) { }",
+                false,
+            ),
+            // Merged into the class between, it overrides MultifaceBlock's.
+            (
+                SPREADS,
+                "protected boolean isFaceSupported(net.minecraft.core.Direction d) { return false; }",
+                false,
+            ),
+            (FACES, "private static Object WATERLOGGED;", false),
+            // The six face properties are PipeBlock's, which is not in the chain.
+            (
+                PIPE,
+                "@Inject(method = \"<clinit>\", at = @At(\"TAIL\"))\n\
+                 private static void h(CallbackInfo ci) { }",
+                false,
+            ),
+            // Snow! Real Magic's shape: no state here has `layers`.
+            (
+                "Block",
+                "@Shadow private BlockState defaultBlockState;\n\
+                 @Inject(method = \"registerDefaultState\", at = @At(\"RETURN\"))\n\
+                 private void h(BlockState state, CallbackInfo ci) {\n\
+                   if (state.hasProperty(Layers.LAYERS)) { this.defaultBlockState = null; }\n\
+                 }",
+                true,
+            ),
+            (
+                "Block",
+                "@Shadow private BlockState defaultBlockState;\n\
+                 @Inject(method = \"registerDefaultState\", at = @At(\"RETURN\"))\n\
+                 private void h(BlockState state, CallbackInfo ci) { this.defaultBlockState = null; }",
+                false,
+            ),
+        ] {
+            let Some(mut session) = linked_session(target, "", body) else {
+                return;
+            };
+            let default = multiface_default(&mut session, "Star");
+            assert_eq!(default.is_some(), known, "{target} {body}");
+            if let Some(row) = default {
+                assert_eq!(row.len(), 7, "{body}");
+                assert!(row.values().all(|value| value == "false"), "{row:?}");
+                // Both run inside the vanilla constructor, on the mod's own class.
+                for name in ["Floor", "Shaped"] {
+                    assert_eq!(multiface_default(&mut session, name), None, "{name}");
+                }
+            }
+        }
+    }
+
     /// A Mixin on `BlockState` alone leaves the graph unknown. A plain `Block` then still keeps
     /// the settings it copied, and nothing else: the constructor stays counted once, and no
     /// state is answered or declared.
@@ -2803,6 +2969,12 @@ mod tests {
             (super::super::bases::DOUBLE_PLANT, BLOCK_INIT.descriptor, 2),
             (super::super::bases::VEGETATION, BLOCK_INIT.descriptor, 1),
             (super::super::bases::LANTERN, BLOCK_INIT.descriptor, 2),
+            (super::super::bases::MULTIFACE, BLOCK_INIT.descriptor, 2),
+            (
+                super::super::bases::MULTIFACE_SPREADEABLE,
+                BLOCK_INIT.descriptor,
+                2,
+            ),
         ] {
             let ctor = MethodRef {
                 owner: base.into(),
@@ -4885,6 +5057,182 @@ mod tests {
         }
     }
 
+    /// Macaw's roofs: `RoofBlock.isRoof` asks `getBlock() instanceof RoofBlock` of each
+    /// neighbour. Of a vanilla block whose class is known, the "no" is exact while nothing may
+    /// have changed that class's superclasses. Everything else is still counted, and so is every
+    /// cast.
+    #[test]
+    fn a_vanilla_block_is_no_instance_of_a_jars_class_while_its_superclasses_stand() {
+        use crate::runtime::{GameMixins, HostKind, HostRef, LaunchMixinDecisions, Selection};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Arc;
+        const AIR: &str = "minecraft:air";
+        const AIR_CLASS: &str = "net/minecraft/world/level/block/AirBlock";
+        const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
+        const ROOF: &str = "demo/ModBlock";
+        const EXACT: (bool, usize) = (false, 0);
+        const COUNTED: (bool, usize) = (false, 1);
+        type Edit<'a> = &'a dyn Fn(&mut Selection);
+
+        // A Mixin class on Block, with an interface of its own.
+        let Some(jar) = probe_jar("Block", " implements Resettable", "public void reset() { }")
+        else {
+            return;
+        };
+        let launch = |edit: Edit| {
+            let host = StdHost::with_counted_history().with_environment_type("SERVER");
+            let mut session = session_linking(&jar, host);
+            session.follow_launch_mixin_decisions(
+                LaunchMixinDecisions::parse(&[
+                    "demo.Probe\t1\tnet.minecraft.world.level.block.Block".to_owned(),
+                ])
+                .unwrap(),
+            );
+            let selection = {
+                let ctx = session.enter();
+                let mut selection = Selection::build(
+                    &BTreeMap::from([(
+                        "demo/Probe".to_owned(),
+                        BTreeSet::from([BLOCK_CLASS.to_owned()]),
+                    )]),
+                    Vec::new(),
+                    &|name| ctx.runtime.mixin_class(name),
+                );
+                edit(&mut selection);
+                selection
+            };
+            session
+                .host_mut()
+                .install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            session
+        };
+        let ask = |session: &mut HostSession, id: &str, wanted: &str| {
+            let block = Value::Host(HostRef::new(
+                HostKind::GameRegistryObject,
+                format!("game/block/{id}"),
+            ));
+            let mut ctx = session.enter();
+            let before = ctx.host().unknown_host_call_count();
+            let answer = ctx.carrier_instance_of(&block, wanted).unwrap();
+            (answer, ctx.host().unknown_host_call_count() - before)
+        };
+
+        // `AirBlock`, `Block` itself and a deeper chain.
+        let mut session = launch(&|_| ());
+        for id in [AIR, "minecraft:stone", "minecraft:oak_fence"] {
+            assert_eq!(ask(&mut session, id, ROOF), EXACT, "{id}");
+        }
+        // An added interface is still found, and a cast is still counted.
+        let added = ask(&mut session, "minecraft:stone", "demo/Resettable");
+        assert_eq!(added, (true, 0));
+        {
+            let block = Value::Host(HostRef::new(
+                HostKind::GameRegistryObject,
+                "game/block/minecraft:air",
+            ));
+            let mut ctx = session.enter();
+            let before = ctx.host().unknown_host_call_count();
+            assert!(ctx.carrier_check_cast(&block, ROOF).unwrap().is_some());
+            assert_eq!(ctx.host().unknown_host_call_count() - before, 1);
+        }
+        for (id, wanted, why) in [
+            ("minecraft:white_wool", ROOF, "a block of no known class"),
+            (AIR, "demo/Layers", "an interface no Mixin is known to add"),
+            (AIR, "demo/Probe", "a Mixin class"),
+            (AIR, "demo/Missing", "a class no jar holds"),
+        ] {
+            assert_eq!(ask(&mut session, id, wanted), COUNTED, "{why}");
+        }
+
+        // What may have changed the block's class, or a superclass of it.
+        let edited: Edit = &|s| {
+            s.replace_mixins(|_, m| Some(Arc::new(m.opaque("its plugin may edit it".into()))));
+        };
+        let judged = |config: &'static str| {
+            move |s: &mut Selection| {
+                s.replace_mixins(|_, m| Some(Arc::new(m.opaque("its super-Mixin".into()))));
+                s.judge_graph(
+                    &crate::runtime::GraphPins::default(),
+                    &crate::runtime::GraphEvidence {
+                        configs: &[crate::runtime::MixinConfig::read(
+                            "demo.mixins.json",
+                            config.as_bytes(),
+                        )],
+                        refmaps: &Default::default(),
+                        bytes: &|_| None,
+                        certain: &|_, _| true,
+                        names: None,
+                    },
+                );
+            }
+        };
+        let incomplete = |class: &'static str| {
+            move |s: &mut Selection| s.mark_incomplete(&[class.to_owned()].into())
+        };
+        let cases: [(Edit, (bool, usize), &str); 7] = [
+            (edited, COUNTED, "a plugin may edit Block"),
+            (
+                &judged(r#"{"package":"demo"}"#),
+                EXACT,
+                "opaque for another reason, and no plugin",
+            ),
+            (
+                &judged(r#"{"package":"demo","plugin":"demo.Plugin"}"#),
+                COUNTED,
+                "an unread plugin",
+            ),
+            (&incomplete(AIR_CLASS), COUNTED, "unseen Mixins on AirBlock"),
+            (&incomplete(BLOCK_CLASS), COUNTED, "unseen Mixins on Block"),
+            (
+                &incomplete(BEHAVIOUR),
+                COUNTED,
+                "unseen Mixins on BlockBehaviour",
+            ),
+            (&incomplete(BLOCKS), COUNTED, "unseen Mixins on Blocks"),
+        ];
+        for (edit, expected, why) in cases {
+            assert_eq!(ask(&mut launch(edit), AIR, ROOF), expected, "{why}");
+        }
+
+        // The launch itself: not handed over, changed since, or NeoForge's classes.
+        for mixins in [GameMixins::Pending, GameMixins::Absent] {
+            let mut session = launch(&|_| ());
+            session.host_mut().install_game_mixins(mixins);
+            assert_eq!(ask(&mut session, AIR, ROOF), COUNTED);
+        }
+        let mut session = launch(&|_| ());
+        session.clear_launch_mixin_decisions();
+        assert_eq!(ask(&mut session, AIR, ROOF), COUNTED, "no decisions");
+        let mut session = launch(&|_| ());
+        session.host_mut().note_late_selection();
+        assert_eq!(ask(&mut session, AIR, ROOF), COUNTED, "a late config");
+        let mut session = launch(&|_| ());
+        session.host_mut().neoforge_game_classes = Some(true);
+        assert_eq!(ask(&mut session, AIR, ROOF), COUNTED, "NeoForge");
+
+        // A jar that supplies a class of the chain.
+        let Some(copy) = javac_release(
+            "21",
+            "own-block",
+            &[(
+                "net/minecraft/world/level/block/Block.java",
+                "package net.minecraft.world.level.block; public class Block {}",
+            )],
+        ) else {
+            return;
+        };
+        let copy = NativeJar::from_classes(copy.values().map(|b| ClassFile::parse(b).unwrap()));
+        let mut session = launch(&|_| ());
+        session.host_mut().link_jar("own-block", &copy).unwrap();
+        assert!(
+            session
+                .host_mut()
+                .linked_classes()
+                .contains_key(BLOCK_CLASS)
+        );
+        assert_eq!(ask(&mut session, AIR, ROOF), COUNTED, "a jar's own Block");
+    }
+
     /// P3 follow-up: `checkcast::mixin_adds_interface` (reached on HotSpot via
     /// `Bridge.carrierInstanceOf` / `Bridge.carrierCheckCast` on id-only blocks
     /// and block states) must never give an uncounted `true` for a Mixin still
@@ -6292,6 +6640,8 @@ mod tests {
             bases::DOUBLE_PLANT,
             VEGETATION,
             bases::LANTERN,
+            bases::MULTIFACE,
+            bases::MULTIFACE_SPREADEABLE,
             TURTLE_EGG,
             super::super::ENTITY_BASE,
             "net/minecraft/world/level/block/HorizontalDirectionalBlock",

@@ -1313,16 +1313,218 @@ public class Access {
     );
 }
 
+/// Sodium 0.9.4 puts its debug entries into `DebugScreenEntries.ENTRIES_BY_ID` and pops each previous
+/// mapping. 26.3's `<clinit>` stores a `java.util.HashMap`, and `Identifier` hashes and compares by
+/// its strings (javap), so the write returns whatever the map holds. It is counted, never answered
+/// as absent. JourneyMap's real Mixin on the class keeps that, and any other Mixin ends it.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn client_debug_entries_count_identifier_writes() {
+    const READ: &str =
+        "net/minecraft/client/gui/components/debug/DebugScreenEntries#ENTRIES_BY_IDLjava/util/Map;";
+    const WRITE: &str = "net/minecraft/client/gui/components/debug/DebugScreenEntries#ENTRIES_BY_ID.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let class = |jar: &str, name: &str| {
+        let mut archive = ZipArchive::new(fs::File::open(dir.join(jar)).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        archive
+            .by_name(name)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    };
+    // A mod with one client Mixin and the classes given.
+    let mixin_mod = |id: &str, config: &str, package: &str, mixin: &str, classes| {
+        let meta = json!({"schemaVersion":1, "id":id, "version":"1", "mixins":[config]});
+        let cfg = json!({"required":true, "package":package, "compatibilityLevel":"JAVA_21",
+            "client":[mixin]});
+        let mut files: Vec<(String, Vec<u8>)> = vec![
+            ("fabric.mod.json".to_owned(), meta.to_string().into_bytes()),
+            (config.to_owned(), cfg.to_string().into_bytes()),
+        ];
+        files.extend::<Vec<(String, Vec<u8>)>>(classes);
+        let path = w.path().join(format!("{id}.jar"));
+        fs::write(&path, zip(files)).unwrap();
+        path
+    };
+    let accessor = "net/caffeinemc/mods/sodium/mixin/features/gui/hooks/debug/DebugScreenEntriesAccessor.class";
+    let sodium = mixin_mod(
+        "sodium",
+        "sodium-common.mixins.json",
+        "net.caffeinemc.mods.sodium.mixin",
+        "features.gui.hooks.debug.DebugScreenEntriesAccessor",
+        vec![(
+            accessor.to_owned(),
+            class("sodium-fabric-0.9.4+mc26.3.jar", accessor),
+        )],
+    );
+    let runtime = i.cp.clone();
+    i.cp.push_str(&format!(":{}", sodium.display()));
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "debugprobe",
+        None,
+        Some((
+            "fx/Access.java",
+            r#"package fx;
+import net.caffeinemc.mods.sodium.mixin.features.gui.hooks.debug.DebugScreenEntriesAccessor;
+import net.minecraft.client.gui.components.debug.DebugEntryNoop;
+import net.minecraft.resources.Identifier;
+@SuppressWarnings({"rawtypes", "unchecked"})
+public class Access {
+    private static java.util.Map map() { return DebugScreenEntriesAccessor.sodium$getEntries(); }
+    private static Identifier id(String path) { return Identifier.fromNamespaceAndPath("sodium", path); }
+    // Sodium's own shape: one read of the map, several puts, each previous mapping discarded.
+    public static void writes() {
+        java.util.Map map = map();
+        map.put(id("debug_full"), new DebugEntryNoop());
+        map.put(id("debug_reduced"), new DebugEntryNoop());
+    }
+    public static void previous() {
+        if (map().put(id("debug_full"), new DebugEntryNoop()) == null) return;
+    }
+    public static void stringKey() { map().put("sodium:debug_full", new DebugEntryNoop()); }
+    public static void nullKey() { map().put(null, new DebugEntryNoop()); }
+    public static void readBack() {
+        java.util.Map map = map();
+        map.put(id("debug_full"), new DebugEntryNoop());
+        map.get(id("debug_full"));
+    }
+}"#,
+        )),
+        json!({"main":["fx.Access::writes","fx.Access::previous","fx.Access::stringKey",
+            "fx.Access::nullKey","fx.Access::readBack"]}),
+    );
+    i.cp = runtime;
+    let journeymap = "journeymap/common/mixin/client/DebugScreenEntriesMixin.class";
+    let entry = "journeymap/client/ui/debug/DebugEntry.class";
+    let jm = "journeymap-fabric-26.3-6.0.11.jar";
+    let pinned = mixin_mod(
+        "journeymap",
+        "journeymap.mixins.json",
+        "journeymap.common.mixin.client",
+        "DebugScreenEntriesMixin",
+        vec![
+            (journeymap.to_owned(), class(jm, journeymap)),
+            (entry.to_owned(), class(jm, entry)),
+        ],
+    );
+    let accounted = |r: &Value| {
+        assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 4, "{}", r["failed"]);
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        // Two from `writes`, one each from `previous` and `readBack`.
+        for call in [json!([READ, 5]), json!([WRITE, 4])] {
+            assert!(calls.contains(&call), "{call}: {}", r["unknown_host_calls"]);
+        }
+        let refused = |text: &str| {
+            failed
+                .iter()
+                .filter(|e| e.as_str().unwrap().contains(text))
+                .count()
+        };
+        let used = |call: &str| format!("unknown value from counted host call {call} was used");
+        assert_eq!(refused(&used(WRITE)), 1, "{}", r["failed"]);
+        let put = "java/util/Map#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+        assert_eq!(
+            refused(&format!("{put}: {}", used(READ))),
+            2,
+            "{}",
+            r["failed"]
+        );
+        let get = "java/util/Map#get(Ljava/lang/Object;)Ljava/lang/Object;";
+        assert_eq!(
+            refused(&format!("{get}: {}", used(READ))),
+            1,
+            "{}",
+            r["failed"]
+        );
+    };
+    accounted(&client_report(&i, w.path(), &[&sodium, &jar]));
+    accounted(&client_report(&i, w.path(), &[&sodium, &pinned, &jar]));
+
+    // The plain counted read: every use refuses and no write is counted.
+    let refused = |r: &Value| {
+        assert_eq!(r["failed"].as_array().unwrap().len(), 5, "{}", r["failed"]);
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        assert!(
+            calls.contains(&json!([READ, 5])),
+            "{}",
+            r["unknown_host_calls"]
+        );
+        assert!(
+            !r["unknown_host_calls"]
+                .to_string()
+                .contains("ENTRIES_BY_ID.put"),
+            "{}",
+            r["unknown_host_calls"]
+        );
+    };
+    // The pinned Mixin without the class it calls.
+    let partial = mixin_mod(
+        "journeymap",
+        "journeymap.mixins.json",
+        "journeymap.common.mixin.client",
+        "DebugScreenEntriesMixin",
+        vec![(journeymap.to_owned(), class(jm, journeymap))],
+    );
+    refused(&client_report(&i, w.path(), &[&sodium, &partial, &jar]));
+    // An unpinned Mixin on the map's class, and one on the key's.
+    for (id, name, target, hook) in [
+        (
+            "entriesprobe",
+            "EntriesMixin",
+            "net.minecraft.client.gui.components.debug.DebugScreenEntries",
+            r#"@Inject(method = "allEntries", at = @At("HEAD"))
+    private static void head(CallbackInfoReturnable<java.util.Map> info) {}"#,
+        ),
+        (
+            "identifierprobe",
+            "KeyMixin",
+            "net.minecraft.resources.Identifier",
+            r#"@Inject(method = "hashCode", at = @At("HEAD"))
+    private void head(CallbackInfoReturnable<Integer> info) {}"#,
+        ),
+    ] {
+        let source = write(
+            &w.path().join(format!("{id}-src/fx/other/{name}.java")),
+            &format!(
+                r#"package fx.other;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(targets = "{target}", remap = false)
+public abstract class {name} {{
+    {hook}
+}}"#
+            ),
+        );
+        let out = w.path().join(format!("{id}-classes"));
+        javac(&i.cp, &[source], &out);
+        let file = format!("fx/other/{name}.class");
+        let bytes = fs::read(out.join(&file)).unwrap();
+        let config = format!("{id}.mixins.json");
+        let other = mixin_mod(id, &config, "fx.other", name, vec![(file, bytes)]);
+        refused(&client_report(&i, w.path(), &[&sodium, &other, &jar]));
+    }
+}
+
 /// P8 (w1220): CreativeCore 2.14.25's common config selects its static `BY_CLASS` accessor on
-/// a dedicated server as well. 26.3's `ArgumentTypeInfos.<clinit>` makes `BY_CLASS` a
+/// a client and on a dedicated server. 26.3's `ArgumentTypeInfos.<clinit>` makes `BY_CLASS` a
 /// `java.util.HashMap` (javap), and `HashMap.put` with a `Class` key decides by identity: it
 /// returns normally, with a previous mapping that depends on the host's map. So the counted
 /// read takes that one write: the skipped host write is counted, and the previous mapping is a
 /// placeholder. Every other use of the map, a use of the previous mapping and a key that could
-/// run code all refuse. The client keeps its plain counted read (no client jar was checked).
+/// run code all refuse, on both sides: the client jar has the same initializer.
 #[test]
 #[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
-fn server_accessor_proxy_counts_class_keyed_writes() {
+fn common_accessor_proxy_counts_class_keyed_writes() {
     const READ: &str =
         "net/minecraft/commands/synchronization/ArgumentTypeInfos#BY_CLASSLjava/util/Map;";
     const WRITE: &str = "net/minecraft/commands/synchronization/ArgumentTypeInfos#BY_CLASS.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
@@ -1366,70 +1568,75 @@ import team.creative.creativecore.mixin.ArgumentTypeInfosAccessor;
 public class Access {
     // The raw Map compiles to the same invokeinterface Map.put as CreativeCore's typed call.
     private static java.util.Map map() { return ArgumentTypeInfosAccessor.getByClass(); }
-    // CreativeCore's own shape: put a mod class, discard the previous mapping.
-    public static void writes() { map().put(Access.class, "info"); }
+    // CreativeCore's own shape: put a mod class and an unknown value (its info comes from a
+    // counted call; here the map itself), discard the previous mapping.
+    public static void writes() {
+        java.util.Map map = map();
+        map.put(Access.class, map);
+    }
     public static void previous() {
         if (map().put(Access.class, "info") == null) return;
     }
     public static void stringKey() { map().put("key", "info"); }
+    public static void nullKey() { map().put(null, "info"); }
     public static void size() { map().size(); }
 }"#,
         )),
-        json!({"main":["fx.Access::writes","fx.Access::previous","fx.Access::stringKey","fx.Access::size"]}),
+        json!({"main":["fx.Access::writes","fx.Access::previous","fx.Access::stringKey",
+            "fx.Access::nullKey","fx.Access::size"]}),
     );
     i.cp = runtime;
-    let r = server_report(&i, w.path(), &[&creativecore, &jar]);
-    assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
-    let failed = r["failed"].as_array().unwrap();
-    assert_eq!(failed.len(), 3, "{}", r["failed"]);
-    let calls = r["unknown_host_calls"].as_array().unwrap();
-    assert!(
-        calls.contains(&json!([READ, 4])),
-        "{}",
-        r["unknown_host_calls"]
-    );
-    // `writes` and `previous` reach the put; the String key is refused before it.
-    assert!(
-        calls.contains(&json!([WRITE, 2])),
-        "{}",
-        r["unknown_host_calls"]
-    );
+    type Report = fn(&Inputs, &Path, &[&Path]) -> Value;
+    let sides: [(&str, Report); 2] = [("server", server_report), ("client", client_report)];
     let text = |e: &Value| e.as_str().unwrap().to_owned();
-    // The previous mapping is the write's placeholder.
-    assert!(
-        failed.iter().any(|e| text(e).contains(&format!(
-            "unknown value from counted host call {WRITE} was used"
-        ))),
-        "{}",
-        r["failed"]
-    );
-    for site in [
-        "java/util/Map#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        "java/util/Map#size()I",
-    ] {
-        let refusal = format!("{site}: unknown value from counted host call {READ} was used");
-        assert!(
-            failed.iter().any(|e| text(e).contains(&refusal)),
-            "{refusal}: {}",
+    for (side, report) in sides {
+        let r = report(&i, w.path(), &[&creativecore, &jar]);
+        assert_eq!(
+            r["mixin"]["failed_transformations"], 0,
+            "{side}: {}",
             r["failed"]
         );
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 4, "{side}: {}", r["failed"]);
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        assert!(
+            calls.contains(&json!([READ, 5])),
+            "{side}: {}",
+            r["unknown_host_calls"]
+        );
+        // `writes` and `previous` reach the put; the String and null keys are refused before it.
+        assert!(
+            calls.contains(&json!([WRITE, 2])),
+            "{side}: {}",
+            r["unknown_host_calls"]
+        );
+        // The previous mapping is the write's placeholder.
+        assert!(
+            failed.iter().any(|e| text(e).contains(&format!(
+                "unknown value from counted host call {WRITE} was used"
+            ))),
+            "{side}: {}",
+            r["failed"]
+        );
+        for (site, count) in [
+            (
+                "java/util/Map#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                2,
+            ),
+            ("java/util/Map#size()I", 1),
+        ] {
+            let refusal = format!("{site}: unknown value from counted host call {READ} was used");
+            assert_eq!(
+                failed.iter().filter(|e| text(e).contains(&refusal)).count(),
+                count,
+                "{side}: {refusal}: {}",
+                r["failed"]
+            );
+        }
     }
-    // The same launch on a client: the plain counted read refuses CreativeCore's put too.
-    let client = client_report(&i, w.path(), &[&creativecore, &jar]);
-    assert_eq!(
-        client["failed"].as_array().unwrap().len(),
-        4,
-        "{}",
-        client["failed"]
-    );
-    assert!(
-        !client["unknown_host_calls"]
-            .to_string()
-            .contains("BY_CLASS.put")
-    );
     // P8 review P2-1: another selected Mixin that may change `ArgumentTypeInfos` (here a HEAD
-    // `@Inject`, not an accessor) means HotSpot can't know the map `BY_CLASS` holds, so the
-    // server keeps the plain counted read: all four entrypoints refuse and no write is counted.
+    // `@Inject`, not an accessor) means HotSpot can't know the map `BY_CLASS` holds, so
+    // both sides keep the plain counted read: all five entrypoints refuse and no write is counted.
     let mixin_src = write(
         &w.path().join("other-src/fx/other/ArgumentTypesMixin.java"),
         r#"package fx.other;
@@ -1470,61 +1677,65 @@ public abstract class ArgumentTypesMixin {
         ]),
     )
     .unwrap();
-    let mixed = server_report(&i, w.path(), &[&creativecore, &other_mixin, &jar]);
-    assert_eq!(
-        mixed["mixin"]["failed_transformations"], 0,
-        "{}",
-        mixed["failed"]
-    );
-    let mixed_failed = mixed["failed"].as_array().unwrap();
-    assert_eq!(mixed_failed.len(), 4, "{}", mixed["failed"]);
-    assert!(
-        mixed["unknown_host_calls"]
-            .as_array()
-            .unwrap()
-            .contains(&json!([READ, 4])),
-        "{}",
-        mixed["unknown_host_calls"]
-    );
-    assert!(
-        !mixed["unknown_host_calls"]
-            .to_string()
-            .contains("BY_CLASS.put"),
-        "{}",
-        mixed["unknown_host_calls"]
-    );
     let plain = format!("unknown value from counted host call {READ} was used");
-    assert!(
-        mixed_failed.iter().all(|e| text(e).contains(&plain)),
-        "{}",
-        mixed["failed"]
-    );
-    // A different @Accessor field under the same binary name stays filtered on the server.
+    for (side, report) in sides {
+        let mixed = report(&i, w.path(), &[&creativecore, &other_mixin, &jar]);
+        assert_eq!(
+            mixed["mixin"]["failed_transformations"], 0,
+            "{side}: {}",
+            mixed["failed"]
+        );
+        let mixed_failed = mixed["failed"].as_array().unwrap();
+        assert_eq!(mixed_failed.len(), 5, "{side}: {}", mixed["failed"]);
+        assert!(
+            mixed["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([READ, 5])),
+            "{side}: {}",
+            mixed["unknown_host_calls"]
+        );
+        assert!(
+            !mixed["unknown_host_calls"]
+                .to_string()
+                .contains("BY_CLASS.put"),
+            "{side}: {}",
+            mixed["unknown_host_calls"]
+        );
+        assert!(
+            mixed_failed.iter().all(|e| text(e).contains(&plain)),
+            "{side}: {}",
+            mixed["failed"]
+        );
+    }
+    // A different @Accessor field under the same binary name stays filtered on both sides.
     let class = &mut files.last_mut().unwrap().1;
     let start = class.windows(8).position(|v| v == b"BY_CLASS").unwrap();
     class[start] = b'X';
     fs::write(&creativecore, zip(files)).unwrap();
-    let other = server_report(&i, w.path(), &[&creativecore, &jar]);
-    // Each of the four entrypoints asks for the filtered accessor and is refused by Mixin.
-    assert_eq!(
-        other["mixin"]["failed_transformations"], 4,
-        "{}",
-        other["failed"]
-    );
-    assert!(
-        other["failed"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|e| text(e).contains("IllegalClassLoadError")),
-        "{}",
-        other["failed"]
-    );
-    assert!(
-        !other["unknown_host_calls"]
-            .to_string()
-            .contains("#BY_CLASS")
-    );
+    for (side, report) in sides {
+        let other = report(&i, w.path(), &[&creativecore, &jar]);
+        // Each of the five entrypoints asks for the filtered accessor and is refused by Mixin.
+        assert_eq!(
+            other["mixin"]["failed_transformations"], 5,
+            "{side}: {}",
+            other["failed"]
+        );
+        assert!(
+            other["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| text(e).contains("IllegalClassLoadError")),
+            "{side}: {}",
+            other["failed"]
+        );
+        assert!(
+            !other["unknown_host_calls"]
+                .to_string()
+                .contains("#BY_CLASS")
+        );
+    }
 }
 
 /// The pinned shims have no initialized category order or key maps.

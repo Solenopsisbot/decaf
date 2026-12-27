@@ -141,6 +141,7 @@ mod fabric_resource_conditions;
 mod fabric_version;
 mod facade_abilities;
 mod facade_attributes;
+mod facade_block_tags;
 mod facade_break_hand;
 mod facade_break_mode;
 mod facade_distance;
@@ -4782,12 +4783,18 @@ pub(crate) const IO_ANSWER_WRITES: bool = true;
 pub struct CountedCalls {
     calls: BTreeMap<String, usize>,
     total: usize,
+    /// Set only while an embedder asks for names ([`StdHost::start_counted_trace`]).
+    trace: Option<CountedTrace>,
 }
 
 impl CountedCalls {
     /// Count one call under `key`, keeping the running total in step.
     pub(crate) fn count(&mut self, key: impl Into<String>) {
-        *self.calls.entry(key.into()).or_default() += 1;
+        let key: String = key.into();
+        if let Some(trace) = &mut self.trace {
+            trace.note(&key);
+        }
+        *self.calls.entry(key).or_default() += 1;
         self.total += 1;
         debug_assert_eq!(self.total, self.calls.values().sum::<usize>());
     }
@@ -4803,6 +4810,59 @@ impl Deref for CountedCalls {
 
     fn deref(&self) -> &Self::Target {
         &self.calls
+    }
+}
+
+/// The first distinct Java members counted since [`StdHost::start_counted_trace`], so a refusal can
+/// name them without copying or comparing the counted-call table. A diagnostic: nothing decides
+/// anything by it.
+///
+/// It holds at most [`Self::MEMBERS`] texts of at most [`Self::MEMBER_BYTES`] bytes, and allocates
+/// nothing until a call is counted. Only a key that has the form of a member (`owner#name` and a
+/// descriptor) is kept. Any other key, such as a `bridge: ...` tag, can hold a run's own text, so
+/// it is left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CountedTrace {
+    members: Vec<String>,
+    named: usize,
+}
+
+impl CountedTrace {
+    /// How many members are kept.
+    pub const MEMBERS: usize = 4;
+    /// Where a member's text is cut. Two that differ only after it are kept as one.
+    pub const MEMBER_BYTES: usize = 240;
+
+    fn note(&mut self, key: &str) {
+        let is_member = key
+            .split_once('#')
+            .is_some_and(|(owner, name)| !owner.is_empty() && !name.is_empty())
+            && !key.contains(|c: char| c.is_whitespace() || c.is_control() || c == ':');
+        if !is_member {
+            return;
+        }
+        let mut end = key.len().min(Self::MEMBER_BYTES);
+        while !key.is_char_boundary(end) {
+            end -= 1;
+        }
+        let member = &key[..end];
+        if !self.members.iter().any(|kept| kept == member) {
+            if self.members.len() == Self::MEMBERS {
+                return;
+            }
+            self.members.push(member.to_owned());
+        }
+        self.named += 1;
+    }
+
+    /// The members, in the order they were first counted.
+    pub fn members(&self) -> &[String] {
+        &self.members
+    }
+
+    /// How many counted calls were of [`Self::members`].
+    pub fn named_calls(&self) -> usize {
+        self.named
     }
 }
 
@@ -6075,6 +6135,17 @@ impl StdHost {
 
     pub fn unknown_host_call_count(&self) -> usize {
         self.unknown_host_calls.total()
+    }
+
+    /// Keep the names of what is counted from here on, until [`Self::take_counted_trace`]. A trace
+    /// already running is replaced. The counts themselves are not touched.
+    pub fn start_counted_trace(&mut self) {
+        self.unknown_host_calls.trace = Some(CountedTrace::default());
+    }
+
+    /// End the trace [`Self::start_counted_trace`] began. Empty when none runs.
+    pub fn take_counted_trace(&mut self) -> CountedTrace {
+        self.unknown_host_calls.trace.take().unwrap_or_default()
     }
 
     /// The rows the `Properties` builder tables hold now: `(item, block, keyed)`, the rows of
@@ -8988,7 +9059,7 @@ impl StdHost {
     }
 
     // The captured object fields below have distinct (name, kind,
-    // ordered values) tuples. The five integer fields below each use
+    // ordered values) tuples. The six integer fields below each use
     // their own captured spelling and ordered domain. AGE_3, DUSTED and
     // DRIED_GHAST_HYDRATION_LEVELS all hold 0..3 but are separate objects
     // with unequal names: BlockStateProperties.<clinit> 1232..1240 stores
@@ -9002,7 +9073,10 @@ impl StdHost {
         }
         Self::captured_property_type(field).filter(|class| {
             (*class == "net/minecraft/world/level/block/state/properties/IntegerProperty"
-                && matches!(field, "HATCH" | "EGGS" | "AGE_3" | "DUSTED" | "ROTATION_16"))
+                && matches!(
+                    field,
+                    "HATCH" | "EGGS" | "AGE_3" | "DUSTED" | "ROTATION_16" | "LEVEL_HONEY"
+                ))
                 || matches!(
                     *class,
                     "net/minecraft/world/level/block/state/properties/BooleanProperty"
@@ -15378,7 +15452,12 @@ impl Host for StdHost {
         if matches!(r.name.as_str(), "fabric_getAddObjectEvent" | "addAlias") {
             self.expose_registry_hooks(receiver);
         }
-        unknown_observation::check_host(self, r, Some(receiver), args)?;
+        if self.captures_option_arguments(r, Some(receiver), args) {
+            // It stores its two unknown arguments and observes neither.
+            unknown_observation::note(self, Some(receiver), args);
+        } else {
+            unknown_observation::check_host(self, r, Some(receiver), args)?;
+        }
         if let Value::Host(handle) = receiver
             && handle.kind() == HostKind::CauldronLevels
             && handle.canonical()
@@ -55625,7 +55704,10 @@ mod tests {
             let (field, domain) = row.split_once('|').unwrap();
             let class = domain.rsplit_once('|').unwrap().1;
             if class.ends_with("/IntegerProperty")
-                && !matches!(field, "HATCH" | "EGGS" | "AGE_3" | "DUSTED" | "ROTATION_16")
+                && !matches!(
+                    field,
+                    "HATCH" | "EGGS" | "AGE_3" | "DUSTED" | "ROTATION_16" | "LEVEL_HONEY"
+                )
             {
                 assert!(StdHost::typed_property_class(field).is_none());
                 continue;
@@ -55654,8 +55736,8 @@ mod tests {
                 Err(NativeError::UnknownHostCall(_))
             ));
         }
-        // 51 BooleanProperty, 41 EnumProperty and 5 IntegerProperty.
-        assert_eq!(domains.len(), 97);
+        // 51 BooleanProperty, 41 EnumProperty and 6 IntegerProperty.
+        assert_eq!(domains.len(), 98);
         assert!(StdHost::typed_property_class("HAS_BOTTLE_3").is_none());
     }
 
@@ -60828,6 +60910,68 @@ mandatory = true
         host.rewind_unknown_calls(empty);
         assert_consistent(&host, 0);
         assert!(host.unknown_host_calls().is_empty());
+    }
+
+    #[test]
+    fn a_counted_trace_is_bounded_and_leaves_the_counts_alone() {
+        fn count(host: &mut StdHost, name: &str) {
+            let member = MethodRef {
+                owner: "demo/Unknown".into(),
+                name: name.into(),
+                descriptor: "()V".into(),
+            };
+            host.unknown_host_call(&member).unwrap();
+        }
+
+        let mut host = StdHost::new();
+        let mut plain = StdHost::new();
+        count(&mut host, "before");
+        count(&mut plain, "before");
+        assert_eq!(host.take_counted_trace(), CountedTrace::default());
+
+        host.start_counted_trace();
+        for host in [&mut host, &mut plain] {
+            for name in ["b", "a", "b", "before", "c", "fifth", "a"] {
+                count(host, name);
+            }
+            host.note_unknown_game_hook("hotspot: demo/Some#text of a run");
+        }
+        let trace = host.take_counted_trace();
+        assert_eq!(
+            trace.members(),
+            ["b", "a", "before", "c"].map(|name| format!("demo/Unknown#{name}()V"))
+        );
+        // Not the fifth member, nor the bridge's own tag.
+        assert_eq!(trace.named_calls(), 6);
+        assert_eq!(host.unknown_host_calls(), plain.unknown_host_calls());
+        assert_eq!(host.unknown_host_call_count(), 9);
+
+        count(&mut host, "after");
+        assert_eq!(host.take_counted_trace(), CountedTrace::default());
+
+        // A long member is cut between characters.
+        host.start_counted_trace();
+        let long = "\u{e9}".repeat(CountedTrace::MEMBER_BYTES);
+        count(&mut host, &long);
+        count(&mut host, &long);
+        let trace = host.take_counted_trace();
+        assert_eq!(trace.named_calls(), 2);
+        let [cut] = trace.members() else {
+            panic!("{:?}", trace.members());
+        };
+        assert!(cut.len() <= CountedTrace::MEMBER_BYTES);
+        assert!(format!("demo/Unknown#{long}").starts_with(cut.as_str()));
+
+        // What a rewind takes back is not named.
+        host.start_counted_trace();
+        count(&mut host, "kept");
+        let mark = host.unknown_calls_mark();
+        count(&mut host, "discarded");
+        host.rewind_unknown_calls(mark);
+        assert_eq!(
+            host.take_counted_trace().members(),
+            ["demo/Unknown#kept()V"]
+        );
     }
 
     #[test]

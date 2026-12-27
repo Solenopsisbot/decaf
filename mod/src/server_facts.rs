@@ -28,6 +28,9 @@
 //!   `isCreative()` in a `BEFORE` listener ([`player_creative`], `runtime/facade_break_mode.rs`).
 //! - **Breaking player's tags.** `EntityRef::tags` of the same player's current body, for
 //!   `entityTags()` ([`player_tags`], `runtime/facade_tags.rs`).
+//! - **Broken block's tags.** Every block tag the server binds as the break starts, and whether
+//!   `Tags::block_in_tag` finds the block in it, for `BlockState.is(TagKey)`
+//!   ([`broken_block_tags`], `runtime/facade_block_tags.rs`).
 //! - **Breaking player's main hand.** The same player's selected hotbar slot, with the item's live
 //!   tags, its durability and whether it is the right tool for an oak log ([`breaking_hand`],
 //!   `runtime/facade_break_hand.rs`).
@@ -59,8 +62,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mod_api::{
-    BlockMetadata, Hand, Host, HostBlockStates, ItemKey, ItemStack, PlayerRef, ScoreHolder,
-    ServerHost, Tag,
+    BlockKey, BlockMetadata, Hand, Host, HostBlockStates, ItemKey, ItemStack, PlayerRef,
+    ScoreHolder, ServerHost, Tag, Tags,
 };
 
 use crate::runtime::events::{
@@ -775,6 +778,35 @@ pub(crate) fn player_tags(host: &dyn ServerHost, uuid: u128) -> Option<BTreeSet<
     .flatten()
 }
 
+/// Every block tag the live server binds as a break of `block` starts, and whether it holds the
+/// block. `None`, which refuses every read (counted), when the host does not give the tags' names
+/// or one of the answers. It is read again at each break, so no answer outlives a data reload.
+/// Best-effort, as in [`player_abilities`].
+pub(crate) fn broken_block_tags(
+    host: &dyn ServerHost,
+    block: BlockKey,
+) -> Option<Arc<BTreeMap<String, bool>>> {
+    static TAGS: AtomicBool = AtomicBool::new(false);
+    read_or_warn("Tags::block_in_tag", &TAGS, || {
+        bound_block_tags(host.tags(), block)
+    })
+    .flatten()
+    .map(Arc::new)
+}
+
+/// [`broken_block_tags`] of one tag service. `Tags::block_in_tag` says false for a tag that is not
+/// bound, so only the bound names are asked: the façade must tell those two apart.
+fn bound_block_tags(tags: &dyn Tags, block: BlockKey) -> Option<BTreeMap<String, bool>> {
+    let registry = mod_api::Identifier::parse("minecraft:block").ok()?;
+    tags.registry_tag_names(&registry)?
+        .iter()
+        .map(|name| {
+            let held = tags.block_in_tag(block, tags.key(name)?.typed())?;
+            Some((name.to_string(), held))
+        })
+        .collect()
+}
+
 /// `Player.isCreative()` of the player `uuid` as a block break starts, from the server player's own
 /// game mode. `None`, which refuses the read (counted), for a player who is not online or whose
 /// mode the host does not give. Best-effort, as in [`player_abilities`].
@@ -922,6 +954,70 @@ fn range_fact(value: Option<f64>, base: Option<f64>) -> Option<FacadeRange> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// A server that binds `bound`, and answers no other tag's membership but with a false.
+    struct BlockTagService {
+        fake: mod_api::testing::FakeHost,
+        bound: Option<Vec<&'static str>>,
+        holding: Vec<&'static str>,
+        unmapped: Option<&'static str>,
+    }
+
+    impl Tags for BlockTagService {
+        fn key(&self, id: &mod_api::Identifier) -> Option<mod_api::TagKey> {
+            Tags::key(&self.fake.registries, id)
+        }
+        fn registry_tag_names(
+            &self,
+            registry: &mod_api::Identifier,
+        ) -> Option<Vec<mod_api::Identifier>> {
+            assert_eq!(registry.to_string(), "minecraft:block");
+            let id = |name: &&str| mod_api::Identifier::parse(name).unwrap();
+            Some(self.bound.as_ref()?.iter().map(id).collect())
+        }
+        fn block_in_tag(&self, _: BlockKey, tag: mod_api::TagKey<BlockKey>) -> Option<bool> {
+            let is = |id: &str| {
+                let id = mod_api::Identifier::parse(id).unwrap();
+                self.key(&id).unwrap() == tag.untyped()
+            };
+            if self.unmapped.is_some_and(is) {
+                return None;
+            }
+            Some(self.holding.iter().any(|id| is(id)))
+        }
+    }
+
+    /// A bound tag is told whether it holds the block or not, an unbound one is left out, and one
+    /// answer the host does not have leaves nothing to read.
+    #[test]
+    fn a_broken_blocks_tags_are_the_bound_ones_as_they_stand() {
+        const PREVENT: &str = "lootr:prevent_break";
+        const ENABLE: &str = "lootr:enable_break";
+        let block = mod_api::__private::parts_installation::block_key(0);
+        let mut tags = BlockTagService {
+            fake: mod_api::testing::FakeHost::new(),
+            bound: Some(vec![PREVENT, ENABLE]),
+            holding: vec![PREVENT],
+            unmapped: None,
+        };
+        let read = |tags: &BlockTagService| bound_block_tags(tags, block);
+        let expected = |rows: &[(&str, bool)]| {
+            let rows = rows.iter().map(|(tag, held)| ((*tag).to_owned(), *held));
+            Some(rows.collect::<BTreeMap<_, _>>())
+        };
+        assert_eq!(read(&tags), expected(&[(PREVENT, true), (ENABLE, false)]));
+
+        // After a reload that empties the one and drops the other.
+        tags.holding.clear();
+        tags.bound = Some(vec![PREVENT]);
+        assert_eq!(read(&tags), expected(&[(PREVENT, false)]));
+
+        tags.unmapped = Some(PREVENT);
+        assert_eq!(read(&tags), None);
+        tags.unmapped = None;
+        tags.bound = None;
+        assert_eq!(read(&tags), None);
+    }
 
     /// A mod's own frame, or another hanging entity, has no facts to read.
     #[test]

@@ -1066,7 +1066,8 @@ config and class ownership before passing each interface through normal Mixin se
 Mixin generates a static proxy calling a synthetic method that a parent shim cannot acquire. In those proxies
 the loader routes that call to a counted read of `ArgumentTypeInfos.BY_CLASS` or `DebugScreenEntries.ENTRIES_BY_ID`.
 The real fields are private static final maps with vanilla registrations. No populated map is available.
-The first map operation refuses. Changed accessor bytes retain the ordinary filter.
+Only the two counted writes below can return normally. Changed accessor bytes
+retain the ordinary filter.
 `fabric_api_audit::client_accessor_proxies_count_the_actual_maps` takes the two original interfaces from
 the 198 pack directory in `DECAF_CLIENT_MODS` and tests both original and changed targets.
 
@@ -1088,25 +1089,35 @@ either. `PoiTypes.registerBlockStates` is the one exception: with verified state
 Constructor invokers, instance invokers and every other shape stay filtered. Tested by
 `fabric_api_audit::static_invoker_proxies_refuse_at_the_call` and `balm_poi_invoker_refuses_at_the_call`.
 
-**The same CreativeCore accessor on a dedicated server (P8, w1220).** `creativecore.fabric.mixins.json` lists the
-accessor under `mixins`, so a 26.3 server selects it too, with the same pin. There the counted read of
+**Sodium debug entries.** On 26.3, Sodium attempts four writes and ignores their previous values.
+The game stores these entries in a `HashMap`. An `Identifier` hashes, compares and tests equality through its strings.
+Decaf counts each undelivered write under `DebugScreenEntries#ENTRIES_BY_ID.put`. A read, an observation of
+the previous mapping, a null key or an unproven key still refuses. The map contains no usable host data.
+
+`DebugEntryMixins` checks the pinned JourneyMap, ModernFix and C2ME changes to the map and the key type,
+including the helper classes they call. Other Mixins, changed bytes, incomplete selection or a mutable field
+leave the read counted with no supported operations. The focused test is
+`fabric_api_audit::client_debug_entries_count_identifier_writes`.
+
+**Writes through the CreativeCore accessor (P8, w1220).** `creativecore.fabric.mixins.json` lists the
+accessor under `mixins`, so a 26.3 server selects it too, with the same pin. On both sides the counted read of
 `BY_CLASS` is wrapped in `decaf.rt.placeholder.ByClassWrites`, a placeholder that answers one operation. The facts, from
-javap of the 26.3 server: `ArgumentTypeInfos.<clinit>` stores `Maps.newHashMap()` in the field, and vanilla
+javap of the 26.3 server and of the 26.3 client jar (sha256 `4508d006…c9a2d`), which agree:
+`ArgumentTypeInfos.<clinit>` stores `Maps.newHashMap()` in the field, and vanilla
 only `put`s into it and reads it. `HashMap.put` with a `Class` key decides by identity (`Class` overrides neither
 `hashCode` nor `equals` and is not `Comparable`). It never throws and never reads the value. So the caller
 always continues. The previous mapping depends on the host's map, so it is a counted placeholder
 (`ArgumentTypeInfos#BY_CLASS.put`). That count also stands for the skipped write: no host model of `BY_CLASS`
 exists, and Sunrise's command sync would need it live. Every other operation refuses, as does a use of the
 previous mapping or a key that is not a `Class` (its `hashCode` and `equals` could run against unknown keys).
-CreativeCore's `onInitialize` discards the previous mapping. The client keeps the plain counted read, because no
-26.3 client jar was checked for the same initializer. The answer rests on vanilla's initializer, so it is given
+CreativeCore's `onInitialize` discards the previous mapping. The answer rests on vanilla's initializer, so it is given
 only while no selected Mixin that may change `ArgumentTypeInfos` names it (`GameMixins.targeted`, which leaves
 accessor-only Mixins such as CreativeCore's and Fabric API's out). With one, HotSpot can't know what map the
 field holds (a redirected `Maps.newHashMap` could leave a `ConcurrentHashMap`, whose `put` of a null value
 throws), so the plain counted read is handed back and every use refuses (P8 review P2-1). In the 198 pack only
 those two accessors target the class. Tested by
-`fabric_api_audit::server_accessor_proxy_counts_class_keyed_writes`, including the client run, changed bytes
-and another Mixin on the class.
+`fabric_api_audit::common_accessor_proxy_counts_class_keyed_writes` on a server and a client, including changed
+bytes and another Mixin on the class.
 
 Phase 1 weaves 101 mixin classes, 4% of the corpus, in 25 jars. Before the review round the code also handed Mixin the
 mixins that name a Fabric API class the shims lack (7 corpus mixins, by the review's count), taking those names for

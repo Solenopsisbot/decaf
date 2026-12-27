@@ -1813,6 +1813,8 @@ impl Hooks for HorizonJava {
                 host.block_states().has_block_entity(event.state),
             )),
             dig_stop: ends_dig.then(|| runtime::HostRef::dig_stop_pos(event.pos)),
+            // For `state.is(TagKey)` (`facade_block_tags.rs`).
+            break_block_tags: server_facts::broken_block_tags(host, event.state.block()),
             ..block
         };
         let fired = self.fire_bridged(

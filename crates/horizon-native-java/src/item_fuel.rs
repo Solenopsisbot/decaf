@@ -641,6 +641,29 @@ mod tests {
         assert_eq!(host.declaration_omission_count(), 2);
     }
 
+    /// FriendsAndFoes' beehive items. The value is known, and the SDK still has no place for it.
+    #[test]
+    fn a_known_block_state_component_is_still_left_out() {
+        for (with, left_out) in [(false, 0), (true, 1)] {
+            let mut host = StdHost::new();
+            let builder = builder(&mut host, "hive", 1);
+            if with {
+                let value = Value::Host(HostRef::honey_block_item_state());
+                let kind = component_type("minecraft:block_state");
+                set(
+                    &mut host,
+                    &builder,
+                    "component",
+                    TYPE_AND_VALUE,
+                    &[kind, value],
+                );
+            }
+            let item = item(&mut host, &builder, BLOCK_ITEM, 1);
+            register(&mut host, "hive", &item);
+            assert_eq!(omissions(&host), left_out, "{with}");
+        }
+    }
+
     /// An unmodelled setter may write any component: nothing at all is declared.
     #[test]
     fn an_unknown_setter_declares_no_fuel() {

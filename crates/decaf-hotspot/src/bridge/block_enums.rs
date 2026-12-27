@@ -376,6 +376,7 @@ mod tests {
             let cases = match test {
                 "plane_iterators_walk_the_live_directions" => 6,
                 "dye_ids_are_the_constructor_arguments" => 5,
+                "sound_types_hash_by_identity_unless_mixed" => 7,
                 _ => 1,
             };
             for case in 0..cases {
@@ -590,6 +591,156 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    const SOUND: &str = "net/minecraft/world/level/block/SoundType";
+
+    /// `owner.<field>` through the shim's own getter, as a mod's `getstatic` reads it.
+    fn sound_constant<'l>(
+        env: &mut JNIEnv<'l>,
+        owner: &str,
+        field: &str,
+    ) -> Result<JObject<'l>, String> {
+        env.call_static_method(
+            owner,
+            format!("$decaf$get${field}"),
+            format!("()L{owner};"),
+            &[],
+        )
+        .and_then(|v| v.l())
+        .map_err(|_| crate::java_error(env))
+    }
+
+    fn hash(env: &mut JNIEnv, object: &JObject) -> Result<i32, String> {
+        env.call_method(object, "hashCode", "()I", &[])
+            .and_then(|v| v.i())
+            .map_err(|_| crate::java_error(env))
+    }
+
+    fn identity_hash(env: &mut JNIEnv, object: &JObject) -> i32 {
+        env.call_static_method(
+            "java/lang/System",
+            "identityHashCode",
+            "(Ljava/lang/Object;)I",
+            &[JValue::Object(object)],
+        )
+        .and_then(|v| v.i())
+        .unwrap()
+    }
+
+    /// Sound Physics Remastered keys a `HashMap` by these constants. Their hash is the live
+    /// object's own, and is counted again as soon as a Mixin may give the class another one.
+    #[test]
+    fn sound_types_hash_by_identity_unless_mixed() {
+        on_pinned_shims("sound_types_hash_by_identity_unless_mixed", |env| {
+            let clean = LaunchMixinDecisions::default;
+            let edit = || LaunchMixinDecisions::parse(&[format!("demo/SoundEdit\t1\t{SOUND}")]);
+            let hooked = || {
+                let rows = [("demo/SoundEdit".to_owned(), [SOUND.to_owned()].into())].into();
+                GameMixins::Selected(Selection::build(&rows, vec![], &|_| None).into())
+            };
+            let none = || GameMixins::Selected(Selection::default().into());
+            let index: usize = std::env::var("DECAF_BLOCK_ENUM_CHILD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let (case, launch, exact) = [
+                ("no launch", None, true),
+                ("pending", Some((clean(), GameMixins::Pending)), false),
+                ("unknown", Some((clean(), incomplete(SOUND))), false),
+                ("mixed", Some((edit()?, hooked())), false),
+                ("only the launch lists it", Some((edit()?, none())), false),
+                (
+                    "other class unknown",
+                    Some((clean(), incomplete(ARMOR))),
+                    true,
+                ),
+                ("none", Some((clean(), none())), true),
+            ]
+            .into_iter()
+            .nth(index)
+            .unwrap();
+            // Read first: a selection that may change `<clinit>` counts the field itself.
+            let wood = sound_constant(env, SOUND, "WOOD")?;
+            if let Some((decisions, selection)) = launch {
+                with(|s| {
+                    s.backend.follow_launch_mixin_decisions(decisions);
+                    s.backend.host().install_game_mixins(selection);
+                });
+            }
+
+            let before = count();
+            if !exact {
+                let error = hash(env, &wood).unwrap_err();
+                assert!(
+                    error.contains("counted opaque result: java/lang/Object#hashCode()I"),
+                    "{case}: {error}"
+                );
+                assert_eq!(count(), before + 1, "{case}");
+                return Ok(());
+            }
+
+            let expected = identity_hash(env, &wood);
+            assert_eq!(hash(env, &wood)?, expected, "{case}");
+            // The map a mod builds finds its entry again through a later read of the field.
+            let map = env.new_object("java/util/HashMap", "()V", &[]).unwrap();
+            for field in ["WOOD", "GRAVEL", "STONE"] {
+                let key = sound_constant(env, SOUND, field)?;
+                let name = env.new_string(field).unwrap();
+                env.call_method(
+                    &map,
+                    "put",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(&key), JValue::Object(&name)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            }
+            env.delete_local_ref(wood).unwrap();
+            for _ in 0..3 {
+                env.call_static_method("java/lang/System", "gc", "()V", &[])
+                    .unwrap();
+            }
+            let again = sound_constant(env, SOUND, "WOOD")?;
+            assert_eq!(hash(env, &again)?, expected, "{case}");
+            let found = env
+                .call_method(
+                    &map,
+                    "get",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(&again)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let found: String = env.get_string((&found).into()).unwrap().into();
+            assert_eq!(found, "WOOD", "{case}");
+            assert_eq!(count(), before, "{case}");
+
+            // A name 26.3 does not declare is no constant, and another class proves nothing.
+            with(|s| {
+                let mut kept = |kind, key: &str| {
+                    s.keeps_sound_type_hash(&Value::Host(HostRef::new(kind, key)))
+                };
+                assert!(kept(HostKind::SoundType, "WOOD"), "{case}");
+                assert!(!kept(HostKind::SoundType, "NOT_A_SOUND"), "{case}");
+                assert!(!kept(HostKind::MapColor, "WOOD"), "{case}");
+            });
+            // The constant's hash says nothing about its sounds or volume.
+            let error = env
+                .call_method(&again, "getVolume", "()F", &[])
+                .map_err(|_| crate::java_error(env))
+                .unwrap_err();
+            assert!(error.contains("SoundType#getVolume()F"), "{case}: {error}");
+            assert_eq!(count(), before + 1, "{case}");
+            Ok(())
+        });
+    }
+
+    /// The captured constants alone prove nothing on a surface that is not the pinned one.
+    #[test]
+    fn a_sound_type_hash_needs_the_pinned_surface() {
+        let mut state = State::new(StdHost::with_counted_history(), Facts::default());
+        let wood = Value::Host(HostRef::new(HostKind::SoundType, "WOOD"));
+        assert!(!state.keeps_sound_type_hash(&wood));
     }
 
     fn block<'l>(env: &mut JNIEnv<'l>, id: &str) -> JObject<'l> {

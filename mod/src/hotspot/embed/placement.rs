@@ -16,7 +16,7 @@ use super::{FailureCause, failure_cause};
 use crate::hotspot::bridge::{self, placement as scope};
 use crate::hotspot::mixin::game;
 use crate::runtime::events::{ClickedState, EventFacade};
-use crate::runtime::{BlockPlaceContextData, Value};
+use crate::runtime::{BlockPlaceContextData, CountedTrace, Value};
 use jni::JNIEnv;
 use jni::objects::{JObject, JThrowable, JValue};
 use std::collections::BTreeMap;
@@ -89,7 +89,8 @@ pub enum Placement {
     Threw(String),
     /// No exact answer. The reason is in the host's counted calls; `counted` is how many calls
     /// this placement added there (a refusal the bridge logged itself arrives with the next
-    /// `Session::hand_over`, and is not in the number).
+    /// `Session::hand_over`, and is not in the number). `why` names the first few distinct members
+    /// among those calls.
     Refused { why: String, counted: usize },
 }
 
@@ -164,7 +165,14 @@ fn asked(
         Ok(before) => before,
         Err(why) => return Placement::Refused { why, counted: 0 },
     };
-    let block = match bridge::try_with(|state| state.placement_block(id)) {
+    let block = match bridge::try_with(|state| {
+        let block = state.placement_block(id);
+        if block.is_some() {
+            // [`settled`] takes it. One a panic leaves behind is small, and the next replaces it.
+            state.backend.host().start_counted_trace();
+        }
+        block
+    }) {
         Ok(Some(block)) => block,
         Ok(None) => {
             return Placement::NotRun(format!(
@@ -453,26 +461,58 @@ fn settled(block: &str, method: &str, end: End, before: Marks) -> Placement {
         let refusals: Vec<_> = (before.raised..state.context_refusal_count(context))
             .filter_map(|index| state.context_refusal_at(context, index))
             .collect();
-        (refusals, state.unknown_count())
+        let trace = state.backend.host().take_counted_trace();
+        (refusals, state.unknown_count(), trace)
     });
-    let (refusals, after) = match read {
+    let (refusals, after, trace) = match read {
         Ok(read) => read,
-        Err(fail) => (vec![format!("bridge session: {fail:?}")], before.counted),
+        Err(fail) => (
+            vec![format!("bridge session: {fail:?}")],
+            before.counted,
+            CountedTrace::default(),
+        ),
     };
-    let mut counted = after.saturating_sub(before.counted);
+    let traced = after.saturating_sub(before.counted);
+    let mut counted = traced;
     if refusals.iter().any(|why| uses_random(why)) {
         super::count(format!("{method} of {block}: its random argument was used"));
         counted += 1;
     }
     let refusal = refusals.into_iter().next();
+    let only_counted = refusal.is_none() && matches!(end, End::Answer(_));
     match concluded(end, refusal, counted) {
         Err((why, true)) => {
             super::count(format!("{method} of {block}: {why}"));
             Placement::Refused { why, counted: 1 }
         }
-        Err((why, false)) => Placement::Refused { why, counted },
+        Err((why, false)) => Placement::Refused {
+            why: named(why, &trace, traced, only_counted),
+            counted,
+        },
         Ok(placement) => placement,
     }
+}
+
+/// `why` with the members of `trace` it does not name yet, sorted, so the same members read the
+/// same in any order. When the `counted` calls are the whole reason (`only_counted`), it also says
+/// how many of them the trace does not name.
+fn named(why: String, trace: &CountedTrace, counted: usize, only_counted: bool) -> String {
+    let unnamed = counted.saturating_sub(trace.named_calls());
+    let rest = format!("{unnamed} not named");
+    let mut calls: Vec<&str> = trace
+        .members()
+        .iter()
+        .map(String::as_str)
+        .filter(|member| !why.contains(*member))
+        .collect();
+    calls.sort_unstable();
+    if only_counted && unnamed > 0 {
+        calls.push(&rest);
+    }
+    if calls.is_empty() {
+        return why;
+    }
+    format!("{why} [counted: {}]", calls.join(", "))
 }
 
 /// Whether `refusal` is of a use of [`scope::random_argument`].

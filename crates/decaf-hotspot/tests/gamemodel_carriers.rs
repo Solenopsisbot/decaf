@@ -18166,6 +18166,143 @@ fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
     });
 }
 
+/// FriendsAndFoes' `registerBeehive`: `component(BLOCK_STATE, EMPTY.with(HONEY_LEVEL, 0))`, in a
+/// launch where a counted call has answered a number.
+#[test]
+fn a_beehive_items_literal_honey_level_is_a_block_state_component() {
+    // `DyeColor.getTextColor` is not modelled. Its refusal is caught in a method of its own, as a
+    // handler ends what `StateLiterals` follows in the method it is in.
+    const HIVE: &str = r#"
+        class Hive {
+            static int zero = 0;
+            static void number() {
+                try {
+                    zero = net.minecraft.world.item.DyeColor.RED.getTextColor();
+                } catch (Throwable counted) {
+                }
+            }
+            static void done() {
+                net.minecraft.world.item.DyeColor.LIME.getFireworkColor();
+            }
+            static net.minecraft.world.item.component.BlockItemStateProperties empty() {
+                return net.minecraft.world.item.component.BlockItemStateProperties.EMPTY;
+            }
+            static net.minecraft.world.item.component.BlockItemStateProperties honey() {
+                return net.minecraft.world.item.component.BlockItemStateProperties.EMPTY.with(
+                        net.minecraft.world.level.block.BeehiveBlock.HONEY_LEVEL, 0);
+            }
+            static void one() {
+                empty().with(net.minecraft.world.level.block.BeehiveBlock.HONEY_LEVEL, 1);
+            }
+            static void computed() {
+                empty().with(net.minecraft.world.level.block.BeehiveBlock.HONEY_LEVEL, zero);
+            }
+            static void branch() {
+                if (zero != 0) return;
+                empty().with(net.minecraft.world.level.block.BeehiveBlock.HONEY_LEVEL, 0);
+            }
+            static void property() {
+                empty().with(net.minecraft.world.level.block.state.properties.BlockStateProperties.AGE_3, 0);
+            }
+            static void again() {
+                honey().with(net.minecraft.world.level.block.BeehiveBlock.HONEY_LEVEL, 0);
+            }
+            static void none() { honey().isEmpty(); }
+            static void hash() { honey().hashCode(); }
+            static void text() { honey().toString(); }
+            static void own() {
+                new net.minecraft.world.item.component.BlockItemStateProperties(Map.of()).equals(honey());
+            }
+        }
+        Hive.number();
+    "#;
+    registration_probe("beehive-block-state", |launch, facts| {
+        let count = |report: &Value, member: &str| -> usize {
+            hotspot_counts(report)
+                .iter()
+                .filter(|(name, _)| name.contains(member))
+                .map(|(_, n)| n)
+                .sum()
+        };
+        let kept = launch(
+            "beehive_kept",
+            &format!(
+                r#"{HIVE}
+                var a = Hive.honey();
+                var b = Hive.honey();
+                if (a == b || !a.equals(b) || !b.equals(a)) throw new AssertionError("fresh and equal");
+                if (a.equals(Hive.empty()) || Hive.empty().equals(a) || a.equals(null)) throw new AssertionError("contents");
+                if (Hive.empty() != Hive.empty()) throw new AssertionError("one EMPTY");
+                new net.minecraft.world.item.Item.Properties()
+                        .component(net.minecraft.core.component.DataComponents.BLOCK_STATE, a);
+                Hive.done();
+                "#
+            ),
+            facts,
+        );
+        // The caught refusal may be in `failed`, which would hide an assertion, so the last
+        // statement shows that the probe ran to its end.
+        assert_eq!(count(&kept, "DyeColor#getTextColor"), 1, "{kept}");
+        assert_eq!(count(&kept, "DyeColor#getFireworkColor"), 1, "{kept}");
+        for member in [
+            "BlockItemStateProperties",
+            "BeehiveBlock",
+            "Item$Properties",
+        ] {
+            assert_eq!(count(&kept, member), 0, "{member}: {kept}");
+        }
+
+        for (case, member) in [
+            ("one", "BlockItemStateProperties#with"),
+            ("computed", "BlockItemStateProperties#with"),
+            ("branch", "BlockItemStateProperties#with"),
+            ("property", "BlockItemStateProperties#with"),
+            ("again", "BlockItemStateProperties#with"),
+            ("none", "BlockItemStateProperties#isEmpty"),
+            ("hash", "BlockItemStateProperties#hashCode"),
+            ("text", "BlockItemStateProperties#toString"),
+        ] {
+            let report = launch(
+                &format!("beehive_{case}"),
+                &format!("{HIVE} Hive.{case}(); Hive.done();"),
+                facts,
+            );
+            assert_eq!(count(&report, member), 1, "{case}: {report}");
+            // The refusal reaches the mod: no neutral answer let it go on.
+            assert_eq!(
+                count(&report, "DyeColor#getFireworkColor"),
+                0,
+                "{case}: {report}"
+            );
+        }
+        // A record the mod made is not compared by a made-up answer, wherever it stops.
+        let report = launch(
+            "beehive_own",
+            &format!("{HIVE} Hive.own(); Hive.done();"),
+            facts,
+        );
+        assert!(count(&report, "BlockItemStateProperties#") >= 1, "{report}");
+        assert_eq!(count(&report, "DyeColor#getFireworkColor"), 0, "{report}");
+
+        // On any other surface even `EMPTY` is counted.
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        let report = launch(
+            "beehive_unpinned",
+            &format!("{HIVE} Hive.honey();"),
+            &altered,
+        );
+        assert_eq!(
+            count(&report, "BlockItemStateProperties#EMPTY"),
+            1,
+            "{report}"
+        );
+    });
+}
+
 #[test]
 fn loot_table_key_uses_resource_key_registration_defaults() {
     registration_probe("loot-key", |launch, facts| {

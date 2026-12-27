@@ -3,11 +3,13 @@
 //! calls. Class initialization, handle allocation, and counted answers all
 //! belong to that same runtime. There is no JVM or JNI dependency here.
 
+mod block_item_state;
 pub mod blocks;
 pub(crate) mod category_extension;
 mod own_tag_ints;
 mod place_settings;
 mod vec3;
+pub use block_item_state::block_item_state_with;
 pub use category_extension::CategoryWrite;
 pub use own_tag_ints::own_custom_data;
 #[cfg(test)]
@@ -2422,7 +2424,8 @@ impl HostContext<'_, '_> {
     /// Answer `value instanceof wanted` for a host carrier whose JVM class is not the
     /// model's exact runtime class (`UnknownClassCarrier`), using the interpreter's own
     /// `HostRef::instance_of` and `ClassHierarchy`. Unknown answers are counted under
-    /// `<wanted>#<instanceof>(Ljava/lang/Object;)Z`, matching the interpreter.
+    /// `<wanted>#<instanceof>(Ljava/lang/Object;)Z`, matching the interpreter, except the "no" of
+    /// a vanilla block that `vanilla_block_lacks_class` proves.
     pub fn carrier_instance_of(
         &mut self,
         value: &Value,
@@ -2435,6 +2438,11 @@ impl HostContext<'_, '_> {
                     "carrier_instance_of called on non-host value".into(),
                 ));
             };
+            if handle.instance_of(wanted, &*cx.runtime).is_none()
+                && cx.vanilla_block_lacks_class(value, wanted)
+            {
+                return Ok(false);
+            }
             cx.runtime.handle_instance_of(handle, wanted)
         })
     }

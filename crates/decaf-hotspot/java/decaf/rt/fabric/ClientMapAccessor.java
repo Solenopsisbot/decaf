@@ -13,8 +13,9 @@ import java.lang.constant.MethodTypeDesc;
  * proxy's call can be lowered to the corresponding private static field read.
  *
  * <p>P8 (w1220): CreativeCore's accessor is in its common config, so a dedicated server
- * selects it too ({@link #named(String, boolean)}). There the counted read is wrapped in
+ * selects it too ({@link #named(String, boolean)}). On both sides its counted read is wrapped in
  * {@link decaf.rt.placeholder.ByClassWrites}, which answers only a {@code put} with a {@code Class} key.
+ * On a client, Sodium can also issue a counted write with an {@code Identifier} key.
  */
 record ClientMapAccessor(String mod, String config, String name, String digest,
                          String method, String target, String field) {
@@ -46,16 +47,20 @@ record ClientMapAccessor(String mod, String config, String name, String digest,
         return name.replace('.', '/') + "#" + method;
     }
 
-    void emit(CodeBuilder code, boolean server) {
+    void emit(CodeBuilder code) {
         // Both maps contain vanilla registrations before the hook. Neither
         // populated object graph is available. Count at invocation, and let
-        // the ordinary unknown-value machinery refuse the first use.
+        // the wrapper refuse any use other than a reviewed write.
         code.ldc(target).ldc(field).ldc("Ljava/util/Map;")
                 .invokestatic(ClassDesc.of("decaf.rt.sandbox.Boundary"), "countedField",
                         MethodTypeDesc.ofDescriptor("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;"));
-        if (server && this == ARGUMENTS) {
-            // P8: on the server the same counted placeholder also takes a Class-keyed put.
+        if (this == ARGUMENTS) {
+            // P8: the same counted placeholder also takes a Class-keyed put.
             code.invokestatic(ClassDesc.of("decaf.rt.placeholder.ByClassWrites"), "wrap",
+                    MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/Object;"));
+        }
+        if (this == DEBUG) {
+            code.invokestatic(ClassDesc.of("decaf.rt.placeholder.ByClassWrites"), "wrapDebugEntries",
                     MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/Object;"));
         }
         code.checkcast(ClassDesc.of("java.util.Map"));

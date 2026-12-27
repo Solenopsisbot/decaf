@@ -20,6 +20,7 @@ pub(crate) mod bench;
 mod block_entities;
 mod block_enums;
 mod block_item_put;
+mod block_item_state;
 mod block_items;
 mod block_records;
 mod block_states;
@@ -3532,7 +3533,8 @@ impl State {
     /// `Object#hashCode` on a carrier that keeps `Object.hashCode` (26.3) and lives for the whole
     /// run: either a dedicated server's vanilla `ServerLevel` (`StdHost::level_lives_for_the_run`)
     /// or a canonical vanilla `GameRegistryObject` (`is_identity_hashed_registry_object`, e.g.
-    /// `Block`, `Item`, `EntityType`, `BlockEntityType`). Returns the identity hash of the one
+    /// `Block`, `Item`, `EntityType`, `BlockEntityType`), or a captured `SoundType` constant no
+    /// Mixin targets (`keeps_sound_type_hash`). Returns the identity hash of the one
     /// Java object standing for that carrier, pinned for the session first, so the JVM keeps that
     /// object, and its hash, for as long as the session lives. It is also what
     /// `System.identityHashCode` gives on that object, which the sandbox lets through.
@@ -3556,7 +3558,8 @@ impl State {
             return Ok(None);
         };
         let lives_for_run = self.backend.host().level_lives_for_the_run(value)
-            || matches!(value, Value::Host(h) if is_identity_hashed_registry_object(h));
+            || matches!(value, Value::Host(h) if is_identity_hashed_registry_object(h))
+            || self.keeps_sound_type_hash(value);
         if !lives_for_run {
             return Ok(None);
         }
@@ -3575,6 +3578,32 @@ impl State {
             )?
             .i()?;
         Ok(Some(hash))
+    }
+
+    /// Whether `value` is a captured `SoundType` constant whose `hashCode` is `Object`'s in this
+    /// launch. 26.3 `SoundType` extends `Object`, implements nothing and declares neither
+    /// `hashCode` nor `equals` (javap). Every captured key is one distinct `static final` object
+    /// of exactly that class (`bootstrap_constants.rs`), pinned when it crosses.
+    ///
+    /// A Mixin on the class could add a `hashCode`, `@Unique` or not, or replace a constant in
+    /// `<clinit>`. `StdHost::game_class_exact` lets a `@Unique` method pass because it replaces
+    /// none of the target's own, but this one would override `Object`'s. So no Mixin may target
+    /// the class at all, by both the read selection (`entity_mixins`, the untouched-owner rule)
+    /// and the launch's list, and a pending, incomplete or since changed one proves nothing.
+    fn keeps_sound_type_hash(&mut self, value: &Value) -> bool {
+        const SOUND_TYPE: &str = "net/minecraft/world/level/block/SoundType";
+        if !matches!(value, Value::Host(h) if h.kind() == HostKind::SoundType && h.canonical())
+            || !self.pinned_fabric_surface()
+        {
+            return false;
+        }
+        let listed = self.backend.model_context().mixin_selection(SOUND_TYPE);
+        listed.is_none_or(|l| l.complete && l.mixins.is_empty())
+            && self
+                .backend
+                .host()
+                .entity_mixins(SOUND_TYPE)
+                .is_some_and(<[_]>::is_empty)
     }
 
     /// Pin an already-allocated `GlobalRef` in [`Self::session_pins`] (used when a
@@ -3603,6 +3632,10 @@ impl State {
         }
         if is_entity_type_handle(handle) {
             return self.verified_entity_type(handle);
+        }
+        // Only the object of EMPTY. A record `with` made lives as long as Java holds it.
+        if handle.class() == Some(block_item_state::BLOCK_ITEM_STATE) {
+            return handle.is_empty_block_item_state() && self.exact_shim_class(handle).is_some();
         }
         // Fresh factory calls are kept by their actual JVM references.
         // The per-class static pin policy applies to captured fields only.
@@ -4883,6 +4916,12 @@ impl State {
         if exact == TOOL_MATERIAL
             && (!self.pinned_fabric_surface()
                 || !self.backend.host().is_tool_material_constant(handle))
+        {
+            return None;
+        }
+        // Only what `block_item_state.rs` answered. A mod's own record is a Java object already.
+        if exact == block_item_state::BLOCK_ITEM_STATE
+            && (!self.pinned_fabric_surface() || handle.block_item_states().is_none())
         {
             return None;
         }
@@ -6383,6 +6422,20 @@ impl State {
                     .z()?
             {
                 return Err(Fail::Refuse("unaudited ToolMaterial shim".into()));
+            }
+            if carrier == block_item_state::BLOCK_ITEM_STATE
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isBlockItemStatePropertiesShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse(
+                    "unaudited BlockItemStateProperties shim".into(),
+                ));
             }
             if event_stack
                 && !env
@@ -7976,6 +8029,11 @@ impl State {
             return Ok(answer);
         }
         if let Some(answer) =
+            self.block_item_state_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
+            return Ok(answer);
+        }
+        if let Some(answer) =
             self.block_record_answer(env, &route, receiver.as_ref(), recv, args)?
         {
             return Ok(answer);
@@ -9200,6 +9258,25 @@ impl Backend {
                 .map_err(native_fail)?;
             return Err(Fail::Counted);
         }
+        // What a `BlockItemStateProperties` answered here holds is known only to `equals`. No
+        // other member may hand on a neutral answer (`block_item_state.rs`), on both transports.
+        if block_item_state::reads_own(r, receiver, args) {
+            self.host_calls += 1;
+            if let (Some(receiver), [other]) = (receiver, args)
+                && r.name == "equals"
+                && r.descriptor == "(Ljava/lang/Object;)Z"
+                && let Some(equal) = self
+                    .model_context()
+                    .block_item_states_equal(receiver, other)
+            {
+                return Ok(Value::Int(i32::from(equal)));
+            }
+            self.session()
+                .enter()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Err(Fail::Counted);
+        }
         // A vanilla ToolMaterial is a record: its hash and text read tag keys the host cannot
         // hash or print here. Answer only an equality its identity settles, on both transports.
         if let Some(Value::Host(material)) = receiver
@@ -9400,7 +9477,8 @@ impl Backend {
                 return Err(Fail::NullRegistryTest);
             }
         }
-        if result.is_ok() {
+        // `new OptionInstance` in an entrypoint stores its two and observes neither.
+        if result.is_ok() && !self.host().captures_option_arguments(r, receiver, args) {
             door.refuse_placeholder_arguments(args)?;
         }
         result
@@ -11586,6 +11664,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::JvmBlockDefinition
             | HostKind::JvmBlockState
             | HostKind::JvmProperty
+            | HostKind::BlockItemState
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
             | HostKind::DfuEither
@@ -11717,7 +11796,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: INTEGER_PROPERTY,
         pin: PinPolicy::Always(
-            "captured HATCH, EGGS, AGE_3, DUSTED, ROTATION_16 and LayeredCauldronBlock.LEVEL statics only",
+            "captured HATCH, EGGS, AGE_3, DUSTED, ROTATION_16, LEVEL_HONEY and LayeredCauldronBlock.LEVEL statics only",
         ),
         why: "Fabric fdcd7c055 only, final, no interfaces, Property routes Object methods, verified by Carriers.isBlockStatePropertyShim",
     },
@@ -11794,6 +11873,13 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
             "fresh per Type.create, held by the mod's static and by its registration",
         ),
         why: "Fabric fdcd7c055 only, final Record, no interfaces, routed Object methods verified by Carriers.isSelectPropertyTypeShim",
+    },
+    ExactShimEntry {
+        class: block_item_state::BLOCK_ITEM_STATE,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "BlockItemStateProperties.EMPTY only, never a record that with made",
+        ),
+        why: "Fabric fdcd7c055 only, final Record, its one interface TooltipProvider has no default method, routed Object methods, both files verified by Carriers.isBlockItemStatePropertiesShim",
     },
     ExactShimEntry {
         class: BLOCK_ITEM_ID,

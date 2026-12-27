@@ -125,7 +125,7 @@ public final class LoaderProbe {
                                 String suffix = "\nside\n" + side
                                         + (side.equals("SERVER")
                                                 ? "\nserver-map-accessor-writes-v1"
-                                                : "\nclient-mod-list-v1\nclient-map-accessors-v2\nvoice-packs-v1");
+                                                : "\nclient-mod-list-v1\nclient-map-accessors-v3\nvoice-packs-v1");
                                 // v2 changed the static invoker's rewrite. Both sides must
                                 // miss the earlier keys, even with a matching class tweaker.
                                 cacheKey(loader, suffix, false);

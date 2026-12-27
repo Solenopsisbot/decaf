@@ -147,6 +147,8 @@ enum Payload {
     /// The `BlockPos` of one `ServerboundPlayerActionPacket`. Only a firing makes one; a key
     /// decoded from text never has it.
     DigPosition(DigPacket),
+    /// A record `BlockItemStateProperties.with` made ([`HostRef::honey_block_item_state`]).
+    BlockItemState,
 }
 
 /// The objects a proven `Style` stores. Its insertion is in the key.
@@ -902,6 +904,10 @@ pub enum HostKind {
     /// One validated BooleanProperty or IntegerProperty factory result,
     /// distinct even from a same-named static final property.
     JvmProperty,
+    /// `BlockItemStateProperties.EMPTY`, or one record that `with` made from it. The key names
+    /// the object. What it holds is known only with its producer's payload
+    /// ([`HostRef::block_item_states`]).
+    BlockItemState,
 }
 
 /// How a kind's Java class follows from its key.
@@ -3681,7 +3687,44 @@ const KINDS: &[KindInfo] = &[
         canonical: never_canonical,
         methods: &JVM_BLOCK_METHODS,
     },
+    KindInfo {
+        kind: HostKind::BlockItemState,
+        tag: "blockitemstate",
+        // A mod's own `new BlockItemStateProperties(map)` is a jar object of this class.
+        class: ClassRule::FromKey(|_| BLOCK_ITEM_STATE),
+        canonical: always_canonical,
+        methods: &Methods {
+            to_string: |_, _| Ok(None),
+            hash_code: |_, _| Ok(None),
+            equals: |h, other, _| {
+                Ok(match (h.block_item_states(), other) {
+                    (Some(_), Value::Ref(None)) => Some(false),
+                    (Some(states), Value::Host(other)) => {
+                        other.block_item_states().map(|other| states == other)
+                    }
+                    _ => None,
+                })
+            },
+            instance_of: |h, wanted, hierarchy| {
+                if matches!(
+                    wanted,
+                    "java/lang/Record" | "net/minecraft/world/item/component/TooltipProvider"
+                ) {
+                    Some(true)
+                } else {
+                    instance_of_class(h, wanted, hierarchy)
+                }
+            },
+            crosses_jars: |_, _| false,
+            compare_to: None,
+        },
+    },
 ];
+
+pub(crate) const BLOCK_ITEM_STATE: &str =
+    "net/minecraft/world/item/component/BlockItemStateProperties";
+const EMPTY_BLOCK_ITEM_STATE: &str = "BlockItemStateProperties.EMPTY";
+const HONEY_BLOCK_ITEM_STATE: &[(&str, &str)] = &[("honey_level", "0")];
 
 const JVM_BLOCK_METHODS: Methods = Methods {
     to_string: |_, _| Ok(None),
@@ -4020,6 +4063,38 @@ impl HostRef {
             Some(Payload::StaticRoot(root)) => Some(root),
             _ => None,
         }
+    }
+
+    /// The object of `BlockItemStateProperties.EMPTY`. Only that field's read may call this.
+    pub(crate) fn empty_block_item_state() -> Self {
+        let mut handle = Self::new(HostKind::BlockItemState, "empty");
+        handle.payload = Some(Arc::new(Payload::StaticRoot(EMPTY_BLOCK_ITEM_STATE)));
+        handle
+    }
+
+    /// A new record that `EMPTY.with(BeehiveBlock.HONEY_LEVEL, 0)` made, equal to every other one
+    /// and the same object as none.
+    pub(crate) fn honey_block_item_state() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let serial = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
+        let mut handle = Self::new(HostKind::BlockItemState, format!("honey_level=0/{serial}"));
+        handle.payload = Some(Arc::new(Payload::BlockItemState));
+        handle
+    }
+
+    /// Whether this is the object of `BlockItemStateProperties.EMPTY`.
+    pub fn is_empty_block_item_state(&self) -> bool {
+        self.kind == HostKind::BlockItemState && self.static_root() == Some(EMPTY_BLOCK_ITEM_STATE)
+    }
+
+    /// The property names and values such a record holds. `None` for every handle its producer
+    /// did not make, one decoded from text included.
+    pub fn block_item_states(&self) -> Option<&'static [(&'static str, &'static str)]> {
+        if self.is_empty_block_item_state() {
+            return Some(&[]);
+        }
+        matches!(self.payload.as_deref(), Some(Payload::BlockItemState))
+            .then_some(HONEY_BLOCK_ITEM_STATE)
     }
 
     /// Only a captured registry entry supplies this evidence. A key

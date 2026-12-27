@@ -14,13 +14,14 @@ import java.util.function.Function;
 
 /**
  * P8 (w1220, docs/hotspot/mixin.md, "Pinned static accessors"): the counted read of
- * {@code ArgumentTypeInfos.BY_CLASS} that CreativeCore's pinned server accessor proxy
+ * {@code ArgumentTypeInfos.BY_CLASS} that CreativeCore's pinned accessor proxy
  * ({@code fabric.ClientMapAccessor}) hands to mod code. It is a placeholder like any other:
  * the read is counted, and every use the JVM lets an object see is refused with the
  * placeholder text naming that read. The one exception is a write whose effect is known
  * without the map's contents.
  *
- * <p>The facts, from javap of the 26.3 dedicated server:
+ * <p>The facts, from javap of the 26.3 dedicated server and of the 26.3 client jar (sha256
+ * {@code 4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d}), which agree:
  * <ul>
  *   <li>{@code ArgumentTypeInfos.<clinit>} stores {@code Maps.newHashMap()}, a
  *       {@code java.util.HashMap}, into the private static final {@code BY_CLASS}. Vanilla
@@ -37,18 +38,31 @@ import java.util.function.Function;
  * not available, so it is answered with a counted placeholder that refuses every use. The
  * write itself never reaches the host's map (no host model of {@code BY_CLASS} exists,
  * and Sunrise's command sync would need it live), so the skipped effect is counted under
- * {@link #WRITE}. A key that is not a {@code Class} could run mod code in {@code hashCode} or
+ * {@code BY_CLASS.put}. A key that is not a {@code Class} could run mod code in {@code hashCode} or
  * {@code equals} against unknown keys, and is refused.
  *
- * <p>The client accessor keeps its plain counted read: no 26.3 client jar was available to
- * check the same initializer, so this is not handed out there.
+ * <p>The accessor is in CreativeCore's common config, so a client and a dedicated server both
+ * select it, and both get this answer.
+ *
+ * <p>Sodium's client accessor of {@code DebugScreenEntries.ENTRIES_BY_ID} gets the same object
+ * with another key type ({@link #wrapDebugEntries}). From javap of the 26.3 client:
+ * {@code DebugScreenEntries.<clinit>} stores {@code new HashMap()} in the private static final
+ * field, and vanilla only {@code put}s, {@code get}s and copies it. {@code Identifier.hashCode},
+ * {@code equals} and {@code compareTo} read two strings of the key and of another
+ * {@code Identifier}, so {@code put} calls no mod code and returns normally. The previous mapping
+ * and the skipped write are treated as above.
  */
 public final class ByClassWrites implements Map<Object, Object>, Placeholder {
     static final String OWNER = "net/minecraft/commands/synchronization/ArgumentTypeInfos";
     static final String FIELD = "BY_CLASS";
     static final String DESC = "Ljava/util/Map;";
-    /** The count key of a skipped write: the host map never sees it. */
-    static final String WRITE = "BY_CLASS.put";
+    private static final String DEBUG_OWNER = "net/minecraft/client/gui/components/debug/DebugScreenEntries";
+    private static final String DEBUG_FIELD = "ENTRIES_BY_ID";
+
+    private final String owner;
+    private final String write;
+    /** The one class whose instances may be a key, itself and no subclass. */
+    private final Class<?> keys;
     static final String PUT = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
 
     // Read by Placeholders (FIELDS) for the refusal text and by the bridge when this object is
@@ -58,9 +72,12 @@ public final class ByClassWrites implements Map<Object, Object>, Placeholder {
     @SuppressWarnings("unused") private final String $decaf$key;
     @SuppressWarnings("unused") private final String $decaf$call;
 
-    private ByClassWrites(String key, String call) {
-        this.$decaf$key = key;
-        this.$decaf$call = call;
+    private ByClassWrites(String owner, String field, Class<?> keys) {
+        this.$decaf$key = Placeholders.callKey(owner, field, DESC);
+        this.$decaf$call = owner + "#" + field + DESC;
+        this.owner = owner;
+        this.write = field + ".put";
+        this.keys = keys;
     }
 
     /**
@@ -80,9 +97,26 @@ public final class ByClassWrites implements Map<Object, Object>, Placeholder {
     public static Object wrap(Object counted) {
         if (GameMixins.targeted(OWNER)) return counted;
         if (Placeholders.producedBy(counted, OWNER, FIELD, DESC)) {
-            return new ByClassWrites(Placeholders.callKey(OWNER, FIELD, DESC), OWNER + "#" + FIELD + DESC);
+            return new ByClassWrites(OWNER, FIELD, Class.class);
         }
         return counted;
+    }
+
+    /**
+     * {@link #wrap} for Sodium's accessor. Mixins of the pack do target {@code DebugScreenEntries}
+     * and {@code Identifier}, so {@link decaf.rt.fabric.DebugEntryMixins#harmless} checks each one
+     * against its pinned bytes instead of refusing them all.
+     */
+    public static Object wrapDebugEntries(Object counted) {
+        if (!Placeholders.producedBy(counted, DEBUG_OWNER, DEBUG_FIELD, DESC)
+                || !decaf.rt.fabric.DebugEntryMixins.harmless()) return counted;
+        try {
+            // The shim, whatever a mod jar holds under this name.
+            return new ByClassWrites(DEBUG_OWNER, DEBUG_FIELD, Class.forName(
+                    "net.minecraft.resources.Identifier", false, ByClassWrites.class.getClassLoader()));
+        } catch (ClassNotFoundException | LinkageError absent) {
+            return counted;
+        }
     }
 
     private Refused use(String member) {
@@ -91,9 +125,10 @@ public final class ByClassWrites implements Map<Object, Object>, Placeholder {
 
     @Override
     public Object put(Object key, Object value) {
-        if (!(key instanceof Class<?>)) throw use("put" + PUT);
-        decaf.rt.sandbox.Boundary.countTrusted(OWNER, WRITE, PUT);
-        return Placeholders.forCall(Object.class, OWNER, WRITE, PUT);
+        // An Identifier can itself be the marked result of a counted call: its strings are unknown.
+        if (key == null || key.getClass() != keys || Placeholders.isPlaceholder(key)) throw use("put" + PUT);
+        decaf.rt.sandbox.Boundary.countTrusted(owner, write, PUT);
+        return Placeholders.forCall(Object.class, owner, write, PUT);
     }
 
     // Every other member is a use of the unknown map.

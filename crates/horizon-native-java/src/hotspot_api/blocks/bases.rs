@@ -17,10 +17,15 @@ pub(super) const LANTERN: &str = "net/minecraft/world/level/block/LanternBlock";
 const ROTATED_PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock";
 const DIRECTIONAL: &str = "net/minecraft/world/level/block/DirectionalBlock";
 const HORIZONTAL: &str = "net/minecraft/world/level/block/HorizontalDirectionalBlock";
+pub(super) const BEEHIVE: &str = "net/minecraft/world/level/block/BeehiveBlock";
 pub(super) const PIPE: &str = "net/minecraft/world/level/block/PipeBlock";
 pub(super) const VINE: &str = "net/minecraft/world/level/block/VineBlock";
 pub(super) const PIPE_CTOR: &str =
     "(FLnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
+pub(super) const MULTIFACE: &str = "net/minecraft/world/level/block/MultifaceBlock";
+/// Abstract, with only a delegating constructor and `getSpreader` (javap -p -c 26.3).
+pub(super) const MULTIFACE_SPREADEABLE: &str =
+    "net/minecraft/world/level/block/MultifaceSpreadeableBlock";
 /// The BlockStateProperties fields in PipeBlock.PROPERTY_BY_DIRECTION (`<clinit>` 0..81).
 pub(super) const PIPE_FIELDS: [&str; 6] = ["NORTH", "EAST", "SOUTH", "WEST", "UP", "DOWN"];
 pub(super) const DOOR_CTOR: &str = "(Lnet/minecraft/world/level/block/state/properties/BlockSetType;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
@@ -37,6 +42,7 @@ pub(super) const BONEMEALABLE: &str = "net/minecraft/world/level/block/Bonemeala
 pub(super) const BOOLEAN: &str =
     "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;";
 pub(super) const ENUM: &str = "Lnet/minecraft/world/level/block/state/properties/EnumProperty;";
+const INTEGER: &str = "Lnet/minecraft/world/level/block/state/properties/IntegerProperty;";
 
 /// One vanilla base. `properties` are BlockStateProperties field names in the
 /// order its createBlockStateDefinition adds them; `default` is what its
@@ -52,6 +58,55 @@ pub(super) struct Base {
     pub reads: &'static [(&'static str, &'static str, &'static [&'static str])],
     pub default: &'static [(&'static str, &'static str)],
     pub registers: usize,
+}
+
+/// MultifaceBlock.createBlockStateDefinition adds the property of each supported direction, in
+/// `Direction.values()` order (0..51), then WATERLOGGED (54..68). Its isFaceSupported is
+/// `true` (0..1); [`multiface_calls_inherited`] rules out another.
+const MULTIFACE_PROPERTIES: &[&str] = &[
+    "DOWN",
+    "UP",
+    "NORTH",
+    "SOUTH",
+    "WEST",
+    "EAST",
+    "WATERLOGGED",
+];
+
+/// getFaceProperty (40) reads MultifaceBlock.PROPERTY_BY_DIRECTION, which is PipeBlock's map
+/// (`<clinit>` 6..9). PipeBlock.<clinit> 36..81 fills that ImmutableMap from its own six fields.
+/// 61 is `getstatic MultifaceBlock.WATERLOGGED`.
+const MULTIFACE_READS: &[(&str, &str, &[&str])] = &[
+    (PIPE, "DOWN", &[]),
+    (PIPE, "UP", &[]),
+    (PIPE, "NORTH", &[]),
+    (PIPE, "SOUTH", &[]),
+    (PIPE, "WEST", &[]),
+    (PIPE, "EAST", &[]),
+    (MULTIFACE, "WATERLOGGED", &[]),
+];
+
+/// getDefaultMultifaceState 0..71: any() with WATERLOGGED=false, then every face false.
+const MULTIFACE_DEFAULT: &[(&str, &str)] = &[
+    ("DOWN", "false"),
+    ("UP", "false"),
+    ("NORTH", "false"),
+    ("SOUTH", "false"),
+    ("WEST", "false"),
+    ("EAST", "false"),
+    ("WATERLOGGED", "false"),
+];
+
+/// The two methods MultifaceBlock's construction calls virtually on the new block: isFaceSupported
+/// (createBlockStateDefinition 25, `<init>` 32..114), which picks the properties, and
+/// getShapeForEachState (makeShapes 29), which runs after the default is registered. Neither is
+/// final, so a mod's own could add fewer faces or register another default. `makeShapes`
+/// is private: a method of that name in a subclass is not called.
+pub(super) fn multiface_calls_inherited(classes: &[&ClassFile]) -> bool {
+    !classes
+        .iter()
+        .flat_map(|class| &class.methods)
+        .any(|m| matches!(&*m.name, "isFaceSupported" | "getShapeForEachState"))
 }
 
 const BASES: &[Base] = &[
@@ -223,6 +278,25 @@ const BASES: &[Base] = &[
         default: &[("BED_PART", "foot"), ("OCCUPIED", "false")],
         registers: 2,
     },
+    // MultifaceBlock.<init> 0..2 calls Block, then 5..13 registers
+    // getDefaultMultifaceState(stateDefinition). The rest stores its shapes and
+    // three flags.
+    Base {
+        class: MULTIFACE,
+        properties: MULTIFACE_PROPERTIES,
+        reads: MULTIFACE_READS,
+        default: MULTIFACE_DEFAULT,
+        registers: 2,
+    },
+    // MultifaceSpreadeableBlock.<init> only calls MultifaceBlock (0..2). It has no
+    // field, <clinit>, interface or createBlockStateDefinition.
+    Base {
+        class: MULTIFACE_SPREADEABLE,
+        properties: MULTIFACE_PROPERTIES,
+        reads: MULTIFACE_READS,
+        default: MULTIFACE_DEFAULT,
+        registers: 2,
+    },
 ];
 
 pub(super) fn base(class: &str) -> Option<&'static Base> {
@@ -251,6 +325,8 @@ pub(super) fn registers_only_in_constructors(class: &str) -> bool {
             | DOUBLE_PLANT
             | VEGETATION
             | LANTERN
+            | MULTIFACE
+            | MULTIFACE_SPREADEABLE
             | VINE
             | TURTLE_EGG
             | FENCE
@@ -299,12 +375,24 @@ const ALIASES: &[(&str, &str, &str, &str, &str)] = &[
     (PIPE, "WEST", BOOLEAN, PROPERTIES, "WEST"),
     (PIPE, "UP", BOOLEAN, PROPERTIES, "UP"),
     (PIPE, "DOWN", BOOLEAN, PROPERTIES, "DOWN"),
+    // MultifaceBlock.<clinit> 0..3. MultifaceSpreadeableBlock declares no field and
+    // has no interface, so its WATERLOGGED is the superclass's (JVMS 5.4.3.2).
+    (MULTIFACE, "WATERLOGGED", BOOLEAN, PROPERTIES, "WATERLOGGED"),
+    (
+        MULTIFACE_SPREADEABLE,
+        "WATERLOGGED",
+        BOOLEAN,
+        MULTIFACE,
+        "WATERLOGGED",
+    ),
     // VineBlock.<clinit> 0..27. It extends Block and declares no DOWN.
     (VINE, "UP", BOOLEAN, PIPE, "UP"),
     (VINE, "NORTH", BOOLEAN, PIPE, "NORTH"),
     (VINE, "EAST", BOOLEAN, PIPE, "EAST"),
     (VINE, "SOUTH", BOOLEAN, PIPE, "SOUTH"),
     (VINE, "WEST", BOOLEAN, PIPE, "WEST"),
+    // BeehiveBlock.<clinit> 6..9. Its FACING is not answered here.
+    (BEEHIVE, "HONEY_LEVEL", INTEGER, PROPERTIES, "LEVEL_HONEY"),
 ];
 
 /// The captured BlockStateProperties value a base's static alias holds, under
@@ -390,6 +478,10 @@ pub(super) const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
     // FenceBlock.NORTH and the rest resolve to CrossCollisionBlock's.
     ("net/minecraft/world/level/block/FenceBlock", &[]),
     (PIPE, &[]),
+    // Two getstatics, `Direction.values()` and three putstatics.
+    (MULTIFACE, &[]),
+    // No `<clinit>`.
+    (MULTIFACE_SPREADEABLE, &[]),
     // 30..64 filters PipeBlock's map into PROPERTY_BY_DIRECTION.
     (VINE, &[("lambda$static$0", "(Ljava/util/Map$Entry;)Z")]),
     ("net/minecraft/world/level/block/BaseEntityBlock", &[]),

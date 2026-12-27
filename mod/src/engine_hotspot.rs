@@ -2950,6 +2950,7 @@ pub(crate) fn trace_stop_hook() {
 #[cfg(test)]
 mod tests {
     mod lifecycle;
+    mod pack_roofs;
     mod placement;
     use super::*;
 
@@ -3553,7 +3554,7 @@ mod tests {
         configured_pack(false);
     }
 
-    fn configured_pack(client: bool) {
+    fn start_configured_pack() -> State {
         configured();
         let paths = std::fs::read_to_string(required("DECAF_PACK_LIST")).unwrap();
         let files: Vec<JarFile> = paths
@@ -3571,6 +3572,11 @@ mod tests {
         if let Err(declined) = HotSpot.start_pack(&mut state, files, &[], Some("26.3")) {
             panic!("{}", declined.reason);
         }
+        state
+    }
+
+    fn configured_pack(client: bool) {
+        let state = start_configured_pack();
         shutdown();
         if let Some(property) = std::env::var_os("DECAF_EXPECT_PRESENT_PROPERTY") {
             let key = property.to_str().unwrap();
@@ -3608,7 +3614,13 @@ mod tests {
             .iter()
             .filter(|f| f.starts_with("bootstrap "))
             .count();
-        let entry_failures = jar.failures.len() - worker_failures - bootstrap_failures;
+        let freeze_failures = jar
+            .failures
+            .iter()
+            .filter(|f| f.starts_with("registry freeze: "))
+            .count();
+        let entry_failures =
+            jar.failures.len() - worker_failures - bootstrap_failures - freeze_failures;
         assert_eq!(
             jar.stages_ran + entry_failures,
             entries,
@@ -3624,7 +3636,7 @@ mod tests {
             !client
         );
         eprintln!(
-            "Embedded {side}: {selected} roots, {} returned, {} failed ({worker_failures} mod-thread rows, {bootstrap_failures} bootstrap rows), {} unknown, {} registrations",
+            "Embedded {side}: {selected} roots, {} returned, {} failed ({worker_failures} mod-thread rows, {bootstrap_failures} bootstrap rows, {freeze_failures} freeze rows), {} unknown, {} registrations",
             jar.stages_ran,
             entry_failures,
             jar.host.unknown_host_call_count(),

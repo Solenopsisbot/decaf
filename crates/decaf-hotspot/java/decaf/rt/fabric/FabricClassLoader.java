@@ -339,7 +339,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (pinnedServer ? "\npinned-server" : "")
                         + (emptyServerArguments ? "\nempty-server-arguments" : "")
                         + (localOptions ? "\nlocal-server-options" : "")
-                        + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v2\nvoice-packs-v1" : "")
+                        + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v3\nvoice-packs-v1" : "")
                         + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
                         + "\nstatic-invokers-v2"
                         + (transfer ? "\nmod-events-v1" : "")
@@ -579,6 +579,11 @@ final class FabricClassLoader extends ModClassLoader {
     /** Whether a mod's access widener makes {@code owner#name:descriptor} accessible. */
     boolean fieldOpened(String field) {
         return (gameFileTweaks.fields().getOrDefault(field, 0) & 1) != 0;
+    }
+
+    /** Whether a mod's access widener removes {@code final} from {@code owner#name:descriptor}. */
+    boolean fieldMutable(String field) {
+        return (gameFileTweaks.fields().getOrDefault(field, 0) & 4) != 0;
     }
 
     private String[] changes(String[] hooks) {
@@ -900,7 +905,7 @@ final class FabricClassLoader extends ModClassLoader {
             if (siteOffset == 0 && !accessors.isEmpty() && ClientMapAccessor.proxyCall(call)) {
                 var getter = accessors.get(source);
                 if (getter != null && getter.target().equals(call.owner().asInternalName())) {
-                    getter.emit(code, serverMaps);
+                    getter.emit(code);
                     return;
                 }
             }
