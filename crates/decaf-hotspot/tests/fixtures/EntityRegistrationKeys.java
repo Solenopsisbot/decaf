@@ -78,6 +78,9 @@ public final class EntityRegistrationKeys implements ModInitializer {
         holder.verify(BuiltInRegistries.ENTITY_TYPE, Registries.ENTITY_TYPE, "holder");
         blockDirect.verify(BuiltInRegistries.BLOCK_ENTITY_TYPE, Registries.BLOCK_ENTITY_TYPE, "direct");
         blockHolder.verify(BuiltInRegistries.BLOCK_ENTITY_TYPE, Registries.BLOCK_ENTITY_TYPE, "holder");
+        if (blockDirect.product().get().builtInRegistryHolder().key() != blockDirect.key().get()
+                || blockHolder.product().get().builtInRegistryHolder().key() != blockHolder.key().get())
+            throw new AssertionError("block entity holder lost its original registered key");
         if (BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(BlockEntityTypes.CHEST) != chest)
             throw new AssertionError("changed vanilla location");
     }

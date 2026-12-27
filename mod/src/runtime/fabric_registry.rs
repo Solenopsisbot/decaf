@@ -97,6 +97,24 @@ impl StdHost {
             || self.registry_add_hooks.contains(ANY_REGISTRY_HOOKS)
     }
 
+    /// Say whether the root registry takes entries now. Fabric's registry sync moves the freeze
+    /// from `Bootstrap.bootStrap` behind the mod initializers. Outside that window
+    /// `MappedRegistry.validateWrite` throws, so `buildAndRegister` is counted there.
+    pub fn set_root_registry_open(&mut self, open: bool) {
+        self.root_registry_open = Some(open);
+    }
+
+    /// Whether the root registry already has an entry `id`: `MappedRegistry.register` throws an
+    /// `IllegalStateException` for a second one. The host does not know every entry a Mixin
+    /// adds. The file epoch covers those ("Registration effects").
+    fn root_entry_exists(&self, id: &str) -> bool {
+        vanilla_registries::is_built_in(id)
+            || self.jar_registries.contains(id)
+            || self.root_additions.iter().any(|added| added == id)
+            || self.simple_registry(id).is_some()
+            || self.observed_registry_entry(ROOT, id).is_some()
+    }
+
     /// w1220 P5: [`Self::registry_register`]'s declaration omissions so far
     /// ([`Self::count_declaration_omission`]).
     pub fn declaration_omission_count(&self) -> u64 {
@@ -366,6 +384,13 @@ pub(crate) fn static_call(
             if r.descriptor.ends_with(&format!(")L{BUILDER};")) =>
         {
             let arg = args.first()?;
+            // `createDefaulted` calls `toString` on the default id, so a null one throws. A key
+            // of another registry is no registry key. Both are counted.
+            if args.iter().any(|arg| matches!(arg, Value::Ref(None)))
+                || host_ids::resource_key_parts(arg).is_some_and(|(owner, _)| owner != ROOT)
+            {
+                return None;
+            }
             let registry = match r.name.as_str() {
                 // A registry the jar built itself (`new MappedRegistry`) is
                 // `library_dispatch.rs`'s.
@@ -420,6 +445,16 @@ pub(crate) fn instance_call(
         return Some(host.unknown_host_call(r));
     };
     match r.name.as_str() {
+        // `EnumSet.add(null)` throws (`attribute` @5).
+        "attribute"
+            if r.descriptor
+                == format!(
+                    "(Lnet/fabricmc/fabric/api/event/registry/RegistryAttribute;)L{BUILDER};"
+                )
+                && matches!(args, [Value::Ref(None)]) =>
+        {
+            Some(host.unknown_host_call(r))
+        }
         // Fluent setters answer the builder itself.
         _ if r.descriptor.ends_with(&format!(")L{BUILDER};")) => Some(Ok(receiver.clone())),
         "buildAndRegister" => {
@@ -428,21 +463,21 @@ pub(crate) fn instance_call(
             if host_registry::is_root_registry(&registry) {
                 return Some(host.unknown_host_call(r));
             }
-            // Two independently constructed registries cannot share the same
-            // root entry, identity or id-indexed contents.
-            if host_registry::registry_id(&registry)
-                .is_some_and(|id| host.simple_registry(id).is_some())
-            {
+            // `WRITABLE_REGISTRY.register(key, registry, BUILT_IN)` (@51-62) throws on a frozen
+            // root and on an id it already has: a vanilla registry handed to `from`, or a
+            // second build. Two registries cannot share one root entry, identity or
+            // id-indexed contents.
+            let id = host_registry::registry_id(&registry).map(str::to_owned);
+            let Some(id) = id
+                .filter(|id| host.root_registry_open != Some(false) && !host.root_entry_exists(id))
+            else {
                 return Some(host.unknown_host_call(r));
-            }
+            };
             // A registry the jar built holds only what the jar registers
-            // into it: its walk is exact (`registry_contents.rs`). A vanilla
-            // one handed to `from` holds the game's entries too.
-            if let Some(id) = crate::runtime::host_registry::registry_id(&registry)
-                && !crate::runtime::vanilla_registries::is_built_in(id)
-            {
-                host.jar_registries.insert(id.to_owned());
-            }
+            // into it: its walk is exact (`registry_contents.rs`).
+            host.jar_registries.insert(id);
+            // The root's listeners and any Mixin of the registration path ran in there.
+            host.unaccounted_root_build = true;
             if stand_in && let Err(error) = host.unknown_host_call(r) {
                 return Some(Err(error));
             }
@@ -497,6 +532,11 @@ pub(crate) fn instance_call(
 //   in an item registry whose event never escaped: `BlockItemTracker` returns at its
 //   `instanceof`.
 //
+// `FabricRegistryBuilder.buildAndRegister` is a registration into the root registry. It leaves
+// no row in `registrations`, so `unaccounted_root_build` asks the same questions for it: did the
+// root's event escape, and is the path Mixin-free. Its owner is no game class, so the
+// hooked-answer rule (`game_mixin_hooks.rs`) never marks it.
+//
 // Every block, fluid and menu registration, every other item, every registration into a registry
 // whose event escaped, and every registration on a launch the real Fabric Loader did not select
 // (the table is registry-sync's; NeoForge's registry callbacks are another set) sets it.
@@ -506,10 +546,7 @@ impl StdHost {
     /// w1220 P5: whether real Fabric's entry-added listeners for `entry` are proven file-inert
     /// ("Registration effects" above).
     fn registration_listeners_inert(&self, entry: &RegistryEntry) -> bool {
-        if !self.real_fabric_selection
-            || self.registry_add_hooks_exposed(&entry.registry)
-            || !self.game_mixin_free()
-        {
+        if !self.registration_path_inert(&entry.registry) {
             return false;
         }
         match entry.registry.as_str() {
@@ -519,6 +556,14 @@ impl StdHost {
             ITEM => self.non_block_items.contains(&entry.value),
             _ => true,
         }
+    }
+
+    /// What every registration into `registry` needs before its own listeners are asked about:
+    /// registry sync's table applies, no other listener was added, and no Mixin runs inside.
+    fn registration_path_inert(&self, registry: &str) -> bool {
+        self.real_fabric_selection
+            && !self.registry_add_hooks_exposed(registry)
+            && self.game_mixin_free()
     }
 
     /// w1220 P5: whether any registration recorded since the last answer has listener effects
@@ -536,13 +581,11 @@ impl StdHost {
         if !self.registration_effects_enforced || self.awaiting_selection {
             return false;
         }
-        if from == recorded {
-            self.accounted_registrations = recorded;
-            return false;
-        }
-        let unproven = self.registrations[from..]
-            .iter()
-            .any(|entry| !self.registration_listeners_inert(entry));
+        let built = std::mem::take(&mut self.unaccounted_root_build);
+        let unproven = (built && !self.registration_path_inert(ROOT))
+            || self.registrations[from..]
+                .iter()
+                .any(|entry| !self.registration_listeners_inert(entry));
         self.accounted_registrations = recorded;
         unproven
     }
@@ -580,6 +623,168 @@ impl<H: Host> Runtime<'_, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ATTRIBUTE: &str = "net/fabricmc/fabric/api/event/registry/RegistryAttribute";
+
+    fn builder_call(name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: BUILDER.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    fn create(host: &mut StdHost, id: &str) -> Value {
+        let create = builder_call(
+            "create",
+            &format!("(Lnet/minecraft/resources/ResourceKey;)L{BUILDER};"),
+        );
+        host.invoke(&create, &[host_ids::registry_key_of(id)])
+            .unwrap()
+    }
+
+    fn build(host: &mut StdHost, builder: &Value) -> Result<Value, NativeError> {
+        let build = builder_call(
+            "buildAndRegister",
+            "()Lnet/minecraft/core/WritableRegistry;",
+        );
+        host.invoke_instance(&build, builder, &[])
+    }
+
+    /// Fabric's `WRITABLE_REGISTRY.register` throws for an id the root has. Such a build is
+    /// counted, once per call, and changes nothing.
+    #[test]
+    fn a_builder_registers_an_id_once() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let first = create(&mut host, "demo:types");
+        let registry = build(&mut host, &first).unwrap();
+        assert_eq!(
+            registry,
+            host_registry::built_registry(host_registry::MAPPED, "demo:types")
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+        // The root holds the registry for the session. Nothing holds the builder.
+        for (value, held) in [(&registry, true), (&first, false)] {
+            let Value::Host(handle) = value else { panic!() };
+            assert_eq!(host.is_strongly_reachable_handle(handle), held);
+        }
+        // The same builder again, then another one for the same id.
+        assert!(build(&mut host, &first).is_err());
+        let second = create(&mut host, "demo:types");
+        assert!(build(&mut host, &second).is_err());
+        assert_eq!(host.unknown_host_call_count(), 2);
+        // Another id is not affected.
+        let other = create(&mut host, "demo:others");
+        build(&mut host, &other).unwrap();
+        // The game's registry, an id a Mixin added, and one `Registry.register` put there.
+        host.root_additions.push("demo:mixin".into());
+        host.registrations.push(RegistryEntry {
+            registry: ROOT.into(),
+            id: "demo:direct".into(),
+            value: registry,
+            declaration: None,
+        });
+        for id in [ITEM, "demo:mixin", "demo:direct"] {
+            let taken = create(&mut host, id);
+            assert!(build(&mut host, &taken).is_err(), "{id}");
+            assert!(!host.jar_registries.contains(id), "{id}");
+        }
+        assert_eq!(host.unknown_host_call_count(), 5);
+        assert_eq!(host.jar_registries.len(), 2);
+    }
+
+    /// A frozen root throws in `validateWrite`, before the duplicate check.
+    #[test]
+    fn a_builder_registers_only_while_the_root_is_open() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        host.enforce_registration_effects();
+        host.set_root_registry_open(false);
+        let builder = create(&mut host, "demo:types");
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "create writes no registry"
+        );
+        assert!(build(&mut host, &builder).is_err());
+        assert_eq!(host.unknown_host_call_count(), 1);
+        assert!(host.jar_registries.is_empty());
+        assert!(
+            !host.unproven_registration_effects(),
+            "nothing was registered"
+        );
+        // The refused build took no id.
+        host.set_root_registry_open(true);
+        build(&mut host, &builder).unwrap();
+        assert_eq!(host.unknown_host_call_count(), 1);
+    }
+
+    #[test]
+    fn a_builder_counts_operands_java_throws_for() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let key = "Lnet/minecraft/resources/ResourceKey;";
+        let defaulted = builder_call(
+            "createDefaulted",
+            &format!("({key}Lnet/minecraft/resources/Identifier;)L{BUILDER};"),
+        );
+        let demo = host_ids::registry_key_of("demo:types");
+        assert!(host.invoke(&defaulted, &[demo, Value::Ref(None)]).is_err());
+        let plain = builder_call("create", &format!("({key})L{BUILDER};"));
+        for arg in [
+            Value::Ref(None),
+            host_ids::resource_key_named(ITEM, "demo:apple"),
+        ] {
+            assert!(host.invoke(&plain, &[arg]).is_err());
+        }
+        assert_eq!(host.unknown_host_call_count(), 3);
+        let builder = create(&mut host, "demo:types");
+        let attribute = builder_call("attribute", &format!("(L{ATTRIBUTE};)L{BUILDER};"));
+        assert!(
+            host.invoke_instance(&attribute, &builder, &[Value::Ref(None)])
+                .is_err()
+        );
+        assert_eq!(host.unknown_host_call_count(), 4);
+    }
+
+    /// A build runs the root's listeners and every Mixin on the registration path. Neither is
+    /// run here, so the epoch is asked for, once and with no count.
+    #[test]
+    fn a_build_answers_for_root_listeners_and_mixins() {
+        use crate::runtime::game_mixin_hooks::GameMixinHooks;
+        let host = |mixins: &[&str]| {
+            let mut host = StdHost::new()
+                .with_real_fabric_selection()
+                .with_strict_unknown_host_calls();
+            host.enforce_registration_effects();
+            host.game_mixin_hooks =
+                GameMixinHooks::Known(mixins.iter().map(|class| (*class).to_owned()).collect());
+            host
+        };
+        fn built(host: &mut StdHost, id: &str) -> bool {
+            let builder = create(host, id);
+            assert!(
+                !host.unproven_registration_effects(),
+                "create registers nothing"
+            );
+            build(host, &builder).unwrap();
+            let unproven = host.unproven_registration_effects();
+            assert!(!host.unproven_registration_effects(), "asked once");
+            assert_eq!(host.unknown_host_call_count(), 0);
+            assert!(host.registrations().is_empty());
+            unproven
+        }
+        let mut plain = host(&[]);
+        assert!(!built(&mut plain, "demo:a"));
+        plain.expose_registry_hooks(&host_registry::root_registry());
+        assert!(built(&mut plain, "demo:b"), "a mod may listen on the root");
+        // wover-core injects at the head of `MappedRegistry.register`.
+        assert!(built(
+            &mut host(&["net/minecraft/core/MappedRegistry"]),
+            "demo:a"
+        ));
+        let mut unsettled = host(&[]);
+        unsettled.game_mixin_hooks = GameMixinHooks::Unknown;
+        assert!(built(&mut unsettled, "demo:a"));
+    }
 
     #[test]
     fn simple_registry_refusal_invalidates_absence_without_a_host_count() {

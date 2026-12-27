@@ -526,6 +526,14 @@ pub fn registration_key(registry: &Value, identifier: &Value) -> Option<Value> {
 /// Public ResourceKey.create overload that reads registryName.identifier.
 pub const RESOURCE_KEY_CREATE: &str = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;";
 
+/// Either `ResourceKey.create`: a call that puts a key in the game's table.
+pub fn resource_key_create(r: &MethodRef) -> bool {
+    r.owner == host_ids::RESOURCE_KEY
+        && r.name == "create"
+        && r.descriptor
+            .ends_with(")Lnet/minecraft/resources/ResourceKey;")
+}
+
 /// 26.3 ResourceKey.cast delegates to isFor, which invokes registry.identifier().
 /// TagKey instead compares the reference directly.
 pub fn resource_key_registry_test(r: &MethodRef) -> bool {
@@ -2119,7 +2127,7 @@ impl HostContext<'_, '_> {
         Some(proof)
     }
 
-    /// Bind the proof for `Vec3`, `Util` or `UUIDUtil` to the bytes this session has of each file it pins.
+    /// Bind a proof of `helper_mixins` to the bytes this session has of each file it pins.
     pub fn factory_helper_edit(
         &self,
         r: &MethodRef,
@@ -2137,7 +2145,39 @@ impl HostContext<'_, '_> {
             .all(|pin| same(self.runtime.mixin_class(pin.mixin), pin.sha256))
             && proof
                 .used()
+                // The session omits Fabric interfaces. Only a live proof checks them.
+                // verified_helper_edit hashes every used file through the launch loader.
+                .filter(|(name, _)| !(proof.before_freeze() && name.starts_with("net/fabricmc/")))
                 .all(|(name, sha256)| same(self.runtime.class(name), sha256))
+            && !proof.dependencies().any(|name| {
+                self.runtime.mixed_for_proof(name)
+                    || self.host().entity_owner_hooked(name)
+                    || !self.host().pack_mixin_configs(name).is_empty()
+            });
+        known.then_some(proof)
+    }
+
+    /// The same for the proof about `EntityType`. Each other companion still needs its own proof.
+    ///
+    /// The session does not index platform classes, so the bytes of Fabric's own interface are
+    /// not checked here. A gate has to read every file of `EntityTypeEdit::used` from the loader.
+    pub fn entity_type_edit(&self, r: &MethodRef) -> Option<entity_builder::EntityTypeEdit> {
+        let proof = self.host().entity_type_edit(r)?;
+        let same = |file: Option<&ClassFile>, sha256: &str| {
+            file.is_some_and(|file| {
+                crate::graph_mixins::digest(sha256) == Some(blocks::sha256::sha256(&file.raw))
+            })
+        };
+        let known = proof
+            .mixins()
+            .all(|(name, sha256)| same(self.runtime.mixin_class(name), sha256))
+            && proof
+                .used()
+                .filter(|(name, _)| !crate::is_platform_class(name))
+                .all(|(name, sha256)| same(self.runtime.class(name), sha256))
+            && proof
+                .plugins()
+                .all(|(name, sha256)| same(self.runtime.class(&name.replace('.', "/")), sha256))
             && !proof.dependencies().any(|name| {
                 self.runtime.mixed_for_proof(name)
                     || self.host().entity_owner_hooked(name)

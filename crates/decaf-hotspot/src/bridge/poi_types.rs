@@ -24,10 +24,26 @@
 //! state belongs to a mod's block, so vanilla's own entries, written before any mod ran, cannot
 //! hold it. The entries are not the map: `TYPE_BY_STATE` itself stays counted, and so do
 //! `forState` and `hasPoi` of a state with no entry. Once the game may have put states there that
-//! this module did not see ([`exposes`]), the entries answer nothing more and take no more writes.
+//! this module did not see ([`exposes`]), the entries answer nothing more, and
+//! `registerBlockStates`, which acts on the previous holder, is not answered.
+//!
+//! `TYPE_BY_STATE.put(state, holder)`, by a mod whose access widener opens the field
+//! (VillagersPlus), is the same write without that check, and is kept in the same entries
+//! (`decaf.rt.placeholder.PoiMapWrites`). It replaces the holder whatever the map held, so
+//! unseen states make only its answer unknown. Every other use of the map is refused and may have
+//! changed it.
+//!
+//! `PoiTypes.register` (Magnum Torch, through Puzzles Lib) and Fabric API's
+//! `PoiHelper.register(id, tickets, range, blocks...)` (Chef's Delight) are answered by running
+//! their own steps, each through its own route: the constructor above, `Registry.register`,
+//! `Registry.getOrThrow` and the writes of `registerBlockStates` ([`Registration`]). The entries so
+//! hold the registry's own holder. The operands are checked before the first step
+//! ([`State::poi_register`]). A step that counts all the same ends the answer: the whole call is
+//! then counted, and the map unseen, as for any call this module does not answer.
 //!
 //! This says nothing about a registry or a world. Sunrise gets no point of interest map, which
-//! every answered write counts under a key of its own. The vanilla types, `NONE`, and this
+//! every answered write counts under a key of its own, and so does every type registered by such
+//! a call. The vanilla types, `NONE`, and this
 //! record's `equals`, `hashCode` and `toString` stay with the host, which counts them.
 use super::*;
 use hotspot_api::blocks::{DEFINITION, STATE};
@@ -46,6 +62,13 @@ const KIND_POI_TYPE: u8 = 31;
 const POI_TYPES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
 const REGISTER: &str = "registerBlockStates";
 const REGISTER_DESC: &str = "(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";
+const TYPE_DESC: &str = "Lnet/minecraft/world/entity/ai/village/poi/PoiType;";
+const TYPE_REGISTER_DESC: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/util/Set;II)Lnet/minecraft/world/entity/ai/village/poi/PoiType;";
+const HELPER_REGISTER_DESC: &str = "(Lnet/minecraft/resources/Identifier;II[Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/world/entity/ai/village/poi/PoiType;";
+const BLOCK_DESC: &str = "Lnet/minecraft/world/level/block/Block;";
+const HOLDER_GETTER: &str = "net/minecraft/core/HolderGetter";
+const GET_OR_THROW: &str =
+    "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Holder$Reference;";
 const HOLDER: &str = "net/minecraft/core/Holder";
 const HOLDER_DESC: &str = "Lnet/minecraft/core/Holder;";
 /// Sets whose `toArray` and iteration run no mod code. The class must be exactly one of these,
@@ -77,15 +100,110 @@ enum Recorded {
     Duplicate(GlobalRef),
 }
 
+/// `Bridge.POI_PUT_REFUSED`, `POI_PUT_KNOWN` and `POI_PUT_UNKNOWN`.
+const PUT_REFUSED: jint = 0;
+const PUT_KNOWN: jint = 1;
+const PUT_UNKNOWN: jint = 2;
+
+/// The key of a class tweaker's counted read of `TYPE_BY_STATE`, as [`placeholder_key`] writes it.
+pub(super) const MAP_KEY: &str =
+    r#"["net/minecraft/world/entity/ai/village/poi/PoiTypes","TYPE_BY_STATE",":Ljava/util/Map;"]"#;
+/// Fabric API's helper, which passes a mod's states to `PoiTypes.register`.
+const POI_HELPER: &str = "net/fabricmc/fabric/api/object/builder/v1/world/poi/PoiHelper";
+
+/// What a kept `TYPE_BY_STATE.put` answers.
+enum Previous {
+    Known(Option<GlobalRef>),
+    /// The map may have held a holder this module never saw.
+    Unknown,
+}
+
 /// Whether entering `member` may leave states in the map that this module has no entry for: it
 /// hands out the map, or is one of the methods that write it. How the call ends does not matter,
 /// since a call Decaf refuses is one the game runs.
 pub(super) fn exposes(member: &MethodRef) -> bool {
-    member.owner == POI_TYPES
-        && matches!(
+    match member.owner.as_str() {
+        POI_TYPES => matches!(
             member.name.as_str(),
             "TYPE_BY_STATE" | REGISTER | "register" | "bootstrap"
-        )
+        ),
+        POI_HELPER => member.name == "register",
+        _ => false,
+    }
+}
+
+/// The two calls [`State::poi_register`] may answer. Their note at the route's entry waits for
+/// that (`State::enter_boxed_route`, `State::boxed_answer`).
+pub(super) fn registers(member: &MethodRef) -> bool {
+    member.name == "register"
+        && match member.owner.as_str() {
+            POI_TYPES => member.descriptor == TYPE_REGISTER_DESC,
+            POI_HELPER => member.descriptor == HELPER_REGISTER_DESC,
+            _ => false,
+        }
+}
+
+/// Every supervised thread may say so, not only the dispatch thread. Outside a session there is
+/// nothing to mark.
+fn expose(replaced: bool) {
+    let _ = access_context(|state| {
+        state.backend.poi_map_exposed = true;
+        state.backend.poi_map_replaced |= replaced;
+        Ok(())
+    });
+}
+
+/// `Bridge.exposePoiMap(replaced)`.
+pub(super) extern "system" fn expose_map<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    replaced: jboolean,
+) {
+    worker_boundary(&mut env, (), |_| expose(replaced != 0));
+}
+
+/// `Bridge.poiMapSession()`. Session ids start at one.
+pub(super) extern "system" fn map_session<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jlong {
+    worker_boundary(&mut env, 0, |_| {
+        access_context(|state| Ok(state.session_id as jlong)).unwrap_or(0)
+    })
+}
+
+/// `Bridge.recordPoiPut(session, state, holder, previous)`.
+pub(super) extern "system" fn record_put<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    session: jlong,
+    state: JObject<'l>,
+    holder: JObject<'l>,
+    previous: JObjectArray<'l>,
+) -> jint {
+    worker_boundary(&mut env, PUT_REFUSED, |env| {
+        let put = retrying(env, |s, env| {
+            s.record_poi_put(env, session as u64, &state, &holder)
+        });
+        match put {
+            Ok(None) => PUT_REFUSED,
+            Ok(Some(Previous::Unknown)) => PUT_UNKNOWN,
+            Ok(Some(Previous::Known(None))) => PUT_KNOWN,
+            Ok(Some(Previous::Known(Some(was)))) => {
+                // The write stands. A failure here leaves Java's own exception pending.
+                match env.set_object_array_element(&previous, 0, was.as_obj()) {
+                    Ok(()) => PUT_KNOWN,
+                    Err(fail) => {
+                        native_failure(env, fail.into(), |_| "recordPoiPut".into());
+                        PUT_REFUSED
+                    }
+                }
+            }
+            Err(fail) => {
+                // Refused before the write, where the game would have made it.
+                expose(false);
+                native_failure(env, fail, |_| format!("{POI_TYPES}#TYPE_BY_STATE.put"));
+                PUT_REFUSED
+            }
+        }
+    })
 }
 
 /// `Bridge.recordPoiStates(holder, states)`: the body of `PoiTypes.registerBlockStates`. False
@@ -121,10 +239,7 @@ fn register<'l>(
         Ok(Recorded::Duplicate(state)) => state,
         Err(fail) => {
             // Refused before any write, where the game would have gone on.
-            let _ = access(|state| {
-                state.backend.poi_map_exposed = true;
-                Ok(())
-            });
+            expose(false);
             return Err(fail);
         }
     };
@@ -168,6 +283,211 @@ pub(crate) enum Call<'l> {
     ForState { holder: JObject<'l> },
     /// `PoiTypes.hasPoi(state)` of an entry.
     HasPoi,
+    /// `PoiTypes.register`, or `PoiHelper.register` of blocks.
+    Register(Registration<'l>),
+}
+
+/// The operands that name the entry and its states, as the call gave them.
+enum Named<'l> {
+    /// `PoiTypes.register(registry, key, states, ..)`.
+    Key {
+        registry: JObject<'l>,
+        key: JObject<'l>,
+        states: JObject<'l>,
+    },
+    /// `PoiHelper.register(id, .., blocks)`: the verified definition of each block, in order.
+    Id {
+        id: JObject<'l>,
+        definitions: Vec<Value>,
+    },
+}
+
+/// One call of [`registers`] whose operands passed [`State::poi_register`]. Nothing is written yet.
+pub(crate) struct Registration<'l> {
+    member: MethodRef,
+    session: u64,
+    named: Named<'l>,
+    /// `maxTickets` and `validRange`.
+    numbers: [i32; 2],
+}
+
+impl<'l> Registration<'l> {
+    fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
+        let made = self.registered(env).inspect_err(|_| {
+            // The game may have gone on to write the states.
+            expose(false);
+        })?;
+        let Some((made, holder, states)) = made else {
+            return self.counted(env);
+        };
+        // The type is in the registry here, whatever the states do next.
+        retrying(env, |state, _| {
+            state.backend.host().note_poi_type_undelivered();
+            Ok(())
+        })
+        .inspect_err(|_| expose(false))?;
+        // A duplicate state throws from here, with the type registered and the states up to it
+        // written, as in the game.
+        if register(env, &holder, &states)? {
+            Ok(made)
+        } else {
+            self.counted(env)
+        }
+    }
+
+    /// The steps before the states: the type, its registry's own holder and the states. `None`
+    /// once one of them was counted: what it answered is not the game's.
+    #[allow(clippy::type_complexity)]
+    fn registered(
+        &self,
+        env: &mut JNIEnv<'l>,
+    ) -> Result<Option<(JObject<'l>, JObject<'l>, JObject<'l>)>, Fail> {
+        let before = item_values::counted_total(env)?;
+        let (registry, key, states) = match &self.named {
+            Named::Key {
+                registry,
+                key,
+                states,
+            } => (
+                env.new_local_ref(registry)?,
+                env.new_local_ref(key)?,
+                env.new_local_ref(states)?,
+            ),
+            Named::Id { id, definitions } => {
+                let states = block_set(env, definitions)?;
+                let registry = env
+                    .call_static_method(
+                        "net/minecraft/core/registries/BuiltInRegistries",
+                        "$decaf$get$POINT_OF_INTEREST_TYPE",
+                        "()Lnet/minecraft/core/Registry;",
+                        &[],
+                    )?
+                    .l()?;
+                let root = env
+                    .call_static_method(
+                        "net/minecraft/core/registries/Registries",
+                        "$decaf$get$POINT_OF_INTEREST_TYPE",
+                        "()Lnet/minecraft/resources/ResourceKey;",
+                        &[],
+                    )?
+                    .l()?;
+                let key = env
+                    .call_static_method(
+                        "net/minecraft/resources/ResourceKey",
+                        "create",
+                        hotspot_api::RESOURCE_KEY_CREATE,
+                        &[JValue::Object(&root), JValue::Object(id)],
+                    )?
+                    .l()?;
+                (registry, key, states)
+            }
+        };
+        if item_values::counted_total(env)? != before {
+            return Ok(None);
+        }
+        let made = env.new_object(
+            OWNER,
+            CTOR,
+            &[
+                JValue::Object(&states),
+                JValue::Int(self.numbers[0]),
+                JValue::Int(self.numbers[1]),
+            ],
+        )?;
+        if item_values::counted_total(env)? != before {
+            return Ok(None);
+        }
+        // The steps above ran with the state released. The entry belongs to the session whose
+        // table was checked.
+        retrying(env, |state, _| {
+            if state.session_id != self.session {
+                return Err(Fail::Refuse("stale point of interest registration".into()));
+            }
+            Ok(())
+        })?;
+        env.call_static_method(
+            "net/minecraft/core/Registry",
+            "register",
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;",
+            &[
+                JValue::Object(&registry),
+                JValue::Object(&key),
+                JValue::Object(&made),
+            ],
+        )?;
+        if item_values::counted_total(env)? != before {
+            return Ok(None);
+        }
+        let holder = env
+            .call_method(
+                &registry,
+                "getOrThrow",
+                GET_OR_THROW,
+                &[JValue::Object(&key)],
+            )?
+            .l()?;
+        if item_values::counted_total(env)? != before {
+            return Ok(None);
+        }
+        Ok(Some((made, holder, states)))
+    }
+
+    /// The answer of any counted call: its count, and a placeholder that refuses every use.
+    fn counted(&self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
+        expose(false);
+        retrying(env, |state, _| {
+            state
+                .backend
+                .session()
+                .enter()
+                .record_unknown_host_call(&self.member)
+                .map_err(native_fail)
+        })?;
+        retrying(env, |state, env| {
+            state.encode_value(env, placeholder_value(&self.member), TYPE_DESC)
+        })
+    }
+}
+
+/// The definition's own, complete list of states. Only it is read under the lock.
+fn listed_states<'l>(env: &mut JNIEnv<'l>, definition: &Value) -> Result<JObject<'l>, Fail> {
+    retrying(env, |state, env| {
+        let object = state.encode_value(env, definition.clone(), &format!("L{DEFINITION};"))?;
+        state.possible_states(env, definition, &object)
+    })
+}
+
+/// `PoiHelper`'s set: `ImmutableSet.builder()`, `addAll` of each block's states, `build()`.
+fn block_set<'l>(env: &mut JNIEnv<'l>, definitions: &[Value]) -> Result<JObject<'l>, Fail> {
+    let builder = env
+        .call_static_method(
+            "com/google/common/collect/ImmutableSet",
+            "builder",
+            "()Lcom/google/common/collect/ImmutableSet$Builder;",
+            &[],
+        )?
+        .l()?;
+    for definition in definitions {
+        let states = listed_states(env, definition)?;
+        let same = env
+            .call_method(
+                &builder,
+                "addAll",
+                "(Ljava/lang/Iterable;)Lcom/google/common/collect/ImmutableSet$Builder;",
+                &[JValue::Object(&states)],
+            )?
+            .l()?;
+        env.delete_local_ref(same)?;
+        env.delete_local_ref(states)?;
+    }
+    Ok(env
+        .call_method(
+            &builder,
+            "build",
+            "()Lcom/google/common/collect/ImmutableSet;",
+            &[],
+        )?
+        .l()?)
 }
 
 /// Refuse an answer built from a call that was counted while it ran.
@@ -244,13 +564,8 @@ impl<'l> Call<'l> {
                     .l()?)
             }
             Self::BlockStates { definition } => {
-                // The list is the definition's own, complete one. Only it is read under the
-                // lock: the copy below hashes, and may compare, each state.
-                let states = retrying(env, |state, env| {
-                    let object =
-                        state.encode_value(env, definition.clone(), &format!("L{DEFINITION};"))?;
-                    state.possible_states(env, &definition, &object)
-                })?;
+                // The copy below hashes, and may compare, each state.
+                let states = listed_states(env, &definition)?;
                 let copy = env
                     .call_static_method(
                         "com/google/common/collect/ImmutableSet",
@@ -262,6 +577,7 @@ impl<'l> Call<'l> {
                 uncounted(env, before)?;
                 Ok(copy)
             }
+            Self::Register(call) => call.run(env),
             Self::ForState { holder } => Ok(env
                 .call_static_method(
                     "java/util/Optional",
@@ -372,6 +688,76 @@ impl State {
         Ok(Some(snapshot))
     }
 
+    /// A counted call made at a mod's own site never enters a route, so its effect on the map is
+    /// noted here. A read of the field is not one: `PoiMapWrites` follows what the mod does with it.
+    pub(crate) fn note_counted_poi_write(&mut self, member: &MethodRef) {
+        if member.name != "TYPE_BY_STATE" {
+            self.backend.note_poi_map_exposed(member);
+        }
+    }
+
+    /// `holder` as an entry keeps it, when a write to the game's map can be kept at all. The game
+    /// only stores the holder, so any real one will do, but a counted call's placeholder is not the
+    /// object the game would store.
+    fn poi_map_holder(
+        &mut self,
+        env: &mut JNIEnv,
+        holder: &JObject,
+    ) -> Result<Option<GlobalRef>, Fail> {
+        if holder.is_null()
+            || self.backend.host_only
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self.is_instance_of(env, holder, HOLDER)?
+            || !self.backend.host().jvm_poi_writes_exact()
+        {
+            return Ok(None);
+        }
+        let value = self.decode_value(env, holder, HOLDER_DESC)?;
+        if placeholder_call(&value).is_some() {
+            return Ok(None);
+        }
+        Ok(Some(env.new_global_ref(holder)?))
+    }
+
+    /// `TYPE_BY_STATE.put(state, holder)` on the map `session` read. `None`: not modelled, and
+    /// nothing was written. Everything that can fail comes before the write.
+    fn record_poi_put(
+        &mut self,
+        env: &mut JNIEnv,
+        session: u64,
+        state: &JObject,
+        holder: &JObject,
+    ) -> Result<Option<Previous>, Fail> {
+        if self.session_id != session || self.backend.poi_map_replaced {
+            return Ok(None);
+        }
+        let Some(holder) = self.poi_map_holder(env, holder)? else {
+            return Ok(None);
+        };
+        if !self.verified_state(env, state)? {
+            return Ok(None);
+        }
+        let value = self.decode_value(env, state, STATE_DESC)?;
+        let Some(id) = self.handles.id(&value) else {
+            return Ok(None);
+        };
+        if let Some(entry) = self.item_values.poi_map.get(&id)
+            && !env.is_same_object(entry.state.as_obj(), state)?
+        {
+            return Ok(None);
+        }
+        let state = env.new_global_ref(state)?;
+        self.backend.host_calls += 1;
+        self.backend.host().note_poi_states_undelivered();
+        let was = self.item_values.poi_map.insert(id, Entry { state, holder });
+        Ok(Some(if self.backend.poi_map_exposed {
+            Previous::Unknown
+        } else {
+            Previous::Known(was.map(|entry| entry.holder))
+        }))
+    }
+
     /// The writes of `registerBlockStates(holder, states)`, all or none of them unless a state is
     /// a duplicate. Everything that can fail comes first, so a retry finds nothing half done.
     fn record_poi_states<'l>(
@@ -380,26 +766,15 @@ impl State {
         holder: &JObject<'l>,
         states: &JObject<'l>,
     ) -> Result<Recorded, Fail> {
-        if holder.is_null()
-            || self.backend.host_only
-            || self.backend.poi_map_exposed
-            || !self.facts.pinned_fabric_surface()
-            || !self.routes.uses_facts(&self.facts)
-            || !self.is_instance_of(env, holder, HOLDER)?
-            || !self.backend.host().jvm_poi_writes_exact()
-        {
+        if self.backend.poi_map_exposed {
             return Ok(Recorded::Unknown);
         }
-        // The body only stores the holder, so any real one will do, but a counted call's
-        // placeholder is not the object the game would store.
-        let value = self.decode_value(env, holder, HOLDER_DESC)?;
-        if placeholder_call(&value).is_some() {
+        let Some(holder) = self.poi_map_holder(env, holder)? else {
             return Ok(Recorded::Unknown);
-        }
+        };
         let Some((_, elements)) = self.verified_elements(env, states)? else {
             return Ok(Recorded::Unknown);
         };
-        let holder = env.new_global_ref(holder)?;
         let mut writes = Vec::new();
         let mut duplicate = None;
         for i in 0..env.get_array_length(&elements)? {
@@ -445,6 +820,116 @@ impl State {
         }
         self.item_values.poi_map.extend(writes);
         Ok(duplicate.map_or(Recorded::All, Recorded::Duplicate))
+    }
+
+    /// `PoiTypes.register`, or `PoiHelper.register` of blocks ([`registers`]), when every step of
+    /// it can be answered. `None` keeps the counted call. Nothing is written here.
+    ///
+    /// It is not answered once the map may hold unseen states, for its last step acts on the holder
+    /// it finds.
+    pub(super) fn poi_register<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        objects: Option<&JObjectArray>,
+        args: &[Value],
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        if route.kind != RouteKind::Static
+            || !registers(r)
+            || !self.entity_types_open()
+            || self.backend.host_only
+            || self.backend.poi_map_exposed
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self.poi_type_surface(env)?
+        {
+            return Ok(None);
+        }
+        let Some(objects) = objects.filter(|a| !a.is_null()) else {
+            return Ok(None);
+        };
+        if env.get_array_length(objects)? as usize != args.len() {
+            return Ok(None);
+        }
+        // The later steps refuse or count under these too, but only once an earlier one has run.
+        let host = self.backend.host();
+        if !host.jvm_poi_writes_exact()
+            || !host.game_method_exact(OWNER, "<init>", CTOR)
+            || !FIELDS
+                .iter()
+                .all(|&(field, ty)| host.game_final_field_kept(OWNER, field, ty))
+            || !host.game_method_exact(HOLDER_GETTER, "getOrThrow", GET_OR_THROW)
+        {
+            return Ok(None);
+        }
+        let (named, numbers) = match args {
+            [registry, key, _, Value::Int(tickets), Value::Int(range)] => {
+                if !self
+                    .backend
+                    .host()
+                    .jvm_poi_registration(Some(registry), key)
+                {
+                    return Ok(None);
+                }
+                let states = env.get_object_array_element(objects, 2)?;
+                if self.verified_elements(env, &states)?.is_none() {
+                    return Ok(None);
+                }
+                let named = Named::Key {
+                    registry: env.get_object_array_element(objects, 0)?,
+                    key: env.get_object_array_element(objects, 1)?,
+                    states,
+                };
+                (named, [*tickets, *range])
+            }
+            [id, Value::Int(tickets), Value::Int(range), _] => {
+                let host = self.backend.host();
+                if !host.game_method_exact(POI_HELPER, "register", HELPER_REGISTER_DESC)
+                    || !host.jvm_poi_registration(None, id)
+                {
+                    return Ok(None);
+                }
+                let blocks: JObjectArray = env.get_object_array_element(objects, 3)?.into();
+                if blocks.is_null() {
+                    return Ok(None);
+                }
+                // What the helper adds for a block is the list `getBlockStates` copies.
+                let listed = MethodRef {
+                    owner: POI_TYPES.into(),
+                    name: "getBlockStates".into(),
+                    descriptor: format!("({BLOCK_DESC}){SET_DESC}"),
+                };
+                let mut definitions = Vec::new();
+                for i in 0..env.get_array_length(&blocks)? {
+                    let block = env.get_object_array_element(&blocks, i)?;
+                    if block.is_null() {
+                        return Ok(None);
+                    }
+                    let value = self.decode_value(env, &block, BLOCK_DESC)?;
+                    env.delete_local_ref(block)?;
+                    let Some(definition) =
+                        self.backend.host().jvm_poi_block_states(&listed, &[value])
+                    else {
+                        return Ok(None);
+                    };
+                    definitions.push(definition);
+                }
+                let named = Named::Id {
+                    id: env.get_object_array_element(objects, 0)?,
+                    definitions,
+                };
+                (named, [*tickets, *range])
+            }
+            _ => return Ok(None),
+        };
+        self.backend.host_calls += 1;
+        Ok(Some(Produced::PoiType(Call::Register(Registration {
+            member: r.clone(),
+            session: self.session_id,
+            named,
+            numbers,
+        }))))
     }
 
     /// `PoiTypes.forState(state)` and `hasPoi(state)` of a state with an entry. `None` keeps the

@@ -32,6 +32,7 @@
 
 use super::*;
 use horizon_native_java::MethodRef;
+use horizon_native_java::entity_builder::VotePair;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -143,12 +144,20 @@ const AUDITED_HELPER_PLUGINS: &[(&str, &str)] = &[
         "8f87c3a05dbe39d051b81cc1ee69079b008c4847e486471e787b9c3366a3c280",
     ),
     (
+        "com.ishland.c2me.base.common.ModuleMixinPlugin",
+        "d4c8f31d4fba90a52962fb0e570e0eb585eebd4cc6ad1da5d2913943d687b585",
+    ),
+    (
         "com.ishland.c2me.base.TheMixinPlugin",
         "7df100d2d4f9bbe41020679fcd75a3c4bf10fb8a4ed0f4f3690c48e752117c5d",
     ),
     (
         "com.seibel.distanthorizons.fabric.mixins.FabricMixinPlugin",
         "656524064a603c7d7208e2727852c65b287b032104362892b12ee7641325d280",
+    ),
+    (
+        "com.supermartijn642.core.mixin.CoreLibMixinPlugin",
+        "e5679f5975702d94b2046d5d6915f554e2c9b771ed18e12fa512b2646fe6c9c6",
     ),
     (
         "net.caffeinemc.mods.lithium.common.LithiumMixinPlugin",
@@ -304,6 +313,27 @@ const AUDITED_CANCELLERS: &[(&str, &str)] = &[(
     "145c9a26e03c91d269cb292ea2a1630bd6ca749b4a9f1f1ca604d875af458947",
 )];
 
+/// Mixin error handlers accepted beside a [`VotePair`], each with the classes that decide its answer.
+/// A handler can turn a failure of one Mixin into a warning, and the other still applies. Debugify's
+/// answers with the action it was given, except for a Mixin with its own `@BugFix` annotation.
+const AUDITED_ERROR_HANDLERS: &[(&str, &[(&str, &str)])] = &[(
+    "dev.isxander.debugify.error.DebugifyErrorHandler",
+    &[
+        (
+            "dev.isxander.debugify.error.DebugifyErrorHandler",
+            "20abe10b4b35c996a703c6d6e6d548f079be3449dd7351b46cfe71be74e3f2b1",
+        ),
+        (
+            "dev.isxander.debugify.mixinplugin.BugFixDataCache",
+            "6bde2932d332bd44bd1c8135de03acd1301b3845f87f6a7cc1c36574020df269",
+        ),
+        (
+            "dev.isxander.debugify.mixinplugin.BugFixDataCache$ResolvedBugFixData",
+            "9060dae0218abf28b6534de78ee101bc74731317ec2718aed657f373360b2e58",
+        ),
+    ],
+)];
+
 /// Standard JDK collection classes safe to iterate without executing arbitrary mod code.
 const SAFE_JDK_COLLECTIONS: &[&str] = &[
     "java.util.HashSet",
@@ -346,6 +376,11 @@ pub(super) fn owner_known(env: &mut JNIEnv, owner: &str) -> bool {
 /// class tweak adds an interface or a constant to it.
 fn owner_bounded(env: &mut JNIEnv, owner: &str) -> bool {
     entrypoints_say(env, "entityOwnerBounded", owner)
+}
+
+/// As [`owner_bounded`] when class tweaks add exactly `interface` to `owner`, and nothing else.
+fn owner_injected(env: &mut JNIEnv, owner: &str, interface: &str) -> bool {
+    entrypoints_say(env, "entityOwnerInjected", &format!("{owner}#{interface}"))
 }
 
 /// Ask one of `Entrypoints`' yes or no questions about a class. An exception answers no.
@@ -392,6 +427,43 @@ fn loader_file_sha256(env: &mut JNIEnv, session: u64, resource: String) -> Optio
     }
     cache.insert((session, resource), digest.clone());
     digest
+}
+
+/// Whether no jar of the launch has `resource`. A failed search answers no.
+fn loader_file_absent(env: &mut JNIEnv, session: u64, resource: &str) -> bool {
+    // A jar path cannot start with a slash, so this is no other entry's key.
+    let key = (session, format!("/absent/{resource}"));
+    {
+        let cache = digest_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(&key) {
+            return hit.is_some();
+        }
+    }
+    let mut search = || -> jni::errors::Result<bool> {
+        let loader = env
+            .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")?
+            .l()?;
+        if loader.is_null() {
+            return Ok(false);
+        }
+        let name = env.new_string(resource)?;
+        let url = env
+            .call_method(
+                &loader,
+                "findResource",
+                "(Ljava/lang/String;)Ljava/net/URL;",
+                &[JValue::Object(&name)],
+            )?
+            .l()?;
+        Ok(url.is_null())
+    };
+    let absent = search().unwrap_or_else(|_| {
+        clear_pending_exception(env);
+        false
+    });
+    let mut cache = digest_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(key, absent.then(String::new));
+    absent
 }
 
 fn read_loader_resource_sha256(env: &mut JNIEnv, resource: &str) -> Option<String> {
@@ -934,9 +1006,11 @@ enum Votes<'a> {
     Settled,
     /// The effects are safe with and without each allowed Mixin, so only the list has to be
     /// complete. A Mixin in `refmaps` belongs to configs that map names with exactly that file,
-    /// `(mixin, (file, SHA-256))`.
+    /// `(mixin, (file, SHA-256))`. Class tweaks may add the interface `injected` to the target,
+    /// if it is that file.
     Open {
         refmaps: &'a [(String, (&'a str, &'a str))],
+        injected: Option<(&'a str, &'a str)>,
     },
 }
 
@@ -977,12 +1051,17 @@ fn verify_audited_target_mixins(
             (names.collect(), owner_known(env, target_internal))
         }
         // The caller's proof has one entry for every Mixin the host knows of.
-        Votes::Open { .. } => (
+        Votes::Open { injected, .. } => (
             allowed_mixins
                 .iter()
                 .map(|(mixin, _)| (*mixin).to_owned())
                 .collect(),
-            owner_bounded(env, target_internal),
+            owner_bounded(env, target_internal)
+                || injected.is_some_and(|(interface, sha256)| {
+                    owner_injected(env, target_internal, interface)
+                        && loader_file_sha256(env, session, format!("{interface}.class")).as_deref()
+                            == Some(sha256)
+                }),
         ),
     };
     if expected.is_empty() || !known || !selection_complete(env) {
@@ -1254,7 +1333,7 @@ fn verify_audited_target_mixins(
                     return false;
                 };
                 let refmap = match votes {
-                    Votes::Open { refmaps } => refmaps
+                    Votes::Open { refmaps, .. } => refmaps
                         .iter()
                         .find(|(mixin, _)| *mixin == mixin_dotted)
                         .map(|&(_, refmap)| refmap),
@@ -1415,6 +1494,39 @@ fn config_uses_refmap(env: &mut JNIEnv, weaver: &JObject, config: &JObject, file
     })
 }
 
+/// The host checked the votes on the builder and the required cast. The loader must see
+/// the same possible product Mixins, plugins and interface bytes, without a refmap.
+pub(super) fn verified_entity_type_edit(
+    env: &mut JNIEnv,
+    session: u64,
+    host: &horizon_native_java::StdHost,
+    edit: &horizon_native_java::entity_builder::EntityTypeEdit,
+) -> bool {
+    let names: Vec<_> = edit
+        .mixins()
+        .map(|(name, digest)| (name.replace('/', "."), digest))
+        .collect();
+    let mixins: Vec<_> = names
+        .iter()
+        .map(|(name, digest)| (name.as_str(), *digest))
+        .collect();
+    let plugins: Vec<_> = edit.plugins().collect();
+    let dependencies: Vec<_> = edit.dependencies().collect();
+    let audit = Audit {
+        target: "net/minecraft/world/entity/EntityType",
+        mixins: &mixins,
+        plugins: &plugins,
+        dependencies: &dependencies,
+        votes: Votes::Open {
+            refmaps: &[],
+            injected: None,
+        },
+    };
+    edit.used().all(|(class, digest)| {
+        loader_file_sha256(env, session, format!("{class}.class")).as_deref() == Some(digest)
+    }) && verify_audited_target_mixins(host, env, session, &audit)
+}
+
 /// Check a proof of `helper_mixins` against the live launch: the mod classes and fields it
 /// relies on, then each class it covers.
 pub(super) fn verified_helper_edit(
@@ -1446,10 +1558,146 @@ pub(super) fn verified_helper_edit(
                 mixins: &allowed,
                 plugins: AUDITED_HELPER_PLUGINS,
                 dependencies: &dependencies,
-                votes: Votes::Open { refmaps: &refmaps },
+                votes: Votes::Open {
+                    refmaps: &refmaps,
+                    injected: edit.injected().filter(|_| target == edit.owner()),
+                },
             };
             verify_audited_target_mixins(host, env, session, &audit)
         })
+}
+
+/// Classes by binary name, each with the hash of the file found for it.
+type Hashed = Vec<(String, Option<String>)>;
+
+/// What the live launch says about a [`VotePair`].
+struct VoteAudit {
+    config_sha256: Option<String>,
+    /// No jar has one of [`VotePair::packages`].
+    packages_bare: bool,
+    /// Mixin read both Mixins from that config alone, and the plugin refuses neither by name.
+    one_config: bool,
+    /// Every registered error handler, with the hashes found for the classes audited with it.
+    handlers: Vec<(String, Hashed)>,
+}
+
+/// Whether one vote covers both Mixins of `pair`. [`verified_helper_edit`] has checked the plugin,
+/// the classes it asks and the Mixin extensions. `untouched` tells whether nothing edits a class.
+fn vote_shared(
+    pair: &VotePair,
+    audit: &VoteAudit,
+    mut untouched: impl FnMut(&str) -> bool,
+) -> bool {
+    audit.one_config
+        && audit.packages_bare
+        && audit.config_sha256.as_deref() == Some(pair.config.1)
+        && audit.handlers.iter().all(|(handler, found)| {
+            AUDITED_ERROR_HANDLERS
+                .iter()
+                .find(|&&(name, _)| name == handler.as_str())
+                .is_some_and(|&(_, pins)| {
+                    pins.iter().all(|&(class, sha256)| {
+                        found.iter().any(|(name, actual)| {
+                            name == class && actual.as_deref() == Some(sha256)
+                        }) && untouched(class)
+                    })
+                })
+        })
+}
+
+/// Check against the live launch that the plugin answers alike for both Mixins of `pair`. Call it
+/// after [`verified_helper_edit`] accepted the proof that has the pair.
+pub(super) fn verified_shared_vote(
+    env: &mut JNIEnv,
+    session: u64,
+    host: &horizon_native_java::StdHost,
+    pair: &VotePair,
+) -> bool {
+    let Some(handlers) = live_error_handlers(env, session) else {
+        return false;
+    };
+    let audit = VoteAudit {
+        config_sha256: loader_file_sha256(env, session, pair.config.0.to_owned()),
+        packages_bare: pair
+            .packages
+            .iter()
+            .all(|file| loader_file_absent(env, session, file)),
+        one_config: one_config_votes(env, pair),
+        handlers,
+    };
+    vote_shared(pair, &audit, |class| {
+        let owner = class.replace('.', "/");
+        !host.entity_owner_hooked(&owner) && owner_known(env, &owner)
+    })
+}
+
+/// Mixin's error handlers, or `None` when they cannot be read.
+fn live_error_handlers(env: &mut JNIEnv, session: u64) -> Option<Vec<(String, Hashed)>> {
+    let set = env
+        .call_static_method(
+            "org/spongepowered/asm/mixin/Mixins",
+            "getErrorHandlerClasses",
+            "()Ljava/util/Set;",
+            &[],
+        )
+        .and_then(|v| v.l())
+        .map_err(|_| clear_pending_exception(env))
+        .ok()?;
+    let mut out = Vec::new();
+    for name in jni_collection_to_vec(env, &set)? {
+        let handler = jni_string(env, &name)?;
+        let pins = AUDITED_ERROR_HANDLERS
+            .iter()
+            .find(|&&(name, _)| name == handler)
+            .map_or(&[] as &[(&str, &str)], |&(_, pins)| pins);
+        let found = pins
+            .iter()
+            .map(|&(class, _)| {
+                (
+                    class.to_owned(),
+                    loader_resource_sha256(env, session, class),
+                )
+            })
+            .collect();
+        out.push((handler, found));
+    }
+    Some(out)
+}
+
+/// `MixinWeaver.entityVoteShared`: how Mixin read the config, and what the plugin refuses by name.
+fn one_config_votes(env: &mut JNIEnv, pair: &VotePair) -> bool {
+    let mut check = || -> jni::errors::Result<bool> {
+        let loader = env
+            .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")?
+            .l()?;
+        if loader.is_null() || !env.is_instance_of(&loader, "decaf/rt/fabric/FabricClassLoader")? {
+            return Ok(false);
+        }
+        let weaver = env
+            .get_field(&loader, "weaving", "Ldecaf/rt/mixin/Weaving;")?
+            .l()?;
+        if weaver.is_null() || !env.is_instance_of(&weaver, "decaf/rt/mixin/impl/MixinWeaver")? {
+            return Ok(false);
+        }
+        let config = env.new_string(pair.config.0)?;
+        let first = env.new_string(pair.mixins[0].replace('/', "."))?;
+        let second = env.new_string(pair.mixins[1].replace('/', "."))?;
+        env.call_method(
+            &weaver,
+            "entityVoteShared",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
+            &[
+                JValue::Object(&config),
+                JValue::Object(&first),
+                JValue::Object(&second),
+            ],
+        )?
+        .z()
+    };
+    check().unwrap_or_else(|_| {
+        clear_pending_exception(env);
+        false
+    })
 }
 
 /// Verify every effective Mixin against the same live snapshot as the builder.
@@ -2888,6 +3136,7 @@ pub(super) mod tests {
             .chain(AUDITED_BLOCK_ENTITY_PLUGINS.iter())
             .chain(AUDITED_CATEGORY_PLUGINS.iter())
             .chain(AUDITED_CANCELLERS.iter())
+            .chain(AUDITED_ERROR_HANDLERS.iter().flat_map(|(_, pins)| *pins))
         {
             assert!(cls.contains('.'), "expected dotted class: {cls}");
             assert_eq!(sha.len(), 64, "bad sha256 length for {cls}");
@@ -2917,6 +3166,57 @@ pub(super) mod tests {
                     "non-hex sha256 for {cls}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn one_vote_covers_a_pair_only_when_every_live_fact_agrees() {
+        use horizon_native_java::entity_builder::KEY_PAIR;
+        // The plugin that votes is pinned with the others.
+        assert!(
+            AUDITED_HELPER_PLUGINS
+                .iter()
+                .any(|&(name, _)| name == "org.embeddedt.modernfix.core.ModernFixMixinPlugin")
+        );
+        let (debugify, pins) = AUDITED_ERROR_HANDLERS[0];
+        let valid = || VoteAudit {
+            config_sha256: Some(KEY_PAIR.config.1.into()),
+            packages_bare: true,
+            one_config: true,
+            handlers: vec![(
+                debugify.into(),
+                pins.iter()
+                    .map(|&(class, sha256)| (class.into(), Some(sha256.into())))
+                    .collect(),
+            )],
+        };
+        let shared = |audit: &VoteAudit| vote_shared(&KEY_PAIR, audit, |_| true);
+        assert!(shared(&valid()));
+        assert!(shared(&VoteAudit {
+            handlers: Vec::new(),
+            ..valid()
+        }));
+        // An edited class of the handler. Each one counts.
+        for &(edited, _) in pins {
+            assert!(!vote_shared(&KEY_PAIR, &valid(), |class| class != edited));
+        }
+        for mutate in [
+            (|audit: &mut VoteAudit| audit.config_sha256 = None) as fn(&mut VoteAudit),
+            |audit| audit.config_sha256 = Some("0".repeat(64)),
+            |audit| audit.packages_bare = false,
+            |audit| audit.one_config = false,
+            |audit| audit.handlers[0].1[0].1 = None,
+            |audit| audit.handlers[0].1[1].1 = Some("0".repeat(64)),
+            |audit| {
+                audit.handlers[0].1.pop();
+            },
+            // An unknown handler beside the audited one, and one with that one's files.
+            |audit| audit.handlers.push(("evil.Handler".into(), Vec::new())),
+            |audit| audit.handlers[0].0 = "evil.Handler".into(),
+        ] {
+            let mut audit = valid();
+            mutate(&mut audit);
+            assert!(!shared(&audit));
         }
     }
 

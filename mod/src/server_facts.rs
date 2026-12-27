@@ -709,10 +709,16 @@ pub(crate) fn interaction_ranges(
     )
 }
 
-/// The entity `entity` as an attack on it starts, when it is a `minecraft:item_frame` (a glow item
-/// frame is another class). A fact the host does not give stays unsettled, and the façade refuses
-/// its read (counted). Best-effort, as in [`player_abilities`]. The game's own save of an entity
-/// gives it a UUID if it has none yet.
+/// Whether an entity of the type `kind` is an `ItemFrame`: the two vanilla types whose attack
+/// `runtime/facade_frame.rs` models.
+fn is_item_frame(kind: &str) -> bool {
+    matches!(kind, "minecraft:item_frame" | "minecraft:glow_item_frame")
+}
+
+/// The entity `entity` as an attack on it starts, when it is an item frame. Sunrise keeps both
+/// types in one list with the same fields, so every read is the same for a glow one. A fact the
+/// host does not give stays unsettled, and the façade refuses its read (counted). Best-effort, as
+/// in [`player_abilities`]. The game's own save of an entity gives it a UUID if it has none yet.
 pub(crate) fn attacked_frame(
     host: &mut dyn ServerHost,
     entity: i32,
@@ -724,7 +730,7 @@ pub(crate) fn attacked_frame(
     static INVISIBLE: AtomicBool = AtomicBool::new(false);
     static PERMANENT: AtomicBool = AtomicBool::new(false);
     static TIME: AtomicBool = AtomicBool::new(false);
-    if kind != "minecraft:item_frame" {
+    if !is_item_frame(kind) {
         return None;
     }
     let id = crate::sound::sound_entity_id(entity)?;
@@ -808,6 +814,16 @@ fn range_fact(value: Option<f64>, base: Option<f64>) -> Option<FacadeRange> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// A mod's own frame, or another hanging entity, has no facts to read.
+    #[test]
+    fn only_the_two_vanilla_frames_are_item_frames() {
+        assert!(is_item_frame("minecraft:item_frame"));
+        assert!(is_item_frame("minecraft:glow_item_frame"));
+        for other in ["minecraft:painting", "demo:glow_item_frame", ""] {
+            assert!(!is_item_frame(other), "{other}");
+        }
+    }
 
     #[test]
     fn a_range_needs_both_of_the_hosts_numbers() {

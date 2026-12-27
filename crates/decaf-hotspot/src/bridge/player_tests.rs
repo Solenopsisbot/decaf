@@ -495,6 +495,9 @@ fn an_attacked_item_frame_is_an_item_frame_that_holds_its_stack() {
         const ENTITY_TYPE: &str = "Lnet/minecraft/world/entity/Entity;";
         const STACK_TYPE: &str = "Lnet/minecraft/world/item/ItemStack;";
         const FRAME_CLASS: &str = "net.minecraft.world.entity.decoration.ItemFrame";
+        const GLOW_CLASS: &str = "net.minecraft.world.entity.decoration.GlowItemFrame";
+        const FRAME: &str = "minecraft:item_frame";
+        const GLOW: &str = "minecraft:glow_item_frame";
         let session = install(State::try_new(StdHost::with_counted_history(), facts())?);
         let attack = |id: i32, kind: &str, item: Option<&str>| {
             let facade = EventFacade {
@@ -528,10 +531,22 @@ fn an_attacked_item_frame_is_an_item_frame_that_holds_its_stack() {
             ))
         };
 
-        for (id, item) in [(9, Some("minecraft:map")), (10, None)] {
-            attack(id, "minecraft:item_frame", item);
+        for (id, kind, class, item) in [
+            (9, FRAME, FRAME_CLASS, Some("minecraft:map")),
+            (10, FRAME, FRAME_CLASS, None),
+            (13, GLOW, GLOW_CLASS, Some("minecraft:map")),
+            (14, GLOW, GLOW_CLASS, None),
+        ] {
+            attack(id, kind, item);
             let frame = cross(env, &entity(id), ENTITY_TYPE);
-            assert_eq!((frame.class.as_str(), frame.counted), (FRAME_CLASS, 0));
+            assert_eq!((frame.class.as_str(), frame.counted), (class, 0));
+            for (tested, expected) in [
+                (super::ITEM_FRAME, true),
+                (super::GLOW_ITEM_FRAME, kind == GLOW),
+            ] {
+                let is = env.is_instance_of(frame.object.as_obj(), tested).unwrap();
+                assert_eq!(is, expected, "{kind} instanceof {tested}");
+            }
             assert!(!session_pinned(&entity(id)));
             let before = with(|s| s.backend.host().unknown_host_call_count());
             let get = |env: &mut JNIEnv| {
@@ -568,11 +583,11 @@ fn an_attacked_item_frame_is_an_item_frame_that_holds_its_stack() {
                 assert_eq!(read, on);
             }
             let counted = with(|s| s.backend.host().unknown_host_call_count()) - before;
-            assert_eq!(counted, 0, "{item:?}");
+            assert_eq!(counted, 0, "{kind} {item:?}");
             if item.is_some() {
                 // Retain the first stack. Another read on a later attack might be the same
                 // stack or a new one. Do not tell Java they are different by manufacturing one.
-                attack(id, "minecraft:item_frame", item);
+                attack(id, kind, item);
                 let read = env.call_method(
                     frame.object.as_obj(),
                     "getItem",
@@ -589,10 +604,14 @@ fn an_attacked_item_frame_is_an_item_frame_that_holds_its_stack() {
             }
         }
 
-        // A glow item frame is another class: no exact object, so no answer about its class.
-        attack(11, "minecraft:glow_item_frame", None);
-        let glow = cross(env, &entity(11), ENTITY_TYPE);
-        assert!(!glow.class.starts_with("net.minecraft."), "{}", glow.class);
+        // A painting is no item frame: no exact object, so no answer about its class.
+        attack(11, "minecraft:painting", None);
+        let painting = cross(env, &entity(11), ENTITY_TYPE);
+        assert!(
+            !painting.class.starts_with("net.minecraft."),
+            "{}",
+            painting.class
+        );
         // Nor is an entity no firing names a frame, or a stack no frame handed out.
         with(|s| s.backend.host().set_game_event_firing(None));
         let unnamed = cross(env, &entity(12), ENTITY_TYPE);
@@ -606,7 +625,7 @@ fn an_attacked_item_frame_is_an_item_frame_that_holds_its_stack() {
             "game/stack/frame/9/1/1",
         ));
         assert!(try_cross(env, &loose, STACK_TYPE).is_err());
-        drop((glow, unnamed));
+        drop((painting, unnamed));
         drop(session);
         Ok(())
     });

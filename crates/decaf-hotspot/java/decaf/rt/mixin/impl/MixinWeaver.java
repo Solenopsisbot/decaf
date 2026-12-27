@@ -1195,6 +1195,40 @@ public final class MixinWeaver implements Weaving {
                 && java.util.Objects.equals(actual, declared == null || declared.isEmpty() ? null : declared);
     }
 
+    // Two ModernFix Mixins that a proof takes as one vote. The bridge pins the config, the plugin and the
+    // classes that decide. Left are how Mixin read that config and what the plugin's own list has now.
+    // A false isRequired also covers -Dmixin.ignoreRequired=true. An exception refuses.
+    private synchronized boolean entityVoteShared(String config, String first, String second)
+            throws ReflectiveOperationException {
+        if (!started || failure != null || selectedLate) return false;
+        IMixinConfig voted = null;
+        for (Object selected : selectedConfigs()) {
+            var candidate = (IMixinConfig) selected;
+            if (!config.equals(Configs.normalizePath(candidate.getName()))) continue;
+            if (voted != null) return false;
+            voted = candidate;
+        }
+        if (voted == null || !entityConfigKnown(voted) || !voted.isRequired() || voted.getPlugin() == null) {
+            return false;
+        }
+        // Two configs name this plugin. The first instance has the options, and both ask it.
+        Class<?> plugin = voted.getPlugin().getClass();
+        Object voting = plugin.getField("instance").get(null);
+        if (voting == null || voting.getClass() != plugin) return false;
+        Object options = plugin.getField("config").get(voting);
+        if (options == null || !(configField(options, "mixinsMissingMods") instanceof Map<?, ?> refused)) return false;
+        // Mixin ends the package with a dot. The plugin's list has the rest of the name.
+        String root = voted.getMixinPackage();
+        for (String mixin : List.of(first, second)) {
+            if (!configs.declaring(mixin).equals(Set.of(config)) || invalidMixins.contains(mixin)
+                    || earlyTargets.containsKey(mixin) || !root.endsWith(".") || !mixin.startsWith(root)
+                    || refused.containsKey(mixin.substring(root.length()))) return false;
+        }
+        // What the plugin answered here may rest on a counted call, but it answered alike.
+        List<String> kept = Decisions.decided(first);
+        return kept != null && kept.equals(Decisions.decided(second));
+    }
+
     // sponge-mixin 0.17.5, EnumExtension.validate: an enum Mixin of a config below 0.17.1 throws.
     @Override
     public synchronized boolean appliesEnumExtension(String mixin) {

@@ -864,6 +864,10 @@ public final class Entrypoints {
         return Driver.loader instanceof FabricClassLoader fabric && fabric.entityOwnerBounded(owner);
     }
 
+    private static boolean entityOwnerInjected(String edit) {
+        return Driver.loader instanceof FabricClassLoader fabric && fabric.entityOwnerInjected(edit);
+    }
+
     private static boolean entityFieldOpened(String field) {
         return Driver.loader instanceof FabricClassLoader fabric && fabric.fieldOpened(field);
     }

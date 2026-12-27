@@ -32,8 +32,17 @@
 //! A Mixin belongs to every config whose `package` it is in; one in none (which no reading of the
 //! jars explains) counts as edited. What this does not see is a change made outside the two hooks:
 //! an `IExtension` or a replaced transformer a plugin installs by reflection in `onLoad`.
+//!
+//! # One edit that was read
+//!
+//! Crawl 0.15.0's `Plugin.preApply` adds the constant `CRAWLING` to `Pose` (javap): a field, its
+//! construction ahead of the others in `<clinit>`, and a place at the end of `$values`. It leaves
+//! every other constant's construction and store alone. Its `PoseMixin` stays opaque on `Pose`,
+//! and [`SelectedMixin::appends_pose`] records the edit for the one rule that needs no more than
+//! that (`facade_break_mode.rs`). The plugin is known by its SHA-256, never by its name.
 use crate::array_alias::{PackScan, Site, flow};
 use crate::game_mixin_gate::{SelectedMixin, Selection};
+use crate::hotspot_api::blocks::sha256::sha256;
 use crate::reference_identity::{instruction_length, successors};
 use crate::{ClassFile, Cp, Method, MethodRef, MixinConfig};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,12 +88,21 @@ const READERS: &[(&str, &str, &str)] = &[(
     "(Lorg/objectweb/asm/tree/ClassNode;Ljava/lang/Class;)Lorg/objectweb/asm/tree/AnnotationNode;",
 )];
 
+/// Crawl's enum edit (module docs): the target, the empty Mixin it is made under, and the plugin.
+pub(crate) const POSE: &str = "net/minecraft/world/entity/Pose";
+pub(crate) const CRAWL_POSE: &str = "ru/fewizz/crawl/mixin/PoseMixin";
+const CRAWL_PLUGIN: [u8; 32] = [
+    0x5b, 0x0d, 0x49, 0xc9, 0x7c, 0x67, 0xf7, 0xe8, 0x32, 0xb1, 0xb5, 0x67, 0x6f, 0x4b, 0xc0, 0xd2,
+    0x3a, 0x8f, 0xfa, 0x71, 0xd8, 0x4d, 0xaf, 0x79, 0x9a, 0x97, 0x12, 0x5d, 0x4a, 0x9b, 0x98, 0xd8,
+];
+
 /// The deepest call chain a hook is followed through.
 const MAX_DEPTH: usize = 16;
 
 /// Feed every policy constant of this module into the persistent selection cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"plugin_edits-v2");
+    sink(b"plugin_edits-v3");
+    sink(&CRAWL_PLUGIN);
     sink(&(MAX_DEPTH as u64).to_be_bytes());
     for field in READ_ONLY {
         sink(field.as_bytes());
@@ -174,6 +192,17 @@ impl Selection {
         lookup: &Lookup<'a>,
         scan: &PackScan,
     ) -> Vec<PluginEdit> {
+        self.judge_plugins_beside(configs, lookup, scan, &CRAWL_PLUGIN)
+    }
+
+    /// [`Self::judge_plugins`] with the digest of the plugin whose `Pose` edit was read.
+    fn judge_plugins_beside<'a>(
+        &mut self,
+        configs: &PluginConfigs,
+        lookup: &Lookup<'a>,
+        scan: &PackScan,
+        pose_plugin: &[u8; 32],
+    ) -> Vec<PluginEdit> {
         // A plugin whose hooks leave every target alone needs no second look at the names.
         let mut idle: BTreeMap<&str, bool> = BTreeMap::new();
         let mut found = Vec::new();
@@ -199,13 +228,23 @@ impl Selection {
                 Some(plugin) => format!("config plugin {plugin} may change {target}: {why}"),
                 None => format!("{mixin}: {why}"),
             };
+            // The only plugin of the Mixin's configs: no other may edit the class as well.
+            let appends_pose = target == POSE
+                && mixin == CRAWL_POSE
+                && matches!(configs.plugins.get(mixin), Some(Some(all)) if all.len() == 1)
+                && plugin
+                    .as_deref()
+                    .and_then(lookup)
+                    .is_some_and(|file| sha256(&file.raw) == *pose_plugin);
             found.push(PluginEdit {
                 plugin,
                 mixin: mixin.clone(),
                 target: target.to_owned(),
                 why,
             });
-            Some(Arc::new(selected.opaque(reason)))
+            let mut edited = selected.opaque(reason);
+            edited.appends_pose = appends_pose;
+            Some(Arc::new(edited))
         });
         found.sort();
         found
@@ -622,6 +661,7 @@ impl SelectedMixin {
         copy.summary = Arc::new(summary);
         copy.forget_statics();
         copy.empty_mixin_chain = false;
+        copy.appends_pose = false;
         copy.super_mixin = None;
         copy
     }
@@ -931,6 +971,66 @@ mod tests {
             assert_eq!(places, expected, "{body}");
             assert_eq!(other, !expected.contains(&at("BaseMixin", OTHER)), "{body}");
         }
+    }
+
+    /// Crawl's edit is recorded only for the plugin file that was read, on `Pose`, under its own
+    /// Mixin, with no second plugin. The Mixin stays opaque there, and the cache keeps the mark.
+    #[test]
+    fn only_the_plugin_that_was_read_appends_a_pose() {
+        let plugin = format!(
+            "package ru.fewizz.crawl.mixin;\n\
+             import org.objectweb.asm.tree.ClassNode;\n\
+             import org.spongepowered.asm.mixin.extensibility.*;\n\
+             public class Plugin implements IMixinConfigPlugin {{\n\
+               public void preApply{SIGNATURE} {{ node.fields.add(\"CRAWLING\"); }} }}"
+        );
+        let mut sources = STUBS.to_vec();
+        sources.push(("ru/fewizz/crawl/mixin/Plugin.java", &plugin));
+        sources.push((
+            "ru/fewizz/crawl/mixin/PoseMixin.java",
+            "package ru.fewizz.crawl.mixin; @org.spongepowered.asm.mixin.Mixin(targets = \"net.minecraft.world.entity.Pose\") public abstract class PoseMixin {}",
+        ));
+        sources.push((
+            "ru/fewizz/crawl/mixin/OtherMixin.java",
+            "package ru.fewizz.crawl.mixin; @org.spongepowered.asm.mixin.Mixin(targets = \"net.minecraft.world.entity.Pose\") public abstract class OtherMixin {}",
+        ));
+        let Some(compiled) = javac("pose-plugin", &sources) else {
+            return;
+        };
+        let classes: BTreeMap<String, ClassFile> = compiled
+            .iter()
+            .filter(|(name, _)| name.starts_with("ru/") || name.starts_with("demo/"))
+            .map(|(name, bytes)| (name.clone(), ClassFile::parse(bytes).unwrap()))
+            .collect();
+        let lookup = |name: &str| classes.get(name);
+        let read = sha256(&compiled["ru/fewizz/crawl/mixin/Plugin"]);
+        let own = config(
+            "ru.fewizz.crawl.mixin",
+            Some("ru.fewizz.crawl.mixin.Plugin"),
+        );
+        let second = config("ru.fewizz.crawl", Some("demo.Second"));
+        let marked = |mixin: &str, target: &str, configs: &[MixinConfig], digest: &[u8; 32]| {
+            let rows = BTreeMap::from([(mixin.to_owned(), BTreeSet::from([target.to_owned()]))]);
+            let mut selection = Selection::build(&rows, vec![], &lookup);
+            let plugins = selection.plugin_configs(configs, &lookup);
+            let scan = PackScan::new([]).watch(plugins.watched());
+            let edits = selection.judge_plugins_beside(&plugins, &lookup, &scan, digest);
+            assert_eq!(edits.len(), 1, "{edits:?}");
+            assert!(selection.on(target)[0].summary.opaque.is_some());
+            let mark = selection.on(target)[0].appends_pose;
+            let decoded = Selection::from_bytes(&selection.to_bytes()).unwrap();
+            assert_eq!(decoded.on(target)[0].appends_pose, mark);
+            assert!(!selection.on(target)[0].opaque("again".into()).appends_pose);
+            mark
+        };
+        let only = std::slice::from_ref(&own);
+        assert!(marked(CRAWL_POSE, POSE, only, &read));
+        // Another file under the plugin's name, another target, another Mixin, a second plugin.
+        assert!(!marked(CRAWL_POSE, POSE, only, &CRAWL_PLUGIN));
+        assert!(!marked(CRAWL_POSE, BASE, only, &read));
+        let other = "ru/fewizz/crawl/mixin/OtherMixin";
+        assert!(!marked(other, POSE, only, &read));
+        assert!(!marked(CRAWL_POSE, POSE, &[own.clone(), second], &read));
     }
 
     /// A Mixin in no config anyone read may have any plugin; one in a config without a plugin has

@@ -319,11 +319,13 @@ impl State {
             .host()
             .retain_registered_location(key, location)
         {
+            let winner = Value::Host(handle.clone());
             let obj = self.object_for(env, id)?;
             if obj.is_null() {
                 return Err(Fail::Refuse("collected registered key".into()));
             }
             self.pin_for_session(env, id, &obj)?;
+            self.backend.host().retain_block_entity_key(&winner);
             env.delete_local_ref(obj)?;
         }
         Ok(())

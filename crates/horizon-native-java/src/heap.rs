@@ -3835,9 +3835,14 @@ mod tests {
         const HOLDS_NO_OBJECT: &[&str] = &[
             // A flag recording whether a block builder escaped. It keeps no Java handle.
             "block_properties_exposed",
+            // Refusals at the pose interface set a bool, independent of the player object.
+            "pose_input_asked",
             // Static registry ids and hook state, and a method plus two offsets.
             "root_additions",
             "root_add_hooks_exposed",
+            // Two flags of the root registry: open for writes, and written by a builder.
+            "root_registry_open",
+            "unaccounted_root_build",
             // w1220 P5: registry ids whose entry-added event escaped, and a counter.
             "registry_add_hooks",
             "declaration_omissions",

@@ -525,7 +525,11 @@ impl StateAnswer {
     ///   `@ModifyVariable`, or any handler with a [`LOCAL_REF`], can replace
     ///   the local the properties are read from at every point;
     /// * for `isAir`, a member that may make a `Properties` air ([`calls_air`]).
-    ///   One in `StateHolder.<init>` runs before `isAir` is copied.
+    ///   One in `StateHolder.<init>` runs before `isAir` is copied;
+    /// * for the default, an invoker of `registerDefaultState`, or a member whose
+    ///   closure calls Block's own: the method is `protected final` (javap 26.3),
+    ///   so on a vanilla block only code merged into the game can. A mod block's
+    ///   call on itself names its own class.
     fn changed_by(
         &self,
         target: &str,
@@ -544,7 +548,10 @@ impl StateAnswer {
         summary.members.iter().any(|member| {
             let selects = |name: &str| member.selectors.iter().any(|s| s.may_select(name));
             let on_method = match &member.role {
-                Role::Shadow | Role::Invoker => return false,
+                Role::Shadow => return false,
+                Role::Invoker => {
+                    return self.kind == Decided::Default && selects("registerDefaultState");
+                }
                 Role::Accessor => return member.descriptor.ends_with(")V") && selects(field),
                 Role::Initializer | Role::StaticInitializer => false,
                 role => {
@@ -560,6 +567,12 @@ impl StateAnswer {
                 || member.effects.cut
                 || (member.effects.reflective() && !reflection_kept)
                 || (self.kind == Decided::Air && calls_air(target, &member.effects))
+                || (self.kind == Decided::Default
+                    && member
+                        .effects
+                        .calls
+                        .iter()
+                        .any(|call| call.name == "registerDefaultState" && on_target(&call.owner)))
                 || (member.effects.writes.iter().any(|write| {
                     write.name == field && write.descriptor == descriptor && on_target(&write.owner)
                 }) && !(self.kind == Decided::Default
@@ -1166,14 +1179,20 @@ impl HostContext<'_, '_> {
                 // The state graph's two reviews say `getBlock` stays vanilla's: the
                 // equivalence proof names it, and the reviewed reflection stores no
                 // field of a state. Neither was asked about `isAir` or a default.
-                if answer.kind != Decided::Owner {
+                // The default has its own review, the one `replaces_default` reads:
+                // those reflective sites neither store nor register a default.
+                if answer.kind == Decided::Air {
                     return answer.changed_by(target, summary, lookup(mixin), false);
                 }
-                if self.graph_proofs(target, mixin).proven {
+                if answer.kind == Decided::Owner && self.graph_proofs(target, mixin).proven {
                     return false;
                 }
                 let review = Review::for_mixin(self, target, mixin);
-                let kept = review.reflection_kept();
+                let kept = if answer.kind == Decided::Default {
+                    review.default_reflection_kept()
+                } else {
+                    review.reflection_kept()
+                };
                 answer.changed_by(target, &review.summary, lookup(mixin), kept)
             })?;
         }
@@ -1323,12 +1342,24 @@ mod tests {
             "package net.minecraft.world.level.block; public abstract class HorizontalDirectionalBlock extends Block {}",
         ),
         (
+            "net/minecraft/world/level/block/AbstractBedBlock.java",
+            "package net.minecraft.world.level.block; public abstract class AbstractBedBlock extends HorizontalDirectionalBlock { public static final Object PART = null; public void setPlacedBy() {} }",
+        ),
+        (
             "net/minecraft/world/level/block/FenceBlock.java",
             "package net.minecraft.world.level.block; public class FenceBlock extends Block { public boolean connectsTo() { return false; } }",
         ),
         (
             "net/minecraft/world/level/block/DoublePlantBlock.java",
             "package net.minecraft.world.level.block; public class DoublePlantBlock extends Block { public boolean canSurvive() { return false; } }",
+        ),
+        (
+            "net/minecraft/world/level/block/ChainBlock.java",
+            "package net.minecraft.world.level.block; public class ChainBlock extends Block { public static final Object AXIS = null; }",
+        ),
+        (
+            "net/minecraft/world/level/block/LanternBlock.java",
+            "package net.minecraft.world.level.block; public class LanternBlock extends Block { public static final Object HANGING = null; public boolean canSurvive() { return false; } }",
         ),
         (
             "net/minecraft/world/level/block/DirectionalBlock.java",
@@ -2601,6 +2632,7 @@ mod tests {
                 super::super::bases::DYED_CTOR,
                 2,
             ),
+            (super::super::bases::BED, super::super::bases::DYED_CTOR, 2),
             (
                 super::super::bases::STAINED_GLASS,
                 super::super::bases::DYED_CTOR,
@@ -2608,6 +2640,7 @@ mod tests {
             ),
             (super::super::bases::DOUBLE_PLANT, BLOCK_INIT.descriptor, 2),
             (super::super::bases::VEGETATION, BLOCK_INIT.descriptor, 1),
+            (super::super::bases::LANTERN, BLOCK_INIT.descriptor, 2),
         ] {
             let ctor = MethodRef {
                 owner: base.into(),
@@ -2628,6 +2661,14 @@ mod tests {
             (
                 "net.minecraft.world.level.block.HorizontalDirectionalBlock",
                 super::super::bases::DOOR,
+            ),
+            (
+                "net.minecraft.world.level.block.HorizontalDirectionalBlock",
+                super::super::bases::BED,
+            ),
+            (
+                "net.minecraft.world.level.block.AbstractBedBlock",
+                super::super::bases::BED,
             ),
             (
                 "net.minecraft.world.level.block.DirectionalBlock",
@@ -2653,7 +2694,7 @@ mod tests {
             );
             assert!(
                 super::super::bases::fields(host, &mixed, base).is_none(),
-                "{} copies its FACING from {source}, whose <clinit> a selected handler runs in",
+                "{} takes its FACING through {source}, whose <clinit> a selected handler runs in",
                 base.class
             );
         }
@@ -2685,6 +2726,168 @@ mod tests {
                 super::super::inherited_fence(&*ctx.runtime.host, &mixed).is_some(),
                 kept
             );
+        }
+    }
+
+    /// A gameplay handler on AbstractBedBlock hooks no bed constructor. An
+    /// unpinned one keeps the bed statics under the shared rule only: if its
+    /// closure reads `PART` and stores into an array, it still mixes them.
+    #[test]
+    fn verified_block_bed_mixins_are_judged_by_the_shared_statics_rule() {
+        use super::super::bases;
+        const HANDLER: &str = "@Inject(method = \"setPlacedBy\", at = @At(\"TAIL\"))\n\
+             private void h(CallbackInfo ci) ";
+        const READ: &str = "net.minecraft.world.level.block.AbstractBedBlock.PART.hashCode();";
+        for (body, kept) in [
+            (format!("{HANDLER}{{ }}"), true),
+            (format!("{HANDLER}{{ {READ} }}"), true),
+            (
+                format!("{HANDLER}{{ Object[] a = new Object[1]; a[0] = ci; {READ} }}"),
+                false,
+            ),
+            ("private static Object PART;".to_owned(), false),
+        ] {
+            let target = "net.minecraft.world.level.block.AbstractBedBlock";
+            let Some(mut session) = linked_session(target, "", &body) else {
+                return;
+            };
+            let mut ctx = session.enter();
+            let ctor = MethodRef {
+                owner: bases::BED.into(),
+                name: "<init>".into(),
+                descriptor: bases::DYED_CTOR.into(),
+            };
+            let chain = [
+                bases::ABSTRACT_BED.to_owned(),
+                "net/minecraft/world/level/block/HorizontalDirectionalBlock".to_owned(),
+                BLOCK_CLASS.to_owned(),
+            ];
+            let hooks = ctx.block_hooks(&ctor, &chain).unwrap();
+            assert!(!hooks.graph && !hooks.register, "{body}");
+            let mixed = ctx.mixed_sources();
+            assert_eq!(!mixed(bases::ABSTRACT_BED), kept, "{body}");
+            let base = bases::base(bases::BED).unwrap();
+            assert_eq!(
+                bases::fields(&*ctx.runtime.host, &mixed, base).is_some(),
+                kept,
+                "{body}"
+            );
+        }
+    }
+
+    /// Run with DECAF_BLOCK_CACHE_JARS pointing at the 26.3 pack. The real
+    /// Mixins wover and XaeroPlus weave into AbstractBedBlock leave a bed's
+    /// definition and default the game's. Other bytes in a class the review
+    /// read do not: wover's then mix the bed statics, XaeroPlus' hook the default.
+    #[test]
+    #[ignore = "requires the 26.3 client jars"]
+    fn real_bed_mixins_keep_a_bed_definition_and_default() {
+        use super::super::bases;
+        use std::collections::BTreeMap;
+        use std::io::{Cursor, Read};
+        type Classes = BTreeMap<String, Vec<u8>>;
+        let root = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        let read = |jar: &[u8], keep: &dyn Fn(&str) -> bool| {
+            let mut zip = zip::ZipArchive::new(Cursor::new(jar)).unwrap();
+            let mut out = Classes::new();
+            for i in 0..zip.len() {
+                let mut entry = zip.by_index(i).unwrap();
+                let path = entry.name().unwrap().into_owned();
+                if keep(&path) {
+                    let mut bytes = Vec::new();
+                    entry.read_to_end(&mut bytes).unwrap();
+                    out.insert(path.trim_end_matches(".class").to_owned(), bytes);
+                }
+            }
+            out
+        };
+        // (hooks.graph, hooks.register, AbstractBedBlock mixed, bed fields known)
+        let verdict = |classes: &Classes, mixin: &str| {
+            let (package, name) = mixin.rsplit_once('/').unwrap();
+            let config =
+                serde_json::json!({"package": package.replace('/', "."), "mixins": [name]})
+                    .to_string();
+            let mut session = session_linking(
+                &classes_jar(classes, &config),
+                StdHost::with_counted_history(),
+            );
+            let mut ctx = session.enter();
+            assert_eq!(
+                ctx.runtime.selected_mixins_targeting(bases::ABSTRACT_BED),
+                [mixin]
+            );
+            let ctor = MethodRef {
+                owner: bases::BED.into(),
+                name: "<init>".into(),
+                descriptor: bases::DYED_CTOR.into(),
+            };
+            let chain = [
+                bases::ABSTRACT_BED.to_owned(),
+                "net/minecraft/world/level/block/HorizontalDirectionalBlock".to_owned(),
+                BLOCK_CLASS.to_owned(),
+            ];
+            let hooks = ctx.block_hooks(&ctor, &chain).unwrap();
+            let mixed = ctx.mixed_sources();
+            let base = bases::base(bases::BED).unwrap();
+            (
+                hooks.graph,
+                hooks.register,
+                mixed(bases::ABSTRACT_BED),
+                bases::fields(&*ctx.runtime.host, &mixed, base).is_some(),
+            )
+        };
+        let changed = |classes: &Classes, name: &str| {
+            let mut changed = classes.clone();
+            changed.get_mut(name).unwrap()[5] ^= 1;
+            changed
+        };
+        let kept = (false, false, false, true);
+
+        let wover = std::fs::read(root.join("worldweaver-26.302.2.jar")).unwrap();
+        // The nested jars that hold every wover class the handler's closure reads.
+        let nested = read(&wover, &|path| {
+            [
+                "wover-story-api-26.302.2.jar",
+                "wover-core-api-26.302.2.jar",
+                "wover-structure-api-26.302.2.jar",
+                "wover-event-api-26.302.2.jar",
+                "wunderlib-26.302.0.jar",
+            ]
+            .iter()
+            .any(|jar| path.strip_prefix("META-INF/jars/") == Some(*jar))
+        });
+        assert_eq!(nested.len(), 5);
+        let mut classes = Classes::new();
+        for jar in nested.values() {
+            classes.extend(read(jar, &|path| {
+                path.starts_with("de/ambertation/") && path.ends_with(".class")
+            }));
+        }
+        let mixin = "de/ambertation/wover/story/mixin/AbstractBedBlockMixin";
+        assert_eq!(verdict(&classes, mixin), kept);
+        for name in [mixin, "de/ambertation/wover/story/impl/HomeLogic"] {
+            let verdict = verdict(&changed(&classes, name), mixin);
+            assert_eq!(verdict, (false, false, true, false), "{name}");
+        }
+
+        let xaero =
+            std::fs::read(root.join("XaeroPlus-2.37.3+fabric-26.3-WM1.47.3-MM26.6.3.jar")).unwrap();
+        let mixin = "xaeroplus/mixin/client/mc/MixinAbstractBedBlock";
+        let pinned = [
+            mixin,
+            "xaeroplus/XaeroPlus",
+            "net/lenni0451/lambdaevents/LambdaManager",
+            "net/lenni0451/lambdaevents/generator/LambdaMetaFactoryGenerator",
+        ];
+        let classes = read(&xaero, &|path| {
+            path.strip_suffix(".class")
+                .is_some_and(|n| n == "xaeroplus/event/RespawnPointSetEvent" || pinned.contains(&n))
+        });
+        assert_eq!(classes.len(), 5);
+        assert_eq!(verdict(&classes, mixin), kept);
+        for name in pinned {
+            let verdict = verdict(&changed(&classes, name), mixin);
+            assert_eq!(verdict, (false, true, false, true), "{name}");
         }
     }
 
@@ -2793,6 +2996,69 @@ mod tests {
             assert_eq!(counted, if register { 2 } else { 0 }, "{mixin}");
             let mixed = ctx.mixed_sources();
             assert_eq!(!mixed(bases::DOUBLE_PLANT), kept, "{mixin}");
+        }
+    }
+
+    /// Only Carpet's exact ChainBlock Mixin and Axiom's exact LanternBlock one
+    /// have been read. One of the same shape from any other mod still mixes the
+    /// statics it reads beside an array store, still replaces the default when
+    /// it is reflective, and keeps every constructor write counted.
+    #[test]
+    fn verified_block_chain_and_lantern_reviews_cover_no_other_mixin() {
+        use super::super::bases;
+        const CHAIN: &str = "net.minecraft.world.level.block.ChainBlock";
+        const LANTERN: &str = "net.minecraft.world.level.block.LanternBlock";
+        const PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock";
+        let Some(classes) = probes(&[
+            (
+                CHAIN,
+                "public boolean sticky() { Object[] a = new Object[1]; a[0] = \"x\"; return net.minecraft.world.level.block.ChainBlock.AXIS == null; }",
+            ),
+            (
+                CHAIN,
+                "public boolean sticky() { return net.minecraft.world.level.block.ChainBlock.AXIS == null; }",
+            ),
+            (
+                LANTERN,
+                "@Inject(method = \"canSurvive\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) throws Exception { Class.forName(\"x\"); }",
+            ),
+            (
+                LANTERN,
+                "public boolean lit() { Object[] a = new Object[1]; a[0] = \"x\"; return net.minecraft.world.level.block.LanternBlock.HANGING == null; }",
+            ),
+            (
+                LANTERN,
+                "@Inject(method = \"canSurvive\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { ci.hashCode(); }",
+            ),
+        ]) else {
+            return;
+        };
+        for (mixin, base, above, register, kept) in [
+            ("M0", bases::CHAIN, &[PILLAR, BLOCK_CLASS][..], false, false),
+            ("M1", bases::CHAIN, &[PILLAR, BLOCK_CLASS][..], false, true),
+            ("M2", bases::LANTERN, &[BLOCK_CLASS][..], true, true),
+            ("M3", bases::LANTERN, &[BLOCK_CLASS][..], false, false),
+            ("M4", bases::LANTERN, &[BLOCK_CLASS][..], false, true),
+        ] {
+            let mut session = selected_session(&classes, &[mixin]);
+            let mut ctx = session.enter();
+            let before = ctx.host().unknown_host_call_count();
+            let hooks = ctx
+                .block_hooks(&block_ctor(base), &chain_of(above))
+                .unwrap();
+            assert_eq!((hooks.graph, hooks.register), (false, register), "{mixin}");
+            let counted = ctx.host().unknown_host_call_count() - before;
+            assert_eq!(counted, if register { 2 } else { 0 }, "{mixin}");
+            let mixed = ctx.mixed_sources();
+            assert_eq!(!mixed(base), kept, "{mixin}");
+            let pinned = bases::base(base).unwrap();
+            assert_eq!(
+                bases::fields(&*ctx.runtime.host, &mixed, pinned).is_some(),
+                kept,
+                "{mixin}"
+            );
         }
     }
 
@@ -3374,6 +3640,128 @@ mod tests {
         }
     }
 
+    /// The same for `Blocks.X.defaultBlockState()`: an unreviewed reflection
+    /// hooks it, and a reviewed one excuses no store of the default, no call
+    /// that registers one on the block, no handler on the getter, no unread code.
+    #[test]
+    fn a_reviewed_reflection_excuses_no_change_of_a_default() {
+        let Some(mut session) = probe_session(
+            "Block",
+            "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) throws Exception { Helper.poke(this); }",
+        ) else {
+            return;
+        };
+        let ctx = session.enter();
+        assert!(answers_hooked(&ctx)[2]);
+        let lookup = |name: &str| ctx.runtime.mixin_class(name);
+        let summary = mixin_handlers::summarize("demo/Probe", &lookup);
+        assert!(summary.members.iter().any(|m| m.effects.reflective()));
+        let changed = |summary: &mixin_handlers::MixinSummary, kept| {
+            DEFAULT_STATE.changed_by(BLOCK_CLASS, summary, lookup("demo/Probe"), kept)
+        };
+        assert!(changed(&summary, false));
+        assert!(!changed(&summary, true));
+        let with = |edit: &dyn Fn(&mut mixin_handlers::MemberSummary)| {
+            let mut summary = (*summary).clone();
+            let handler = summary.members.iter_mut().find(|m| m.name == "h");
+            edit(handler.unwrap());
+            changed(&summary, true)
+        };
+        assert!(with(&|m| m.effects.cut = true));
+        assert!(with(&|m| {
+            m.selectors = vec![mixin_handlers::Selector::Exact {
+                name: "defaultBlockState".into(),
+                descriptor: None,
+            }];
+        }));
+        for (owner, hooked) in [
+            (mixin_handlers::Owner::Target, true),
+            (mixin_handlers::Owner::Class(BLOCK_CLASS.into()), true),
+            // A mod block registering its own default.
+            (mixin_handlers::Owner::Class("demo/ModBlock".into()), false),
+        ] {
+            let call = with(&|m| {
+                m.effects.calls.insert(mixin_handlers::CallKey {
+                    opcode: 0xb6,
+                    owner: owner.clone(),
+                    name: "registerDefaultState".into(),
+                    descriptor: format!("({STATE_DESC})V"),
+                });
+            });
+            assert_eq!(call, hooked, "{owner:?}");
+            let store = with(&|m| {
+                m.effects.writes.insert(mixin_handlers::FieldKey {
+                    owner: owner.clone(),
+                    name: DEFAULT_FIELD.into(),
+                    descriptor: STATE_DESC.into(),
+                });
+            });
+            assert_eq!(store, hooked, "{owner:?}");
+        }
+    }
+
+    /// Run with DECAF_BLOCK_CACHE_JARS pointing at the 26.3 pack. Puzzles Lib's
+    /// and Open Parties and Claims' real Mixins on Block, whose reflection was
+    /// reviewed for a block's default, leave `Blocks.X.defaultBlockState()`
+    /// answered. Other bytes in the Mixin or a class the review read do not.
+    #[test]
+    #[ignore = "requires the 26.3 client jars"]
+    fn real_reviewed_block_mixins_keep_a_default_state_from_a_block_id() {
+        use std::io::Read;
+        let root = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        for (jar, package, mixin, helpers) in [
+            (
+                "puzzleslib-v26.3.19-mc26.3.x+fabric.jar",
+                "fuzs/puzzleslib/fabric/mixin",
+                "BlockFabricMixin",
+                [
+                    "fuzs/puzzleslib/fabric/api/event/v1/FabricLevelEvents",
+                    "fuzs/puzzleslib/fabric/api/event/v1/core/FabricEventFactory",
+                ],
+            ),
+            (
+                "open-parties-and-claims-fabric-26.3-0.34.1.jar",
+                "xaero/pac/common/mixin",
+                "MixinFabricBlock",
+                [
+                    "xaero/pac/common/server/core/ServerCore",
+                    "xaero/pac/common/reflect/Reflection",
+                ],
+            ),
+        ] {
+            let file = std::fs::File::open(root.join(jar)).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            let mut classes = std::collections::BTreeMap::new();
+            for name in std::iter::once(format!("{package}/{mixin}"))
+                .chain(helpers.iter().map(|name| name.to_string()))
+            {
+                let mut bytes = Vec::new();
+                let mut entry = zip.by_name(&format!("{name}.class")).unwrap();
+                entry.read_to_end(&mut bytes).unwrap();
+                classes.insert(name, bytes);
+            }
+            let config =
+                serde_json::json!({"package": package.replace('/', "."), "mixins": [mixin]})
+                    .to_string();
+            let hooked = |classes: &std::collections::BTreeMap<String, Vec<u8>>| {
+                let mut session = session_linking(
+                    &classes_jar(classes, &config),
+                    StdHost::with_counted_history(),
+                );
+                let ctx = session.enter();
+                assert_eq!(ctx.runtime.selected_mixins_targeting(BLOCK_CLASS).len(), 1);
+                answers_hooked(&ctx)[2]
+            };
+            assert!(!hooked(&classes), "{mixin}");
+            for name in classes.keys() {
+                let mut changed = classes.clone();
+                changed.get_mut(name).unwrap()[5] ^= 1;
+                assert!(hooked(&changed), "{name}");
+            }
+        }
+    }
+
     /// Which of `getBlock`, `isAir` and `Blocks.X.defaultBlockState()` a Mixin
     /// with `body` on `target` hooks. `None` without a JDK.
     fn hooked_answers(target: &str, body: &str) -> Option<[bool; 3]> {
@@ -3657,6 +4045,20 @@ mod tests {
             (
                 "setter accessor",
                 "@org.spongepowered.asm.mixin.gen.Accessor(\"defaultBlockState\") public abstract void put(BlockState s);"
+                    .into(),
+                true,
+            ),
+            (
+                "call of the setter from another method",
+                "@Shadow protected abstract void registerDefaultState(BlockState s);\n\
+                 @Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { this.registerDefaultState(null); }"
+                    .into(),
+                true,
+            ),
+            (
+                "invoker of the setter",
+                "@org.spongepowered.asm.mixin.gen.Invoker(\"registerDefaultState\") public abstract void put(BlockState s);"
                     .into(),
                 true,
             ),
@@ -5570,12 +5972,18 @@ mod tests {
         for class in [
             bases::DOUBLE_PLANT,
             VEGETATION,
+            bases::LANTERN,
             super::super::ENTITY_BASE,
             "net/minecraft/world/level/block/HorizontalDirectionalBlock",
         ] {
             assert!(session.enter().pinned_constructor_registers(class));
         }
-        assert!(!session.enter().pinned_constructor_registers(TALL_FLOWER));
+        for class in [
+            TALL_FLOWER,
+            "net/minecraft/world/level/block/WeatheringLanternBlock",
+        ] {
+            assert!(!session.enter().pinned_constructor_registers(class));
+        }
         for class in [bases::DOUBLE_PLANT, VEGETATION] {
             assert!(crate::runtime::interface_mixins::vanilla_supertypes(class).is_none());
         }

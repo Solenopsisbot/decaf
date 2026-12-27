@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 /// The 17 audited members (`data/fabric-api-audit.json`), as `Entrypoints` names them.
@@ -3625,7 +3626,7 @@ fn conflict_jar(
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_builder_rejects_duplicate_keys_and_products_before_binding() {
     let inputs = inputs();
     let dir = tempfile::tempdir().unwrap();
@@ -3637,7 +3638,8 @@ fn entity_builder_rejects_duplicate_keys_and_products_before_binding() {
         include_str!("fixtures/EntityConflict.java"),
         &["setup", "duplicateId", "duplicateProduct", "finish"],
     );
-    let report = run_entity_probe(&inputs, root, &jar, "fabric", None);
+    let sync = registry_sync(&inputs, root);
+    let report = run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync));
     let rows = report["registrations"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "{report}");
     for (row, id) in rows.iter().zip(["conflict:first", "conflict:second"]) {
@@ -3645,14 +3647,25 @@ fn entity_builder_rejects_duplicate_keys_and_products_before_binding() {
         assert_eq!(row["id"], id);
         assert_eq!(row["typed"], false);
     }
-    let results = report["entrypoint_results"].as_array().unwrap();
-    assert_eq!(results.len(), 4);
-    for (slot, returned) in results.iter().zip([true, false, false, true]) {
-        assert_eq!(slot["returned"], returned, "{report}");
-    }
+    assert_eq!(
+        probe_results(&report),
+        [true, false, false, true],
+        "{report}"
+    );
     let failed = report["failed"].as_array().unwrap();
     assert_eq!(failed.len(), 2, "{report}");
-    assert_eq!(report["unknown_host_call_count"], 2);
+    let base = &sync_baseline()["unknown_host_call_count"];
+    assert_eq!(
+        report["unknown_host_call_count"].as_u64().unwrap(),
+        base.as_u64().unwrap() + 2,
+        "{report}"
+    );
+    let calls = probe_calls(&report);
+    assert_eq!(
+        calls.iter().filter_map(|(_, n)| *n).sum::<u64>(),
+        2,
+        "{report}"
+    );
     for (failure, (name, ty)) in failed.iter().zip([
         ("registerForHolder", "ResourceKey"),
         ("register", "Identifier"),
@@ -4074,7 +4087,202 @@ public class Roots {
     assert!(server.counted(STREAM) > 0);
 }
 
-/// Run the release shims with Sponge, without Fabric API's own EntityType mixins.
+/// The Fabric API modules that delay the registry freeze: registry sync and what it depends on.
+/// None has a Mixin on `EntityType`, its builder or `BlockEntityType`, whose getters would then
+/// count. The whole Fabric API has.
+const SYNC_MODULES: [&str; 3] = [
+    "fabric-api-base",
+    "fabric-networking-api-v1",
+    "fabric-registry-sync-v0",
+];
+
+/// A mod that nests the original archives of [`SYNC_MODULES`], as Fabric API does. The loader
+/// recognizes the pinned registry sync only as a nested archive. `EntityType$Builder.build`
+/// returns a product only in a launch with it.
+fn registry_sync(inputs: &Inputs, root: &Path) -> PathBuf {
+    let audit: Value = serde_json::from_str(include_str!("../data/fabric-api-audit.json")).unwrap();
+    let mut api = ZipArchive::new(Cursor::new(fs::read(&inputs.api).unwrap())).unwrap();
+    let mut nested = Vec::new();
+    let mut files = Vec::new();
+    for id in SYNC_MODULES {
+        let pin = &audit["modules"][id];
+        let file = format!("META-INF/jars/{}", pin["jar"].as_str().unwrap());
+        let mut bytes = Vec::new();
+        api.by_name(&file).unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            pin["sha256"].as_str().unwrap(),
+            "{id}"
+        );
+        nested.push(json!({"file": file}));
+        files.push((file, bytes));
+    }
+    let meta = json!({
+        "schemaVersion": 1, "id": "entityprobe-sync", "version": "1", "jars": nested
+    });
+    files.push(("fabric.mod.json".into(), meta.to_string().into_bytes()));
+    let jar = root.join("registry-sync.jar");
+    fs::write(&jar, zip(files)).unwrap();
+    jar
+}
+
+/// The launch of [`registry_sync`] with a mod that has no code. Fabric's three initializers there
+/// are audited and always count, so no launch with it is `ran-clean`.
+fn sync_baseline() -> &'static Value {
+    static BASELINE: OnceLock<Value> = OnceLock::new();
+    BASELINE.get_or_init(|| {
+        let inputs = inputs();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let meta = json!({"schemaVersion": 1, "id": "entityprobe", "version": "1"});
+        let jar = root.join("probe.jar");
+        let files = vec![("fabric.mod.json".into(), meta.to_string().into_bytes())];
+        fs::write(&jar, zip(files)).unwrap();
+        let sync = registry_sync(&inputs, root);
+        let r = run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync));
+        assert_eq!(r["verdict"], "ran-hollow", "{r}");
+        assert_eq!(r["failed"], json!([]), "{r}");
+        assert_eq!(r["registrations"], json!([]), "{r}");
+        let rows = r["unknown_host_calls"].as_array().unwrap();
+        for member in [
+            "net/fabricmc/fabric/impl/networking/CommonPacketsImpl#init()V",
+            "net/fabricmc/fabric/impl/networking/NetworkingImpl#init()V",
+            "net/fabricmc/fabric/impl/registry/sync/FabricRegistryInit#onInitialize()V",
+        ] {
+            assert!(rows.contains(&json!([member, 1])), "{member}: {r}");
+        }
+        // A call the probes make must not be able to hide in the baseline.
+        for row in rows {
+            let member = row[0].as_str().unwrap();
+            assert!(
+                !member.starts_with("net/minecraft/world/entity/")
+                    && !member.starts_with("net/minecraft/resources/")
+                    && !member.starts_with("net/minecraft/core/Registry#"),
+                "{r}"
+            );
+        }
+        r
+    })
+}
+
+/// What `r` counted beyond [`sync_baseline`], in order. All of the baseline has to be there.
+fn probe_calls(r: &Value) -> Vec<(String, Option<u64>)> {
+    let counts = |r: &Value| -> BTreeMap<String, u64> {
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row[0].as_str().unwrap().to_owned(),
+                    row[1].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let mut calls = counts(r);
+    for (member, n) in counts(sync_baseline()) {
+        let left = calls
+            .remove(&member)
+            .and_then(|found| found.checked_sub(n))
+            .unwrap_or_else(|| panic!("{member} is not counted {n} times: {r}"));
+        if left != 0 {
+            calls.insert(member, left);
+        }
+    }
+    calls
+        .into_iter()
+        .map(|(member, n)| (member, Some(n)))
+        .collect()
+}
+
+/// Whether each entrypoint of the probe returned, without those of Fabric's modules.
+fn probe_results(r: &Value) -> Vec<bool> {
+    r["entrypoint_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["class"].as_str().unwrap().starts_with("fx."))
+        .map(|row| row["returned"].as_bool().unwrap())
+        .collect()
+}
+
+/// `ran-clean` for the probe alone in a launch with [`registry_sync`]: every entrypoint of it
+/// returned, and nothing is counted or refused that [`sync_baseline`] does not have. `failed` is
+/// all that failed in the launch.
+fn assert_probe_ran(r: &Value, failed: &[&str]) {
+    let base = sync_baseline();
+    assert_eq!(r["failed"], json!(failed), "{r}");
+    for field in [
+        "unknown_host_calls",
+        "unknown_host_call_count",
+        "bridge_refusals",
+        "bridge_poisoned",
+        "outside_context_refusals",
+        "reentrant_bridge_refusals",
+        "report_refused",
+    ] {
+        assert_eq!(r[field], base[field], "{field}: {r}");
+    }
+    let returned = probe_results(r);
+    assert!(!returned.is_empty() && returned.iter().all(|&ok| ok), "{r}");
+    let verdict = if failed.is_empty() {
+        "ran-hollow"
+    } else {
+        "ran-partial"
+    };
+    assert_eq!(r["verdict"], verdict, "{r}");
+}
+
+/// The one failure of a launch whose freeze finds products that nothing registered, in the order
+/// they were built.
+fn freeze_failure(names: &str) -> String {
+    format!(
+        "registry freeze: java.lang.IllegalStateException: Some intrusive holders were not \
+         registered: no registration seen for {names}"
+    )
+}
+
+/// Run the release shims with Sponge and [`registry_sync`], without Fabric API's own EntityType
+/// mixins.
+#[test]
+#[ignore = "needs pinned Fabric and Minecraft inputs"]
+fn door_probe_direct_template() {
+    let report = entity_probe(
+        r#"
+        for (String name : new String[]{"oak", "iron"}) {
+            var id = Identifier.fromNamespaceAndPath("entityprobe", name);
+            var props = net.minecraft.world.level.block.state.BlockBehaviour.Properties.of()
+                .setId(ResourceKey.create(Registries.BLOCK, id));
+            var type = name.equals("oak")
+                ? net.minecraft.world.level.block.state.properties.BlockSetType.OAK
+                : net.minecraft.world.level.block.state.properties.BlockSetType.IRON;
+            var door = new net.minecraft.world.level.block.DoorBlock(type, props);
+            Registry.register(BuiltInRegistries.BLOCK, id, door);
+        }
+        "#,
+        "",
+    );
+    assert_eq!(report["failed"], json!([]));
+    // Both constructors still contribute one counted call each. Only the
+    // declaration is supported, via the matching Sunrise door template.
+    assert!(
+        report["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row[0].as_str().is_some_and(
+                |name| name.starts_with("net/minecraft/world/level/block/DoorBlock#<init>")
+            ) && row[1] == 2)
+    );
+    let rows = report["registrations"].as_array().unwrap();
+    for name in ["entityprobe:oak", "entityprobe:iron"] {
+        let row = rows.iter().find(|row| row["id"] == name).unwrap();
+        assert_eq!(row["registry"], "minecraft:block");
+        assert_eq!(row["typed"], true, "{row} {}", report["unknown_host_calls"]);
+    }
+}
+
 fn entity_probe(body: &str, config_name: &str) -> Value {
     entity_probe_with(
         body,
@@ -4187,7 +4395,8 @@ import org.spongepowered.asm.mixin.injection.callback.*;
         files.push((name.into(), fs::read(&entry).unwrap()));
     }
     fs::write(&jar, zip(files)).unwrap();
-    run_entity_probe(&inputs, root, &jar, "fabric", None)
+    let sync = registry_sync(&inputs, root);
+    run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync))
 }
 
 fn run_entity_probe(
@@ -4316,11 +4525,11 @@ fn assert_factories_counted(r: &Value) {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_category_capacity_preserves_both_initializers() {
     for hook in [String::new(), CAPACITY_HOOK.replace("EXTRA", "")] {
         let r = entity_order(ENTITY_ORDER, &hook, None);
-        assert_eq!(r["verdict"], "ran-clean", "{r}");
+        assert_probe_ran(&r, &[]);
         if !hook.is_empty() {
             assert_eq!(
                 r["mixin"]["filtered_game_mixins"]["entityprobe"]["fx.mixin.Width"],
@@ -4342,7 +4551,7 @@ fn entity_probe_category_capacity_preserves_both_initializers() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_category_capacity_requires_unchanged_initialization() {
     for extra in [
         r#"@Inject(method="<init>", at=@At("RETURN")) private void init(CallbackInfo ci) {}"#,
@@ -4750,7 +4959,7 @@ fn entity_probe_category_trio_refuses_any_other_edit() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_factory_independent_companions_and_uncertain_votes() {
     let counted = ENTITY_DECISION.replace("OBSERVE", "Math.random();");
     for hook in [
@@ -4819,9 +5028,9 @@ const PACK_HELPERS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Call both factories and the members that take floats, then three members no proof covers, in
-/// a mod that carries [`PACK_HELPERS`] byte for byte. Its hook on `MobCategory` makes the proof
-/// for that enum depend on `UUIDUtil`. `change` edits its jar first.
+/// Call both factories, the members that take floats and a `build` that throws for its null key,
+/// then two members no proof covers, in a mod that carries [`PACK_HELPERS`] byte for byte. Its hook
+/// on `MobCategory` makes the proof for that enum depend on `UUIDUtil`. `change` edits its jar first.
 fn pack_helpers(change: impl Fn(&mut BTreeMap<String, Vec<u8>>)) -> Value {
     let inputs = inputs();
     let jars = PathBuf::from(std::env::var_os("DECAF_FACTORY_HELPER_JARS").unwrap());
@@ -4848,7 +5057,11 @@ public class Probe {
     public static void point() {
         EntityType.Builder.of(null, MobCategory.MISC).vehicleAttachment(null);
     }
-    public static void build() { EntityType.Builder.of(null, MobCategory.MISC).build(null); }
+    public static void build() {
+        var builder = EntityType.Builder.of(null, MobCategory.MISC);
+        try { builder.build(null); } catch (NullPointerException expected) { return; }
+        throw new AssertionError();
+    }
     public static void scale() { EntityDimensions.scalable(1, 2).scale(2); }
 }"#,
         ),
@@ -4993,7 +5206,6 @@ fn entity_probe_pack_helpers_leave_the_factories_and_float_calls_alone() {
     let failed = r["failed"].as_array().unwrap();
     let stops = [
         "EntityType$Builder#vehicleAttachment(",
-        "EntityType$Builder#build(",
         "EntityDimensions#scale(",
     ];
     assert_eq!(failed.len(), stops.len(), "{r}");
@@ -5014,10 +5226,6 @@ fn entity_probe_pack_helpers_leave_the_factories_and_float_calls_alone() {
             ["net/minecraft/util/Mth#<clinit>", 1],
             [
                 "net/minecraft/world/entity/EntityDimensions#scale(F)Lnet/minecraft/world/entity/EntityDimensions;",
-                1
-            ],
-            [
-                "net/minecraft/world/entity/EntityType$Builder#build(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/entity/EntityType;",
                 1
             ],
             [
@@ -5092,7 +5300,7 @@ fn entity_probe_pack_helpers_refuse_any_other_file() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_category_capacity_live_selection() {
     let hook = CAPACITY_HOOK.replace("EXTRA", "");
     let changing = ENTITY_DECISION
@@ -5283,7 +5491,7 @@ class Pool {{
 /// `--fabric-epoch-ladder` names the check that refused `build` and every other class it could
 /// not get past, apart from the factory report. The launch is otherwise the one without the flag.
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_build_refusals_name_every_blocker() {
     const TYPE: &str = "net/minecraft/world/entity/EntityType";
     const IDENTIFIER: &str = "net/minecraft/resources/Identifier";
@@ -5321,7 +5529,8 @@ public class Type { public double twice(double value) { return value * 2; } }
 class Name { public double twice(double value) { return value * 2; } }"#,
     );
     javac(&inputs.cp, &[probe, mixins], &classes);
-    let run = |entry: &str, mixins: &[&str], flags: &[&str]| {
+    let sync = registry_sync(&inputs, root);
+    let run = |entry: &str, mixins: &[&str], flags: &[&str], api: Option<&Path>| {
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         for entry in walk(&classes) {
             let name = entry.strip_prefix(&classes).unwrap().to_str().unwrap();
@@ -5344,7 +5553,7 @@ class Name { public double twice(double value) { return value * 2; } }"#,
         }
         let jar = root.join("probe.jar");
         fs::write(&jar, zip(files)).unwrap();
-        run_entity_probe_flags(&inputs, root, &jar, "fabric", None, flags)
+        run_entity_probe_flags(&inputs, root, &jar, "fabric", api, flags)
     };
     // The blocked classes in check order, with the one Mixin on each. The first refused.
     type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
@@ -5359,61 +5568,85 @@ class Name { public double twice(double value) { return value * 2; } }"#,
         ),
         ("fx.Probe::late", &[], &[]),
     ];
-    for (entry, mixins, blocked) in cases {
-        let plain = run(entry, mixins, &[]);
-        let r = run(entry, mixins, &["--fabric-epoch-ladder"]);
-        assert!(plain.get("fabric_entity_build_refusals").is_none());
-        for field in [
-            "verdict",
-            "failed",
-            "entrypoint_results",
-            "registrations",
-            "unknown_host_calls",
-            "unknown_host_call_count",
-            "bridge_poisoned",
-        ] {
-            assert_eq!(plain[field], r[field], "{mixins:?} {field}");
-        }
-        assert_eq!(r["fabric_entity_factory_refusals"]["refused"], 0, "{r}");
-        let builds = &r["fabric_entity_build_refusals"];
-        let late = entry.ends_with("late");
-        if blocked.is_empty() && !late {
-            assert_eq!(builds["refused"], 0, "{r}");
-            assert_eq!(builds["blocker_sets"], json!([]), "{r}");
-            assert_eq!(r["verdict"], "ran-clean", "{r}");
-            continue;
-        }
-        assert_eq!(builds["refused"], 1, "{r}");
-        let row = &builds["rows"][0];
-        assert_eq!(row["blockers"], 0, "{r}");
-        assert_eq!(row["call"], json!([]), "{r}");
-        let set = &builds["blocker_sets"][0];
-        if late {
-            let check = row["check"].as_str().unwrap();
-            assert!(check.starts_with("selection_"), "{r}");
-            assert_eq!(row["owner"], Value::Null, "{r}");
-            assert_eq!(set[0]["checks"], json!([check]), "{r}");
-            assert_eq!(row["unchecked"][0], "builder_owner", "{r}");
-            continue;
-        }
-        assert_eq!(row["check"], "mixin_targeted", "{r}");
-        assert_eq!(row["owner"], blocked[0].0, "{r}");
-        assert_eq!(row["unchecked"], json!([]), "{r}");
-        let expected: Vec<_> = blocked
-            .iter()
-            .map(|(owner, mixin)| {
-                json!({
-                    "owner": owner, "checks": ["mixin_targeted", "host_selection_hooked"],
-                    "mixins": [mixin], "exact": true
+    for (synced, api) in [(false, None), (true, Some(sync.as_path()))] {
+        for (entry, mixins, blocked) in cases {
+            let plain = run(entry, mixins, &[], api);
+            let r = run(entry, mixins, &["--fabric-epoch-ladder"], api);
+            assert!(plain.get("fabric_entity_build_refusals").is_none());
+            for field in [
+                "verdict",
+                "failed",
+                "entrypoint_results",
+                "registrations",
+                "unknown_host_calls",
+                "unknown_host_call_count",
+                "bridge_poisoned",
+            ] {
+                assert_eq!(plain[field], r[field], "{mixins:?} synced={synced} {field}");
+            }
+            assert_eq!(r["fabric_entity_factory_refusals"]["refused"], 0, "{r}");
+            let builds = &r["fabric_entity_build_refusals"];
+            let late = entry.ends_with("late");
+            if synced && blocked.is_empty() && !late {
+                assert_eq!(builds["refused"], 0, "{r}");
+                assert_eq!(builds["blocker_sets"], json!([]), "{r}");
+                assert_probe_ran(&plain, &[]);
+                assert_eq!(r["registrations"].as_array().unwrap().len(), 1, "{r}");
+                assert_eq!(r["registrations"][0]["id"], "entityprobe:one", "{r}");
+                continue;
+            }
+            // Without registry sync bootstrap froze the registry, and the real `build` throws.
+            let frozen = json!({
+                "owner": null, "checks": ["registry_phase"], "mixins": null, "exact": false
+            });
+            assert_eq!(r["registrations"], json!([]), "{r}");
+            assert_ne!(r["verdict"], "ran-clean", "{r}");
+            assert_eq!(builds["refused"], 1, "{r}");
+            let row = &builds["rows"][0];
+            assert_eq!(row["blockers"], 0, "{r}");
+            assert_eq!(row["call"], json!([]), "{r}");
+            let set = &builds["blocker_sets"][0];
+            if late {
+                let check = row["check"].as_str().unwrap();
+                assert!(check.starts_with("selection_"), "{r}");
+                assert_eq!(row["owner"], Value::Null, "{r}");
+                assert_eq!(set[0]["checks"], json!([check]), "{r}");
+                assert_eq!(row["unchecked"][0], "builder_owner", "{r}");
+                continue;
+            }
+            // Registry sync has Mixins of its own on other companions. Each has a proof, which the
+            // report does not check again.
+            let unchecked = if synced {
+                json!(["helper_proof"])
+            } else {
+                json!([])
+            };
+            assert_eq!(row["unchecked"], unchecked, "{r}");
+            let Some(first) = blocked.first() else {
+                assert_eq!(row["check"], "registry_phase", "{r}");
+                assert_eq!(row["owner"], Value::Null, "{r}");
+                assert_eq!(set, &json!([frozen]), "{r}");
+                continue;
+            };
+            assert_eq!(row["check"], "mixin_targeted", "{r}");
+            assert_eq!(row["owner"], first.0, "{r}");
+            let expected: Vec<_> = blocked
+                .iter()
+                .map(|(owner, mixin)| {
+                    json!({
+                        "owner": owner, "checks": ["mixin_targeted", "host_selection_hooked"],
+                        "mixins": [mixin], "exact": true
+                    })
                 })
-            })
-            .collect();
-        assert_eq!(set, &json!(expected), "{r}");
+                .chain((!synced).then_some(frozen))
+                .collect();
+            assert_eq!(set, &json!(expected), "{r}");
+        }
     }
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_default_interface_initializer_on_companion_counts() {
     let r = entity_probe_selection(
         r#"register(EntityType.Builder.createNothing(MobCategory.MISC), "injected");"#,
@@ -5442,7 +5675,7 @@ fn entity_probe_default_interface_initializer_on_companion_counts() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_declined_companion_requires_a_clean_plugin_window() {
     for observation in ["", "Math.random();"] {
         let r = entity_probe_selection(
@@ -5463,7 +5696,7 @@ public class Width { @Overwrite public float width() { return 99f; } }"#,
                 json!(["fx.mixin.Width"]),
                 "{r}"
             );
-            assert_eq!(r["verdict"], "ran-clean", "{r}");
+            assert_probe_ran(&r, &[]);
             assert_eq!(r["registrations"][0]["id"], "entityprobe:decision", "{r}");
         } else {
             assert_eq!(
@@ -5488,7 +5721,7 @@ public class Width { @Overwrite public float width() { return 99f; } }"#,
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_late_configuration() {
     // A counted primitive ends this entrypoint. Exercise the factory and
     // a pre-existing record independently, in fresh Sponge sessions.
@@ -5517,7 +5750,7 @@ fn entity_probe_late_configuration() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_width_overwrite() {
     let r = entity_probe(
         r#"
@@ -5537,7 +5770,7 @@ fn entity_probe_width_overwrite() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_stored_fields() {
     let r = entity_probe(
         r#"
@@ -5556,7 +5789,7 @@ fn entity_probe_stored_fields() {
     "#,
         "",
     );
-    assert_eq!(r["verdict"], "ran-clean", "{r}");
+    assert_probe_ran(&r, &[]);
 }
 
 /// A frequently executed implicit throw may lose its message under HotSpot's fast-throw
@@ -5604,7 +5837,7 @@ public class NullDetailProbe {
 /// the mod writes it between two setters. The write has no result to refuse. Before the host
 /// forgot the size, a product built afterwards answered the replaced one, uncounted.
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_written_dimensions_are_not_stale() {
     const BUILDER: &str = "net/minecraft/world/entity/EntityType$Builder";
     const DIMS: &str = "Lnet/minecraft/world/entity/EntityDimensions;";
@@ -5723,16 +5956,12 @@ public class Probe implements ModInitializer {
     }
     let jar = root.join("probe.jar");
     fs::write(&jar, zip(files)).unwrap();
-    let r = run_entity_probe(&inputs, root, &jar, "fabric", None);
+    let sync = registry_sync(&inputs, root);
+    let r = run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync));
     assert!(!r["failed"].to_string().contains("AssertionError"), "{r}");
+    assert!(!r["failed"].to_string().contains("registry freeze"), "{r}");
     assert_eq!(r["registrations"].as_array().unwrap().len(), 5, "{r}");
-    let mut calls: Vec<_> = r["unknown_host_calls"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| (row[0].as_str().unwrap().to_owned(), row[1].as_u64()))
-        .collect();
-    calls.sort();
+    let calls = probe_calls(&r);
     let entity = "net/minecraft/world/entity/EntityType";
     assert_eq!(
         calls,
@@ -5749,7 +5978,7 @@ public class Probe implements ModInitializer {
 /// A widened write of `Builder.lootTable` has no result to refuse either. Before the host forgot
 /// the default, `build` interned it, uncounted, and a later caller's Identifier lost.
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_written_loot_table_stops_the_build() {
     const BUILDER: &str = "net/minecraft/world/entity/EntityType$Builder";
     const DIMS: &str = "Lnet/minecraft/world/entity/EntityDimensions;";
@@ -5895,8 +6124,10 @@ public class Probe implements ModInitializer {
     }
     let jar = root.join("probe.jar");
     fs::write(&jar, zip(files)).unwrap();
-    let r = run_entity_probe(&inputs, root, &jar, "fabric", None);
+    let sync = registry_sync(&inputs, root);
+    let r = run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync));
     assert!(!r["failed"].to_string().contains("AssertionError"), "{r}");
+    assert!(!r["failed"].to_string().contains("registry freeze"), "{r}");
     let registered: Vec<_> = r["registrations"]
         .as_array()
         .unwrap()
@@ -5908,13 +6139,7 @@ public class Probe implements ModInitializer {
         ["old", "empty", "restored", "sibling", "done"].map(|name| format!("entityprobe:{name}")),
         "{r}"
     );
-    let mut calls: Vec<_> = r["unknown_host_calls"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| (row[0].as_str().unwrap().to_owned(), row[1].as_u64()))
-        .collect();
-    calls.sort();
+    let calls = probe_calls(&r);
     let fabric = "net/fabricmc/fabric/api/object/builder/v1/entity/FabricEntityType$Builder";
     assert_eq!(
         calls,
@@ -5939,7 +6164,7 @@ public class Probe implements ModInitializer {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_feature_sets() {
     let r = entity_probe(
         r#"
@@ -5956,11 +6181,11 @@ fn entity_probe_feature_sets() {
     "#,
         "",
     );
-    assert_eq!(r["verdict"], "ran-clean", "{r}");
+    assert_probe_ran(&r, &[]);
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_trade_set() {
     let r = entity_probe(
         r#"
@@ -5972,11 +6197,11 @@ fn entity_probe_trade_set() {
     "#,
         "",
     );
-    assert_eq!(r["verdict"], "ran-clean", "{r}");
+    assert_probe_ran(&r, &[]);
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_refused_feature_setter_leaves_no_stale_set() {
     let r = entity_probe_with(
         r#"
@@ -6023,7 +6248,7 @@ public abstract class Width {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_factory_follows_each_owner() {
     check_factory_owners("", "");
     let capacity = CAPACITY_HOOK
@@ -6039,7 +6264,8 @@ fn check_factory_owners(config: &str, hook: &str) {
         var two = new Owners("two");
         var cycle = discardedCycle();
         collect();
-        if (cycle.get() != null) throw new AssertionError("unrooted factory cycle");
+        // The registry holds an unregistered product until the freeze, and with it the factory.
+        if (cycle.get() == null) throw new AssertionError("lost pending factory cycle");
         one.checkFactory("builder");
         two.checkFactory("builder");
         one.build(false);
@@ -6052,6 +6278,9 @@ fn check_factory_owners(config: &str, hook: &str) {
         collect();
         one.checkRegistered();
         two.checkRegistered();
+        one.checkSibling();
+        two.checkSibling();
+        if (cycle.get() == null) throw new AssertionError("lost pending factory cycle");
         "#,
         config,
         r#"
@@ -6102,9 +6331,12 @@ fn check_factory_owners(config: &str, hook: &str) {
                 builder = null;
             }
             void checkProduct() {
-                if (originalBuilder.get() != null || discarded.get() != null)
-                    throw new AssertionError("retained builder or sibling");
+                if (originalBuilder.get() != null) throw new AssertionError("retained builder");
+                checkSibling();
                 checkFactory("unregistered product");
+            }
+            void checkSibling() {
+                if (discarded.get() == null) throw new AssertionError("lost pending sibling");
             }
             void register(boolean holder) {
                 if (holder) Registry.registerForHolder(BuiltInRegistries.ENTITY_TYPE, key, product);
@@ -6121,7 +6353,17 @@ fn check_factory_owners(config: &str, hook: &str) {
         "#,
         hook,
     );
-    assert_eq!(r["verdict"], "ran-clean", "{r}");
+    // The products Java dropped: the cycle's, and one of each pair.
+    let dropped =
+        freeze_failure("entity.entityprobe.cycle, entity.entityprobe.one, entity.entityprobe.two");
+    assert_probe_ran(&r, &[&dropped]);
+    let registered: Vec<_> = r["registrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(registered, ["entityprobe:one", "entityprobe:two"], "{r}");
 }
 
 #[test]
@@ -6159,7 +6401,7 @@ fn entity_factories_retain_prelaunch_tags_before_explicit_reads() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn string_entity_registration_keeps_the_winning_key_across_gc() {
     let report = entity_probe_with(
         r#"
@@ -6195,7 +6437,7 @@ fn string_entity_registration_keeps_the_winning_key_across_gc() {
         "#,
         "",
     );
-    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_probe_ran(&report, &[]);
     let rows = report["registrations"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0]["id"], "entityprobe:fresh");
@@ -6203,7 +6445,7 @@ fn string_entity_registration_keeps_the_winning_key_across_gc() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn registered_entity_and_block_entity_keys_survive_gc_in_their_own_registry() {
     let inputs = inputs();
     let dir = tempfile::tempdir().unwrap();
@@ -6214,8 +6456,9 @@ fn registered_entity_and_block_entity_keys_survive_gc_in_their_own_registry() {
         include_str!("fixtures/EntityRegistrationKeys.java"),
     );
     javac(&inputs.cp, &[source], &classes);
+    // Entrypoints run in the order of the mod ids. This one comes before Fabric's own, which count.
     let meta = json!({
-        "schemaVersion": 1, "id": "keyfixture", "version": "1",
+        "schemaVersion": 1, "id": "entitykeys", "version": "1",
         "entrypoints": {"main": ["fx.EntityRegistrationKeys"]}
     });
     let mut files = vec![("fabric.mod.json".into(), meta.to_string().into_bytes())];
@@ -6226,8 +6469,9 @@ fn registered_entity_and_block_entity_keys_survive_gc_in_their_own_registry() {
     let jar = root.join("keys.jar");
     fs::write(&jar, zip(files)).unwrap();
 
-    let report = run_entity_probe(&inputs, root, &jar, "fabric", None);
-    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    let sync = registry_sync(&inputs, root);
+    let report = run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync));
+    assert_probe_ran(&report, &[]);
     // A retry must not replay the write, even on first materialization.
     let rows = report["registrations"].as_array().unwrap();
     assert_eq!(rows.len(), 4, "{rows:?}");
@@ -6243,7 +6487,7 @@ fn registered_entity_and_block_entity_keys_survive_gc_in_their_own_registry() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_registry_roots_survive_gc() {
     let r = entity_probe_with(
         r#"
@@ -6251,7 +6495,8 @@ fn entity_probe_registry_roots_survive_gc() {
         var two = snapshot("two", true);
         var discarded = unregistered();
         for (int i = 0; i < 1024; ++i) pressure = new byte[512 * 1024];
-        if (discarded.get() != null) throw new AssertionError("unregistered product retained");
+        // The registry holds it until the freeze, which then fails.
+        if (discarded.get() == null) throw new AssertionError("lost pending product");
         check("one", one);
         check("two", two);
         "#,
@@ -6285,7 +6530,14 @@ fn entity_probe_registry_roots_survive_gc() {
         "#,
         "",
     );
-    assert_eq!(r["verdict"], "ran-clean", "{r}");
+    assert_probe_ran(&r, &[&freeze_failure("entity.entityprobe.discard")]);
+    let registered: Vec<_> = r["registrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(registered, ["entityprobe:one", "entityprobe:two"], "{r}");
 }
 
 fn assert_intrusive_hook_stops_build(owner: &str, hook: &str) {
@@ -6296,7 +6548,7 @@ fn assert_intrusive_hook_stops_build(owner: &str, hook: &str) {
     "#;
     let members = "public static boolean armed;";
     let clean = entity_probe_with(body, "", members, "");
-    assert_eq!(clean["verdict"], "ran-clean", "{clean}");
+    assert_probe_ran(&clean, &[]);
     assert_eq!(
         clean["registrations"].as_array().unwrap().len(),
         1,
@@ -6325,7 +6577,7 @@ fn assert_intrusive_hook_stops_build(owner: &str, hook: &str) {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_intrusive_holder_hook_stops_build_before_registration() {
     assert_intrusive_hook_stops_build(
         "net.minecraft.core.Holder$Reference",
@@ -6340,7 +6592,7 @@ public abstract class Width {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_concrete_registry_hook_stops_build_before_registration() {
     // ENTITY_TYPE uses DefaultedMappedRegistry. A Mixin may introduce
     // createIntrusiveHolder here even though vanilla only inherits it.
@@ -6363,7 +6615,7 @@ public abstract class Width<T> extends net.minecraft.core.MappedRegistry<T> {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn entity_probe_transitive_hooks_count() {
     for (target, hook, body, method) in [
         (
@@ -6764,6 +7016,340 @@ public class Poi {
             );
             assert_eq!(calls, 0, "{}", r["unknown_host_calls"]);
         }
+    }
+}
+
+/// A mod whose access widener opens `TYPE_BY_STATE` and puts its own states there, as
+/// VillagersPlus does. Every other use of the map, and of an unknown previous holder, refuses.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn poi_map_field_row_keeps_a_mods_own_puts() {
+    const POI: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    // javac needs the field public, as Loom's widened jar has it.
+    let stub = w.path().join("stub");
+    javac(
+        &i.cp,
+        &[write(
+            &w.path().join("stub-src/PoiTypes.java"),
+            r#"package net.minecraft.world.entity.ai.village.poi;
+public class PoiTypes {
+    public static java.util.Map<Object, Object> TYPE_BY_STATE;
+}"#,
+        )],
+        &stub,
+    );
+    let classes = w.path().join("classes");
+    javac(
+        &format!("{}:{}", stub.display(), i.cp),
+        &[write(
+            &w.path().join("src/fx/Poi.java"),
+            r#"package fx;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.entity.ai.village.poi.PoiType;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.StateDefinition;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+public class Poi {
+    static final class Stone extends Block {
+        Stone(BlockBehaviour.Properties properties) { super(properties); }
+        @Override protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(BlockStateProperties.LIT);
+        }
+    }
+    static final class Held extends Holder.Reference<PoiType> {
+        Held() { super(Type.STAND_ALONE, null, null, null); }
+    }
+    static java.util.List<BlockState> stone(String name) {
+        var key = ResourceKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("poimap", name));
+        return new Stone(BlockBehaviour.Properties.of().setId(key)).getStateDefinition().getPossibleStates();
+    }
+    public static void puts() {
+        Object first = new Held(), second = new Held();
+        var states = stone("first");
+        states.forEach(state -> {
+            if (PoiTypes.TYPE_BY_STATE.put(state, first) != null) throw new AssertionError("held");
+        });
+        if (PoiTypes.TYPE_BY_STATE.put(states.get(1), second) != first) throw new AssertionError("lost");
+    }
+    public static void reads() {
+        PoiTypes.TYPE_BY_STATE.get(stone("second").get(0));
+    }
+    // The refused read left the map unseen, so the put stands and its answer is unknown.
+    public static void ignored() {
+        PoiTypes.TYPE_BY_STATE.put(stone("third").get(0), new Held());
+    }
+    public static void previous() {
+        if (PoiTypes.TYPE_BY_STATE.put(stone("fourth").get(0), new Held()) == null) return;
+        throw new AssertionError("answered");
+    }
+}"#,
+        )],
+        &classes,
+    );
+    let metadata = json!({"schemaVersion":1, "id":"poimap", "version":"1",
+        "accessWidener":"poi.accesswidener",
+        "entrypoints":{"main":["fx.Poi::puts", "fx.Poi::reads", "fx.Poi::ignored", "fx.Poi::previous"]}});
+    let mut files = vec![
+        (
+            "fabric.mod.json".to_owned(),
+            metadata.to_string().into_bytes(),
+        ),
+        (
+            "poi.accesswidener".to_owned(),
+            format!(
+                "accessWidener v2 official\naccessible field {POI} TYPE_BY_STATE Ljava/util/Map;\n"
+            )
+            .into_bytes(),
+        ),
+    ];
+    for name in ["Poi", "Poi$Stone", "Poi$Held"] {
+        let name = format!("fx/{name}.class");
+        let bytes = fs::read(classes.join(&name)).unwrap();
+        files.push((name, bytes));
+    }
+    let jar = w.path().join("poimap.jar");
+    fs::write(&jar, zip(files)).unwrap();
+    for r in [
+        server_report(&i, w.path(), &[&jar]),
+        client_report(&i, w.path(), &[&jar]),
+    ] {
+        let failed: Vec<&str> = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|text| text.as_str().unwrap())
+            .collect();
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert!(
+            failed[0].contains("java/util/Map#get")
+                && failed[0].contains(&format!(
+                    "unknown value from counted host call {POI}#TYPE_BY_STATE:Ljava/util/Map; was used"
+                )),
+            "{failed:?}"
+        );
+        assert!(
+            failed[1].contains(&format!(
+                "unknown value from counted host call {POI}#TYPE_BY_STATE.put("
+            )),
+            "{failed:?}"
+        );
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        for (call, times) in [
+            (format!("{POI}#TYPE_BY_STATE:Ljava/util/Map;"), 6),
+            (
+                format!(
+                    "{POI}#TYPE_BY_STATE.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+                ),
+                2,
+            ),
+            ("decaf/PoiTypes#<states not delivered>()V".to_owned(), 5),
+        ] {
+            assert!(calls.contains(&json!([call, times])), "{call}: {calls:?}");
+        }
+    }
+}
+
+/// `PoiTypes.register` (Magnum Torch, through Puzzles Lib) and Fabric API's `PoiHelper.register`
+/// (Chef's Delight) on a mod's own blocks. The map's puts hand back what the calls left there.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn poi_type_registrations_keep_the_registrys_holder_and_every_state() {
+    const POI: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    // The release shim opens `register`, but not the field.
+    let stub = w.path().join("stub");
+    javac(
+        &i.cp,
+        &[write(
+            &w.path().join("stub-src/PoiTypes.java"),
+            r#"package net.minecraft.world.entity.ai.village.poi;
+import java.util.Map;
+import java.util.Set;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.block.state.BlockState;
+public class PoiTypes {
+    public static Map<Object, Object> TYPE_BY_STATE;
+    public static PoiType register(Registry<PoiType> registry, ResourceKey<PoiType> key,
+            Set<BlockState> states, int maxTickets, int validRange) { return null; }
+}"#,
+        )],
+        &stub,
+    );
+    let classes = w.path().join("classes");
+    javac(
+        &format!("{}:{}", stub.display(), i.cp),
+        &[write(
+            &w.path().join("src/fx/Poi.java"),
+            r#"package fx;
+import com.google.common.collect.ImmutableSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import net.fabricmc.fabric.api.object.builder.v1.world.poi.PoiHelper;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.entity.ai.village.poi.PoiType;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.StateDefinition;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+public class Poi {
+    static final class Stone extends Block {
+        Stone(BlockBehaviour.Properties properties) { super(properties); }
+        @Override protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(BlockStateProperties.LIT);
+        }
+    }
+    static final class Held extends Holder.Reference<PoiType> {
+        Held() { super(Type.STAND_ALONE, null, null, null); }
+    }
+    static Identifier id(String name) { return Identifier.fromNamespaceAndPath("poireg", name); }
+    static ResourceKey<PoiType> key(String name) {
+        return ResourceKey.create(Registries.POINT_OF_INTEREST_TYPE, id(name));
+    }
+    static Block stone(String name) {
+        return new Stone(BlockBehaviour.Properties.of().setId(ResourceKey.create(Registries.BLOCK, id(name))));
+    }
+    static List<BlockState> states(Block block) { return block.getStateDefinition().getPossibleStates(); }
+    static PoiType register(String name, Set<BlockState> states) {
+        return PoiTypes.register(BuiltInRegistries.POINT_OF_INTEREST_TYPE, key(name), states, 2, 3);
+    }
+    static void check(boolean held, String what) { if (!held) throw new AssertionError(what); }
+    // The registry's own holder, which it hands out again as the same object.
+    static Object holder(String name) {
+        var holder = BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(key(name));
+        check(holder == BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(key(name)), "holder " + name);
+        return holder;
+    }
+    static void held(BlockState state, Object holder, String what) {
+        check(PoiTypes.TYPE_BY_STATE.put(state, new Held()) == holder, what);
+    }
+    public static void registers() {
+        var states = states(stone("one"));
+        PoiType type = register("one", ImmutableSet.copyOf(states));
+        check(type.matchingStates().size() == 2 && type.is(states.get(0)) && type.is(states.get(1)), "states");
+        check(type.maxTickets() == 2 && type.validRange() == 3, "numbers");
+        check(BuiltInRegistries.POINT_OF_INTEREST_TYPE.getValue(id("one")) == type, "registered type");
+        for (BlockState state : states) held(state, holder("one"), "one");
+    }
+    public static void helper() {
+        Block first = stone("first"), second = stone("second");
+        PoiType type = PoiHelper.register(id("helper"), 4, 5, first, second, first);
+        check(type.matchingStates().size() == 4, "helper states");
+        check(type.maxTickets() == 4 && type.validRange() == 5, "helper numbers");
+        check(BuiltInRegistries.POINT_OF_INTEREST_TYPE.getValue(id("helper")) == type, "helper type");
+        for (BlockState state : states(first)) held(state, holder("helper"), "first");
+        for (BlockState state : states(second)) held(state, holder("helper"), "second");
+    }
+    // The second type is registered, takes the state before the duplicate and the duplicate, and
+    // never reaches the last one.
+    public static void twice() {
+        var old = states(stone("old"));
+        var fresh = states(stone("fresh"));
+        register("old", Set.of(old.get(0)));
+        var mixed = new LinkedHashSet<BlockState>(List.of(fresh.get(0), old.get(0), fresh.get(1)));
+        boolean threw = false;
+        try {
+            register("fresh", mixed);
+        } catch (Throwable duplicate) {
+            threw = true;
+        }
+        check(threw, "a second type was accepted");
+        held(fresh.get(0), holder("fresh"), "before the duplicate");
+        held(old.get(0), holder("fresh"), "the duplicate");
+        held(fresh.get(1), null, "after the duplicate");
+    }
+    // The game throws on a second registration of a key. The host counts it, and the map is unseen.
+    public static void again() {
+        register("one", Set.copyOf(states(stone("again"))));
+        if (PoiTypes.TYPE_BY_STATE.put(states(stone("last")).get(0), new Held()) == null) return;
+        throw new AssertionError("answered");
+    }
+}"#,
+        )],
+        &classes,
+    );
+    let metadata = json!({"schemaVersion":1, "id":"poireg", "version":"1",
+        "accessWidener":"poi.accesswidener",
+        "entrypoints":{"main":["fx.Poi::registers", "fx.Poi::helper", "fx.Poi::twice", "fx.Poi::again"]}});
+    let mut files = vec![
+        (
+            "fabric.mod.json".to_owned(),
+            metadata.to_string().into_bytes(),
+        ),
+        (
+            "poi.accesswidener".to_owned(),
+            format!(
+                "accessWidener v2 official\naccessible field {POI} TYPE_BY_STATE Ljava/util/Map;\n"
+            )
+            .into_bytes(),
+        ),
+    ];
+    for name in ["Poi", "Poi$Stone", "Poi$Held"] {
+        let name = format!("fx/{name}.class");
+        let bytes = fs::read(classes.join(&name)).unwrap();
+        files.push((name, bytes));
+    }
+    let jar = w.path().join("poireg.jar");
+    fs::write(&jar, zip(files)).unwrap();
+    for r in [
+        server_report(&i, w.path(), &[&jar]),
+        client_report(&i, w.path(), &[&jar]),
+    ] {
+        let failed: Vec<&str> = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|text| text.as_str().unwrap())
+            .collect();
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        // The duplicate's text is not supported yet (`balm_poi_invoker_records_a_mods_own_states`).
+        assert!(failed[0].contains("StateHolder#toString"), "{failed:?}");
+        assert!(
+            failed[1].contains(&format!("{POI}#TYPE_BY_STATE.put(")),
+            "{failed:?}"
+        );
+        let calls: Vec<(&str, u64)> = r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row[0].as_str().unwrap(), row[1].as_u64().unwrap()))
+            .filter(|(call, _)| call.contains("/poi/Poi") || call.contains("decaf/PoiTypes#"))
+            .collect();
+        let register = format!(
+            "{POI}#register(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/util/Set;II)Lnet/minecraft/world/entity/ai/village/poi/PoiType;"
+        );
+        let put = format!(
+            "{POI}#TYPE_BY_STATE.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+        );
+        let read = format!("{POI}#TYPE_BY_STATE:Ljava/util/Map;");
+        let mut wanted = vec![
+            // Four answered registrations and ten puts.
+            ("decaf/PoiTypes#<states not delivered>()V", 14),
+            ("decaf/PoiTypes#<type not delivered>()V", 4),
+            (read.as_str(), 10),
+            (register.as_str(), 1),
+            (put.as_str(), 1),
+        ];
+        wanted.sort_unstable();
+        let mut calls = calls;
+        calls.sort_unstable();
+        assert_eq!(calls, wanted, "{}", r["unknown_host_calls"]);
     }
 }
 

@@ -336,6 +336,7 @@ public final class DfuCodecs {
         Object processorNameCodec;
         String rgbName;
         Object compoundNameCodec;
+        Object materialNameCodec;
         OptionalDefault emptyComponents;
         OptionalDefault targetX;
         String optionalStackName;
@@ -532,7 +533,7 @@ public final class DfuCodecs {
     }
 
     private record CodecField(long epoch, boolean mappingSource, boolean authlib,
-            boolean blockState, boolean placement, boolean compoundName) {}
+            boolean blockState, boolean placement, boolean exactName) {}
 
     /**
      * A field with an unknown DFU name cannot be safely materialized as a Codec$2.
@@ -541,12 +542,12 @@ public final class DfuCodecs {
      * This JNI upcall holds the bridge state, so it must never call mod code.
      */
     private static void admitCodecField(Object receiver, long epoch, boolean mappingSource,
-            boolean authlib, boolean blockState, boolean placement, boolean compoundName) {
+            boolean authlib, boolean blockState, boolean placement, boolean exactName) {
         if (Driver.loader == null || !(receiver instanceof Placeholder)) return;
         var fields = session().countedCodecFields;
         synchronized (fields) {
             fields.put(receiver, new CodecField(epoch, mappingSource, authlib, blockState, placement,
-                    compoundName));
+                    exactName));
         }
     }
 
@@ -641,10 +642,11 @@ public final class DfuCodecs {
         return field != null && (!mappingOnly || field.mappingSource());
     }
 
-    /** CompoundTag.CODEC, read while no selected Mixin could have changed the stored codec. */
-    static boolean admittedCompoundName(Object receiver) {
+    /** CompoundTag.CODEC or Material.CODEC, read while no selected Mixin could have changed
+     * the stored codec or anything its name holds. */
+    static boolean admittedExactName(Object receiver) {
         CodecField field = liveCodecField(receiver);
-        return field != null && field.compoundName();
+        return field != null && field.exactName();
     }
 
     static boolean admittedPlacement(Object receiver) {
@@ -4830,6 +4832,51 @@ public final class DfuCodecs {
                     codec.getField("PASSTHROUGH").get(null), unused, unused);
         }
         return state.compoundNameCodec.toString();
+    }
+
+    private static final String SPRITE_MATERIAL = "net/minecraft/client/resources/model/sprite/Material";
+
+    // 26.3 Material.<clinit> bci 0..56: either(Identifier.CODEC.xmap(..), create(record)).xmap(..).
+    // Only DFU formats this graph, once, into the outer Codec$2's name String. The getters are
+    // not part of a decoder's name. The record constructor is: UnitDecoder prints its identity,
+    // so link the same reference with Material as the caller, as soundRecordText does.
+    static String materialText() throws Throwable {
+        SessionState state = session();
+        if (state.materialNameCodec == null) {
+            ClassLoader parent = DfuCodecs.class.getClassLoader();
+            String pkg = "com.mojang.serialization.";
+            Class<?> codec = Class.forName(pkg + "Codec", false, parent);
+            Class<?> material = Driver.classFor(SPRITE_MATERIAL);
+            Class<?> id = Driver.classFor(IDENTIFIER);
+            if (!Carriers.isShim(material) || !Carriers.isShim(id)
+                    || !Carriers.pinnedClass(material, "2c26dfe6aa7940fd51a6ac4029e36f41f6f0ced7d6a535715bd2921dacf0c205")
+                    || !Carriers.pinnedClass(Class.forName(pkg + "codecs.EitherCodec", false, parent),
+                            "2f3827571901f4a2e5535e9090c8610890764c800ebc3147bfcba60299668db3")
+                    || !recordPairAvailable(parent)
+                    || !isAvailable(IDENTIFIER, "CODEC")) return null;
+            Function<Object, Object> unused = value -> {
+                throw Bridge.countAndRefuse(SPRITE_MATERIAL, "CODEC",
+                        "Lcom/mojang/serialization/Codec;", "codec name conversion");
+            };
+            MethodHandles.Lookup lookup = ownerLookup(SPRITE_MATERIAL);
+            Object create = java.lang.invoke.LambdaMetafactory.metafactory(lookup, "apply",
+                    MethodType.methodType(BiFunction.class),
+                    MethodType.methodType(Object.class, Object.class, Object.class),
+                    lookup.findConstructor(material, MethodType.methodType(void.class, id, boolean.class)),
+                    MethodType.methodType(material, id, Boolean.class)).getTarget().invoke();
+            Object identifier = getOrBuildIdentifierCodec(codec,
+                    Class.forName(pkg + "DataResult", true, parent));
+            Method xmap = codec.getMethod("xmap", Function.class, Function.class);
+            Object simple = invokeUnwrapped(xmap, identifier, unused, unused);
+            Object sprite = invokeUnwrapped(codec.getMethod("fieldOf", String.class), identifier, "sprite");
+            Object translucent = invokeUnwrapped(
+                    codec.getMethod("optionalFieldOf", String.class, Object.class),
+                    codec.getField("BOOL").get(null), "force_translucent", Boolean.FALSE);
+            Object full = recordPair(sprite, unused, translucent, unused, create);
+            Object either = invokeUnwrapped(codec.getMethod("either", codec, codec), null, simple, full);
+            state.materialNameCodec = invokeUnwrapped(xmap, either, unused, unused);
+        }
+        return state.materialNameCodec.toString();
     }
 
     static String vectorText() throws Throwable {

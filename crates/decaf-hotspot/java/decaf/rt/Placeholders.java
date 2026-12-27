@@ -9,6 +9,7 @@ import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.constant.ConstantDescs.CD_String;
 
 import decaf.rt.placeholder.ManipulatorWrites;
+import decaf.rt.placeholder.PoiMapWrites;
 import java.lang.classfile.ClassFile;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
@@ -709,7 +710,8 @@ public final class Placeholders {
 
     // A counted mapping is a fresh placeholder. Keep the actual parent captures
     // alive exactly as long as that object, without adding it to the static field table.
-    private record Mapping(Object result, Object source, Object encoder, Object decoder) {}
+    // The name is DFU's eager one when the source's is known, else null.
+    private record Mapping(Object result, Object source, Object encoder, Object decoder, String name) {}
 
     private static boolean mapped(Object self, Object data) {
         return data instanceof Mapping m && m.result() == self
@@ -779,16 +781,30 @@ public final class Placeholders {
         return SET_FIELD.equals(callOf(self)) && DfuCodecs.admittedCodecField(self, false);
     }
 
-    public static String codecText(Object self, String site) {
+    private static final String MATERIAL_FIELD =
+            "net/minecraft/client/resources/model/sprite/Material#CODECLcom/mojang/serialization/Codec;";
+
+    public static String codecText(Object self, Object data, String site) {
+        String name = !(data instanceof Mapping m) ? knownText(self)
+                : Bridge.isDispatchThread() && !decaf.rt.sandbox.ModThreads.inTaskWindow()
+                        && mapped(self, m) ? m.name() : null;
+        if (name == null) throw used(self, site);
+        return name;
+    }
+
+    /** The exact name of an admitted static field, or null. */
+    private static String knownText(Object self) {
         if (Bridge.isDispatchThread() && !decaf.rt.sandbox.ModThreads.inTaskWindow()
                 && DfuCodecs.admittedCodecField(self, false)) {
             try {
-                String name = switch (callOf(self)) {
+                return switch (callOf(self)) {
                     case SET_FIELD -> DfuCodecs.structureSetText();
                     case "net/minecraft/util/ExtraCodecs#VECTOR3FLcom/mojang/serialization/Codec;" ->
                         DfuCodecs.vectorText();
                     case "net/minecraft/nbt/CompoundTag#CODECLcom/mojang/serialization/Codec;" ->
-                        DfuCodecs.admittedCompoundName(self) ? DfuCodecs.compoundText() : null;
+                        DfuCodecs.admittedExactName(self) ? DfuCodecs.compoundText() : null;
+                    case MATERIAL_FIELD ->
+                        DfuCodecs.admittedExactName(self) ? DfuCodecs.materialText() : null;
                     case RGB_FIELD,
                          "net/minecraft/core/UUIDUtil#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/storage/loot/predicates/LootItemCondition#DIRECT_CODECLcom/mojang/serialization/Codec;",
@@ -816,13 +832,12 @@ public final class Placeholders {
                         DfuCodecs.optionalStackText();
                     default -> null;
                 };
-                if (name != null) return name;
             } catch (Throwable unavailable) {
                 if (unavailable instanceof VirtualMachineError fatal) throw fatal;
                 // Unavailable parent implementation. Preserve the counted refusal.
             }
         }
-        throw used(self, site);
+        return null;
     }
 
     private static final String RGB_FIELD =
@@ -842,13 +857,15 @@ public final class Placeholders {
 
     /** DFU captures the default and defers the name in MapCodec.xmap.
      * As with BlockState, neither the enum codecs, the patch codec nor
-     * ExtraCodecs.POSITIVE_FLOAT (Codec.FLOAT.validate, a Codec$2)
-     * overrides Codec.optionalFieldOf(String, Object) in the pinned surface. */
+     * ExtraCodecs.POSITIVE_FLOAT and NON_EMPTY_STRING (Codec.FLOAT.validate
+     * and Codec.STRING.validate, each a Codec$2) overrides
+     * Codec.optionalFieldOf(String, Object) in the pinned surface. */
     public static void checkMappedOptional(Object self, Object data, Object fallback, String site) {
         if (!mapped(self, data) && !DfuCodecs.admittedBlockStateCodec(self)
                 && !(DfuCodecs.admittedCodecField(self, false) && switch (callOf(self)) {
                     case "net/minecraft/core/component/DataComponentPatch#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/util/ExtraCodecs#POSITIVE_FLOATLcom/mojang/serialization/Codec;",
+                         "net/minecraft/util/ExtraCodecs#NON_EMPTY_STRINGLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/levelgen/structure/placement/AbstractSpreadingStructurePlacement$FrequencyReductionMethod#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/levelgen/structure/placement/RandomSpreadType#CODECLcom/mojang/serialization/Codec;" -> true;
                     default -> false;
@@ -864,8 +881,9 @@ public final class Placeholders {
 
     /**
      * Codec.xmap and flatXmap wrap the functions and then build an eager
-     * string from the receiver. That string is unknown. Count this call as
-     * well as the original static field and return its own #705 result.
+     * string from the receiver. Count this call as well as the original
+     * static field and return its own #705 result. Only Material.CODEC's
+     * string is known here. DFU then reads it while it names an enclosing codec.
      */
     public static Object countedMapping(Object self, String name, Object encoder, Object decoder) {
         String owner = "com/mojang/serialization/Codec";
@@ -879,7 +897,10 @@ public final class Placeholders {
             Object result = forCall(codec, owner, name, MAP_SIG);
             Field data = result.getClass().getDeclaredField(MAPPING);
             data.setAccessible(true);
-            data.set(result, new Mapping(result, self, encoder, decoder));
+            // DFU 10.0.21 Codec.xmap/flatXmap, bci 14..18.
+            String text = MATERIAL_FIELD.equals(callOf(self)) ? knownText(self) : null;
+            if (text != null) text += name.equals("xmap") ? "[xmapped]" : "[flatXmapped]";
+            data.set(result, new Mapping(result, self, encoder, decoder, text));
             return result;
         } catch (ReflectiveOperationException | LinkageError unavailable) {
             throw used(self, owner + "#" + name + MAP_SIG);
@@ -1133,6 +1154,8 @@ public final class Placeholders {
      * refuses a placeholder receiver or argument.
      */
     public static Refused used(Object self, String site) {
+        // The game would have gone on, perhaps to write the map.
+        if (self instanceof PoiMapWrites) Bridge.exposePoiMap(false);
         return Refused.alreadyCounted(usedText(site, callOf(self)));
     }
 
@@ -1652,8 +1675,10 @@ public final class Placeholders {
                 }
                 if (mapping && method.getName().equals("toString") && descriptor.equals("()Ljava/lang/String;")) {
                     cb.withMethodBody("toString", MethodTypeDesc.of(CD_String),
-                            ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC, code -> code.aload(0).ldc(site)
-                                    .invokestatic(SELF, "codecText", MethodTypeDesc.of(CD_String, CD_Object, CD_String))
+                            ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC, code -> code.aload(0)
+                                    .aload(0).getfield(carrier, MAPPING, CD_Object).ldc(site)
+                                    .invokestatic(SELF, "codecText",
+                                            MethodTypeDesc.of(CD_String, CD_Object, CD_Object, CD_String))
                                     .areturn());
                     continue;
                 }

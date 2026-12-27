@@ -52,7 +52,8 @@
 //!   write a constant and clear uncertainty on that specific facet only.
 //! * Forged handles without matching live `origin` never authorize reads or mutations.
 
-pub use crate::helper_mixins::{HelperEdit, Pin};
+pub use crate::entity_type_mixins::EntityTypeEdit;
+pub use crate::helper_mixins::{HelperEdit, KEY_PAIR, Pin, VotePair};
 use crate::jar_object::{self, Numbers};
 use crate::{
     Host, HostKind, HostRef, MethodRef, NativeError, StdHost, Value, expect_float, expect_int,
@@ -84,6 +85,7 @@ pub const MOB_CATEGORY: &str = "net/minecraft/world/entity/MobCategory";
 pub(crate) const VEC3: &str = "net/minecraft/world/phys/Vec3";
 pub(crate) const UTIL: &str = "net/minecraft/util/Util";
 const DEPENDANT_NAME: &str = "net/minecraft/resources/DependantName";
+pub(crate) const REGISTRY: &str = "net/minecraft/core/Registry";
 const FEATURE_FLAGS: &str = "net/minecraft/world/flag/FeatureFlags";
 
 // EntityAttachment.<clinit> loads Fallback.AT_HEIGHT et al. Initializing
@@ -149,6 +151,8 @@ pub fn entity_companions(r: &MethodRef) -> &'static [&'static str] {
             // EntityType.<init> obtains its holder before returning the product.
             // MappedRegistry.createIntrusiveHolder calls Reference.createIntrusive.
             "net/minecraft/core/Holder$Reference",
+            // DefaultedRegistry, the call's interface, inherits createIntrusiveHolder from it.
+            REGISTRY,
         ],
         (ENTITY_BUILDER, "noLootTable") => &[DEPENDANT_NAME],
         (ENTITY_BUILDER, "eyeHeight")
@@ -268,6 +272,8 @@ pub(crate) fn boxed_factory(r: &MethodRef) -> bool {
 /// be untouched.
 #[derive(Debug, Default)]
 pub struct FactoryEdits {
+    /// Constructor only. Never authorizes a product getter or another companion.
+    pub entity_type: Option<EntityTypeEdit>,
     pub category: Option<CategoryCapacityEdit>,
     pub helpers: Vec<HelperEdit>,
 }
@@ -279,6 +285,12 @@ impl FactoryEdits {
             let edit = self.helpers.iter().find(|edit| edit.owner() == owner)?;
             Some(edit.current(host, r))
         };
+        if owner == ENTITY_TYPE {
+            return self
+                .entity_type
+                .as_ref()
+                .map(|proof| proof.current(host, r));
+        }
         if owner != MOB_CATEGORY {
             return helper(owner);
         }
@@ -289,11 +301,72 @@ impl FactoryEdits {
                     .all(|name| helper(name).unwrap_or_else(|| !host.entity_owner_hooked(name)))
         })
     }
+
+    /// The proof that only holds for a loot table key with a settled history. The caller has to
+    /// tell it whether that key is live ([`HelperEdit::set_loot_key_live`]).
+    pub fn key_lifetime(&mut self) -> Option<&mut HelperEdit> {
+        self.helpers.iter_mut().find(|edit| edit.keeps_keys())
+    }
 }
 
 impl StdHost {
+    /// Whether `build` on `receiver` is known to make no loot table key.
+    pub fn entity_build_without_loot(&self, receiver: &Value) -> bool {
+        live_handle(receiver, ENTITY_BUILDER).is_some_and(|(k, origin)| {
+            self.entity_builder
+                .entity_builders
+                .get(&k)
+                .is_some_and(|row| {
+                    row.origin == origin
+                        && row.explicit_no_loot
+                        && !row.whole_builder_tainted
+                        && row.uncertain & facet::LOOT == 0
+                })
+        })
+    }
+
+    /// The loot table key that `build(key)` on `receiver` makes or finds. `None` when it makes
+    /// none, or when the name is unknown.
+    pub fn entity_build_loot_key(&self, receiver: &Value, key: &Value) -> Option<Value> {
+        if self.entity_build_without_loot(receiver) {
+            return None;
+        }
+        Some(default_entity_loot_table(&extract_resource_key_id(key)?))
+    }
+
+    /// Whether `build` would hand out a loot table key whose first object may be gone, under a
+    /// proof that a Mixin may have kept it. An exact throw comes before that key is made.
+    fn build_key_unsettled(
+        &self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+        edits: Option<&FactoryEdits>,
+    ) -> bool {
+        let Some(proof) =
+            edits.and_then(|edits| edits.helpers.iter().find(|edit| edit.keeps_keys()))
+        else {
+            return false;
+        };
+        let [key] = args else {
+            return false;
+        };
+        let throws = self
+            .check_entity_builder_build(receiver, matches!(key, Value::Ref(None)))
+            .is_some_and(|checked| checked.is_err());
+        r.name == "build"
+            && !throws
+            && self
+                .entity_build_loot_key(receiver, key)
+                .is_some_and(|loot| !self.loot_key_settled(&loot, proof.loot_key_live()))
+    }
+
     /// Whether some companion of `r` may be changed and `edits` does not clear it.
-    fn entity_companion_unproven(&self, r: &MethodRef, edits: Option<&FactoryEdits>) -> bool {
+    pub(crate) fn entity_companion_unproven(
+        &self,
+        r: &MethodRef,
+        edits: Option<&FactoryEdits>,
+    ) -> bool {
         entity_companions(r).iter().any(|&owner| {
             match edits.and_then(|edits| edits.current(self, r, owner)) {
                 Some(current) => !current,
@@ -514,10 +587,20 @@ struct EntityBuilderRow {
     loot_null: bool,
     peaceful: bool,
     track_deltas: bool,
+    /// Some attachment setter may have stored a null `Vec3` that `attachments` does not show, so
+    /// `build` may throw. A point made from floats is never null, whatever the floats are. Those
+    /// only set `facet::ATTACHMENTS`.
+    points_unread: bool,
     uncertain: u32,
 }
 
 impl EntityBuilderRow {
+    /// An attachment setter ran, or may have, with points the host cannot name.
+    fn forget_points(&mut self) {
+        self.points_unread = true;
+        self.uncertain |= facet::ATTACHMENTS;
+    }
+
     fn forget_settings(&mut self) {
         // An unmodelled setter may replace even a known null. No later
         // individual setter establishes what the rest of the builder holds.
@@ -525,6 +608,7 @@ impl EntityBuilderRow {
         self.dimensions_present = None;
         self.loot_null = false;
         self.whole_builder_tainted = true;
+        self.points_unread = true;
         self.uncertain = facet::ALL;
     }
 
@@ -570,6 +654,7 @@ impl EntityBuilderRow {
             loot_null: false,
             peaceful: true,
             track_deltas: true,
+            points_unread: false,
             uncertain,
         }
     }
@@ -1169,8 +1254,54 @@ impl StdHost {
         Some(validate_entity_builder_build(row, key_is_null))
     }
 
-    /// For a report: what `entity_type_builder_call` knows too little about to `build`
-    /// `receiver`, in the order it asks. Decides nothing.
+    /// Whether this `build` leaves what the proofs of `helper_mixins` cover, from its operands.
+    ///
+    /// * `Util`: `build` first runs `Util.fetchChoiceType`, and with it `SharedConstants` and
+    ///   `DataFixers`, whose Mixins no proof has read. `lookup_skipped` states that it does not.
+    /// * `Vec3`: `List.copyOf` throws for a null point. The setters that take a `Vec3` refuse
+    ///   while the class has a Mixin, so a refused one may have stored a null. The ones that take
+    ///   floats store a `new Vec3`. An unproven float leaves the product's points unknown, not
+    ///   whether `build` returns it.
+    pub fn entity_build_outside_proof(
+        &self,
+        receiver: &Value,
+        lookup_skipped: bool,
+        edits: &FactoryEdits,
+    ) -> bool {
+        let cleared = |owner| edits.helpers.iter().any(|edit| edit.owner() == owner);
+        let points_known = || {
+            live_handle(receiver, ENTITY_BUILDER).is_some_and(|(k, origin)| {
+                let row = self.entity_builder.entity_builders.get(&k);
+                row.is_some_and(|row| row.origin == origin && !row.points_unread)
+            })
+        };
+        (cleared(UTIL) && !lookup_skipped) || (cleared(VEC3) && !points_known())
+    }
+
+    /// Whether `build(key)` never reaches `Util.fetchChoiceType`. Vanilla reads the key first, so
+    /// a null one throws before it. Fabric's `EntityTypeBuilderMixin` wraps the call and answers
+    /// null for every namespace but the game's. Its bytes are the bridge's to check.
+    fn entity_build_skips_schema(&mut self, key: &Value) -> bool {
+        if matches!(key, Value::Ref(None)) {
+            return true;
+        }
+        let wrapped = self.entity_mixins(ENTITY_BUILDER).is_some_and(|edits| {
+            edits.iter().any(|edit| {
+                edit.summary.mixin
+                    == "net/fabricmc/fabric/mixin/object/builder/EntityTypeBuilderMixin"
+            })
+        });
+        wrapped
+            && self.key_location(key).is_some_and(|location| {
+                host_ids::identifier_key(&location)
+                    .and_then(|id| id.split_once(':'))
+                    .is_some_and(|(namespace, _)| namespace != "minecraft")
+            })
+    }
+
+    /// For a report: what the host knows too little about to `build` `receiver`, in the order it
+    /// asks. A point that may be null only stops a `build` that needs a proof for `Vec3`
+    /// ([`Self::entity_build_outside_proof`]). Decides nothing.
     pub fn entity_build_blockers(&self, receiver: &Value) -> Vec<&'static str> {
         let row = live_handle(receiver, ENTITY_BUILDER).and_then(|(k, origin)| {
             let row = self.entity_builder.entity_builders.get(&k)?;
@@ -1180,6 +1311,10 @@ impl StdHost {
             return vec!["receiver_untracked"];
         };
         [
+            (
+                row.points_unread && self.entity_owner_hooked(VEC3),
+                "points_unknown",
+            ),
             (row.dimensions_present.is_none(), "dimensions_unknown"),
             (row.whole_builder_tainted, "builder_tainted"),
             (row.uncertain & facet::LOOT != 0, "loot_unknown"),
@@ -1429,7 +1564,7 @@ impl StdHost {
                     "vehicleAttachment" | "passengerAttachments" | "attach"
                 )
             }) {
-                row.uncertain |= facet::ATTACHMENTS;
+                row.forget_points();
             } else {
                 row.forget_settings();
             }
@@ -1449,10 +1584,19 @@ impl StdHost {
     }
 
     /// The game may have completed a counted `requiredFeatures` with a set Decaf cannot
-    /// name. Forget the builder's old set until an exact call replaces it. Products built
+    /// name. Forget the builder's old set until an exact call replaces it. It may as well have
+    /// stored the point of a counted attachment setter, which stays unknown. Products built
     /// earlier keep theirs, and any other call or receiver leaves every builder as it was.
     pub fn forget_refused_entity_features(&mut self, r: &MethodRef, receiver: &Value) {
-        if r.owner != ENTITY_BUILDER || r.name != "requiredFeatures" {
+        let attaches = matches!(
+            r.name.as_str(),
+            "vehicleAttachment"
+                | "passengerAttachments"
+                | "attach"
+                | "ridingOffset"
+                | "nameTagOffset"
+        );
+        if r.owner != ENTITY_BUILDER || !(attaches || r.name == "requiredFeatures") {
             return;
         }
         let Some((k, origin)) = live_handle(receiver, ENTITY_BUILDER) else {
@@ -1461,8 +1605,12 @@ impl StdHost {
         if let Some(row) = self.entity_builder.entity_builders.get_mut(&k)
             && row.origin == origin
         {
-            row.required_features = None;
-            row.uncertain |= facet::FEATURES;
+            if attaches {
+                row.forget_points();
+            } else {
+                row.required_features = None;
+                row.uncertain |= facet::FEATURES;
+            }
         }
     }
 
@@ -2083,12 +2231,25 @@ impl StdHost {
             self.forget_refused_entity_features(r, receiver);
             return Some(self.unknown_host_call(r));
         }
+        if let (Some(edits), "build", [key]) = (edits, r.name.as_str(), args)
+            && r.owner == ENTITY_BUILDER
+            && !edits.helpers.is_empty()
+        {
+            let lookup_skipped = self.entity_build_skips_schema(key);
+            if self.entity_build_outside_proof(receiver, lookup_skipped, edits) {
+                return Some(self.unknown_host_call(r));
+            }
+        }
 
         // 1. `EntityType$Builder` methods (gate before `entity_registration`!)
         if r.owner == ENTITY_BUILDER || marker == Some(ENTITY_BUILDER) {
             if !verified_entity_builder && self.entity_owner_hooked(ENTITY_BUILDER) {
                 self.forget_refused_entity_features(r, receiver);
                 return Some(self.unknown_host_call(r));
+            }
+            if self.build_key_unsettled(r, receiver, args, edits) {
+                self.record_counted_host_call(r);
+                return Some(Err(NativeError::UnknownHostCall(r.clone())));
             }
             return self.entity_type_builder_call(r, receiver, args, numbers);
         }
@@ -2330,7 +2491,7 @@ impl StdHost {
                     } else {
                         let Some(coords) = vec3_coords(elem) else {
                             if let Some(row) = self.entity_builder.entity_builders.get_mut(&k) {
-                                row.uncertain |= facet::ATTACHMENTS;
+                                row.forget_points();
                             }
                             return Some(self.unknown_host_call(r));
                         };
@@ -2348,7 +2509,7 @@ impl StdHost {
                 } else {
                     let Some(coords) = vec3_coords(&args[0]) else {
                         if let Some(row) = self.entity_builder.entity_builders.get_mut(&k) {
-                            row.uncertain |= facet::ATTACHMENTS;
+                            row.forget_points();
                         }
                         return Some(self.unknown_host_call(r));
                     };
@@ -2398,7 +2559,7 @@ impl StdHost {
                 } else {
                     let Some(coords) = vec3_coords(&args[1]) else {
                         if let Some(row) = self.entity_builder.entity_builders.get_mut(&k) {
-                            row.uncertain |= facet::ATTACHMENTS;
+                            row.forget_points();
                         }
                         return Some(self.unknown_host_call(r));
                     };
@@ -4960,6 +5121,42 @@ mod tests {
     #[test]
     fn a_hook_on_the_entity_registry_class_stops_build_before_allocation() {
         assert_intrusive_hook_stops_build("net/minecraft/core/DefaultedMappedRegistry");
+    }
+
+    #[test]
+    fn a_hook_on_the_registry_interface_stops_build_before_allocation() {
+        assert_intrusive_hook_stops_build(REGISTRY);
+    }
+
+    /// `build` gives the product its one holder. The host does not have that object, before
+    /// registration or after.
+    #[test]
+    fn the_holder_of_a_built_entity_still_counts() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut next = 0;
+        let misc = mob_category(&mut host, &mut next, "MISC");
+        let b = make_builder(&mut host, &mut next, misc);
+        let entity = build_entity(&mut host, &mut next, &b, "demo:held");
+        let holder = method(
+            ENTITY_TYPE,
+            "builtInRegistryHolder",
+            "()Lnet/minecraft/core/Holder$Reference;",
+        );
+        assert!(!is_modeled_entity_type_getter(
+            &holder.name,
+            &holder.descriptor
+        ));
+        for registered in [false, true] {
+            if registered {
+                register(&mut host, "minecraft:entity_type", "demo:held", &entity);
+            }
+            let counts = host.unknown_host_call_count();
+            assert!(matches!(
+                host.invoke_instance(&holder, &entity, &[]),
+                Err(NativeError::UnknownHostCall(ref call)) if call == &holder
+            ));
+            assert_eq!(host.unknown_host_call_count(), counts + 1);
+        }
     }
 
     #[test]

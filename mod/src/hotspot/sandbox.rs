@@ -880,6 +880,7 @@ fn counted<'l>(
             // A failed receiver lookup must not bypass the normal count or its effects.
             let preparation = before(s, env, &call);
             let answer = s.host().unknown_operand_call(&call);
+            s.note_counted_poi_write(&call);
             bridge::attribute_member(s, &call);
             match effect {
                 FileEffect::Classify(tier) => s.model_context().note_counted_call(&call, tier),

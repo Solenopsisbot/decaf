@@ -318,6 +318,13 @@ impl LaunchMixinDecisions {
         self.by_target.get(class).map_or(&[], Vec::as_slice)
     }
 
+    /// Whether the launch could not say if `mixin` applies, and saw no target of it but `target`.
+    /// A Mixin whose target loaded too early has a known vote, so this is false for it.
+    pub(crate) fn undecided_on(&self, mixin: &str, target: &str) -> bool {
+        matches!(self.mixins.get(mixin), Some(LaunchMixinDecision::Uncertain(targets))
+            if targets.len() == 1 && targets.contains(target))
+    }
+
     pub(crate) fn targets(&self) -> impl Iterator<Item = &String> {
         self.by_target.keys()
     }

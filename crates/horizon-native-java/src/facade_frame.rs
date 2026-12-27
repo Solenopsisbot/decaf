@@ -1,4 +1,5 @@
-//! The item frame a player attacks: which class it is, four of its getters, and `setInvisible`.
+//! The item frame, plain or glow, a player attacks: which class it is, four of its getters, and
+//! `setInvisible`.
 //!
 //! Kiwi's `KUtil.onAttackEntity` asks an attacked entity `instanceof ItemFrame`, then
 //! `getItem().isEmpty()`, `isNoGravity()`, `isInvulnerable()`, and later
@@ -10,14 +11,16 @@
 //! `getSharedFlag(5)`, and `isInvulnerable()` is `isPermanentlyInvulnerable()` or
 //! `isTemporarilyInvulnerable()`. `setInvisible(on)` is `setSharedFlag(5, on)`, which sets a byte
 //! of the entity data; that calls `onSyncedDataUpdated`, which does nothing for this byte on a
-//! frame.
+//! frame. `GlowItemFrame` extends `ItemFrame` and overrides its five sounds and
+//! `getFrameItemStack()` only, so all of this is its own too.
 //!
 //! **What the façade does:**
 //!
 //! - **The class.** The entity a firing names with the kind `minecraft:item_frame` is an
-//!   `ItemFrame` itself ([`StdHost::attacked_frame_class`]). Only its tracked incarnation is, so an
-//!   id the game gave to another entity since is never taken for it. A glow item frame is another
-//!   class and is not claimed.
+//!   `ItemFrame` itself, one of `minecraft:glow_item_frame` a `GlowItemFrame`
+//!   ([`StdHost::attacked_frame_class`]). Only its tracked incarnation is, so an id the game gave
+//!   to another entity since is never taken for it. A call through `GlowItemFrame` on a plain
+//!   frame refuses.
 //! - **The facts** are [`FacadeFrame`], read from the game as the attack starts
 //!   (`mod/src/server_facts.rs`). A fact it did not settle refuses (counted).
 //! - **The stack** is one object for the whole firing, as every listener gets the one object the
@@ -33,18 +36,22 @@
 //! - **A write the game never saw** (`setItem`, a refused `setInvisible`) ends the reads until the next
 //!   listener ([`StdHost::note_unanswered_world_call`]).
 //! - **Mixins.** Decaf weaves none into a game class, so the methods an answer rests on are asked
-//!   about ([`StdHost::game_method_untouched`]). Two pack Mixins inject into
-//!   `Entity.isInvulnerable` and return at once for a frame: Traveler's Backpack's acts on an
-//!   `ItemEntity` only, LibJF's on a `LivingEntity` only. Each is known by its SHA-256.
+//!   about ([`StdHost::game_method_untouched`]), on the frame's own class and every one above it.
+//!   Two pack Mixins inject into `Entity.isInvulnerable` and return at once for a frame:
+//!   Traveler's Backpack's acts on an `ItemEntity` only, LibJF's on a `LivingEntity` only. Each
+//!   is known by its SHA-256.
+//!   Debugify's MC-123450 gates only the sound in `setItem(stack, updateNeighbours)`.
+//!   The stack has already been stored when that handler runs.
 
 use crate::events::{EventFacade, EventFiring, FacadeFrame, FrameWrite, GameEvent};
 use crate::facade_world::{STACK, event_stack_identity, filled, stack_member};
 use crate::game_object::{entity_value, handle_key};
 use crate::{HostRef, MethodRef, NativeError, StdHost, Value};
 
-/// The one entity type this models.
-pub(crate) const KIND: &str = "minecraft:item_frame";
+const KIND: &str = "minecraft:item_frame";
+const GLOW_KIND: &str = "minecraft:glow_item_frame";
 const FRAME: &str = "net/minecraft/world/entity/decoration/ItemFrame";
+const GLOW_FRAME: &str = "net/minecraft/world/entity/decoration/GlowItemFrame";
 const ENTITY: &str = "net/minecraft/world/entity/Entity";
 const ITEM_STACK: &str = "net/minecraft/world/item/ItemStack";
 /// `ItemFrame` and its superclasses.
@@ -54,6 +61,8 @@ const RECEIVERS: [&str; 4] = [
     "net/minecraft/world/entity/decoration/BlockAttachedEntity",
     ENTITY,
 ];
+/// `GlowItemFrame` and its superclasses.
+const GLOW_RECEIVERS: [&str; 5] = [GLOW_FRAME, FRAME, RECEIVERS[1], RECEIVERS[2], ENTITY];
 
 type Method = (&'static str, &'static str);
 const GET_ITEM: Method = ("getItem", "()Lnet/minecraft/world/item/ItemStack;");
@@ -62,11 +71,14 @@ const INVISIBLE: Method = ("isInvisible", "()Z");
 const INVULNERABLE: Method = ("isInvulnerable", "()Z");
 const SET_INVISIBLE: Method = ("setInvisible", "(Z)V");
 
+/// The `setItem` that stores the stack; the other one calls it.
+const STORE_ITEM: Method = ("setItem", "(Lnet/minecraft/world/item/ItemStack;Z)V");
+
 /// What reads and writes the fact behind each getter.
 const ITEM_BEHIND: &[Method] = &[
     GET_ITEM,
     ("setItem", "(Lnet/minecraft/world/item/ItemStack;)V"),
-    ("setItem", "(Lnet/minecraft/world/item/ItemStack;Z)V"),
+    STORE_ITEM,
 ];
 const NO_GRAVITY_BEHIND: &[Method] = &[NO_GRAVITY, ("setNoGravity", "(Z)V")];
 const INVISIBLE_BEHIND: &[Method] = &[
@@ -143,6 +155,32 @@ const NOT_FOR_FRAMES: [(&str, [u8; 32]); 2] = [
     ),
 ];
 
+/// The exact class of an entity of the type `kind`, then its superclasses. `None` for a type that
+/// is no item frame.
+fn classes(kind: &str) -> Option<&'static [&'static str]> {
+    match kind {
+        KIND => Some(&RECEIVERS),
+        GLOW_KIND => Some(&GLOW_RECEIVERS),
+        _ => None,
+    }
+}
+
+/// Whether entities of the type `kind` are item frames.
+pub(crate) fn is_frame(kind: &str) -> bool {
+    classes(kind).is_some()
+}
+
+/// The Mixin on `ItemFrame.setItem(ItemStack, boolean)` that only decides whether it makes a sound
+/// (module docs).
+const SOUND_ONLY: [(&str, [u8; 32]); 1] = [(
+    "dev/isxander/debugify/mixins/basic/mc123450/ItemFrameMixin",
+    [
+        0xa6, 0xc2, 0x77, 0x21, 0x00, 0xed, 0x26, 0xc0, 0x76, 0x97, 0x9e, 0x66, 0x77, 0xb7, 0x8b,
+        0x69, 0x6a, 0xf1, 0xdd, 0x65, 0xc6, 0x41, 0xa7, 0x12, 0x52, 0x91, 0xf2, 0xe5, 0xa3, 0xba,
+        0xe8, 0x06,
+    ],
+)];
+
 /// The key of the frame the firing names, when its incarnation is tracked.
 fn frame_key(firing: &EventFiring) -> Option<String> {
     let entity = firing.context.entity.as_ref()?;
@@ -150,7 +188,7 @@ fn frame_key(firing: &EventFiring) -> Option<String> {
 }
 
 fn tracked_key(facade: &EventFacade, id: i32, kind: &str) -> Option<String> {
-    if kind != KIND || !facade.entity_incarnations.contains_key(&id) {
+    if !is_frame(kind) || !facade.entity_incarnations.contains_key(&id) {
         return None;
     }
     // A listed player of that id would be the player's object, never a frame.
@@ -180,17 +218,17 @@ pub(crate) fn attacked_stack(
     )))
 }
 
-/// The getter `r` names and the methods its answer rests on, through any class of a frame.
+/// The getter `r` names and the methods its answer rests on, through any class of either frame.
 fn read(r: &MethodRef) -> Option<(Method, &'static [Method])> {
     let owner = r.owner.as_str();
     let (method, behind) = match (r.name.as_str(), r.descriptor.as_str()) {
-        GET_ITEM if owner == FRAME => (GET_ITEM, ITEM_BEHIND),
+        GET_ITEM if matches!(owner, FRAME | GLOW_FRAME) => (GET_ITEM, ITEM_BEHIND),
         NO_GRAVITY => (NO_GRAVITY, NO_GRAVITY_BEHIND),
         INVISIBLE => (INVISIBLE, INVISIBLE_BEHIND),
         INVULNERABLE => (INVULNERABLE, INVULNERABLE_BEHIND),
         _ => return None,
     };
-    RECEIVERS.contains(&owner).then_some((method, behind))
+    GLOW_RECEIVERS.contains(&owner).then_some((method, behind))
 }
 
 /// Whether `r` is one of the four getters.
@@ -198,16 +236,16 @@ pub(crate) fn is_read(r: &MethodRef) -> bool {
     read(r).is_some()
 }
 
-/// Whether `r` is `setInvisible`, through any class of a frame.
+/// Whether `r` is `setInvisible`, through any class of either frame.
 pub(crate) fn is_write(r: &MethodRef) -> bool {
     (r.name.as_str(), r.descriptor.as_str()) == SET_INVISIBLE
-        && RECEIVERS.contains(&r.owner.as_str())
+        && GLOW_RECEIVERS.contains(&r.owner.as_str())
 }
 
 impl StdHost {
-    /// The exact class of `handle` where the running firing proves it: `ItemFrame` for the item
-    /// frame it is about, `ItemStack` for what that frame holds. An embedder that makes real Java
-    /// objects asks this before it makes one.
+    /// The exact class of `handle` where the running firing proves it: `ItemFrame` or
+    /// `GlowItemFrame` for the item frame it is about, `ItemStack` for what that frame holds. An
+    /// embedder that makes real Java objects asks this before it makes one.
     pub fn attacked_frame_class(&self, handle: &HostRef) -> Option<&'static str> {
         let firing = self.game_event.as_deref()?;
         let key = handle.key();
@@ -215,15 +253,24 @@ impl StdHost {
         {
             return Some(ITEM_STACK);
         }
-        (frame_key(firing).as_deref() == Some(key)).then_some(FRAME)
+        let class = *classes(&firing.context.entity.as_ref()?.kind)?.first()?;
+        (frame_key(firing).as_deref() == Some(key)).then_some(class)
     }
 
     /// Whether `receiver` is the item frame of the running attack.
     pub(crate) fn is_attacked_frame(&self, receiver: &Value) -> bool {
-        self.game_event.as_deref().is_some_and(|firing| {
-            firing.event == GameEvent::AttackEntity
-                && handle_key(receiver).is_some_and(|key| frame_key(firing).as_deref() == Some(key))
-        })
+        self.attacked_frame_classes(receiver).is_some()
+    }
+
+    /// The exact class of `receiver`, then its superclasses, when it is the item frame of the
+    /// running attack.
+    fn attacked_frame_classes(&self, receiver: &Value) -> Option<&'static [&'static str]> {
+        let firing = self.game_event.as_deref()?;
+        let key = handle_key(receiver)?;
+        if firing.event != GameEvent::AttackEntity || frame_key(firing).as_deref() != Some(key) {
+            return None;
+        }
+        classes(&firing.context.entity.as_ref()?.kind)
     }
 
     /// The answer to a getter [`is_read`] accepts on the attacked frame `receiver`, or `None`
@@ -235,8 +282,9 @@ impl StdHost {
         args: &[Value],
     ) -> Option<Value> {
         let (method, behind) = read(r)?;
+        let owners = self.attacked_frame_classes(receiver)?;
         if !args.is_empty()
-            || !self.is_attacked_frame(receiver)
+            || !owners.contains(&r.owner.as_str())
             || self.unavailable_server_read(receiver, r)
             || !self.players_settled()
         {
@@ -251,7 +299,8 @@ impl StdHost {
             INVISIBLE => flag(frame.invisible),
             _ => flag(frame.invulnerable),
         }?;
-        self.frame_read_kept(method, behind).then_some(answer)
+        self.frame_read_kept(owners, method, behind)
+            .then_some(answer)
     }
 
     /// `setInvisible` on the attacked frame `receiver`: recorded for the embedder and read back
@@ -268,8 +317,9 @@ impl StdHost {
             [Value::Int(1)] => true,
             _ => return None,
         };
+        let owners = self.attacked_frame_classes(receiver)?;
         if !is_write(r)
-            || !self.is_attacked_frame(receiver)
+            || !owners.contains(&r.owner.as_str())
             || self.unavailable_server_read(receiver, r)
             || !self.players_settled()
         {
@@ -280,7 +330,7 @@ impl StdHost {
         if !frame.writable
             || frame.invisible.is_none()
             || firing.frame_write == FrameWrite::Refused
-            || !self.frame_write_kept()
+            || !self.frame_write_kept(owners)
         {
             return None;
         }
@@ -290,13 +340,13 @@ impl StdHost {
         Some(Value::Void)
     }
 
-    /// Whether no Mixin of the launch may change what `setInvisible` does to a frame, or what
-    /// `isInvisible` answers after it.
-    fn frame_write_kept(&self) -> bool {
+    /// Whether no Mixin of the launch may change what `setInvisible` does to a frame of the class
+    /// and superclasses `owners`, or what `isInvisible` answers after it.
+    fn frame_write_kept(&self, owners: &[&str]) -> bool {
         let none = |_: &str| false;
         let (updated, descriptor) = DATA_UPDATED;
-        self.frame_read_kept(INVISIBLE, INVISIBLE_BEHIND)
-            && RECEIVERS
+        self.frame_read_kept(owners, INVISIBLE, INVISIBLE_BEHIND)
+            && owners
                 .iter()
                 .all(|owner| self.game_method_untouched(owner, updated, descriptor, &none))
             && DATA_WRITE.iter().all(|&(owner, (name, descriptor))| {
@@ -304,19 +354,24 @@ impl StdHost {
             })
     }
 
-    /// Whether no Mixin of the launch may change what the getter answers for a frame.
-    fn frame_read_kept(&self, method: Method, behind: &[Method]) -> bool {
+    /// Whether no Mixin of the launch may change what the getter answers for a frame of the class
+    /// and superclasses `owners`.
+    fn frame_read_kept(&self, owners: &[&str], method: Method, behind: &[Method]) -> bool {
         let none = |_: &str| false;
-        let not_for_frames = |mixin: &str| {
-            NOT_FOR_FRAMES
+        let pinned = |files: &[(&str, [u8; 32])], mixin: &str| {
+            files
                 .iter()
                 .any(|(name, digest)| *name == mixin && self.launch_mixin_is(name, digest))
         };
-        let on_frame = RECEIVERS.iter().all(|owner| {
+        let not_for_frames = |mixin: &str| pinned(&NOT_FOR_FRAMES, mixin);
+        let sound_only = |mixin: &str| pinned(&SOUND_ONLY, mixin);
+        let on_frame = owners.iter().all(|owner| {
             behind.iter().all(|&(name, descriptor)| {
                 let known: &dyn Fn(&str) -> bool =
                     if *owner == ENTITY && (name, descriptor) == INVULNERABLE {
                         &not_for_frames
+                    } else if *owner == FRAME && (name, descriptor) == STORE_ITEM {
+                        &sound_only
                     } else {
                         &none
                     };
@@ -326,7 +381,7 @@ impl StdHost {
         // The other three rest on the entity's data; its invulnerability is two plain fields.
         on_frame
             && (method == INVULNERABLE
-                || (RECEIVERS.iter().all(|owner| {
+                || (owners.iter().all(|owner| {
                     self.game_method_untouched(
                         owner,
                         "getEntityData",
@@ -381,6 +436,11 @@ mod tests {
     const IS_EMPTY: Method = ("isEmpty", "()Z");
     const COUNT: Method = ("getCount", "()I");
     const FLAGS: [Method; 3] = [NO_GRAVITY, INVISIBLE, INVULNERABLE];
+    /// Each frame's type, its class and what a mod may name its methods through.
+    const FRAMES: [(&str, &str, &[&str]); 2] = [
+        (KIND, FRAME, &RECEIVERS),
+        (GLOW_KIND, GLOW_FRAME, &GLOW_RECEIVERS),
+    ];
 
     fn method(owner: &str, (name, descriptor): Method) -> MethodRef {
         MethodRef {
@@ -440,8 +500,12 @@ mod tests {
     }
 
     fn host(frame: FacadeFrame) -> StdHost {
+        host_of(KIND, frame)
+    }
+
+    fn host_of(kind: &str, frame: FacadeFrame) -> StdHost {
         let mut host = StdHost::new();
-        host.set_game_event_firing(Some(firing(GameEvent::AttackEntity, KIND, Some(frame))));
+        host.set_game_event_firing(Some(firing(GameEvent::AttackEntity, kind, Some(frame))));
         host
     }
 
@@ -479,9 +543,86 @@ mod tests {
             assert_eq!(host.unknown_host_call_count(), 0);
         }
         assert!(is_read(&method(FRAME, GET_ITEM)));
+        assert!(is_read(&method(GLOW_FRAME, GET_ITEM)));
         assert!(!is_read(&method(ENTITY, GET_ITEM)));
         assert!(!is_read(&method("demo/Frame", INVISIBLE)));
         assert!(!is_read(&method(FRAME, ("setInvisible", "(Z)V"))));
+    }
+
+    /// Kiwi's reads and its write, on a glow frame, through every class it has.
+    #[test]
+    fn a_glow_frame_is_its_own_class_and_answers_as_a_frame() {
+        let target = entity("9/4");
+        for on in 0..3 {
+            let flags = [0, 1, 2].map(|index| Some(index == on));
+            let mut host = host_of(GLOW_KIND, frame(held("minecraft:map"), flags));
+            assert_eq!(class(&host, &target), Some(GLOW_FRAME));
+            for owner in GLOW_RECEIVERS {
+                for (index, call) in FLAGS.into_iter().enumerate() {
+                    let expected = Value::Int(i32::from(index == on));
+                    assert_eq!(ask(&mut host, &target, owner, call), Some(expected));
+                }
+            }
+            assert_eq!(host.unknown_host_call_count(), 0);
+        }
+        for (item, is_empty) in [(held("minecraft:map"), 0), (Some(None), 1)] {
+            let mut host = host_of(GLOW_KIND, frame(item, [Some(false); 3]));
+            let stack = ask(&mut host, &target, FRAME, GET_ITEM).unwrap();
+            assert_eq!(class(&host, &stack), Some(ITEM_STACK));
+            let again = ask(&mut host, &target, GLOW_FRAME, GET_ITEM);
+            assert_eq!(again, Some(stack.clone()));
+            let empty = ask(&mut host, &stack, ITEM_STACK, IS_EMPTY);
+            assert_eq!(empty, Some(Value::Int(is_empty)));
+        }
+        for owner in GLOW_RECEIVERS {
+            let mut host = host_of(GLOW_KIND, settled());
+            for on in [0, 1] {
+                assert!(set(&mut host, &target, owner, Value::Int(on)), "{owner}");
+                assert_eq!(pending(&host), FrameWrite::Invisible(on == 1));
+                let answer = ask(&mut host, &target, GLOW_FRAME, INVISIBLE);
+                assert_eq!(answer, Some(Value::Int(on)), "{owner}");
+            }
+        }
+    }
+
+    /// What a glow frame has not settled, or may not write, refuses as on a plain one.
+    #[test]
+    fn a_glow_frame_refuses_what_a_frame_refuses() {
+        let target = entity("9/4");
+        let mut unsettled = host_of(GLOW_KIND, FacadeFrame::default());
+        assert_eq!(class(&unsettled, &target), Some(GLOW_FRAME));
+        for call in FLAGS.into_iter().chain([GET_ITEM]) {
+            assert_eq!(ask(&mut unsettled, &target, FRAME, call), None);
+        }
+        assert!(!set(&mut unsettled, &target, FRAME, Value::Int(1)));
+        assert_eq!(pending(&unsettled), FrameWrite::Refused);
+        let unwritable = FacadeFrame {
+            writable: false,
+            ..settled()
+        };
+        let mut unwritable = host_of(GLOW_KIND, unwritable);
+        assert!(!set(&mut unwritable, &target, FRAME, Value::Int(0)));
+        assert_eq!(pending(&unwritable), FrameWrite::Refused);
+        // Another incarnation, no incarnation, another entity.
+        for key in ["9/3", "9/5", "9", "8/4"] {
+            let mut host = host_of(GLOW_KIND, settled());
+            assert_eq!(class(&host, &entity(key)), None, "{key}");
+            assert_eq!(ask(&mut host, &entity(key), FRAME, INVISIBLE), None);
+            assert!(!set(&mut host, &entity(key), FRAME, Value::Int(0)));
+            assert_eq!(pending(&host), FrameWrite::None, "{key}");
+        }
+    }
+
+    /// A plain frame is no `GlowItemFrame`: Java cannot make that call on it.
+    #[test]
+    fn a_plain_frame_answers_nothing_through_the_glow_class() {
+        let mut host = host(settled());
+        let target = entity("9/4");
+        for call in FLAGS.into_iter().chain([GET_ITEM]) {
+            assert_eq!(ask(&mut host, &target, GLOW_FRAME, call), None);
+        }
+        assert!(!set(&mut host, &target, GLOW_FRAME, Value::Int(0)));
+        assert_eq!(pending(&host), FrameWrite::Refused);
     }
 
     #[test]
@@ -545,9 +686,9 @@ mod tests {
             assert_eq!(ask(&mut first, &entity(key), FRAME, INVISIBLE), None);
         }
         for kind in [
-            "minecraft:glow_item_frame",
             "minecraft:painting",
             "demo:item_frame",
+            "demo:glow_item_frame",
         ] {
             let mut host = StdHost::new();
             let other = firing(GameEvent::AttackEntity, kind, Some(settled()));
@@ -568,9 +709,11 @@ mod tests {
         assert_eq!(class(&host, &entity("9")), None);
         assert_eq!(ask(&mut host, &entity("9"), FRAME, INVISIBLE), None);
         // A right click names the frame too, but reads none of its facts.
-        host.set_game_event_firing(Some(firing(GameEvent::UseEntity, KIND, Some(settled()))));
-        assert_eq!(class(&host, &entity("9/4")), Some(FRAME));
-        assert_eq!(ask(&mut host, &entity("9/4"), FRAME, INVISIBLE), None);
+        for (kind, exact, _) in FRAMES {
+            host.set_game_event_firing(Some(firing(GameEvent::UseEntity, kind, Some(settled()))));
+            assert_eq!(class(&host, &entity("9/4")), Some(exact));
+            assert_eq!(ask(&mut host, &entity("9/4"), FRAME, INVISIBLE), None);
+        }
         // Outside a firing nothing is known.
         host.set_game_event_firing(None);
         assert_eq!(class(&host, &entity("9/4")), None);
@@ -637,8 +780,9 @@ mod tests {
             assert_eq!(pending(&other), FrameWrite::None, "{key}");
         }
         for (event, kind) in [
-            (GameEvent::AttackEntity, "minecraft:glow_item_frame"),
+            (GameEvent::AttackEntity, "minecraft:painting"),
             (GameEvent::UseEntity, KIND),
+            (GameEvent::UseEntity, GLOW_KIND),
         ] {
             let mut host = StdHost::new();
             host.set_game_event_firing(Some(firing(event, kind, Some(settled()))));
@@ -694,25 +838,32 @@ mod tests {
     /// The write rests on more than the read does: the data's setter and its callback.
     #[test]
     fn a_mixin_that_may_change_the_write_refuses_it() {
-        let written = |mixins: GameMixins| {
-            let mut host = host(settled());
-            host.install_game_mixins(mixins);
-            set(&mut host, &entity("9/4"), FRAME, Value::Int(0))
-        };
-        assert!(written(GameMixins::Absent));
-        assert!(!written(GameMixins::Pending));
-        for (target, expected) in RECEIVERS.into_iter().map(|owner| (owner, false)).chain([
-            ("net/minecraft/network/syncher/SynchedEntityData", false),
-            (
-                "net/minecraft/network/syncher/SynchedEntityData$DataItem",
-                false,
-            ),
-            ("net/minecraft/world/item/Item", true),
-        ]) {
-            let rows = [("demo/Unread".to_owned(), [target.to_owned()].into())].into();
-            let selected = Selection::build(&rows, vec![], &|_| None);
-            let answer = written(GameMixins::Selected(selected.into()));
-            assert_eq!(answer, expected, "{target}");
+        for (kind, _, owners) in FRAMES {
+            let written = |mixins: GameMixins| {
+                let mut host = host_of(kind, settled());
+                host.install_game_mixins(mixins);
+                set(&mut host, &entity("9/4"), FRAME, Value::Int(0))
+            };
+            assert!(written(GameMixins::Absent));
+            assert!(!written(GameMixins::Pending));
+            // One on `GlowItemFrame` changes glow frames alone.
+            for (target, expected) in GLOW_RECEIVERS
+                .into_iter()
+                .map(|owner| (owner, !owners.contains(&owner)))
+                .chain([
+                    ("net/minecraft/network/syncher/SynchedEntityData", false),
+                    (
+                        "net/minecraft/network/syncher/SynchedEntityData$DataItem",
+                        false,
+                    ),
+                    ("net/minecraft/world/item/Item", true),
+                ])
+            {
+                let rows = [("demo/Unread".to_owned(), [target.to_owned()].into())].into();
+                let selected = Selection::build(&rows, vec![], &|_| None);
+                let answer = written(GameMixins::Selected(selected.into()));
+                assert_eq!(answer, expected, "{kind} {target}");
+            }
         }
     }
 
@@ -751,27 +902,149 @@ mod tests {
     /// A Mixin that cannot be read refuses what rests on its class.
     #[test]
     fn a_mixin_that_may_change_the_read_refuses_it() {
-        let answers = |mixins: GameMixins| {
-            let mut host = host(settled());
-            host.install_game_mixins(mixins);
-            [GET_ITEM, NO_GRAVITY, INVISIBLE, INVULNERABLE]
-                .map(|call| ask(&mut host, &entity("9/4"), FRAME, call).is_some())
-        };
-        assert_eq!(answers(GameMixins::Absent), [true; 4]);
-        assert_eq!(answers(GameMixins::Pending), [false; 4]);
-        let data = "net/minecraft/network/syncher/SynchedEntityData";
-        let rows = RECEIVERS
+        for (kind, _, owners) in FRAMES {
+            let answers = |mixins: GameMixins| {
+                let mut host = host_of(kind, settled());
+                host.install_game_mixins(mixins);
+                [GET_ITEM, NO_GRAVITY, INVISIBLE, INVULNERABLE]
+                    .map(|call| ask(&mut host, &entity("9/4"), FRAME, call).is_some())
+            };
+            assert_eq!(answers(GameMixins::Absent), [true; 4]);
+            assert_eq!(answers(GameMixins::Pending), [false; 4]);
+            let data = "net/minecraft/network/syncher/SynchedEntityData";
+            // One on `GlowItemFrame` changes glow frames alone.
+            let rows = GLOW_RECEIVERS
+                .into_iter()
+                .map(|owner| (owner, [!owners.contains(&owner); 4]))
+                .chain([
+                    (data, [false, false, false, true]),
+                    ("net/minecraft/world/item/Item", [true; 4]),
+                ]);
+            for (target, expected) in rows {
+                let rows = [("demo/Unread".to_owned(), [target.to_owned()].into())].into();
+                let selected = Selection::build(&rows, vec![], &|_| None);
+                let answer = answers(GameMixins::Selected(selected.into()));
+                assert_eq!(answer, expected, "{kind} {target}");
+            }
+        }
+    }
+
+    /// The launch's selection when `name`, compiled from `source`, is its one Mixin on `target`
+    /// and `found` is its file's digest there. `None` without a javac.
+    fn one_mixin(
+        name: &str,
+        target: &str,
+        source: &str,
+        found: Option<[u8; 32]>,
+    ) -> Option<GameMixins> {
+        let path = format!("{name}.java");
+        let classes = javac(
+            "frame-one-mixin",
+            &[
+                (
+                    "com/llamalad7/mixinextras/injector/v2/WrapWithCondition.java",
+                    "package com.llamalad7.mixinextras.injector.v2; \
+                     import java.lang.annotation.*; \
+                     @Retention(RetentionPolicy.RUNTIME) public @interface WrapWithCondition { \
+                     String[] method(); org.spongepowered.asm.mixin.injection.At[] at(); }",
+                ),
+                (path.as_str(), source),
+            ],
+        )?;
+        let classes: BTreeMap<String, ClassFile> = classes
             .into_iter()
-            .map(|owner| (owner, [false; 4]))
-            .chain([
-                (data, [false, false, false, true]),
-                ("net/minecraft/world/item/Item", [true; 4]),
-            ]);
-        for (target, expected) in rows {
-            let rows = [("demo/Unread".to_owned(), [target.to_owned()].into())].into();
-            let selected = Selection::build(&rows, vec![], &|_| None);
-            let answer = answers(GameMixins::Selected(selected.into()));
-            assert_eq!(answer, expected, "{target}");
+            .map(|(name, bytes)| (name, ClassFile::parse(&bytes).unwrap()))
+            .collect();
+        let rows = [(name.to_owned(), [target.to_owned()].into())].into();
+        let mut selection = Selection::build(&rows, vec![], &|name| classes.get(name));
+        let mut launch = LaunchClasses::default();
+        if let Some(found) = found {
+            let edges = MixinInterfaces {
+                is_interface: false,
+                accessor: false,
+                declared: vec![],
+                soft: vec![],
+            };
+            launch.mixins.insert(name.to_owned(), (found, edges));
+        }
+        selection.launch_classes = Some(launch);
+        Some(GameMixins::Selected(selection.into()))
+    }
+
+    /// Debugify's MC-123450 fix, re-declared, on `method` of a frame.
+    fn sound_mixin(name: &str, method: &str) -> String {
+        let (package, simple) = name.rsplit_once('/').unwrap();
+        format!(
+            "package {}; import org.spongepowered.asm.mixin.*; \
+             import org.spongepowered.asm.mixin.injection.*; \
+             import com.llamalad7.mixinextras.injector.v2.WrapWithCondition; \
+             @Mixin(targets = \"net.minecraft.world.entity.decoration.ItemFrame\") \
+             public class {simple} {{ @WrapWithCondition(method = \"{method}\", \
+             at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/world/entity/decoration/\
+             ItemFrame;playSound(Lnet/minecraft/sounds/SoundEvent;FF)V\")) \
+             private boolean playSound(boolean updateNeighbours) {{ return updateNeighbours; }} }}",
+            package.replace('/', ".")
+        )
+    }
+
+    /// Debugify's Mixin passes by its file, in the one `setItem` it was read in.
+    #[test]
+    fn the_known_sound_mixin_leaves_the_frames_item() {
+        let [(known, digest)] = SOUND_ONLY;
+        let other = "demo/ItemFrameMixin";
+        let store = format!("{}{}", STORE_ITEM.0, STORE_ITEM.1);
+        let hand_on = "setItem(Lnet/minecraft/world/item/ItemStack;)V";
+        for (name, method, found, expected) in [
+            (known, store.as_str(), Some(digest), true),
+            (known, store.as_str(), Some([0; 32]), false),
+            (known, store.as_str(), None, false),
+            // Another Mixin there, whatever its file.
+            (other, store.as_str(), Some(digest), false),
+            // The same name and file in any other method behind the getter.
+            (known, "getItem", Some(digest), false),
+            (known, hand_on, Some(digest), false),
+            // A name alone selects both `setItem`s.
+            (known, "setItem", Some(digest), false),
+        ] {
+            for kind in [KIND, GLOW_KIND] {
+                let Some(mixins) = one_mixin(name, FRAME, &sound_mixin(name, method), found) else {
+                    return;
+                };
+                let mut host = host_of(kind, settled());
+                host.install_game_mixins(mixins);
+                let stack = ask(&mut host, &entity("9/4"), FRAME, GET_ITEM);
+                assert_eq!(stack.is_some(), expected, "{name} {method} {found:?}");
+                if let Some(stack) = stack {
+                    assert_eq!(
+                        ask(&mut host, &stack, ITEM_STACK, IS_EMPTY),
+                        Some(Value::Int(0))
+                    );
+                }
+                // It is in no other getter.
+                for call in FLAGS {
+                    assert!(ask(&mut host, &entity("9/4"), FRAME, call).is_some());
+                }
+            }
+        }
+    }
+
+    /// The known Mixin settles nothing the game did not, and an empty frame stays empty under it.
+    #[test]
+    fn the_known_sound_mixin_makes_no_item_up() {
+        let [(known, digest)] = SOUND_ONLY;
+        let store = format!("{}{}", STORE_ITEM.0, STORE_ITEM.1);
+        for (item, expected) in [
+            (None, None),
+            (Some(None), Some(crate::menu_models::empty_stack())),
+        ] {
+            let source = sound_mixin(known, &store);
+            let Some(mixins) = one_mixin(known, FRAME, &source, Some(digest)) else {
+                return;
+            };
+            let mut host = host(frame(item, [Some(false); 3]));
+            host.install_game_mixins(mixins);
+            let stack = ask(&mut host, &entity("9/4"), FRAME, GET_ITEM);
+            assert_eq!(stack, expected);
         }
     }
 
@@ -789,33 +1062,20 @@ mod tests {
                  public void hook(CallbackInfo ci) {{}} }}",
                 package.replace('/', ".")
             );
-            let path = format!("{name}.java");
-            let Some(classes) = javac("frame-invulnerable", &[(path.as_str(), source.as_str())])
-            else {
-                return;
-            };
-            let classes: BTreeMap<String, ClassFile> = classes
-                .into_iter()
-                .map(|(name, bytes)| (name, ClassFile::parse(&bytes).unwrap()))
-                .collect();
-            for (found, expected) in [(Some(digest), true), (Some([0; 32]), false), (None, false)] {
-                let rows = [(name.to_owned(), [ENTITY.to_owned()].into())].into();
-                let mut selection = Selection::build(&rows, vec![], &|name| classes.get(name));
-                let mut launch = LaunchClasses::default();
-                if let Some(found) = found {
-                    let edges = MixinInterfaces {
-                        is_interface: false,
-                        accessor: false,
-                        declared: vec![],
-                        soft: vec![],
-                    };
-                    launch.mixins.insert(name.to_owned(), (found, edges));
-                }
-                selection.launch_classes = Some(launch);
-                let mut host = host(settled());
-                host.install_game_mixins(GameMixins::Selected(selection.into()));
+            for (kind, found, expected) in [
+                (KIND, Some(digest), true),
+                (KIND, Some([0; 32]), false),
+                (KIND, None, false),
+                (GLOW_KIND, Some(digest), true),
+                (GLOW_KIND, Some([0; 32]), false),
+            ] {
+                let Some(mixins) = one_mixin(name, ENTITY, &source, found) else {
+                    return;
+                };
+                let mut host = host_of(kind, settled());
+                host.install_game_mixins(mixins);
                 let answer = ask(&mut host, &entity("9/4"), FRAME, INVULNERABLE);
-                assert_eq!(answer.is_some(), expected, "{name} {found:?}");
+                assert_eq!(answer.is_some(), expected, "{kind} {name} {found:?}");
                 // It is in no other getter.
                 assert!(ask(&mut host, &entity("9/4"), FRAME, INVISIBLE).is_some());
             }

@@ -166,6 +166,9 @@ at the content root.
   vanilla `BlockItem` subclasses, custom `Item` subclasses. The interpreter's builder inference only sees the
   `new Item(Properties)` / `new Block(Properties)` shapes; the fork's template vocabulary has
   fence/stairs/door templates but the runtime does not name the class a registration constructed.
+  HotSpot declares an exact `DoorBlock` using its set type's plain vanilla door when the
+  builder, state definition and set type are proven. Subclasses with their own interactions
+  remain undeclared (`hotspot_api/blocks/doors.rs`).
 - **A template other than `stick`/`stone`** without `META-INF/horizon-native.json`. The class a jar
   registered does not say "oak fence" or "iron block": that is `BlockBehaviour.Properties`/sound/
   map-colour detail the inference does not read.

@@ -213,7 +213,13 @@ impl State {
         {
             return Err(Fail::Refuse("route kind does not match the shim".into()));
         }
+        let unseen = self.backend.poi_map_exposed;
         self.backend.note_hooked_route_entry(&route);
+        if !unseen && super::poi_types::registers(&route.member) {
+            // Every write of an answered registration is kept. `boxed_answer` marks any other.
+            self.backend.poi_map_exposed = false;
+            self.backend.poi_register_open = true;
+        }
         Ok(route)
     }
 

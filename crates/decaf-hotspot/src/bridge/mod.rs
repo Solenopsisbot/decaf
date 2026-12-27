@@ -28,6 +28,7 @@ pub(crate) mod command_source;
 mod component_fields;
 mod effect_proofs;
 mod entity_data;
+mod entity_freeze;
 pub(crate) mod entity_refusals;
 mod equipment;
 mod fabric_attachment;
@@ -63,6 +64,7 @@ use block_items::BLOCK_ITEM_ID;
 use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
 use command_source::COMMAND_SOURCE;
 use file_to_id::FILE_TO_ID;
+use item_values::TOOL_MATERIAL;
 
 const DATA_PATCH: &str = "net/minecraft/core/component/DataComponentPatch";
 use handles::Handles;
@@ -83,7 +85,7 @@ use routes::{DfuCodecCall, Keeps, Route, Routes};
 pub use routes::{RouteKind, RouteSpec};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 /// Why a call could not be answered.
@@ -187,6 +189,8 @@ pub struct State {
     delayed_freeze: bool,
     /// Inside a Fabric main initializer that runs before that freeze.
     before_freeze: bool,
+    /// The entity types built before that freeze, on either side (`entity_freeze.rs`).
+    entity_types: entity_freeze::Window,
     /// The loader reviewed this whole client selection for `registerSimple`
     /// ([`State::admit_client_simple_registries`]). `registry_initialization` stays unset there.
     client_simple_registries: bool,
@@ -524,6 +528,11 @@ pub struct Backend {
     raw_component_builders: HashSet<String>,
     /// `PoiTypes`' map may hold states `poi_types.rs` has no entry for. Never cleared.
     poi_map_exposed: bool,
+    /// The boxed call being answered is one `poi_types.rs` may answer whole, so whether it
+    /// exposes the map is decided when it was not (`State::boxed_answer`).
+    poi_register_open: bool,
+    /// A mod stored `PoiTypes.TYPE_BY_STATE` itself, so a `put` may do anything. Never cleared.
+    poi_map_replaced: bool,
     /// The shim classes, to tell an object the JVM allocated from one.
     facts: Arc<Facts>,
 }
@@ -860,6 +869,48 @@ enum Fast {
 /// `Util` calling `make` through its own name, r21 review F6.4, as `ListTag`'s
 /// `CollectionTag` aliases). Empty when no session is installed.
 static FAST_ROUTES: RwLock<Vec<(i32, Fast)>> = RwLock::new(Vec::new());
+
+/// The calls that make a `ResourceKey` which a later `EntityType$Builder.build` may need.
+const KEY_CALLS: [(&str, &str, &str); 2] = [
+    (
+        block_items::RESOURCE_KEY,
+        "create",
+        hotspot_api::RESOURCE_KEY_CREATE,
+    ),
+    (
+        "net/minecraft/world/entity/EntityType$Builder",
+        "build",
+        "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/entity/EntityType;",
+    ),
+];
+/// No route has this id.
+const NO_ROUTE: i32 = i32::MIN;
+/// The installed session's routes for [`KEY_CALLS`].
+static KEY_ROUTES: [AtomicI32; 2] = [AtomicI32::new(NO_ROUTE), AtomicI32::new(NO_ROUTE)];
+/// One of them was refused before it had the state, so the host knows nothing of it: a call from
+/// a worker, or one inside another call.
+static KEY_CALL_MISSED: AtomicBool = AtomicBool::new(false);
+
+fn key_call_missed() -> bool {
+    KEY_CALL_MISSED.load(Ordering::Acquire)
+}
+
+fn note_missed_call(id: i32) {
+    if KEY_ROUTES
+        .iter()
+        .any(|route| route.load(Ordering::Acquire) == id)
+    {
+        KEY_CALL_MISSED.store(true, Ordering::Release);
+    }
+}
+
+/// Whether the game made a key in a `ResourceKey.create` that failed with `fail` here. It makes
+/// none when it throws for a null registry, and an unfinished call runs again.
+fn refused_key_create(r: &MethodRef, fail: &Fail) -> bool {
+    hotspot_api::resource_key_create(r)
+        && !matches!(fail, Fail::NullRegistry | Fail::Initialize(_))
+        && !matches!(fail, Fail::Throw { class, .. } if class == "java/lang/NullPointerException")
+}
 const LIST_TAG: &str = "net/minecraft/nbt/ListTag";
 const COMPOUND_TAG: &str = "net/minecraft/nbt/CompoundTag";
 const COMPOUND_TAGS_RUNTIME: &str = "decaf/rt/CompoundTags";
@@ -1603,6 +1654,11 @@ pub fn try_install(state: State) -> Result<Installation, String> {
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
     *FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner()) =
         fast_routes(&state.routes, state.pinned_fabric_surface());
+    for (route, (owner, name, descriptor)) in KEY_ROUTES.iter().zip(KEY_CALLS) {
+        let id = state.routes.declared(owner, name, descriptor);
+        route.store(id.unwrap_or(NO_ROUTE), Ordering::Release);
+    }
+    KEY_CALL_MISSED.store(false, Ordering::Release);
     registration_effects::FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
     SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     let session_id = state.session_id;
@@ -1783,6 +1839,13 @@ struct Refusal {
 
 impl Refusal {
     fn record(self, state: &mut State) {
+        // A mod that reached for an interface only a woven Mixin gives has asked for a change
+        // the host must know of (`StdHost::note_unwoven_interface`). It counts nothing.
+        if let Some(session) = state.backend.session.as_mut()
+            && session.host().is_some()
+        {
+            session.host_mut().note_unwoven_interface(&self.text);
+        }
         state.raised.push(self.text.clone());
         if !self.counted {
             state.refusals.push(self.text);
@@ -2412,12 +2475,16 @@ impl State {
             host_only: std::env::var_os("DECAF_HOST_ONLY").is_some(),
             raw_component_builders: HashSet::new(),
             poi_map_exposed: false,
+            poi_register_open: false,
+            poi_map_replaced: false,
             facts: Arc::clone(&facts),
         };
         // w1220 P5: this bridge marks the file root for a registration's own Fabric effects
         // (`registration_effects.rs`), so the host may leave declaration omissions to it.
         let mut host = host;
         host.enforce_registration_effects();
+        // Until a loader proves the delayed freeze and starts an entrypoint (`entity_freeze.rs`).
+        host.set_root_registry_open(false);
         host.use_jvm_resource_keys(facts.pinned_fabric_surface() && routes.uses_facts(&facts));
         backend.open_session(host, Arc::default(), routes.len());
         let loader_exact = crate::loader::exact::loader_exact_shims_present(&facts);
@@ -2444,6 +2511,7 @@ impl State {
             registry_initialization: None,
             delayed_freeze: false,
             before_freeze: false,
+            entity_types: entity_freeze::Window::default(),
             client_simple_registries: false,
             root_walk: root_stream::Walk::Unknown,
             schema_flag: Default::default(),
@@ -2856,6 +2924,7 @@ impl State {
         self.delayed_freeze = selected;
         self.before_freeze = false;
         self.client_simple_registries = false;
+        self.sync_root_registry();
     }
 
     /// Admit `registerSimple`, and nothing else that needs `install_registry_sync`, on a client
@@ -3508,6 +3577,7 @@ impl State {
                     | INTEGER_PROPERTY
                     | COLOR_COLLECTION
                     | BRUSHABLE_BLOCK
+                    | TOOL_MATERIAL
             )
         ) {
             return self.exact_shim_class(handle).is_some();
@@ -4383,6 +4453,12 @@ impl State {
                 "direct Consumable.Builder construction".into(),
             ));
         }
+        // The constructor is private. Only the factories' answers are modelled.
+        if cls == REGISTRY_BUILDER && allow_unlinked_exact_shim {
+            return Err(Fail::Refuse(
+                "direct FabricRegistryBuilder construction".into(),
+            ));
+        }
         if !allow_unlinked_exact_shim && is_verified_exact_shim(&cls) {
             return Err(Fail::Refuse(format!(
                 "stale cross-session exact shim {cls}"
@@ -4435,6 +4511,10 @@ impl State {
             }
             let text = string_value(env, <&JString>::from(&key))?;
             env.delete_local_ref(key)?;
+            if text == poi_types::MAP_KEY {
+                // The game's own code gets the map, and may write it.
+                self.backend.poi_map_exposed = true;
+            }
             Value::Host(HostRef::new(HostKind::UnknownValue, text))
         } else if cls == "sun/nio/fs/UnixPath" {
             let text_obj = env
@@ -4665,7 +4745,12 @@ impl State {
         // identities. A class name on a different host handle never does.
         if matches!(
             exact,
-            OPS | SCOREBOARD | PLAY_LISTENER | LEVEL_RESOURCE | ABILITIES | ITEM_FRAME
+            OPS | SCOREBOARD
+                | PLAY_LISTENER
+                | LEVEL_RESOURCE
+                | ABILITIES
+                | ITEM_FRAME
+                | GLOW_ITEM_FRAME
         ) {
             return None;
         }
@@ -4707,6 +4792,14 @@ impl State {
                 || (handle.kind() == HostKind::BlockStateProperty && handle.canonical()))
                 || !self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts))
+        {
+            return None;
+        }
+        // Only the objects of ToolMaterial's static finals. A mod's own record is a Java
+        // object already, and its handle names the class too.
+        if exact == TOOL_MATERIAL
+            && (!self.pinned_fabric_surface()
+                || !self.backend.host().is_tool_material_constant(handle))
         {
             return None;
         }
@@ -4756,6 +4849,11 @@ impl State {
             && (!self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts)
                 || !self.backend.host().owns_consumable_builder(handle))
+        {
+            return None;
+        }
+        if exact == REGISTRY_BUILDER
+            && (handle.kind() != HostKind::RegistryBuilder || !self.pinned_fabric_surface())
         {
             return None;
         }
@@ -6024,6 +6122,18 @@ impl State {
             {
                 return Err(Fail::Refuse("unaudited InteractionResult shim".into()));
             }
+            if carrier == TOOL_MATERIAL
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isToolMaterialShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited ToolMaterial shim".into()));
+            }
             if event_stack
                 && !env
                     .call_static_method(
@@ -6133,6 +6243,18 @@ impl State {
             {
                 return Err(Fail::Refuse("unaudited consumable builder shim".into()));
             }
+            if carrier == REGISTRY_BUILDER
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isRegistryBuilderShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited registry builder shim".into()));
+            }
             let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
             (obj, class.class == declared)
         };
@@ -6153,7 +6275,12 @@ impl State {
         }
         let pin = self.should_session_pin(&value);
         self.pin_current_player(env, &value, &obj)?;
+        // No live object had this name, so this is a new one.
+        let new_key = (carrier == block_items::RESOURCE_KEY).then(|| value.clone());
         let id = self.adopt(env, &obj, value)?;
+        if let Some(key) = new_key {
+            self.backend.host().note_new_resource_key(&key);
+        }
         if let Some(keys) = keys {
             self.block_items.hold(id, keys);
         }
@@ -6493,8 +6620,7 @@ impl State {
         // attachment_codec.rs identifies the non-null CompoundTag.CODEC.
         // Static records also dereference EntityType.CODEC for xmap.
         // The eager name makes the mapping a second counted operation.
-        // Material's name holds its record's constructor lambda, so its
-        // mappings (validate included) stay counted in the same way.
+        // Material's mappings (validate included) count in the same way.
         let mapping_source = field.name == "CODEC"
             && matches!(
                 field.owner,
@@ -6506,7 +6632,8 @@ impl State {
         // <clinit> (javap): Material 32..56 Codec.either(..).xmap (Codec$2),
         // Vec2 102..125 FLOAT.listOf().comapFlatMap (Codec$2), Style$Serializer
         // 11..17 MAP_CODEC.codec() (MapCodecCodec), ExtraCodecs 501..513
-        // FLOAT.validate (Codec$2). None overrides a registration default.
+        // FLOAT.validate and 763..776 STRING.validate (Codec$2). None
+        // overrides a registration default.
         // A selected Mixin that could change the stored codec leaves the
         // read an ordinary counted placeholder.
         let declaration = matches!(
@@ -6516,7 +6643,10 @@ impl State {
                 "CODEC"
             ) | ("net/minecraft/world/phys/Vec2", "CODEC")
                 | ("net/minecraft/network/chat/Style$Serializer", "CODEC")
-                | ("net/minecraft/util/ExtraCodecs", "POSITIVE_FLOAT")
+                | (
+                    "net/minecraft/util/ExtraCodecs",
+                    "POSITIVE_FLOAT" | "NON_EMPTY_STRING"
+                )
         );
         let compound = field.owner == "net/minecraft/nbt/CompoundTag" && field.name == "CODEC";
         let unchanged = (declaration || compound)
@@ -6527,6 +6657,16 @@ impl State {
         if declaration && !unchanged {
             return Ok(());
         }
+        // Material's name also holds the name of the codec Identifier.<clinit>
+        // stores. A Mixin elsewhere in Identifier cannot change that name.
+        let exact_name = unchanged
+            && (compound
+                || (field.owner == "net/minecraft/client/resources/model/sprite/Material"
+                    && self.backend.host().game_method_exact(
+                        "net/minecraft/resources/Identifier",
+                        "<clinit>",
+                        "()V",
+                    )));
         let tag_entry = field.owner == "net/minecraft/tags/TagEntry" && field.name == "CODEC";
         if !oracle
             && !registration
@@ -6582,9 +6722,9 @@ impl State {
                         .into(),
                 ),
                 JValue::Bool(placement.into()),
-                // The mapping admission above predates the Mixin gate. Only
-                // the exact name depends on it.
-                JValue::Bool((compound && unchanged).into()),
+                // CompoundTag's mapping admission above predates the Mixin
+                // gate. Only the exact name depends on it.
+                JValue::Bool(exact_name.into()),
             ],
         )?;
         Ok(())
@@ -7218,6 +7358,43 @@ impl State {
         recv: &JObject,
         args: Option<&JObjectArray>,
     ) -> Result<Produced<'l>, Fail> {
+        let answer = self.boxed_route_answer(env, id, kind, recv, args);
+        if std::mem::take(&mut self.backend.poi_register_open)
+            && !matches!(answer, Ok(Produced::PoiType(_)))
+        {
+            // Counted or refused, where the game writes its map.
+            self.backend.poi_map_exposed = true;
+        }
+        if let Err(fail) = &answer
+            && let Some(route) = self.routes.get(id).cloned()
+            && refused_key_create(&route.member, fail)
+        {
+            // An operand may have been refused before the dispatch, which notes its own.
+            let args = args.filter(|args| !args.is_null());
+            let decoded = if let Some(args) = args
+                && !env.exception_check().unwrap_or(true)
+            {
+                let decoded = self.args(env, args, &route.params, None).ok();
+                block_entities::clear_pending_exception(env);
+                decoded
+            } else {
+                None
+            };
+            self.backend
+                .host()
+                .note_refused_key_create(&route.member, decoded.as_deref());
+        }
+        answer
+    }
+
+    fn boxed_route_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        id: i32,
+        kind: Option<RouteKind>,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Produced<'l>, Fail> {
         // Binds models, checks the route's kind and notes it (w1220 P5 re-check, R-P1-2).
         let route = self.enter_boxed_route(id, kind)?;
         if route.member.owner == STRING_REPRESENTABLE
@@ -7617,6 +7794,11 @@ impl State {
             && let Some(states) = self.poi_block_states(&route, &args)
         {
             return Ok(states);
+        }
+        if recv.is_null()
+            && let Some(answer) = self.poi_register(env, &route, raw_arguments, &args)?
+        {
+            return Ok(answer);
         }
         if recv.is_null()
             && let Some(answer) = self.poi_state_read(env, &route, raw_arguments, &args)?
@@ -8330,11 +8512,22 @@ impl Backend {
         if vec3_values::closes(&route.member, receiver) {
             return Err(Fail::Refuse("a Vec3 was written past the bridge".into()));
         }
-        if !self.host().holds_clicked_state() {
-            return self.dispatch_answer(route, receiver, args, arrays, literal_rule);
-        }
-        let counted = self.host().unknown_host_call_count();
+        let clicked = self.host().holds_clicked_state();
+        let counted = if clicked {
+            self.host().unknown_host_call_count()
+        } else {
+            0
+        };
         let answer = self.dispatch_answer(route, receiver, args, arrays, literal_rule);
+        if let Err(fail) = &answer
+            && refused_key_create(&route.member, fail)
+        {
+            self.host()
+                .note_refused_key_create(&route.member, Some(args));
+        }
+        if !clicked {
+            return answer;
+        }
         if answer.is_err() || self.host().unknown_host_call_count() != counted {
             self.host()
                 .note_unanswered_world_call(&route.member, receiver, args);
@@ -8574,6 +8767,30 @@ impl Backend {
                 .map_err(native_fail)?;
             return Err(Fail::Counted);
         }
+        // A vanilla ToolMaterial is a record: its hash and text read tag keys the host cannot
+        // hash or print here. Answer only an equality its identity settles, on both transports.
+        if let Some(Value::Host(material)) = receiver
+            && material.class() == Some(TOOL_MATERIAL)
+            && matches!(
+                (r.name.as_str(), r.descriptor.as_str()),
+                ("equals", "(Ljava/lang/Object;)Z")
+                    | ("hashCode", "()I")
+                    | ("toString", "()Ljava/lang/String;")
+            )
+            && self.host().is_tool_material_constant(material)
+        {
+            self.host_calls += 1;
+            if let [other] = args
+                && let Some(equal) = self.host().tool_material_constant_equals(material, other)
+            {
+                return Ok(Value::Int(i32::from(equal)));
+            }
+            self.session()
+                .enter()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Err(Fail::Counted);
+        }
         if route.command_permission_factory() {
             self.host_calls += 1;
             if route.kind == RouteKind::Static
@@ -8619,6 +8836,7 @@ impl Backend {
                 || transfer::static_root(h)
                 || h.is_vanilla_sound_holder()
                 || self.host().verified_rule_handle(h)
+                || self.host().is_tool_material_constant(h)
                 || (h.kind() == HostKind::Registry && r.name == "containsKey"
                     && self.host().is_simple_registry(&Value::Host(h.clone())))
                 || (h.kind() == HostKind::JarObject
@@ -9190,7 +9408,7 @@ pub(crate) enum Produced<'l> {
     ItemValue(item_values::Call<'l>),
     /// A mod's own `Holder$Reference` (`holder_references.rs`), run with the state released.
     HolderReference(holder_references::Call<'l>),
-    /// A mod's own `PoiType`, or `PoiTypes.getBlockStates` (`poi_types.rs`), run with the
+    /// A mod's own `PoiType`, or a call of `PoiTypes` or `PoiHelper` (`poi_types.rs`), run with the
     /// state released.
     PoiType(poi_types::Call<'l>),
     /// `SynchedEntityData.defineId` and its accessor (`entity_data.rs`), run released.
@@ -10772,6 +10990,8 @@ const PLAYER_PREFIX: &str = "game/player/";
 const SERVER_PLAYER: &str = "net/minecraft/server/level/ServerPlayer";
 /// The class of a `minecraft:item_frame`, and of what it holds (`State::exact_game_class`).
 const ITEM_FRAME: &str = "net/minecraft/world/entity/decoration/ItemFrame";
+/// The class of a `minecraft:glow_item_frame`.
+const GLOW_ITEM_FRAME: &str = "net/minecraft/world/entity/decoration/GlowItemFrame";
 const ITEM_STACK: &str = "net/minecraft/world/item/ItemStack";
 
 /// Whether `handle` is one of the running server's own objects, which the next server makes
@@ -10853,6 +11073,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::DfuEither
             | HostKind::NeoForgeModInfo
             | HostKind::RegistryHolder
+            | HostKind::RegistryBuilder
             | HostKind::ArtifactVersion
     )
 }
@@ -10938,6 +11159,13 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
         class: INTERACTION_TRY_EMPTY_HAND,
         pin: PinPolicy::Always("only InteractionResult.TRY_WITH_EMPTY_HAND"),
         why: "Fabric fdcd7c055 final Record without components, only the InteractionResult shim interface, routed Object methods, byte-pinned by Carriers.isInteractionResultShim",
+    },
+    ExactShimEntry {
+        class: TOOL_MATERIAL,
+        pin: PinPolicy::Always(
+            "the static finals WOOD, STONE, COPPER, IRON, DIAMOND, GOLD and NETHERITE only, never a mod's own material",
+        ),
+        why: "Fabric fdcd7c055 final Record, no interfaces, routed accessors and Object methods, byte-pinned by Carriers.isToolMaterialShim",
     },
     ExactShimEntry {
         class: GAME_RULE_CATEGORY,
@@ -11102,6 +11330,14 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
         ),
         why: "javap 26.3: super=HangingEntity -> BlockAttachedEntity -> Entity -> Object, all shims, none below Entity overriding equals/hashCode; Entity's interfaces are the ones listed for ServerPlayer; toString is routed and refuses without the entity's position",
     },
+    // The same of a glow one.
+    ExactShimEntry {
+        class: GLOW_ITEM_FRAME,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "not pinned: held by the level as an ItemFrame is",
+        ),
+        why: "javap 26.3 game jar and Fabric shims.jar: super=ItemFrame, no interfaces of its own; it overrides five sound getters and getFrameItemStack only, all routed in the shim; the rest of the chain is ItemFrame's",
+    },
 ];
 
 /// Whether every handle of `kind` is kept for the session: the loader's own per-run objects,
@@ -11196,6 +11432,7 @@ const WEATHERING_CHEST: &str = "net/minecraft/world/level/block/WeatheringCopper
 const BRUSHABLE_BLOCK: &str = "net/minecraft/world/level/block/BrushableBlock";
 const COLOR_COLLECTION: &str = "net/minecraft/world/level/block/ColorCollection";
 const CONSUMABLE_BUILDER: &str = "net/minecraft/world/item/component/Consumable$Builder";
+const REGISTRY_BUILDER: &str = "net/fabricmc/fabric/api/event/registry/FabricRegistryBuilder";
 const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 
 /// Audited exact shims that inherit at least one Object method. Most inherit
@@ -11280,6 +11517,13 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "factory allocations, no static or registry owner",
         ),
         why: "Fabric fdcd7c055 only. Direct Object superclass, no interfaces, inherited identity methods and routed public methods checked by Carriers.isConsumableBuilderShim",
+    },
+    ExactShimEntry {
+        class: REGISTRY_BUILDER,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "fresh per create or from call, no static or registry owner",
+        ),
+        why: "Fabric fdcd7c055 only. Final, direct Object superclass, no interfaces, inherited identity methods, both instance methods routed, byte-pinned by Carriers.isRegistryBuilderShim",
     },
     // The running server (`State::set_server_class`), H10 in-game round 2.
     ExactShimEntry {
@@ -11404,7 +11648,7 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/resources/ResourceKey",
         pin: PinPolicy::WhenHostStronglyReachable(
-            "pinned for exact static final ResourceKey fields (Registries.*, Enchantments.*, CreativeModeTabs.*, DamageTypes.*, Level.OVERWORLD/NETHER/END, the captured Biomes/LevelStem/Noises/WorldPresets/ContextFloatProviders keys, and NeoForgeRegistries$Keys.* on NeoForge only), plus completed Fabric GAME_RULE registrations. Other dynamic keys remain weak in ResourceKey.VALUES",
+            "pinned for exact static final ResourceKey fields (Registries.*, Enchantments.*, CreativeModeTabs.*, DamageTypes.*, Level.OVERWORLD/NETHER/END, the captured Biomes/LevelStem/Noises/WorldPresets/ContextFloatProviders/ContextIntProviders keys, and NeoForgeRegistries$Keys.* on NeoForge only), plus completed Fabric GAME_RULE registrations. Other dynamic keys remain weak in ResourceKey.VALUES",
         ),
         why: "super=Object; toString is a shim bridge stub; equals/hashCode are Object identity on 26.3 (interned singleton)",
     },
@@ -12251,11 +12495,19 @@ extern "system" fn call<'l>(
             Some(Fast::SendSuccess) | None => {}
         }
     }
-    native_object(
+    let entered = Cell::new(false);
+    let answer = native_object(
         &mut env,
         |s| s.member_text(id),
-        |s, env| s.boxed_answer(env, id, None, &recv, Some(&args)),
-    )
+        |s, env| {
+            entered.set(true);
+            s.boxed_answer(env, id, None, &recv, Some(&args))
+        },
+    );
+    if !entered.get() {
+        note_missed_call(id);
+    }
+    answer
 }
 
 /// Decode against the declared type for admission only. An unlinked carrier must
@@ -14055,6 +14307,21 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             poi_types::record_states as *mut std::ffi::c_void,
         ),
         native(
+            "poiMapSession",
+            "()J",
+            poi_types::map_session as *mut std::ffi::c_void,
+        ),
+        native(
+            "recordPoiPut",
+            "(JLjava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;)I",
+            poi_types::record_put as *mut std::ffi::c_void,
+        ),
+        native(
+            "exposePoiMap",
+            "(Z)V",
+            poi_types::expose_map as *mut std::ffi::c_void,
+        ),
+        native(
             "allocateExactDfuShim",
             "(Ljava/lang/String;)Ljava/lang/Object;",
             allocate_exact_dfu_shim as *mut std::ffi::c_void,
@@ -14148,6 +14415,37 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
     env.call_static_method(class, "nativesRegistered", "()V", &[])
         .map_err(|e| format!("Bridge.nativesRegistered: {e}: {}", crate::java_error(env)))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    /// A mod's reach for a pose interface gets to the host by both ways a refusal is recorded:
+    /// at once, and when the state call it was raised in ends. It counts nothing there.
+    #[test]
+    fn a_refused_pose_interface_reaches_the_host() {
+        let refusal = |interface: &str| Refusal {
+            text: format!("unwoven game interface: mod=m mixin=x target=t observation={interface}"),
+            counted: false,
+        };
+        let forced = "net/blay09/mods/balm/world/entity/BalmForcedPoseHolder";
+        for deferred in [false, true] {
+            let mut state = State::try_new(StdHost::new(), Facts::default()).unwrap();
+            refusal("demo/Other").record(&mut state);
+            assert!(!state.host().pose_input_asked());
+            if deferred {
+                let call = StateCall::new(&mut state);
+                DEFERRED_REFUSALS.set(vec![refusal(forced)]);
+                drop(call);
+            } else {
+                refusal(forced).record(&mut state);
+            }
+            assert!(state.host().pose_input_asked(), "{deferred}");
+            assert_eq!(state.host().unknown_host_call_count(), 0);
+            assert_eq!(state.refusals.len(), 2);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -14445,6 +14743,7 @@ mod lock_tests {
             HostKind::FabricAnyVersionPredicate,
             HostKind::NeoForgeModInfo,
             HostKind::RegistryHolder,
+            HostKind::RegistryBuilder,
             HostKind::ArtifactVersion,
         ] {
             assert!(
@@ -14480,6 +14779,7 @@ mod lock_tests {
             "net/minecraft/network/protocol/common/custom/CustomPacketPayload$1",
             "net/minecraft/resources/ResourceKey",
             "net/neoforged/neoforge/attachment/AttachmentType",
+            super::REGISTRY_BUILDER,
         ] {
             assert!(
                 super::is_verified_exact_shim(verified),

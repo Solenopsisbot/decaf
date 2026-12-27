@@ -1629,7 +1629,7 @@ pub struct FacadeAbilities {
     pub walking_speed: f32,
 }
 
-/// The item frame a player attacks, as the game read it when the attack started
+/// The item frame, plain or glow, a player attacks, as the game read it when the attack started
 /// (`facade_frame.rs`). An outer `None` is a read the game did not settle.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FacadeFrame {
@@ -1911,8 +1911,8 @@ pub struct EventContext {
     /// an earlier packet ([`HostRef::dig_stop_pos`]). `BEFORE` and `CANCELED` of that break
     /// share it. `None` leaves the position's identity unknown.
     pub dig_stop: Option<HostRef>,
-    /// An `AttackEntity`'s `entity`, when it is a `minecraft:item_frame`. `None` refuses the
-    /// reads of it (counted).
+    /// An `AttackEntity`'s `entity`, when it is a `minecraft:item_frame` or a
+    /// `minecraft:glow_item_frame`. `None` refuses the reads of it (counted).
     pub frame: Option<FacadeFrame>,
 }
 
@@ -1969,14 +1969,14 @@ pub struct EventFiring {
 }
 
 impl EventFiring {
-    /// Whether this is an attack on a `minecraft:item_frame`.
+    /// Whether this is an attack on a `minecraft:item_frame` or `minecraft:glow_item_frame`.
     pub fn attacks_frame(&self) -> bool {
         self.event == GameEvent::AttackEntity
             && self
                 .context
                 .entity
                 .as_ref()
-                .is_some_and(|entity| entity.kind == crate::facade_frame::KIND)
+                .is_some_and(|entity| crate::facade_frame::is_frame(&entity.kind))
     }
 
     /// The position this attack or break hands its listeners, with what is known of its packet.

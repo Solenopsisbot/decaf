@@ -280,6 +280,25 @@ public final class Bridge {
     /** False when the call is not modelled for these operands; then nothing was written. */
     private static native boolean recordPoiStates(Object holder, Object states);
 
+    /** The running session, for {@link decaf.rt.placeholder.PoiMapWrites}. Zero when there is none. */
+    public static native long poiMapSession();
+
+    /** {@link #recordPoiPut}: not modelled, and nothing was written. */
+    public static final int POI_PUT_REFUSED = 0;
+    /** {@link #recordPoiPut}: written, and {@code previous[0]} is the holder it replaced, or null. */
+    public static final int POI_PUT_KNOWN = 1;
+    /** {@link #recordPoiPut}: written, but the map may have held a state's holder unseen. */
+    public static final int POI_PUT_UNKNOWN = 2;
+
+    /** One {@code PoiTypes.TYPE_BY_STATE.put(state, holder)} on the map {@code session} read. */
+    public static native int recordPoiPut(long session, Object state, Object holder, Object[] previous);
+
+    /**
+     * The game goes on to use {@code TYPE_BY_STATE} in a way the bridge does not follow, so it may
+     * hold unseen states. {@code replaced}: the field itself was stored. Never throws.
+     */
+    public static native void exposePoiMap(boolean replaced);
+
     /**
      * Allocate a bare instance of an audited DFU codec shim class listed in Rust's
      * {@code EXACT_SHIM_DFU_CODEC} gate (never bypassing the bridge's single allow-list).

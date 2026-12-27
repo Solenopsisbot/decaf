@@ -208,7 +208,7 @@ public final class Service {
         }
     }
 
-    // Fabric API 0.168.0+26.3. The block model judges the original code
+    // Fabric API 0.168.0+26.3. The block and entity builder models judge the original code
     // behind shimgen's bridge stubs. Require both the actual parent
     // resource and the first mod resource. Each original has one known shim.
     private static boolean blockShim(String name, byte[] parent, byte[] original) {
@@ -258,6 +258,62 @@ public final class Service {
             case "net/fabricmc/fabric/mixin/registry/sync/BlocksMixin" ->
                     "df155ff056589db877184ae9ee95513ef1d65d36ae4473f06a83fd41e30aaded"
                     + "acd41f68ad1fef8656e00b328ca8e37b33dddbb67959cf01fba664cffd4e7249";
+            // Entity type construction. Keep these original declarations out of
+            // general type queries even when the exact stub and original agree.
+            case "net/fabricmc/fabric/api/event/registry/FabricRegistry" ->
+                    "175b398208ab430578e755e5c7ac54c432e6ddd1f91d1126cdddbd987f872ca4"
+                    + "9ee47187d4d0a2966017aa842218e27280be216dcc842b224b50de77dcc0fd96";
+            case "net/fabricmc/fabric/impl/object/builder/FabricEntityTypeImpl" ->
+                    "ad4f4611b1d7f543a60293e0176ae1ed2503859e0b836b4ae9c1087340bd61f8"
+                    + "99605502e653e102c5767f421fae729ccc8c8ca446d0f41a8988486c689cde41";
+            case "net/fabricmc/fabric/impl/registry/sync/ListenableRegistry" ->
+                    "060b870e17b6519d3fe6c8961d8690c8b9ba0454c51938e650947bd39f8002ec"
+                    + "e565c91830a12de56806efd7c0ec91ffddb818297d09848197e4a1772e989693";
+            case "net/fabricmc/fabric/impl/registry/sync/RemappableRegistry" ->
+                    "c919b78bc26d8dc5ae70969d2c23e901f15b6b5bb36b30a3efbbb22b04cb8829"
+                    + "88242c8f6f237ee3ba9fdd0c42692d7c9c7551321d6cfd0da679667366c7bdbc";
+            case "net/fabricmc/fabric/impl/tag/MappedRegistryExtension" ->
+                    "27e92ff6ce09d1520d4126d0e603928f28b35290ccb4ea08676ddfef0100d11a"
+                    + "cec7c0b7b35e6e0a0a10dd54d9d69672d295ce3fe7857d5c090c0f7a58f729a4";
+            case "net/fabricmc/fabric/impl/tag/TagAliasEnabledRegistryLookup" ->
+                    "d1c25904d9c355b6c70be095c0428956804ebcc955f418d4d9c60d27d7852ba1"
+                    + "79c4472ab626ceb36515b3de75108f88a8e13cf84ac237d76b57680e5c583411";
+            case "net/fabricmc/fabric/mixin/dimension/MappedRegistryAccessor" ->
+                    "a1aad89c220e0751110615398e00b63e6a3fe6b0646d8bd214d02bfd4f0c4b7a"
+                    + "e066102ecc36225a2fef398d22afda303267e5bbf970e99ad40905991816f7bd";
+            case "net/fabricmc/fabric/mixin/event/lifecycle/EntityTypeMixin" ->
+                    "946d958ebc5fae223e2633474c6e5a6d4abcb5e19b2765268263276088863196"
+                    + "41b67431e8636dd3d480292a12236f5aea3aa662df2c06c9c2376e929e1b6b10";
+            case "net/fabricmc/fabric/mixin/item/BuiltInRegistriesMixin" ->
+                    "6ca2442fa76c620245405ebf9508f02000ff1b32e0501002f17e53e832e1154e"
+                    + "e082c373b9b6963f4237714831c3b18b5b05eea40813b85aaed5f1d3d660eca4";
+            case "net/fabricmc/fabric/mixin/object/builder/BuiltInRegistriesMixin" ->
+                    "9b6721a40cd7b35f7460ff59fac48cce956ac8007f954e5f5dea459dfe3c4909"
+                    + "323d97d962c294080d8eb2e07e2e55a780ebd0e19b4fe7d262944d8bffe41654";
+            case "net/fabricmc/fabric/mixin/object/builder/EntityTypeMixin" ->
+                    "e722483809a4f1c12670b42a4c8f2861b17546d02a8eee9a12f365ed1c056b4b"
+                    + "1c6ceea22c4f2ddb81e21b659ada8497ddb2ddf51b655e8f8f65e618c863310b";
+            case "net/fabricmc/fabric/mixin/registry/sync/BuiltInRegistriesAccessor" ->
+                    "06cb853ba26b72fd7737fd8f5ad2601cb21cbf9ddf5c580ec4128b777a54bc8a"
+                    + "a19333d632376eee3f34d810f217ce1b3715cb5b633a2e0bc439d545fcc44272";
+            case "net/fabricmc/fabric/mixin/registry/sync/BuiltInRegistriesMixin" ->
+                    "8bd0d3c0e8aea85598c10216569a34c8ecb4e4eb92fa953940353f38f36737d0"
+                    + "f98e03496d82edaf017981ed6e55be29702b38a4a4562ec788a34fdc50de3868";
+            case "net/fabricmc/fabric/mixin/registry/sync/MappedRegistryAccessor" ->
+                    "4b2a451f3e0a2ea97a641289fa61caf1ccc64b0bbcd0f5ee837a62ff031e842d"
+                    + "61f9d4fc200cc0d4207d8ee589e51cb547d5b293bdd929db8bb92f0d199c9b64";
+            case "net/fabricmc/fabric/mixin/registry/sync/MappedRegistryMixin" ->
+                    "e1eac2749b1726f3e2a78e98b2c4957958b51545e8a0a0a3140c63821d1ea365"
+                    + "8a22cbc96056e52836f7c433cce3442f55e21ece25afa659d37faa8ae7260de1";
+            case "net/fabricmc/fabric/mixin/registry/sync/RegistriesMixin" ->
+                    "e948bf73f6d095dc9d6e13358d2f8a80ad11ffc800f002d612fb1127b2a471f9"
+                    + "d9af2057f8fb3cd3fd0f58372a35724e15ee7df1724558aeca53dfc0dd2b7e24";
+            case "net/fabricmc/fabric/mixin/registry/sync/RegistryMixin" ->
+                    "a1d1be9371a50935cd00b797d0d5ec5d34f81f84430470e18e5f49a45de79018"
+                    + "444d5364adc29a3987016b233c330582a3614ed357b6b9e2f4e0f2ca5a2cdcf0";
+            case "net/fabricmc/fabric/mixin/tag/MappedRegistryMixin" ->
+                    "35760f1a896c2e419ebc700539d9924d21d153dbdaf911d2d07b579090a65ab4"
+                    + "e47b8f8272523a671ece82bb480e1e8e21d88b592859957ddedb9f6522858f43";
             default -> null;
         };
         return pair != null && pair.equals(decaf.rt.sandbox.AsyncFiles.digest(parent)

@@ -13,6 +13,7 @@ pub(super) const SHULKER: &str = "net/minecraft/world/level/block/ShulkerBoxBloc
 pub(super) const STAINED_GLASS: &str = "net/minecraft/world/level/block/StainedGlassBlock";
 pub(super) const DOUBLE_PLANT: &str = "net/minecraft/world/level/block/DoublePlantBlock";
 pub(super) const VEGETATION: &str = "net/minecraft/world/level/block/VegetationBlock";
+pub(super) const LANTERN: &str = "net/minecraft/world/level/block/LanternBlock";
 const ROTATED_PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock";
 const DIRECTIONAL: &str = "net/minecraft/world/level/block/DirectionalBlock";
 const HORIZONTAL: &str = "net/minecraft/world/level/block/HorizontalDirectionalBlock";
@@ -23,14 +24,18 @@ pub(super) const PIPE_CTOR: &str =
 pub(super) const PIPE_FIELDS: [&str; 6] = ["NORTH", "EAST", "SOUTH", "WEST", "UP", "DOWN"];
 pub(super) const DOOR_CTOR: &str = "(Lnet/minecraft/world/level/block/state/properties/BlockSetType;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
 pub(super) const DYED_CTOR: &str = "(Lnet/minecraft/world/item/DyeColor;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
+/// BedBlock(DyeColor, Properties), whose state code is all its superclass's.
+pub(super) const BED: &str = "net/minecraft/world/level/block/BedBlock";
+pub(super) const ABSTRACT_BED: &str = "net/minecraft/world/level/block/AbstractBedBlock";
 // ChainBlock's superinterfaces (javap -p): no fields, no <clinit>.
 pub(super) const WATERLOGGABLE: &str = "net/minecraft/world/level/block/SimpleWaterloggedBlock";
 pub(super) const BUCKET_PICKUP: &str = "net/minecraft/world/level/block/BucketPickup";
 pub(super) const LIQUID_CONTAINER: &str = "net/minecraft/world/level/block/LiquidBlockContainer";
 // Likewise no fields, <clinit> or superinterfaces (javap -p).
 pub(super) const BONEMEALABLE: &str = "net/minecraft/world/level/block/BonemealableBlock";
-const BOOLEAN: &str = "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;";
-const ENUM: &str = "Lnet/minecraft/world/level/block/state/properties/EnumProperty;";
+pub(super) const BOOLEAN: &str =
+    "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;";
+pub(super) const ENUM: &str = "Lnet/minecraft/world/level/block/state/properties/EnumProperty;";
 
 /// One vanilla base. `properties` are BlockStateProperties field names in the
 /// order its createBlockStateDefinition adds them; `default` is what its
@@ -189,6 +194,34 @@ const BASES: &[Base] = &[
         default: &[("DOUBLE_BLOCK_HALF", "lower")],
         registers: 2,
     },
+    // LanternBlock.createBlockStateDefinition adds HANGING and WATERLOGGED
+    // (0..17). Its <init> calls Block (0..2), then 5..42 registers any() with
+    // HANGING=false and WATERLOGGED=false.
+    Base {
+        class: LANTERN,
+        properties: &["HANGING", "WATERLOGGED"],
+        // getstatic LanternBlock.HANGING (7) and WATERLOGGED (13).
+        reads: &[(LANTERN, "HANGING", &[]), (LANTERN, "WATERLOGGED", &[])],
+        default: &[("HANGING", "false"), ("WATERLOGGED", "false")],
+        registers: 2,
+    },
+    // BedBlock(DyeColor, Properties) 0..2 calls AbstractBedBlock, then stores
+    // `color` (5..7). It declares no definition and has no interface.
+    // AbstractBedBlock.createBlockStateDefinition adds FACING, PART and OCCUPIED
+    // (0..23). Its <init> calls HorizontalDirectionalBlock (0..2), which only
+    // calls Block, then 5..41 registers any() with PART=foot and OCCUPIED=false.
+    Base {
+        class: BED,
+        properties: &["HORIZONTAL_FACING", "BED_PART", "OCCUPIED"],
+        // getstatic AbstractBedBlock.FACING (7), PART (13), OCCUPIED (19).
+        reads: &[
+            (ABSTRACT_BED, "FACING", &[]),
+            (ABSTRACT_BED, "PART", &[]),
+            (ABSTRACT_BED, "OCCUPIED", &[]),
+        ],
+        default: &[("BED_PART", "foot"), ("OCCUPIED", "false")],
+        registers: 2,
+    },
 ];
 
 pub(super) fn base(class: &str) -> Option<&'static Base> {
@@ -205,6 +238,8 @@ pub(super) fn registers_only_in_constructors(class: &str) -> bool {
         class,
         ENTITY_BASE
             | HORIZONTAL
+            | BED
+            | ABSTRACT_BED
             | CHEST
             | STAINED_GLASS
             | PIPE
@@ -214,6 +249,7 @@ pub(super) fn registers_only_in_constructors(class: &str) -> bool {
             | SHULKER
             | DOUBLE_PLANT
             | VEGETATION
+            | LANTERN
             | FENCE
             | ROTATED_PILLAR
             | "net/minecraft/world/level/block/HalfTransparentBlock"
@@ -241,6 +277,18 @@ const ALIASES: &[(&str, &str, &str, &str, &str)] = &[
     (SHULKER, "FACING", ENUM, DIRECTIONAL, "FACING"),
     // DoublePlantBlock.<clinit> 0..3.
     (DOUBLE_PLANT, "HALF", ENUM, PROPERTIES, "DOUBLE_BLOCK_HALF"),
+    // LanternBlock.<clinit> 0..9.
+    (LANTERN, "HANGING", BOOLEAN, PROPERTIES, "HANGING"),
+    (LANTERN, "WATERLOGGED", BOOLEAN, PROPERTIES, "WATERLOGGED"),
+    // AbstractBedBlock.<clinit> 0..9. It declares no FACING, nor BedBlock any of
+    // the three, and neither has an interface: resolution goes on to the
+    // superclass (JVMS 5.4.3.2), so a Mixin on a class it passes counts too.
+    (ABSTRACT_BED, "PART", ENUM, PROPERTIES, "BED_PART"),
+    (ABSTRACT_BED, "OCCUPIED", BOOLEAN, PROPERTIES, "OCCUPIED"),
+    (ABSTRACT_BED, "FACING", ENUM, HORIZONTAL, "FACING"),
+    (BED, "PART", ENUM, ABSTRACT_BED, "PART"),
+    (BED, "OCCUPIED", BOOLEAN, ABSTRACT_BED, "OCCUPIED"),
+    (BED, "FACING", ENUM, ABSTRACT_BED, "FACING"),
 ];
 
 /// The captured BlockStateProperties value a base's static alias holds, under
@@ -341,7 +389,13 @@ pub(super) const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
     (LIQUID_CONTAINER, &[]),
     // One getstatic and one putstatic; it runs nothing of its own.
     (DOUBLE_PLANT, &[]),
+    // Its shapes come from Block.column, Shapes and VoxelShape methods only.
+    (LANTERN, &[]),
     (BONEMEALABLE, &[]),
+    // Two getstatics and two putstatics; it runs nothing of its own.
+    (ABSTRACT_BED, &[]),
+    // `SHAPES` through Util.make: its lambda calls only Block and Shapes methods.
+    (BED, &[("lambda$static$0", "()Ljava/util/Map;")]),
 ];
 
 /// The classes `BlockStateProperties.<clinit>` builds its values from

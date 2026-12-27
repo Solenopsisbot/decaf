@@ -82,6 +82,12 @@ fn is_entity_build(r: &MethodRef) -> bool {
     r.owner == ENTITY_BUILDER && r.name == "build"
 }
 
+/// The check that fails when `edit` only holds before the registry freeze and the launch is not in
+/// an entrypoint that runs before it. See `State::entity_types_open`.
+fn helper_phase_refusal(edit: &HelperEdit, before_freeze: bool) -> Option<&'static str> {
+    (edit.before_freeze() && !before_freeze).then_some("registry_phase")
+}
+
 /// The host's reasons not to `build` `receiver`, for the report.
 fn build_call_blockers(host: &crate::runtime::StdHost, receiver: &Value) -> Vec<&'static str> {
     if placeholder_call(receiver).is_some() {
@@ -142,6 +148,9 @@ pub(crate) enum Call<'l> {
         descriptor: Arc<str>,
         factory: JObject<'l>,
         loot: Option<Option<Value>>,
+        /// The live loot key a `HelperEdit::keeps_keys` proof was given, or null. It is held
+        /// here so it cannot be collected before the product holds it.
+        live_loot: JObject<'l>,
         session: u64,
     },
     /// Lazily materialize a field on the actual product. The JVM traces it for
@@ -196,6 +205,7 @@ impl<'l> Call<'l> {
                 descriptor,
                 factory,
                 loot,
+                live_loot,
                 session,
             } => {
                 // Retry carrier encoding after class initialization, never of/build.
@@ -206,6 +216,7 @@ impl<'l> Call<'l> {
                         return Err(Fail::Refuse("stale entity builder result".into()));
                     }
                     let object = state.encode_value(env, owner.clone(), &descriptor)?;
+                    state.hold_pending_entity_type(env, &owner, &object)?;
                     let key = match &loot {
                         Some(Some(key)) => {
                             state.encode_value(env, key.clone(), RESOURCE_KEY_DESC)?
@@ -214,6 +225,9 @@ impl<'l> Call<'l> {
                     };
                     Ok((object, key))
                 })?;
+                if !live_loot.is_null() && !env.is_same_object(&live_loot, &key)? {
+                    return Err(Fail::Refuse("loot table key changed during build".into()));
+                }
                 if !factory.is_null() {
                     env.set_field(
                         &object,
@@ -428,11 +442,13 @@ impl State {
     }
 
     /// The host refused a `build` that passed the bridge's checks: name its reason, or
-    /// `fallback` when it has none of those it can state.
+    /// `fallback` when it has none of those it can state. A Mixin on a class in `proven` did not
+    /// refuse it.
     fn note_host_build_refusal(
         &mut self,
         r: &MethodRef,
         receiver: Option<&Value>,
+        proven: &[&str],
         fallback: &'static str,
     ) {
         if self.entity_refusals.is_none() || !is_entity_build(r) {
@@ -442,7 +458,7 @@ impl State {
         let hooked = crate::runtime::entity_builder::entity_companions(r)
             .iter()
             .copied()
-            .find(|owner| host.entity_owner_hooked(owner));
+            .find(|owner| !proven.contains(owner) && host.entity_owner_hooked(owner));
         let (check, owner) = match hooked {
             Some(owner) => ("host_companion_hooked", Some(owner)),
             None => receiver
@@ -524,9 +540,31 @@ impl State {
         }
 
         for &owner in crate::runtime::entity_builder::entity_companions(r) {
+            if owner == ENTITY_TYPE && self.backend.session().enter().entity_type_edit(r).is_some()
+            {
+                if !self.entity_types_open() {
+                    blockers.push(Blocker {
+                        owner: Some(owner),
+                        checks: vec!["registry_phase"],
+                        mixins: self.backend.host().entity_reported_mixins(owner),
+                    });
+                }
+                state.unchecked.push("product_proof");
+                continue;
+            }
             // A proof here still needs its live check, which hashes class files.
             let helper = self.backend.session().enter().factory_helper_edit(r, owner);
-            if helper.is_some() {
+            if let Some(edit) = helper {
+                let checks: Vec<_> = helper_phase_refusal(&edit, self.entity_types_open())
+                    .into_iter()
+                    .collect();
+                if !checks.is_empty() {
+                    blockers.push(Blocker {
+                        owner: Some(owner),
+                        checks,
+                        mixins: self.backend.host().entity_reported_mixins(owner),
+                    });
+                }
                 if !state.unchecked.contains(&"helper_proof") {
                     state.unchecked.push("helper_proof");
                 }
@@ -574,6 +612,9 @@ impl State {
             if targeted.unwrap_or(true) || self.backend.host().entity_owner_hooked(ENTITY_BUILDER) {
                 state.unchecked.push("builder_mixins");
             }
+        }
+        if !self.entity_types_open() {
+            blockers.push(launch("registry_phase"));
         }
         state.blockers = Some(blockers);
     }
@@ -692,7 +733,7 @@ impl State {
         receiver: Option<&Value>,
         recv: &JObject,
         args: Option<&JObjectArray>,
-        edits: FactoryEdits,
+        mut edits: FactoryEdits,
     ) -> Result<Option<Produced<'l>>, Fail> {
         let r = &route.member;
         let decoded_args = match args {
@@ -705,6 +746,30 @@ impl State {
             },
             None => Vec::new(),
         };
+        let proven: Vec<_> = edits
+            .helpers
+            .iter()
+            .map(HelperEdit::owner)
+            .chain(edits.entity_type.as_ref().map(|_| ENTITY_TYPE))
+            .collect();
+        // ModernFix may keep every key. Only the JVM knows whether this one's object is live.
+        let mut live_loot = JObject::null();
+        let mut lost_loot = false;
+        if let Some(proof) = edits.key_lifetime() {
+            if key_call_missed() {
+                self.backend.host().note_unnamed_resource_key();
+            }
+            if let (Some(receiver), [key]) = (receiver, decoded_args.as_slice())
+                && let Some(loot) = self.backend.host().entity_build_loot_key(receiver, key)
+            {
+                if let Some(id) = self.handles.id(&loot) {
+                    live_loot = self.object_for(env, id)?;
+                }
+                let live = !live_loot.is_null();
+                proof.set_loot_key_live(live);
+                lost_loot = !self.backend.host().loot_key_settled(&loot, live);
+            }
+        }
         let counted_before = self.backend.host().unknown_host_call_count();
         let answer = {
             let Backend {
@@ -729,7 +794,7 @@ impl State {
                 if self.backend.host().unknown_host_call_count() != counted_before
                     || placeholder_call(&val).is_some()
                 {
-                    self.note_host_build_refusal(r, receiver, "result_counted");
+                    self.note_host_build_refusal(r, receiver, &proven, "result_counted");
                     self.backend.host_calls += 1;
                     self.backend
                         .session()
@@ -760,19 +825,31 @@ impl State {
                 } else {
                     None
                 };
-                if !factory.is_null() || loot.is_some() {
+                // The product's key gets its object below, unless that fails.
+                if let Some(Some(key)) = &loot {
+                    self.backend.host().note_answered_resource_key(key);
+                }
+                if is_entity_build(r) {
+                    self.note_pending_entity_type(&val);
+                }
+                if is_entity_build(r) || !factory.is_null() || loot.is_some() {
                     return Ok(Some(Produced::EntityData(Call::BuilderResult {
                         owner: val,
                         descriptor: Arc::clone(&route.result),
                         factory,
                         loot,
+                        live_loot,
                         session: self.session_id,
                     })));
                 }
                 Ok(Some(Produced::Value(val, Arc::clone(&route.result))))
             }
             Some(Err(NativeError::UnknownHostCall(_))) => {
-                self.note_host_build_refusal(r, receiver, "host_refused");
+                if lost_loot {
+                    self.note_build_refusal(r, "loot_key_history", Some(RESOURCE_KEY_CLASS));
+                } else {
+                    self.note_host_build_refusal(r, receiver, &proven, "host_refused");
+                }
                 self.backend.host_calls += 1;
                 self.backend
                     .session()
@@ -786,7 +863,7 @@ impl State {
                 Err(entity_native_fail(env, err))
             }
             None => {
-                self.note_host_build_refusal(r, receiver, "host_unanswered");
+                self.note_host_build_refusal(r, receiver, &proven, "host_unanswered");
                 self.count_entity_call(r)
             }
         }
@@ -1270,17 +1347,30 @@ impl State {
                     .host()
                     .check_entity_builder_build(receiver, key.is_null())
                 {
+                    // The lookup that no proof covers, or an unknown null point, comes first.
+                    if self.backend.host().entity_build_outside_proof(
+                        receiver,
+                        key.is_null(),
+                        &edits,
+                    ) {
+                        self.note_build_refusal(r, "helper_operands", Some(ENTITY_BUILDER));
+                        return self.count_entity_call(r);
+                    }
                     self.backend.host_calls += 1;
                     return Err(entity_native_fail(env, err));
                 }
                 if key.is_null() {
                     // Untracked builder with null key: count honestly.
-                    self.note_host_build_refusal(r, Some(receiver), "host_refused");
+                    self.note_host_build_refusal(r, Some(receiver), &[], "host_refused");
                     return self.count_entity_call(r);
                 }
                 if let Err(refused) = self.refuse_placeholder_object(env, &key, RESOURCE_KEY_DESC) {
                     self.note_build_refusal(r, "key_placeholder", Some(RESOURCE_KEY_CLASS));
                     return Err(refused);
+                }
+                // The constructor asks the registry for its holder after everything above.
+                if !self.entity_types_open() {
+                    return self.refuse_entity_call(r, "registry_phase", None);
                 }
                 self.dispatch_verified_entity_builder(
                     env,
@@ -1572,6 +1662,14 @@ impl State {
                 self.record_entity_refusal(env, &route.member);
             }
         }
+        if is_entity_build(&route.member)
+            && matches!(
+                answer,
+                Err(Fail::Counted | Fail::Placeholder(_) | Fail::Refuse(_))
+            )
+        {
+            self.note_refused_build_key(env, receiver, args);
+        }
         // A gate or an operand can refuse `requiredFeatures` before `StdHost` sees it. An exact
         // Java throw or a class initialization retry leaves the builder as it was.
         if matches!(
@@ -1584,6 +1682,44 @@ impl State {
                 .forget_refused_entity_features(&route.member, receiver);
         }
         answer
+    }
+
+    /// The game ran a `build` that was refused here, and made its loot table key. The
+    /// refusal stands whatever this finds.
+    fn note_refused_build_key(
+        &mut self,
+        env: &mut JNIEnv,
+        receiver: Option<&Value>,
+        args: Option<&JObjectArray>,
+    ) {
+        let unknown = Value::Ref(None);
+        let receiver = receiver.unwrap_or(&unknown);
+        if self.backend.host().entity_build_without_loot(receiver) {
+            return;
+        }
+        let mut key = None;
+        if let Some(args) = args.filter(|args| !args.is_null())
+            && !env.exception_check().unwrap_or(true)
+        {
+            if placeholder_key(env, Some(args)) == Some(false) {
+                key = env
+                    .get_object_array_element(args, 0)
+                    .map_err(Fail::from)
+                    .and_then(|key| self.decode_value(env, &key, RESOURCE_KEY_DESC))
+                    .ok();
+            }
+            block_entities::clear_pending_exception(env);
+        }
+        // The game throws for a null key before it makes another.
+        if matches!(key, Some(Value::Ref(None))) {
+            return;
+        }
+        let host = self.backend.host();
+        match key.and_then(|key| host.entity_build_loot_key(receiver, &key)) {
+            Some(loot) => host.note_unseen_resource_key(&loot),
+            // Its name is a part of the loot table's, which is then unknown as well.
+            None => host.note_unnamed_resource_key(),
+        }
     }
 
     fn entity_data_call<'l>(
@@ -1607,10 +1743,43 @@ impl State {
                 return self.refuse_entity_call(r, "host_selection_unknown", Some(&r.owner));
             }
             for &owner in crate::runtime::entity_builder::entity_companions(r) {
+                if owner == ENTITY_TYPE && is_entity_build(r) {
+                    let candidate = self.backend.session().enter().entity_type_edit(r);
+                    if let Some(proof) = candidate {
+                        if !self.entity_types_open() {
+                            return self.refuse_entity_call(r, "registry_phase", Some(owner));
+                        }
+                        for class in proof.dependencies() {
+                            if !block_entities::owner_known(env, class)
+                                || self.mixin_targeted(env, &[class])?
+                            {
+                                return self.refuse_entity_call(
+                                    r,
+                                    "product_dependency",
+                                    Some(class),
+                                );
+                            }
+                        }
+                        if !block_entities::verified_entity_type_edit(
+                            env,
+                            self.session_id,
+                            self.backend.host(),
+                            &proof,
+                        ) {
+                            return self.refuse_entity_call(
+                                r,
+                                "product_bytes_unverified",
+                                Some(owner),
+                            );
+                        }
+                        edits.entity_type = Some(proof);
+                        continue;
+                    }
+                }
                 // This one also answers for a class whose Mixins a plugin decided uncertainly.
                 let helper = self.backend.session().enter().factory_helper_edit(r, owner);
-                if let Some(edit) = helper {
-                    if let Some((check, class)) = self.helper_refusal(env, &edit)? {
+                if let Some(mut edit) = helper {
+                    if let Some((check, class)) = self.helper_refusal(env, &mut edit)? {
                         return self.refuse_entity_call(r, check, Some(class));
                     }
                     edits.helpers.push(edit);
@@ -1645,8 +1814,8 @@ impl State {
                         .session()
                         .enter()
                         .factory_helper_edit(r, dependency);
-                    if let Some(helper) = helper {
-                        if let Some((check, class)) = self.helper_refusal(env, &helper)? {
+                    if let Some(mut helper) = helper {
+                        if let Some((check, class)) = self.helper_refusal(env, &mut helper)? {
                             return self.refuse_entity_call(r, check, Some(class));
                         }
                         edits.helpers.push(helper);
@@ -1698,8 +1867,11 @@ impl State {
     fn helper_refusal(
         &mut self,
         env: &mut JNIEnv,
-        edit: &HelperEdit,
+        edit: &mut HelperEdit,
     ) -> Result<Option<(&'static str, &'static str)>, Fail> {
+        if let Some(check) = helper_phase_refusal(edit, self.entity_types_open()) {
+            return Ok(Some((check, edit.owner())));
+        }
         for class in edit.dependencies() {
             if !block_entities::owner_known(env, class) || self.mixin_targeted(env, &[class])? {
                 return Ok(Some(("helper_dependency", class)));
@@ -1707,7 +1879,21 @@ impl State {
         }
         let verified =
             block_entities::verified_helper_edit(env, self.session_id, self.backend.host(), edit);
-        Ok((!verified).then_some(("helper_bytes_unverified", edit.owner())))
+        if !verified {
+            return Ok(Some(("helper_bytes_unverified", edit.owner())));
+        }
+        if let Some(pair) = edit.pair() {
+            if !block_entities::verified_shared_vote(
+                env,
+                self.session_id,
+                self.backend.host(),
+                pair,
+            ) {
+                return Ok(Some(("helper_votes_unproven", edit.owner())));
+            }
+            edit.set_pair_shares_vote();
+        }
+        Ok(None)
     }
 
     fn entity_data_model<'l>(

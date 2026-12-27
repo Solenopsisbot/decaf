@@ -31,7 +31,7 @@ const DISPLAY_DEFAULT: &str =
     "net/minecraft/world/item/component/ItemAttributeModifiers$Display$Default";
 pub(super) const FILTERABLE: &str = "net/minecraft/server/network/Filterable";
 pub(super) const BOOK: &str = "net/minecraft/world/item/component/WrittenBookContent";
-const TOOL_MATERIAL: &str = "net/minecraft/world/item/ToolMaterial";
+pub(super) const TOOL_MATERIAL: &str = "net/minecraft/world/item/ToolMaterial";
 const TAG_KEY_DESC: &str = "Lnet/minecraft/tags/TagKey;";
 const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorMaterial";
 const ARMOR_TYPE: &str = "net/minecraft/world/item/equipment/ArmorType";
@@ -126,7 +126,8 @@ pub(super) const RECORDS: &[Record] = &[
         ],
     },
     // A mod's own `new ToolMaterial(..)` (offsets 0..37). The vanilla constants are host values
-    // (`tool_material.rs`) and never reach this constructor; `applyToolProperties` and
+    // (`tool_material.rs`) that cross as the exact shim, their fields unset: every accessor is
+    // routed to the host. They never reach this constructor; `applyToolProperties` and
     // `applySwordProperties` stay with the host, which counts them for a mod's material. The
     // tool helpers of `Item.Properties` read it through `offer_tool_material`.
     Record {

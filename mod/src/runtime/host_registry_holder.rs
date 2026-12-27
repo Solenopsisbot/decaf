@@ -312,6 +312,7 @@ const BLOCK_ENTITY: &str = "minecraft:block_entity_type";
 /// the same reference, including when it escaped to a Java collection.
 #[derive(Debug, Clone)]
 pub(crate) struct BlockEntityHolder {
+    bound_key: Option<Value>,
     product: Value,
     reference: Value,
     counts: usize,
@@ -319,8 +320,10 @@ pub(crate) struct BlockEntityHolder {
 }
 
 impl BlockEntityHolder {
-    pub(super) fn roots(&self) -> [&Value; 2] {
+    pub(super) fn roots(&self) -> impl Iterator<Item = &Value> {
         [&self.product, &self.reference]
+            .into_iter()
+            .chain(self.bound_key.as_ref())
     }
 }
 
@@ -347,6 +350,7 @@ impl StdHost {
             product.clone(),
         );
         self.block_entity_holders.push(BlockEntityHolder {
+            bound_key: None,
             product: product.clone(),
             reference: reference.clone(),
             counts: self.unknown_host_call_count(),
@@ -363,6 +367,37 @@ impl StdHost {
             .iter()
             .find(|row| row.product == *product)
             .map(|row| row.reference.clone())
+    }
+
+    /// Only the live key pinned by the JVM registration can bind this
+    /// intrusive reference. An equal identifier supplied by another call
+    /// need not be the object kept by the registry.
+    pub fn retain_block_entity_key(&mut self, winner: &Value) {
+        let Value::Host(handle) = winner else { return };
+        let Some([_, location]) = handle.resource_key_fields() else {
+            return;
+        };
+        let Some((registry, id)) = host_ids::resource_key_parts(winner) else {
+            return;
+        };
+        if registry != BLOCK_ENTITY
+            || self.registered_locations.get(&(registry, id.clone())) != Some(location)
+        {
+            return;
+        }
+        let Some(entry) = self.registrations.last() else {
+            return;
+        };
+        if entry.registry != BLOCK_ENTITY || entry.id != id {
+            return;
+        }
+        if let Some(holder) = self
+            .block_entity_holders
+            .iter_mut()
+            .find(|row| row.product == entry.value)
+        {
+            holder.bound_key.get_or_insert_with(|| winner.clone());
+        }
     }
 
     pub(crate) fn block_entity_conflict(&self, registry: &str, id: &str, product: &Value) -> bool {
@@ -1482,8 +1517,15 @@ pub(crate) fn instance_call(
                         _ => host.unknown_host_call(r),
                     });
                 }
-                // Do not reconstruct the ResourceKey from text. The first
-                // interned location may be a different Java Identifier.
+                (OWNER, "key", "()Lnet/minecraft/resources/ResourceKey;")
+                    if host.game_class_exact(OWNER) =>
+                {
+                    if let Some(winner) = &row.bound_key {
+                        return Some(Ok(winner.clone()));
+                    }
+                    return Some(host.unknown_host_call(r));
+                }
+                // A registration without a pinned key proves no location identity.
                 _ => return Some(host.unknown_host_call(r)),
             }
         }
@@ -2014,6 +2056,71 @@ mod tests {
                 .all(|entry| entry.id != "demo:n"),
             "a null holder registration was recorded"
         );
+    }
+
+    #[test]
+    fn block_entity_holder_key_needs_a_winning_registration_and_a_live_key() {
+        let mut host = StdHost::new()
+            .with_real_fabric_selection()
+            .with_strict_unknown_host_calls();
+        host.resource_keys.mode = crate::runtime::host_ref::KeyInterning::Jvm;
+        let product =
+            crate::runtime::jar_object::handle(format!("{}#17", crate::runtime::entity_builder::EXTENDED_BE_TYPE));
+        let holder = host
+            .begin_block_entity(
+                &product,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            )
+            .unwrap();
+        let read = MethodRef {
+            owner: OWNER.into(),
+            name: "key".into(),
+            descriptor: "()Lnet/minecraft/resources/ResourceKey;".into(),
+        };
+        let text = "demo:bound";
+        let location = host_ids::identifier_of_text(text);
+        let key = host.bind_resource_key(
+            host_ids::resource_key_named(BLOCK_ENTITY, text),
+            None,
+            &location,
+        );
+        host.retain_block_entity_key(&key);
+        assert!(matches!(
+            host.invoke_instance(&read, &holder, &[]),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        let register = method(
+            "registerForHolder",
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+        );
+        let answer = host
+            .invoke(
+                &register,
+                &[
+                    crate::runtime::host_registry::registry(BLOCK_ENTITY),
+                    host_ids::identifier_of_text(text),
+                    product,
+                ],
+            )
+            .unwrap();
+        assert_eq!(holder, answer);
+        host.retain_block_entity_key(&key);
+        assert!(matches!(
+            host.invoke_instance(&read, &holder, &[]),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        assert!(host.retain_registered_location(&key, &location));
+        host.retain_block_entity_key(&host_ids::resource_key_named(BLOCK_ENTITY, text));
+        assert!(matches!(
+            host.invoke_instance(&read, &holder, &[]),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        host.retain_block_entity_key(&key);
+        let Value::Host(actual) = host.invoke_instance(&read, &holder, &[]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(actual.resource_key_fields().unwrap()[1], location);
+        assert_eq!(host.unknown_host_call_count(), 3);
     }
 
     #[test]

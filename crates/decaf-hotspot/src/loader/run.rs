@@ -686,6 +686,9 @@ pub(crate) fn run<'vm>(
             }
             failures.extend(failure);
         }
+        // The game freezes its registries here (`bridge/entity_freeze.rs`).
+        failures
+            .extend(bridge::try_with(|s| s.freeze_entity_types()).map_err(|e| format!("{e:?}"))?);
         bridge::try_with(|s| s.backend.host().finish_client_entrypoints())
             .map_err(|e| format!("{e:?}"))?;
         // As `embed::start_prepared`.

@@ -248,6 +248,32 @@ public final class Carriers {
         }
     }
 
+    // FabricRegistryBuilder is final, so it has no carrier. Its registry and
+    // attributes fields stay null: the routed methods answer from the host.
+    static boolean isRegistryBuilderShim(Class<?> cls) {
+        try {
+            String owner = "net/fabricmc/fabric/api/event/registry/FabricRegistryBuilder";
+            if (cls == null || cls != load(owner) || !isShim(cls)
+                    || cls.getModifiers() != (Modifier.PUBLIC | Modifier.FINAL)
+                    || cls.getSuperclass() != Object.class || cls.getInterfaces().length != 0
+                    || !pinnedClass(cls, "56a788b96753503bb3a427a2b497716668ec8b3a5f2057ae85994d17c11a9a1a")) {
+                return false;
+            }
+            Set<String> routed = new HashSet<>(Set.of(
+                    "attribute(Lnet/fabricmc/fabric/api/event/registry/RegistryAttribute;)" + cls.descriptorString(),
+                    "buildAndRegister()Lnet/minecraft/core/WritableRegistry;"));
+            for (Method method : cls.getMethods()) {
+                if (Modifier.isStatic(method.getModifiers()) || method.getDeclaringClass() == Object.class) continue;
+                String desc = descriptor(method);
+                if (method.getDeclaringClass() != cls || !routed.remove(method.getName() + desc)
+                        || !shimDeclaresMethod(owner, method.getName(), desc)) return false;
+            }
+            return routed.isEmpty();
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Only the audited Fabric surface has these exact inheritance and
     // storage edges. The two interfaces are shims whose defaults route
     // to Bridge.call. No library default can observe a bare instance.
@@ -955,6 +981,22 @@ public final class Carriers {
                     && pinnedClass(cls, digest)
                     && pinnedClass(result,
                             "fb099537a5fc2df31d5ebc7f2ec9a4bb5c2b5614d1fab176476b5e68cfb1e47f");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    /**
+     * The class of the static finals of {@code ToolMaterial} ({@code WOOD} to {@code NETHERITE}).
+     * No field of such an object is set: every accessor and Object method is a routed stub.
+     */
+    static boolean isToolMaterialShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/world/item/ToolMaterial";
+            return cls == load(owner) && isSafeFinalShim(owner)
+                    && cls.isRecord() && cls.getSuperclass() == Record.class
+                    && cls.getInterfaces().length == 0
+                    && pinnedClass(cls, "63336fba6d392e33d78c78d459313deffb1f2878957b32d3603bf313a2122f59");
         } catch (Throwable unavailable) {
             return false;
         }

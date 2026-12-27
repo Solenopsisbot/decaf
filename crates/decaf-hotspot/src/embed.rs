@@ -627,6 +627,17 @@ pub fn start_prepared(
             failures.push(format!("{kind} {}: {text}", entry.class));
         }
         progress.set("finishing", completed, entries.len());
+        // The game freezes its registries here, as in `loader::run`.
+        let (unregistered, counted) = bridge::try_with(|s| {
+            let unregistered = s.freeze_entity_types();
+            (unregistered, s.unknown_count() > 0)
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        if let Some(text) = unregistered {
+            failures.push(text);
+            // A counted call may have been the registration.
+            causes.push(FailureCause::Untraced { counted });
+        }
         bridge::try_with(|s| s.backend.host().finish_client_entrypoints())
             .map_err(|e| format!("{e:?}"))?;
         // Every mod has registered its config by now, and the declarations are read after this.

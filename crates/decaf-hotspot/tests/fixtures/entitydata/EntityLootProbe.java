@@ -12,6 +12,7 @@ import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.Level;
 
 public final class EntityLootProbe implements EntityType.EntityFactory<Entity> {
+    private static WeakReference<?>[] cycle;
     private EntityType<?> back;
 
     public Entity create(EntityType<Entity> type, Level level) {
@@ -60,9 +61,18 @@ public final class EntityLootProbe implements EntityType.EntityFactory<Entity> {
         return watch(type, key);
     }
 
+    // The registry holds a built product until its freeze, though Java has dropped it.
+    public static void pending(ResourceKey<Registry<EntityType<?>>> entities, ResourceKey<?> loot,
+                               int route, boolean lane) {
+        cycle = discard(entities, loot, route, lane);
+        System.gc();
+        if (cycle[0].get() == null || cycle[1].get() == null)
+            throw new AssertionError("lost pending product");
+    }
+
+    // Runs after the freeze that let the cycle go.
     public static WeakReference<?>[] check(Registry<EntityType<?>> registry,
             ResourceKey<Registry<EntityType<?>>> entities, ResourceKey<?> loot, int route, boolean lane) {
-        var cycle = discard(entities, loot, route, lane);
         var before = earlier(registry, entities, loot, route, lane);
         var builder = EntityType.Builder.createNothing(MobCategory.MISC).noSave();
         var id = Identifier.parse("lootprobe:nested/after");

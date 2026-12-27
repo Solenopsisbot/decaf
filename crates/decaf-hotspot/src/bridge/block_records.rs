@@ -276,6 +276,16 @@ impl Read {
 }
 
 impl State {
+    /// The `BlockSetType` constant `value` is, by its identity: a mod's own set type is none,
+    /// whatever its components say.
+    pub(super) fn block_set_type(&self, value: &Value) -> Option<&'static str> {
+        let id = self.handles.id(value)?;
+        self.block_record_roots
+            .iter()
+            .find(|((owner, _), root)| *owner == SET && **root == id)
+            .map(|((_, name), _)| *name)
+    }
+
     pub(super) fn block_record_answer<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,

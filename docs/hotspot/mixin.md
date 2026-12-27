@@ -1651,9 +1651,91 @@ The calls that make dimensions or a point from floats use the two classes in the
 `attach(EntityAttachment, float, float, float)`, `EntityDimensions.scalable` and `fixed`.
 
 Everything else still refuses. Cicada's `fromVector3d` writes the coordinates of the vector it is called on, `Vec3.ZERO`
-included, so a call that takes a `Vec3` or scales one needs another proof. `build` also runs `EntityType`, `ResourceKey`,
-`Identifier`, `Registries` and the registry classes. The pack has Mixins on all of them, and nothing here says what those
-do. A mod update changes a hash, and the class refuses until its file is read again.
+included, so a call that takes a `Vec3` or scales one needs another proof. A mod update changes a hash, and the class
+refuses until its file is read again.
+
+The same checks on `Vec3` and `Util` apply to `build(ResourceKey)` when the selected Fabric wrapper skips
+`Util.fetchChoiceType` for a non-Minecraft namespace and no attachment point may be an unseen null. A refused setter
+could have supplied a null that would make `build` throw, and the report names that `points_unknown`. A point made from
+floats is never null. After a counted number its coordinates are unknown, and stay so on the product, but `build`
+returns the product as the game does. These checks cover neither the other classes used
+by the constructor nor later reads from the built type.
+
+### `ResourceKey`, `Identifier`, `Registries` and `BuiltInRegistries` Mixins that leave `build` alone
+
+`EntityType$Builder.build(ResourceKey)` has its own list in `helper_mixins.rs` (`BUILD_PINS`), used by no other call. It
+uses bytecode checks and comparisons with woven classes on JDK 25.
+
+| Class | What `build` does with it | The pack's Mixins |
+|---|---|---|
+| `ResourceKey` | reads `identifier`, makes the loot table's key | ModernFix: a table that keeps every key, and its `@Invoker`. MRU: an added getter |
+| `Identifier` | reads both strings, joins them, `withPrefix` | C2ME: cached `toString`, an added method. ModernFix: equal strings from a pool |
+| `Registries` | reads `LOOT_TABLE` | WorldWeaver, Fabric: only `elementsDirPath` and `tagsDirPath` |
+| `BuiltInRegistries` | reads `ENTITY_TYPE` | Repurposed Structures: end of the initializer. TerraBlender: `registerSimple` for one other registry. WorldWeaver, Fabric x3: `freeze`. Fabric x2: `createContents`, an accessor |
+
+The entity build path requires registry sync to delay the freeze through the current
+main, client or server entrypoint (`State::entity_types_open`). Other phases count as
+`registry_phase`. This does not change any other registry's window.
+
+#### `MappedRegistry`, `Holder$Reference` and `Registry` during construction
+
+`EntityType.<init>` asks `ENTITY_TYPE` for an intrusive holder: `MappedRegistry.createIntrusiveHolder`, then
+`Holder$Reference.createIntrusive`. `BUILD_PINS` also lists the pack's 15 Mixins on those two classes and on `Registry`, the
+interface that declares the call. None changes those bodies, or writes `frozen` or `unregisteredIntrusiveHolders`.
+
+The pinned 26.3 comparison exercised 22 scenarios, including a frozen registry, null keys and changes to the selected
+Mixins. All 15 holder and registry Mixin hashes match that comparison. The harness set the bootstrap flag, and did not
+evaluate plugins or weave every indirectly loaded class. The live gate checks the selected files and requires the phase
+before freeze. An unknown or unreviewed Mixin on any companion still prevents the answer.
+
+- MRU's class tweak adds `Identifiable` to `Holder$Reference`, and Fabric's adds `FabricRegistry` to `Registry`. The live
+  check accepts exactly that interface, by hash, for these two proofs (`entityOwnerInjected`). `entityOwnerBounded` is unchanged.
+- Fabric and Lithium declare `WritableRegistry` again on `MappedRegistry`, which has it already.
+- The holder is no part of the answer. `EntityType.builtInRegistryHolder()` still counts, before and after registration.
+- The proof covers no `register`, `freeze` or lookup. Several of these Mixins change those.
+
+Fabric’s product Mixin must be certain when the builder needs its interfaces. The ModernFix constructor invoker and its caller must both be certain, both be absent, or share one vote.
+
+`ResourceKeyMixin` fails without `ResourceKeyInvoker`, so a proof that allows for either vote is not enough. The plugin cannot
+split them: it decides by an option of their package, and refuses single classes only by annotations that neither has. When the
+launch could not decide either one, `verified_shared_vote` checks this on the live launch, and refuses with
+`helper_votes_unproven` otherwise:
+
+- The plugin, the seven classes that decide with it, and `modernfix-common.mixins.json` are the files that were read. Nothing
+  edits the classes.
+- No jar has a `package-info` in their three packages.
+- Mixin took both from that config alone, and it is `required` (`-Dmixin.ignoreRequired=true` makes it optional). The plugin's
+  list of refused classes has neither, and its answers here were the same for both.
+- Each registered Mixin error handler is audited. A handler can let one Mixin fail and keep the other. Debugify's only does that
+  for its own.
+- The Mixin extensions and MixinSquared cancellers are the audited ones, as for every proof here.
+
+One row missing, known for one of the two only, or naming another target refuses before that.
+
+#### `ResourceKey`: cleared for one call at a time
+
+ModernFix's `mojang_registry_size.ResourceKeyMixin` keeps every key for good. Vanilla and the bridge hold keys weakly, and
+the launch cannot say whether the Mixin applies. So the host records each `entities/` loot table key by name. It keeps no key
+alive and changes no lookup.
+
+| The product's loot table key | `build` |
+|---|---|
+| none (`noLootTable()`) | answers |
+| never made | answers: both tables make a new one |
+| made once, its object still live | answers: both tables find it. The bridge holds it until the product does |
+| collected, made again after that, made in a refused call, or answered without an object for Java | refuses, `loot_key_history` |
+
+A refused call is a `build`, or a `ResourceKey.create` that was counted or refused. The game made its key all the same. When the
+host cannot tell which key that was, every later `build` that makes a loot table key refuses:
+
+- Any counted `ResourceKey.create`, on any path, except one of a known entity type key.
+- A refused one with an operand the host cannot name, unless the other operand rules out an `entities/` loot table.
+- A refused `build` with an unknown key.
+- Either call from a worker, or inside another bridge call, where the host never sees it.
+
+A key made inside some other counted game call is not in the record. The proof needs the phase `BuiltInRegistries` needs: later
+the game makes such keys from data packs, which the bridge does not see. MRU's class tweak adds `Identifiable` to the class. The
+live check accepts exactly that, by hash, as it does for `Holder$Reference`.
 
 ## Parity per kind of mixin (for H8)
 

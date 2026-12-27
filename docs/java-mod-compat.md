@@ -703,9 +703,9 @@ generation moves on at `restoreFrom` and at logout, as a new `ServerPlayer` woul
   empty. `isShiftKeyDown()` of any listed player is that player's own shift-key flag as the game read it for the
   firing (`facade_stance.rs`); a player it gave none for refuses. `isInvisibleTo(player)` between listed players follows
   vanilla's order (a spectating viewer, a shared team that sees friendly invisibles, the target's flag) from facts read
-  the same way (`facade_visibility.rs`); one it needs and the game did not settle refuses. During an attack on a `minecraft:item_frame`, the target's `getItem()`,
+  the same way (`facade_visibility.rs`); one it needs and the game did not settle refuses. During an attack on a `minecraft:item_frame` or `minecraft:glow_item_frame`, the target's `getItem()`,
   `isNoGravity()`, `isInvisible()` and `isInvulnerable()` are what the game read as the attack started, and on HotSpot
-  the target is an `ItemFrame` itself (`facade_frame.rs`); a glow item frame is not covered. The target's
+  the target is an `ItemFrame` or `GlowItemFrame` itself (`facade_frame.rs`). The target's
   `setInvisible` reaches the game as the listener returns, before its answer cancels the attack, and `isInvisible()`
   answers the new value at once (`mod/src/frame_write.rs`); one that is refused or that the game does not take voids
   that listener's answer (counted). Also answered from the server: `getDataStorage()` (server or level) is one saved-data storage

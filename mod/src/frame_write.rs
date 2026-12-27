@@ -1,4 +1,4 @@
-//! `setInvisible` on the item frame a player attacks, delivered to the game.
+//! `setInvisible` on the item frame, plain or glow, a player attacks, delivered to the game.
 //!
 //! A listener's `setInvisible` is recorded in its firing and read back from there
 //! (`runtime/facade_frame.rs`). The pack's Java runs on another thread without the `ServerHost`,
@@ -312,7 +312,27 @@ mod tests {
 
     #[test]
     fn another_entity_has_nothing_to_settle() {
-        assert!(Before::of(&attack("minecraft:glow_item_frame")).is_none());
+        assert!(Before::of(&attack("minecraft:painting")).is_none());
+        assert!(Before::of(&attack("demo:glow_item_frame")).is_none());
         assert!(Before::of(&attack("minecraft:zombie")).is_none());
+    }
+
+    #[test]
+    fn a_glow_frames_answer_needs_its_write_too() {
+        for (delivered, stands, flag) in [(Ok(()), true, true), (Err(Some(false)), false, false)] {
+            let mut firing = attack("minecraft:glow_item_frame");
+            let before = Before::of(&firing).unwrap();
+            answered(&mut firing, FrameWrite::Invisible(true));
+            let mut seen = Vec::new();
+            let why = before.settle(&mut firing, &mut |on| {
+                seen.push(on);
+                delivered
+            });
+            assert_eq!(seen, [true]);
+            assert_eq!(why.is_none(), stands);
+            assert_eq!(firing.cancelled, stands);
+            assert_eq!(firing.interaction.is_some(), stands);
+            assert_eq!(firing.context.frame.unwrap().invisible, Some(flag));
+        }
     }
 }

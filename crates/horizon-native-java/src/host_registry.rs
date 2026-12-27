@@ -1084,6 +1084,7 @@ impl crate::StdHost {
             HostKind::Registry => handle.key().get(1..).is_some_and(|id| {
                 handle.key() == ROOT_HANDLE
                     || self.is_simple_registry(&Value::Host(handle.clone()))
+                    || self.jar_registries.contains(id)
                     || crate::vanilla_registries::is_built_in(id)
                     || (neoforge && crate::neoforge_registries::is_built_in(id))
             }),

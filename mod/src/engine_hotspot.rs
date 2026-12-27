@@ -4310,11 +4310,15 @@ mod tests {
     fn a_frame_write_the_game_did_not_take_does_not_cancel_the_attack() {
         use runtime::events::{EventContext, FacadeEntity, FacadeFrame, FrameWrite};
         let _serial = serial();
-        for (write, taken, windows) in [
-            (FrameWrite::None, false, 1),
-            (FrameWrite::Invisible(true), true, 1),
-            (FrameWrite::Invisible(true), false, 2),
-            (FrameWrite::Refused, true, 2),
+        let (plain, glow) = ("minecraft:item_frame", "minecraft:glow_item_frame");
+        for (kind, write, taken, windows) in [
+            (plain, FrameWrite::None, false, 1),
+            (plain, FrameWrite::Invisible(true), true, 1),
+            (plain, FrameWrite::Invisible(true), false, 2),
+            (plain, FrameWrite::Refused, true, 2),
+            (glow, FrameWrite::Invisible(true), true, 1),
+            (glow, FrameWrite::Invisible(true), false, 2),
+            (glow, FrameWrite::Refused, true, 2),
         ] {
             let listeners = vec![
                 listener(GameEvent::AttackEntity),
@@ -4328,7 +4332,7 @@ mod tests {
                 EventContext {
                     entity: Some(FacadeEntity {
                         id: 9,
-                        kind: "minecraft:item_frame".into(),
+                        kind: kind.into(),
                         level: None,
                     }),
                     frame: Some(FacadeFrame {

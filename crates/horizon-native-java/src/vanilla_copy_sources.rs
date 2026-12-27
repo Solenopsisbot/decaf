@@ -12,12 +12,21 @@
 //! differ from `of()` besides them, and that `ofFullCopy` of each of its 1,286 blocks holds that
 //! block's own values.
 //!
+//! The 14 doors that are plain `DoorBlock`s (`OAK_DOOR` 8136..8183 to `WARPED_DOOR` 26125..26169)
+//! are `register(BlockItemIds.X_DOOR, p -> new DoorBlock(BlockSetType.X, p), of()
+//! .mapColor(X_PLANKS.defaultMapColor()).instrument(BASS).strength(3F).noOcclusion()
+//! .ignitedByLava().pushReaction(POPPED))`: `CRIMSON` and `WARPED` without `ignitedByLava`, `IRON`
+//! (10055..10090) as `of().mapColor(METAL).strength(5F).noOcclusion().pushReaction(POPPED)`.
+//! `DoorBlock.<init>` (0..9) then writes the set type's sound to that builder. No constructor in
+//! the chain writes any other field.
+//!
 //! The answer stands only while the launch's selected game Mixins leave that dataflow, both block
 //! constructors and the builder methods it ran as vanilla has them
 //! ([`StdHost::game_block_properties_exact`]), and until a counted member hands out a block's live
 //! builder ([`StdHost::block_properties_exposed`]). A handler on another game class that changes
 //! the builder through an accessor is not seen, as for every `game_static_exact` answer.
 use crate::builder_settings::{BuilderSettings, uncarried};
+use crate::hotspot_api::blocks::doors;
 use crate::{
     BLOCK_PROPERTIES_CLASS, BLOCK_PROPERTIES_DESC, Host, HostKind, MethodRef, StdHost, Value,
 };
@@ -33,9 +42,13 @@ pub(crate) struct CopySource {
     settings: &'static [(&'static str, &'static str)],
     /// Settings that differ from `of()` and that no declaration carries.
     omitted: &'static [&'static str],
+    /// The builder methods `Blocks` runs for it, with their parameters.
+    built_with: &'static [(&'static str, &'static str)],
+    /// Its class and that class's constructor descriptor, when it is not a plain `Block`.
+    class: Option<(&'static str, &'static str)>,
 }
 
-const SOURCES: &[CopySource] = &[CopySource {
+const NETHERITE: CopySource = CopySource {
     field: "NETHERITE_BLOCK",
     id: "minecraft:netherite_block",
     settings: &[
@@ -45,10 +58,85 @@ const SOURCES: &[CopySource] = &[CopySource {
         ("requiresCorrectToolForDrops", "true"),
     ],
     omitted: &["mapColor", "sound"],
-}];
+    built_with: NETHERITE_WITH,
+    class: None,
+};
 
-/// The builder methods `Blocks` runs for the sources above, with their parameters.
-const BUILT_WITH: [(&str, &str); 6] = [
+const fn door(
+    field: &'static str,
+    id: &'static str,
+    settings: &'static [(&'static str, &'static str)],
+    omitted: &'static [&'static str],
+) -> CopySource {
+    CopySource {
+        field,
+        id,
+        settings,
+        omitted,
+        built_with: DOOR_WITH,
+        class: Some((doors::CLASS, doors::CTOR)),
+    }
+}
+
+const WOOD: &[(&str, &str)] = &[
+    ("destroyTime", "3"),
+    ("explosionResistance", "3"),
+    ("friction", "0.6"),
+    ("noOcclusion", "true"),
+];
+const IRON: &[(&str, &str)] = &[
+    ("destroyTime", "5"),
+    ("explosionResistance", "5"),
+    ("friction", "0.6"),
+    ("noOcclusion", "true"),
+];
+const BURNS: &[&str] = &[
+    "mapColor",
+    "sound",
+    "pushReaction",
+    "instrument",
+    "ignitedByLava",
+];
+const NETHER: &[&str] = &["mapColor", "sound", "pushReaction", "instrument"];
+const METAL: &[&str] = &["mapColor", "sound", "pushReaction"];
+
+const SOURCES: &[CopySource] = &[
+    NETHERITE,
+    door("OAK_DOOR", "minecraft:oak_door", WOOD, BURNS),
+    door("SPRUCE_DOOR", "minecraft:spruce_door", WOOD, BURNS),
+    door("BIRCH_DOOR", "minecraft:birch_door", WOOD, BURNS),
+    door("JUNGLE_DOOR", "minecraft:jungle_door", WOOD, BURNS),
+    door("ACACIA_DOOR", "minecraft:acacia_door", WOOD, BURNS),
+    door("CHERRY_DOOR", "minecraft:cherry_door", WOOD, BURNS),
+    door("DARK_OAK_DOOR", "minecraft:dark_oak_door", WOOD, BURNS),
+    door("PALE_OAK_DOOR", "minecraft:pale_oak_door", WOOD, BURNS),
+    door("MANGROVE_DOOR", "minecraft:mangrove_door", WOOD, BURNS),
+    door("POPLAR_DOOR", "minecraft:poplar_door", WOOD, BURNS),
+    door("BAMBOO_DOOR", "minecraft:bamboo_door", WOOD, BURNS),
+    door("CRIMSON_DOOR", "minecraft:crimson_door", WOOD, NETHER),
+    door("WARPED_DOOR", "minecraft:warped_door", WOOD, NETHER),
+    door("IRON_DOOR", "minecraft:iron_door", IRON, METAL),
+];
+
+const DOOR_WITH: &[(&str, &str)] = &[
+    ("of", ""),
+    ("mapColor", "Lnet/minecraft/world/level/material/MapColor;"),
+    (
+        "instrument",
+        "Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;",
+    ),
+    ("strength", "F"),
+    ("noOcclusion", ""),
+    ("ignitedByLava", ""),
+    (
+        "pushReaction",
+        "Lnet/minecraft/world/level/material/PushReaction;",
+    ),
+    ("sound", "Lnet/minecraft/world/level/block/SoundType;"),
+    ("setId", "Lnet/minecraft/resources/ResourceKey;"),
+];
+
+const NETHERITE_WITH: &[(&str, &str)] = &[
     ("of", ""),
     ("mapColor", "Lnet/minecraft/world/level/material/MapColor;"),
     ("requiresCorrectToolForDrops", ""),
@@ -106,7 +194,10 @@ impl StdHost {
                 .observed_registry_entry("minecraft:block", id)
                 .is_none()
             && self.game_block_properties_exact(source.field)
-            && BUILT_WITH.iter().all(|(name, params)| {
+            && source.class.is_none_or(|(class, constructor)| {
+                self.block_subclass_keeps_builder(class, constructor)
+            })
+            && source.built_with.iter().all(|(name, params)| {
                 self.game_builder_exact(&MethodRef {
                     owner: BLOCK_PROPERTIES_CLASS.into(),
                     name: (*name).into(),

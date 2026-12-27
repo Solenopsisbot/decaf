@@ -1,5 +1,5 @@
-//! Narrow observations about 26.3 handlers on Block, DoublePlantBlock and
-//! BlockStateBase.
+//! Narrow observations about 26.3 handlers on Block, ChainBlock,
+//! DoublePlantBlock, LanternBlock, AbstractBedBlock and BlockStateBase.
 //! Keep every selector, plugin, initialization and write check. In
 //! particular, identifying a reflective operation does not settle default
 //! writes on other paths and does not prove an answer to a gameplay query.
@@ -48,6 +48,55 @@ const AXIOM_PLANT: Pin = (
     "com/moulberry/axiom/mixin/special_place/MixinDoublePlantBlock",
     "41dcb7a768be324f50c935ec2e18db0f12ebe6e18df135a4c6f6b77143760fce",
 );
+/// Axiom's Mixin on `LanternBlock` (6.2.0, javap): one `@ModifyReturnValue`
+/// on `getStateForPlacement`. A null answer asks `SpecialPlace.isForcePlacing`
+/// as [`AXIOM_PLANT`]'s handler does, then reads `defaultBlockState()` and
+/// sets HANGING and WATERLOGGED on it. It names no field of its target.
+const AXIOM_LANTERN: Pin = (
+    "com/moulberry/axiom/mixin/special_place/MixinLanternBlock",
+    "e733245b60becac7d92c914b405be67e4a76742de67ec6b83e103e42dd01cdec",
+);
+/// Carpet's Mixin on `ChainBlock` (26.3+v260915, javap): an empty constructor
+/// and the two methods of its own fieldless `BlockPistonBehaviourInterface`,
+/// which only piston movement asks.
+const CARPET_CHAIN: Pin = (
+    "carpet/mixins/ChainBlock_customStickyMixin",
+    "374f60612e845143e8ebe90a63ebdbab40671039df8bc099b685f7e1d9990921",
+);
+/// wover-story's Mixin on `AbstractBedBlock` (26.302.2, javap): one `@Inject`
+/// at `setPlacedBy`'s TAIL that asks [`WOVER_HOME`] for the bed's head and
+/// remembers the bed.
+const WOVER_BED: Pin = (
+    "de/ambertation/wover/story/mixin/AbstractBedBlockMixin",
+    "f2981bdf9d270df47c618bda2b59e4465e25d5c9a8a9468f1f3190f776603253",
+);
+/// Every read of a bed property in that handler's closure is in this class
+/// (`headOf`, `isBedHead`, `whyNotFree`).
+const WOVER_HOME: Pin = (
+    "de/ambertation/wover/story/impl/HomeLogic",
+    "d4e786576c9da9dc46ff5d537199cdc1ed1580fd12da4bf8818c781d0196af9d",
+);
+/// XaeroPlus' Mixin on `AbstractBedBlock` (2.37.3, javap): one `@Inject` at
+/// `useWithoutItem`'s HEAD that reads OCCUPIED and posts the bed's position to
+/// `XaeroPlus.EVENT_BUS`.
+const XAERO_BED: Pin = (
+    "xaeroplus/mixin/client/mc/MixinAbstractBedBlock",
+    "5cc226e36bb22aa0510e74f17ff26787c398d92ffee6680d5baaa355e7b69680",
+);
+/// `XaeroPlus.<clinit>` builds that bus with a new [`XAERO_GENERATOR`].
+const XAERO_PLUS: Pin = (
+    "xaeroplus/XaeroPlus",
+    "d7016c0c1072ca39095d1cff90d4025b207028a830ceaeaa47d002b9e53f8a91",
+);
+const XAERO_BUS: Pin = (
+    "net/lenni0451/lambdaevents/LambdaManager",
+    "3a5e5545409c42095fcb54d3e15717f941e2a834d9e6dcd5d6ac120c433e5dc5",
+);
+const XAERO_GENERATOR: Pin = (
+    "net/lenni0451/lambdaevents/generator/LambdaMetaFactoryGenerator",
+    "2fefaa8cce50113b9a7824da475a72cbe51bd82bd8a1fdcf2a4c3723953b2efb",
+);
+const XAERO_BED_HELPERS: &[Pin] = &[XAERO_PLUS, XAERO_BUS, XAERO_GENERATOR];
 const MODEL: Pin = (
     "org/embeddedt/modernfix/common/mixin/perf/dynamic_resources/MixinBlockState",
     "e34d44cead9fd489a4a17fac70cc172ad2a5e3421da9913e8f8b19d8b2b53504",
@@ -124,6 +173,7 @@ enum Handler {
     Shape,
     Axiom,
     AxiomPlant,
+    XaeroBed,
     Subtle,
 }
 
@@ -164,6 +214,13 @@ fn candidate(target: &str, name: &str) -> Option<(Handler, Pin)> {
     if target == bases::DOUBLE_PLANT {
         return (name == AXIOM_PLANT.0).then_some((Handler::AxiomPlant, AXIOM_PLANT));
     }
+    // The same path through SpecialPlace, with the same reviewed sites.
+    if target == bases::LANTERN {
+        return (name == AXIOM_LANTERN.0).then_some((Handler::AxiomPlant, AXIOM_LANTERN));
+    }
+    if target == bases::ABSTRACT_BED {
+        return (name == XAERO_BED.0).then_some((Handler::XaeroBed, XAERO_BED));
+    }
     if target != STATE_BASE {
         return None;
     }
@@ -177,42 +234,118 @@ fn candidate(target: &str, name: &str) -> Option<(Handler, Pin)> {
     .find(|(_, pin)| pin.0 == name)
 }
 
+/// Whether `field` is one of the three properties [`WOVER_HOME`] reads through
+/// `AbstractBedBlock`, by exact name and descriptor.
+fn bed_property(field: &FieldKey) -> bool {
+    matches!(&field.owner, Owner::Class(owner) if owner == bases::ABSTRACT_BED)
+        && matches!(
+            (field.name.as_str(), field.descriptor.as_str()),
+            ("PART" | "FACING", bases::ENUM) | ("OCCUPIED", bases::BOOLEAN)
+        )
+}
+
+/// One target field a pinned Mixin reads while its closure stores into arrays,
+/// where no store can be handed that field's array ([`declared_statics_kept`]).
+struct Apart {
+    target: &'static str,
+    mixin: Pin,
+    /// The class the read names, or `None` for the Mixin's own `@Shadow`.
+    owner: Option<&'static str>,
+    name: &'static str,
+    descriptor: &'static str,
+}
+
+const APART: &[Apart] = &[
+    // `setPlacedBy` reads `stateDefinition`, an instance field. The store is in
+    // slf4j 1.x's `LoggerFactory.<clinit>`, which Axiom bundles and
+    // `Axiom.<clinit>` reaches. The pinned bytecode only calls `getOwner()` on
+    // the definition and compares the answer. Neither is stored or passed on.
+    Apart {
+        target: bases::DOUBLE_PLANT,
+        mixin: AXIOM_PLANT,
+        owner: None,
+        name: DEFINITION_FIELD,
+        descriptor: DEFINITION_DESC,
+    },
+    // `isStickyToNeighbor` hands `ChainBlock.AXIS` to `BlockState.getValue`
+    // (offsets 1 and 51) and nowhere else. The stores are the `$values` of
+    // Carpet's enums and `CarpetSettings.<clinit>`'s own `int[]`. AXIS is
+    // declared an `EnumProperty`, a final class and no array, so no array store
+    // can take it, wherever in the closure it is read. The one array inside it
+    // is private and no method answers it (javap 26.3 EnumProperty, Property).
+    Apart {
+        target: bases::CHAIN,
+        mixin: CARPET_CHAIN,
+        owner: Some(bases::CHAIN),
+        name: "AXIS",
+        descriptor: bases::ENUM,
+    },
+];
+
+impl Apart {
+    fn is(&self, field: &FieldKey) -> bool {
+        field.name == self.name
+            && field.descriptor == self.descriptor
+            && match &field.owner {
+                Owner::Target => self.owner.is_none(),
+                Owner::Class(owner) => self.owner == Some(owner.as_str()),
+            }
+    }
+}
+
 /// [`MixinSummary::keeps_declared_statics`] for `summary` woven into
-/// `target`, with one array store read past.
+/// `target`, with the array stores of an [`APART`] row or [`WOVER_BED`] read past.
 ///
 /// That rule refuses a member that reads a target field while its closure
-/// stores into any array: the array might be one a static holds. In
-/// [`AXIOM_PLANT`]'s `setPlacedBy` the read is `stateDefinition`, an instance
-/// field, and the store is in slf4j 1.x's `LoggerFactory.<clinit>`, which Axiom
-/// bundles and `Axiom.<clinit>` reaches. The pinned bytecode only calls
-/// `getOwner()` on the definition and compares the answer. Neither is stored or
-/// passed on, so no array store is handed anything read from the target.
+/// stores into any array: the array might be one a static holds. Each row is
+/// about one read by one exact class. A read of any other target field,
+/// `DoublePlantBlock.HALF` included, is refused as before, and so is every
+/// other way to change a static.
 ///
-/// This is about that read of that exact class. A read of any other target
-/// field, `HALF` included, is refused as before, and so is every other way
-/// to change a static.
+/// [`WOVER_BED`]'s closure reads PART, FACING and OCCUPIED in [`WOVER_HOME`] and
+/// stores into arrays (enum `$values`, switch maps, text arguments). Each read
+/// is only the argument of `BlockState.hasProperty` or `getValue`. Nor could
+/// one hand out an array: a `getstatic` resolves by its descriptor (JVMS
+/// 5.4.3.2), here EnumProperty or BooleanProperty, final classes and no arrays.
+/// The one array in either, `EnumProperty.ordinalToIndex`, is private and no
+/// method returns it (javap 26.3). An array store cannot replace the static.
+///
 pub(crate) fn declared_statics_kept<'a>(
     target: &str,
     summary: &MixinSummary,
     lookup: &(dyn Fn(&str) -> Option<&'a ClassFile> + 'a),
     reach: &ClinitReach,
 ) -> bool {
-    let compared = target == bases::DOUBLE_PLANT
-        && summary.mixin == AXIOM_PLANT.0
-        && lookup(AXIOM_PLANT.0).is_some_and(|file| matches_pin(file, AXIOM_PLANT));
+    let apart = APART.iter().find(|row| {
+        row.target == target
+            && row.mixin.0 == summary.mixin
+            && lookup(row.mixin.0).is_some_and(|file| matches_pin(file, row.mixin))
+    });
+    let bed = target == bases::ABSTRACT_BED
+        && summary.mixin == WOVER_BED.0
+        && [WOVER_BED, WOVER_HOME]
+            .into_iter()
+            .all(|pin| lookup(pin.0).is_some_and(|file| matches_pin(file, pin)));
     summary.keeps_declared_statics_past(lookup, reach, &|field| {
-        compared
-            && field.owner == Owner::Target
-            && field.name == DEFINITION_FIELD
-            && field.descriptor == DEFINITION_DESC
+        apart.is_some_and(|row| row.is(field)) || (bed && bed_property(field))
     })
 }
 
 /// What [`declared_statics_kept`] adds to a launch selection's stored verdicts.
 pub(super) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"declared-statics-past-v1");
-    sink(AXIOM_PLANT.0.as_bytes());
-    sink(AXIOM_PLANT.1.as_bytes());
+    sink(b"declared-statics-past-v3");
+    for row in APART {
+        sink(row.target.as_bytes());
+        sink(row.mixin.0.as_bytes());
+        sink(row.mixin.1.as_bytes());
+        sink(row.owner.unwrap_or_default().as_bytes());
+        sink(row.name.as_bytes());
+        sink(row.descriptor.as_bytes());
+    }
+    for (name, hash) in [WOVER_BED, WOVER_HOME] {
+        sink(name.as_bytes());
+        sink(hash.as_bytes());
+    }
 }
 
 impl Review {
@@ -245,6 +378,7 @@ impl Review {
         };
         if (handler == Handler::Subtle && !SUBTLE_HELPERS.iter().copied().all(helper))
             || (matches!(handler, Handler::Axiom | Handler::AxiomPlant) && !helper(AXIOM_CLIENT))
+            || (handler == Handler::XaeroBed && !XAERO_BED_HELPERS.iter().copied().all(helper))
             || (handler == Handler::Puzzles && !(helper(LEVEL_EVENTS) && helper(FACTORY)))
             || (handler == Handler::Claims && !(helper(SERVER_CORE) && helper(FIELD_LOOKUP)))
         {
@@ -277,7 +411,7 @@ impl Review {
         self.reflection_kept()
             || matches!(
                 self.handler,
-                Handler::Puzzles | Handler::Claims | Handler::AxiomPlant
+                Handler::Puzzles | Handler::Claims | Handler::AxiomPlant | Handler::XaeroBed
             )
     }
 
@@ -345,6 +479,12 @@ fn reviewed_site(
             ZSTD,
             &["native method com/github/luben/zstd/Zstd#defaultCompressionLevel"],
         ));
+    }
+    // XaeroPlus.<clinit> 8..15 makes the generator. Its no-argument constructor
+    // takes its own class's Lookup and the other one stores it; neither uses
+    // it. `generate`, which does, runs when a listener registers, not here.
+    if handler == Handler::XaeroBed && class == XAERO_GENERATOR.0 && method == "<init>" {
+        return Some((XAERO_GENERATOR, &["java/lang/invoke/MethodHandles#lookup"]));
     }
     if handler != Handler::Subtle {
         return None;
@@ -487,6 +627,31 @@ mod tests {
         ] {
             assert!(candidate(bases::DOUBLE_PLANT, name).is_none(), "{name}");
         }
+        assert_eq!(
+            candidate(bases::LANTERN, AXIOM_LANTERN.0),
+            Some((Handler::AxiomPlant, AXIOM_LANTERN))
+        );
+        assert!(candidate(bases::LANTERN, AXIOM_PLANT.0).is_none());
+        assert!(candidate(bases::DOUBLE_PLANT, AXIOM_LANTERN.0).is_none());
+        // Carpet's Mixin has one read excused, and none of its reflection.
+        assert!(candidate(bases::CHAIN, CARPET_CHAIN.0).is_none());
+        assert_eq!(
+            candidate(bases::ABSTRACT_BED, XAERO_BED.0),
+            Some((Handler::XaeroBed, XAERO_BED))
+        );
+        assert!(review(Handler::XaeroBed).default_reflection_kept());
+        assert!(!review(Handler::XaeroBed).reflection_kept());
+        for target in [BLOCK_CLASS, STATE_BASE, bases::BED, bases::DOUBLE_PLANT] {
+            assert!(candidate(target, XAERO_BED.0).is_none(), "{target}");
+        }
+        // wover's handler needs no reflection review and gets none.
+        for name in [
+            WOVER_BED.0,
+            "xaeroplus/mixin/client/mc/MixinRespawnAnchor",
+            "xaeroplus/mixin/client/mc/MixinAbstractBedBlock2",
+        ] {
+            assert!(candidate(bases::ABSTRACT_BED, name).is_none(), "{name}");
+        }
         for h in [Handler::Ordinary, Handler::Shape, Handler::Model] {
             assert!(!review(h).default_reflection_kept());
         }
@@ -518,6 +683,72 @@ mod tests {
         assert!(!review(Handler::Shape).private_cache(&f));
         f.name = "owner".into();
         assert!(!review(Handler::Model).private_cache(&f));
+    }
+
+    /// Each row excuses the one field as its Mixin spells it.
+    #[test]
+    fn a_read_kept_apart_is_one_exact_field() {
+        let field = |owner: Option<&str>, name: &str, descriptor: &str| FieldKey {
+            owner: owner.map_or(Owner::Target, |owner| Owner::Class(owner.into())),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let [plant, chain] = APART else {
+            panic!("a new row needs its own cases")
+        };
+        assert!(plant.is(&field(None, DEFINITION_FIELD, DEFINITION_DESC)));
+        assert!(!plant.is(&field(
+            Some(bases::DOUBLE_PLANT),
+            DEFINITION_FIELD,
+            DEFINITION_DESC
+        )));
+        assert!(!plant.is(&field(None, "HALF", bases::ENUM)));
+        assert!(chain.is(&field(Some(bases::CHAIN), "AXIS", bases::ENUM)));
+        for other in [
+            field(None, "AXIS", bases::ENUM),
+            field(Some(bases::LANTERN), "AXIS", bases::ENUM),
+            field(Some(bases::CHAIN), "SHAPES", "Ljava/util/Map;"),
+            field(Some(bases::CHAIN), "WATERLOGGED", bases::ENUM),
+            field(
+                Some(bases::CHAIN),
+                "AXIS",
+                "[Lnet/minecraft/world/level/block/state/properties/EnumProperty;",
+            ),
+        ] {
+            assert!(!chain.is(&other), "{other:?}");
+        }
+    }
+
+    /// Only the three bed properties, as `AbstractBedBlock`'s own, by their
+    /// exact descriptors. An array-typed field of the same name is another field.
+    #[test]
+    fn only_the_typed_bed_properties_are_read_past() {
+        let key = |owner: Owner, name: &str, descriptor: &str| FieldKey {
+            owner,
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let bed = || Owner::Class(bases::ABSTRACT_BED.into());
+        for (name, descriptor) in [
+            ("PART", bases::ENUM),
+            ("FACING", bases::ENUM),
+            ("OCCUPIED", bases::BOOLEAN),
+        ] {
+            assert!(bed_property(&key(bed(), name, descriptor)), "{name}");
+            let array = format!("[{descriptor}");
+            assert!(!bed_property(&key(bed(), name, &array)), "{name}");
+            assert!(!bed_property(&key(Owner::Target, name, descriptor)));
+            let other = Owner::Class(bases::DOUBLE_PLANT.into());
+            assert!(!bed_property(&key(other, name, descriptor)), "{name}");
+        }
+        for (name, descriptor) in [
+            ("PART", bases::BOOLEAN),
+            ("OCCUPIED", bases::ENUM),
+            ("HALF", bases::ENUM),
+            (DEFINITION_FIELD, DEFINITION_DESC),
+        ] {
+            assert!(!bed_property(&key(bed(), name, descriptor)), "{name}");
+        }
     }
 
     #[test]
@@ -624,6 +855,64 @@ mod tests {
         ));
     }
 
+    /// Beautify's Rope extends ChainBlock, whose statics Carpet's real Mixin
+    /// leaves alone: the shared rule alone refuses them for the enum arrays.
+    #[test]
+    #[ignore = "requires the 26.3 client jars"]
+    fn real_carpet_chain_mixin_keeps_the_declared_axis() {
+        use std::io::Read;
+        let root = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        let jar = std::fs::File::open(root.join("fabric-carpet-26.3+v260915.jar")).unwrap();
+        let mut zip = zip::ZipArchive::new(jar).unwrap();
+        let mut classes = std::collections::BTreeMap::new();
+        let mut chain = Vec::new();
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).unwrap();
+            let path = entry.name().unwrap().into_owned();
+            let Some(name) = path.strip_suffix(".class").map(str::to_owned) else {
+                continue;
+            };
+            if name != CARPET_CHAIN.0
+                && name != "carpet/fakes/BlockPistonBehaviourInterface"
+                && !name.starts_with("carpet/CarpetSettings")
+            {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            classes.insert(name.clone(), ClassFile::parse(&bytes).unwrap());
+            if name == CARPET_CHAIN.0 {
+                chain = bytes;
+            }
+        }
+        let reach = bases::clinit_reach(bases::CHAIN).unwrap();
+        let lookup = |name: &str| classes.get(name);
+        let summary = mixin_handlers::summarize(CARPET_CHAIN.0, &lookup);
+        let sticky = summary
+            .members
+            .iter()
+            .find(|m| m.name == "isStickyToNeighbor")
+            .unwrap();
+        assert!(sticky.effects.array_stores && !sticky.effects.cut);
+        assert!(!summary.keeps_declared_statics(&lookup, &reach));
+        let kept = |target: &str| declared_statics_kept(target, &summary, &lookup, &reach);
+        assert!(kept(bases::CHAIN));
+        assert!(!kept(bases::LANTERN));
+
+        // The same code under any other bytes has not been read.
+        chain[5] ^= 1;
+        let mut changed = classes.clone();
+        changed.insert(CARPET_CHAIN.0.into(), ClassFile::parse(&chain).unwrap());
+        let lookup = |name: &str| changed.get(name);
+        let summary = mixin_handlers::summarize(CARPET_CHAIN.0, &lookup);
+        assert!(!declared_statics_kept(
+            bases::CHAIN,
+            &summary,
+            &lookup,
+            &reach
+        ));
+    }
+
     #[test]
     fn default_review_is_specific_to_the_reflective_site() {
         for (h, caller, member, op) in [
@@ -651,6 +940,12 @@ mod tests {
                 "lambda$createResult$0",
                 "java/lang/reflect/Proxy#newProxyInstance",
             ),
+            (
+                Handler::XaeroBed,
+                XAERO_GENERATOR,
+                "<init>",
+                "java/lang/invoke/MethodHandles#lookup",
+            ),
         ] {
             assert_eq!(
                 reviewed_site(h, caller.0, member),
@@ -660,6 +955,10 @@ mod tests {
             assert!(reviewed_site(h, SERVER_CORE.0, member).is_none());
             assert!(reviewed_site(Handler::Ordinary, caller.0, member).is_none());
         }
+        // The generator's own use of the Lookup was not reviewed.
+        assert!(reviewed_site(Handler::XaeroBed, XAERO_GENERATOR.0, "generate").is_none());
+        assert!(reviewed_site(Handler::XaeroBed, XAERO_BUS.0, "<init>").is_none());
+        assert!(reviewed_site(Handler::XaeroBed, ZSTD.0, "defaultCompressionLevel").is_none());
     }
 
     #[test]
@@ -680,8 +979,9 @@ mod tests {
             ("moreculling-fabric-26.3-1.9.2.jar", vec![SHAPE]),
             (
                 "Axiom-6.2.0-for-MC26.3.jar",
-                vec![AXIOM, AXIOM_PLANT, AXIOM_CLIENT, ZSTD],
+                vec![AXIOM, AXIOM_PLANT, AXIOM_LANTERN, AXIOM_CLIENT, ZSTD],
             ),
+            ("fabric-carpet-26.3+v260915.jar", vec![CARPET_CHAIN]),
             (
                 "SubtleEffects-fabric-26.3-1.15.3.jar",
                 std::iter::once(SUBTLE)

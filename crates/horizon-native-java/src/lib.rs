@@ -104,6 +104,7 @@ mod dfu_pair;
 mod dfu_pair_ops;
 pub mod entity_builder;
 mod entity_registration;
+mod entity_type_mixins;
 mod entrypoint_role;
 mod enum_collections;
 mod enum_universes_263;
@@ -5098,6 +5099,9 @@ pub struct StdHost {
     /// The launch's selected game-target Mixins (`game_mixin_gate`, w1220-p1b): what the
     /// captured vanilla answers check before they answer.
     game_mixins: std::sync::Arc<game_mixin_gate::GameMixins>,
+    /// A mod reached for an interface a pose handler takes its input through
+    /// (`facade_break_mode.rs`). Never cleared: the input would have outlived the call.
+    pose_input_asked: bool,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
     /// A complete verified declaration belongs to the original JVM object.
@@ -5160,6 +5164,13 @@ pub struct StdHost {
     simple_registries: Vec<fabric_registry::SimpleRegistry>,
     block_entity_holders: Vec<host_registry_holder::BlockEntityHolder>,
     root_add_hooks_exposed: bool,
+    /// Whether `BuiltInRegistries.WRITABLE_REGISTRY` still takes entries, as the embedder says
+    /// ([`Self::set_root_registry_open`]). `None` for a host nobody told, which has no such rule.
+    root_registry_open: Option<bool>,
+    /// A `FabricRegistryBuilder.buildAndRegister` the file epoch has not answered for yet
+    /// (`StdHost::unproven_registration_effects`). It writes the root registry and leaves no
+    /// row in `registrations`.
+    unaccounted_root_build: bool,
     /// w1220 P5: the ids of the non-root registries whose Fabric entry-added event has been
     /// handed to Java (`RegistryEntryAddedCallback.event` / `allEntries`). Any listener may
     /// have been registered on it since, and real Fabric runs those listeners inside every
@@ -5692,6 +5703,7 @@ impl StdHost {
             counted_sites_overflowed: false,
             pack_mixin_targets: Default::default(),
             game_mixins: Default::default(),
+            pose_input_asked: false,
             block_state_properties: BTreeMap::new(),
             jvm_block_owners: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
@@ -5716,6 +5728,8 @@ impl StdHost {
             simple_registries: Vec::new(),
             block_entity_holders: Vec::new(),
             root_add_hooks_exposed: false,
+            root_registry_open: None,
+            unaccounted_root_build: false,
             registry_add_hooks: BTreeSet::new(),
             declaration_omissions: 0,
             registration_effects_enforced: false,
@@ -6329,6 +6343,10 @@ impl StdHost {
         // `unknown_host_call_count()` and the per-phase deltas taken from it.
         let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
         self.unknown_host_calls.count(key);
+        if hotspot_api::resource_key_create(r) {
+            // The game made a key. Its name is not known here.
+            self.note_unnamed_resource_key();
+        }
         if result_descriptor(&r.descriptor).starts_with(['L', '[']) {
             self.has_unknown_values = true;
             self.last_unknown_reference_call = Some((r.clone(), self.unknown_host_call_count()));
@@ -9726,6 +9744,7 @@ impl StdHost {
             "minecraft:block" => {
                 self.block_property_builders.get(marker).map(|builder| {
                     let mut properties = block_declaration_properties(builder);
+                    self.declare_door_defaults(marker, builder, &mut properties);
                     // The registration counts the requested color either way.
                     if properties.contains_key(block_map_color::PROPERTY)
                         && !self.map_color_state_kept()
@@ -9739,10 +9758,13 @@ impl StdHost {
                         && let Some(state) = self.block_state_properties.get(marker)
                     {
                         for (name, property) in state {
-                            properties.insert(
-                                format!("state_property:{name}"),
-                                format!("{}|{}", property.kind, property.values.join(",")),
-                            );
+                            // A door template's own: added again, the pack is refused.
+                            if !hotspot_api::blocks::doors::on_template(builder, name) {
+                                properties.insert(
+                                    format!("state_property:{name}"),
+                                    format!("{}|{}", property.kind, property.values.join(",")),
+                                );
+                            }
                             // `Block.<init>` registers `stateDefinition.any()`, the first
                             // state: every property at its first possible value (a
                             // `BooleanProperty` is `[true, false]`), unless the class
@@ -14898,8 +14920,9 @@ impl Host for StdHost {
                 let id = java_identifier::id_text(self, location);
                 let key = host_ids::resource_key(registry, location, id);
                 if self.unverified_entity_key(&key) {
-                    return self.unknown_host_call(r);
+                    return self.count_named_key_create(r, &key);
                 }
+                self.note_answered_resource_key(&key);
                 if !self.is_neoforge_game_classes() {
                     self.fabric_rules.note_created_key(&key);
                 }
@@ -15306,6 +15329,9 @@ impl Host for StdHost {
             tool_material::instance_call(&mut self.tool_material, r, receiver, args)
         {
             return value;
+        }
+        if let Some(tag) = self.tool_material_tag(r, receiver) {
+            return Ok(tag);
         }
         if let Some(value) = self.entity_builder_instance_call_no_alloc(r, receiver, args) {
             return value;
@@ -73046,6 +73072,60 @@ mandatory = true
         assert!(host.unknown_host_calls().contains(&(omitted.to_owned(), 1)));
     }
 
+    /// Macaw's Doors builds 39 doors from `ofFullCopy(Blocks.PALE_OAK_DOOR)` or `POPLAR_DOOR`.
+    #[test]
+    fn a_copy_of_a_captured_vanilla_door_declares_its_values() {
+        for (id, strength, burns) in [
+            ("pale_oak_door", "3", true),
+            ("poplar_door", "3", true),
+            ("crimson_door", "3", false),
+            ("iron_door", "5", false),
+        ] {
+            let door = crate::game_object::server_value(format!("game/block/minecraft:{id}"));
+            let mut host = StdHost::new();
+            r17_block(&mut host, 1, id, ("ofFullCopy", Some(&door)), &[]);
+            let Some(RegistryDeclaration::Block { properties, .. }) =
+                r17_declaration(&host, "minecraft:block", id)
+            else {
+                panic!("{id}: no declaration")
+            };
+            for (property, value) in [
+                ("hardness", strength),
+                ("explosion_resistance", strength),
+                ("friction", "0.6"),
+                ("occludes", "false"),
+            ] {
+                assert_eq!(properties[property], value, "{id} {property}");
+            }
+            assert!(!properties.contains_key("requires_tool"), "{id}");
+            let mut omitted = vec!["map color", "sounds", "push reaction"];
+            if id != "iron_door" {
+                omitted.push("instrument");
+            }
+            if burns {
+                omitted.push("ignitedByLava");
+            }
+            let expected: BTreeMap<_, _> = omitted
+                .into_iter()
+                .map(|setting| {
+                    (
+                        format!(
+                            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested {setting}"
+                        ),
+                        1,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                host.unknown_host_calls()
+                    .into_iter()
+                    .collect::<BTreeMap<_, _>>(),
+                expected,
+                "{id}"
+            );
+        }
+    }
+
     /// The first four blocks of the 198 pack that had no declaration for a copy alone:
     /// `advancednetherite` registers `new Block(ofFullCopy(Blocks.NETHERITE_BLOCK).setId(key))`
     /// four times. The copied map color and sound are still counted, once each.
@@ -73873,6 +73953,51 @@ mandatory = true
             ),
             u::DESCRIPTION
         );
+    }
+
+    /// Trading Post's block item: `cookingFuel(ContextIntProviders.COOKING_TIME_WOOD_BLOCKS)`.
+    /// The key is known and the item is declared, but the inferred declaration does not carry
+    /// `minecraft:cooking_fuel`, so the omission is counted once and nothing else is.
+    #[test]
+    fn cooking_fuel_declares_the_item_and_counts_the_missing_fuel() {
+        const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
+        let mut host = StdHost::new();
+        let fuel = Host::get_static(
+            &mut host,
+            &r14_call(
+                "net/minecraft/world/level/storage/loot/providers/number/ints/ContextIntProviders",
+                "COOKING_TIME_WOOD_BLOCKS",
+                KEY,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            fuel,
+            host_ids::resource_key_named(
+                "minecraft:context_int_provider",
+                "minecraft:cooking/time_wood_blocks"
+            )
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+        r17_item(
+            &mut host,
+            1,
+            "trading_post",
+            &[("cookingFuel", KEY, vec![fuel])],
+        );
+        let Some(RegistryDeclaration::Item { properties, .. }) =
+            r17_declaration(&host, "minecraft:item", "trading_post")
+        else {
+            panic!("the item is declared");
+        };
+        assert!(!properties.keys().any(|name| name.contains("fuel")));
+        let omitted = uncarried::KEYS
+            .iter()
+            .find(|(kind, _)| *kind == uncarried::OTHER)
+            .map(|(_, key)| key.to_string())
+            .unwrap();
+        assert_eq!(host.unknown_host_calls(), vec![(omitted, 1)]);
+        assert_eq!(host.declaration_omission_count(), 1);
     }
 
     /// w1220 P5 stage 1.2: `Host::declaration_omissions_only` answers for exactly the counts

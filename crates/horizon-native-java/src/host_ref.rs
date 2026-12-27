@@ -184,6 +184,15 @@ pub(crate) struct ResourceKeys {
     // An initialized static or completed native registration owns both
     // identifiers even when the next read reconstructs a structural key.
     pub(crate) promoted: std::collections::BTreeMap<String, [Value; 2]>,
+    /// The `entities/` loot table keys this launch made, by location. `true` when the first
+    /// object for that name is gone or was never seen here. Holds text only, so no key lives
+    /// longer for it.
+    pub(crate) loot_keys: std::collections::BTreeMap<String, bool>,
+    /// How often a call answered here made one of those before the JVM had any object for it.
+    /// The first object removes the entry. One that stays was never handed out.
+    pub(crate) unplaced_loot_keys: std::collections::BTreeMap<String, usize>,
+    /// Some key was made that may be one of those, but the host cannot name it.
+    pub(crate) unnamed_loot_key: bool,
 }
 
 impl ResourceKeys {
@@ -219,6 +228,12 @@ impl ResourceKeys {
         self.live
             .keys()
             .map(|(_, s)| s.len() + std::mem::size_of::<Payload>())
+            .chain(
+                self.loot_keys
+                    .keys()
+                    .chain(self.unplaced_loot_keys.keys())
+                    .map(|id| id.len() + 2 * std::mem::size_of::<(String, bool)>()),
+            )
             .sum()
     }
 }

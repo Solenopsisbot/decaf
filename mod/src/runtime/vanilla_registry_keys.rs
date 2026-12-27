@@ -8,6 +8,8 @@ const EQUIPMENT_ROOT: &str = "minecraft:equipment_asset";
 const POI_TYPES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
 const POI_REGISTRY: &str = "minecraft:point_of_interest_type";
 const ARMORER: &str = "minecraft:armorer";
+const CONTEXT_INT_PROVIDERS: &str =
+    "net/minecraft/world/level/storage/loot/providers/number/ints/ContextIntProviders";
 const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
 
 /// All 14 vanilla 26.3 `CreativeModeTabs` `public static final ResourceKey` constants
@@ -44,6 +46,11 @@ pub(crate) const LEVEL_DIMENSION_FIELDS: &[(&str, &str)] = &[
 /// (interned), and `hashCode()` is the identity hash. `LevelStem.OVERWORLD/NETHER/END` are the
 /// same objects as `Level`'s ([`LEVEL_DIMENSION_FIELDS`]): both registries are
 /// `minecraft:dimension`.
+///
+/// The 26 `ContextIntProviders` rows were read from the 26.3 client jar's bytecode, not from that
+/// capture: `<clinit>` passes one distinct literal per field to `createKey`, which is
+/// `ResourceKey.create(Registries.CONTEXT_INT_PROVIDER, Identifier.withDefaultNamespace(name))`.
+/// They name the keys only. What a provider evaluates to is data pack content, not known here.
 const CAPTURED_KEYS: &str = crate::runtime::vendored_resource_keys_26_3_tsv::VENDORED_DATA;
 
 type KeyRows =
@@ -82,7 +89,8 @@ fn captured(name: &str) -> Option<&'static str> {
 /// Whether `(registry, location)` is a vanilla block/item registration or the exact value
 /// of a static key in 26.3 (`Registries.*`, `Enchantments.*`, `CreativeModeTabs.*`,
 /// `DamageTypes.*`, `Level.OVERWORLD/NETHER/END`, and the captured `Biomes`, `LevelStem`, `Noises`,
-/// `WorldPresets` and `ContextFloatProviders` keys) or, on NeoForge only, `NeoForgeRegistries$Keys.*`.
+/// `WorldPresets`, `ContextFloatProviders` and `ContextIntProviders` keys) or,
+/// on NeoForge only, `NeoForgeRegistries$Keys.*`.
 ///
 /// Declaration only. Reachability also depends on the owner's initialization.
 pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: bool) -> bool {
@@ -115,7 +123,8 @@ pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: b
         "minecraft:worldgen/biome"
         | "minecraft:worldgen/noise"
         | "minecraft:worldgen/world_preset"
-        | "minecraft:context_float_provider" => is_captured_key(registry, location),
+        | "minecraft:context_float_provider"
+        | "minecraft:context_int_provider" => is_captured_key(registry, location),
         _ => false,
     }
 }
@@ -155,6 +164,8 @@ const DEFERRED_OWNERS: &[(&str, &str)] = &[
         "net/minecraft/world/level/levelgen/presets/WorldPresets",
     ),
     ("minecraft:enchantment", ENCHANTMENTS),
+    // In both bootstrap traces. Its codecs are lazy, so no registry is read.
+    ("minecraft:context_int_provider", CONTEXT_INT_PROVIDERS),
 ];
 
 // Walking the three reference classes' fields and record components on
@@ -399,9 +410,10 @@ impl crate::runtime::StdHost {
     }
 }
 
-/// A captured `Biomes`/`LevelStem`/`Noises`/`WorldPresets`/`ContextFloatProviders` field
-/// ([`CAPTURED_KEYS`]): the interned key. Read only through `StdHost::captured_vanilla_static`,
-/// which first checks the launch's selected game Mixins (`game_mixin_gate`).
+/// A captured `Biomes`/`LevelStem`/`Noises`/`WorldPresets`/`ContextFloatProviders`/
+/// `ContextIntProviders` field ([`CAPTURED_KEYS`]): the interned key. Read only through
+/// `StdHost::captured_vanilla_static`, which first checks the launch's selected game Mixins
+/// (`game_mixin_gate`).
 pub(crate) fn captured_key_static(r: &MethodRef) -> Option<Value> {
     if r.descriptor != KEY {
         return None;
@@ -659,7 +671,7 @@ mod captured_key_tests {
     /// w1220-p1b: the captured worldgen keys are the interned `ResourceKey`s, pinned.
     #[test]
     fn captured_worldgen_keys_are_the_interned_keys() {
-        assert_eq!(CAPTURED_KEYS.lines().count(), 145);
+        assert_eq!(CAPTURED_KEYS.lines().count(), 171);
         let read = |owner: &str, field: &str| {
             captured_key_static(&MethodRef {
                 owner: owner.into(),
@@ -701,5 +713,62 @@ mod captured_key_tests {
             })
             .is_none()
         );
+    }
+
+    /// Every `ContextIntProviders` key is the interned key its `createKey` literal names. A
+    /// field of another name or type, and a mod's id in the registry, stay unanswered.
+    #[test]
+    fn context_int_provider_keys_are_the_interned_keys() {
+        let registry = "minecraft:context_int_provider";
+        let field = |name: &str, descriptor: &str| MethodRef {
+            owner: CONTEXT_INT_PROVIDERS.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let rows: Vec<_> = CAPTURED_KEYS
+            .lines()
+            .map(|line| line.split('\t').collect::<Vec<_>>())
+            .filter(|row| row[0] == CONTEXT_INT_PROVIDERS)
+            .collect();
+        assert_eq!(rows.len(), 26);
+        let mut host = crate::runtime::StdHost::new().with_strict_unknown_host_calls();
+        for row in &rows {
+            assert_eq!(row[2], registry);
+            let key = host.get_static(&field(row[1], KEY)).unwrap();
+            assert_eq!(key, crate::runtime::host_ids::resource_key_named(registry, row[3]));
+            assert!(is_static_resource_key(registry, row[3], false));
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+        assert_eq!(
+            captured_key(CONTEXT_INT_PROVIDERS, "COOKING_TIME_WOOD_BLOCKS"),
+            Some((registry, "minecraft:cooking/time_wood_blocks"))
+        );
+        assert!(
+            captured_key_static(&field("COOKING_TIME_WOOD_BLOCKS", "Ljava/lang/Object;")).is_none()
+        );
+        assert!(captured_key_static(&field("COOKING_TIME_NO_SUCH", KEY)).is_none());
+        assert!(captured_key_static(&field("CODEC", "Lcom/mojang/serialization/Codec;")).is_none());
+        assert!(!is_static_resource_key(registry, "demo:fuel", false));
+    }
+
+    /// Before bootstrap the class has not run, so its keys are not yet its own.
+    #[test]
+    fn context_int_provider_keys_wait_for_their_owner_before_bootstrap() {
+        let (registry, id) = (
+            "minecraft:context_int_provider",
+            "minecraft:cooking/time_wood_blocks",
+        );
+        let mut host = crate::runtime::StdHost::new().with_neoforge_game_classes(false);
+        host.use_jvm_resource_keys(true);
+        assert_eq!(host.pending_key_owner(registry, id), None);
+        assert!(host.owns_static_key(registry, id));
+        host.set_resource_key_pre_launch(true);
+        assert_eq!(
+            host.pending_key_owner(registry, id),
+            Some(CONTEXT_INT_PROVIDERS)
+        );
+        assert!(!host.owns_static_key(registry, id));
+        host.set_resource_key_pre_launch(false);
+        assert!(host.owns_static_key(registry, id));
     }
 }

@@ -472,7 +472,14 @@ impl State {
             }
             values.push(value);
         }
-        plan.finish(self.backend.host(), &values);
+        if plan.finish(self.backend.host(), &values)
+            && let Some(set_type) = args.first().and_then(|arg| self.block_set_type(arg))
+        {
+            // Counted by its route. The settings alone let the registration declare it.
+            self.backend
+                .model_context()
+                .retain_door(&route.member, receiver, args, set_type);
+        }
         Ok(())
     }
 

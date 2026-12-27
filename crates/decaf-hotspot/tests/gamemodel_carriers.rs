@@ -17332,6 +17332,7 @@ fn client_codec_constants_admit_only_their_declarations() {
     const VEC2: &str = "net.minecraft.world.phys.Vec2.CODEC";
     const STYLE: &str = "net.minecraft.network.chat.Style.Serializer.CODEC";
     const FLOAT: &str = "net.minecraft.util.ExtraCodecs.POSITIVE_FLOAT";
+    const TEXT: &str = "net.minecraft.util.ExtraCodecs.NON_EMPTY_STRING";
     const TAG: &str = "net.minecraft.nbt.CompoundTag.CODEC";
     const FLAT: &str = "com/mojang/serialization/Codec#flatXmap(";
     const XMAP: &str = "com/mojang/serialization/Codec#xmap(";
@@ -17341,7 +17342,7 @@ fn client_codec_constants_admit_only_their_declarations() {
             &format!(
                 r#"
             var codecs = Map.<String, Codec<?>>of("material", {MATERIAL}, "vec", {VEC2},
-                    "style", {STYLE}, "float", {FLOAT});
+                    "style", {STYLE}, "float", {FLOAT}, "text", {TEXT});
             codecs.forEach((name, codec) -> {{
                 if (!codec.fieldOf(name).keys(JavaOps.INSTANCE).distinct().toList().equals(List.of(name))
                         || !codec.optionalFieldOf(name).codec().parse(JavaOps.INSTANCE, Map.of())
@@ -17352,6 +17353,11 @@ fn client_codec_constants_admit_only_their_declarations() {
             if ({FLOAT}.optionalFieldOf("period", 12f).codec()
                     .parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != 12f)
                 throw new AssertionError("float default");
+            if (!{TEXT}.optionalFieldOf("styleName", "jade.default").codec()
+                            .parse(JavaOps.INSTANCE, Map.of()).getOrThrow().equals("jade.default")
+                    || !{TEXT}.listOf().optionalFieldOf("values", List.of()).codec()
+                            .parse(JavaOps.INSTANCE, Map.of()).getOrThrow().isEmpty())
+                throw new AssertionError("text default");
             {MATERIAL}.validate(value -> {{ throw new AssertionError("eager check"); }})
                     .fieldOf("particle").keys(JavaOps.INSTANCE).toList();
             {MATERIAL}.<Integer>xmap(value -> {{ throw new AssertionError("eager decode"); }},
@@ -17371,12 +17377,13 @@ fn client_codec_constants_admit_only_their_declarations() {
         );
         assert_eq!(result["failed"], serde_json::json!([]), "{result}");
         let counts = hotspot_counts(&result);
-        assert_eq!(counts.len(), 7, "{result}");
+        assert_eq!(counts.len(), 8, "{result}");
         for (key, expected) in [
             ("sprite/Material#CODEC", 3),
             ("phys/Vec2#CODEC", 1),
             ("Style$Serializer#CODEC", 1),
             ("ExtraCodecs#POSITIVE_FLOAT", 2),
+            ("ExtraCodecs#NON_EMPTY_STRING", 3),
             ("CompoundTag#CODEC", 1),
             (FLAT, 1),
             (XMAP, 1),
@@ -17418,6 +17425,22 @@ fn client_codec_constants_admit_only_their_declarations() {
                 ),
                 FLAT,
                 2,
+            ),
+            (
+                "constant_checked_name",
+                format!(
+                    "{MATERIAL}.validate(com.mojang.serialization.DataResult::success).toString();"
+                ),
+                FLAT,
+                2,
+            ),
+            (
+                "constant_material_either_decode",
+                format!(
+                    "Codec.either({MATERIAL}, Codec.STRING).validate(com.mojang.serialization.DataResult::success).parse(JavaOps.INSTANCE, \"a:b\");"
+                ),
+                "sprite/Material#CODEC",
+                1,
             ),
             (
                 "constant_checked_twice",
@@ -17470,6 +17493,32 @@ fn client_codec_constants_admit_only_their_declarations() {
                 1,
             ),
             (
+                "constant_text_name",
+                format!("{TEXT}.toString();"),
+                "ExtraCodecs#NON_EMPTY_STRING",
+                1,
+            ),
+            (
+                "constant_text_present",
+                format!(
+                    "{TEXT}.optionalFieldOf(\"s\", \"d\").codec().parse(JavaOps.INSTANCE, Map.of(\"s\", \"a\"));"
+                ),
+                "ExtraCodecs#NON_EMPTY_STRING",
+                1,
+            ),
+            (
+                "constant_text_encode",
+                format!("{TEXT}.encodeStart(JavaOps.INSTANCE, \"a\");"),
+                "ExtraCodecs#NON_EMPTY_STRING",
+                1,
+            ),
+            (
+                "constant_text_map",
+                format!("{TEXT}.<String>xmap({id});"),
+                "ExtraCodecs#NON_EMPTY_STRING",
+                1,
+            ),
+            (
                 "constant_tag_encode",
                 format!("{TAG}.encodeStart(JavaOps.INSTANCE, null);"),
                 "CompoundTag#CODEC",
@@ -17489,6 +17538,90 @@ fn client_codec_constants_admit_only_their_declarations() {
             assert_eq!(counts.len(), counted, "{name}: {report}");
             assert!(counts.iter().all(|(_, n)| *n == 1), "{name}: {report}");
         }
+    });
+}
+
+/// Athena's `CtmMaterials`, `FourSliceCtmProvider`, `SingleSpriteCtmProvider` and
+/// `CtmProvider$Type` codecs. DFU names each `Codec.xmap` result eagerly, which reads the names of
+/// `Material.CODEC` and of its two counted mappings. The expected text is DFU's own for the graph
+/// `Material.<clinit>` builds, with the record constructor's lambda identity put in.
+#[test]
+fn material_codec_names_reach_only_enclosing_dfu_codecs() {
+    const MATERIAL: &str = "net.minecraft.client.resources.model.sprite.Material.CODEC";
+    registration_probe("material-names", |launch, facts| {
+        let result = launch(
+            "material_names",
+            &format!(
+                r#"
+            java.util.function.Function unused = value -> {{ throw new AssertionError("eager mapping"); }};
+            java.util.function.BiFunction maker = (a, b) -> {{ throw new AssertionError("eager record"); }};
+            java.util.function.BiFunction pair = (a, b) -> {{ throw new AssertionError("eager pair"); }};
+            Codec id = net.minecraft.resources.Identifier.CODEC;
+            Codec simple = id.xmap(unused, unused);
+            MapCodec sprite = id.fieldOf("sprite");
+            MapCodec translucent = Codec.BOOL.optionalFieldOf("force_translucent", false);
+            Codec full = RecordCodecBuilder.create(i ->
+                    i.group(sprite.forGetter(unused), translucent.forGetter(unused)).apply(i, maker));
+            Codec vanilla = Codec.either(simple, full).xmap(unused, unused);
+            java.util.function.Function<Codec, String> graph = material -> {{
+                Codec checked = material.validate(unused);
+                MapCodec center = material.fieldOf("center");
+                MapCodec particle = checked.fieldOf("particle");
+                MapCodec small = RecordCodecBuilder.mapCodec(i ->
+                        i.group(center.forGetter(unused), particle.forGetter(unused)).apply(i, pair));
+                MapCodec large = Codec.mapEither(material.fieldOf("particle"), center).xmap(unused, unused);
+                Codec slices = Codec.mapEither(large, small).xmap(unused, unused).codec().xmap(unused, unused);
+                Codec single = material.xmap(unused, unused);
+                return Codec.either(slices, single).xmap(unused, unused).toString();
+            }};
+            String seen = graph.apply({MATERIAL});
+            if (!seen.equals(graph.apply({MATERIAL}))) throw new AssertionError("changing name " + seen);
+            var token = java.util.regex.Pattern.compile("net\\.minecraft\\.client\\.resources\\.model\\.sprite"
+                    + "\\.Material\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+").matcher(seen);
+            if (!token.find()) throw new AssertionError("no record constructor in " + seen);
+            String expected = graph.apply(vanilla).replace(maker.toString(), token.group());
+            if (!seen.equals(expected)) throw new AssertionError(seen + " is not " + expected);
+        "#
+            ),
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert_eq!(counts.len(), 3, "{result}");
+        for key in [
+            "sprite/Material#CODEC",
+            "com/mojang/serialization/Codec#flatXmap(",
+            "com/mojang/serialization/Codec#xmap(",
+        ] {
+            assert!(
+                counts.iter().any(|(k, n)| k.contains(key) && *n == 2),
+                "{key}: {result}"
+            );
+        }
+
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        let report = launch(
+            "material_name_unpinned",
+            &format!(
+                "Codec.either({MATERIAL}, Codec.STRING).validate(com.mojang.serialization.DataResult::success);"
+            ),
+            &altered,
+        );
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{report}");
+        let failure = failed[0].as_str().unwrap();
+        assert!(
+            failure.contains("sprite/Material#CODEC")
+                && failure.contains("unknown value from counted host call"),
+            "{report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 1, "{report}");
+        assert_eq!(counts[0].1, 1, "{report}");
     });
 }
 

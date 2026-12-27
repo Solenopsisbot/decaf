@@ -9,6 +9,7 @@ mod bases;
 mod client_graph;
 pub(crate) mod created;
 mod cross_collision;
+pub(crate) mod doors;
 mod equivalent;
 mod fieldless;
 mod hook_memo;
@@ -668,7 +669,8 @@ const CHEST_CTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour
 /// constructor result, inferred registration or initial default state.
 ///
 /// DoorBlock(BlockSetType, Properties), ShulkerBoxBlock(DyeColor, Properties),
-/// StainedGlassBlock(DyeColor, Properties) and PipeBlock(float, Properties) take the Properties second,
+/// StainedGlassBlock(DyeColor, Properties), BedBlock(DyeColor, Properties) and
+/// PipeBlock(float, Properties) take the Properties second,
 /// and CrossCollisionBlock takes them after five floats; their whole constructor chains are pinned
 /// in [`bases`].
 pub fn declaration_constructor(ctor: &MethodRef, args: &[Value]) -> bool {
@@ -681,7 +683,7 @@ pub fn declaration_constructor(ctor: &MethodRef, args: &[Value]) -> bool {
         }
         (bases::DOOR, bases::DOOR_CTOR, [_, _])
         | (bases::PIPE, bases::PIPE_CTOR, [_, _])
-        | (bases::SHULKER | bases::STAINED_GLASS, bases::DYED_CTOR, [_, _]) => true,
+        | (bases::SHULKER | bases::STAINED_GLASS | bases::BED, bases::DYED_CTOR, [_, _]) => true,
         (cross_collision::CLASS, cross_collision::CTOR, [_, _, _, _, _, _]) => true,
         (owner, PROPS_CTOR, [_]) => owner != CHEST,
         _ => false,
@@ -1042,8 +1044,18 @@ impl HostContext<'_, '_> {
             return None;
         }
         let mixed = &self.mixed_sources();
+        // AbstractBedBlock.<init> 16..35 sets its own PART and OCCUPIED. The
+        // default in [`bases`] is that only while they are the game's, whatever
+        // statics a subclass's own definition names.
+        if ctor.owner == bases::BED {
+            bases::fields(self.runtime.host, mixed, bases::base(bases::BED)?)?;
+        }
+        // A mod may construct DoorBlock directly. Such a receiver has no
+        // mod classes to walk, but retain_door needs the same five proven
+        // properties as an inheriting subclass. Keep other direct game
+        // constructors outside the declaration path.
         let fields = if selected.is_none()
-            && !classes.is_empty()
+            && (!classes.is_empty() || ctor.owner == bases::DOOR)
             && let Some(base) = bases::base(&ctor.owner)
         {
             // The entire linked superclass chain inherits the base's own
@@ -2291,6 +2303,16 @@ mod tests {
             ),
             (bases::SHULKER, 6, &[("facing", "up")][..]),
             (bases::DOUBLE_PLANT, 2, &[("half", "lower")][..]),
+            (
+                bases::LANTERN,
+                4,
+                &[("hanging", "false"), ("waterlogged", "false")][..],
+            ),
+            (
+                bases::BED,
+                16,
+                &[("facing", "north"), ("part", "foot"), ("occupied", "false")][..],
+            ),
         ] {
             for hooked in [false, true] {
                 let owner = "sample/Base#01";
@@ -2411,6 +2433,58 @@ mod tests {
         }
     }
 
+    /// Beautify's lamps and hanging pot: LanternBlock's constructor registers
+    /// HANGING=false and WATERLOGGED=false, and theirs reads that default, sets
+    /// their own properties and registers it.
+    #[test]
+    fn verified_block_lantern_subclass_starts_at_the_lantern_default() {
+        const WEATHERING: &str = "net/minecraft/world/level/block/WeatheringLanternBlock";
+        let owner = "demo/Lamp#01";
+        let all = ["HANGING", "WATERLOGGED", "LIT"];
+        let finish = |host: &mut StdHost, base: &str, fields: &[&str], guard: Option<&str>| {
+            let mut declaration = plan(owner, fields);
+            declaration.vanilla_base = base.into();
+            declaration.register_hook = guard.is_some();
+            declaration.conditional_property =
+                guard.filter(|name| !name.is_empty()).map(Into::into);
+            let values: Vec<_> = fields.iter().map(|field| property(field)).collect();
+            declaration.finish(host, &values)
+        };
+        // Without either property the vanilla constructor's setValue throws.
+        for partial in [["HANGING", "LIT"], ["WATERLOGGED", "LIT"]] {
+            assert!(!finish(&mut StdHost::new(), bases::LANTERN, &partial, None));
+        }
+        // (base, live register hook's guard, whether the default is known).
+        for (base, hook, known) in [
+            (bases::LANTERN, None, true),
+            (bases::LANTERN, Some("layers"), true),
+            (bases::LANTERN, Some("lit"), false),
+            (bases::LANTERN, Some(""), false),
+            // A subclass is not pinned through it.
+            (WEATHERING, None, false),
+        ] {
+            let case = format!("{base} {hook:?}");
+            let mut host = StdHost::new();
+            assert!(finish(&mut host, base, &all, hook), "{case}");
+            let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+            let get = member(base, "defaultBlockState", &format!("(){STATE_DESC}"));
+            let initial = host.jvm_block_call(&get, &block, &[]).unwrap();
+            assert_eq!(initial.is_some(), known, "{case}");
+            let Some(Value::Host(state)) = initial else {
+                continue;
+            };
+            let row = &host.block_states[state.key()].1;
+            assert_eq!(
+                (&*row["hanging"], &*row["waterlogged"], &*row["lit"]),
+                ("false", "false", "true"),
+                "{case}"
+            );
+            // An unanswered write still ends what is known.
+            host.forget_default(&block);
+            assert_eq!(host.jvm_block_call(&get, &block, &[]).unwrap(), None);
+        }
+    }
+
     #[test]
     fn verified_block_vanilla_base_aliases_follow_the_static_copies() {
         let host = StdHost::new();
@@ -2427,12 +2501,35 @@ mod tests {
                 "EnumProperty",
                 "AXIS",
             ),
+            (bases::LANTERN, "HANGING", "BooleanProperty", "HANGING"),
+            (
+                bases::LANTERN,
+                "WATERLOGGED",
+                "BooleanProperty",
+                "WATERLOGGED",
+            ),
             (bases::DOOR, "FACING", "EnumProperty", "HORIZONTAL_FACING"),
             (bases::DOOR, "HALF", "EnumProperty", "DOUBLE_BLOCK_HALF"),
             (bases::DOOR, "HINGE", "EnumProperty", "DOOR_HINGE"),
             (bases::DOOR, "OPEN", "BooleanProperty", "OPEN"),
             (bases::DOOR, "POWERED", "BooleanProperty", "POWERED"),
             (bases::SHULKER, "FACING", "EnumProperty", "FACING"),
+            (bases::BED, "FACING", "EnumProperty", "HORIZONTAL_FACING"),
+            (bases::BED, "PART", "EnumProperty", "BED_PART"),
+            (bases::BED, "OCCUPIED", "BooleanProperty", "OCCUPIED"),
+            (
+                bases::ABSTRACT_BED,
+                "FACING",
+                "EnumProperty",
+                "HORIZONTAL_FACING",
+            ),
+            (bases::ABSTRACT_BED, "PART", "EnumProperty", "BED_PART"),
+            (
+                bases::ABSTRACT_BED,
+                "OCCUPIED",
+                "BooleanProperty",
+                "OCCUPIED",
+            ),
             (
                 bases::DOUBLE_PLANT,
                 "HALF",
@@ -3014,6 +3111,7 @@ mod tests {
             (bases::DOOR, bases::DOOR_CTOR),
             (bases::SHULKER, bases::DYED_CTOR),
             (bases::STAINED_GLASS, bases::DYED_CTOR),
+            (bases::BED, bases::DYED_CTOR),
             (bases::PIPE, bases::PIPE_CTOR),
         ] {
             let ctor = member(owner, "<init>", descriptor);
@@ -3037,6 +3135,85 @@ mod tests {
             0
         );
         assert!(chest_constructor(&member(CHEST, "<init>", CHEST_CTOR)));
+    }
+
+    /// Traveler's Backpack's SleepingBagBlock (javap): its definition names
+    /// FACING through its own class, past BedBlock and AbstractBedBlock, and its
+    /// constructor registers any() with PART=foot, OCCUPIED=false, CONDITIONAL=true.
+    #[test]
+    fn verified_block_bed_subclass_reads_facing_and_starts_at_the_bed_default() {
+        let class = ClassFile::from(ClassBody {
+            name: "sample/SleepingBag".into(),
+            super_name: bases::BED.into(),
+            pool: vec![],
+            bootstrap_methods: vec![],
+            fields: vec![],
+            methods: vec![],
+            annotations: vec![],
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let host = StdHost::new();
+        let facing = member(
+            &class.name,
+            "FACING",
+            "Lnet/minecraft/world/level/block/state/properties/EnumProperty;",
+        );
+        let read = |mixed: Mixed<'_>| property_source(&host, mixed, &[&class], &class, &facing);
+        assert!(matches!(
+            read(&|_: &str| false),
+            Some(PropertySource::Captured(value)) if value == property("HORIZONTAL_FACING")
+        ));
+        for passed in [
+            bases::BED,
+            bases::ABSTRACT_BED,
+            "net/minecraft/world/level/block/HorizontalDirectionalBlock",
+            PROPERTIES,
+        ] {
+            assert!(read(&|c: &str| c == passed).is_none(), "{passed}");
+        }
+
+        let owner = "sample/SleepingBag#01";
+        let all = ["HORIZONTAL_FACING", "BED_PART", "OCCUPIED", "CONDITIONAL"];
+        let finish = |host: &mut StdHost, fields: &[&str]| {
+            let mut declaration = plan(owner, fields);
+            declaration.vanilla_base = bases::BED.into();
+            let values: Vec<_> = fields.iter().map(|field| property(field)).collect();
+            declaration.finish(host, &values)
+        };
+        // Without either property the vanilla constructor's setValue throws.
+        for missing in ["BED_PART", "OCCUPIED"] {
+            let partial: Vec<_> = all.into_iter().filter(|f| *f != missing).collect();
+            assert!(!finish(&mut StdHost::new(), &partial), "{missing}");
+        }
+        let mut host = StdHost::new();
+        assert!(finish(&mut host, &all));
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        let get = member(bases::BED, "defaultBlockState", &format!("(){STATE_DESC}"));
+        let Some(Value::Host(initial)) = host.jvm_block_call(&get, &block, &[]).unwrap() else {
+            panic!("no vanilla default")
+        };
+        let row = &host.block_states[initial.key()].1;
+        for (name, value) in [
+            ("facing", "north"),
+            ("part", "foot"),
+            ("occupied", "false"),
+            ("conditional", "true"),
+        ] {
+            assert_eq!(row[name], value, "{name}");
+        }
+        let foot = "enum/net/minecraft/world/level/block/state/properties/BedPart/FOOT";
+        let written = write_default(
+            &mut host,
+            owner,
+            &[
+                ("BED_PART", Value::Ref(Some(foot.into()))),
+                ("OCCUPIED", Value::Boxed(Boxed::Boolean(false))),
+                ("CONDITIONAL", Value::Boxed(Boxed::Boolean(true))),
+            ],
+        );
+        assert_eq!(written, Value::Host(initial.clone()));
+        assert_eq!(host.jvm_block_graph(&initial).unwrap().2.len(), 32);
     }
 
     /// Tom's Storage's InventoryCableBlock: PipeBlock's six directions and WATERLOGGED.

@@ -23,6 +23,7 @@ import java.util.jar.JarFile;
 import java.util.zip.ZipEntry;
 
 import decaf.rt.Bridge;
+import decaf.rt.placeholder.PoiMapWrites;
 import decaf.rt.ModClassLoader;
 import decaf.rt.Placeholders;
 import decaf.rt.UnknownClassCarrier;
@@ -376,6 +377,9 @@ public final class Tweaks {
      * a write of one of these fields also names its builder ({@link Boundary#countBuilderWrite}). The
      * emitted site is the same as before. The map color's site may name a mod's subclass as its owner,
      * so its owner is not compared: the host finds the builder itself.
+     *
+     * <p>A read of {@code PoiTypes.TYPE_BY_STATE} is counted like any other, and its placeholder also
+     * takes the writes the bridge can keep ({@link PoiMapWrites}).
      */
     public static CallSite counted(MethodHandles.Lookup caller, String ignored, MethodType type,
             String owner, String name, String desc, int instance) {
@@ -402,9 +406,13 @@ public final class Tweaks {
         // return type here. A put has a void result even when the field holds a reference.
         if (desc.startsWith(":") && !result.isPrimitive()) {
             Boundary.count(owner, name, desc);
-            return decaf.rt.Placeholders.forCall(result, owner, name, desc);
+            Object counted = decaf.rt.Placeholders.forCall(result, owner, name, desc);
+            // Without the guards a mod could test an unknown previous holder unseen.
+            return PoiMapWrites.field(owner, name, desc) ? PoiMapWrites.wrap(counted, Rewrite.GUARDED) : counted;
         }
-        return Boundary.counted(owner, name, desc, result);
+        Object answer = Boundary.counted(owner, name, desc, result);
+        if (PoiMapWrites.field(owner, name, desc)) Bridge.exposePoiMap(true);
+        return answer;
     }
 
     /** Only a class override below the symbolic owner can supersede the changed

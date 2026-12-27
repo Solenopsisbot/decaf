@@ -283,6 +283,142 @@ impl crate::runtime::StdHost {
     }
 }
 
+/// Which default loot table of an entity a `ResourceKey` may name.
+enum LootKey {
+    No,
+    Named(String),
+    Unknown,
+}
+
+fn loot_key(key: &Value) -> LootKey {
+    let (registry, location) = match pair(key) {
+        Some((HostKind::ResourceKey, Pair::Named(ids))) => match <[String; 2]>::try_from(ids) {
+            Ok([registry, location]) => (Some(registry), Some(location)),
+            Err(_) => (None, None),
+        },
+        Some((HostKind::ResourceKey, Pair::Unnamed(registry, location))) => (
+            registry_name(&registry),
+            identifier_key(&location).map(str::to_owned),
+        ),
+        _ if is_resource_key(key) => (None, None),
+        _ => return LootKey::No,
+    };
+    let entity = |id: &str| {
+        id.split_once(':')
+            .map_or(id, |(_, path)| path)
+            .starts_with("entities/")
+    };
+    if registry
+        .as_deref()
+        .is_some_and(|name| name != "minecraft:loot_table")
+        || location.as_deref().is_some_and(|id| !entity(id))
+    {
+        return LootKey::No;
+    }
+    match (registry, location) {
+        (Some(_), Some(id)) => LootKey::Named(id),
+        _ => LootKey::Unknown,
+    }
+}
+
+/// The history behind `EntityType$Builder.build` where a Mixin may keep every key for good.
+/// These record which keys were made. They change no interning.
+impl crate::runtime::StdHost {
+    /// A call answered here made or found `key`. If the JVM has had no object for it, it must get
+    /// one before a `build` can rely on that name: the answer may never reach Java.
+    pub fn note_answered_resource_key(&mut self, key: &Value) {
+        match loot_key(key) {
+            LootKey::No => {}
+            LootKey::Named(id) => {
+                let keys = &mut self.resource_keys;
+                if !keys.loot_keys.contains_key(&id) {
+                    *keys.unplaced_loot_keys.entry(id).or_default() += 1;
+                }
+            }
+            LootKey::Unknown => self.note_unnamed_resource_key(),
+        }
+    }
+
+    /// The game may have made any key, so no later loot table key has a settled history.
+    pub fn note_unnamed_resource_key(&mut self) {
+        self.resource_keys.unnamed_loot_key = true;
+    }
+
+    /// The game ran the `ResourceKey.create` `r` that was refused here, counted or not. `args` is
+    /// `None` when they could not be read.
+    pub fn note_refused_key_create(&mut self, r: &crate::runtime::MethodRef, args: Option<&[Value]>) {
+        let Some([registry, location]) = args else {
+            return self.note_unnamed_resource_key();
+        };
+        // That overload throws for a null registry before it makes a key.
+        if matches!(registry, Value::Ref(None))
+            && r.descriptor == crate::runtime::hotspot_api::RESOURCE_KEY_CREATE
+        {
+            return;
+        }
+        let id = identifier_key(location).map(str::to_owned);
+        self.note_unseen_resource_key(&resource_key(registry, location, id));
+    }
+
+    /// Count the `ResourceKey.create` `r` that made `key`. Counting it alone would leave the key
+    /// unnamed.
+    pub(crate) fn count_named_key_create(
+        &mut self,
+        r: &crate::runtime::MethodRef,
+        key: &Value,
+    ) -> Result<Value, crate::runtime::NativeError> {
+        let unnamed = self.resource_keys.unnamed_loot_key;
+        let answer = self.unknown_host_call(r);
+        self.resource_keys.unnamed_loot_key = unnamed;
+        self.note_unseen_resource_key(key);
+        answer
+    }
+
+    /// The JVM has a new object for `key`. A second one for a name means the first was collected.
+    pub fn note_new_resource_key(&mut self, key: &Value) {
+        match loot_key(key) {
+            LootKey::No => {}
+            LootKey::Named(id) => {
+                let keys = &mut self.resource_keys;
+                // The object is for one of the calls answered before it. Nobody can say which.
+                let made = keys.unplaced_loot_keys.remove(&id).unwrap_or(0);
+                keys.loot_keys
+                    .entry(id)
+                    .and_modify(|lost| *lost = true)
+                    .or_insert(made > 1);
+            }
+            LootKey::Unknown => self.note_unnamed_resource_key(),
+        }
+    }
+
+    /// The game made `key` in a call that was refused here.
+    pub fn note_unseen_resource_key(&mut self, key: &Value) {
+        match loot_key(key) {
+            LootKey::No => {}
+            // One made earlier is the object that call got.
+            LootKey::Named(id) => {
+                self.resource_keys.loot_keys.entry(id).or_insert(true);
+            }
+            LootKey::Unknown => self.note_unnamed_resource_key(),
+        }
+    }
+
+    /// Whether a table that drops dead keys and one that never does answer `key` alike: it was
+    /// never made, or its first object is still there. `live`: the JVM has an object for it.
+    pub fn loot_key_settled(&self, key: &Value, live: bool) -> bool {
+        let LootKey::Named(id) = loot_key(key) else {
+            return false;
+        };
+        !self.resource_keys.unnamed_loot_key
+            && !self.resource_keys.unplaced_loot_keys.contains_key(&id)
+            && self
+                .resource_keys
+                .loot_keys
+                .get(&id)
+                .is_none_or(|lost| live && !lost)
+    }
+}
+
 /// The registry every registry key is in.
 const ROOT: &str = "minecraft:root";
 
@@ -984,6 +1120,163 @@ mod tests {
             origin(&location),
             origin(&host.key_location(&block).unwrap())
         );
+    }
+
+    #[test]
+    fn loot_key_history_tells_a_lost_key_from_a_live_or_new_one() {
+        let loot = |id: &str| resource_key_named("minecraft:loot_table", id);
+        let key = loot("demo:entities/a");
+        let settled = |host: &crate::runtime::StdHost, key: &Value| {
+            [true, false].map(|live| host.loot_key_settled(key, live))
+        };
+        let mut host = crate::runtime::StdHost::with_counted_history();
+        assert_eq!(settled(&host, &key), [true, true]);
+        // Neither another registry nor another folder matters.
+        for other in [
+            resource_key_named("minecraft:item", "demo:entities/a"),
+            loot("demo:blocks/a"),
+            registry_key_of("demo:entities/a"),
+            unnamed_key(
+                HostKind::ResourceKey,
+                &registry_key_of("minecraft:item"),
+                &Value::Ref(None),
+                None,
+            ),
+            unnamed_key(
+                HostKind::ResourceKey,
+                &Value::Ref(None),
+                &Value::Ref(None),
+                Some("demo:blocks/a".into()),
+            ),
+            tag_key(
+                &registry_key_of("minecraft:loot_table"),
+                &Value::Ref(None),
+                Some("demo:entities/a".into()),
+            ),
+        ] {
+            host.note_new_resource_key(&other);
+            host.note_unseen_resource_key(&other);
+        }
+        assert_eq!(settled(&host, &key), [true, true]);
+        host.note_new_resource_key(&key);
+        assert_eq!(settled(&host, &key), [true, false]);
+        // The game reused the first object in a call that was refused here.
+        host.note_unseen_resource_key(&key);
+        assert_eq!(settled(&host, &key), [true, false]);
+        host.note_new_resource_key(&key);
+        assert_eq!(settled(&host, &key), [false, false]);
+
+        let other = loot("demo:entities/b");
+        assert_eq!(settled(&host, &other), [true, true]);
+        host.note_unseen_resource_key(&other);
+        assert_eq!(settled(&host, &other), [false, false]);
+        host.note_new_resource_key(&other);
+        assert_eq!(settled(&host, &other), [false, false]);
+
+        let last = loot("demo:entities/c");
+        assert_eq!(settled(&host, &last), [true, true]);
+        host.note_new_resource_key(&unnamed_key(
+            HostKind::ResourceKey,
+            &Value::Ref(None),
+            &Value::Ref(None),
+            Some("demo:entities/c".into()),
+        ));
+        assert_eq!(settled(&host, &last), [false, false]);
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    fn create_method() -> crate::runtime::MethodRef {
+        crate::runtime::MethodRef {
+            owner: RESOURCE_KEY.into(),
+            name: "create".into(),
+            descriptor: crate::runtime::hotspot_api::RESOURCE_KEY_CREATE.into(),
+        }
+    }
+
+    #[test]
+    fn a_counted_or_refused_key_create_unsettles_what_it_may_have_made() {
+        let loot = |id: &str| resource_key_named("minecraft:loot_table", id);
+        let key = loot("demo:entities/a");
+        let other = loot("demo:entities/b");
+        let create = create_method();
+        let tables = registry_key_of("minecraft:loot_table");
+        let items = registry_key_of("minecraft:item");
+        let id = identifier_of_text("demo:entities/a");
+        let unknown = Value::Host(HostRef::new(HostKind::UnknownValue, "counted".to_owned()));
+        let settled =
+            |host: &crate::runtime::StdHost| [&key, &other].map(|key| host.loot_key_settled(key, false));
+        // Any counted one, whatever path counted it. A live first object does not help.
+        let mut host = crate::runtime::StdHost::with_counted_history();
+        host.note_new_resource_key(&key);
+        assert!(host.loot_key_settled(&key, true));
+        let _ = host.unknown_host_call(&create);
+        assert_eq!(host.unknown_host_call_count(), 1);
+        assert!(!host.loot_key_settled(&key, true));
+        assert_eq!(settled(&host), [false, false]);
+        // Another counted member of the class makes no key here.
+        let mut host = crate::runtime::StdHost::with_counted_history();
+        let _ = host.unknown_host_call(&crate::runtime::MethodRef {
+            name: "registryKey".into(),
+            descriptor: "()Lnet/minecraft/resources/ResourceKey;".into(),
+            ..create.clone()
+        });
+        assert_eq!(settled(&host), [true, true]);
+        // One counted with its name known.
+        let _ = host.count_named_key_create(
+            &create,
+            &resource_key_named("minecraft:entity_type", "minecraft:pig"),
+        );
+        assert_eq!(settled(&host), [true, true]);
+        let _ = host.count_named_key_create(&create, &key);
+        assert_eq!(settled(&host), [false, true]);
+        assert_eq!(host.unknown_host_call_count(), 3);
+        // Refused with what is known of its operands.
+        for (args, expected) in [
+            (Some([tables.clone(), id.clone()]), [false, true]),
+            (Some([tables.clone(), unknown.clone()]), [false, false]),
+            (Some([unknown.clone(), id.clone()]), [false, false]),
+            (Some([unknown.clone(), unknown.clone()]), [false, false]),
+            (Some([items, unknown.clone()]), [true, true]),
+            (
+                Some([unknown, identifier_of_text("demo:blocks/a")]),
+                [true, true],
+            ),
+            (Some([Value::Ref(None), id.clone()]), [true, true]),
+            (None, [false, false]),
+        ] {
+            let mut host = crate::runtime::StdHost::with_counted_history();
+            host.note_refused_key_create(&create, args.as_ref().map(|args| args.as_slice()));
+            assert_eq!(settled(&host), expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn an_answered_key_create_needs_its_object_before_a_build() {
+        use crate::runtime::Host;
+        let key = resource_key_named("minecraft:loot_table", "demo:entities/a");
+        let args = [
+            registry_key_of("minecraft:loot_table"),
+            identifier_of_text("demo:entities/a"),
+        ];
+        let made = |calls: usize| {
+            let mut host = crate::runtime::StdHost::with_counted_history();
+            for _ in 0..calls {
+                assert_eq!(host.invoke(&create_method(), &args).unwrap(), key);
+            }
+            // The answer has not reached Java, and may never.
+            assert!(!host.loot_key_settled(&key, true));
+            assert!(!host.loot_key_settled(&key, false));
+            host.note_new_resource_key(&key);
+            host
+        };
+        let mut host = made(1);
+        assert!(host.loot_key_settled(&key, true));
+        assert!(!host.loot_key_settled(&key, false));
+        // The next call finds the live object.
+        host.invoke(&create_method(), &args).unwrap();
+        assert!(host.loot_key_settled(&key, true));
+        // The object may be the second call's.
+        assert!(!made(2).loot_key_settled(&key, true));
     }
 
     #[test]

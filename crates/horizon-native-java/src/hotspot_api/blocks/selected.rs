@@ -187,6 +187,24 @@ impl Selection {
 }
 
 impl LaunchClasses {
+    /// Only for a hash-pinned Mixin in an entity construction proof or its pinned
+    /// Fabric interface. The original must have been parsed and retained. An unknown
+    /// source, mismatched pair or missing definition never populates these tables.
+    /// A paired shim is still unresolved for queries about the running Java type.
+    pub(crate) fn entity_source(&self, name: &str) -> bool {
+        !self.unresolved.contains(name)
+            || (name.starts_with("net/fabricmc/fabric/mixin/") && self.mixins.contains_key(name))
+            || (matches!(
+                name,
+                "net/fabricmc/fabric/api/event/registry/FabricRegistry"
+                    | "net/fabricmc/fabric/impl/object/builder/FabricEntityTypeImpl"
+                    | "net/fabricmc/fabric/impl/registry/sync/ListenableRegistry"
+                    | "net/fabricmc/fabric/impl/registry/sync/RemappableRegistry"
+                    | "net/fabricmc/fabric/impl/tag/MappedRegistryExtension"
+                    | "net/fabricmc/fabric/impl/tag/TagAliasEnabledRegistryLookup"
+            ) && self.interfaces.contains_key(name))
+    }
+
     /// Use the same loader for every edge. Knowing the name of a superclass
     /// does not establish which interfaces its selected definition implements.
     fn record_declaration(

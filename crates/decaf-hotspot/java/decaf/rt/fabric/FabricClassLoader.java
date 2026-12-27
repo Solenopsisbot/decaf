@@ -497,6 +497,18 @@ final class FabricClassLoader extends ModClassLoader {
                 && weaving != null && weaving.selectionBounded();
     }
 
+    /**
+     * As {@link #entityOwnerBounded}, for a class to which class tweaks add exactly one interface.
+     * {@code edit} is {@code owner#interface}. This says nothing about the interface's own file.
+     */
+    boolean entityOwnerInjected(String edit) {
+        int at = edit.indexOf('#');
+        String owner = edit.substring(0, at);
+        return !reselected && !gameFileTweaks.enums().containsKey(owner)
+                && Set.of(edit.substring(at + 1)).equals(gameFileTweaks.injected().get(owner))
+                && weaving != null && weaving.selectionBounded();
+    }
+
     /** Whether a mod's access widener makes {@code owner#name:descriptor} accessible. */
     boolean fieldOpened(String field) {
         return (gameFileTweaks.fields().getOrDefault(field, 0) & 1) != 0;

@@ -213,7 +213,13 @@ impl State {
         {
             return Err(Fail::Refuse("route kind does not match the shim".into()));
         }
+        let unseen = self.backend.poi_map_exposed;
         self.backend.note_hooked_route_entry(&route);
+        if !unseen && super::poi_types::registers(&route.member) {
+            // Every write of an answered registration is kept. `boxed_answer` marks any other.
+            self.backend.poi_map_exposed = false;
+            self.backend.poi_register_open = true;
+        }
         Ok(route)
     }
 
@@ -727,6 +733,65 @@ mod tests {
         fast.note_fast_route_entry(0);
         assert_eq!(epoch_cause(&mut fast).as_deref(), CAUSE, "a fast path");
         assert!(!FAST_ROUTE_NOTES_DUE.load(Ordering::Acquire));
+    }
+
+    /// A registration `poi_types.rs` may answer leaves the map seen until its answer is known, on
+    /// the boxed entry alone. A map with unseen states stays so.
+    #[test]
+    fn a_poi_registration_exposes_the_map_only_when_not_answered() {
+        const POI: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+        const HELPER: &str = "net/fabricmc/fabric/api/object/builder/v1/world/poi/PoiHelper";
+        const TYPE: &str = "Lnet/minecraft/world/entity/ai/village/poi/PoiType;";
+        let key = format!(
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/util/Set;II){TYPE}"
+        );
+        let blocks = format!(
+            "(Lnet/minecraft/resources/Identifier;II[Lnet/minecraft/world/level/block/Block;){TYPE}"
+        );
+        let iterable =
+            format!("(Lnet/minecraft/resources/Identifier;IILjava/lang/Iterable;){TYPE}");
+        for (owner, name, desc, waits) in [
+            (POI, "register", key.as_str(), true),
+            (HELPER, "register", blocks.as_str(), true),
+            (HELPER, "register", iterable.as_str(), false),
+            (
+                POI,
+                "registerBlockStates",
+                "(Lnet/minecraft/core/Holder;Ljava/util/Set;)V",
+                false,
+            ),
+        ] {
+            let state = || {
+                let mut state = State::new(StdHost::new(), Facts::default())
+                    .with_routes([RouteSpec {
+                        kind: RouteKind::Static,
+                        member: member(owner, name, desc),
+                    }])
+                    .unwrap();
+                state.ensure_models_bound().unwrap();
+                state
+            };
+            let mut boxed = state();
+            boxed.enter_boxed_route(0, None).unwrap();
+            assert_eq!(
+                (
+                    boxed.backend.poi_map_exposed,
+                    boxed.backend.poi_register_open
+                ),
+                (!waits, waits),
+                "{owner}#{name}{desc}"
+            );
+            let mut unseen = state();
+            unseen.backend.poi_map_exposed = true;
+            unseen.enter_boxed_route(0, None).unwrap();
+            assert!(unseen.backend.poi_map_exposed);
+            assert!(!unseen.backend.poi_register_open);
+            // No lane answers one.
+            let mut lane = state();
+            let route = Arc::clone(lane.route(0).unwrap());
+            lane.backend.note_hooked_route_entry(&route);
+            assert!(lane.backend.poi_map_exposed);
+        }
     }
 
     /// w1220 P5 stage 2 (a), step 1: a read of an existing object's field runs no code, woven

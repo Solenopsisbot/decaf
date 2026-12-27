@@ -36,9 +36,21 @@
 //! The bridge keeps those writes (`bridge/poi_types.rs`) while [`StdHost::jvm_poi_writes_exact`]
 //! holds: no Mixin on `PoiTypes` but the ones in [`READ_WHOLE`]. Any other could write the map from a
 //! handler Decaf never runs, or be an accessor whose call never reaches the bridge.
+//!
+//! # `register`
+//!
+//! 26.3 runs, in this order: `type = new PoiType(states, tickets, range)`,
+//! `Registry.register(registry, key, type)`, `registerBlockStates(registry.getOrThrow(key),
+//! states)`, and returns `type`. Fabric API's `PoiHelper.register(id, tickets, range, blocks...)`
+//! calls it with the blocks' possible states in one Guava set, the built-in registry and
+//! `ResourceKey.create(Registries.POINT_OF_INTEREST_TYPE, id)`. The bridge runs the same steps
+//! while [`StdHost::jvm_poi_writes_exact`] holds. Of the Mixins read whole only Friends and Foes'
+//! runs in `register`: at each load of `type` it hands back that very object unless `key` is
+//! `PoiTypes.BEEHIVE`, which [`StdHost::jvm_poi_registration`] never lets through.
 use super::*;
 
 const POI_TYPES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+const POI_REGISTRY: &str = "minecraft:point_of_interest_type";
 const GET_BLOCK_STATES: &str = "(Lnet/minecraft/world/level/block/Block;)Ljava/util/Set;";
 const LITHIUM: &str =
     "net/caffeinemc/mods/lithium/fabric/mixin/collections/poi_types/PoiTypesMixin";
@@ -124,6 +136,40 @@ impl StdHost {
             name: "<states not delivered>".into(),
             descriptor: "()V".into(),
         });
+    }
+
+    /// Count that a mod's point of interest type was registered here only: the live world's
+    /// registry does not get it, whether or not the type has states.
+    pub fn note_poi_type_undelivered(&mut self) {
+        let _ = self.unknown_host_call(&MethodRef {
+            owner: "decaf/PoiTypes".into(),
+            name: "<type not delivered>".into(),
+            descriptor: "()V".into(),
+        });
+    }
+
+    /// Whether `PoiTypes.register` under `name` adds a new entry to the game's own registry.
+    /// `name` is the `ResourceKey`, or the `Identifier` Fabric API's `PoiHelper` makes it from;
+    /// `registry` is the operand, where the call has one. The game throws on a second
+    /// registration before any state is written, and this host does not, so a key it has seen, and
+    /// every `minecraft` key (vanilla's entries are not in its table), is not answered.
+    pub fn jvm_poi_registration(&self, registry: Option<&Value>, name: &Value) -> bool {
+        if registry.is_some_and(|value| *value != crate::runtime::host_registry::registry(POI_REGISTRY)) {
+            return false;
+        }
+        let id = match registry {
+            Some(_) => match crate::runtime::host_ids::resource_key_parts(name) {
+                Some((of, id)) if of == POI_REGISTRY => id,
+                _ => return false,
+            },
+            None => match crate::runtime::host_ids::identifier_key(name) {
+                Some(id) => id.to_owned(),
+                None => return false,
+            },
+        };
+        id.split_once(':').is_some_and(|(namespace, path)| {
+            !namespace.is_empty() && namespace != "minecraft" && !path.is_empty()
+        }) && self.observed_registry_entry(POI_REGISTRY, &id).is_none()
     }
 
     /// The definition whose `getPossibleStates()` the exact call `r` copies, when all of the
@@ -450,6 +496,55 @@ mod tests {
         assert!(!exact(&["demo/Quiet"], None, None));
         host.install_game_mixins(GameMixins::Pending);
         assert!(!host.jvm_poi_writes_exact());
+    }
+
+    #[test]
+    fn a_poi_registration_needs_a_new_mod_key_of_the_games_registry() {
+        use crate::runtime::{host_ids, host_registry};
+        let mut host = StdHost::new();
+        let registry = host_registry::registry(POI_REGISTRY);
+        let key = |of: &str, id: &str| host_ids::resource_key_named(of, id);
+        let torch = key(POI_REGISTRY, "demo:torch");
+        let id = host_ids::identifier_of_text("demo:torch");
+        assert!(host.jvm_poi_registration(Some(&registry), &torch));
+        assert!(host.jvm_poi_registration(None, &id));
+        for (registry, name) in [
+            // Friends and Foes' handler changes this one, and the game holds it already.
+            (Some(&registry), key(POI_REGISTRY, "minecraft:beehive")),
+            (None, host_ids::identifier_of_text("minecraft:beehive")),
+            (Some(&registry), key("minecraft:block", "demo:torch")),
+            (
+                Some(&host_registry::registry("minecraft:block")),
+                torch.clone(),
+            ),
+            (Some(&Value::Ref(None)), torch.clone()),
+            (Some(&registry), Value::Ref(None)),
+            // Each form is read as its own operand type only.
+            (Some(&registry), id.clone()),
+            (None, torch.clone()),
+            (None, Value::Ref(None)),
+        ] {
+            assert!(!host.jvm_poi_registration(registry, &name), "{name:?}");
+        }
+        // Another registry's entry of the same id is no duplicate.
+        let value = Value::Ref(Some("type".into()));
+        host.record_observed_registry("minecraft:block", "demo:torch".into(), value.clone());
+        assert!(host.jvm_poi_registration(Some(&registry), &torch));
+        host.record_observed_registry(POI_REGISTRY, "demo:torch".into(), value);
+        assert!(!host.jvm_poi_registration(Some(&registry), &torch));
+        assert!(!host.jvm_poi_registration(None, &id));
+        assert!(host.jvm_poi_registration(Some(&registry), &key(POI_REGISTRY, "demo:lamp")));
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    #[test]
+    fn an_undelivered_poi_type_has_its_own_count() {
+        let mut host = StdHost::new();
+        host.note_poi_type_undelivered();
+        assert_eq!(
+            host.unknown_host_calls(),
+            [("decaf/PoiTypes#<type not delivered>()V".to_owned(), 1)]
+        );
     }
 
     #[test]

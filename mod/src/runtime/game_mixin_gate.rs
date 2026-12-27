@@ -227,6 +227,9 @@ pub struct SelectedMixin {
     /// Two empty Mixin classes whose only code delegates to Object. This permits
     /// the block rules to inspect them, never a general class or method proof.
     pub(crate) empty_mixin_chain: bool,
+    /// Its config plugin only adds a constant to `Pose` (`plugin_edits.rs`, "One edit that was
+    /// read"). The Mixin is opaque all the same.
+    pub(crate) appends_pose: bool,
     /// The super-Mixin this one is opaque for, when that is the only reason
     /// ([`readable_super_mixin`]): its own members are all in the summary. Only
     /// [`StdHost::game_method_untouched`] and [`StdHost::game_field_untouched`] read it. A plugin
@@ -592,6 +595,7 @@ impl Selection {
             let mut selected = SelectedMixin {
                 mod_id: mod_id.to_owned(),
                 empty_mixin_chain: false,
+                appends_pose: false,
                 super_mixin: None,
                 property_code_kept: crate::runtime::hotspot_api::blocks::property_code_kept(
                     &targets,
@@ -829,7 +833,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v20");
+        sink(b"game-mixin-selection-v21");
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
             sink(name.as_bytes());
             sink(handler.as_bytes());
@@ -2688,6 +2692,27 @@ impl StdHost {
         )
     }
 
+    /// [`Self::game_block_properties_exact`]'s question for a block a mod builds with the vanilla
+    /// `Block` subclass `class`: it keeps the builder it was handed, and no selected Mixin on
+    /// `class` runs in its constructor `<init>(descriptor)` or names a builder. `Absent`: true;
+    /// `Pending`: false.
+    pub(crate) fn block_subclass_keeps_builder(&self, class: &str, descriptor: &str) -> bool {
+        !self.linked_classes.contains_key(class)
+            && match &*self.game_mixins {
+                GameMixins::Absent => true,
+                GameMixins::Pending => false,
+                GameMixins::Selected(selection) => {
+                    self.block_builder_kept(selection)
+                        && selection.complete(class)
+                        && selection
+                            .on(class)
+                            .iter()
+                            .all(|m| leaves_block_properties(m, class))
+                        && self.game_method_exact(class, "<init>", descriptor)
+                }
+            }
+    }
+
     /// Whether `new Block(properties)`, of exactly that class, copies its builder's settings and
     /// adds no state property, whatever else the selection does to the state graph.
     ///
@@ -3597,6 +3622,37 @@ mod tests {
              }\n",
         ),
         (
+            "demo/IntProvidersCancel.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders\")\n\
+             public class IntProvidersCancel {\n\
+               @Inject(method = \"<clinit>\", at = @At(\"HEAD\"), cancellable = true)\n\
+               private static void stop(CallbackInfo ci) {}\n\
+             }\n",
+        ),
+        (
+            "demo/IntProvidersDuck.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             @Mixin(targets = \"net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders\")\n\
+             public class IntProvidersDuck implements Duck {\n\
+               public Object decafDuck() { return null; }\n\
+             }\n",
+        ),
+        (
+            "demo/IntProvidersCreateKey.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import net.minecraft.resources.ResourceKey;\n\
+             @Mixin(targets = \"net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders\")\n\
+             public class IntProvidersCreateKey {\n\
+               private static ResourceKey createKey(String name) { return null; }\n\
+             }\n",
+        ),
+        (
             "demo/BiomesUnique.java",
             "package demo;\n\
              import org.spongepowered.asm.mixin.*;\n\
@@ -3840,6 +3896,7 @@ mod tests {
                 statics_kept: BTreeMap::new(),
                 property_code_kept: false,
                 empty_mixin_chain: false,
+                appends_pose: false,
                 super_mixin: None,
                 client_fields: None,
                 main_argument_unread: BTreeSet::new(),
@@ -4038,6 +4095,38 @@ mod tests {
                 == [("net/minecraft/core/Vec3i".to_owned(), "<init>".to_owned())]
         );
         assert!(fact(BLOCKS, "STONE").is_none());
+    }
+
+    /// Each plain vanilla door is `register(BlockItemIds.X_DOOR, lambda, of()...)`, its lambda
+    /// `new DoorBlock(BlockSetType.X, p)`, and a wooden one's map color its planks' (javap).
+    #[test]
+    fn door_field_facts_follow_the_clinit_dataflow() {
+        for wood in [
+            "OAK", "SPRUCE", "BIRCH", "JUNGLE", "ACACIA", "CHERRY", "DARK_OAK", "PALE_OAK",
+            "MANGROVE", "POPLAR", "BAMBOO", "CRIMSON", "WARPED", "IRON",
+        ] {
+            let fact = fact(BLOCKS, &format!("{wood}_DOOR")).unwrap_or_else(|| panic!("{wood}"));
+            // `<clinit>`, `register` and the door's own lambda.
+            assert_eq!(fact.producers.len(), 3, "{wood}");
+            let reads = |owner: &str, name: &str| {
+                fact.reads
+                    .iter()
+                    .any(|(o, n, _)| o.ends_with(owner) && n == name)
+            };
+            assert!(reads("/BlockSetType", wood));
+            assert!(reads("/BlockItemIds", &format!("{wood}_DOOR")));
+            assert_eq!(
+                reads("/Blocks", &format!("{wood}_PLANKS")),
+                wood != "IRON",
+                "{wood}"
+            );
+            assert!(!reads("/BlockItemIds", "RAW_COPPER_BLOCK"));
+            assert!(
+                fact.calls
+                    .iter()
+                    .any(|(owner, name, _)| owner.ends_with("/DoorBlock") && name == "<init>")
+            );
+        }
     }
 
     /// `Minecraft.getInstance()` stands under the shapes the pinned 198 pack selects (a
@@ -4521,7 +4610,22 @@ mod tests {
         }
         let mutable = host(&classes, &[("demo/TagMutable", TAG)]);
         assert!(!mutable.game_static_exact(TAG, "CODEC", "Ljava/lang/Object;"));
-        // The four declaration owners have no fact table: any injector counts them.
+        // Material's codec name holds the name of Identifier.CODEC. Only a Mixin in
+        // Identifier.<clinit> can change that, not one on its constructor or methods.
+        const ID: &str = "net/minecraft/resources/Identifier";
+        for (name, exact) in [
+            ("demo/TagAlloc", true),
+            ("demo/TagLambda", true),
+            ("demo/TagArg", false),
+        ] {
+            let host = host(&classes, &[(name, ID)]);
+            assert_eq!(
+                host.game_method_exact(ID, "<clinit>", "()V"),
+                exact,
+                "{name}"
+            );
+        }
+        // The declaration owners have no fact table: any injector counts them.
         for (owner, field) in [
             (
                 "net/minecraft/client/resources/model/sprite/Material",
@@ -4530,6 +4634,7 @@ mod tests {
             ("net/minecraft/world/phys/Vec2", "CODEC"),
             ("net/minecraft/network/chat/Style$Serializer", "CODEC"),
             ("net/minecraft/util/ExtraCodecs", "POSITIVE_FLOAT"),
+            ("net/minecraft/util/ExtraCodecs", "NON_EMPTY_STRING"),
         ] {
             assert!(host(&classes, &[]).game_static_exact(owner, field, DESC));
             let changed = host(&classes, &[("demo/TagArg", owner)]);
@@ -4751,7 +4856,10 @@ mod tests {
         const BLOCK: &str = "net/minecraft/world/level/block/Block";
         const BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
         const BLOCK_DESC: &str = "Lnet/minecraft/world/level/block/Block;";
+        const DOOR: &str = "net/minecraft/world/level/block/DoorBlock";
+        const SET_TYPE: &str = "net/minecraft/world/level/block/state/properties/BlockSetType";
         const REGISTER: &str = "Lnet/minecraft/world/level/block/Blocks;register(Lnet/minecraft/references/BlockItemId;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/minecraft/world/level/block/Block;";
+        const DOOR_REGISTER: &str = "Lnet/minecraft/world/level/block/Blocks;register(Lnet/minecraft/references/BlockItemId;Ljava/util/function/Function;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/minecraft/world/level/block/Block;";
         const LIVE: &str = "net.minecraft.world.level.block.state.BlockBehaviour.Properties";
         let on = |name: &str, target: &str, body: &str| {
             mixin(name, &target.replace('/', "."), &format!("public {body}"))
@@ -4827,6 +4935,11 @@ mod tests {
                 BLOCKS,
                 &format!("class NetheriteArg {{ @ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"{REGISTER}\")) private static Object edit(Object properties) {{ return properties; }} }}"),
             ),
+            on(
+                "DoorArg",
+                BLOCKS,
+                &format!("class DoorArg {{ @ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"{DOOR_REGISTER}\")) private static Object edit(Object properties) {{ return properties; }} }}"),
+            ),
             expression("NetheriteExpression", "NETHERITE_BLOCK", "register(BLOCK, ?)"),
             expression("AnyExpression", "RAW_COPPER_BLOCK", "register(?, ?)"),
             on(
@@ -4849,6 +4962,22 @@ mod tests {
                 BEHAVIOUR,
                 &format!("interface Swap {{ @Mutable @Accessor(\"properties\") void setProperties({LIVE} properties); }}"),
             ),
+            // moreculling's `DoorBlock_cullAgainstMixin`: one method of its own.
+            on(
+                "DoorCull",
+                DOOR,
+                "class DoorCull { public boolean cantCullAgainst(Object state) { return true; } }",
+            ),
+            on(
+                "DoorMade",
+                DOOR,
+                &format!("class DoorMade {{ @Inject(method = \"<init>\", at = @At(\"TAIL\")) private void edit(Object type, {LIVE} properties, CallbackInfo ci) {{ properties.strength(1f); }} }}"),
+            ),
+            on(
+                "DoorSet",
+                SET_TYPE,
+                "class DoorSet { @Inject(method = \"soundType\", at = @At(\"HEAD\")) private void edit(CallbackInfo ci) { System.nanoTime(); } }",
+            ),
             on(
                 "Hardness",
                 PROPS,
@@ -4859,6 +4988,8 @@ mod tests {
         };
         let netherite =
             crate::runtime::game_object::server_value("game/block/minecraft:netherite_block".into());
+        let doors = ["pale_oak_door", "poplar_door", "iron_door"]
+            .map(|id| crate::runtime::game_object::server_value(format!("game/block/minecraft:{id}")));
         let pack = [
             ("demo/CopperSound", BLOCKS),
             ("demo/ListenerTAIL", BLOCKS),
@@ -4869,9 +5000,13 @@ mod tests {
             ("demo/Getter", BEHAVIOUR),
             ("demo/Offset", PROPS),
             ("demo/BlockId", PROPS),
+            ("demo/DoorCull", DOOR),
         ];
         for (extra, exact) in [
             (None, true),
+            (Some(("demo/DoorMade", DOOR)), true),
+            (Some(("demo/DoorSet", SET_TYPE)), true),
+            (Some(("demo/DoorArg", BLOCKS)), true),
             (Some(("demo/NetheriteArg", BLOCKS)), false),
             (Some(("demo/NetheriteExpression", BLOCKS)), false),
             (Some(("demo/AnyExpression", BLOCKS)), false),
@@ -4891,6 +5026,30 @@ mod tests {
                 exact,
                 "{extra:?}"
             );
+            // Every door uses the three-argument overload. The wooden ones also
+            // read defaultMapColor from planks made by the two-argument overload.
+            // An expression requiring NETHERITE_BLOCK can't match those calls.
+            let named = extra.map(|(name, _)| name);
+            let copied = match named {
+                Some("demo/NetheriteExpression") => [true; 3],
+                Some("demo/NetheriteArg" | "demo/AnyExpression") => [false, false, true],
+                Some("demo/DoorMade" | "demo/DoorArg") => [false; 3],
+                _ => [exact; 3],
+            };
+            for (door, expected) in doors.iter().zip(copied) {
+                assert_eq!(
+                    host.vanilla_copy_source(door).is_some(),
+                    expected,
+                    "{extra:?} on {door:?}"
+                );
+            }
+            // A mod's own door is built from no `Blocks` constant.
+            let on_blocks = extra.is_some_and(|(_, target)| target == BLOCKS);
+            let on_builder = extra.is_some_and(|(_, target)| target == PROPS);
+            let built = on_blocks
+                || on_builder
+                || (exact && !matches!(named, Some("demo/DoorMade" | "demo/DoorSet")));
+            assert_eq!(host.door_constructor_exact(), built, "{extra:?}");
             // The same answer from the launch's cached selection.
             let GameMixins::Selected(selection) = host.game_mixins() else {
                 panic!("no selection")
@@ -5107,6 +5266,28 @@ mod tests {
         ] {
             let mut host = host(&classes, &[(mixin, biomes)]);
             assert_eq!(get(&mut host, biomes, "PLAINS", key).1, counted, "{mixin}");
+        }
+    }
+
+    /// The `ContextIntProviders` keys count while a selected Mixin may change them: a cancelled
+    /// `<clinit>`, or the `createKey` it runs (its pinned reach) replaced.
+    #[test]
+    fn context_int_provider_keys_follow_the_selection() {
+        let Some(classes) = classes(&[]) else {
+            return;
+        };
+        let owner =
+            "net/minecraft/world/level/storage/loot/providers/number/ints/ContextIntProviders";
+        let key = "Lnet/minecraft/resources/ResourceKey;";
+        let field = "COOKING_TIME_WOOD_BLOCKS";
+        assert_eq!(get(&mut StdHost::new(), owner, field, key).1, 0);
+        for (mixin, counted) in [
+            ("demo/IntProvidersCancel", 1),
+            ("demo/IntProvidersCreateKey", 1),
+            ("demo/IntProvidersDuck", 0),
+        ] {
+            let mut host = host(&classes, &[(mixin, owner)]);
+            assert_eq!(get(&mut host, owner, field, key).1, counted, "{mixin}");
         }
     }
 
@@ -6617,7 +6798,7 @@ mod codec {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const MAGIC: &[u8; 8] = b"DCGM0024";
+    const MAGIC: &[u8; 8] = b"DCGM0025";
 
     struct Encoder {
         intern: HashMap<String, u32>,
@@ -6816,6 +6997,7 @@ mod codec {
             self.string(&m.mod_id);
             self.bool(m.property_code_kept);
             self.bool(m.empty_mixin_chain);
+            self.bool(m.appends_pose);
             self.opt_string(m.super_mixin.as_deref());
             self.bool(m.client_fields.is_some());
             if let Some(fields) = &m.client_fields {
@@ -7255,6 +7437,7 @@ mod codec {
             let mod_id = self.string()?;
             let property_code_kept = self.bool()?;
             let empty_mixin_chain = self.bool()?;
+            let appends_pose = self.bool()?;
             let super_mixin = self.opt_string()?;
             let client_fields = if self.bool()? {
                 Some(self.string_set()?)
@@ -7380,6 +7563,7 @@ mod codec {
                 mod_id,
                 property_code_kept,
                 empty_mixin_chain,
+                appends_pose,
                 super_mixin,
                 client_fields,
                 main_argument_unread,

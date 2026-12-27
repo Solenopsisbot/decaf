@@ -779,8 +779,11 @@ fn root_plan(paths: &[String], rows: &[String]) -> Option<String> {
 
 /// The 26.3 client pack (198 launch jars, 389 selected with nested ones) whose every class
 /// was scanned for code that can reach `BuiltInRegistries.registerSimple` and the registrations that
-/// follow it. Two plain libraries (asyncutil 0.1.0, exp4j 0.4.8) come in two builds of one version.
-/// Either may be selected, so each choice has its digest.
+/// follow it. Two plain libraries (asyncutil 0.1.0, exp4j 0.4.8) come in two builds of one version;
+/// Fabric selects the ones C2ME nests, and only that selection is admitted.
+///
+/// The Mixin rows are in Fabric's mod order, as [`crate::hotspot::mixin::config_rows`] makes them. The
+/// report's `mixin_configs` are in dependency order and give another digest.
 ///
 /// What the review found, with every Mixin of these archives counted whether or not it applies:
 /// * `registerSimple` has one handler, TerraBlender's, which acts only on `MATERIAL_RULE_TYPE`.
@@ -791,12 +794,8 @@ fn root_plan(paths: &[String], rows: &[String]) -> Option<String> {
 /// * no class asks for the root registry's entry-added event. A refused entrypoint could otherwise
 ///   have hidden a listener, so the archives without Mixins are pinned as well.
 const CLIENT_SIMPLE_REGISTRY_PATHS: usize = 389;
-const CLIENT_SIMPLE_REGISTRY_PLANS: [&str; 4] = [
-    "04045f0ec472a45b099e4ee4a319dcd0f96be8fcd440b0f22c061a3fcdab2277",
-    "03b52d76e4ba5430b53ab50bc927de5a454795778c069716bd8d51f572dd19a5",
-    "4de2bd7b00cf8019a342c5bc5e13fceba64bf57768e34921a59fbb13e5282d83",
-    "e66231a6cb5a33d41d0c8b9f6e82d73dd2b02f61455bd83c402cfbf51e1af0ff",
-];
+const CLIENT_SIMPLE_REGISTRY_PLAN: &str =
+    "7f13136a5fcfbb8ab44834e36b25cd6edab94812f97d53afde6ba14979dbc48f";
 
 /// Whether this client is the reviewed selection: every archive in class-path order, then
 /// [`root_plan`]. The count is checked first, so another pack hashes nothing.
@@ -805,9 +804,7 @@ fn client_simple_registry_plan(paths: &[String], rows: &[String]) -> bool {
         return false;
     }
     let digest = selection_plan(paths, rows);
-    let reviewed = digest
-        .as_deref()
-        .is_some_and(|plan| CLIENT_SIMPLE_REGISTRY_PLANS.contains(&plan));
+    let reviewed = digest.as_deref() == Some(CLIENT_SIMPLE_REGISTRY_PLAN);
     if crate::runtime::epoch_ladder::on() {
         eprintln!("simple registry client plan={digest:?} reviewed={reviewed}");
     }
@@ -2320,16 +2317,19 @@ pub fn invoke<'l>(
         (None, _) => return Err(format!("no invocation method for entrypoint kind {kind}")),
     };
     let method = env.new_string(method).map_err(|e| e.to_string())?;
-    let registration_phase = |active| {
-        crate::hotspot::bridge::try_with(|s| s.set_registry_initialization(active))
-            .map_err(|e| format!("Fabric registry initialization: {e:?}"))
+    let registration_phase = |running: Option<&str>| {
+        crate::hotspot::bridge::try_with(|s| {
+            s.set_registry_initialization(running == Some("main"));
+            s.set_entity_type_phase(running);
+        })
+        .map_err(|e| format!("Fabric registry initialization: {e:?}"))
     };
     let render = matches!(kind, "main" | "client")
         && crate::hotspot::bridge::try_with(|s| {
             s.pinned_fabric_surface() && s.backend.host().client_entrypoint_thread_exact()
         })
         .map_err(|e| format!("client entrypoint thread: {e:?}"))?;
-    registration_phase(kind == "main")?;
+    registration_phase(Some(kind))?;
     let result = env
         .call_static_method(
             "decaf/rt/fabric/Entrypoints",
@@ -2343,7 +2343,7 @@ pub fn invoke<'l>(
             ],
         )
         .map_err(|_| crate::hotspot::java_error(env));
-    registration_phase(false)?;
+    registration_phase(None)?;
     result
 }
 

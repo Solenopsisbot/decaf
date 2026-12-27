@@ -1,7 +1,13 @@
 package fixture.blocks;
 
+import decaf.rt.sandbox.Tweaks;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import net.minecraft.core.Holder;
@@ -55,5 +61,53 @@ public final class PoiStatesProbe {
         BlockState state = all(block).get(at);
         if (has) PoiTypes.hasPoi(state);
         else PoiTypes.forState(state);
+    }
+
+    private static MethodHandle site(MethodType type) {
+        return Tweaks.counted(MethodHandles.lookup(), "TYPE_BY_STATE", type,
+                "net/minecraft/world/entity/ai/village/poi/PoiTypes", "TYPE_BY_STATE", ":Ljava/util/Map;", 0)
+                .getTarget();
+    }
+
+    /** What a {@code getstatic TYPE_BY_STATE} opened by an access widener becomes. */
+    @SuppressWarnings("unchecked")
+    public static Object map() throws Throwable {
+        return (Map<Object, Object>) site(MethodType.methodType(Map.class)).invoke();
+    }
+
+    /** A {@code putstatic} of the same field. */
+    public static void replace() throws Throwable {
+        site(MethodType.methodType(void.class, Map.class)).invoke((Map<?, ?>) new HashMap<>());
+    }
+
+    public static Object state(Block block, int at) {
+        return all(block).get(at);
+    }
+
+    /** Put state {@code at}: null for -1, and no block state for -2. */
+    @SuppressWarnings("unchecked")
+    public static Object put(Object map, Block block, int at, Object holder) {
+        Object state = at == -1 ? null : at == -2 ? "state" : all(block).get(at);
+        return ((Map<Object, Object>) map).put(state, holder);
+    }
+
+    /** One use of the map that is not a put. */
+    @SuppressWarnings("unchecked")
+    public static void use(Object object, Block block, String what) {
+        Map<Object, Object> map = (Map<Object, Object>) object;
+        BlockState state = all(block).getFirst();
+        switch (what) {
+            case "get" -> map.get(state);
+            case "containsKey" -> map.containsKey(state);
+            case "size" -> map.size();
+            case "remove" -> map.remove(state);
+            case "clear" -> map.clear();
+            case "putIfAbsent" -> map.putIfAbsent(state, null);
+            case "putAll" -> map.putAll(Map.of());
+            case "entrySet" -> map.entrySet();
+            case "copy" -> new HashMap<>(map);
+            case "replaceAll" -> map.replaceAll((key, value) -> value);
+            default -> throw new IllegalArgumentException(what);
+        }
     }
 }
