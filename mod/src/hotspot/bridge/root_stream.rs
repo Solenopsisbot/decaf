@@ -30,6 +30,11 @@ impl State {
             .install_root_additions(additions.unwrap_or_default());
     }
 
+    /// Positive lookups only. This starts no root walk ([`Self::install_root_walk`]).
+    pub(crate) fn install_unrun_root_entries(&mut self, rows: &[(&str, &str, &str)]) {
+        self.backend.host().install_unrun_root_entries(rows);
+    }
+
     pub(super) fn root_route<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,

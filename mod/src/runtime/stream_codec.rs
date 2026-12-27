@@ -2,7 +2,8 @@
 //!
 //! `StreamCodec.composite`, `StreamCodec.map`, `StreamCodec.apply(CodecOperation)`,
 //! `ByteBufCodecs.list(...)` / `collection(...)` / `fixedSizeList(...)` / `fixedSizeCollection(...)`
-//! / `optional(...)` / `map(...)` / `stringUtf8(...)`, and `CustomPacketPayload.codec` construct
+//! / `optional(...)` / `map(...)` / `stringUtf8(...)` / `fromCodec(Codec)` and its trusted and
+//! registry forms, and `CustomPacketPayload.codec` construct
 //! exact codec handles retaining their component codecs and callbacks. Calling `encode`/`decode`
 //! with an unmodelled/null buffer remains counted on the host; [`encode_bytes`] and
 //! [`decode_bytes`] execute exact MC 26.3 `ByteBuf` wire round trips.
@@ -33,6 +34,8 @@ enum ByteBufFactory {
     ByteArray,
     StringUtf8,
     FixedBitSet,
+    FromCodec,
+    FromCodecWithRegistries,
     Optional,
     Collection,
     FixedCollection,
@@ -54,6 +57,12 @@ impl ByteBufFactory {
             (Self::StringUtf8, true) => "net/minecraft/network/codec/ByteBufCodecs$21",
             (Self::FixedBitSet, false) => "net/minecraft/network/codec/ByteBufCodecs$16",
             (Self::FixedBitSet, true) => "net/minecraft/network/codec/ByteBufCodecs$22",
+            (Self::FromCodec, false) => "net/minecraft/network/codec/ByteBufCodecs$19",
+            (Self::FromCodec, true) => "net/minecraft/network/codec/ByteBufCodecs$25",
+            (Self::FromCodecWithRegistries, false) => {
+                "net/minecraft/network/codec/ByteBufCodecs$20"
+            }
+            (Self::FromCodecWithRegistries, true) => "net/minecraft/network/codec/ByteBufCodecs$26",
             (Self::Optional, false) => "net/minecraft/network/codec/ByteBufCodecs$25",
             (Self::Optional, true) => "net/minecraft/network/codec/ByteBufCodecs$27",
             (Self::Collection, false) => "net/minecraft/network/codec/ByteBufCodecs$26",
@@ -81,6 +90,8 @@ impl ByteBufFactory {
             Self::ByteArray,
             Self::StringUtf8,
             Self::FixedBitSet,
+            Self::FromCodec,
+            Self::FromCodecWithRegistries,
             Self::Optional,
             Self::Collection,
             Self::FixedCollection,
@@ -207,6 +218,35 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value], neoforge: bool) -> Opti
                 return Some(codec(
                     ByteBufFactory::Optional.class(neoforge),
                     std::slice::from_ref(inner),
+                ));
+            }
+            // `fromCodec(codec, NbtAccounter::defaultQuota)`, or `::unlimitedHeap` when
+            // trusted: `new $18(accounter)`, the `NbtOps.INSTANCE` read and `new $19(..)`, or
+            // `new $18(accounter)` and `new $20(..)`. They store the codec (null included) and
+            // never call it or the accounter. `encode` and `decode` stay counted. A codec from
+            // a counted call is not stored: that call is left to be counted. So are the
+            // overloads taking an accounter supplier or `DynamicOps`.
+            (
+                name @ ("fromCodec"
+                | "fromCodecTrusted"
+                | "fromCodecWithRegistries"
+                | "fromCodecWithRegistriesTrusted"),
+                "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;",
+                [inner],
+            ) if !crate::runtime::is_unknown_value(inner) => {
+                let factory = if name.starts_with("fromCodecWithRegistries") {
+                    ByteBufFactory::FromCodecWithRegistries
+                } else {
+                    ByteBufFactory::FromCodec
+                };
+                let accounter = if name.ends_with("Trusted") {
+                    "unlimitedHeap"
+                } else {
+                    "defaultQuota"
+                };
+                return Some(codec(
+                    factory.class(neoforge),
+                    &[inner.clone(), Value::Ref(Some(accounter.to_owned()))],
                 ));
             }
             ("stringUtf8", "(I)Lnet/minecraft/network/codec/StreamCodec;", [max]) => {

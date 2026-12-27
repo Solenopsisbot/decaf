@@ -242,10 +242,10 @@ pub struct SelectedMixin {
     /// This Mixin's methods that cannot hold the client `main`'s argument ([`argument_unread`]).
     /// Empty for a Mixin that does not target it.
     main_argument_unread: BTreeSet<(String, String)>,
-    /// The constructor injection is one of the pinned post-entrypoint sites below.
+    /// The digest identifies a post-entrypoint injector or the FancyMenu queue wrapper.
     late_client_injector: bool,
     /// It is the pinned `Biome` codec wrapper ([`LAZY_BIOME_CODEC_FILES`]). Only
-    /// [`StdHost::game_biome_list_codec_kept`] reads it.
+    /// [`StdHost::game_biome_codec_kept`] reads it.
     lazy_biome_codec: bool,
 }
 
@@ -838,12 +838,14 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v22");
+        sink(b"game-mixin-selection-v23");
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
             sink(name.as_bytes());
             sink(handler.as_bytes());
             sink(&digest);
         }
+        sink(CLIENT_TASK_HOLD.0.as_bytes());
+        sink(&CLIENT_TASK_HOLD.1);
         for (name, digest) in LAZY_BIOME_CODEC_FILES {
             sink(name.as_bytes());
             sink(&digest);
@@ -1041,6 +1043,7 @@ fn client_field(name: &str, descriptor: Option<&str>) -> bool {
     let (directory, file) = crate::client_surface::GAME_DIRECTORY;
     is(CLIENT_INSTANCE, CLIENT_INSTANCE_DESCRIPTOR)
         || is(directory, file)
+        || is(GAME_THREAD.0, GAME_THREAD.1)
         || crate::client_surface::NULL_AT_ENTRYPOINTS
             .iter()
             .any(|(n, d)| is(n, d))
@@ -1113,18 +1116,88 @@ const AFTER_CLIENT_ENTRYPOINTS: [(&str, &str, [u8; 32]); 2] = [
 ];
 
 fn late_client_injector(name: &str, file: &ClassFile) -> bool {
-    AFTER_CLIENT_ENTRYPOINTS.iter().any(|(mixin, _, hash)| {
-        *mixin == name
-            && file.name.as_str() == name
-            && crate::hotspot_api::blocks::sha256::sha256(&file.raw) == *hash
-    })
+    AFTER_CLIENT_ENTRYPOINTS
+        .iter()
+        .map(|(mixin, _, hash)| (*mixin, *hash))
+        .chain([CLIENT_TASK_HOLD])
+        .any(|(mixin, hash)| {
+            mixin == name
+                && file.name.as_str() == name
+                && crate::hotspot_api::blocks::sha256::sha256(&file.raw) == hash
+        })
+}
+
+/// FancyMenu 3.11.1's `MixinMinecraft`. Its `@WrapWithCondition` on `runTick`'s `runAllTasks()`
+/// skips the call only while `LoadingOverlayResizeTaskGate` is closed, which starts open, closes
+/// on a window resize or fullscreen switch and has a timeout (javap). It can hold a task for
+/// some frames and never drops one.
+const CLIENT_TASK_HOLD: (&str, [u8; 32]) = (
+    "de/keksuccino/fancymenu/mixin/mixins/common/client/MixinMinecraft",
+    [
+        0x24, 0x42, 0x7e, 0x24, 0x67, 0x9c, 0xf1, 0xb5, 0x0b, 0x9c, 0x07, 0x8d, 0x3d, 0x52, 0x25,
+        0xd7, 0x74, 0x84, 0xad, 0x67, 0x1d, 0x14, 0xe9, 0x49, 0x7f, 0x03, 0xad, 0x69, 0xed, 0x47,
+        0xb0, 0x0f,
+    ],
+);
+
+/// `Minecraft.gameThread`. While it is `null`, no thread is `isSameThread()`.
+const GAME_THREAD: (&str, &str) = ("gameThread", "Ljava/lang/Thread;");
+
+/// The two superclasses of `Minecraft` that hold its task queue.
+const CLIENT_TASK_LOOPS: [&str; 2] = [
+    "net/minecraft/util/thread/ReentrantBlockableEventLoop",
+    "net/minecraft/util/thread/BlockableEventLoop",
+];
+
+/// The methods between `submit(Runnable)` and the end of the task's run (26.3, javap).
+const CLIENT_TASK_METHODS: [&str; 16] = [
+    "submit",
+    "submitAsync",
+    "execute",
+    "schedule",
+    "wrapRunnable",
+    "scheduleExecutables",
+    "isSameThread",
+    "getRunningThread",
+    "runningTask",
+    "runAllTasks",
+    "pollTask",
+    "doRunTask",
+    "shouldRun",
+    "shouldRunAllTasks",
+    "dropAllTasks",
+    "throwDelayedException",
+];
+
+/// Whether `m` leaves `runTick` calling `runAllTasks()`: a plain `@Inject` only adds code, and
+/// another injector must name the one call or field it changes.
+fn client_drain_kept(m: &SelectedMixin) -> bool {
+    (m.late_client_injector && m.summary.mixin == CLIENT_TASK_HOLD.0)
+        || (m.summary.opaque.is_none()
+            && m.summary.members.iter().all(|member| match &member.role {
+                Role::Merged | Role::Overwrite => {
+                    member.name != "runTick" && !selects_client_method(member, "runTick")
+                }
+                Role::Injector(_) if !selects_client_method(member, "runTick") => true,
+                Role::Injector(kind) if kind == "Inject" => !member.cancellable,
+                Role::Injector(_) => {
+                    !member.points.is_empty()
+                        && member.points.iter().all(|point| match point {
+                            Point::Invoke(Some(target)) => Target::parse(target, false)
+                                .is_some_and(|t| t.name != "runAllTasks"),
+                            Point::Field(target) => target.is_some(),
+                            _ => false,
+                        })
+                }
+                _ => true,
+            }))
 }
 
 /// Lithostitched 2.0.8's `BiomeMixin` replaces each `RecordCodecBuilder.create` result in
 /// `Biome.<clinit>` with `CodecExtender.extend(old, ..)`: a `Codec.lazyInitialized` over the old
-/// codec, whose supplier `<clinit>` never runs (javap). `LIST_CODEC` is then still what
-/// `RegistryCodecs.holderSet` makes of it, a non-null `HolderSetCodec` on DFU's own registration
-/// defaults, but its data is no longer vanilla's. Both classes are known by their SHA-256.
+/// codec, whose supplier `<clinit>` never runs (javap). `CODEC` and `LIST_CODEC` are then still
+/// what `RegistryCodecs.holder` and `holderSet` make of it, a non-null `RegistryFileCodec` and
+/// `HolderSetCodec` on DFU's own registration defaults, but their data is no longer vanilla's. Both classes are known by their SHA-256.
 const LAZY_BIOME_CODEC_FILES: [(&str, [u8; 32]); 2] = [
     (
         LAZY_BIOME_CODEC_MIXIN,
@@ -2470,6 +2543,28 @@ impl StdHost {
                 .is_some_and(|mixins| mixins.iter().all(|m| client_instance_kept(m)))
     }
 
+    /// Whether `Minecraft.submit(Runnable)` in an entrypoint queues its task for the
+    /// `runAllTasks()` of the client's first `runTick`: no Mixin that may apply edits a method on
+    /// that way, skips that call or stores `gameThread` early.
+    pub(crate) fn client_submit_exact(&self) -> bool {
+        let unedited = |class: &str| {
+            self.possible_mixins(class).is_some_and(|mixins| {
+                mixins.iter().all(|m| {
+                    CLIENT_TASK_METHODS
+                        .iter()
+                        .all(|name| client_method_unedited(m, name))
+                })
+            })
+        };
+        self.client_instance_exact()
+            && self.client_field_unstored(GAME_THREAD.0, GAME_THREAD.1)
+            && unedited(MINECRAFT_CLASS)
+            && CLIENT_TASK_LOOPS.iter().all(|class| unedited(class))
+            && self
+                .possible_mixins(MINECRAFT_CLASS)
+                .is_some_and(|mixins| mixins.iter().all(|m| client_drain_kept(m)))
+    }
+
     /// 26.3's Main.main sets the name immediately before creating Minecraft.
     /// A redirect there, or an unbounded handler that can run before Hooks.startClient,
     /// must not leak a guessed name. This does not describe later callbacks.
@@ -2654,20 +2749,23 @@ impl StdHost {
         self.static_exact(owner, field, descriptor, ExpressionRule::Each)
     }
 
-    /// Whether `Biome.LIST_CODEC` is still a non-null `HolderSetCodec`, so DFU's registration
-    /// defaults may capture it. Weaker than [`Self::game_static_exact`], and no evidence for its
-    /// name or data: one pinned Mixin wraps the codec inside it ([`LAZY_BIOME_CODEC_FILES`]).
-    /// `Biome`'s constructor is not among the pinned producers: only decoding runs it. `Absent`:
-    /// true; `Pending`: false.
-    pub fn game_biome_list_codec_kept(&self) -> bool {
-        const FIELD: &str = "LIST_CODEC";
+    /// Whether `Biome.CODEC` or `Biome.LIST_CODEC` is still the non-null `RegistryFileCodec` or
+    /// `HolderSetCodec` that `RegistryCodecs` makes, so DFU's registration defaults may capture
+    /// it. Weaker than [`Self::game_static_exact`], and no evidence for its name or data: one
+    /// pinned Mixin wraps the codec inside it ([`LAZY_BIOME_CODEC_FILES`]). `Biome`'s
+    /// constructor is not among the pinned producers: only decoding runs it. False for any other
+    /// field. `Absent`: true; `Pending`: false.
+    pub fn game_biome_codec_kept(&self, field: &str) -> bool {
         const CODEC: &str = "Lcom/mojang/serialization/Codec;";
+        if !matches!(field, "CODEC" | "LIST_CODEC") {
+            return false;
+        }
         let selection = match &*self.game_mixins {
             GameMixins::Absent => return true,
             GameMixins::Pending => return false,
             GameMixins::Selected(selection) => selection,
         };
-        let Some(fact) = fact(BIOME_CLASS, FIELD) else {
+        let Some(fact) = fact(BIOME_CLASS, field) else {
             return false;
         };
         selection.complete(BIOME_CLASS)
@@ -2682,7 +2780,7 @@ impl StdHost {
                     || static_safe(
                         m,
                         BIOME_CLASS,
-                        FIELD,
+                        field,
                         CODEC,
                         Some(fact),
                         ExpressionRule::Each,
@@ -3110,6 +3208,71 @@ impl StdHost {
         .all(|(owner, name, descriptor)| self.game_method_unselected(owner, name, descriptor))
     }
 
+    /// [`Self::weighted_list_codec_exact`] for `Climate.ParameterList.codec(MapCodec)`: the static
+    /// methods it runs in 26.3 before its last step, `Codec.xmap`, and the one field they read,
+    /// `Climate.ParameterPoint.CODEC`. Mixins on the list's constructor, tree or lookups
+    /// (Lithostitched, C2ME, TerraBlender) run only on data, which stays refused.
+    pub fn climate_list_codec_exact(&self) -> bool {
+        const LIST: &str = "net/minecraft/world/level/biome/Climate$ParameterList";
+        const POINT: &str = "net/minecraft/world/level/biome/Climate$ParameterPoint";
+        [
+            (
+                LIST,
+                "codec",
+                "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;",
+            ),
+            (
+                LIST,
+                "lambda$codec$0",
+                "(Lcom/mojang/serialization/MapCodec;Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/kinds/App;",
+            ),
+            (
+                "net/minecraft/util/ExtraCodecs",
+                "nonEmptyList",
+                "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+            ),
+        ]
+        .into_iter()
+        .all(|(owner, name, descriptor)| self.game_method_unselected(owner, name, descriptor))
+            && self.game_static_exact(POINT, "CODEC", "Lcom/mojang/serialization/Codec;")
+    }
+
+    /// 26.3 ByteBufCodecs.fromCodec*: no other initializer or constructor may
+    /// transform the saved codec. The NbtAccounter supplier is only *stored*;
+    /// calling it would require a separate proof at decode time.
+    pub(crate) fn stream_dfu_factories_exact(&self) -> bool {
+        match &*self.game_mixins {
+            GameMixins::Absent => true,
+            GameMixins::Pending => false,
+            GameMixins::Selected(selection) => [
+                "net/minecraft/network/codec/ByteBufCodecs",
+                "net/minecraft/network/codec/ByteBufCodecs$18",
+                "net/minecraft/network/codec/ByteBufCodecs$19",
+                "net/minecraft/network/codec/ByteBufCodecs$20",
+                "net/minecraft/nbt/NbtOps",
+            ]
+            .into_iter()
+            .all(|class| selection.complete(class) && selection.on(class).is_empty()),
+        }
+    }
+
+    /// Whether `StatePropertiesPredicate$Builder.properties()`, its `build()` and the record they
+    /// make run as in 26.3 (javap). No selected Mixin may name either class: one that only adds a
+    /// method could still write the builder's private `matchers`, which nothing here would see.
+    /// `Absent`: true; `Pending`: false.
+    pub fn state_predicates_exact(&self) -> bool {
+        match &*self.game_mixins {
+            GameMixins::Absent => true,
+            GameMixins::Pending => false,
+            GameMixins::Selected(selection) => [
+                "net/minecraft/advancements/predicates/StatePropertiesPredicate",
+                "net/minecraft/advancements/predicates/StatePropertiesPredicate$Builder",
+            ]
+            .into_iter()
+            .all(|class| selection.complete(class) && selection.on(class).is_empty()),
+        }
+    }
+
     /// [`Self::game_method_unselected`] that also reads a Mixin opaque only for extending another
     /// Mixin ([`SelectedMixin::super_mixin`]): its own members, and those of every selected
     /// super-Mixin up the chain, must leave the method alone. `known` names a Mixin the caller has
@@ -3185,6 +3348,13 @@ impl StdHost {
                     member.role == Role::Initializer && member.effects.may_write(name, descriptor)
                 })
                 .then(|| "an initializer may store it".to_owned())
+        })
+    }
+
+    /// Whether no Mixin at all targets `owner`, whatever it does there, and the selection is whole.
+    pub(crate) fn game_class_untargeted(&self, owner: &str) -> bool {
+        self.game_member_untouched(owner, "<any member>", &|_| {
+            Some("it targets the class".into())
         })
     }
 
@@ -4586,6 +4756,114 @@ mod tests {
         assert!(!decided("OwnField", true, false));
     }
 
+    /// A submitted task waits for the first `runTick` under Mixins that only add code around the
+    /// queue, and under none that may change the queue, its thread or its one drain.
+    #[test]
+    fn the_client_task_queue_follows_what_its_mixins_name() {
+        const REDIRECT: (&str, &str) = (
+            "org/spongepowered/asm/mixin/injection/Redirect.java",
+            "package org.spongepowered.asm.mixin.injection; \
+             import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) \
+             public @interface Redirect { String[] method() default {}; At at(); }",
+        );
+        let on = |target: &str, name: &str, body: &str| {
+            let source = format!(
+                "package demo;\n\
+                 import org.spongepowered.asm.mixin.*;\n\
+                 import org.spongepowered.asm.mixin.injection.*;\n\
+                 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                 @Mixin(targets = \"{}\")\n\
+                 public abstract class {name} {{ {body} }}\n",
+                target.replace('/', ".")
+            );
+            (target.to_owned(), (format!("demo/{name}.java"), source))
+        };
+        let inject = |target: &str, name: &str, method: &str| {
+            on(
+                target,
+                name,
+                &format!(
+                    "@Inject(method = \"{method}\", at = @At(\"HEAD\")) \
+                     private void hook(CallbackInfo ci) {{}}"
+                ),
+            )
+        };
+        let redirect = |name: &str, target: &str| {
+            on(
+                MINECRAFT_CLASS,
+                name,
+                &format!(
+                    "@Redirect(method = \"runTick\", at = @At(value = \"INVOKE\", \
+                     target = \"{target}\")) private void swap(Object o) {{}}"
+                ),
+            )
+        };
+        let [reentrant, queue] = CLIENT_TASK_LOOPS;
+        let kept = [
+            inject(MINECRAFT_CLASS, "TaskTick", "runTick"),
+            inject(queue, "TaskCrash", "delayCrash"),
+            redirect("TaskOther", "La/B;c()V"),
+            on(
+                MINECRAFT_CLASS,
+                "TaskThreadRead",
+                "@Shadow private Thread gameThread; Thread shown() { return gameThread; }",
+            ),
+        ];
+        let changed = [
+            inject(MINECRAFT_CLASS, "TaskSubmit", "submit"),
+            inject(queue, "TaskSchedule", "schedule"),
+            inject(reentrant, "TaskRun", "doRunTask"),
+            on(
+                queue,
+                "TaskReplaced",
+                "protected boolean scheduleExecutables() { return false; }",
+            ),
+            redirect(
+                "TaskDrain",
+                "Lnet/minecraft/client/Minecraft;runAllTasks()V",
+            ),
+            on(
+                MINECRAFT_CLASS,
+                "TaskThread",
+                "@Shadow private Thread gameThread; \
+                 void early() { gameThread = Thread.currentThread(); }",
+            ),
+        ];
+        let mut extra = vec![(REDIRECT.0.to_owned(), REDIRECT.1.to_owned())];
+        extra.extend(kept.iter().chain(&changed).map(|(_, file)| file.clone()));
+        let Some(classes) = classes(&extra) else {
+            return;
+        };
+        let queues = |target: &str, path: &str| {
+            let mixin = path.strip_suffix(".java").unwrap().to_owned();
+            let selected = [(mixin.clone(), [target.to_owned()].into())].into();
+            let mut host = StdHost::new();
+            host.set_launch_mixin_decisions(
+                crate::LaunchMixinDecisions::parse(&[format!("{mixin}\t0\t{target}")]).unwrap(),
+            );
+            host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::build(
+                &selected,
+                Vec::new(),
+                &|class| classes.get(class),
+            ))));
+            assert!(!host.client_submit_exact(), "{path} before the entrypoints");
+            host.begin_client_entrypoints();
+            host.client_submit_exact()
+        };
+        for (target, (path, _)) in &kept {
+            assert!(queues(target, path), "{path}");
+        }
+        for (target, (path, _)) in &changed {
+            assert!(!queues(target, path), "{path}");
+        }
+        let mut host = StdHost::new();
+        host.begin_client_entrypoints();
+        assert!(host.client_submit_exact());
+        // A selection not read yet may do anything.
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.client_submit_exact());
+    }
+
     /// `Minecraft.gameDirectory` stands under the shapes the pinned 198 pack selects and under
     /// nothing that may change the field, `main`'s argument or the records between them.
     #[test]
@@ -4904,6 +5182,11 @@ mod tests {
                 "net/minecraft/world/level/levelgen/densityfunction/DensityFunction",
                 "CODEC",
             ),
+            (
+                "net/minecraft/world/level/levelgen/synth/NormalNoise",
+                "CODEC",
+            ),
+            ("net/minecraft/world/level/levelgen/VerticalAnchor", "CODEC"),
         ] {
             assert!(host(&classes, &[]).game_static_exact(owner, field, DESC));
             let changed = host(&classes, &[("demo/TagArg", owner)]);
@@ -5011,12 +5294,12 @@ mod tests {
         }
     }
 
-    const BIOME_LIST: (&str, &str) = ("LIST_CODEC", "Lcom/mojang/serialization/Codec;");
+    const BIOME_CODEC_DESC: &str = "Lcom/mojang/serialization/Codec;";
 
     /// The other Biome Mixins of the 198 pack overwrite the temperature and colour methods, hook
-    /// its constructor or read its instance fields. None reaches the codec `<clinit>` stores.
+    /// its constructor or read its instance fields. None reaches the codecs `<clinit>` stores.
     #[test]
-    fn biome_list_codec_survives_only_mixins_off_its_dataflow() {
+    fn biome_codecs_survive_only_mixins_off_their_dataflow() {
         const DOTTED: &str = "net.minecraft.world.level.biome.Biome";
         let biome = |name: &str, body: &str| {
             mixin(name, DOTTED, &format!("public class {name} {{ {body} }}"))
@@ -5041,6 +5324,15 @@ mod tests {
                  private static Object fields(Object old) { return null; }",
             ),
             biome(
+                "BiomeHolder",
+                "@ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/core/registries/codec/RegistryCodecs;holder(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;\"))\n\
+                 private static Object element(Object old) { return null; }",
+            ),
+            biome(
+                "BiomeSingleMutable",
+                "@Shadow @Mutable @Final public static com.mojang.serialization.Codec CODEC;",
+            ),
+            biome(
                 "BiomeSet",
                 "@ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/core/registries/codec/RegistryCodecs;holderSet(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;\"))\n\
                  private static Object element(Object old) { return null; }",
@@ -5056,22 +5348,27 @@ mod tests {
         ]) else {
             return;
         };
-        let (field, desc) = BIOME_LIST;
-        for (name, exact) in [
-            ("demo/BiomeTemperature", true),
-            ("demo/BiomeInit", true),
-            ("demo/BiomeCreate", false),
-            ("demo/BiomeSet", false),
-            ("demo/BiomeLambda", false),
-            ("demo/BiomeMutable", false),
+        for (name, codec, list) in [
+            ("demo/BiomeTemperature", true, true),
+            ("demo/BiomeInit", true, true),
+            ("demo/BiomeCreate", false, false),
+            ("demo/BiomeHolder", false, true),
+            ("demo/BiomeSet", true, false),
+            ("demo/BiomeLambda", false, false),
+            ("demo/BiomeMutable", true, false),
+            ("demo/BiomeSingleMutable", false, true),
         ] {
             let host = host(&classes, &[(name, BIOME_CLASS)]);
-            assert_eq!(host.game_biome_list_codec_kept(), exact, "{name}");
-            assert_eq!(
-                host.game_static_exact(BIOME_CLASS, field, desc),
-                exact,
-                "{name}"
-            );
+            for (field, exact) in [("CODEC", codec), ("LIST_CODEC", list)] {
+                assert_eq!(host.game_biome_codec_kept(field), exact, "{name} {field}");
+                assert_eq!(
+                    host.game_static_exact(BIOME_CLASS, field, BIOME_CODEC_DESC),
+                    exact,
+                    "{name} {field}"
+                );
+            }
+            // The gate speaks of two fields only.
+            assert!(!host.game_biome_codec_kept("DIRECT_CODEC"), "{name}");
         }
         // Every selected Mixin has to pass, not one of them.
         let both = host(
@@ -5081,15 +5378,76 @@ mod tests {
                 ("demo/BiomeCreate", BIOME_CLASS),
             ],
         );
-        assert!(!both.game_biome_list_codec_kept());
+        assert!(!both.game_biome_codec_kept("CODEC"));
+        assert!(!both.game_biome_codec_kept("LIST_CODEC"));
         // No launch decision yet.
         let mut pending = StdHost::new();
         pending.install_game_mixins(GameMixins::Pending);
-        assert!(!pending.game_biome_list_codec_kept());
+        assert!(!pending.game_biome_codec_kept("CODEC"));
+        assert!(!pending.game_biome_codec_kept("LIST_CODEC"));
+    }
+
+    /// Fabric API's, Lithostitched's and Tectonic's accessors make instance fields of
+    /// `DimensionType` mutable. None reaches the codec `<clinit>` stores. A handler on the holder
+    /// call, on the record or on its fields does.
+    #[test]
+    fn dimension_codec_survives_only_mixins_off_its_dataflow() {
+        const TYPE: &str = "net/minecraft/world/level/dimension/DimensionType";
+        let dimension = |name: &str, body: &str| {
+            mixin(
+                name,
+                "net.minecraft.world.level.dimension.DimensionType",
+                body,
+            )
+        };
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            dimension(
+                "DimensionHeight",
+                "public interface DimensionHeight { @Mutable @Accessor(\"height\") void demo$set(int height); }",
+            ),
+            dimension(
+                "DimensionSetter",
+                "public interface DimensionSetter { @Mutable @Accessor(\"CODEC\") static void demo$set(com.mojang.serialization.Codec codec) { throw new AssertionError(); } }",
+            ),
+            dimension(
+                "DimensionHolder",
+                "public class DimensionHolder { @ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/core/registries/codec/RegistryCodecs;holder(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;\"))\n\
+                 private static Object element(Object old) { return null; } }",
+            ),
+            dimension(
+                "DimensionDirect",
+                "public class DimensionDirect { @ModifyArg(method = \"createDirectCodec\", at = @At(value = \"INVOKE\", target = \"Lcom/mojang/serialization/codecs/RecordCodecBuilder;create(Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;\"))\n\
+                 private static Object fields(Object old) { return null; } }",
+            ),
+            dimension(
+                "DimensionLambda",
+                "public class DimensionLambda { @Overwrite private static Object lambda$createDirectCodec$0(Object attributes, Object instance) { return null; } }",
+            ),
+        ]) else {
+            return;
+        };
+        for (name, exact) in [
+            ("demo/DimensionHeight", true),
+            ("demo/DimensionSetter", false),
+            ("demo/DimensionHolder", false),
+            ("demo/DimensionDirect", false),
+            ("demo/DimensionLambda", false),
+        ] {
+            let host = host(&classes, &[(name, TYPE)]);
+            assert_eq!(
+                host.game_static_exact(TYPE, "CODEC", BIOME_CODEC_DESC),
+                exact,
+                "{name}"
+            );
+        }
     }
 
     /// Lithostitched's Mixin sits on the dataflow and passes by its bytes alone, never by its
-    /// name, and only for [`StdHost::game_biome_list_codec_kept`].
+    /// name, and only for [`StdHost::game_biome_codec_kept`].
     #[test]
     fn the_biome_codec_wrapper_is_known_by_its_bytes_only() {
         let Some(classes) = classes(&[
@@ -5114,7 +5472,6 @@ mod tests {
         ]) else {
             return;
         };
-        let (field, desc) = BIOME_LIST;
         let selected: BTreeMap<String, BTreeSet<String>> = [(
             LAZY_BIOME_CODEC_MIXIN.to_owned(),
             [BIOME_CLASS.to_owned()].into(),
@@ -5127,8 +5484,12 @@ mod tests {
             let [built, cached] = [selection, cached].map(|selection| {
                 let mut host = StdHost::new();
                 host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
-                assert!(!host.game_static_exact(BIOME_CLASS, field, desc));
-                host.game_biome_list_codec_kept()
+                let [codec, list] = ["CODEC", "LIST_CODEC"].map(|field| {
+                    assert!(!host.game_static_exact(BIOME_CLASS, field, BIOME_CODEC_DESC));
+                    host.game_biome_codec_kept(field)
+                });
+                assert_eq!(codec, list);
+                list
             });
             assert_eq!(built, cached);
             built
@@ -5159,7 +5520,8 @@ mod tests {
             selection.mark_incomplete(&[target.to_owned()].into());
             let mut host = StdHost::new();
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
-            assert!(!host.game_biome_list_codec_kept(), "{target}");
+            assert!(!host.game_biome_codec_kept("CODEC"), "{target}");
+            assert!(!host.game_biome_codec_kept("LIST_CODEC"), "{target}");
         }
     }
 
@@ -5177,13 +5539,18 @@ mod tests {
                 (name.to_owned(), ClassFile::parse(&bytes).unwrap())
             })
             .collect();
-        let (field, desc) = BIOME_LIST;
         let wrapped = host(&classes, &[(LAZY_BIOME_CODEC_MIXIN, BIOME_CLASS)]);
-        assert!(wrapped.game_biome_list_codec_kept());
-        assert!(!wrapped.game_static_exact(BIOME_CLASS, field, desc));
+        for field in ["CODEC", "LIST_CODEC"] {
+            assert!(wrapped.game_biome_codec_kept(field), "{field}");
+            assert!(
+                !wrapped.game_static_exact(BIOME_CLASS, field, BIOME_CODEC_DESC),
+                "{field}"
+            );
+        }
         classes.remove(BIOME_CODEC_EXTENDER);
         let unread = host(&classes, &[(LAZY_BIOME_CODEC_MIXIN, BIOME_CLASS)]);
-        assert!(!unread.game_biome_list_codec_kept());
+        assert!(!unread.game_biome_codec_kept("CODEC"));
+        assert!(!unread.game_biome_codec_kept("LIST_CODEC"));
     }
 
     #[test]
@@ -6295,6 +6662,130 @@ mod tests {
         pending.install_game_mixins(GameMixins::Pending);
         assert!(!pending.weighted_list_codec_exact());
         assert!(!pending.weighted_nonempty_codec_exact());
+    }
+
+    #[test]
+    fn stream_dfu_capture_depends_on_factory_constructor_and_ops() {
+        assert!(StdHost::new().stream_dfu_factories_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.stream_dfu_factories_exact());
+        let targets = [
+            ("Factory", "net/minecraft/network/codec/ByteBufCodecs"),
+            ("Tag", "net/minecraft/network/codec/ByteBufCodecs$18"),
+            ("Codec", "net/minecraft/network/codec/ByteBufCodecs$19"),
+            ("Registry", "net/minecraft/network/codec/ByteBufCodecs$20"),
+            ("Ops", "net/minecraft/nbt/NbtOps"),
+            ("Unrelated", "net/minecraft/network/codec/ByteBufCodecs$37"),
+        ];
+        let edits = targets.map(|(name, target)| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!("public class {name} {{ @Unique private int extra; }}"),
+            )
+        });
+        let Some(classes) = classes(&edits) else {
+            return;
+        };
+        for (name, target) in targets {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(
+                host.stream_dfu_factories_exact(),
+                name == "Unrelated",
+                "{name}"
+            );
+        }
+    }
+
+    /// Any Mixin on the record or its builder ends the exact answers, whatever it does there.
+    /// One on another class does not.
+    #[test]
+    fn state_predicates_stay_exact_only_without_mixins_on_them() {
+        const PREDICATE: &str = "net/minecraft/advancements/predicates/StatePropertiesPredicate";
+        const BUILDER: &str =
+            "net/minecraft/advancements/predicates/StatePropertiesPredicate$Builder";
+        const BLOCK: &str = "net/minecraft/advancements/predicates/BlockPredicate";
+        let plain = |name: &str, target: &str, body: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!("public class {name} {{ {body} }}"),
+            )
+        };
+        let hook = "@Inject(method = \"build\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) { demo.Absent.call(); }";
+        let added = "@Unique private void demo$added() {}";
+        let Some(classes) = classes(&[
+            plain("Build", BUILDER, hook),
+            plain("BuilderAdded", BUILDER, added),
+            plain("RecordAdded", PREDICATE, added),
+            plain("Other", BLOCK, added),
+        ]) else {
+            return;
+        };
+        for (name, target, exact) in [
+            ("Build", BUILDER, false),
+            ("BuilderAdded", BUILDER, false),
+            ("RecordAdded", PREDICATE, false),
+            ("Other", BLOCK, true),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.state_predicates_exact(), exact, "{name}");
+        }
+        assert!(StdHost::new().state_predicates_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.state_predicates_exact());
+    }
+
+    /// `Climate.ParameterList.codec` answers only while no handler sits in what it runs. The
+    /// pack's Mixins on the list sit on its constructor, fields and lookups.
+    #[test]
+    fn climate_list_codec_follows_the_mixins_in_its_factory() {
+        const LIST: &str = "net/minecraft/world/level/biome/Climate$ParameterList";
+        const POINT: &str = "net/minecraft/world/level/biome/Climate$ParameterPoint";
+        const EXTRA: &str = "net/minecraft/util/ExtraCodecs";
+        let hook = |name: &str, target: &str, method: &str| {
+            let kind = if matches!(name, "Made" | "Found") {
+                ""
+            } else {
+                "static "
+            };
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private {kind}void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            hook("Factory", LIST, "codec"),
+            hook("Fields", LIST, "lambda$codec$0"),
+            hook("Made", LIST, "<init>(Ljava/util/List;)V"),
+            hook("Found", LIST, "findValue"),
+            hook("Checked", EXTRA, "nonEmptyList"),
+            hook("Vector", EXTRA, "lambda$static$0"),
+            hook("Point", POINT, "<clinit>"),
+        ]) else {
+            return;
+        };
+        for (name, target, exact) in [
+            ("Factory", LIST, false),
+            ("Fields", LIST, false),
+            ("Made", LIST, true),
+            ("Found", LIST, true),
+            ("Checked", EXTRA, false),
+            ("Vector", EXTRA, true),
+            ("Point", POINT, false),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.climate_list_codec_exact(), exact, "{name}");
+        }
+        assert!(StdHost::new().climate_list_codec_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.climate_list_codec_exact());
     }
 
     /// Block `Properties` factories (`of`, `ofLegacyCopy`, `ofFullCopy`) run `<init>`, and

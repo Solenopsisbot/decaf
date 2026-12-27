@@ -650,8 +650,7 @@ pub(crate) fn run<'vm>(
             }
             if fabric.is_some() && matches!(kind.as_str(), "main" | "client") {
                 // Fabric runs both inside `Minecraft.<init>`; `embed.rs` says the same.
-                bridge::try_with(|s| s.backend.host().begin_client_entrypoints())
-                    .map_err(|e| format!("{e:?}"))?;
+                bridge::try_with(|s| s.begin_client_entrypoints()).map_err(|e| format!("{e:?}"))?;
             }
             let cls = env.new_string(&entry.class).map_err(|e| e.to_string())?;
             let outcome = fabric::invoke(
@@ -691,6 +690,7 @@ pub(crate) fn run<'vm>(
             .extend(bridge::try_with(|s| s.freeze_entity_types()).map_err(|e| format!("{e:?}"))?);
         bridge::try_with(|s| s.backend.host().finish_client_entrypoints())
             .map_err(|e| format!("{e:?}"))?;
+        let undrained = super::count_undrained_client_tasks()?;
         // As `embed::start_prepared`.
         bridge::mining_speed::measure(env)?;
         let t_ep_end = Instant::now();
@@ -739,6 +739,7 @@ pub(crate) fn run<'vm>(
         let add_results = |report: &mut serde_json::Value| {
             report["after_failed_prelaunch"] = after_failed_prelaunch.into();
             report["entrypoint_results"] = results.into();
+            super::report_undrained_client_tasks(report, undrained);
         };
         // The block each registered `BlockItem` places, as the interpreter settles it. It reads
         // the items' classes: a jar that changed on disk refuses the report (`State::read_jar`).

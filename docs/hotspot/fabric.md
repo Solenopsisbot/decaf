@@ -1164,6 +1164,23 @@ time and attribute calls (the counts must be equal, with three `getLastModifiedT
 because a counted `FileTime` cannot be a placeholder: it is a refusal, and the report keeps the entrypoint's first one. `a_second_launch_in_the_jvm_reads_its_own_jar` plays two launches' resets in one JVM
 around a jar replaced in between, and expects the new bytes and the old file system closed.
 
+### Pack folders
+
+Some mods make a pack of a folder in their own jar with `ModNioPackResources.create`. CristelLib does so in its
+bootstrap hook. `PackFiles.java` lets Fabric Resource Loader 3.1.2's own class do this in the mod loader, over the roots
+above. It runs only when the class, its visitor, `ModPackResourcesUtil` and the shims it links against have their pinned
+bytes. Otherwise the call is counted as before.
+
+- Namespaces, files, listings, overlays, the pack id and the thrown exceptions are the mod jar's and Fabric's own.
+- `PackType.getDirectory`, `IoSupplier.create(Path)`, `FileUtil.validatePath` and `ModPackResourcesUtil.containsDefault`
+  are folded from their pinned bodies. `Files.walkFileTree` runs only for the pinned visitor, which ignores the file times.
+- A Mixin or class tweaker that may change the pack classes or a folded type refuses the class, and counts. One on
+  `FileUtil` refuses only `getRootResource`.
+- **Nothing delivers the pack.** The game's pack repository never sees it, so `create` still counts once for each pack it
+  answers. A `null` answer has nothing to deliver and does not count.
+- `location()` counts and refuses: the `PackLocationInfo` is not built. `getMetadataSection` and the default icon and
+  metadata still reach counted Fabric or game calls.
+
 ### Flammable blocks (wave-1220 P2)
 
 Read from the bytecode of `fabric-content-registries-v0` 15.0.9+74ed1ea55d in Fabric API 0.168.0+26.3:

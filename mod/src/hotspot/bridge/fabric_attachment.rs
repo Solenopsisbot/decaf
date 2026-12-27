@@ -396,8 +396,7 @@ impl AttachmentCall {
                 }
             }
             // Both stay Java objects: neither is handed to the host model, so a counted
-            // stream codec (`ByteBufCodecs.fromCodecWithRegistries` is one) is only kept,
-            // never used. Sending is counted where it would happen.
+            // stream codec is only kept, never used. Sending is counted where it would happen.
             if !state.is_instance_of(env, &arg, STREAM_CODEC)?
                 || !state.is_instance_of(env, &second, SYNC_PREDICATE)?
             {

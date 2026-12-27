@@ -10,15 +10,19 @@
 //! The test uses a real JVM and a stand-in shim with the generated stubs' shape, as
 //! `list_tag_tests` does. The first probe never reaches the host. The others check that a tag
 //! the host may have changed is not answered from its old contents: a member with no Java body
-//! here (`putInt`), or the tag as another call's argument (`merge`), counts, and so does every
+//! here (`putLong`), or the tag as another call's argument (`merge`), counts, and so does every
 //! later read of the tag and of the compounds in it.
+//!
+//! `putInt` and `CustomData.of` (`own_tag_ints.rs`) follow: the data holds the tag's numbers and
+//! keeps them, and every use that is not answered counts.
 //!
 //! One HotSpot VM per process, so the test runs itself in a child process.
 
 use super::list_tag_tests::{java_sources, write_java};
+use super::own_tag_ints::CUSTOM_DATA;
 use super::{COMPOUND_TAG, COMPOUND_TAG_OPS, Facts, State, install, with};
 use crate::facts::Shim;
-use horizon_native_java::StdHost;
+use horizon_native_java::{Nbt, NbtCompound, StdHost};
 use jni::objects::JString;
 use std::path::Path;
 use std::process::Command;
@@ -48,7 +52,24 @@ const ROUTES: &[(&str, &str)] = &[
         "merge",
         "(Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/nbt/CompoundTag;",
     ),
+    ("putLong", "(Ljava/lang/String;J)V"),
 ];
+
+/// The routes of `CustomData` after those: whether each is static, its name and descriptor.
+const DATA_ROUTES: &[(bool, &str, &str)] = &[
+    (
+        true,
+        "of",
+        "(Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/world/item/component/CustomData;",
+    ),
+    (false, "isEmpty", "()Z"),
+    (false, "toString", "()Ljava/lang/String;"),
+    (false, "equals", "(Ljava/lang/Object;)Z"),
+    (false, "hashCode", "()I"),
+];
+
+/// A static member that answers a number and that no model has.
+const NUMBER: (&str, &str, &str) = ("demo/Numbers", "next", "()I");
 
 const TAG: &str = r#"package net.minecraft.nbt;
 
@@ -80,13 +101,44 @@ public final class CompoundTag implements Tag {
     public String getStringOr(String k, String s) { return (String) Bridge.call(11, this, new Object[] { k, s }); }
     public void putInt(String k, int i) { Bridge.call(12, this, new Object[] { k, i }); }
     public CompoundTag merge(CompoundTag t) { return (CompoundTag) Bridge.call(13, this, new Object[] { t }); }
+    public void putLong(String k, long l) { Bridge.call(14, this, new Object[] { k, l }); }
 } // CompoundTag
+"#;
+
+/// The generated shim's shape: final, no interface, `Object`'s methods routed.
+const DATA: &str = r#"package net.minecraft.world.item.component;
+
+import decaf.rt.Bridge;
+import net.minecraft.nbt.CompoundTag;
+
+public final class CustomData {
+    private final CompoundTag tag = null;
+
+    private CustomData() {}
+    public static CustomData of(CompoundTag t) { return (CustomData) Bridge.call(15, null, new Object[] { t }); }
+    public boolean isEmpty() { return Bridge.unZ(Bridge.call(16, this, new Object[0])); }
+    public String toString() { return (String) Bridge.call(17, this, new Object[0]); }
+    public boolean equals(Object o) { return Bridge.unZ(Bridge.call(18, this, new Object[] { o })); }
+    public int hashCode() { return Bridge.unI(Bridge.call(19, this, new Object[0])); }
+} // CustomData
+"#;
+
+const NUMBERS: &str = r#"package demo;
+
+import decaf.rt.Bridge;
+
+public final class Numbers {
+    public static int next() { return Bridge.unI(Bridge.call(20, null, new Object[0])); }
+} // Numbers
 "#;
 
 const PROBE: &str = r#"package demo;
 
 import java.lang.reflect.Field;
+import java.util.HashMap;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.world.item.component.CustomData;
 
 public final class Probe {
     /** CarryOnData's constructor, getters and clone(), as its bytecode calls the tag. */
@@ -149,7 +201,7 @@ public final class Probe {
         outer = new CompoundTag();
         outer.put("in", changed);
         try {
-            changed.putInt("selected", 3);
+            changed.putLong("selected", 3L);
         } catch (Throwable e) {
             // Whatever the route answers.
         }
@@ -188,6 +240,92 @@ public final class Probe {
         }
         return known(argument) + "|" + known(nested);
     }
+
+    public static CustomData data;
+    static CompoundTag held;
+
+    /** Naturalist's ducklingBucketData(), then more use of the same tag. Nothing counts. */
+    public static String ints() {
+        CompoundTag t = new CompoundTag();
+        t.putInt("Age", 1);
+        t.putInt("Age", -24000);
+        t.putInt("Max", Integer.MAX_VALUE);
+        data = CustomData.of(t);
+        boolean fresh = CustomData.of(t) != data;
+        t.putInt("Age", 5);
+        t.putInt("late", 6);
+        return known(t) + "|" + t.size() + "|" + t.contains("Age") + "|" + t.isEmpty() + "|"
+                + t.getIntOr("none", 7) + "|" + fresh + "|" + data.isEmpty();
+    }
+
+    interface Use { void on(CompoundTag t) throws Throwable; }
+
+    /** Runs {@code use} on a tag of one int. What the route answers is not looked at. */
+    static String routed(Use use) {
+        held = new CompoundTag();
+        held.putInt("Age", 1);
+        String before = known(held);
+        try {
+            use.on(held);
+        } catch (Throwable e) {
+            // Counted, or refused.
+        }
+        return before + "|" + known(held);
+    }
+
+    public static String get() { return routed(t -> t.get("Age")); }
+    public static String remove() { return routed(t -> t.remove("Age")); }
+    public static String over() { return routed(t -> t.put("Age", new CompoundTag())); }
+    public static String copy_int() { return routed(t -> t.copy()); }
+    public static String unknown() { return routed(t -> { t.putLong("l", 1L); CustomData.of(t); }); }
+    public static String mixed() {
+        return routed(t -> { t.put("in", new CompoundTag()); CustomData.of(t); });
+    }
+    public static String surrogate() {
+        return routed(t -> { t.putInt("\uD800", 1); CustomData.of(t); });
+    }
+    public static String empty() { return routed(t -> CustomData.of(new CompoundTag())); }
+
+    /** The mod keeps this map, so no number may go in it. */
+    public static String shared() throws Exception {
+        HashMap<String, Tag> map = new HashMap<>();
+        var constructor = CompoundTag.class.getDeclaredConstructor(java.util.Map.class);
+        constructor.setAccessible(true);
+        CompoundTag t = constructor.newInstance(map);
+        String before = known(t);
+        try {
+            t.putInt("Age", 1);
+        } catch (Throwable e) {
+            // Counted.
+        }
+        return before + "|" + known(t) + "|" + map.size();
+    }
+
+    /** After counted numbers, which may be behind the one the mod puts. */
+    public static String number() {
+        CompoundTag before = new CompoundTag();
+        before.putInt("Age", 1);
+        String kept = known(before);
+        int made = 0;
+        try {
+            // A getter that finds the entry is the host's.
+            made = before.getIntOr("Age", 0);
+        } catch (Throwable e) {
+            // Counted, or refused.
+        }
+        try {
+            made += Numbers.next();
+        } catch (Throwable e) {
+            // Counted either way.
+        }
+        CompoundTag after = new CompoundTag();
+        try {
+            after.putInt("Age", made + 1);
+        } catch (Throwable e) {
+            // Counted.
+        }
+        return kept + "|" + known(before) + "|" + known(after);
+    }
 } // Probe
 "#;
 
@@ -221,6 +359,7 @@ fn numbers_match_the_runtime() {
             "getStringOr",
             "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
         ),
+        ("PUT_INT", "putInt", "(Ljava/lang/String;I)V"),
     ] {
         let (_, _, op) = COMPOUND_TAG_OPS
             .iter()
@@ -229,7 +368,7 @@ fn numbers_match_the_runtime() {
         let line = format!("static final int {constant} = {op};");
         assert!(source.contains(&line), "{line}");
     }
-    assert_eq!(COMPOUND_TAG_OPS.len(), 13);
+    assert_eq!(COMPOUND_TAG_OPS.len(), 14);
 }
 
 #[test]
@@ -263,6 +402,12 @@ fn a_mods_own_compound_tag_runs_on_its_own_map() {
         "net/minecraft/nbt/CompoundTag.java",
         COMPOUND,
     ));
+    sources.push(write_java(
+        &src,
+        "net/minecraft/world/item/component/CustomData.java",
+        DATA,
+    ));
+    sources.push(write_java(&src, "demo/Numbers.java", NUMBERS));
     sources.push(write_java(&src, "demo/Probe.java", PROBE));
     let javac = Command::new("javac")
         .args(["--release", "25", "-d"])
@@ -292,6 +437,13 @@ fn a_mods_own_compound_tag_runs_on_its_own_map() {
         for (name, descriptor) in ROUTES {
             facts.push_member(false, false, COMPOUND_TAG, name, descriptor);
         }
+        facts.insert_class(CUSTOM_DATA, Shim::default());
+        for (is_static, name, descriptor) in DATA_ROUTES {
+            facts.push_member(false, *is_static, CUSTOM_DATA, name, descriptor);
+        }
+        let (owner, name, descriptor) = NUMBER;
+        facts.insert_class(owner, Shim::default());
+        facts.push_member(false, true, owner, name, descriptor);
         let state = State::try_new(StdHost::with_counted_history(), facts)?;
         let session = install(state);
 
@@ -334,6 +486,47 @@ fn a_mods_own_compound_tag_runs_on_its_own_map() {
             assert_eq!(probe(method), expected, "{method}");
             assert!(counted() > before, "{method} did not go to its route");
         }
+
+        let before = (counted(), with(|s| s.raised.len()));
+        assert_eq!(probe("ints"), "known|3|true|false|7|true|false");
+        let after = (counted(), with(|s| s.raised.len()));
+        assert_eq!(after, before, "an own int counted or refused");
+        // What is not answered counts, once the tag was known up to that call. `number` is last:
+        // no later `putInt` is kept.
+        for (method, expected) in [
+            ("get", "known|unknown"),
+            ("remove", "known|unknown"),
+            ("over", "known|unknown"),
+            ("copy_int", "known|unknown"),
+            ("unknown", "known|unknown"),
+            ("mixed", "known|unknown"),
+            ("surrogate", "known|unknown"),
+            ("empty", "known|known"),
+            ("shared", "known|unknown|0"),
+            ("number", "known|unknown|unknown"),
+        ] {
+            let before = counted();
+            assert_eq!(probe(method), expected, "{method}");
+            assert!(counted() > before, "{method} did not go to its route");
+        }
+
+        // The data kept what the tag held when `of` ran.
+        let data = env
+            .get_static_field("demo/Probe", "data", format!("L{CUSTOM_DATA};"))
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        with(|s| {
+            let value = s
+                .decode_value(env, &data, &format!("L{CUSTOM_DATA};"))
+                .unwrap();
+            assert_eq!(
+                s.backend.host().custom_data_contents(&value),
+                Some(&NbtCompound::from([
+                    ("Age".into(), Nbt::Int(-24000)),
+                    ("Max".into(), Nbt::Int(i32::MAX)),
+                ]))
+            );
+        });
         drop(session);
         Ok(())
     });

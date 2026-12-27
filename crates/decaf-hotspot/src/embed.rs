@@ -607,8 +607,7 @@ pub fn start_prepared(
             }
             if matches!(kind.as_str(), "main" | "client") {
                 // Inside `Minecraft.<init>`, as in `loader::run`.
-                bridge::try_with(|s| s.backend.host().begin_client_entrypoints())
-                    .map_err(|e| format!("{e:?}"))?;
+                bridge::try_with(|s| s.begin_client_entrypoints()).map_err(|e| format!("{e:?}"))?;
             }
             let before = marks();
             let class = env.new_string(&entry.class).map_err(|e| e.to_string())?;
@@ -996,6 +995,53 @@ pub fn run_listeners<'a>(
         })
         .unwrap_or_else(|error| Err(format!("{error}: {}", crate::java_error(env))))
     })
+}
+
+/// The host's drain of submitted client tasks, ended however the drain ends.
+struct ClientDrain;
+
+impl Drop for ClientDrain {
+    fn drop(&mut self) {
+        let _ = bridge::try_with(|state| state.backend.host().end_client_task_drain());
+    }
+}
+
+/// Run the tasks the entrypoints handed to `Minecraft.submit`, oldest first, until none waits:
+/// `Minecraft.runAllTasks`, called on the first client tick. One outcome per task. An exception
+/// completes the task's own future, where vanilla leaves it unseen, and is its failure here too.
+pub fn run_client_tasks(env: &mut JNIEnv<'_>) -> Vec<ListenerOutcome> {
+    if let Err(fail) = bridge::try_with(|state| state.backend.host().begin_client_task_drain()) {
+        return vec![Err(format!("bridge session: {fail:?}"))];
+    }
+    let _drain = ClientDrain;
+    let mut outcomes = Vec::new();
+    loop {
+        let pin = match bridge::try_with(|state| state.take_client_task()) {
+            Ok(Some(pin)) => pin,
+            Ok(None) => return outcomes,
+            Err(fail) => {
+                outcomes.push(Err(format!("bridge session: {fail:?}")));
+                return outcomes;
+            }
+        };
+        let Some(pin) = pin else {
+            outcomes.push(Err(count("Minecraft.submit task has no runner".into())));
+            continue;
+        };
+        let run = env
+            .call_static_method(
+                "decaf/rt/neoforge/Lifecycle",
+                "runWork",
+                "(Ljava/lang/Runnable;Ljava/util/concurrent/CompletableFuture;)V",
+                &[pin.runner.as_obj().into(), pin.future.as_obj().into()],
+            )
+            .map(|_| horizon_native_java::events::ListenerRun {
+                ran: true,
+                stop: false,
+            })
+            .map_err(|_| crate::java_error(env));
+        outcomes.push(run);
+    }
 }
 
 /// Only an explicit owner job changes the world lifetime. An empty firing is still a firing.

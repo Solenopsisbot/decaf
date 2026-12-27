@@ -736,8 +736,20 @@ pub(crate) fn awt_constant(name: &str) -> Option<Value> {
         .map(|(_, argb)| marker(format!("{AWT_COLOR}{argb:08x}")))
 }
 
-/// `Runnable`s one firing may queue with `Minecraft.execute`.
+/// `Runnable`s one firing may queue with `Minecraft.execute`, and tasks the entrypoints may
+/// leave waiting with `Minecraft.submit`.
 const MAX_TASKS: usize = 64;
+/// `BlockableEventLoop.submit(Runnable)`. The `Supplier` overload has the same name.
+const SUBMIT_RUNNABLE: &str = "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;";
+
+/// A `Runnable` handed to `Minecraft.submit`, waiting for the first client tick.
+#[derive(Clone, Debug)]
+struct ClientTask {
+    /// The key of the `DeferredWork` handle its `CompletableFuture` stands for. NeoForge's
+    /// queued work draws from the same counter, so no two futures share one.
+    serial: usize,
+    work: Value,
+}
 /// A vanilla mapping read through `options.keyJump`...: `client/vanilla-key/key.jump`.
 const VANILLA_KEY: &str = "client/vanilla-key/";
 use crate::runtime::client_values::CATEGORY;
@@ -1244,6 +1256,14 @@ pub(crate) struct ClientState {
     pub(crate) frame: Option<Arc<ClientSnapshot>>,
     /// Where the launch is in the client's life, when it says so.
     pub(crate) phase: ClientPhase,
+    /// The embedder said it keeps submitted tasks ([`StdHost::accept_client_tasks`]).
+    accepts_tasks: bool,
+    /// The submitted tasks are being run ([`StdHost::begin_client_task_drain`]).
+    draining: bool,
+    /// Bound repeated resubmission even if the queue itself never grows.
+    nested_submissions: usize,
+    /// The tasks `Minecraft.submit` queued, oldest first.
+    submitted: std::collections::VecDeque<ClientTask>,
     /// Identity `(uuid, entity_id)` of the `LocalPlayer` in the previous client
     /// frame, used to forget stale `client/player` Mixin fields on disconnect or
     /// rejoin even when `begin_client_frame` is driven directly outside `mod/`.
@@ -1727,6 +1747,72 @@ impl StdHost {
         if self.client.phase == ClientPhase::Entrypoints {
             self.client.phase = ClientPhase::AfterEntrypoints;
         }
+    }
+
+    /// The embedder keeps every `Runnable` a `main` or `client` entrypoint hands to
+    /// `Minecraft.submit`, with a real pending future. It either runs them on a client tick or
+    /// reports that it did not. A host nobody says this to refuses `submit`, counted.
+    pub fn accept_client_tasks(&mut self) {
+        self.client.accepts_tasks = self.client_environment();
+    }
+
+    /// The submitted tasks that have not run.
+    pub fn pending_client_tasks(&self) -> usize {
+        self.client.submitted.len()
+    }
+
+    /// The `Runnable` of the waiting task `serial`: its future is made while it waits.
+    pub fn client_task(&self, serial: usize) -> Option<Value> {
+        self.client
+            .submitted
+            .iter()
+            .find(|task| task.serial == serial)
+            .map(|task| task.work.clone())
+    }
+
+    /// `Minecraft.runAllTasks` starts. A task that submits another queues it behind the others
+    /// (`ReentrantBlockableEventLoop.scheduleExecutables`), and the same drain runs it.
+    pub fn begin_client_task_drain(&mut self) {
+        self.client.draining = self.client.accepts_tasks;
+    }
+
+    /// The oldest waiting task, out of the queue (`pollTask`), by its serial.
+    pub fn take_client_task(&mut self) -> Option<usize> {
+        self.client.submitted.pop_front().map(|task| task.serial)
+    }
+
+    pub fn end_client_task_drain(&mut self) {
+        self.client.draining = false;
+    }
+
+    /// `Minecraft.submit(Runnable)`, where 26.3 is sure to queue the task instead of running it.
+    /// In the entrypoints `gameThread` is still `null` (stored at bci 558), so `isSameThread()`
+    /// is false. In a drain `runningTask()` is true. `None` leaves the call refused.
+    fn submit_client_task(&mut self, r: &MethodRef, args: &[Value]) -> Option<Value> {
+        if r.name != "submit"
+            || r.descriptor != SUBMIT_RUNNABLE
+            || !self.client.accepts_tasks
+            || !(self.client.phase == ClientPhase::Entrypoints || self.client.draining)
+            || self.client.submitted.len() >= MAX_TASKS
+            || self.client.draining && self.client.nested_submissions >= MAX_TASKS
+        {
+            return None;
+        }
+        // A null task's `NullPointerException` ends in its future, which this does not model.
+        let work = args.first().filter(|v| !matches!(v, Value::Ref(None)))?;
+        if !self.client_submit_exact() {
+            return None;
+        }
+        self.neoforge_bus.deferred_serial += 1;
+        let serial = self.neoforge_bus.deferred_serial;
+        if self.client.draining {
+            self.client.nested_submissions += 1;
+        }
+        self.client.submitted.push_back(ClientTask {
+            serial,
+            work: work.clone(),
+        });
+        Some(crate::runtime::host_events::deferred_work(serial))
     }
 
     /// A `Minecraft` field the launch's phase settles: `gameDirectory` always, the others
@@ -2677,6 +2763,9 @@ impl StdHost {
                     && self.client_field_unstored(field, ty)
                 {
                     return Some(Ok(Value::Ref(None)));
+                }
+                if let Some(future) = self.submit_client_task(r, args) {
+                    return Some(Ok(future));
                 }
                 return Some(Err(self.refuse_client_call(r)));
             }
@@ -4946,6 +5035,85 @@ mod tests {
         assert!(!server.client_instance_exact());
         assert!(server.client_static(&player).is_none());
         assert!(server.client_static(&directory).is_none());
+    }
+
+    /// `submit` in an entrypoint queues, and the queue drains in order with what its own tasks
+    /// add. Every other call and every other moment refuses, counted.
+    #[test]
+    fn submitted_client_tasks_wait_for_the_drain() {
+        let submit = method(MINECRAFT_CLASS, "submit", SUBMIT_RUNNABLE);
+        let supplier = method(
+            MINECRAFT_CLASS,
+            "submit",
+            "(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;",
+        );
+        let execute = method(MINECRAFT_CLASS, "execute", "(Ljava/lang/Runnable;)V");
+        // Any value but `null` stands for the `Runnable`: the queue only holds it.
+        let task = Value::Int;
+        let call = |host: &mut StdHost, r: &MethodRef, work: Value| {
+            host.client_call(r, &marker(MINECRAFT), &[work]).unwrap()
+        };
+        let refuses = |host: &mut StdHost, r: &MethodRef, work: Value| {
+            let (before, waiting) = (host.unknown_host_call_count(), host.pending_client_tasks());
+            assert!(matches!(
+                call(host, r, work),
+                Err(NativeError::UnknownHostCall(_))
+            ));
+            assert_eq!(host.unknown_host_call_count(), before + 1);
+            assert_eq!(host.pending_client_tasks(), waiting);
+        };
+
+        // An embedder that did not say it keeps tasks.
+        let mut host = StdHost::new();
+        host.begin_client_entrypoints();
+        refuses(&mut host, &submit, task(1));
+
+        host.accept_client_tasks();
+        let first = call(&mut host, &submit, task(1)).unwrap();
+        let second = call(&mut host, &submit, task(1)).unwrap();
+        // One task twice is two futures.
+        assert_ne!(first, second);
+        assert_eq!(first, crate::runtime::host_events::deferred_work(1));
+        assert_eq!(host.client_task(2), Some(task(1)));
+        assert_eq!(host.unknown_host_call_count(), 1);
+        refuses(&mut host, &submit, Value::Ref(None));
+        refuses(&mut host, &supplier, task(2));
+        refuses(&mut host, &execute, task(2));
+        while host.pending_client_tasks() < MAX_TASKS {
+            call(&mut host, &submit, task(3)).unwrap();
+        }
+        refuses(&mut host, &submit, task(4));
+
+        // Nothing ran them, and the end of the entrypoints does not either.
+        host.finish_client_entrypoints();
+        assert_eq!(host.pending_client_tasks(), MAX_TASKS);
+        assert_eq!(host.take_client_task(), Some(1));
+        refuses(&mut host, &submit, task(5));
+
+        host.begin_client_task_drain();
+        assert_eq!(host.take_client_task(), Some(2));
+        let nested = call(&mut host, &submit, task(6)).unwrap();
+        assert_eq!(nested, crate::runtime::host_events::deferred_work(MAX_TASKS + 1));
+        let mut last = None;
+        while let Some(serial) = host.take_client_task() {
+            assert!(last.is_none_or(|before| before < serial));
+            last = Some(serial);
+        }
+        assert_eq!(last, Some(MAX_TASKS + 1));
+        // A task resubmitting itself must not keep the JVM thread in the drain forever.
+        for _ in 1..MAX_TASKS {
+            call(&mut host, &submit, task(6)).unwrap();
+            assert!(host.take_client_task().is_some());
+        }
+        refuses(&mut host, &submit, task(6));
+        host.end_client_task_drain();
+        refuses(&mut host, &submit, task(7));
+
+        // A server has no client to submit to.
+        let mut server = StdHost::new().with_environment_type("SERVER");
+        server.begin_client_entrypoints();
+        server.accept_client_tasks();
+        assert!(server.submit_client_task(&submit, &[task(1)]).is_none());
     }
 
     #[test]

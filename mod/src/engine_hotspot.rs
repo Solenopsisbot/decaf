@@ -60,6 +60,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -829,7 +830,10 @@ fn loaded(
         }
     }
     row.unknown_host_calls = host.unknown_host_call_count();
-    row.verdict = runtime::verdict::verdict(ran, failures.len(), row.unknown_host_calls);
+    row.client_tasks = ClientTasks::queued(host.pending_client_tasks());
+    // A task that has not run leaves the start hollow until it has ([`client_tick`]).
+    let waiting = row.client_tasks.as_ref().map_or(0, |tasks| tasks.pending);
+    row.verdict = runtime::verdict::verdict(ran, failures.len(), row.unknown_host_calls + waiting);
     row.reason =
         (!failures.is_empty()).then(|| format!("entrypoint(s) failed: {}", failures.join("; ")));
     row.game_hooks = tally;
@@ -1444,6 +1448,131 @@ fn count_idle_levels(loaded: &mut LoadedJar, levels: Option<&[String]>) {
     }
 }
 
+/// What the pack's entrypoints handed to `Minecraft.submit`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClientTasks {
+    /// The tasks waiting when the start ended.
+    pub(crate) queued: usize,
+    /// The tasks that ran to their end and those that failed, with any a task submitted itself.
+    pub(crate) ran: usize,
+    pub(crate) failed: usize,
+    /// The tasks still waiting.
+    pub(crate) pending: usize,
+    /// The tasks a lost window held: whether they ran is not known.
+    pub(crate) lost: usize,
+    failures: Vec<String>,
+}
+
+/// Whether some pack's tasks wait for the first client tick.
+static CLIENT_TASKS: AtomicBool = AtomicBool::new(false);
+
+impl ClientTasks {
+    /// The start left `queued` tasks: the next client tick is to run them. `None` for none.
+    fn queued(queued: usize) -> Option<Self> {
+        (queued > 0).then(|| {
+            CLIENT_TASKS.store(true, Ordering::Release);
+            Self {
+                queued,
+                pending: queued,
+                ..Self::default()
+            }
+        })
+    }
+
+    pub(crate) fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "queued": self.queued,
+            "ran": self.ran,
+            "failed": self.failed,
+            "pending": self.pending,
+            "outcome_unknown": self.lost,
+            "failures": self.failures,
+        })
+    }
+}
+
+pub(crate) fn client_tasks_waiting() -> bool {
+    CLIENT_TASKS.load(Ordering::Acquire)
+}
+
+/// The first client tick is here: no later one drains again.
+pub(crate) fn client_tick_begins() {
+    CLIENT_TASKS.store(false, Ordering::Release);
+}
+
+/// Run the pack's submitted client tasks on its owner thread, in a window of their own, while
+/// the client's tick waits. The row's verdict stops counting them only once none waits.
+pub(crate) fn client_tick(loaded: &mut LoadedJar) {
+    client_tick_within(loaded, crate::JAR_BUDGET);
+}
+
+fn client_tick_within(loaded: &mut LoadedJar, budget: Duration) {
+    let live = || {
+        owner_slot()
+            .as_ref()
+            .is_some_and(|owner| owner.lost.is_none() && owner.blocked.is_none())
+    };
+    let Some(mut tasks) = loaded.row.client_tasks.take_if(|tasks| tasks.pending > 0) else {
+        return;
+    };
+    if !live() {
+        log::warn!(
+            "{LOG}: {}: HotSpot: {} Minecraft.submit task(s) not run: the pack's JVM is not \
+             serving",
+            loaded.row.id,
+            tasks.pending
+        );
+        loaded.row.client_tasks = Some(tasks);
+        return;
+    }
+    let mut firing = EventFiring::new(
+        GameEvent::ClientTickStart,
+        Arc::default(),
+        runtime::events::EventContext::default(),
+    );
+    let outcomes = window(loaded, &[], &mut firing, false, budget);
+    if live() {
+        let expected = tasks.pending;
+        tasks.pending = loaded.host.pending_client_tasks();
+        tasks.lost += expected.saturating_sub(tasks.pending + outcomes.len());
+        for outcome in outcomes {
+            match outcome {
+                Ok(run) if run.ran => tasks.ran += 1,
+                Ok(_) => tasks.lost += 1,
+                Err(why) => {
+                    log::warn!(
+                        "{LOG}: {}: HotSpot: a Minecraft.submit task failed: {why}",
+                        loaded.row.id
+                    );
+                    tasks.failed += 1;
+                    tasks.failures.push(why);
+                }
+            }
+        }
+        if loaded.row.verdict != "refused" {
+            loaded.row.verdict = runtime::verdict::verdict(
+                loaded.stages_ran,
+                loaded.failures.len() + tasks.failed,
+                loaded.row.unknown_host_calls + tasks.pending + tasks.lost,
+            );
+        }
+        log::info!(
+            "{LOG}: {}: HotSpot: first client tick: {} Minecraft.submit task(s) ran, {} failed, \
+             {} still waiting",
+            loaded.row.id,
+            tasks.ran,
+            tasks.failed,
+            tasks.pending
+        );
+    } else {
+        // The host went with the window ([`lose`] refused the row), and the empty one left here
+        // knows nothing of the queue.
+        tasks.lost = std::mem::take(&mut tasks.pending);
+    }
+    loaded.row.client_tasks = Some(tasks);
+    crate::log_stdout(&loaded.row.id, &mut loaded.host);
+}
+
 /// One dispatch window: the host and `firing` to the owner thread, which runs `slots` and, when
 /// `collect`, the collection point, and back. Updates the measurements; on a lost host, the
 /// pack's row (see [`run_listeners`]).
@@ -1531,7 +1660,8 @@ fn window_kind(
                 if fired.boundary_error.is_some() {
                     owner.boundary_error = fired.boundary_error;
                 }
-                owner.dirty = !collect && (owner.dirty || !slots.is_empty());
+                owner.dirty =
+                    !collect && (owner.dirty || !slots.is_empty() || !fired.outcomes.is_empty());
                 let stats = &mut owner.stats;
                 stats.windows += 1;
                 stats.dispatched += slots.len() as u64;
@@ -2287,6 +2417,10 @@ fn dispatch(
                     .and_then(|r| r)
                     .err();
                     Vec::new()
+                } else if firing.event == GameEvent::ClientTickStart && slots.is_empty() {
+                    // The client's tasks have this window of their own ([`client_tick`]).
+                    crate::caught("the HotSpot client tasks", || embed::run_client_tasks(env))
+                        .unwrap_or_else(|panic| vec![Err(format!("panicked: {panic}"))])
                 } else {
                     crate::caught("the HotSpot listeners", || {
                         embed::run_listeners(
@@ -2773,7 +2907,7 @@ fn wait_for_shutdown(inbox: &Receiver<Job>) -> Option<Sender<Result<(), String>>
 
 /// A new private folder for the pack's jar copies.
 fn private_folder() -> Result<PathBuf, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -3810,7 +3944,9 @@ mod tests {
             while let Ok(job) = inbox.recv() {
                 match job {
                     Job::Fire(mut fire) => {
+                        let waiting = fire.host.pending_client_tasks();
                         observe(&mut fire);
+                        let drained = waiting.saturating_sub(fire.host.pending_client_tasks());
                         if let Some(edge) = &fire.boundary {
                             assert!(fire.slots.is_empty());
                             let snapshot = |levels: &Option<Arc<runtime::events::ServerLevels>>| {
@@ -3914,10 +4050,8 @@ mod tests {
                             boundary_error,
                             host,
                             firing,
-                            outcomes: slots
-                                .iter()
-                                .enumerate()
-                                .map(|(at, _)| {
+                            outcomes: (0..slots.len() + drained)
+                                .map(|at| {
                                     if fail && at == 0 {
                                         return Err("test STOPPED listener failed".to_owned());
                                     }
@@ -4000,6 +4134,113 @@ mod tests {
             .into_iter()
             .find(|(site, _)| site == key)
             .map_or(0, |(_, count)| count)
+    }
+
+    /// A pack whose entrypoints left `queued` tasks, with the host that holds them.
+    fn pack_with_client_tasks(file: &str, queued: usize) -> LoadedJar {
+        use crate::runtime::{Host, MethodRef};
+        const CLIENT: &str = "net/minecraft/client/Minecraft";
+        let method = |name: &str, descriptor: &str| MethodRef {
+            owner: CLIENT.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let mut jar = pack_jar(file, Vec::new());
+        jar.host.begin_client_entrypoints();
+        jar.host.accept_client_tasks();
+        let client = jar
+            .host
+            .invoke(&method("getInstance", &format!("()L{CLIENT};")), &[])
+            .unwrap();
+        let submit = method(
+            "submit",
+            "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+        );
+        for _ in 0..queued {
+            jar.host
+                .invoke_instance(&submit, &client, &[runtime::Value::Int(1)])
+                .unwrap();
+        }
+        jar.host.finish_client_entrypoints();
+        assert_eq!(jar.host.pending_client_tasks(), queued);
+        jar.row.client_tasks = ClientTasks::queued(queued);
+        jar.row.verdict = runtime::verdict::verdict(1, 0, queued);
+        jar
+    }
+
+    /// `HorizonJava::client_tick_pre`'s body: a test has no `ClientHost`.
+    fn client_tick_hook(java: &crate::HorizonJava) {
+        if crate::engine::client_tasks_waiting() {
+            crate::engine::client_tick(&mut java.lock().jars);
+        }
+    }
+
+    /// The first client tick runs the queue in one window; no later one opens another. Until
+    /// then the row is not clean and says what waits.
+    #[test]
+    fn the_first_client_tick_drains_submitted_tasks_once() {
+        let _serial = serial();
+        // The mock's owner thread runs no Java: it takes the queue as the drain would.
+        let log = install_mock_observed(Vec::new(), usize::MAX, false, false, |fire| {
+            while fire.host.take_client_task().is_some() {}
+        });
+        let java = crate::HorizonJava::default();
+        java.lock()
+            .jars
+            .push(pack_with_client_tasks("tasks.jar", 2));
+        {
+            let state = java.lock();
+            let row = &state.jars[0].row;
+            assert_eq!(row.summary(), "ran-hollow, 2 client tasks not run");
+            assert_eq!(row.json()["client_tasks"]["pending"], 2);
+        }
+        client_tick_hook(&java);
+        client_tick_hook(&java);
+        {
+            let state = java.lock();
+            let row = &state.jars[0].row;
+            assert_eq!(row.verdict, "ran-clean");
+            let tasks = row.client_tasks.as_ref().unwrap();
+            assert_eq!(
+                (tasks.queued, tasks.ran, tasks.pending, tasks.lost),
+                (2, 2, 0, 0)
+            );
+        }
+        shutdown();
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["client_tick_start [] collect=false", "shutdown"]
+        );
+    }
+
+    /// A window that ends with tasks still queued leaves them pending, and one that never comes
+    /// back leaves their outcome unknown on a refused row.
+    #[test]
+    fn a_client_tick_that_does_not_drain_is_never_clean() {
+        let _serial = serial();
+        install_mock(Vec::new(), true);
+        let mut jar = pack_with_client_tasks("kept.jar", 1);
+        client_tick_begins();
+        client_tick(&mut jar);
+        assert_eq!(jar.row.verdict, "ran-hollow");
+        assert_eq!(jar.row.client_tasks.as_ref().unwrap().pending, 1);
+        shutdown();
+
+        install_mock(Vec::new(), false);
+        let mut jar = pack_with_client_tasks("lost.jar", 1);
+        client_tick_begins();
+        client_tick_within(&mut jar, Duration::from_millis(20));
+        assert_eq!(jar.row.verdict, "refused");
+        let tasks = jar.row.client_tasks.as_ref().unwrap();
+        assert_eq!((tasks.ran, tasks.pending, tasks.lost), (0, 0, 1));
+        shutdown();
+
+        // No JVM at all: nothing is sent, and the task is still reported.
+        let mut jar = pack_with_client_tasks("gone.jar", 1);
+        client_tick_begins();
+        client_tick(&mut jar);
+        assert_eq!(jar.row.verdict, "ran-hollow");
+        assert_eq!(jar.row.client_tasks.as_ref().unwrap().pending, 1);
     }
 
     #[test]

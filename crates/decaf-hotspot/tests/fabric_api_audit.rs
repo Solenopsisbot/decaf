@@ -1647,6 +1647,7 @@ public class ThreadProbe {
 /// `Minecraft.getInstance()` where Loader 0.20.1 runs the entrypoints: inside 26.3's
 /// constructor, after its one store to `instance` and before `options`, `gui` and any world.
 /// `preLaunch` runs before the constructor. What the host cannot say about the client refuses.
+/// `submit(Runnable)` queues under Fabric API's own Mixins, and `run` never drains it.
 #[test]
 #[ignore = "requires Fabric API, runtime and release shims"]
 fn the_client_instance_stands_from_its_entrypoints_on() {
@@ -1684,7 +1685,7 @@ public class Client {
     }
     public static void user() { held.getUser().getName(); }
     public static void execute() { held.execute(() -> {}); }
-    public static void submit() { held.submit(() -> {}); }
+    public static void submit() { check(!held.submit(() -> {}).isDone()); }
 }"#,
         )),
         json!({"preLaunch":["fx.Client::early"], "main":["fx.Client::hold"],
@@ -1703,12 +1704,12 @@ public class Client {
     };
     let r = run_entity_probe(&i, w.path(), &jar, "preLaunch,main,client", Some(&i.api));
     let failed = failures(&r);
-    assert_eq!(failed.len(), 4, "{failed:?}");
+    assert_eq!(failed.len(), 3, "{failed:?}");
     assert!(
         failed[0].starts_with("preLaunch ") && failed[0].contains(GET),
         "{failed:?}"
     );
-    for (failure, member) in failed[1..].iter().zip(["getUser", "#execute(", "#submit("]) {
+    for (failure, member) in failed[1..].iter().zip(["getUser", "#execute("]) {
         assert!(
             failure.starts_with("client ") && failure.contains(member),
             "{member}: {failed:?}"
@@ -1723,6 +1724,8 @@ public class Client {
         "{}",
         r["unknown_host_calls"]
     );
+
+    assert_eq!(r["client_tasks"]["pending"], 1, "{}", r["client_tasks"]);
 
     // Naming the game folder is no counted call, and nothing went to the real disk.
     assert!(
@@ -7516,5 +7519,119 @@ public class Access {
             "{}",
             r["unknown_host_calls"]
         );
+    }
+}
+
+const PACK: &str = "net/fabricmc/fabric/impl/resource/pack/ModNioPackResources";
+const PACK_CREATE: &str = "net/fabricmc/fabric/impl/resource/pack/ModNioPackResources#create(Ljava/lang/String;Lnet/fabricmc/loader/api/ModContainer;Ljava/lang/String;Lnet/minecraft/server/packs/PackType;Lnet/fabricmc/fabric/api/resource/v1/pack/PackActivationType;Z)Lnet/fabricmc/fabric/impl/resource/pack/ModNioPackResources;";
+
+/// The pack probe's launch, with a pack folder in its jar and maybe a Mixin.
+fn pack_files(label: &str, entry: &str, plugin: Option<&str>) -> Launch {
+    let inputs = inputs();
+    let work = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        work.path(),
+        &inputs,
+        "packfixture",
+        plugin,
+        Some((
+            "fx/PackFilesProbe.java",
+            include_str!("fixtures/PackFilesProbe.java"),
+        )),
+        json!({"main":[entry]}),
+    );
+    let mut files = Vec::new();
+    {
+        let mut archive = ZipArchive::new(fs::File::open(&jar).unwrap()).unwrap();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            files.push((entry.name().unwrap().into_owned(), bytes));
+        }
+    }
+    for (name, text) in [
+        ("packs/one/pack.mcmeta", "{\"pack\":1}"),
+        ("packs/one/data/ns/k/a.json", "pack a"),
+        ("packs/one/data/ns/k/sub/c.json", "pack c"),
+        ("data/ns/k/a.json", "mod a"),
+        ("data/ns/k/b.json", "mod b"),
+    ] {
+        files.push((name.into(), text.as_bytes().to_vec()));
+    }
+    fs::write(&jar, zip(files)).unwrap();
+    launch_report(&inputs, work.path(), label, &inputs.api, &jar, "fabric")
+}
+
+/// Whether the probe's entrypoint `class` failed, and with `why`.
+fn pack_failure(launch: &Launch, class: &str, why: &str) -> bool {
+    launch.report["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|row| row.contains(class) && row.contains(why))
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn pack_files_read_the_mods_own_folder() {
+    let l = pack_files("packfiles", "fx.PackFilesProbe", None);
+    assert!(
+        !pack_failure(&l, "fx.PackFilesProbe", ""),
+        "{:?}",
+        l.report["failed"]
+    );
+    // Three calls, one pack. Nothing hands that pack to the game, so it counts.
+    assert_eq!(l.counted(PACK_CREATE), 1, "{}", l.report);
+    for row in l.report["unknown_host_calls"].as_array().unwrap() {
+        let member = row[0].as_str().unwrap();
+        assert!(
+            member == PACK_CREATE
+                || !member.starts_with(PACK)
+                    && !member.starts_with("net/minecraft/server/packs/Pack")
+                    && !member.starts_with("net/minecraft/server/packs/resources/IoSupplier")
+                    && !member.starts_with("net/minecraft/util/FileUtil")
+                    && !member.starts_with("java/nio/file/Files#walkFileTree"),
+            "{member}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_packs_location_counts_and_refuses() {
+    let class = "fx.PackFilesProbe$Location";
+    let l = pack_files("packlocation", class, None);
+    assert!(
+        pack_failure(&l, class, "ModNioPackResources#location"),
+        "{:?}",
+        l.report["failed"]
+    );
+    let member = format!("{PACK}#location()Lnet/minecraft/server/packs/PackLocationInfo;");
+    assert_eq!(l.counted(&member), 1, "{}", l.report);
+    assert_eq!(l.counted(PACK_CREATE), 1, "{}", l.report);
+}
+
+/// A Mixin on the pack class, or on a type whose body the pack class folds, refuses the class.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_mixin_on_the_pack_files_refuses_them() {
+    for (label, target) in [
+        ("packmixin", PACK),
+        ("packtypemixin", "net/minecraft/server/packs/PackType"),
+        (
+            "packdefaultsmixin",
+            "net/fabricmc/fabric/impl/resource/pack/ModPackResourcesUtil",
+        ),
+    ] {
+        let plugin = format!("mixin {}", target.replace('/', "."));
+        let l = pack_files(label, "fx.PackFilesProbe", Some(&plugin));
+        assert!(
+            pack_failure(&l, "fx.PackFilesProbe", &format!("may change {target}")),
+            "{label}: {:?}",
+            l.report["failed"]
+        );
+        assert_eq!(l.counted(PACK_CREATE), 0, "{label}");
     }
 }

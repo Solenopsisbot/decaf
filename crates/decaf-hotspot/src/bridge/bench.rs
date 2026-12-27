@@ -860,6 +860,7 @@ mod tests {
             | "identifier_registration_dispatches_once"
             | "resource_key_sessions"
             | "w1220_item_value_records"
+            | "cooking_fuel_records"
             | "w1220_entity_data_accessor_identity"
             | "review_w1220_p4_define_id_on_an_interface_is_not_answered" => {}
             _ => java_sources(&crate_dir.join("src/bridge/fixtures"), &mut sources),
@@ -4577,6 +4578,189 @@ mod tests {
                 .map_err(|_| crate::java_error(env))?;
             assert!(is_placeholder(env, &counted));
             with(|s| assert_eq!(s.unknown_count(), 1));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Farmer's Delight `FuelItem.<init>(Properties, int)`, offsets 5..23: `new
+    /// CookingFuel(new ResolvableInt.Constant(ticks), ResolvableFloat.fromKey(key))`. The records
+    /// keep the exact references and count nothing. Every member left out still counts, a
+    /// placeholder key is refused, and a selected Mixin on a class counts what that class answers.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn cooking_fuel_records() {
+        const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
+        const INTS: &str =
+            "net/minecraft/world/level/storage/loot/providers/number/ints/ResolvableInt";
+        const FLOATS: &str =
+            "net/minecraft/world/level/storage/loot/providers/number/floats/ResolvableFloat";
+        const FUEL: &str = "net/minecraft/world/item/component/CookingFuel";
+        type Made<'l> = jni::errors::Result<JObject<'l>>;
+
+        fn from_key<'l>(env: &mut JNIEnv<'l>, key: &JObject) -> Made<'l> {
+            let args = [JValue::Object(key)];
+            env.call_static_method(FLOATS, "fromKey", format!("({KEY})L{FLOATS};"), &args)
+                .and_then(|v| v.l())
+        }
+        fn reference<'l>(env: &mut JNIEnv<'l>, owner: &str, key: &JObject) -> Made<'l> {
+            let args = [JValue::Object(key)];
+            env.new_object(format!("{owner}$Reference"), format!("({KEY})V"), &args)
+        }
+        fn constant<'l>(env: &mut JNIEnv<'l>, ticks: i32) -> Made<'l> {
+            env.new_object(format!("{INTS}$Constant"), "(I)V", &[JValue::Int(ticks)])
+        }
+        fn fuel<'l>(env: &mut JNIEnv<'l>, time: &JObject, speed: &JObject) -> Made<'l> {
+            let args = [JValue::Object(time), JValue::Object(speed)];
+            env.new_object(FUEL, format!("(L{INTS};L{FLOATS};)V"), &args)
+        }
+        fn read<'l>(env: &mut JNIEnv<'l>, object: &JObject, name: &str, ty: &str) -> JObject<'l> {
+            env.call_method(object, name, format!("(){ty}"), &[])
+                .unwrap()
+                .l()
+                .unwrap()
+        }
+        fn count() -> usize {
+            with(|state| state.unknown_count())
+        }
+        /// One more counted call than `before`. A counted constructor may leave its object, with no
+        /// field set; a counted `fromKey` has no answer.
+        fn assert_counted(env: &mut JNIEnv, before: usize, made: Made, what: &str) {
+            if made.is_err() {
+                let _ = crate::java_error(env);
+            }
+            assert_eq!(count(), before + 1, "{what}");
+        }
+        fn mixin_on(env: &mut JNIEnv, target: &str) {
+            let name = env.new_string(target).unwrap();
+            env.call_static_method(
+                "decaf/rt/GameMixins",
+                "markTargeted",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&name)],
+            )
+            .unwrap();
+        }
+        fn no_mixins(env: &mut JNIEnv) {
+            let none = env
+                .call_static_method("java/util/Set", "of", "()Ljava/util/Set;", &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            env.call_static_method(
+                "decaf/rt/GameMixins",
+                "settle",
+                "(Ljava/util/Set;Ljava/util/Set;)V",
+                &[JValue::Object(&none), JValue::Object(&none)],
+            )
+            .unwrap();
+        }
+
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("cooking_fuel_records", Some(&dir)) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let key = env
+                .call_static_method(
+                    "net/minecraft/world/level/storage/loot/providers/number/floats/ContextFloatProviders",
+                    "$decaf$get$COOKING_DEFAULT_SPEED_MULTIPLIER",
+                    format!("(){KEY}"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &key));
+
+            let time = constant(env, 300).map_err(|_| crate::java_error(env))?;
+            let value = env.call_method(&time, "value", "()I", &[]).unwrap();
+            assert_eq!(value.i().unwrap(), 300);
+            let speed = from_key(env, &key).map_err(|_| crate::java_error(env))?;
+            let other = from_key(env, &key).map_err(|_| crate::java_error(env))?;
+            assert!(!env.is_same_object(&speed, &other).unwrap());
+            for object in [&speed, &other] {
+                assert!(
+                    env.is_instance_of(object, format!("{FLOATS}$Reference"))
+                        .unwrap()
+                );
+                let held = read(env, object, "key", KEY);
+                assert!(env.is_same_object(&held, &key).unwrap());
+            }
+            let made = fuel(env, &time, &speed).map_err(|_| crate::java_error(env))?;
+            for (name, ty, want) in [
+                ("burnTime", INTS, &time),
+                ("speedMultiplier", FLOATS, &speed),
+            ] {
+                let held = read(env, &made, name, &format!("L{ty};"));
+                assert!(env.is_same_object(&held, want).unwrap(), "{name}");
+            }
+            // No constructor here checks for null.
+            let null = JObject::null();
+            let empty = from_key(env, &null).map_err(|_| crate::java_error(env))?;
+            assert!(!empty.is_null() && read(env, &empty, "key", KEY).is_null());
+            let bare = fuel(env, &null, &null).map_err(|_| crate::java_error(env))?;
+            assert!(read(env, &bare, "burnTime", &format!("L{INTS};")).is_null());
+            assert_eq!(count(), 0);
+
+            // Left with the host.
+            let args = [JValue::Object(&key), JValue::Object(&key)];
+            let two_keys = env.new_object(FUEL, format!("({KEY}{KEY})V"), &args);
+            assert_counted(env, 0, two_keys, "two-key constructor");
+            let unread = reference(env, INTS, &key);
+            assert_counted(env, 1, unread, "int reference");
+
+            // A placeholder key never lands in a record: here, the key of a reference whose class
+            // a Mixin targets.
+            let target = format!("{FLOATS}$Reference");
+            mixin_on(env, &target);
+            let unknown = read(env, &speed, "key", KEY);
+            assert!(is_placeholder(env, &unknown));
+            assert_eq!(count(), 3);
+            no_mixins(env);
+            assert!(from_key(env, &unknown).is_err());
+            let _ = crate::java_error(env);
+
+            // A selected Mixin on one class counts what that class answers, and nothing else.
+            type Call = for<'a, 'l> fn(&mut JNIEnv<'l>, [&JObject<'a>; 3]) -> Made<'l>;
+            let calls: [(&str, Call); 4] = [
+                ("fromKey", |env, [key, ..]| from_key(env, key)),
+                ("Reference", |env, [key, ..]| reference(env, FLOATS, key)),
+                ("Constant", |env, _| constant(env, 7)),
+                ("CookingFuel", |env, [_, time, speed]| fuel(env, time, speed)),
+            ];
+            let mixins: [(String, &[&str]); 5] = [
+                (FLOATS.to_owned(), &["fromKey"]),
+                (format!("{FLOATS}$Reference"), &["fromKey", "Reference"]),
+                (format!("{INTS}$Constant"), &["Constant"]),
+                (FUEL.to_owned(), &["CookingFuel"]),
+                ("net/minecraft/world/item/Item".to_owned(), &[]),
+            ];
+            for (target, counted) in mixins {
+                mixin_on(env, &target);
+                for (call, run) in calls {
+                    let before = count();
+                    let made = run(env, [&key, &time, &speed]);
+                    let what = format!("{call} with a Mixin on {target}");
+                    if counted.contains(&call) {
+                        assert_counted(env, before, made, &what);
+                    } else {
+                        let object = made.map_err(|_| crate::java_error(env))?;
+                        assert!(!is_placeholder(env, &object), "{what}");
+                        assert_eq!(count(), before, "{what}");
+                    }
+                }
+                no_mixins(env);
+            }
             Ok(())
         })
         .unwrap();

@@ -168,9 +168,13 @@ impl Backend {
     }
 
     /// `poi_types.rs`: a call that may write `PoiTypes`' map unseen ends what its entries say.
+    /// `block_enums.rs`: so does one that writes `BlockFamilies`' map.
     pub(super) fn note_poi_map_exposed(&mut self, member: &MethodRef) {
         if super::poi_types::exposes(member) {
             self.poi_map_exposed = true;
+        }
+        if super::block_enums::adds_family(member) {
+            self.block_family_added = true;
         }
     }
 

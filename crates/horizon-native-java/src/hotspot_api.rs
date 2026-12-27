@@ -4,7 +4,9 @@
 //! belong to that same runtime. There is no JVM or JNI dependency here.
 
 pub mod blocks;
+mod own_tag_ints;
 mod vec3;
+pub use own_tag_ints::own_custom_data;
 #[cfg(test)]
 pub(crate) use vec3::CICADA_SHA256 as CICADA_VEC3_SHA256;
 

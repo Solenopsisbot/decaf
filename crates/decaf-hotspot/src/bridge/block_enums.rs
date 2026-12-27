@@ -1,9 +1,18 @@
 //! 26.3 methods whose operands are already JVM constants, and whose results are such
-//! constants or a library object over them.
+//! constants or a library object over them. Also `BlockFamilies.getFamily` and `BlockFamily.get`,
+//! whose variant is such a constant (horizon-native-java `block_families.rs`).
 //! Match the live parent field, so a name in another loader cannot qualify.
 use super::*;
 
 const VARIANT: &str = "net/minecraft/data/BlockFamily$Variant";
+const FAMILY: &str = "net/minecraft/data/BlockFamily";
+const FAMILIES: &str = "net/minecraft/data/BlockFamilies";
+const FAMILY_DESC: &str = "Lnet/minecraft/data/BlockFamily;";
+const BLOCK_DESC: &str = "Lnet/minecraft/world/level/block/Block;";
+const GET_FAMILY: &str =
+    "(Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/data/BlockFamily;";
+const GET_MEMBER: &str =
+    "(Lnet/minecraft/data/BlockFamily$Variant;)Lnet/minecraft/world/level/block/Block;";
 const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorType";
 const DYE: &str = "net/minecraft/world/item/DyeColor";
 const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
@@ -52,6 +61,13 @@ const RECIPES: &[(&str, &str)] = &[
 const SLOTS: &[&str] = &[
     "MAINHAND", "OFFHAND", "FEET", "LEGS", "CHEST", "HEAD", "BODY", "SADDLE",
 ];
+
+/// Whether entering `member` puts a family in `BlockFamilies`' private map. In 26.3 only
+/// `familyBuilder` does, which Fabric's data generation API makes public. How the call ends does
+/// not matter, since a call Decaf refuses is one the game runs.
+pub(super) fn adds_family(member: &MethodRef) -> bool {
+    member.owner == FAMILIES && member.name == "familyBuilder"
+}
 
 impl State {
     fn block_enum_name(
@@ -117,7 +133,7 @@ impl State {
         let r = &route.member;
         if !matches!(
             r.owner.as_str(),
-            VARIANT | GROUP | ARMOR | DYE | PLANE | DIRECTION
+            VARIANT | FAMILIES | FAMILY | GROUP | ARMOR | DYE | PLANE | DIRECTION
         ) || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -179,6 +195,30 @@ impl State {
                     return Ok(None);
                 };
                 intern_string(env, group)?
+            }
+            // `MAP.get(block)`, `null` for the base of no family. An unproven block, a Mixin that
+            // may change the families and a family added since leave it counted.
+            (RouteKind::Static, FAMILIES, "getFamily", GET_FAMILY, 1)
+                if recv.is_null() && !self.backend.block_family_added =>
+            {
+                let input = env.get_object_array_element(args.expect("one argument"), 0)?;
+                let block = self.decode_value(env, &input, "Ljava/lang/Object;")?;
+                let Some(family) = self.backend.host().block_family(&block) else {
+                    return Ok(None);
+                };
+                self.encode_value(env, family, FAMILY_DESC)?
+            }
+            // `variants.get(variant)` of a family answered above. A mod's own family stays counted.
+            (RouteKind::Virtual, FAMILY, "get", GET_MEMBER, 1) if !recv.is_null() => {
+                let input = env.get_object_array_element(args.expect("one argument"), 0)?;
+                let Some(variant) = self.block_enum_name(env, &input, VARIANT)? else {
+                    return Ok(None);
+                };
+                let family = self.decode_value(env, recv, "Ljava/lang/Object;")?;
+                let Some(block) = self.backend.host().block_family_member(&family, &variant) else {
+                    return Ok(None);
+                };
+                self.encode_value(env, block, BLOCK_DESC)?
             }
             (
                 RouteKind::Static,
@@ -425,6 +465,99 @@ mod tests {
             assert!(count() > before);
             Ok(())
         });
+    }
+
+    fn block<'l>(env: &mut JNIEnv<'l>, id: &str) -> JObject<'l> {
+        let key = format!("game/block/minecraft:{id}");
+        let value = Value::Host(HostRef::new(HostKind::GameRegistryObject, key));
+        with(|s| s.encode_value(env, value, BLOCK_DESC)).unwrap()
+    }
+
+    fn family<'l>(env: &mut JNIEnv<'l>, id: &str) -> Result<JObject<'l>, String> {
+        let block = block(env, id);
+        env.call_static_method(FAMILIES, "getFamily", GET_FAMILY, &[JValue::Object(&block)])
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))
+    }
+
+    fn member<'l>(
+        env: &mut JNIEnv<'l>,
+        family: &JObject,
+        variant: &str,
+    ) -> Result<JObject<'l>, String> {
+        let variant = constant(env, VARIANT, variant);
+        env.call_method(family, "get", GET_MEMBER, &[JValue::Object(&variant)])
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))
+    }
+
+    /// What Stoneworks does with a vanilla family: one Java object per family, whose members are
+    /// the blocks' own objects or `null`. Then the calls that must stay counted.
+    #[test]
+    fn vanilla_block_families_hold_the_blocks_own_objects() {
+        on_pinned_shims(
+            "vanilla_block_families_hold_the_blocks_own_objects",
+            |env| {
+                for (base, stairs, slab, wall) in [
+                    ("stone", Some("stone_stairs"), Some("stone_slab"), None),
+                    ("deepslate", None, None, None),
+                    ("cut_sandstone", None, Some("cut_sandstone_slab"), None),
+                    (
+                        "nether_bricks",
+                        Some("nether_brick_stairs"),
+                        Some("nether_brick_slab"),
+                        Some("nether_brick_wall"),
+                    ),
+                ] {
+                    let first = family(env, base)?;
+                    assert!(env.is_instance_of(&first, FAMILY).unwrap(), "{base}");
+                    let again = family(env, base)?;
+                    assert!(env.is_same_object(&first, &again).unwrap(), "{base}");
+                    for (variant, id) in [("STAIRS", stairs), ("SLAB", slab), ("WALL", wall)] {
+                        let answer = member(env, &first, variant)?;
+                        let expected = match id {
+                            Some(id) => block(env, id),
+                            None => JObject::null(),
+                        };
+                        assert!(
+                            env.is_same_object(&answer, &expected).unwrap(),
+                            "{base} {variant}"
+                        );
+                    }
+                }
+                for base in ["smooth_stone", "calcite", "basalt", "netherrack"] {
+                    assert!(family(env, base)?.is_null(), "{base}");
+                }
+                assert_eq!(count(), 0);
+
+                // Wool has a family, made from a collection this does not answer from.
+                let before = count();
+                if let Err(error) = family(env, "white_wool") {
+                    assert!(error.contains("BlockFamilies#getFamily"), "{error}");
+                }
+                assert_eq!(count(), before + 1);
+
+                // One more family, whatever becomes of the call, and no lookup is proven.
+                let stone = block(env, "stone");
+                if env
+                    .call_static_method(
+                        FAMILIES,
+                        "familyBuilder",
+                        "(Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/data/BlockFamily$Builder;",
+                        &[JValue::Object(&stone)],
+                    )
+                    .is_err()
+                {
+                    crate::java_error(env);
+                }
+                let before = count();
+                if let Err(error) = family(env, "smooth_stone") {
+                    assert!(error.contains("BlockFamilies#getFamily"), "{error}");
+                }
+                assert_eq!(count(), before + 1);
+                Ok(())
+            },
+        );
     }
 
     fn constant<'l>(env: &mut JNIEnv<'l>, owner: &str, field: &str) -> JObject<'l> {

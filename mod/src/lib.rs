@@ -86,8 +86,8 @@ use mod_api::{
     AttackEntityEvent, Authority, BlockState, BlocksEvent, BreakBlockEvent, ClientHost,
     ClientLevelLoadEvent, ClientLevelUnloadEvent, ClientPlayerCloneEvent,
     ClientPlayerLoggingInEvent, ClientPlayerLoggingOutEvent, ClientSetupContext, ClientSetupEvent,
-    ClientStoppingEvent, Command, CommandArgumentValue, CommandInvocation, CommandSource,
-    ComponentTypesEvent, DamageContainerView, DimensionKey, EntityInteractEvent,
+    ClientStoppingEvent, ClientTickPreEvent, Command, CommandArgumentValue, CommandInvocation,
+    CommandSource, ComponentTypesEvent, DamageContainerView, DimensionKey, EntityInteractEvent,
     EntityJoinLevelEvent, EntityLeaveLevelEvent, EntityRef, Flow, GameRuleChangedEvent, Hand,
     HitHost, Hooks, Host, HostSide, HurtSource, InteractionResult, ItemsEvent, LeftClickBlockEvent,
     LevelDimension, LevelLoadEvent, LevelRef, LevelSide, LevelTickPostEvent, LevelTickPreEvent,
@@ -2173,6 +2173,14 @@ impl Hooks for HorizonJava {
         self.on_client_setup_with_version(Some(context.game_version()), Some(&*context));
     }
 
+    /// The start of every client tick, the title screen's too. The first one after the start runs
+    /// what the entrypoints left with `Minecraft.submit`; every other reads one flag.
+    fn client_tick_pre(&self, _host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
+        if engine::client_tasks_waiting() {
+            engine::client_tick(&mut self.lock().jars);
+        }
+    }
+
     /// Sunrise's client level load carries the newly-created level's borrowed dimension and fires
     /// on the client window. The owner currently records only the presence bit; no Java callback
     /// is emitted because the resident-jars bridge has no client event facade yet.
@@ -4246,6 +4254,10 @@ struct JarRow {
     /// Once, on the pack's primary row; `None` for a pack without any such jar.
     #[cfg(decaf_hotspot)]
     placement: Option<placement::Tally>,
+    /// What the entrypoints handed to `Minecraft.submit`, and what became of it. `None` when
+    /// nothing was. A pack member's row keeps the pack's.
+    #[cfg(decaf_hotspot)]
+    client_tasks: Option<engine_hotspot::ClientTasks>,
 }
 
 /// A host's counted calls by name.
@@ -4305,6 +4317,8 @@ impl JarRow {
             item_fuels: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
+            #[cfg(decaf_hotspot)]
+            client_tasks: None,
         }
     }
 
@@ -4336,6 +4350,23 @@ impl JarRow {
                 "block-use/menu failure",
                 "block-use/menu failures",
             ));
+        }
+        #[cfg(decaf_hotspot)]
+        if let Some(tasks) = &self.client_tasks {
+            for (count, one, many) in [
+                (tasks.failed, "client task failure", "client task failures"),
+                (tasks.pending, "client task not run", "client tasks not run"),
+                (
+                    tasks.lost,
+                    "client task of unknown outcome",
+                    "client tasks of unknown outcome",
+                ),
+            ] {
+                if count > 0 {
+                    summary.push_str(", ");
+                    summary.push_str(&plural(count, one, many));
+                }
+            }
         }
         let counted: usize = self.counted_since_start.values().sum();
         if counted > 0 {
@@ -4406,6 +4437,10 @@ impl JarRow {
         #[cfg(decaf_hotspot)]
         if let Some(placement) = &self.placement {
             row["placement"] = placement.json();
+        }
+        #[cfg(decaf_hotspot)]
+        if let Some(tasks) = &self.client_tasks {
+            row["client_tasks"] = tasks.json();
         }
         row
     }
@@ -4674,6 +4709,8 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             item_fuels: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
+            #[cfg(decaf_hotspot)]
+            client_tasks: None,
         });
     }
     let unknown = host.unknown_host_call_count();
@@ -4714,6 +4751,8 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             item_fuels: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
+            #[cfg(decaf_hotspot)]
+            client_tasks: None,
         },
         jar,
         host,

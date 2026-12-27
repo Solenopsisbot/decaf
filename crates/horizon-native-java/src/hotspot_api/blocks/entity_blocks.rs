@@ -51,7 +51,7 @@ impl StdHost {
         !self.is_neoforge_game_classes()
             && CLASSES
                 .iter()
-                .all(|class| !self.linked_classes.contains_key(*class))
+                .all(|class| !self.linked_classes.contains_key(class))
             && self.block_subclass_keeps_builder(ENTITY_BASE, PROPS_CTOR)
             && [
                 ("explosionResistance", "F"),

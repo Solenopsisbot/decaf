@@ -547,6 +547,12 @@ public final class Placeholders {
             + "#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
     private static final String WEIGHT_NONEMPTY = WEIGHTED
             + "#nonEmptyCodec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
+    private static final String CLIMATE_LIST = "net/minecraft/world/level/biome/Climate$ParameterList";
+    private static final String CLIMATE_CODEC = CLIMATE_LIST
+            + "#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
+    /** The shim class of the pinned surface. */
+    private static final String CLIMATE_SHA =
+            "37d7672611580c63457b757b97bff198e32becae6a919f0113ce636b753b1576";
     /** The shim class of the pinned surface. */
     private static final String WEIGHTED_SHA =
             "b9ff8f0a3c15079c0dde8268de8676a19c533b80beba7e74180b315e1f827159";
@@ -567,6 +573,9 @@ public final class Placeholders {
     private record WeightedElements(Object codec, Object elements) {}
     /** One result of nonEmptyCodec(MapCodec) and the library map codec it was made from. */
     private record WeightedNonEmpty(Object codec, Object map, WeightScope scope) {}
+
+    /** One result of Climate.ParameterList.codec and the biome field it was made from. */
+    private record ClimateList(Object codec, Object map) {}
 
     private static boolean weightedScope(Object object, long epoch) {
         if (object == null) return false;
@@ -600,6 +609,7 @@ public final class Placeholders {
         if (Driver.loader == null || epoch != Carriers.factsEpoch()) return null;
         if (call.equals(WEIGHT_ELEMENTS)) return makeWeightedElements(key, call, source);
         if (call.equals(WEIGHT_NONEMPTY)) return makeWeightedNonEmpty(key, call, source, epoch);
+        if (call.equals(CLIMATE_CODEC)) return makeClimateList(key, call, source);
         try {
             Class<?> builder = Driver.classFor(WEIGHT_BUILDER);
             Class<?> list = Driver.classFor(WEIGHTED);
@@ -685,6 +695,71 @@ public final class Placeholders {
         } catch (Exception | LinkageError unavailable) {
             return false;
         }
+    }
+
+    private static final String BIOME_FIELD =
+            "net/minecraft/world/level/biome/Biome#CODECLcom/mojang/serialization/Codec;";
+
+    /**
+     * Whether {@code map} is DFU 10.0.21's own Codec.fieldOf(String) over the live, admitted
+     * Biome.CODEC placeholder: a MapCodec$2 whose field encoder and decoder both hold it. Reads
+     * the captures only, and calls no method of the codec.
+     */
+    private static boolean biomeField(Object map) {
+        if (map == null) return false;
+        String pkg = "com.mojang.serialization.";
+        ClassLoader parent = Placeholders.class.getClassLoader();
+        try {
+            // Pins MapCodec$2, FieldEncoder and FieldDecoder too.
+            if (map.getClass() != Class.forName(pkg + "MapCodec$2", false, parent)
+                    || !DfuCodecs.pinnedRegistrationDefaults(
+                            Class.forName(pkg + "Codec", false, parent))) return false;
+            Object encoder = captured(map, "val$encoder");
+            Object decoder = captured(map, "val$decoder");
+            if (encoder == null || decoder == null
+                    || encoder.getClass() != Class.forName(pkg + "codecs.FieldEncoder", false, parent)
+                    || decoder.getClass() != Class.forName(pkg + "codecs.FieldDecoder", false, parent)) {
+                return false;
+            }
+            Object biome = captured(encoder, "elementCodec");
+            return captured(decoder, "elementCodec") == biome && isPlaceholder(biome)
+                    && BIOME_FIELD.equals(callOf(biome)) && DfuCodecs.admittedCodecField(biome, false);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    private static Object captured(Object owner, String name) throws ReflectiveOperationException {
+        Field field = owner.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(owner);
+    }
+
+    /**
+     * Climate.ParameterList.codec(MapCodec) ends in Codec.xmap over a non-empty list codec, so
+     * its result is a non-null Codec$2 with DFU's own fieldOf. Its name and data stay unknown.
+     * Only the bridge calls this, for a field of Biome.CODEC, after counting the call.
+     */
+    private static Object makeClimateList(String key, String call, Object map) {
+        try {
+            Object result = make(Class.forName("com.mojang.serialization.Codec", false,
+                    Placeholders.class.getClassLoader()), key, call, false);
+            if (result != null && biomeField(map)
+                    && Carriers.pinnedClass(Driver.classFor(CLIMATE_LIST), CLIMATE_SHA)) {
+                captures(result, new ClimateList(result, map));
+            }
+            return result;
+        } catch (Exception | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    /** The one use of such a result: Codec.fieldOf(String), while the biome codec is live. */
+    private static boolean climateListField(Object self, Object data, String site) {
+        return data instanceof ClimateList c && c.codec() == self
+                && site.equals("com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)"
+                        + "Lcom/mojang/serialization/MapCodec;")
+                && biomeField(c.map());
     }
 
     /** The one use of such a result: Codec.fieldOf(String), which only captures it. The
@@ -935,13 +1010,15 @@ public final class Placeholders {
 
     public static void checkCodecField(Object self, Object data, String site) {
         if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)
-                && !mappedListField(self, data, site) && !weightedElementsField(self, data, site)) {
+                && !mappedListField(self, data, site) && !weightedElementsField(self, data, site)
+                && !climateListField(self, data, site)) {
             throw used(self, site);
         }
     }
 
     /** DFU captures the default and defers the name in MapCodec.xmap.
-     * As with BlockState, neither the enum codecs, the patch codec nor
+     * As with BlockState, neither the enum codecs, the patch codec,
+     * StatePropertiesPredicate.CODEC (Codec.xmap, a Codec$2) nor
      * ExtraCodecs.POSITIVE_FLOAT and NON_EMPTY_STRING (Codec.FLOAT.validate
      * and Codec.STRING.validate, each a Codec$2) overrides
      * Codec.optionalFieldOf(String, Object) in the pinned surface. */
@@ -949,6 +1026,7 @@ public final class Placeholders {
         if (!mapped(self, data) && !DfuCodecs.admittedBlockStateCodec(self)
                 && !(DfuCodecs.admittedCodecField(self, false) && switch (callOf(self)) {
                     case "net/minecraft/core/component/DataComponentPatch#CODECLcom/mojang/serialization/Codec;",
+                         "net/minecraft/advancements/predicates/StatePropertiesPredicate#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/util/ExtraCodecs#POSITIVE_FLOATLcom/mojang/serialization/Codec;",
                          "net/minecraft/util/ExtraCodecs#NON_EMPTY_STRINGLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/levelgen/structure/placement/AbstractSpreadingStructurePlacement$FrequencyReductionMethod#CODECLcom/mojang/serialization/Codec;",

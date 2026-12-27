@@ -1597,6 +1597,29 @@ file. That Mixin adds `fromVector3d`, which overwrites the fields. Decaf does no
 way of calling it drops the numbers. Any other Mixin on `Vec3`, another Cicada build, or a selection
 that grows late closes the gate.
 
+### `int`s in a mod's own `CompoundTag`
+
+`putInt` on a tag the mod built, and `CustomData.of` of a tag with nothing else in it, are answered
+(`crates/decaf-hotspot/src/bridge/own_tag_ints.rs`). The gate is
+`crates/horizon-native-java/src/hotspot_api/own_tag_ints.rs`. It stays open only while `CustomData`,
+`IntTag` and `IntTag$Cache` have no Mixin, and each one on `CompoundTag` is a file from this list:
+
+| Mixin | SHA-256 |
+|---|---|
+| `com/ishland/c2me/base/mixin/access/INbtCompound` | `f5417fc43e6cf63ab912edc39406eb1e7df4eeaf01d29c715047384ce55ffc5a` |
+| `com/ishland/c2me/opts/allocs/mixin/MixinNbtCompound` | `4b1dcdca9c67820c318ab295cde6a78dfcee2d7a7c1bec8a60324588da38aaa0` |
+| `net/caffeinemc/mods/lithium/mixin/alloc/nbt/CompoundTagMixin` | `8387f146d1315266fe8fcbf7acc32eba4aa96daa6a4a4ceeda8f022788ae8743` |
+
+The first is an empty interface. The other two replace the tag's `HashMap` with an empty fastutil map
+and copy into a new one. They do not touch `putInt`, and a copy holds the same entries. To accept a
+new build, read its Mixin again, then change the digest here and in `PINS`. The check on the real
+files:
+
+```sh
+DECAF_OWN_TAG_INTS_JARS=/path/to/pack/mods cargo test --locked -p horizon-native-java --lib -- \
+    --ignored own_tag_ints::tests::the_packs_files_are_the_listed_ones
+```
+
 ### `MobCategory` Mixins that leave the entity builder alone
 
 `EntityType$Builder.of` and `createNothing` store the category and compare it with `CREATURE` and

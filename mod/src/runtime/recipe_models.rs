@@ -29,6 +29,7 @@ pub(crate) const RECIPE_MANAGER: &str = "net/minecraft/world/item/crafting/Recip
 pub(crate) const RECIPE_ACCESS: &str = "net/minecraft/world/item/crafting/RecipeAccess";
 pub(crate) const TRANSMUTE_RECIPE: &str = "net/minecraft/world/item/crafting/TransmuteRecipe";
 pub(crate) const CUSTOM_DATA: &str = "net/minecraft/world/item/component/CustomData";
+pub(crate) const OWN_CUSTOM_DATA: &str = "recipe-own-custom-data";
 pub(crate) const UNIT: &str = "net/minecraft/util/Unit";
 pub(crate) const EMPTY_PATCH_KEY: &str = "empty";
 pub(crate) const EMPTY_CUSTOM_DATA_KEY: &str = "empty";
@@ -516,6 +517,14 @@ impl RecipeState {
             return empty_custom_data();
         }
         let key = self.next_key("custom-data");
+        self.custom_data.insert(key.clone(), tag);
+        Value::Host(HostRef::new(HostKind::CustomData, key))
+    }
+
+    /// Non-empty data the bridge read from a mod's own tag (`hotspot_api/own_tag_ints.rs`). Its
+    /// key tells it from what any other call made.
+    pub(crate) fn alloc_own_custom_data(&mut self, tag: crate::runtime::NbtCompound) -> Value {
+        let key = self.next_key(OWN_CUSTOM_DATA);
         self.custom_data.insert(key.clone(), tag);
         Value::Host(HostRef::new(HostKind::CustomData, key))
     }

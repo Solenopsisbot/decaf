@@ -216,6 +216,36 @@ pub(crate) fn tick_ended(
     let _ = (jars, levels, facade);
 }
 
+/// Whether a jar another engine started left tasks for the first client tick. One atomic read:
+/// `lib.rs` asks on every client tick.
+pub(crate) fn client_tasks_waiting() -> bool {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::client_tasks_waiting()
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        false
+    }
+}
+
+/// The first client tick after the start: each jar another engine started runs its tasks there
+/// (`engine_hotspot::client_tick`).
+pub(crate) fn client_tick(jars: &mut [crate::LoadedJar]) {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::client_tick_begins();
+        for jar in jars
+            .iter_mut()
+            .filter(|jar| !runs_on_interpreter(&jar.row.file))
+        {
+            crate::engine_hotspot::client_tick(jar);
+        }
+    }
+    #[cfg(not(decaf_hotspot))]
+    let _ = jars;
+}
+
 /// A server stopped (`SERVER_STOPPED`, after its listeners ran): each jar another engine started
 /// lets that server go there when another may follow in this process
 /// (`engine_hotspot::server_stopped`: a client's next single player world is a new server

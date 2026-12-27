@@ -22,8 +22,14 @@ import java.util.Map;
  * contents are not known here, and every member then takes its route, counted, as before. That is
  * so for a tag the host made, and for a placeholder. It becomes so for good ({@link #forget}) the
  * first time the tag crosses to the host, as the receiver of a member this class does not run
- * ({@code putInt}, {@code merge}, {@code store}, a getter that finds an entry) or as another
+ * ({@code putString}, {@code merge}, {@code store}, a getter that finds an entry) or as another
  * call's argument: the real method may have changed the tag, and the host does not say how.
+ *
+ * <p>An {@code int} the mod put is kept as an {@link OwnInt}, which is no {@code Tag} and never
+ * leaves this class: the shim's {@code IntTag} could only be made by the host. {@code putInt} runs
+ * here only while the bridge allows it ({@code bridge/own_tag_ints.rs}). A call that would hand
+ * the entry out ({@code get}, {@code remove}, or a {@code put} over it) or copy it takes its route,
+ * and the tag is unknown from then on. {@link #ints} is the one reader.
  */
 public final class CompoundTags {
     private CompoundTags() {}
@@ -39,6 +45,18 @@ public final class CompoundTags {
     static final int SIZE = 7;
     static final int IS_EMPTY = 8;
     static final int GET_OR = 9;
+    static final int PUT_INT = 10;
+
+    /** An entry {@code putInt} made: what {@code IntTag.valueOf(value)} holds. */
+    private record OwnInt(int value) {}
+
+    /**
+     * The map of {@code new CompoundTag()}. Only this one takes an {@link OwnInt}: the mod may
+     * hold the map it gave {@code CompoundTag(Map)}, and would find the record in it.
+     */
+    private static final class OwnMap extends HashMap<Object, Object> {
+        private static final long serialVersionUID = 1L;
+    }
 
     private static final String COMPOUND = "net.minecraft.nbt.CompoundTag";
     private static final String LIST = "net.minecraft.nbt.ListTag";
@@ -74,9 +92,10 @@ public final class CompoundTags {
         if (op == INIT || op == INIT_MAP) {
             // CompoundTag() is this(new HashMap()); CompoundTag(Map) is this.tags = tags. Another
             // map class could run a mod's code from forget(), which holds the bridge.
-            Object map = op == INIT ? new HashMap<>() : args[0];
+            Object map = op == INIT ? new OwnMap() : args[0];
             Field field = CONTENTS.get(tag.getClass());
-            if (field == null || map == null || map.getClass() != HashMap.class) return args;
+            if (field == null || map == null
+                    || op == INIT_MAP && map.getClass() != HashMap.class) return args;
             field.set(tag, map);
             return null;
         }
@@ -87,13 +106,16 @@ public final class CompoundTags {
                 return copyable(tag, 0) ? copy(tag) : args;
             case CONTAINS:
                 return tags.containsKey(args[0]);
-            case GET:
-                return tags.get(args[0]);
+            case GET: {
+                Object entry = tags.get(args[0]);
+                return entry instanceof OwnInt ? args : entry;
+            }
             case PUT:
                 // Vanilla stores a null, NeoForge throws: the route's.
-                return args[1] == null ? args : tags.put(args[0], args[1]);
+                return args[1] == null || tags.get(args[0]) instanceof OwnInt
+                        ? args : tags.put(args[0], args[1]);
             case REMOVE:
-                return tags.remove(args[0]);
+                return tags.get(args[0]) instanceof OwnInt ? args : tags.remove(args[0]);
             case SIZE:
                 return tags.size();
             case IS_EMPTY:
@@ -102,9 +124,33 @@ public final class CompoundTags {
                 // getBooleanOr, getIntOr, getStringOr: no entry is no NumericTag or StringTag, so
                 // the fallback. An entry's value is the host's to read.
                 return tags.containsKey(args[0]) ? args : args[1];
+            case PUT_INT:
+                // tags.put(key, IntTag.valueOf(value)), and the old entry is dropped.
+                if (!(tags instanceof OwnMap) || !(args[1] instanceof Integer value)) return args;
+                tags.put(args[0], new OwnInt(value));
+                return null;
             default:
                 throw new IllegalArgumentException("CompoundTag op " + op);
         }
+    }
+
+    /**
+     * The entries of {@code tag} as key, {@code Integer}, key, ... when it is a non-empty tag
+     * whose contents are known and all {@code int}s under real keys. Null otherwise. Changes
+     * nothing, and runs with the bridge's state held, so it only touches JDK classes.
+     */
+    public static Object[] ints(Object tag) throws IllegalAccessException {
+        if (tag == null || !tag.getClass().getName().equals(COMPOUND)) return null;
+        Map<Object, Object> tags = tags(tag);
+        if (tags == null || tags.isEmpty()) return null;
+        ArrayList<Object> out = new ArrayList<>();
+        for (Map.Entry<Object, Object> entry : tags.entrySet()) {
+            if (!(entry.getKey() instanceof String key)
+                    || !(entry.getValue() instanceof OwnInt own)) return null;
+            out.add(key);
+            out.add(own.value());
+        }
+        return out.toArray();
     }
 
     private static Object contents(Object tag) throws IllegalAccessException {

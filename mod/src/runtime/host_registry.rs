@@ -1085,6 +1085,7 @@ impl crate::runtime::StdHost {
                 handle.key() == ROOT_HANDLE
                     || self.is_simple_registry(&Value::Host(handle.clone()))
                     || self.jar_registries.contains(id)
+                    || self.is_unrun_root_entry(id)
                     || crate::runtime::vanilla_registries::is_built_in(id)
                     || (neoforge && crate::runtime::neoforge_registries::is_built_in(id))
             }),

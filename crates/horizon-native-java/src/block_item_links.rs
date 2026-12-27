@@ -117,26 +117,52 @@ impl StdHost {
     /// The caller knows the JVM's classes and answers for what they override
     /// ([`Self::keyed_by_identity`]).
     pub fn block_item_put(&self, r: &MethodRef, item: &Value, args: &[Value]) -> Option<Value> {
+        self.check_block_item_put(r, item, args).ok()
+    }
+
+    /// The same preflight with the first unmet condition for bridge diagnostics.
+    /// The reason never includes mod-provided strings or values.
+    pub fn check_block_item_put(
+        &self,
+        r: &MethodRef,
+        item: &Value,
+        args: &[Value],
+    ) -> Result<Value, &'static str> {
         let [map, value] = args else {
-            return None;
+            return Err("arguments");
         };
-        let map = unknown_value_call(map)?;
+        let map = unknown_value_call(map).ok_or("missing counted map")?;
         if !matches!(r.owner.as_str(), BLOCK_ITEM | GAME_MASTER)
             || (r.name.as_str(), r.descriptor.as_str()) != REGISTER_BLOCKS
-            || (&*map.owner, &*map.name, &*map.descriptor) != BY_BLOCK
-            || same_java_object(item, value) != Some(true)
         {
-            return None;
+            return Err("method");
         }
-        let block = self.item_blocks.get(jar_object::object_key(item)?)?;
-        jar_object::object_key(block)?;
-        // The call may name `BlockItem` for a `GameMasterBlockItem`, so both are always asked.
-        (self.block_item_exact()
-            && [("<init>", CONSTRUCTOR), GET_BLOCK, REGISTER_BLOCKS]
-                .iter()
-                .all(|(name, descriptor)| self.game_method_exact(GAME_MASTER, name, descriptor))
-            && self.game_static_final_kept(BY_BLOCK.0, BY_BLOCK.1, BY_BLOCK.2))
-        .then(|| block.clone())
+        if (&*map.owner, &*map.name, &*map.descriptor) != BY_BLOCK {
+            return Err("different map");
+        }
+        if same_java_object(item, value) != Some(true) {
+            return Err("item identity");
+        }
+        let key = jar_object::object_key(item).ok_or("item key")?;
+        let block = self
+            .item_blocks
+            .get(key)
+            .ok_or("missing constructor block")?;
+        jar_object::object_key(block).ok_or("block key")?;
+        // A GameMasterBlockItem can also call this through BlockItem.
+        if !self.block_item_exact() {
+            return Err("BlockItem methods or field");
+        }
+        if ![("<init>", CONSTRUCTOR), GET_BLOCK, REGISTER_BLOCKS]
+            .iter()
+            .all(|(name, descriptor)| self.game_method_exact(GAME_MASTER, name, descriptor))
+        {
+            return Err("GameMasterBlockItem methods");
+        }
+        if !self.game_static_final_kept(BY_BLOCK.0, BY_BLOCK.1, BY_BLOCK.2) {
+            return Err("BY_BLOCK initialization or field");
+        }
+        Ok(block.clone())
     }
 
     /// Whether no selected Mixin gives one of `classes`, a block's class and its superclasses,
@@ -455,6 +481,10 @@ mod tests {
 
         // The key: never recorded, unknown, null or vanilla's.
         assert_eq!(StdHost::new().block_item_put(&put, &item, &args), None);
+        assert_eq!(
+            StdHost::new().check_block_item_put(&put, &item, &args),
+            Err("missing constructor block")
+        );
         for key_block in [
             unknown_value(&call("demo/Blocks", "MARKER", BLOCK_DESC)),
             Value::Ref(None),

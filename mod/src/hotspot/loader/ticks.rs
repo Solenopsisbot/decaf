@@ -184,7 +184,11 @@ pub(crate) fn run<'vm>(
         let report = crate::hotspot::bridge::try_with(|s| s.empty_server_arguments)
             .map_err(|e| format!("reading Fabric server argument source: {e:?}"))
             .and_then(|verified| {
-                ticks(&mut env, args, &start, &mut session).map(|report| (verified, report))
+                // These are server ticks: they run no client task.
+                let undrained = super::count_undrained_client_tasks()?;
+                let mut report = ticks(&mut env, args, &start, &mut session)?;
+                super::report_undrained_client_tasks(&mut report, undrained);
+                Ok((verified, report))
             });
         // The supervised workers stop here, not after the entrypoints (threads.md §7.6).
         let shutdown = session.close(&mut env);

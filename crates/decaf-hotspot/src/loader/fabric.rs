@@ -524,6 +524,7 @@ impl Plan {
                 if simple {
                     s.admit_client_simple_registries();
                 }
+                s.install_unrun_root_entries(if simple { CLIENT_ROOT_ENTRIES } else { &[] });
             })
             .map_err(|e| format!("installing delayed registry freeze: {e:?}"))?;
         }
@@ -805,6 +806,21 @@ fn root_plan(paths: &[String], rows: &[String]) -> Option<String> {
 const CLIENT_SIMPLE_REGISTRY_PATHS: usize = 389;
 const CLIENT_SIMPLE_REGISTRY_PLAN: &str =
     "7f13136a5fcfbb8ab44834e36b25cd6edab94812f97d53afde6ba14979dbc48f";
+
+/// Root entries of that same selection which its bootstrap pass leaves unrun: mixin, handler and
+/// registry id.
+///
+/// Repurposed Structures 7.8.5 injects at `BuiltInRegistries.<clinit>` RETURN, in a required config
+/// without a plugin. `RSConditionsRegistry.<clinit>` then runs `FabricRegistryBuilder.create(key)
+/// .buildAndRegister()`, a plain `MappedRegistry` written to the root. That initializer has one
+/// `return`, after `REGISTRY` is set, and a throw in it would end the launch. No other class in the
+/// pack builds this id. Moog's Structure Lib injects there too, so the pass orders neither and
+/// counts both.
+const CLIENT_ROOT_ENTRIES: &[(&str, &str, &str)] = &[(
+    "com/telepathicgrunt/repurposedstructures/mixins/resources/BuiltInRegistriesMixin",
+    "repurposedstructures_initCustomRegistries",
+    "repurposed_structures:json_conditions",
+)];
 
 /// Whether this client is the reviewed selection: every archive in class-path order, then
 /// [`root_plan`]. The count is checked first, so another pack hashes nothing.

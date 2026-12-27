@@ -693,6 +693,34 @@ fn neoforge_and_fabric_anonymous_stream_codec_numbers_match_loader_layout() {
             "net/minecraft/network/codec/ByteBufCodecs$22",
         ),
         (
+            "fromCodec",
+            "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;",
+            &[Value::Ref(None)],
+            "net/minecraft/network/codec/ByteBufCodecs$19",
+            "net/minecraft/network/codec/ByteBufCodecs$25",
+        ),
+        (
+            "fromCodecTrusted",
+            "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;",
+            &[Value::Ref(None)],
+            "net/minecraft/network/codec/ByteBufCodecs$19",
+            "net/minecraft/network/codec/ByteBufCodecs$25",
+        ),
+        (
+            "fromCodecWithRegistries",
+            "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;",
+            &[Value::Ref(None)],
+            "net/minecraft/network/codec/ByteBufCodecs$20",
+            "net/minecraft/network/codec/ByteBufCodecs$26",
+        ),
+        (
+            "fromCodecWithRegistriesTrusted",
+            "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;",
+            &[Value::Ref(None)],
+            "net/minecraft/network/codec/ByteBufCodecs$20",
+            "net/minecraft/network/codec/ByteBufCodecs$26",
+        ),
+        (
             "optional",
             "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
             std::slice::from_ref(&int_codec),
@@ -756,6 +784,42 @@ fn neoforge_and_fabric_anonymous_stream_codec_numbers_match_loader_layout() {
         };
         assert_eq!(hf.class(), Some(*fab_cls), "fabric {name}");
         assert_eq!(hn.class(), Some(*nf_cls), "neoforge {name}");
+    }
+
+    // A codec from a counted call, or an accounter only the caller has, leaves the call counted.
+    for (name, accounter) in [
+        ("fromCodec", "defaultQuota"),
+        ("fromCodecTrusted", "unlimitedHeap"),
+        ("fromCodecWithRegistries", "defaultQuota"),
+        ("fromCodecWithRegistriesTrusted", "unlimitedHeap"),
+    ] {
+        let mut m = crate::MethodRef {
+            owner: BB.into(),
+            name: name.into(),
+            descriptor:
+                "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;".into(),
+        };
+        let build =
+            |m: &crate::MethodRef, args: &[Value]| crate::stream_codec::static_call(m, args, false);
+        let null = Value::Ref(None);
+        let first = build(&m, std::slice::from_ref(&null)).unwrap();
+        assert_ne!(
+            Some(&first),
+            build(&m, std::slice::from_ref(&null)).as_ref(),
+            "{name} allocates"
+        );
+        let Value::Host(handle) = &first else {
+            panic!("{name}");
+        };
+        assert_eq!(
+            handle.held().get(3),
+            Some(&Value::Ref(Some(accounter.into()))),
+            "{name}"
+        );
+        let unknown = crate::unknown_value(&m);
+        assert!(build(&m, &[unknown]).is_none(), "{name}");
+        m.descriptor = "(Lcom/mojang/serialization/Codec;Ljava/util/function/Supplier;)Lnet/minecraft/network/codec/StreamCodec;".into();
+        assert!(build(&m, &[null.clone(), null]).is_none(), "{name}");
     }
 
     // NB1: STREAM_CODEC_CLASS_SIDE.owns rejects non-canonical spellings ($+1, $01, $0, out-of-range).

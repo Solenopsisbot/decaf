@@ -40,6 +40,7 @@ mod holder_references;
 mod item_values;
 mod lanes;
 pub(crate) mod mining_speed;
+mod own_tag_ints;
 pub mod owner_shutdown;
 pub(crate) mod placement;
 mod player_identity;
@@ -51,6 +52,7 @@ mod schema_flag;
 mod server_objects;
 mod server_views;
 pub(crate) mod stack_window;
+mod state_predicates;
 mod stream_captures;
 mod transfer;
 mod vanilla_statics;
@@ -216,6 +218,8 @@ pub struct State {
     item_values: item_values::Session,
     /// The numbers of the `Vec3`s a mod built, by handle (`vec3_values.rs`).
     vec3: vec3_values::Coordinates,
+    /// Whether a mod's `putInt` may still be kept (`own_tag_ints.rs`).
+    own_tag_ints: own_tag_ints::Numbers,
     /// The mod block's placement that runs now (`placement.rs`).
     placement: Option<placement::Open>,
     /// A counted public static final Holder, or `MANIPULATORS`, has one root per verified
@@ -542,6 +546,9 @@ pub struct Backend {
     poi_register_open: bool,
     /// A mod stored `PoiTypes.TYPE_BY_STATE` itself, so a `put` may do anything. Never cleared.
     poi_map_replaced: bool,
+    /// Something called `BlockFamilies.familyBuilder`, so its map may hold families
+    /// `block_enums.rs` does not know. Never cleared.
+    block_family_added: bool,
     /// The shim classes, to tell an object the JVM allocated from one.
     facts: Arc<Facts>,
 }
@@ -947,6 +954,7 @@ const COMPOUND_TAG_OPS: &[(&str, &str, jint)] = &[
         "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
         9,
     ),
+    ("putInt", "(Ljava/lang/String;I)V", own_tag_ints::PUT_INT),
 ];
 
 const GSON_HELPER: &str = "net/minecraft/util/GsonHelper";
@@ -2486,6 +2494,7 @@ impl State {
             poi_map_exposed: false,
             poi_register_open: false,
             poi_map_replaced: false,
+            block_family_added: false,
             facts: Arc::clone(&facts),
         };
         // w1220 P5: this bridge marks the file root for a registration's own Fabric effects
@@ -2528,6 +2537,7 @@ impl State {
             session_pins: BTreeMap::new(),
             item_values: item_values::Session::default(),
             vec3: vec3_values::Coordinates::default(),
+            own_tag_ints: own_tag_ints::Numbers::default(),
             placement: None,
             counted_holder_fields: BTreeMap::new(),
             player_list_class: None,
@@ -3638,6 +3648,24 @@ impl State {
     /// `run_work`.
     pub fn take_deferred_work(&mut self, serial: usize) -> Option<DeferredPin> {
         self.deferred_pins.remove(&serial)
+    }
+
+    /// A Fabric `main` or `client` entrypoint is about to run. `Minecraft.submit` keeps its task
+    /// only on the pinned release surface, whose methods the queue was read from.
+    pub(crate) fn begin_client_entrypoints(&mut self) {
+        let pinned = self.pinned_fabric_surface();
+        let host = self.backend.host();
+        host.begin_client_entrypoints();
+        if pinned {
+            host.accept_client_tasks();
+        }
+    }
+
+    /// The next submitted client task and its pinned runner. The inner `None` is a task whose
+    /// future never reached Java.
+    pub(crate) fn take_client_task(&mut self) -> Option<Option<DeferredPin>> {
+        let serial = self.backend.host().take_client_task()?;
+        Some(self.take_deferred_work(serial))
     }
 
     /// The value a Java object adopted through `Bridge.adopt` stands for.
@@ -4836,6 +4864,11 @@ impl State {
         {
             return None;
         }
+        // Only what `own_tag_ints.rs` made. `EMPTY` is one object, and no other producer's
+        // answer was checked against the launch's Mixins.
+        if exact == own_tag_ints::CUSTOM_DATA && !hotspot_api::own_custom_data(handle) {
+            return None;
+        }
         if exact == FILE_TO_ID
             && (!self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts)
@@ -4882,6 +4915,7 @@ impl State {
     /// add, addAll, and every other operation still refuse. The only codec
     /// sources eligible here are the actual pinned SpawnerData map codec and,
     /// for the `Codec` overload, the live counted `BlockState.CODEC` placeholder.
+    /// `Climate.ParameterList.codec` takes the same way for a field of `Biome.CODEC`.
     /// Any other operand takes the ordinary counted call.
     fn counted_weighted<'l>(
         &mut self,
@@ -4910,6 +4944,25 @@ impl State {
         let epoch = FACTS_EPOCH.load(Ordering::Acquire);
         let source = match (route.kind, r.name.as_str(), argument) {
             (RouteKind::Static, "builder", None) if recv.is_null() => JObject::null(),
+            (RouteKind::Static, "codec", Some(arg)) if r.owner == CLIMATE_LIST => {
+                // The game names the element codec inside this call. Only DFU's
+                // own field over the live Biome.CODEC placeholder is known to
+                // run no mod code there.
+                if !recv.is_null()
+                    || !self.backend.host().climate_list_codec_exact()
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/Placeholders",
+                            "biomeField",
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&arg)],
+                        )?
+                        .z()?
+                {
+                    return Ok(None);
+                }
+                arg
+            }
             (RouteKind::Static, "codec", Some(arg))
                 if recv.is_null() && r.descriptor == WEIGHTED_ELEMENTS_DESC =>
             {
@@ -6199,6 +6252,18 @@ impl State {
             {
                 return Err(Fail::Refuse("unaudited component patch shim".into()));
             }
+            if carrier == own_tag_ints::CUSTOM_DATA
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isCustomDataShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited CustomData shim".into()));
+            }
             if carrier == FILE_TO_ID
                 && !env
                     .call_static_method(
@@ -6675,19 +6740,29 @@ impl State {
         // 11..17 MAP_CODEC.codec() (MapCodecCodec), ExtraCodecs 501..513
         // FLOAT.validate and 763..776 STRING.validate (Codec$2). None
         // overrides a registration default. DensityFunction 9..33 stores
-        // RegistryCodecs.holder(..).xmap (Codec$2). Biome.LIST_CODEC 34..43 is
-        // RegistryCodecs.holderSet: a HolderSetCodec, which overrides none.
+        // RegistryCodecs.holder(..).xmap (Codec$2) and VerticalAnchor 0..36
+        // Codec.xor(..).xmap (Codec$2). NormalNoise 21..30, DimensionType
+        // 135..144 and Biome.CODEC 22..31 store RegistryCodecs.holder: a
+        // RegistryFileCodec. Biome.LIST_CODEC 34..43 is
+        // RegistryCodecs.holderSet: a HolderSetCodec. Neither class overrides
+        // a registration default.
+        // StatePropertiesPredicate 25..43 stores Codec.xmap over another
+        // xmap of UnboundedMapCodec, which inherits it (Codec$2).
         // A selected Mixin that could change the stored codec leaves the
         // read an ordinary counted placeholder.
-        let biome_list =
-            field.owner == "net/minecraft/world/level/biome/Biome" && field.name == "LIST_CODEC";
-        let declaration = biome_list
+        let biome = field.owner == "net/minecraft/world/level/biome/Biome"
+            && matches!(field.name, "CODEC" | "LIST_CODEC");
+        let declaration = biome
             || matches!(
                 (field.owner, field.name),
                 (
                     "net/minecraft/client/resources/model/sprite/Material",
                     "CODEC"
                 ) | ("net/minecraft/world/phys/Vec2", "CODEC")
+                    | (
+                        "net/minecraft/advancements/predicates/StatePropertiesPredicate",
+                        "CODEC"
+                    )
                     | ("net/minecraft/network/chat/Style$Serializer", "CODEC")
                     | (
                         "net/minecraft/util/ExtraCodecs",
@@ -6697,15 +6772,21 @@ impl State {
                         "net/minecraft/world/level/levelgen/densityfunction/DensityFunction",
                         "CODEC"
                     )
+                    | (
+                        "net/minecraft/world/level/levelgen/synth/NormalNoise",
+                        "CODEC"
+                    )
+                    | ("net/minecraft/world/level/levelgen/VerticalAnchor", "CODEC")
+                    | ("net/minecraft/world/level/dimension/DimensionType", "CODEC")
             );
         let compound = field.owner == "net/minecraft/nbt/CompoundTag" && field.name == "CODEC";
         // Unit.<clinit> 19..25 stores MapCodec.unitCodec(INSTANCE). It gets
         // none of the registration defaults, only Codec.orElse(value).
         let unit = field.owner == "net/minecraft/util/Unit" && field.name == "CODEC";
-        let unchanged = if biome_list {
-            // Lithostitched's own Mixin wraps the codec inside the set codec.
-            // The defaults hold all the same. Its name and data are refused.
-            self.backend.host().game_biome_list_codec_kept()
+        let unchanged = if biome {
+            // Lithostitched's own Mixin wraps the codec inside both of these.
+            // The defaults hold all the same. Their names and data are refused.
+            self.backend.host().game_biome_codec_kept(field.name)
         } else {
             (declaration || compound || unit)
                 && self
@@ -6825,6 +6906,7 @@ impl State {
                 | WEIGHTED_NONEMPTY_CALL
                 | WEIGHTED_BUILD_CALL
                 | WEIGHTED_BUILDER_CALL
+                | CLIMATE_LIST_CALL
         ) && let Some(id) = self.handles.id(&value)
         {
             let obj = self.object_for(env, id)?;
@@ -6901,17 +6983,18 @@ impl State {
 
     /// Construct a `DeferredWork` `CompletableFuture` (and, when backed by a queued
     /// `ParallelDispatchEvent#enqueueWork` task, its JDK `AsyncRun`/`AsyncSupply` runner via
-    /// `Lifecycle.createDeferredWork`, matching NeoForge 26.3.0.101 `DeferredWorkQueue`).
+    /// `Lifecycle.createDeferredWork`, matching NeoForge 26.3.0.101 `DeferredWorkQueue`). A
+    /// `Runnable` waiting in `Minecraft.submit`'s queue gets the same pair.
     fn create_deferred_work<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         handle: &HostRef,
     ) -> Result<(JObject<'l>, Option<GlobalRef>), Fail> {
-        let task = handle
-            .key()
-            .parse::<usize>()
-            .ok()
-            .and_then(|serial| self.backend.host().neoforge_deferred_task(serial));
+        let task = handle.key().parse::<usize>().ok().and_then(|serial| {
+            let host = self.backend.host();
+            host.neoforge_deferred_task(serial)
+                .or_else(|| Some((host.client_task(serial)?, false)))
+        });
         if let Some((work_val, supplier)) = task {
             let work_global = self.pinned_object_for(&work_val);
             let work_local = if work_global.is_none() {
@@ -7632,6 +7715,11 @@ impl State {
         {
             return Ok(answer);
         }
+        if let Some(answer) =
+            self.state_predicate_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
+            return Ok(answer);
+        }
         if let Some(answer) = self.entity_data_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
@@ -7642,6 +7730,9 @@ impl State {
             return Ok(answer);
         }
         if let Some(answer) = self.vec3_answer(env, &route, receiver.as_ref(), args)? {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.own_custom_data_answer(env, &route, recv, args)? {
             return Ok(answer);
         }
         if let Some(answer) =
@@ -9498,6 +9589,9 @@ pub(crate) enum Produced<'l> {
     HolderReference(holder_references::Call<'l>),
     /// Calls a builder's own routes, and a mod's handler, with the state released.
     AttributeBuilder(attribute_builders::Call<'l>),
+    /// A `StatePropertiesPredicate` builder or its product (`state_predicates.rs`), made through
+    /// their own constructor routes with the state released.
+    StatePredicate(state_predicates::Call),
     /// A mod's own `PoiType`, or a call of `PoiTypes` or `PoiHelper` (`poi_types.rs`), run with the
     /// state released.
     PoiType(poi_types::Call<'l>),
@@ -10360,6 +10454,8 @@ const WEIGHTED_BUILD_CALL: &str = "net/minecraft/util/random/WeightedList$Builde
 const WEIGHTED_CODEC_CALL: &str = "net/minecraft/util/random/WeightedList#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_CALL: &str = "net/minecraft/util/random/WeightedList#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_NONEMPTY_CALL: &str = "net/minecraft/util/random/WeightedList#nonEmptyCodec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
+const CLIMATE_LIST: &str = "net/minecraft/world/level/biome/Climate$ParameterList";
+const CLIMATE_LIST_CALL: &str = "net/minecraft/world/level/biome/Climate$ParameterList#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_DESC: &str =
     "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 
@@ -10380,6 +10476,10 @@ fn weighted_method(route: &Route) -> bool {
         ) | (
             WEIGHTED_LIST,
             "nonEmptyCodec",
+            "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
+        ) | (
+            CLIMATE_LIST,
+            "codec",
             "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
         ) | (
             WEIGHTED_LIST,
@@ -10652,6 +10752,15 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::Equipment(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::StatePredicate(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
@@ -11365,6 +11474,11 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
         why: "Fabric fdcd7c055 only. Carriers.isJsonConverterShim verifies the final record, routed Object methods, fields and absence of interfaces.",
     },
     ExactShimEntry {
+        class: own_tag_ints::CUSTOM_DATA,
+        pin: PinPolicy::ValueObject("fresh per CustomData.of of a mod's own tag, never EMPTY"),
+        why: "fdcd7c055 final Object subclass, no interfaces, routed Object methods verified by Carriers.isCustomDataShim",
+    },
+    ExactShimEntry {
         class: BLOCK_ITEM_ID,
         pin: PinPolicy::ValueObject("fresh per create, holds its two interned keys while live"),
         why: "Fabric fdcd7c055 final Record, no interfaces, routed Object methods and ResourceKey identity verified by Carriers.isBlockItemIdShim",
@@ -11478,6 +11592,7 @@ fn is_entity_type_handle(handle: &HostRef) -> bool {
 /// - `EntityType`, `BlockEntityType` (2 subclasses), `MobEffect` (15 subclasses),
 ///   `Attribute` (2 subclasses), `ParticleType` (6 subclasses), `MenuType` (2 subclasses),
 ///   `GameRule` (0 overrides each).
+/// - `BlockFamily` (no subclass, 0 overrides), which the static map of `BlockFamilies` holds.
 ///
 /// Explicitly excluded (stay counted): `game/block-state/` and `game/default-block-state/`
 /// (`BlockState` inherits `StateHolder#hashCode()`/`equals()`), `game/registry/` (interface),
@@ -11493,6 +11608,7 @@ fn is_identity_hashed_registry_object(handle: &HostRef) -> bool {
     let key = handle.key();
     [
         "game/block/",
+        "game/block-family/",
         "client/block/",
         "game/item/",
         "client/item/",
@@ -12573,9 +12689,13 @@ extern "system" fn call<'l>(
                     return answer;
                 }
             }
-            // A `CompoundTag` whose contents are the mod's own, likewise.
+            // A `CompoundTag` whose contents are the mod's own, likewise. `putInt` asks first
+            // whether its number may be kept, and gives the state back before Java runs.
             Some(Fast::CompoundTag(op)) => {
-                if let Some(answer) = compound_tag(&mut env, op, &recv, &args) {
+                if (op != own_tag_ints::PUT_INT
+                    || access(State::keeps_own_tag_ints).unwrap_or(false))
+                    && let Some(answer) = compound_tag(&mut env, op, &recv, &args)
+                {
                     return answer;
                 }
             }

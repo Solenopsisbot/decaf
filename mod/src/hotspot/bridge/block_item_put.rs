@@ -60,35 +60,43 @@ impl State {
         recv: &JObject,
         args: &[Value],
     ) -> Result<bool, Fail> {
-        let Some(item) = receiver.filter(|value| java_allocated(value)) else {
-            return Ok(false);
-        };
-        if route.kind != RouteKind::Virtual
-            || route.member.name != "registerBlocks"
-            || !self.pinned_fabric_surface()
-            || !self.routes.uses_facts(&self.facts)
-        {
+        if route.member.name != "registerBlocks" || route.kind != RouteKind::Virtual {
             return Ok(false);
         }
-        let Some(block) = self
+        // The ordinary refusal names the counted map, which does not identify
+        // which requirement for writing through it failed. Log only the first
+        // missed preflight per process and leave all refusal accounting intact.
+        let decline = |reason: &'static str| {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| eprintln!("decaf: BlockItem.registerBlocks declined: {reason}"));
+            Ok(false)
+        };
+        let Some(item) = receiver.filter(|value| java_allocated(value)) else {
+            return decline("receiver");
+        };
+        if !self.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts) {
+            return decline("surface");
+        }
+        let block = match self
             .backend
             .host()
-            .block_item_put(&route.member, item, args)
-            .filter(java_allocated)
-        else {
-            return Ok(false);
+            .check_block_item_put(&route.member, item, args)
+        {
+            Ok(block) if java_allocated(&block) => block,
+            Ok(_) => return decline("block origin"),
+            Err(reason) => return decline(reason),
         };
         let (Some(item_id), Some(block_id)) = (self.handles.id(item), self.handles.id(&block))
         else {
-            return Ok(false);
+            return decline("handles");
         };
         // Also caches the class for the comparison below.
         if !self.is_instance_of(env, recv, BLOCK_ITEM)? {
-            return Ok(false);
+            return decline("item class");
         }
         let key = self.object_for(env, block_id)?;
         if key.is_null() {
-            return Ok(false);
+            return decline("block object");
         }
         let block_item = <&JClass>::from(self.jclasses[BLOCK_ITEM].as_obj());
         let object = env.find_class("java/lang/Object")?;
@@ -100,7 +108,7 @@ impl State {
         env.delete_local_ref(object)?;
         env.delete_local_ref(key)?;
         if !plain || !self.backend.host().keyed_by_identity(&classes) {
-            return Ok(false);
+            return decline("key or method overrides");
         }
         // The map holds the item for as long as the game runs.
         self.pin_for_session(env, item_id, recv)?;

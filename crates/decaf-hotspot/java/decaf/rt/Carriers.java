@@ -354,6 +354,23 @@ public final class Carriers {
         }
     }
 
+    // bridge/item_values.rs: a CookingFuel, its constant burn time and its named speed keep the
+    // mod's values in their real fields. The two interfaces are the types those fields declare.
+    static boolean isCookingFuelSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/world/level/storage/loot/providers/number/floats/ResolvableFloat", "ca2efbd8b8dc8a05428187cde91773692dfbc271fa5e7ed688c431f55b2bf955"},
+                {"net/minecraft/world/level/storage/loot/providers/number/floats/ResolvableFloat$Reference", "199feac845c4e1f75e6e80137049024b180911e458eb02ddcf42f77e1cd5ea12"},
+                {"net/minecraft/world/level/storage/loot/providers/number/ints/ResolvableInt", "ba4e06fd55725cb0afec57ea2beda1031e7d632e2d3bc64b3fca652cce8248d9"},
+                {"net/minecraft/world/level/storage/loot/providers/number/ints/ResolvableInt$Constant", "b6da6372ecc0eddcc37adc5936f032f8ce091c49338338a5cca21c88d492e5ce"},
+                {"net/minecraft/world/item/component/CookingFuel", "18550b94a16fec0408903e3b6919578fc3461750e6d7e83d7d72694246ef6111"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Repeated implicit throws at a hot call site can lose their diagnostic even
     // when details are enabled. Sample the startup setting once on first use.
     static boolean hasImplicitNullDetails() {
@@ -423,6 +440,20 @@ public final class Carriers {
                 {"net/minecraft/world/entity/ai/attributes/Attributes", "f71b644dc47ed378cdb64b377fdf46f7597ff8d23f1007b3db8f6620c78dd19c"},
                 {"net/minecraft/world/entity/LivingEntity", "a281087d01679d87b7c4ae3029706c9e829f76d89f1d92a3511eeb82accff18a"},
                 {"net/minecraft/world/entity/Mob", "a3c71e89f6db564b84fce80fb1b11e557799f4ad76c765734e4929a42f20c9cb"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // bridge/state_predicates.rs: the record keeps its list in its real field. The builder only
+    // routes, and its shim calls the boxed bridge for every member.
+    static boolean isStatePredicateSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/advancements/predicates/StatePropertiesPredicate", "466a717d5039ba4a55e38f1f13d0a4241871c9de5413370812c0f752f2a5dbb6"},
+                {"net/minecraft/advancements/predicates/StatePropertiesPredicate$Builder", "1355fe35d60f6c6145335f14a0fc7b323da42aebc8e1e6f33cf94cdfd8e54745"},
             };
             return pinnedSurface(pins);
         } catch (Throwable unavailable) {
@@ -1018,6 +1049,16 @@ public final class Carriers {
         } catch (Throwable unavailable) {
             return false;
         }
+    }
+
+    /**
+     * A final {@code CustomData} with no interface, whose {@code Object} methods are all bridge
+     * stubs. Its {@code tag} field stays null: every reader of it is a stub too.
+     */
+    static boolean isCustomDataShim(Class<?> cls) {
+        String owner = "net/minecraft/world/item/component/CustomData";
+        return cls != null && cls == load(owner) && cls.getSuperclass() == Object.class
+                && cls.getInterfaces().length == 0 && isSafeFinalShim(owner);
     }
 
     /** Only the pinned Fabric json(String) factory can initialize these final fields. */

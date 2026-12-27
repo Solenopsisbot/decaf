@@ -1,9 +1,18 @@
 //! 26.3 methods whose operands are already JVM constants, and whose results are such
-//! constants or a library object over them.
+//! constants or a library object over them. Also `BlockFamilies.getFamily` and `BlockFamily.get`,
+//! whose variant is such a constant (horizon-native-java `block_families.rs`).
 //! Match the live parent field, so a name in another loader cannot qualify.
 use super::*;
 
 const VARIANT: &str = "net/minecraft/data/BlockFamily$Variant";
+const FAMILY: &str = "net/minecraft/data/BlockFamily";
+const FAMILIES: &str = "net/minecraft/data/BlockFamilies";
+const FAMILY_DESC: &str = "Lnet/minecraft/data/BlockFamily;";
+const BLOCK_DESC: &str = "Lnet/minecraft/world/level/block/Block;";
+const GET_FAMILY: &str =
+    "(Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/data/BlockFamily;";
+const GET_MEMBER: &str =
+    "(Lnet/minecraft/data/BlockFamily$Variant;)Lnet/minecraft/world/level/block/Block;";
 const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorType";
 const DYE: &str = "net/minecraft/world/item/DyeColor";
 const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
@@ -52,6 +61,13 @@ const RECIPES: &[(&str, &str)] = &[
 const SLOTS: &[&str] = &[
     "MAINHAND", "OFFHAND", "FEET", "LEGS", "CHEST", "HEAD", "BODY", "SADDLE",
 ];
+
+/// Whether entering `member` puts a family in `BlockFamilies`' private map. In 26.3 only
+/// `familyBuilder` does, which Fabric's data generation API makes public. How the call ends does
+/// not matter, since a call Decaf refuses is one the game runs.
+pub(super) fn adds_family(member: &MethodRef) -> bool {
+    member.owner == FAMILIES && member.name == "familyBuilder"
+}
 
 impl State {
     fn block_enum_name(
@@ -117,7 +133,7 @@ impl State {
         let r = &route.member;
         if !matches!(
             r.owner.as_str(),
-            VARIANT | GROUP | ARMOR | DYE | PLANE | DIRECTION
+            VARIANT | FAMILIES | FAMILY | GROUP | ARMOR | DYE | PLANE | DIRECTION
         ) || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -179,6 +195,30 @@ impl State {
                     return Ok(None);
                 };
                 intern_string(env, group)?
+            }
+            // `MAP.get(block)`, `null` for the base of no family. An unproven block, a Mixin that
+            // may change the families and a family added since leave it counted.
+            (RouteKind::Static, FAMILIES, "getFamily", GET_FAMILY, 1)
+                if recv.is_null() && !self.backend.block_family_added =>
+            {
+                let input = env.get_object_array_element(args.expect("one argument"), 0)?;
+                let block = self.decode_value(env, &input, "Ljava/lang/Object;")?;
+                let Some(family) = self.backend.host().block_family(&block) else {
+                    return Ok(None);
+                };
+                self.encode_value(env, family, FAMILY_DESC)?
+            }
+            // `variants.get(variant)` of a family answered above. A mod's own family stays counted.
+            (RouteKind::Virtual, FAMILY, "get", GET_MEMBER, 1) if !recv.is_null() => {
+                let input = env.get_object_array_element(args.expect("one argument"), 0)?;
+                let Some(variant) = self.block_enum_name(env, &input, VARIANT)? else {
+                    return Ok(None);
+                };
+                let family = self.decode_value(env, recv, "Ljava/lang/Object;")?;
+                let Some(block) = self.backend.host().block_family_member(&family, &variant) else {
+                    return Ok(None);
+                };
+                self.encode_value(env, block, BLOCK_DESC)?
             }
             (
                 RouteKind::Static,

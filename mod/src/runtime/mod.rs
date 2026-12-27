@@ -64,6 +64,7 @@ mod bigdecimal_slice;
 mod block_code;
 pub use block_code::UndeliveredBlockCode;
 mod block_entity_types;
+mod block_families;
 mod block_item_id;
 mod block_item_links;
 pub mod block_map_color;
@@ -3108,6 +3109,10 @@ pub trait Host {
     fn is_neoforge_game_classes(&self) -> bool {
         false
     }
+    /// Whether this launch supports the vanilla 26.3 DFU stream wrappers.
+    fn stream_dfu_factories_kept(&self) -> bool {
+        false
+    }
     /// Whether the constants `game_enum_constants` lists for `owner` stand under the launch's
     /// selected game Mixins (`game_mixin_gate`, w1220-p1b). A host without a selection: true.
     fn game_enum_exact(&self, _owner: &str) -> bool {
@@ -5166,6 +5171,8 @@ pub struct StdHost {
     jar_registries: BTreeSet<String>,
     /// Verified root additions made by class initialization mixins.
     root_additions: Vec<String>,
+    /// Root entries of a reviewed selection whose class initialization callback did not run here.
+    unrun_root_entries: Vec<registry_lookup::UnrunRootEntry>,
     /// Root entries and deferred loaders installed by registerSimple, in
     /// insertion order. Never mix these with a jar registry named minecraft:root.
     simple_registries: Vec<fabric_registry::SimpleRegistry>,
@@ -5732,6 +5739,7 @@ impl StdHost {
             deferred_bus_unknown: BTreeSet::new(),
             jar_registries: BTreeSet::new(),
             root_additions: Vec::new(),
+            unrun_root_entries: Vec::new(),
             simple_registries: Vec::new(),
             block_entity_holders: Vec::new(),
             root_add_hooks_exposed: false,
@@ -12722,6 +12730,10 @@ impl Host for StdHost {
         self.neoforge_game_classes.unwrap_or(false)
     }
 
+    fn stream_dfu_factories_kept(&self) -> bool {
+        !self.is_neoforge_game_classes() && self.stream_dfu_factories_exact()
+    }
+
     fn game_enum_exact(&self, owner: &str) -> bool {
         self.enum_constants_exact(owner)
     }
@@ -19456,7 +19468,7 @@ impl Host for StdHost {
                 if host_registry::is_root_registry(receiver) {
                     return self.unknown_host_call(r);
                 }
-                if !self.jar_registries.contains(&id) && !self.simple_registry_complete(receiver) {
+                if !self.jar_registry_walk_exact(&id) && !self.simple_registry_complete(receiver) {
                     self.unknown_host_call(r)?;
                 }
                 let values = registry_contents::values(self, &id);
@@ -39448,7 +39460,11 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         }
         // A game codec factory whose result a class only stores.
         let neoforge_game = self.host.is_neoforge_game_classes();
-        if let Some(value) = stream_codec::static_call(r, args, neoforge_game) {
+        let dfu_wrapper = r.owner == "net/minecraft/network/codec/ByteBufCodecs"
+            && r.name.starts_with("fromCodec");
+        if (!dfu_wrapper || self.host.stream_dfu_factories_kept())
+            && let Some(value) = stream_codec::static_call(r, args, neoforge_game)
+        {
             return Ok(Some(value));
         }
         if let Some(result) = stream_codec::runtime_static_call(r, args, neoforge_game) {
@@ -74728,6 +74744,8 @@ mod ma3_tests;
 mod vendored_block_collection_ids_26_3_txt;
 #[path = "block_color_collections_26_3.tsv.rs"]
 mod vendored_block_color_collections_26_3_tsv;
+#[path = "block_families_26_3.tsv.rs"]
+mod vendored_block_families_26_3_tsv;
 #[path = "block_item_tags_26_3.tsv.rs"]
 mod vendored_block_item_tags_26_3_tsv;
 #[path = "bootstrap_clinit_order_26_3.txt.rs"]

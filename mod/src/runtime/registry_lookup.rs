@@ -2,11 +2,67 @@
 
 use crate::runtime::{MethodRef, NativeError, StdHost, Value, host_ids, host_registry};
 
+/// See [`StdHost::install_unrun_root_entries`].
+#[derive(Debug, Clone)]
+pub(crate) struct UnrunRootEntry {
+    id: String,
+    /// Something was registered into it before the mod's initializer built it in this session.
+    written_before_build: bool,
+}
+
 impl StdHost {
     /// Only installed from the verified Fabric <clinit> plan. These
     /// registries have known identity, but their contents are not assumed.
     pub fn install_root_additions(&mut self, ids: &[&str]) {
         self.root_additions = ids.iter().map(|id| (*id).to_owned()).collect();
+    }
+
+    /// Name root entries that a `BuiltInRegistries.<clinit>` callback adds, as (mixin, handler,
+    /// registry id), for a launch whose exact selection was reviewed. A row is kept only when the
+    /// bootstrap pass selected that callback and left it unrun (`bootstrap_callbacks_left`).
+    /// The game has the entry before any entrypoint, but this session never saw it built.
+    ///
+    /// This proves the entry and the class of its registry, nothing else: not its contents, not
+    /// where it stands in a root walk, and not that any other id is absent.
+    pub fn install_unrun_root_entries(&mut self, rows: &[(&str, &str, &str)]) {
+        self.unrun_root_entries = rows
+            .iter()
+            .filter(|(mixin, handler, _)| {
+                self.bootstrap_callbacks_left.iter().any(|plan| {
+                    plan.target.owner == "net/minecraft/core/registries/BuiltInRegistries"
+                        && plan.target.name == "<clinit>"
+                        && plan.at == "RETURN"
+                        && plan.callback.owner == *mixin
+                        && plan.callback.name == *handler
+                })
+            })
+            .map(|(_, _, id)| UnrunRootEntry {
+                id: (*id).to_owned(),
+                written_before_build: false,
+            })
+            .collect();
+    }
+
+    pub(crate) fn is_unrun_root_entry(&self, id: &str) -> bool {
+        self.unrun_root_entries.iter().any(|entry| entry.id == id)
+    }
+
+    /// The mod's own initializer builds the registry `id` now, later than the game did. An entry
+    /// already written here came after the initializer's own entries in the game.
+    pub(crate) fn note_late_root_build(&mut self, id: &str) {
+        let written = self.registrations.iter().any(|row| row.registry == id);
+        if let Some(entry) = self.unrun_root_entries.iter_mut().find(|e| e.id == id) {
+            entry.written_before_build |= written;
+        }
+    }
+
+    /// Whether the rows recorded for `id` are all of its entries, in the game's order.
+    pub(crate) fn jar_registry_walk_exact(&self, id: &str) -> bool {
+        self.jar_registries.contains(id)
+            && !self
+                .unrun_root_entries
+                .iter()
+                .any(|entry| entry.id == id && entry.written_before_build)
     }
 
     pub fn is_registry_root(value: &Value) -> bool {
@@ -21,6 +77,8 @@ impl StdHost {
         if !host_registry::is_root_registry(root)
             || !self.jar_registries.is_empty()
             || !self.simple_registries.is_empty()
+            // Their place in the walk is not known.
+            || !self.unrun_root_entries.is_empty()
             || self
                 .registrations
                 .iter()
@@ -102,7 +160,7 @@ pub(crate) fn instance_call(
     }
     let registry = if crate::runtime::vanilla_registries::is_built_in(&id) {
         host_registry::registry(&id)
-    } else if host.root_additions.contains(&id) {
+    } else if host.root_additions.contains(&id) || host.is_unrun_root_entry(&id) {
         host_registry::built_registry(host_registry::MAPPED, &id)
     } else if let Some(entry) = host.simple_registry(&id) {
         if keyed && entry.key != *arg {
@@ -153,6 +211,175 @@ mod tests {
         );
         host.jar_registries.insert("example:later".to_owned());
         assert!(host.initial_registry_values(&root).is_none());
+    }
+
+    const CONDITIONS: &str = "repurposed_structures:json_conditions";
+    const MIXIN: &str =
+        "com/telepathicgrunt/repurposedstructures/mixins/resources/BuiltInRegistriesMixin";
+    const HANDLER: &str = "repurposedstructures_initCustomRegistries";
+    const BUILDER: &str = "net/fabricmc/fabric/api/event/registry/FabricRegistryBuilder";
+
+    fn call(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    /// A host whose bootstrap pass left `handler` unrun, as the client's does.
+    fn left_host(target: &str, handler: &str) -> StdHost {
+        let mut host = StdHost::new()
+            .with_real_fabric_selection()
+            .with_strict_unknown_host_calls();
+        host.bootstrap_callbacks_left
+            .push(crate::runtime::MixinInjectionPlan::inject_at_return(
+                call(target, "<clinit>", ""),
+                call(
+                    MIXIN,
+                    handler,
+                    "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+                ),
+            ));
+        host.install_unrun_root_entries(&[(MIXIN, HANDLER, CONDITIONS)]);
+        host
+    }
+
+    fn optional(host: &mut StdHost, id: &str) -> Result<Value, NativeError> {
+        host.invoke_linked_instance(
+            &call(
+                "net/minecraft/core/Registry",
+                "getOptional",
+                "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+            ),
+            &host_registry::root_registry(),
+            &[host_ids::identifier_of_text(id)],
+        )
+    }
+
+    fn register(host: &mut StdHost, registry: &Value, id: &str) {
+        let value = crate::runtime::callback_marker::test_token(id);
+        host.invoke(
+            &call(
+                "net/minecraft/core/Registry",
+                "register",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+            ),
+            &[registry.clone(), host_ids::identifier_of_text(id), value],
+        )
+        .unwrap();
+    }
+
+    /// RSConditionsRegistry's own initializer: `create(key).buildAndRegister()`.
+    fn build(host: &mut StdHost) -> Result<Value, NativeError> {
+        let builder = host.invoke(
+            &call(
+                BUILDER,
+                "create",
+                &format!("(Lnet/minecraft/resources/ResourceKey;)L{BUILDER};"),
+            ),
+            &[host_ids::registry_key_of(CONDITIONS)],
+        )?;
+        host.invoke_instance(
+            &call(
+                BUILDER,
+                "buildAndRegister",
+                "()Lnet/minecraft/core/WritableRegistry;",
+            ),
+            &builder,
+            &[],
+        )
+    }
+
+    fn walk(host: &mut StdHost, registry: &Value) -> Result<Value, NativeError> {
+        host.invoke_instance(
+            &call(
+                "net/minecraft/core/Registry",
+                "iterator",
+                "()Ljava/util/Iterator;",
+            ),
+            registry,
+            &[],
+        )
+    }
+
+    /// Waystones 26.3.0.4 `RepurposedStructuresIntegration.<init>`: look the registry up in the
+    /// root and register `waystones:config` into it.
+    #[test]
+    fn an_unrun_root_entry_answers_its_lookup_and_nothing_else() {
+        const TARGET: &str = "net/minecraft/core/registries/BuiltInRegistries";
+        let mut host = left_host(TARGET, HANDLER);
+        let found = optional(&mut host, CONDITIONS).unwrap();
+        let registry = crate::runtime::host_optional::optional_present(&found).unwrap();
+        assert_eq!(
+            registry,
+            host_registry::built_registry(host_registry::MAPPED, CONDITIONS)
+        );
+        let Value::Host(handle) = &registry else {
+            panic!()
+        };
+        assert!(host.is_strongly_reachable_handle(handle));
+        register(&mut host, &registry, "waystones:config");
+        assert!(
+            host.observed_registry_entry(CONDITIONS, "waystones:config")
+                .is_some()
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        // No other id is known, present or absent. Nor are the contents or the root's order.
+        for id in ["moogs_structures:json_conditions", "custom:example"] {
+            assert!(matches!(
+                optional(&mut host, id),
+                Err(NativeError::UnknownHostCall(_))
+            ));
+        }
+        assert!(walk(&mut host, &registry).is_err());
+        assert_eq!(host.unknown_host_call_count(), 3);
+        assert!(
+            host.initial_registry_values(&host_registry::root_registry())
+                .is_none()
+        );
+        // The root has the id, so registerSimple would throw.
+        assert!(
+            host.install_simple_registry(
+                &host_ids::registry_key_of(CONDITIONS),
+                &crate::runtime::callback_marker::test_token("bootstrap"),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            )
+            .is_none()
+        );
+
+        // Without this very callback in the pass's list the lookup stays counted.
+        for (target, handler) in [
+            (TARGET, "other"),
+            ("net/minecraft/core/registries/Registries", HANDLER),
+        ] {
+            let mut host = left_host(target, handler);
+            assert!(matches!(
+                optional(&mut host, CONDITIONS),
+                Err(NativeError::UnknownHostCall(_))
+            ));
+        }
+    }
+
+    /// The mod's initializer may still run later. It builds the registry the lookup answered,
+    /// once, and the walk is exact only when nothing was written before.
+    #[test]
+    fn a_late_build_of_an_unrun_root_entry_keeps_its_identity() {
+        for early in [false, true] {
+            let mut host = left_host("net/minecraft/core/registries/BuiltInRegistries", HANDLER);
+            let found = optional(&mut host, CONDITIONS).unwrap();
+            let registry = crate::runtime::host_optional::optional_present(&found).unwrap();
+            if early {
+                register(&mut host, &registry, "waystones:config");
+            }
+            assert_eq!(build(&mut host).unwrap(), registry);
+            register(&mut host, &registry, "repurposed_structures:always_true");
+            assert_eq!(optional(&mut host, CONDITIONS).unwrap(), found);
+            assert_eq!(host.unknown_host_call_count(), 0);
+            assert_eq!(walk(&mut host, &registry).is_err(), early);
+            assert!(build(&mut host).is_err());
+        }
     }
 
     #[test]

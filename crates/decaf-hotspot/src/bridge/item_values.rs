@@ -1,6 +1,7 @@
 //! JVM-owned 26.3 item values (wave 1220 P4): `AttributeModifier`, `ItemAttributeModifiers` with
 //! its builder, entries and default display, `ArmorMaterial.createAttributes`,
-//! `Filterable.passThrough`, `WrittenBookContent` and a mod's own `ToolMaterial`.
+//! `Filterable.passThrough`, `WrittenBookContent`, a mod's own `ToolMaterial`, and a `CookingFuel`
+//! made from a constant burn time and a named speed (`ResolvableFloat.fromKey`).
 //!
 //! Every class here is a record (or, for the builder, a class with one Guava field) whose 26.3
 //! canonical constructor is `Record.<init>` followed by straight field stores (`javap -c -p` of the
@@ -34,6 +35,13 @@ pub(super) const BOOK: &str = "net/minecraft/world/item/component/WrittenBookCon
 pub(super) const TOOL_MATERIAL: &str = "net/minecraft/world/item/ToolMaterial";
 const TAG_KEY_DESC: &str = "Lnet/minecraft/tags/TagKey;";
 const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorMaterial";
+const FUEL: &str = "net/minecraft/world/item/component/CookingFuel";
+const INT_CONSTANT: &str =
+    "net/minecraft/world/level/storage/loot/providers/number/ints/ResolvableInt$Constant";
+const FLOATS: &str =
+    "net/minecraft/world/level/storage/loot/providers/number/floats/ResolvableFloat";
+const FLOAT_REFERENCE: &str =
+    "net/minecraft/world/level/storage/loot/providers/number/floats/ResolvableFloat$Reference";
 const ARMOR_TYPE: &str = "net/minecraft/world/item/equipment/ArmorType";
 const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
 const IDENTIFIER: &str = "net/minecraft/resources/Identifier";
@@ -47,6 +55,11 @@ const DISPLAY_DESC: &str = "Lnet/minecraft/world/item/component/ItemAttributeMod
 const LIST_BUILDER_DESC: &str = "Lcom/google/common/collect/ImmutableList$Builder;";
 const IDENTIFIER_DESC: &str = "Lnet/minecraft/resources/Identifier;";
 const FILTERABLE_DESC: &str = "Lnet/minecraft/server/network/Filterable;";
+const KEY_DESC: &str = "Lnet/minecraft/resources/ResourceKey;";
+const INTS_DESC: &str =
+    "Lnet/minecraft/world/level/storage/loot/providers/number/ints/ResolvableInt;";
+const FLOATS_DESC: &str =
+    "Lnet/minecraft/world/level/storage/loot/providers/number/floats/ResolvableFloat;";
 
 /// `Handles::record` kinds. `0` is "not constructed by these models in this generation".
 pub(super) mod kind {
@@ -62,6 +75,9 @@ pub(super) mod kind {
     pub(in super::super) const TOOL_MATERIAL: u8 = 9;
     /// `player_identity.rs`'s `NameAndId`.
     pub(in super::super) const NAME_AND_ID: u8 = 10;
+    pub(in super::super) const INT_CONSTANT: u8 = 11;
+    pub(in super::super) const FLOAT_REFERENCE: u8 = 12;
+    pub(in super::super) const FUEL: u8 = 13;
 }
 
 type Fields = &'static [(&'static str, &'static str)];
@@ -142,6 +158,25 @@ pub(super) const RECORDS: &[Record] = &[
             ("repairItems", TAG_KEY_DESC),
         ],
     },
+    // The three records behind `new CookingFuel(new ResolvableInt.Constant(ticks),
+    // ResolvableFloat.fromKey(key))`. `CookingFuel` has a second constructor, over two keys: it and
+    // the unused `ResolvableInt.Reference` and `ResolvableFloat.Constant` stay with the host.
+    // `get(LootContext, float)` does too: a reference asks the loot registries.
+    Record {
+        class: INT_CONSTANT,
+        kind: kind::INT_CONSTANT,
+        fields: &[("value", "I")],
+    },
+    Record {
+        class: FLOAT_REFERENCE,
+        kind: kind::FLOAT_REFERENCE,
+        fields: &[("key", KEY_DESC)],
+    },
+    Record {
+        class: FUEL,
+        kind: kind::FUEL,
+        fields: &[("burnTime", INTS_DESC), ("speedMultiplier", FLOATS_DESC)],
+    },
 ];
 
 /// The `(fields)V` descriptor of a canonical constructor.
@@ -166,6 +201,9 @@ const MODIFIER_CTOR: &str = "(Lnet/minecraft/resources/Identifier;DLnet/minecraf
 #[derive(Default)]
 pub(super) struct Session {
     surface: Option<bool>,
+    /// The pinned-surface check of the `CookingFuel` records, apart from `surface` so that one
+    /// launch's change to either leaves the other answered.
+    fuel_surface: Option<bool>,
     display: Option<GlobalRef>,
     pub(super) entity_surface: Option<bool>,
     pub(super) identity_surface: Option<bool>,
@@ -173,6 +211,8 @@ pub(super) struct Session {
     pub(super) poi_surface: Option<bool>,
     /// The pinned-surface check of `attribute_builders.rs`.
     pub(super) attribute_surface: Option<bool>,
+    /// The pinned-surface check of `state_predicates.rs`.
+    pub(super) predicate_surface: Option<bool>,
     /// A Mixin's handler has run in `createLivingAttributes()`, so its class is initialized.
     pub(super) attribute_handler_ran: bool,
     /// The entries mods wrote to `PoiTypes.TYPE_BY_STATE`, by the state's handle (`poi_types.rs`).
@@ -213,6 +253,8 @@ pub(crate) enum Call<'l> {
     },
     /// `Filterable.passThrough(value)`: `new Filterable(value, Optional.empty())`.
     PassThrough { value: JObject<'l> },
+    /// `ResolvableFloat.fromKey(key)`: `new ResolvableFloat.Reference(key)` (offsets 0..8).
+    FloatFromKey { key: JObject<'l> },
     /// `Player.nameAndId()`: `new NameAndId(gameProfile)` (`player_identity.rs`).
     NameAndId { uuid: u128, name: String },
 }
@@ -537,6 +579,18 @@ impl<'l> Call<'l> {
                     &[JValue::Object(&value), JValue::Object(&empty)],
                 )?)
             }
+            Self::FloatFromKey { key } => {
+                let before = counted_total(env)?;
+                let made = env.new_object(
+                    FLOAT_REFERENCE,
+                    format!("({KEY_DESC})V"),
+                    &[JValue::Object(&key)],
+                )?;
+                if counted_total(env)? != before {
+                    return Err(Fail::Refuse("float provider reference was counted".into()));
+                }
+                Ok(made)
+            }
             Self::NameAndId { uuid, name } => player_identity::new_name_and_id(env, uuid, &name),
         }
     }
@@ -634,6 +688,19 @@ impl State {
             .call_static_method("decaf/rt/Carriers", "isItemValueSurface", "()Z", &[])?
             .z()?;
         self.item_values.surface = Some(known);
+        Ok(known)
+    }
+
+    /// The pinned shim classes of the `CookingFuel` records (`Carriers.isCookingFuelSurface`),
+    /// checked once per session.
+    fn cooking_fuel_surface(&mut self, env: &mut JNIEnv) -> Result<bool, Fail> {
+        if let Some(known) = self.item_values.fuel_surface {
+            return Ok(known);
+        }
+        let known = env
+            .call_static_method("decaf/rt/Carriers", "isCookingFuelSurface", "()Z", &[])?
+            .z()?;
+        self.item_values.fuel_surface = Some(known);
         Ok(known)
     }
 
@@ -797,6 +864,10 @@ impl State {
                 | BOOK
                 | ARMOR
                 | TOOL_MATERIAL
+                | INT_CONSTANT
+                | FLOATS
+                | FLOAT_REFERENCE
+                | FUEL
         ) || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -806,16 +877,27 @@ impl State {
             // equipment.rs owns every other ArmorMaterial member.
             return Ok(None);
         }
-        if !self.item_value_surface(env)? {
+        if owner == FLOATS && r.name != "fromKey" {
+            return Ok(None);
+        }
+        let pinned = if matches!(owner, INT_CONSTANT | FLOATS | FLOAT_REFERENCE | FUEL) {
+            self.cooking_fuel_surface(env)?
+        } else {
+            self.item_value_surface(env)?
+        };
+        if !pinned {
             return Ok(None);
         }
         // Every class whose bytecode this answer stands for: the owner, the default display
-        // that `attributeModifiers()` and the 3-argument entry make, and createAttributes'
-        // tables. A selected game-target mixin on any of them leaves the call to the host,
-        // which counts it.
+        // that `attributeModifiers()` and the 3-argument entry make, the reference that `fromKey`
+        // makes, and createAttributes' tables. A selected game-target mixin on any of them leaves
+        // the call to the host, which counts it.
         let mut classes = vec![owner];
         if matches!(owner, DISPLAY | ENTRY) {
             classes.extend([DISPLAY, DISPLAY_DEFAULT]);
+        }
+        if owner == FLOATS {
+            classes.push(FLOAT_REFERENCE);
         }
         if owner == ARMOR {
             classes.extend(CREATE_ATTRIBUTES_TABLES);
@@ -857,6 +939,14 @@ impl State {
                     .record_operand(env, args.unwrap(), 0, "Ljava/lang/Object;")?
                     .l()?;
                 Produced::ItemValue(Call::PassThrough { value })
+            } else if owner == FLOATS
+                && name == "fromKey"
+                && desc == format!("({KEY_DESC}){FLOATS_DESC}")
+                && arity == 1
+            {
+                // A `null` key is stored as the game stores it.
+                let key = self.record_operand(env, args.unwrap(), 0, KEY_DESC)?.l()?;
+                Produced::ItemValue(Call::FloatFromKey { key })
             } else {
                 return Ok(None);
             };

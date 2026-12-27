@@ -28,7 +28,7 @@
 //! | [`HostKind::GameEntity`] | one per entity (`Entity.equals`/`hashCode` are by id) | `game/player/`, `game/entity/`, `game/original-player/`, `client/player` |
 //! | [`HostKind::GameLevel`] | one per dimension | `game/level/`, `client/level` |
 //! | [`HostKind::GameSingleton`] | one per name | `game/server`, `game/player-list`, `game/commands`, `game/rules/main`, `game/registries/…`, `game/saved-data/storage`, `game/world-border/<dim>`, the client's services (`client/minecraft`, `client/gui`, `client/option/<name>`…) |
-//! | [`HostKind::GameRegistryObject`] | one per registry entry | `game/item/`, `game/block/`, `game/block-state/`, `game/registry/`, `game-rule/`, `client/item/`, `client/block/`, `client/mob-effect/`, `client/effect-holder/` |
+//! | [`HostKind::GameRegistryObject`] | one per registry entry | `game/item/`, `game/block/`, `game/block-family/`, `game/block-state/`, `game/registry/`, `game-rule/`, `client/item/`, `client/block/`, `client/mob-effect/`, `client/effect-holder/` |
 //! | [`HostKind::GameValue`] | a value: `equals` by its fields, `==` per producer | `block-pos/`, `level-resource/`, `key-category/`, `client/style/`, `client/text-color/`, `client/vec3/`, `game/vec3/`, `client/awt-color/` |
 //! | [`HostKind::GameTransient`] | its own object each time | `game/damage/`, `game/stack/`, `game/block-hit/`, `game/connection/`, `game/packet-sender/`, `game/unknown/…`, `game/<what>/0`, `client/stack/`, `client/effect/`, `made/`, the client's per-frame objects |
 //!
@@ -103,6 +103,7 @@ fn server_kind(rest: &str) -> HostKind {
         | "saved-data" | "world-border" | "recipe-manager" => HostKind::GameSingleton,
         "item"
         | "block"
+        | "block-family"
         | "block-state"
         | "default-block-state"
         | "registry"
@@ -496,6 +497,7 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
             "net/minecraft/world/level/ItemLike",
         ],
         (false, "block") => &["net/minecraft/world/level/block/Block"],
+        (false, "block-family") => &[crate::block_families::FAMILY],
         (false, "block-state" | "default-block-state") => {
             &["net/minecraft/world/level/block/state/BlockState"]
         }
@@ -804,11 +806,15 @@ pub(crate) fn exact_value_class(key: &str) -> Option<&'static str> {
 /// `game-rule/<id>` marker stands for a 26.3 `GameRules` static field or a rule
 /// registered by the Fabric host (`fabric_game_rules`). In both cases
 /// `GameRule` is `final` there (`javap`: `public final class GameRule<T> implements
-/// FeatureElement`), so every rule is exactly that class. Every other registry object is of
+/// FeatureElement`), so every rule is exactly that class. A `game/block-family/<id>` is what
+/// `BlockFamily$Builder.<init>` made, always a plain `BlockFamily`. Every other registry object is of
 /// many classes (`Item`, `Block` subclasses...) and keeps its declared types.
 pub(crate) fn exact_registry_class(key: &str) -> Option<&'static str> {
     if let Some(class) = exact_fluid_class(key) {
         return Some(class);
+    }
+    if key.starts_with(crate::block_families::PREFIX) {
+        return Some(crate::block_families::FAMILY);
     }
     key.starts_with(crate::server_values::GAME_RULE)
         .then_some("net/minecraft/world/level/gamerules/GameRule")

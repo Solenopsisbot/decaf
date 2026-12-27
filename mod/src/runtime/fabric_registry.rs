@@ -188,6 +188,7 @@ impl StdHost {
             || crate::runtime::vanilla_registries::is_known_registry_key(&id)
             || host_registry::is_stable_built_in(&id)
             || self.jar_registries.contains(&id)
+            || self.is_unrun_root_entry(&id)
             || self.simple_registry(&id).is_some()
             || self.registrations.iter().any(|entry| {
                 entry.registry == id || (entry.registry == "minecraft:root" && entry.id == id)
@@ -474,7 +475,10 @@ pub(crate) fn instance_call(
                 return Some(host.unknown_host_call(r));
             };
             // A registry the jar built holds only what the jar registers
-            // into it: its walk is exact (`registry_contents.rs`).
+            // into it: its walk is exact (`registry_contents.rs`), unless the game built it
+            // before entries this session already has. Such an unrun entry is not in
+            // `root_entry_exists`: this is its one build.
+            host.note_late_root_build(&id);
             host.jar_registries.insert(id);
             // The root's listeners and any Mixin of the registration path ran in there.
             host.unaccounted_root_build = true;

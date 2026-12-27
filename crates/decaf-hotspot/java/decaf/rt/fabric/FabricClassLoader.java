@@ -164,6 +164,8 @@ final class FabricClassLoader extends ModClassLoader {
     final boolean modEvents;
     /** {@link ModEvents}'s answer about the launch's settled mixins, once asked. */
     volatile Boolean modEventMixins;
+    /** {@link PackFiles}'s classes and shims are the selected ones. */
+    private final boolean packFiles;
 
     // Fabric API 0.168.0+26.3. This plugin reads the selected mods' custom
     // metadata lazily. The generated parent shim cannot run that code and
@@ -340,6 +342,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (clientVersion == null ? "" : "\nimblocker-protocol-v1-" + IMBlockerVersion.DIGEST)
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
                         + (transfer && blockEntities ? "\nobject-builder-24.1.15" : "")
+                        + (transfer ? "\npack-files-3.1.2-v1" : "")
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table,
                 versionReader ? "version.json" : null);
         clientMods = "CLIENT".equals(side) && hasSurface(FABRIC_26_3);
@@ -365,6 +368,7 @@ final class FabricClassLoader extends ModClassLoader {
         this.blockEntities = transfer && blockEntities;
         verifiedBlockEntities = this.blockEntities && transferEpoch > 0 && BlockEntityBuilders.verify(this);
         modEvents = transferEpoch > 0 && ModEvents.verify(this);
+        packFiles = transferEpoch > 0 && PackFiles.verify(this);
         int total = 0;
         for (String[] list : lists) total += list.length;
         counts = new AtomicIntegerArray(total);
@@ -509,6 +513,19 @@ final class FabricClassLoader extends ModClassLoader {
                 && weaving != null && weaving.selectionBounded();
     }
 
+    /**
+     * Whether no selected Mixin targets {@code owner} and no class tweak adds to it. False until
+     * the selection has finished, and when a plugin's vote on {@code owner} is not known.
+     */
+    boolean unchangedType(String owner) {
+        if (reselected || gameFileTweaks.enums().containsKey(owner)
+                || gameFileTweaks.injected().containsKey(owner)
+                || decaf.rt.GameMixins.targeted(owner)) return false;
+        if (weaving == null) return mixinRows.length == 0;
+        return !weaving.selectionUncertain(owner)
+                && !weaving.keptTargets().containsKey(owner.replace('/', '.'));
+    }
+
     /** Whether a mod's access widener makes {@code owner#name:descriptor} accessible. */
     boolean fieldOpened(String field) {
         return (gameFileTweaks.fields().getOrDefault(field, 0) & 1) != 0;
@@ -546,6 +563,7 @@ final class FabricClassLoader extends ModClassLoader {
             throw decaf.rt.Bridge.refuse(name + ": selected transfer implementation changed");
         }
         byte[] result = weaving == null ? bytes : weaving.weave(name, bytes);
+        if (packClass(name)) return PackFiles.adapt(this, name, bytes, result);
         if (kuma && name.equals(ClientKeyAccessor.BINDING.replace('/', '.'))
                 && !ClientKeyAccessor.BINDING_DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
             throw decaf.rt.Bridge.countAndRefuse(ClientKeyAccessor.BINDING, "<load>", "()V", "unverified Kuma binding");
@@ -815,6 +833,7 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     protected void rewrite(CodeBuilder code, CodeElement element, String source, int siteOffset,
             Rewrite.Pass sandboxPass) {
+        if (packFiles && (element = PackFiles.rewrite(code, source, siteOffset, element)) == null) return;
         if (kuma && ClientKeyAccessor.rewrite(code, element, source, siteOffset)) return;
         if (lattice && LatticeVersion.rewrite(code, source, siteOffset, element)) return;
         if (element instanceof InvokeInstruction call) {
@@ -864,7 +883,11 @@ final class FabricClassLoader extends ModClassLoader {
     }
 
     private boolean localClass(String name) {
-        return (indigo && INDIGO.equals(name)) || transferClass(name);
+        return (indigo && INDIGO.equals(name)) || transferClass(name) || packClass(name);
+    }
+
+    private boolean packClass(String name) {
+        return packFiles && PackFiles.contains(name);
     }
 
     private boolean transferClass(String name) {
@@ -880,8 +903,9 @@ final class FabricClassLoader extends ModClassLoader {
 
     @Override
     protected CodeTransform implementationGuard(ClassModel owner, MethodModel method, CodeTransform next) {
-        return transferClass(owner.thisClass().asInternalName().replace('/', '.'))
-                ? TransferApi.guard(owner, method, next) : next;
+        String name = owner.thisClass().asInternalName().replace('/', '.');
+        if (packClass(name)) return PackFiles.guard(owner, method, next);
+        return transferClass(name) ? TransferApi.guard(owner, method, next) : next;
     }
 
     // Classfile hierarchy queries must see the same bytes that loadClass defines.

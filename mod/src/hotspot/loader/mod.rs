@@ -15,6 +15,34 @@ pub(super) use ticks::run as ticks;
 use jni::JNIEnv;
 use jni::objects::JValue;
 
+/// The tasks the entrypoints left with `Minecraft.submit`, when this command ends its start.
+/// It has no client tick to run them on, so each is counted and none is run.
+fn count_undrained_client_tasks() -> Result<usize, String> {
+    crate::hotspot::bridge::try_with(|state| {
+        let host = state.backend.host();
+        let pending = host.pending_client_tasks();
+        for _ in 0..pending {
+            host.note_unknown_game_hook(
+                "hotspot: Minecraft.submit task not run: this command has no client tick",
+            );
+        }
+        pending
+    })
+    .map_err(|fail| format!("bridge session: {fail:?}"))
+}
+
+/// The report's `client_tasks`, left out when nothing was submitted.
+fn report_undrained_client_tasks(report: &mut serde_json::Value, pending: usize) {
+    if pending > 0 {
+        report["client_tasks"] = serde_json::json!({
+            "queued": pending,
+            "ran": 0,
+            "pending": pending,
+            "reason": "this command has no client tick; the tasks' futures are still pending",
+        });
+    }
+}
+
 /// The command owns one VM for one Fabric pack.
 fn create_fabric_vm<'vm>(
     owner: &'vm mut Option<crate::hotspot::vm::Vm>,

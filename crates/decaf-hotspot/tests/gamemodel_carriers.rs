@@ -9833,6 +9833,72 @@ public class OrdinalCodecs {{
     assert_eq!(retained["failed"], serde_json::json!([]), "{retained}");
     assert!(hotspot_counts(&retained).is_empty(), "{retained}");
 
+    // `fromCodec` and its registry form only store the codec, so an operation, `cast` and a
+    // composite can take the result. The built codec must keep the Java codec alive.
+    let from_codec = launch(
+        "from_codec",
+        r#"
+        record Span(int from, int to) {}
+        record Page(java.util.Optional<Span> when, java.util.List<Span> spans) {}
+        class Built {
+            static volatile byte[][] pressure;
+            static java.lang.ref.WeakReference<Object> codec;
+            static Object holder;
+            static void build() {
+                var fresh = com.mojang.serialization.Codec.INT.listOf();
+                codec = new java.lang.ref.WeakReference<>(fresh);
+                holder = ByteBufCodecs.fromCodec(fresh);
+            }
+            static void retained() {
+                build();
+                var control = new java.lang.ref.WeakReference<>(new Object());
+                for (int round = 0; round < 3 && !control.refersTo(null); round++) {
+                    pressure = new byte[384][];
+                    try {
+                        for (int i = 0; i < pressure.length && !control.refersTo(null); i++)
+                            pressure[i] = new byte[256 * 1024];
+                    } catch (OutOfMemoryError heapFull) {
+                        // The bounded heap has reached a full collection.
+                    } finally {
+                        pressure = null;
+                    }
+                }
+                if (!control.refersTo(null)) throw new AssertionError("GC control");
+                if (holder == null || codec.refersTo(null)) throw new AssertionError("lost codec");
+            }
+        }
+        com.mojang.serialization.Codec<Span> span =
+                com.mojang.serialization.codecs.RecordCodecBuilder.create(i -> i.group(
+                        com.mojang.serialization.Codec.INT.fieldOf("from").forGetter(Span::from),
+                        com.mojang.serialization.Codec.INT.fieldOf("to").forGetter(Span::to))
+                        .apply(i, Span::new));
+        StreamCodec<io.netty.buffer.ByteBuf, Span> plain = ByteBufCodecs.fromCodec(span);
+        if (plain == ByteBufCodecs.fromCodec(span)
+                || !plain.getClass().getName().endsWith("ByteBufCodecs$19")
+                || ByteBufCodecs.fromCodecTrusted(span).getClass() != plain.getClass())
+            throw new AssertionError("fromCodec");
+        StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf, Span> cast = plain.cast();
+        if ((Object) cast != plain) throw new AssertionError("cast");
+        StreamCodec<io.netty.buffer.ByteBuf, java.util.Optional<Span>> when =
+                plain.apply(ByteBufCodecs::optional);
+        if (!when.getClass().getName().endsWith("ByteBufCodecs$25"))
+            throw new AssertionError("optional");
+        StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf, java.util.List<Span>> spans =
+                ByteBufCodecs.fromCodecWithRegistries(span.listOf());
+        if (!spans.getClass().getName().endsWith("ByteBufCodecs$20")
+                || ByteBufCodecs.fromCodecWithRegistriesTrusted(span).getClass() != spans.getClass())
+            throw new AssertionError("fromCodecWithRegistries");
+        StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf, Page> page =
+                StreamCodec.composite(when, Page::when, spans, Page::spans, Page::new);
+        if (!page.getClass().getName().endsWith("StreamCodec$8"))
+            throw new AssertionError("composite");
+        Built.retained();
+        "#,
+        &facts,
+    );
+    assert_eq!(from_codec["failed"], serde_json::json!([]), "{from_codec}");
+    assert!(hotspot_counts(&from_codec).is_empty(), "{from_codec}");
+
     // A static field still counts. Neither the two-component constructor nor
     // the list operation examines a component, getter or packet constructor.
     let deferred = launch(
@@ -9962,6 +10028,25 @@ public class OrdinalCodecs {{
             "ByIdMap.continuous(getter, State.values(), ZERO).getClass();",
             "ByIdMap#continuous",
             &altered,
+        ),
+        (
+            "from_codec_decode",
+            "ByteBufCodecs.fromCodec(com.mojang.serialization.Codec.INT).decode(null).getClass();",
+            "#decode",
+            &facts,
+        ),
+        (
+            "from_codec_unknown",
+            "ByteBufCodecs.fromCodec(net.minecraft.world.phys.Vec2.CODEC).getClass();",
+            "ByteBufCodecs#fromCodec",
+            &facts,
+        ),
+        (
+            "from_codec_accounter",
+            r#"ByteBufCodecs.fromCodec(com.mojang.serialization.Codec.INT,
+                () -> { throw new AssertionError("accounter"); }).getClass();"#,
+            "ByteBufCodecs#fromCodec",
+            &facts,
         ),
         (
             "ordinal_decode",
@@ -17015,6 +17100,120 @@ fn counted_weighted_block_states_only_permit_a_required_field() {
     });
 }
 
+/// Athena's `ModelConnectionCondition$State.<clinit>` (4.8.0): the empty predicate is the game's
+/// own value, and the predicate codec's read is the one count.
+#[test]
+fn empty_state_predicates_are_exact_defaults_for_their_counted_codec() {
+    const BUILDER: &str =
+        "net.minecraft.advancements.predicates.StatePropertiesPredicate.Builder.properties()";
+    const LIT: &str = "net.minecraft.world.level.block.state.properties.BlockStateProperties.LIT";
+    let codec = "predicates/StatePropertiesPredicate#CODEC";
+    let factory = "StatePropertiesPredicate$Builder#properties()";
+    let property = "StatePropertiesPredicate$Builder#hasProperty(";
+    let build = "StatePropertiesPredicate$Builder#build()";
+    registration_probe("state-predicate", |launch, facts| {
+        let dir = surface().dir.join("state-predicate");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+
+        let result = launch(
+            "predicate_registered",
+            r#"
+            record Entry(int n, net.minecraft.advancements.predicates.StatePropertiesPredicate state) {}
+            var builder = net.minecraft.advancements.predicates.StatePropertiesPredicate.Builder.properties();
+            var empty = builder.build().get();
+            if (!empty.properties().isEmpty() || empty.properties() != empty.properties())
+                throw new AssertionError("matchers");
+            // Each call makes a new builder and a new record.
+            if (empty == builder.build().get() || builder
+                    == net.minecraft.advancements.predicates.StatePropertiesPredicate.Builder.properties())
+                throw new AssertionError("shared");
+            MapCodec<Entry> map = RecordCodecBuilder.mapCodec(i -> i.group(
+                    Codec.INT.fieldOf("n").forGetter(Entry::n),
+                    net.minecraft.advancements.predicates.StatePropertiesPredicate.CODEC
+                            .optionalFieldOf("properties", empty).forGetter(Entry::state))
+                    .apply(i, Entry::new));
+            Entry read = map.codec().parse(JavaOps.INSTANCE, Map.of("n", 3)).getOrThrow();
+            if (read.n() != 3 || read.state() != empty) throw new AssertionError("default");
+        "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert_eq!(counts.len(), 1, "{result}");
+        assert!(counts[0].0.contains(codec) && counts[0].1 == 1, "{result}");
+
+        for (name, body, member, expected, surface) in [
+            // Present data, the name and a mapping are the game's own.
+            (
+                "predicate_present",
+                format!(
+                    "net.minecraft.advancements.predicates.StatePropertiesPredicate.CODEC.optionalFieldOf(\"p\", {BUILDER}.build().get()).codec().parse(JavaOps.INSTANCE, Map.of(\"p\", Map.of(\"a\", \"b\")));"
+                ),
+                codec,
+                vec![(codec, 1)],
+                facts,
+            ),
+            (
+                "predicate_name",
+                "net.minecraft.advancements.predicates.StatePropertiesPredicate.CODEC.toString();".into(),
+                codec,
+                vec![(codec, 1)],
+                facts,
+            ),
+            (
+                "predicate_mapped",
+                "net.minecraft.advancements.predicates.StatePropertiesPredicate.CODEC.xmap(x -> x, x -> x);".into(),
+                codec,
+                vec![(codec, 1)],
+                facts,
+            ),
+            // A matcher is not modelled: neither its result nor the builder is empty.
+            (
+                "predicate_matcher",
+                format!("{BUILDER}.hasProperty({LIT}, true).build();"),
+                property,
+                vec![(property, 1)],
+                facts,
+            ),
+            (
+                "predicate_matcher_dropped",
+                format!("var b = {BUILDER}; b.hasProperty({LIT}, true); b.build();"),
+                build,
+                vec![(property, 1), (build, 1)],
+                facts,
+            ),
+            (
+                "predicate_unpinned",
+                format!("{BUILDER}.build();"),
+                factory,
+                vec![(factory, 1)],
+                &changed,
+            ),
+        ] {
+            let report = launch(name, &body, surface);
+            let failed = report["failed"].as_array().unwrap();
+            assert_eq!(failed.len(), 1, "{name}: {report}");
+            let text = failed[0].as_str().unwrap();
+            assert!(
+                text.contains("unknown value from counted host call") && text.contains(member),
+                "{name}: {report}"
+            );
+            let counts = hotspot_counts(&report);
+            // `LIT` may be a counted read of its own.
+            for (key, count) in expected {
+                assert!(
+                    counts.iter().any(|(k, n)| k.contains(key) && *n == count),
+                    "{name} {key}: {report}"
+                );
+            }
+        }
+    });
+}
+
 /// Athena's `MultiVariantBlockModel.<clinit>` (4.8.0): the factory, the unknown name and the
 /// mapping each count, and the mapped codec can only be stored.
 #[test]
@@ -18040,11 +18239,15 @@ fn client_codec_constants_admit_only_their_declarations() {
     });
 }
 
-/// Lithostitched and Tectonic declare records over these two fields. Each read counts, and only
+/// Lithostitched and Tectonic declare records over these fields. Each read counts, and only
 /// DFU's lazy constructors can hold the unknown codec.
 #[test]
 fn worldgen_codec_constants_admit_only_their_declarations() {
     const BIOMES: &str = "net.minecraft.world.level.biome.Biome.LIST_CODEC";
+    const BIOME: &str = "net.minecraft.world.level.biome.Biome.CODEC";
+    const NOISE: &str = "net.minecraft.world.level.levelgen.synth.NormalNoise.CODEC";
+    const ANCHOR: &str = "net.minecraft.world.level.levelgen.VerticalAnchor.CODEC";
+    const DIMENSION: &str = "net.minecraft.world.level.dimension.DimensionType.CODEC";
     const DENSITY: &str =
         "net.minecraft.world.level.levelgen.densityfunction.DensityFunction.CODEC";
     registration_probe("worldgen-codec-constants", |launch, facts| {
@@ -18052,7 +18255,8 @@ fn worldgen_codec_constants_admit_only_their_declarations() {
             "worldgen_codec_constants",
             &format!(
                 r#"
-            var codecs = Map.<String, Codec<?>>of("biomes", {BIOMES}, "input", {DENSITY});
+            var codecs = Map.<String, Codec<?>>of("biomes", {BIOMES}, "input", {DENSITY},
+                    "biome", {BIOME}, "noise", {NOISE}, "max_y", {ANCHOR}, "dimension_type", {DIMENSION});
             codecs.forEach((name, codec) -> {{
                 if (!codec.fieldOf(name).keys(JavaOps.INSTANCE).distinct().toList().equals(List.of(name))
                         || !codec.optionalFieldOf(name).codec().parse(JavaOps.INSTANCE, Map.of())
@@ -18073,8 +18277,12 @@ fn worldgen_codec_constants_admit_only_their_declarations() {
         );
         assert_eq!(result["failed"], serde_json::json!([]), "{result}");
         let counts = hotspot_counts(&result);
-        assert_eq!(counts.len(), 2, "{result}");
+        assert_eq!(counts.len(), 6, "{result}");
         for (key, expected) in [
+            ("biome/Biome#CODEC", 1),
+            ("synth/NormalNoise#CODEC", 1),
+            ("levelgen/VerticalAnchor#CODEC", 1),
+            ("dimension/DimensionType#CODEC", 1),
             ("biome/Biome#LIST_CODEC", 1),
             ("densityfunction/DensityFunction#CODEC", 3),
         ] {
@@ -18086,9 +18294,13 @@ fn worldgen_codec_constants_admit_only_their_declarations() {
             );
         }
 
-        for (field, member) in [
-            (BIOMES, "biome/Biome#LIST_CODEC"),
-            (DENSITY, "densityfunction/DensityFunction#CODEC"),
+        for (id, field, member) in [
+            ("biomes", BIOMES, "biome/Biome#LIST_CODEC"),
+            ("density", DENSITY, "densityfunction/DensityFunction#CODEC"),
+            ("biome", BIOME, "biome/Biome#CODEC"),
+            ("noise", NOISE, "synth/NormalNoise#CODEC"),
+            ("anchor", ANCHOR, "levelgen/VerticalAnchor#CODEC"),
+            ("dimension", DIMENSION, "dimension/DimensionType#CODEC"),
         ] {
             for (name, code) in [
                 ("name", "codec.toString();"),
@@ -18105,10 +18317,7 @@ fn worldgen_codec_constants_admit_only_their_declarations() {
                 ("map", "codec.xmap(x -> x, x -> x);"),
                 ("default", "codec.optionalFieldOf(\"m\", 1);"),
             ] {
-                let name = format!(
-                    "worldgen_{}_{name}",
-                    if field == BIOMES { "biomes" } else { "density" }
-                );
+                let name = format!("worldgen_{id}_{name}");
                 let report = launch(
                     &name,
                     &format!("Codec<Object> codec = (Codec<Object>) (Codec) {field}; {code}"),
@@ -18129,6 +18338,169 @@ fn worldgen_codec_constants_admit_only_their_declarations() {
                     "{name}: {report}"
                 );
             }
+        }
+    });
+}
+
+/// Lithostitched's `AddPoints` and `DispatchAlternateLayout`: `Climate.ParameterList.codec` over
+/// `Biome.CODEC.fieldOf("biome")` as a required record field. The read and the call both count,
+/// and only `fieldOf` accepts the result.
+#[test]
+fn counted_climate_lists_only_permit_a_required_field_of_the_biome_codec() {
+    let list = "Climate$ParameterList#codec(Lcom/mojang/serialization/MapCodec;)";
+    let leaf = "biome/Biome#CODEC";
+    registration_probe("climate-list", |launch, facts| {
+        let dir = surface().dir.join("climate-list");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let biome = r#"net.minecraft.world.level.biome.Biome.CODEC.fieldOf("biome")"#;
+        let own = r#"new MapCodec<Object>() {
+            public <T> java.util.stream.Stream<T> keys(com.mojang.serialization.DynamicOps<T> ops) {
+                throw new AssertionError();
+            }
+            public <T> com.mojang.serialization.DataResult<Object> decode(
+                    com.mojang.serialization.DynamicOps<T> ops, com.mojang.serialization.MapLike<T> in) {
+                throw new AssertionError();
+            }
+            public <T> com.mojang.serialization.RecordBuilder<T> encode(Object value,
+                    com.mojang.serialization.DynamicOps<T> ops, com.mojang.serialization.RecordBuilder<T> out) {
+                throw new AssertionError();
+            }
+        }"#;
+        let field = r#"points.fieldOf("points");"#;
+        let once = [(leaf, 1), (list, 1)];
+        let shared = [(leaf, 1), (list, 2)];
+        let bare = [(list, 1)];
+        let set = [("biome/Biome#LIST_CODEC", 1), (list, 1)];
+        for (name, map, body, failure, expected, surface) in [
+            (
+                "climate_record",
+                biome,
+                r#"var field = points.fieldOf("points");
+                   if (field.getClass() != Codec.INT.fieldOf("n").getClass()
+                           || !field.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("points")))
+                       throw new AssertionError("DFU field");
+                   MapCodec<Object> map = RecordCodecBuilder.mapCodec(i -> i.group(
+                           Codec.INT.fieldOf("priority").forGetter(v -> { throw new AssertionError("eager getter"); }),
+                           field.forGetter(v -> { throw new AssertionError("eager getter"); }))
+                           .apply(i, (priority, list) -> { throw new AssertionError("eager value"); }));
+                   if (!map.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("priority", "points")))
+                       throw new AssertionError("record keys");"#,
+                None,
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "climate_data",
+                biome,
+                r#"points.fieldOf("points").codec().parse(JavaOps.INSTANCE, Map.of("points", List.of()));"#,
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "climate_name",
+                biome,
+                r#"points.fieldOf("points").toString();"#,
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "climate_optional",
+                biome,
+                r#"points.optionalFieldOf("points");"#,
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "climate_list",
+                biome,
+                "points.listOf();",
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "climate_map",
+                biome,
+                "points.<Object>xmap(v -> v, v -> { throw new AssertionError(); });",
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            // Any other element field leaves the ordinary placeholder.
+            (
+                "climate_int",
+                r#"Codec.INT.fieldOf("n")"#,
+                field,
+                Some(list),
+                bare.as_slice(),
+                facts,
+            ),
+            (
+                "climate_own",
+                own,
+                field,
+                Some(list),
+                bare.as_slice(),
+                facts,
+            ),
+            (
+                "climate_set",
+                r#"net.minecraft.world.level.biome.Biome.LIST_CODEC.fieldOf("biome")"#,
+                field,
+                Some(list),
+                set.as_slice(),
+                facts,
+            ),
+            (
+                "climate_optional_element",
+                r#"net.minecraft.world.level.biome.Biome.CODEC.optionalFieldOf("biome")"#,
+                field,
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "climate_mapped_element",
+                r#"net.minecraft.world.level.biome.Biome.CODEC.fieldOf("biome").xmap(v -> v, v -> v)"#,
+                field,
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            // The same #705 key, but another element: no permission.
+            (
+                "climate_shared_key",
+                biome,
+                r#"points.fieldOf("points");
+                   net.minecraft.world.level.biome.Climate.ParameterList.codec(Codec.INT.fieldOf("n")).fieldOf("other");"#,
+                Some(list),
+                shared.as_slice(),
+                facts,
+            ),
+            (
+                "climate_unpinned",
+                r#"Codec.INT.fieldOf("n")"#,
+                field,
+                Some(list),
+                bare.as_slice(),
+                changed.as_path(),
+            ),
+        ] {
+            let report = launch(
+                name,
+                &format!(
+                    "var points = net.minecraft.world.level.biome.Climate.ParameterList.codec({map});\n{body}"
+                ),
+                surface,
+            );
+            assert_registration(name, &report, failure, expected);
         }
     });
 }

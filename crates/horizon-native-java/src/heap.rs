@@ -3839,6 +3839,7 @@ mod tests {
             "pose_input_asked",
             // Static registry ids and hook state, and a method plus two offsets.
             "root_additions",
+            "unrun_root_entries",
             "root_add_hooks_exposed",
             // Two flags of the root registry: open for writes, and written by a builder.
             "root_registry_open",

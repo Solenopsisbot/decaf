@@ -41,10 +41,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+#[path = "embed_ticks/client_tasks.rs"]
+mod client_tasks;
 #[path = "embed_ticks/command_order.rs"]
 mod command_order;
 #[path = "embed_ticks/command_run.rs"]
 mod command_run;
+#[path = "embed_ticks/kiwi_attack.rs"]
+mod kiwi_attack;
 #[path = "embed_ticks/kiwi_eval.rs"]
 mod kiwi_eval;
 #[path = "embed_ticks/lifecycle.rs"]

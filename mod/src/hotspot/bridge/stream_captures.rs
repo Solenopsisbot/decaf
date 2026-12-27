@@ -18,6 +18,8 @@ const LEAF_OWNERS: &[&str] = &[
 const PAIR_CLASS: &str = "net/minecraft/network/codec/StreamCodec$8";
 const FIVE_CLASS: &str = "net/minecraft/network/codec/StreamCodec$11";
 const COLLECTION_CLASS: &str = "net/minecraft/network/codec/ByteBufCodecs$26";
+const FROM_CODEC: &str =
+    "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;";
 const COLLECTION: &str = "(Ljava/util/function/IntFunction;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;";
 
 pub(crate) struct StreamCaptures<'l> {
@@ -121,6 +123,19 @@ impl State {
             {
                 fields.push(("val$original".into(), route.params[0].clone()));
                 format!("{BYTE_BUF}$25")
+            }
+            (
+                BYTE_BUF,
+                name @ ("fromCodec"
+                | "fromCodecTrusted"
+                | "fromCodecWithRegistries"
+                | "fromCodecWithRegistriesTrusted"),
+                true,
+                1,
+            ) if row.desc == FROM_CODEC => {
+                fields.push(("val$codec".into(), route.params[0].clone()));
+                let registries = name.starts_with("fromCodecWithRegistries");
+                format!("{BYTE_BUF}${}", if registries { 20 } else { 19 })
             }
             (BYTE_BUF, "collection", true, 2) if row.desc == COLLECTION => {
                 fields.push(("val$constructor".into(), route.params[0].clone()));
