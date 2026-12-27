@@ -113,12 +113,25 @@ pub(super) fn constant(file: &ClassFile, m: &Method) -> Option<()> {
     let mut code = m.code.as_deref()?;
     if !is_static {
         code = code.strip_prefix(&[0x2a])?;
-        while matches!(code.first(), Some(0x2a..=0x2d)) {
+        // The super call is not copied into the target. Axiom's
+        // BlockState Mixin passes three null references here. Like the
+        // reference loads, aconst_null has no effect outside the call.
+        let args = code;
+        while matches!(code.first(), Some(0x01 | 0x2a..=0x2d)) {
             code = &code[1..];
         }
+        let args = &args[..args.len() - code.len()];
         let site = file.method_site(index(&mut code, 0xb7)?).ok()?;
         if site.method.owner != file.super_name || site.method.name != "<init>" {
             return None;
+        }
+        if args.contains(&0x01) {
+            let parameters = crate::descriptor_arguments(&site.method.descriptor);
+            if parameters.len() != args.len()
+                || parameters.iter().any(|d| !d.starts_with(['L', '[']))
+            {
+                return None;
+            }
         }
     }
     while code != [0xb1] {
@@ -149,6 +162,22 @@ pub(super) fn constant(file: &ClassFile, m: &Method) -> Option<()> {
     Some(())
 }
 
+pub(super) fn pinned(class: &ClassFile, hash: &str) -> bool {
+    class.meta.reparsable
+        && hash.len() == 64
+        && sha256::sha256(&class.raw)
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16) == Ok(b))
+}
+
+pub(super) fn untouched(ctx: &HostContext<'_, '_>, name: &str) -> bool {
+    ctx.runtime.host.pack_mixin_configs(name).is_empty()
+        && !matches!(ctx.runtime.host.game_mixins(), crate::GameMixins::Selected(s) if !s.on(name).is_empty())
+        && !ctx.runtime.mixed_for_proof(name)
+        && ctx.judged_mixins(name).is_some_and(|ms| ms.is_empty())
+}
+
 /// Exact 26.3 Block shape caches, the only non-literal initializers admitted.
 /// Neither field is declared by Block (javap -p). Never infer safety from
 /// invokedynamic or from the cache class or field name alone.
@@ -156,22 +185,8 @@ pub(super) fn block_cache(ctx: &HostContext<'_, '_>, target: &str, file: &ClassF
     if target != BLOCK_CLASS || ctx.runtime.host.is_neoforge_game_classes() {
         return false;
     }
-    let pinned = |class: &ClassFile, hash: &str| {
-        class.meta.reparsable
-            && hash.len() == 64
-            && sha256::sha256(&class.raw)
-                .iter()
-                .enumerate()
-                .all(|(i, &b)| u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16) == Ok(b))
-    };
-    let untouched = |name: &str| {
-        ctx.runtime.host.pack_mixin_configs(name).is_empty()
-            && !matches!(ctx.runtime.host.game_mixins(), crate::GameMixins::Selected(s) if !s.on(name).is_empty())
-            && !ctx.runtime.mixed_for_proof(name)
-            && ctx.judged_mixins(name).is_some_and(|ms| ms.is_empty())
-    };
     let helper = |name: &str, hash: &str| {
-        untouched(name)
+        untouched(ctx, name)
             && ctx
                 .runtime
                 .class(name)
@@ -196,9 +211,12 @@ pub(super) fn block_cache(ctx: &HostContext<'_, '_>, target: &str, file: &ClassF
         file,
         "8654a6e22283780aee139a7a03e79a06d10d99af8c590e3cba06aee438d48b71",
     ) && !ctx.runtime.linked.contains_key(MTH)
-        && (untouched(MTH)
+        && (untouched(ctx, MTH)
             || (lithium_sine_only(ctx)
-                && untouched("net/caffeinemc/mods/lithium/common/util/math/CompactSineLUT")))
+                && untouched(
+                    ctx,
+                    "net/caffeinemc/mods/lithium/common/util/math/CompactSineLUT",
+                )))
         && helper(
             "net/caffeinemc/mods/lithium/common/util/collections/Object2BooleanCacheTable",
             "6b11770dd1edb2c4a4b579d1e9288e11985a982e03cdc9f57c2967a8fd47c2a2",
@@ -273,4 +291,51 @@ pub(super) fn direction_cache(file: &ClassFile, m: &Method) -> Option<()> {
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mixin_handlers::testing::javac_release;
+
+    #[test]
+    fn null_reference_arguments_end_at_the_super_call() {
+        let Some(classes) = javac_release(
+            "21",
+            "block-super-null",
+            &[(
+                "demo/Probes.java",
+                r#"
+            package demo;
+            class Base { Base(Object a, String[] b, Object[] c) {} }
+            class Pure extends Base { Pure(){ super(null, null, null); } }
+            class Load extends Base { Load(Object a){ super(a, null, null); } }
+            class Effect extends Base {
+                static Object effect(){ throw new Error(); }
+                Effect(){ super(effect(), null, null); }
+            }
+            class Store extends Base {
+                Object owner;
+                Store(){ super(null, null, null); owner = null; }
+            }
+            class Wrong extends Base {
+                Wrong(){ super(null, new String[0], null); }
+            }
+        "#,
+            )],
+        ) else {
+            return;
+        };
+        for (class, descriptor, ok) in [
+            ("Pure", "()V", true),
+            ("Load", "(Ljava/lang/Object;)V", true),
+            ("Effect", "()V", false),
+            ("Store", "()V", false),
+            ("Wrong", "()V", false),
+        ] {
+            let file = ClassFile::parse(&classes[&format!("demo/{class}")]).unwrap();
+            let ctor = file.method("<init>", descriptor).unwrap();
+            assert_eq!(constant(&file, ctor).is_some(), ok, "{class}");
+        }
+    }
 }

@@ -1,11 +1,13 @@
 //! Check the session's side-, config- and plugin-selected mixins, including
 //! inherited vanilla targets. A hook on a gameplay method such as playerDestroy
 //! does not intercept state construction. An unresolved selector may do so.
+use super::client_graph::Review;
 use super::*;
 use crate::runtime::mixin_handlers::{self, Order, Point, Role, StoreFact};
 use crate::runtime::{AnnotationValue, game_hooks::member_annotation_values};
 
-const STATE_BASE: &str = "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
+pub(super) const STATE_BASE: &str =
+    "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
 const DEFINITION_FIELD: &str = "stateDefinition";
 const DEFINITION_DESC: &str = "Lnet/minecraft/world/level/block/state/StateDefinition;";
 
@@ -230,11 +232,12 @@ impl BlockHooks {
         &mut self,
         ctx: &HostContext<'_, '_>,
         target: &str,
-        mixin: &str,
+        review: &Review,
         chain_registers: bool,
     ) -> bool {
         let lookup = |name: &str| ctx.runtime.mixin_class(name);
-        let summary = mixin_handlers::summarize(mixin, &lookup);
+        let summary = &review.summary;
+        let mixin = summary.mixin.as_str();
         if summary.opaque.is_some()
             || summary.mutable.iter().any(|(name, desc)| {
                 name == DEFINITION_FIELD && (desc.is_empty() || desc == DEFINITION_DESC)
@@ -843,13 +846,14 @@ const PROPERTY_CLASSES: [&str; 4] = [
 ///   follows is not something a check on graph-class Mixins can see: a
 ///   handler on any other class could do the same. The proof covers the
 ///   access a Mixin on a graph class adds, and says so.
-fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bool {
+fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, review: &Review) -> bool {
     let property = PROPERTY_CLASSES.contains(&target);
     if !property && !GRAPH_CLASSES.contains(&target) {
         return true;
     }
     let lookup = |name: &str| ctx.runtime.mixin_class(name);
-    let summary = mixin_handlers::summarize(mixin, &lookup);
+    let summary = &review.summary;
+    let mixin = summary.mixin.as_str();
     if summary.opaque.is_some() || !summary.mutable.is_empty() {
         return false;
     }
@@ -875,15 +879,14 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bo
             && field.owner.is(target, STATE_BASE)
     };
     let body_kept = |effects: &mixin_handlers::Effects| {
-        !effects.reflective()
-            && !effects
-                .writes
-                .iter()
-                .any(|field| game_field(field) && !is_random_tick_cache(field))
-            && !effects
-                .reads
-                .iter()
-                .any(|field| field.descriptor.starts_with('[') && game_field(field))
+        !effects.cut
+            && (!effects.reflective() || review.reflection_kept())
+            && !effects.writes.iter().any(|field| {
+                game_field(field) && !is_random_tick_cache(field) && !review.private_cache(field)
+            })
+            && !effects.reads.iter().any(|field| {
+                field.descriptor.starts_with('[') && game_field(field) && !review.shape_input(field)
+            })
     };
     let handed_an_array = |member: &mixin_handlers::MemberSummary| {
         matches!(member.role, Role::Injector(_))
@@ -1176,13 +1179,14 @@ impl HostContext<'_, '_> {
                 if graph_class && proofs.proven {
                     continue;
                 }
+                let review = Review::for_mixin(self, target, name);
                 if self
                     .runtime
                     .mixin_class(name)
                     .and_then(|file| hooks.inspect(self, target, file))
                     .is_none()
-                    || !hooks.bodies(self, target, name, chain_registers)
-                    || !graph_inputs_kept(self, target, name)
+                    || !hooks.bodies(self, target, &review, chain_registers)
+                    || !graph_inputs_kept(self, target, &review)
                 {
                     hooks.graph = true;
                 }

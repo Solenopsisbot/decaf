@@ -532,12 +532,25 @@ pub(crate) fn invoke_target_name(target: &str) -> Option<&str> {
 
 type Lookup<'a> = dyn Fn(&str) -> Option<&'a ClassFile> + 'a;
 
+/// A second, bounded walk for a consumer that can justify specific reflective
+/// operations only when it also knows *where* each one occurs. The ordinary
+/// summary, its budget and its persistent encoding stay unchanged.
+#[derive(Clone, Default)]
+pub(crate) struct ReflectionSites(pub BTreeMap<(String, String), BTreeSet<String>>);
+
+type SummaryEntry = (
+    Vec<(String, Option<ClassFile>)>,
+    Arc<MixinSummary>,
+    Arc<ReflectionSites>,
+);
+type SummaryCache = std::cell::RefCell<BTreeMap<String, SummaryEntry>>;
+
 thread_local! {
     /// Mixins whose summary is being built on this thread, so two Mixins that
     /// call into each other end incomplete instead of recursing.
     static BUILDING: std::cell::RefCell<BTreeSet<String>> = const { std::cell::RefCell::new(BTreeSet::new()) };
-    static CACHE: std::cell::RefCell<BTreeMap<String, (Vec<(String, Option<ClassFile>)>, Arc<MixinSummary>)>> =
-        const { std::cell::RefCell::new(BTreeMap::new()) };
+    static CACHE: SummaryCache = const { std::cell::RefCell::new(BTreeMap::new()) };
+    static TRACED: SummaryCache = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
 fn same(a: Option<&ClassFile>, b: Option<&ClassFile>) -> bool {
@@ -551,28 +564,51 @@ fn same(a: Option<&ClassFile>, b: Option<&ClassFile>) -> bool {
 /// Summarize one Mixin class. `lookup` resolves mod and Mixin classes by
 /// internal name; game and JDK classes are never asked for.
 pub fn summarize<'a>(mixin: &str, lookup: &Lookup<'a>) -> Arc<MixinSummary> {
-    let cached = CACHE.with(|cache| {
+    cached_summary(mixin, lookup, false).0
+}
+
+/// Include the class and method of each reflective operation. Keep every
+/// reflection flag and still report a cut at the ordinary full walk limit.
+/// A consumer must reject cuts, unreadable Mixins and unaccounted operations.
+pub(crate) fn trace_reflection<'a>(
+    mixin: &str,
+    lookup: &Lookup<'a>,
+) -> (Arc<MixinSummary>, Arc<ReflectionSites>) {
+    cached_summary(mixin, lookup, true)
+}
+
+fn cached_summary<'a>(
+    mixin: &str,
+    lookup: &Lookup<'a>,
+    trace: bool,
+) -> (Arc<MixinSummary>, Arc<ReflectionSites>) {
+    let table = if trace { &TRACED } else { &CACHE };
+    let cached = table.with(|cache| {
         let cache = cache.borrow();
-        let (read, summary) = cache.get(mixin)?;
+        let (read, summary, sites) = cache.get(mixin)?;
         read.iter()
             .all(|(name, file)| same(lookup(name), file.as_ref()))
-            .then(|| Arc::clone(summary))
+            .then(|| (Arc::clone(summary), Arc::clone(sites)))
     });
     if let Some(summary) = cached {
         return summary;
     }
     if !BUILDING.with(|b| b.borrow_mut().insert(mixin.to_owned())) {
-        return Arc::new(MixinSummary {
-            mixin: mixin.to_owned(),
-            targets: Vec::new(),
-            interfaces: Vec::new(),
-            added_fields: Vec::new(),
-            mutable: Vec::new(),
-            members: Vec::new(),
-            opaque: Some(format!("recursive reference to mixin {mixin}")),
-        });
+        return (
+            Arc::new(MixinSummary {
+                mixin: mixin.to_owned(),
+                targets: Vec::new(),
+                interfaces: Vec::new(),
+                added_fields: Vec::new(),
+                mutable: Vec::new(),
+                members: Vec::new(),
+                opaque: Some(format!("recursive reference to mixin {mixin}")),
+            }),
+            Arc::default(),
+        );
     }
     let mut walk = Walk {
+        sites: trace.then(ReflectionSites::default),
         lookup,
         read: BTreeMap::new(),
         shadows: BTreeSet::new(),
@@ -581,17 +617,22 @@ pub fn summarize<'a>(mixin: &str, lookup: &Lookup<'a>) -> Arc<MixinSummary> {
     let summary = Arc::new(walk.mixin(mixin));
     BUILDING.with(|b| b.borrow_mut().remove(mixin));
     let read = walk.read.into_iter().collect();
-    CACHE.with(|cache| {
+    let sites = Arc::new(walk.sites.unwrap_or_default());
+    table.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() > 4096 {
             cache.clear();
         }
-        cache.insert(mixin.to_owned(), (read, Arc::clone(&summary)));
+        cache.insert(
+            mixin.to_owned(),
+            (read, Arc::clone(&summary), Arc::clone(&sites)),
+        );
     });
-    summary
+    (summary, sites)
 }
 
 struct Walk<'l, 'a> {
+    sites: Option<ReflectionSites>,
     lookup: &'l Lookup<'a>,
     /// Every class asked for, with the answer, for the cache check.
     read: BTreeMap<String, Option<ClassFile>>,
@@ -1179,7 +1220,7 @@ impl Walk<'_, '_> {
             if !seen.insert(work.clone()) {
                 continue;
             }
-            let cap = if effects.reflective() {
+            let cap = if self.sites.is_none() && effects.reflective() {
                 MAX_REFLECTIVE_CLOSURE
             } else {
                 MAX_CLOSURE
@@ -1189,7 +1230,24 @@ impl Walk<'_, '_> {
                 effects.unread(true, why);
                 break;
             }
+            // The same operation can occur in multiple classes. Attribute
+            // it at every site, even after it was seen in a trusted caller.
+            let earlier = self
+                .sites
+                .as_ref()
+                .map(|_| std::mem::take(&mut effects.reflection));
             self.method(mixin, &work, &mut effects, &mut queue);
+            if let (Some(sites), Some(mut earlier)) = (&mut self.sites, earlier) {
+                if !effects.reflection.is_empty() {
+                    sites
+                        .0
+                        .entry((work.0, work.1))
+                        .or_default()
+                        .extend(effects.reflection.iter().cloned());
+                    earlier.append(&mut effects.reflection);
+                }
+                effects.reflection = earlier;
+            }
         }
         effects
     }
@@ -2928,7 +2986,7 @@ mod tests {
         };
         let poke = "try { Object.class.getDeclaredField(\"graph\"); } catch (Exception e) { }";
         // Reflective from its first method on: not worth following to the end.
-        let early = chain("Early", 2000, "").replacen("m1();", &format!("m1(); {poke}"), 1);
+        let early = chain("Early", 2000, poke).replacen("m1();", &format!("m1(); {poke}"), 1);
         let brief = chain("Brief", 100, "").replacen("m1();", &format!("m1(); {poke}"), 1);
         let (clean, pokes, past) = (
             chain("Clean", 2000, ""),
@@ -2995,6 +3053,29 @@ mod tests {
             assert_eq!(e.cut, cut, "{name}");
             assert_eq!(s.keeps_declared_statics(&lookup, &reach), !cut, "{name}");
         }
+        let (long, _) = trace_reflection("demo/LongMixin", &lookup);
+        assert!(member(&long, "past").effects.cut);
+        // The same operation before and after the ordinary cut must be
+        // attributed to both callers. The ordinary cache remains strict.
+        let (traced, sites) = trace_reflection("demo/EarlyMixin", &lookup);
+        let effects = &member(&traced, "early").effects;
+        assert!(!effects.cut && effects.reflective());
+        assert_eq!(sites.0.len(), 2);
+        for method in ["m0", "m1999"] {
+            assert!(
+                sites.0[&("demo/Early".into(), method.into())]
+                    .contains("java/lang/Class#getDeclaredField")
+            );
+        }
+        assert!(
+            member(&summary(&classes, "demo/EarlyMixin"), "early")
+                .effects
+                .cut
+        );
+        let (_, new_sites) = trace_reflection("demo/EarlyMixin", &|n| {
+            lookup(n).filter(|_| n != "demo/Early")
+        });
+        assert!(new_sites.0.is_empty());
     }
 
     /// A dynamic constant runs an unknown bootstrap: javac writes one for a

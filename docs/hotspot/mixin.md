@@ -1269,7 +1269,7 @@ The report's `bootstrap_tail` lists the hooks at the end, with `ran`, or `left` 
 ### State graph Mixins that change no answer
 
 A selected Mixin on the classes a block's state graph is built from (`StateDefinition`,
-`StateHolder`, `BlockState`, the `Property` classes) normally makes every graph answer count. Four
+`StateHolder`, `BlockState`, the `Property` classes) normally makes every graph answer count. Five
 are recognised instead, because running them on the real game changed no answer Decaf gives:
 
 | Mixin | Recognised when |
@@ -1277,6 +1277,7 @@ are recognised instead, because running them on the real game changed no answer 
 | ferritecore 9.0.0 `fastmap.FastMapStateHolderMixin` and `fastmap.StateDefinitionMixin` | both are applied for sure, with ferritecore's `StateHolderAccess` |
 | ferritecore 9.0.0 `blockstatecache.BlockStateBaseMixin` | the cache Mixin and all six shape accessors used by `initCache` are known to apply |
 | modernfix 5.27.21 `state_definition_construct.StateDefinitionMixin` | selected, with or without ferritecore |
+| modernfix 5.27.21 `model_optimizations.PropertyMixin` (client only) | selected, with or without the others |
 
 Recognition is by content. The Mixin and every class its code runs must be the exact files that were
 tested, no other class in the launch may name their private types, and any other Mixin on the same
@@ -1311,9 +1312,48 @@ above 127 where vanilla reuses one instance. State-graph calls do not answer `ge
 counted), and captured `BlockStateProperties` integers all stay inside `Integer`'s `-128..=127`
 cache (`captured_integers_stay_inside_the_integer_cache`).
 
-Kiwi's `StateDefinitionBuilderMixin` is **not** recognised: when it applies, blocks with Kiwi
-settings get extra properties. It applies only if a mod opts in to Kiwi's customization or the game
-folder has a `kiwipacks` entry.
+ModernFix interns names in the only `Property` constructor. Its equality check compares the
+interned name and the value class by identity. Those comparisons give the same result as vanilla
+for the supported properties. The subclasses retain their own value comparisons and hash codes.
+`StateHolder.valueIndex` already looks up properties by identity.
+
+An isolated test used sponge-mixin 0.17.5 to weave the 26.3 `Property` class alone and with
+ModernFix's `StateDefinitionMixin`. All 102,400 comparisons on 320 properties and 640 synthetic
+definitions agreed with vanilla. A control using identity without interning changed 621 rows.
+The test skipped full bootstrap. It does not establish equivalence for null names, caller string
+identity or arbitrary subclasses. ModernFix throws earlier for a null name and `getName()` can
+return a different string object. A subclass could also override the methods that ModernFix calls
+on the other property. Decaf restricts this graph model to the three final vanilla property classes
+and rejects null names.
+
+Kiwi can add properties through `StateDefinitionBuilderMixin`. The graph stays unknown unless
+the plugin definitely declines the edit. The pinned pack has no active Kiwi customization.
+
+#### Client handlers on BlockStateBase
+
+[The additional checks](../../crates/horizon-native-java/src/hotspot_api/blocks/client_graph.rs)
+apply to the exact Fabric classes used for block declarations. Each Mixin still goes through
+the plugin, interface, selector, constructor and field checks. An unknown version gets the
+ordinary checks. The checks do not authorize rendering, effects or gameplay calls.
+
+* The ModernFix model setter writes its own `SoftReference`. Neither vanilla class in the hierarchy
+  declares that field. MoreCulling reads three shape arrays and the direction constants, all
+  distinct from the property and neighbour arrays. The checks include the owner, name and type.
+* Axiom passes three null references to a superclass constructor. The constructor check permits
+  such a literal only in the argument list of a matching superclass call. A separate Axiom
+  handler reaches a no-argument compression-level read through its client initializer.
+* Subtle Effects wraps `useWithoutItem`. The handler reads properties and passes the original
+  arguments to the game. It hands no block or state to its effect helpers. The reflection comes
+  from initializing configuration, which the mod also initializes at client setup. The pinned
+  Fzzy Config code reads registry builders, inspects field metadata and requests access. Kotlin
+  checks for `ClassValue` and looks up `serializer` on config objects and companions.
+
+For the two reflective handlers a separate walk records each caller and its operations. It
+keeps the full method budget and rejects a cut, an unreviewed site, a changed helper or a
+helper targeted by a Mixin. This is a statement about the additional access these handlers
+give to the block graph. It cannot establish arbitrary serializer or native code behaviour.
+The ordinary walk keeps its earlier cutoff. Both walks preserve the reflection flags, so
+default-state writes, other gameplay reads and file effects keep their independent checks.
 
 #### The version Mixin that changes no answer
 
@@ -1347,10 +1387,12 @@ DECAF_BLOCK_CACHE_JARS=/path/to/pack/jars cargo test --locked -p horizon-native-
     --ignored the_real_version_mixin_opens_the_two_answers
 ```
 
-**A config plugin can also edit a graph class**, in `preApply` or `postApply`, with no Mixin showing
-it. Every selected Mixin on a graph class therefore needs a plugin that provably edits nothing: none
-at all, one whose two methods are empty, or modernfix's, which is pinned by hash. Anything else
-counts.
+**Config plugins** can edit a graph class in `preApply` or `postApply`. Decaf checks for an
+absent plugin, empty methods or an approved version with all of its dependencies verified.
+The MoreCulling 1.9.2 plugin uses conditional-mixin 0.6.3 to restore the original
+`@Restriction` annotation after weaving. The check includes the plugin and the 17 library
+classes it uses. The existing ModernFix plugin check still requires its optional cache edit to
+be absent.
 
 **Which config governs a Mixin** is read from real Mixin once it has selected, not from the config
 files. `MixinWeaver.governance` (the summary's `mixin.governance`) has one row per config Mixin

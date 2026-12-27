@@ -6,6 +6,7 @@
 use super::*;
 
 mod bases;
+mod client_graph;
 pub(crate) mod created;
 mod equivalent;
 mod hooks;

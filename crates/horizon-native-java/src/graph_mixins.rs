@@ -22,6 +22,11 @@
 //! `getValue` answer for any other integer property must keep counting above 127 while
 //! ferritecore is selected (`captured_integers_stay_inside_the_integer_cache` pins this).
 //!
+//! ModernFix's `PropertyMixin` was compared apart from that oracle: real sponge-mixin wove it into the
+//! real `Property`, and its equality, hash codes and synthetic definitions were vanilla's. The state
+//! graph finds a property by `==`, and with every name interned the Mixin's `==` on names is
+//! `String.equals`. `docs/hotspot/mixin.md` lists what else differs.
+//!
 //! # When the proof holds
 //!
 //! The table ([`GraphPins`], `graph_mixins_26_3.tsv`, written and checked by
@@ -94,6 +99,14 @@
 //! bodies are a bare `return` where the plugin inherits or declares them, or the plugin's group is
 //! pinned (modernfix's `postApply` edits `BlockStateBase` for one Mixin that this version does
 //! not ship: an `absent` row).
+//!
+//! MoreCulling 1.9.2's plugin inherits both bodies from conditional-mixin 0.6.3, which the mod
+//! nests. They do touch the class node, but only its run-time annotations: `preApply` remembers
+//! the target's `@Restriction`, and `postApply` removes the one the Mixin merged in, or puts the
+//! remembered one back. No method, field, interface or access flag changes, and no graph answer
+//! reads an annotation. Its group pins the plugin and every conditional-mixin class it reaches.
+//! They share no name with the mod, so a group that proves only a plugin, which nothing scans for,
+//! may pin classes without its token; an unpinned one still ends the proof.
 use crate::game_mixin_gate::{GameMixins, SelectedMixin, Selection, plain_inject};
 use crate::hotspot_api::blocks::sha256::sha256;
 use crate::mixin_handlers::{Point, Role};
@@ -220,8 +233,10 @@ impl GraphPins {
                 _ => return None,
             }
         }
-        // What it proves must itself be pinned, and the quick look must see every name.
+        // What it proves must itself be pinned, and the quick look must see every name. No scan
+        // looks for a plugin's classes, which may come from a library its mod nests.
         let sound = groups.iter().all(|g| {
+            let scanned = !g.recognise.is_empty() || g.array_cache.is_some();
             !g.token.is_empty()
                 && !g.token.contains(['/', '.'])
                 && g.recognise
@@ -233,7 +248,9 @@ impl GraphPins {
                     .all(|c| g.classes.contains_key(c))
                 && g.classes
                     .keys()
+                    .filter(|_| scanned)
                     .chain(&g.private)
+                    .chain(&g.plugin)
                     .all(|n| n.contains(&g.token))
         });
         sound.then_some(Self { groups })
@@ -943,7 +960,7 @@ mod tests {
         ),
         (
             "org/objectweb/asm/tree/ClassNode.java",
-            "package org.objectweb.asm.tree; public class ClassNode { public int access; }",
+            "package org.objectweb.asm.tree; public class ClassNode { public int access; public java.util.List<Object> visibleAnnotations; }",
         ),
         (
             "org/spongepowered/asm/mixin/extensibility/IMixinInfo.java",
@@ -977,6 +994,20 @@ mod tests {
             "fast/PreEditingPlugin.java",
             "package fast; import org.objectweb.asm.tree.ClassNode; import org.spongepowered.asm.mixin.extensibility.IMixinInfo; public class PreEditingPlugin extends BasePlugin { public void preApply(String t, ClassNode c, String m, IMixinInfo i) { c.access = 1; } }",
         ),
+        // MoreCulling's shape: a plugin whose bodies come from a library of another name, which
+        // hands the node to a helper that takes an annotation off it.
+        (
+            "cull/Plugin.java",
+            "package cull; public class Plugin extends restrict.BasePlugin {}",
+        ),
+        (
+            "restrict/BasePlugin.java",
+            "package restrict; import org.objectweb.asm.tree.ClassNode; import org.spongepowered.asm.mixin.extensibility.IMixinInfo; public class BasePlugin { private final Cleaner cleaner = new Cleaner(); public void preApply(String t, ClassNode c, String m, IMixinInfo i) {} public void postApply(String t, ClassNode c, String m, IMixinInfo i) { cleaner.clean(c); } }",
+        ),
+        (
+            "restrict/Cleaner.java",
+            "package restrict; public class Cleaner { void clean(org.objectweb.asm.tree.ClassNode c) { if (c.visibleAnnotations != null) c.visibleAnnotations.remove(this); } }",
+        ),
         // Code that runs on a library class, through an array of another, and on an unpinned class
         // of its own mod.
         (
@@ -1003,6 +1034,23 @@ mod tests {
         (
             "solo/SoloMixin.java",
             "package solo; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; import net.minecraft.world.level.block.state.StateDefinition; @org.spongepowered.asm.mixin.Mixin(StateDefinition.class) public abstract class SoloMixin { @Inject(method = \"createMultiPropertyStates\", at = @At(\"HEAD\")) private void solo(CallbackInfo ci) {} }",
+        ),
+        // modernfix's `PropertyMixin` in small: interned names, compared by identity.
+        (
+            "org/spongepowered/asm/mixin/Overwrite.java",
+            "package org.spongepowered.asm.mixin; @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) public @interface Overwrite {}",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/ModifyVariable.java",
+            "package org.spongepowered.asm.mixin.injection; @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) public @interface ModifyVariable { String[] method(); At at(); int ordinal() default -1; boolean argsOnly() default false; }",
+        ),
+        (
+            "solo/PropertyMixin.java",
+            "package solo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; @Mixin(targets = \"net.minecraft.world.level.block.state.properties.Property\") public abstract class PropertyMixin { @Shadow @Final private String name; @ModifyVariable(method = \"<init>\", at = @At(\"HEAD\"), ordinal = 0, argsOnly = true) private static String internName(String name) { return name.intern(); } @Overwrite public boolean equals(Object o) { return this == o || o instanceof PropertyMixin p && name == p.name; } }",
+        ),
+        (
+            "other/PropertyName.java",
+            "package other; @org.spongepowered.asm.mixin.Mixin(targets = \"net.minecraft.world.level.block.state.properties.Property\") public abstract class PropertyName { public String getName() { return \"other\"; } }",
         ),
         (
             "other/Unknown.java",
@@ -2631,6 +2679,57 @@ mod tests {
         assert!(launch.counts());
     }
 
+    /// MoreCulling's plugin: harmless only while it and every library class it reaches are the
+    /// pinned files and the only ones of their names.
+    #[test]
+    fn a_pinned_plugin_with_library_bodies_is_harmless_only_as_pinned() {
+        let Some(good) = launch() else { return };
+        const PARTS: [&str; 3] = ["cull/Plugin", "restrict/BasePlugin", "restrict/Cleaner"];
+        let unpinned = good.with(|l| {
+            l.selected = vec![("other/Idle", DEFINITION)];
+            l.configs[1] = config("other", Some("cull.Plugin"), None);
+            for class in PARTS {
+                l.files.insert(class.into(), compiled(class));
+            }
+        });
+        let harmless = |launch: &Launch| {
+            let (selection, refused) = launch.judge();
+            (selection.graph.harmless.contains("other/Idle"), refused)
+        };
+        assert_eq!(harmless(&unpinned), (false, vec![]));
+        assert!(unpinned.counts());
+
+        let row = |class: &str| format!("class\t{class}\t{}\n", hex(&compiled(class)));
+        let pinned = unpinned.with(|l| {
+            l.pins += "group\tcull\nplugin\tcull/Plugin\ntoken\tcull\n";
+            l.pins.extend(PARTS.map(row));
+        });
+        assert_eq!(harmless(&pinned), (true, vec![]));
+        assert!(!pinned.counts());
+
+        let refuses = |launch: &Launch, why: String| {
+            assert_eq!(harmless(launch), (false, vec![format!("cull: {why}")]));
+            assert!(launch.counts(), "{why}");
+        };
+        for class in PARTS {
+            let drifted = pinned.with(|l| l.files.get_mut(class).unwrap().push(0));
+            refuses(&drifted, format!("{class} is another version"));
+            let twice = pinned.with(|l| l.unknown.push(class));
+            refuses(&twice, format!("{class}: two copies"));
+        }
+        // A library class left out of the pins is not trusted for being the library's.
+        for (user, class) in [(PARTS[0], PARTS[1]), (PARTS[1], PARTS[2])] {
+            let short = pinned.with(|l| l.pins = l.pins.replace(&row(class), ""));
+            refuses(&short, format!("{user} uses {class}, which a mod supplies"));
+        }
+        // The pin is for this plugin, not for whatever else extends the library's.
+        let other = pinned.with(|l| {
+            l.configs[1] = config("other", Some("restrict.BasePlugin"), None);
+        });
+        assert_eq!(harmless(&other), (false, vec![]));
+        assert!(other.counts());
+    }
+
     /// ModernFix's shape: a standalone group without `with` rows is proven alone or alongside the
     /// paired group, and counts on a hash mismatch.
     #[test]
@@ -2655,6 +2754,96 @@ mod tests {
         let drifted = solo_only.with(|l| l.files.get_mut("solo/SoloMixin").unwrap().push(0));
         assert_eq!(drifted.refused(), "solo: solo/SoloMixin is another version");
         assert!(drifted.counts());
+    }
+
+    /// ModernFix's `PropertyMixin` shape: a constructor handler and an overwrite on a property class
+    /// always count without a pin, and the pin vouches for that Mixin's exact file only.
+    #[test]
+    fn a_pinned_property_mixin_vouches_for_itself_only() {
+        let Some(good) = launch() else { return };
+        const MIXIN: &str = "solo/PropertyMixin";
+        let unpinned = good.with(|l| l.selected = vec![(MIXIN, PROPERTY)]);
+        assert_eq!(unpinned.judge().0.graph_proven(), 0);
+        assert!(unpinned.counts());
+
+        let pinned = unpinned.with(|l| {
+            l.pins += &format!(
+                "group\tproperty\nrecognise\t{PROPERTY}\t{MIXIN}\nclass\t{MIXIN}\t{}\ntoken\tsolo\n",
+                hex(&l.files[MIXIN])
+            );
+        });
+        let (selection, refused) = pinned.judge();
+        assert_eq!((selection.graph_proven(), refused), (1, vec![]));
+        assert!(!pinned.counts());
+        // It changes no answer, so it does not matter whether it applies for sure.
+        let unsure = pinned.with(|l| l.uncertain.push(MIXIN));
+        assert_eq!(unsure.judge().0.graph_proven(), 1);
+
+        let drifted = pinned.with(|l| l.files.get_mut(MIXIN).unwrap().push(0));
+        assert_eq!(
+            drifted.refused(),
+            "property: solo/PropertyMixin is another version"
+        );
+        assert!(drifted.counts());
+        // `equals` now asks the other property's `getName`, so a second edit there must count.
+        let beside = pinned.with(|l| l.selected.push(("other/PropertyName", PROPERTY)));
+        assert_eq!(beside.judge().0.graph_proven(), 1);
+        assert!(beside.counts());
+        let edited =
+            pinned.with(|l| l.configs[2] = config("solo", Some("fast.EditingPlugin"), None));
+        assert_eq!(edited.judge().0.graph_proven(), 0);
+        assert!(edited.counts());
+        let remapped = pinned.with(|l| l.configs[2] = config("solo", None, Some("solo.json")));
+        assert_eq!(
+            remapped.refused(),
+            "property: the config of solo/PropertyMixin names a refmap"
+        );
+        assert!(remapped.counts());
+    }
+
+    #[test]
+    #[ignore = "requires the 26.3 ModernFix jar and JDK"]
+    fn the_real_property_mixin_keeps_the_graph() {
+        use std::io::Read;
+        const MIXIN: &str =
+            "org/embeddedt/modernfix/common/mixin/perf/model_optimizations/PropertyMixin";
+        const STATES: &str = "org/embeddedt/modernfix/common/mixin/perf/state_definition_construct/StateDefinitionMixin";
+        let root = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        let jar = std::fs::File::open(root.join("modernfix-5.27.21-build.1.jar")).unwrap();
+        let mut zip = zip::ZipArchive::new(jar).unwrap();
+        let mut good = launch().unwrap();
+        good.pins = TABLE.to_owned();
+        good.selected = vec![(MIXIN, PROPERTY)];
+        good.configs
+            .push(config("org.embeddedt.modernfix.common.mixin", None, None));
+        for name in [
+            MIXIN,
+            STATES,
+            "org/embeddedt/modernfix/blockstate/FakeStateMap",
+            "org/embeddedt/modernfix/blockstate/FakeStateMap$1",
+            "org/embeddedt/modernfix/blockstate/FakeStateMap$2",
+            "org/embeddedt/modernfix/blockstate/FakeStateMap$2$1",
+        ] {
+            let mut bytes = Vec::new();
+            zip.by_name(&format!("{name}.class"))
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            good.files.insert(name.into(), bytes);
+        }
+        let (selection, refused) = good.judge();
+        assert_eq!((selection.graph_proven(), refused), (1, vec![]));
+        assert!(!good.counts());
+        let both = good.with(|l| l.selected.push((STATES, DEFINITION)));
+        let (selection, refused) = both.judge();
+        assert_eq!((selection.graph_proven(), refused), (2, vec![]));
+        assert!(!both.counts());
+        let changed = good.with(|l| l.files.get_mut(MIXIN).unwrap().push(0));
+        assert_eq!(
+            changed.refused(),
+            format!("modernfix-5.27.21-property: {MIXIN} is another version")
+        );
+        assert!(changed.counts());
     }
 
     /// Kiwi's `StateDefinitionBuilderMixin` shape: NOT equivalent when applied or uncertain, and
@@ -2928,8 +3117,31 @@ mod tests {
     #[test]
     fn the_committed_table_parses_and_an_unknown_row_does_not() {
         let pins = GraphPins::parse(TABLE).expect("the committed table");
-        assert_eq!(pins.groups.len(), 9);
-        assert_eq!(GraphPins::committed().groups.len(), 9);
+        assert_eq!(pins.groups.len(), 11);
+        assert_eq!(GraphPins::committed().groups.len(), 11);
+        let property: Vec<_> = pins
+            .groups
+            .iter()
+            .filter(|g| g.recognise.iter().any(|(target, _)| target == PROPERTY))
+            .collect();
+        let [property] = property[..] else {
+            panic!("{property:?}")
+        };
+        assert_eq!(property.name, "modernfix-5.27.21-property");
+        assert_eq!((property.recognise.len(), property.classes.len()), (1, 1));
+        // This group proves its plugin and no Mixin.
+        let culling = pins
+            .groups
+            .iter()
+            .find(|g| g.name == "moreculling-1.9.2-plugin")
+            .unwrap();
+        let plugin = "ca/fxco/moreculling/config/MixinConfigPlugin";
+        assert_eq!(culling.plugin.as_deref(), Some(plugin));
+        assert!(culling.recognise.is_empty());
+        let library = "me/fallenbreath/conditionalmixin/";
+        let (nested, own): (Vec<_>, Vec<_>) =
+            culling.classes.keys().partition(|c| c.starts_with(library));
+        assert_eq!((nested.len(), own), (17, vec![&plugin.to_owned()]));
         let cache = pins
             .groups
             .iter()
@@ -2944,7 +3156,7 @@ mod tests {
         let (version, graph): (Vec<_>, Vec<_>) = rest
             .into_iter()
             .partition(|(target, _)| target == SHARED_CONSTANTS);
-        assert_eq!((graph.len(), shapes.len(), version.len()), (4, 16, 1));
+        assert_eq!((graph.len(), shapes.len(), version.len()), (5, 16, 1));
         // Only the version proof accepts a refmap, and only by content.
         for group in &pins.groups {
             let version = group.recognise.iter().any(|(t, _)| t == SHARED_CONSTANTS);
@@ -2966,6 +3178,9 @@ mod tests {
             format!("{group}array-cache\tt\ta/Other\n"),
             format!("{group}plugin\ta/Plugin\n"),
             format!("{group}private\tb/B\n"),
+            // Only a group that proves nothing but a plugin may pin a class of another name.
+            format!("{group}class\tb/B\t{hash}\n"),
+            format!("group\tg\nplugin\tb/P\nclass\tb/P\t{hash}\ntoken\ta\n"),
             "class\ta\tb\n".to_owned(),
         ] {
             assert!(GraphPins::parse(&broken).is_none(), "{broken}");

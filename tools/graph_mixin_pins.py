@@ -19,6 +19,8 @@ table holds names and hashes only, never mod or game code.
 * **refmaps**: a pinned refmap has no entry for a Mixin the group recognises, so Mixin uses that
   Mixin's selectors as written;
 * **plugins**: a pinned plugin's ``preApply`` and ``postApply`` are what ``GROUPS`` says;
+* **nested**: a library jar inside the mod's is the exact one that was read, and every class of it
+  that the pinned ones refer to is pinned too;
 * **outsiders** (``--pack``, nested jars included): which other classes name a group's private types.
   Each must be a ``reader`` below, with the reason it is harmless.
 
@@ -46,6 +48,8 @@ LI = "net/caffeinemc/mods/lithium/"
 CC = "team/creative/creativecore/"
 DH = "com/seibel/distanthorizons/"
 DH_JAR = "DistantHorizons-3.4.0-26.3-fabric-neoforge.jar"
+MC = "ca/fxco/moreculling/"
+CM = "me/fallenbreath/conditionalmixin/"
 MTH = "net/minecraft/util/Mth"
 
 GROUPS = [
@@ -216,6 +220,48 @@ GROUPS = [
         },
     },
     {
+        # MoreCulling's plugin inherits both hooks from conditional-mixin's
+        # `RestrictiveMixinConfigPlugin`, which hands the node to `AnnotationCleanerImpl` and
+        # nothing else. javap 0.6.3, all it does with the node:
+        #   onPreApply:  previous = Annotations.getVisible(node, Restriction.class)
+        #   onPostApply: list = node.visibleAnnotations; pos = the first `@Restriction` in it;
+        #                previous == null && pos != -1 ? list.remove(pos)
+        #                                              : previous != null ? list.set(pos, previous)
+        # So only a `@Restriction` on the target can go or come back. Its cleaner is a private
+        # final field the constructor makes. The rest of the library decides which Mixins apply
+        # (`shouldApplyMixin`) and never gets the node; it is pinned because the plugin's
+        # constructor and that decision run it.
+        "name": "moreculling-1.9.2-plugin",
+        "jar": "moreculling-fabric-26.3-1.9.2.jar",
+        "sha256": "6e5cd977c5c588e26535bc03d898c5d2ebd3c204c8b45e2677ffd40b98d8eb3b",
+        "plugin": MC + "config/MixinConfigPlugin",
+        "classes": [
+            MC + "config/MixinConfigPlugin",
+            CM + "ConditionalMixinMod",
+            CM + "api/annotation/Condition",
+            CM + "api/annotation/Condition$Type",
+            CM + "api/annotation/Restriction",
+            CM + "api/checker/RestrictionChecker",
+            CM + "api/checker/RestrictionCheckers",
+            CM + "api/mixin/AnnotationCleaner",
+            CM + "api/mixin/ConditionTester",
+            CM + "api/mixin/RestrictionCheckFailureCallback",
+            CM + "api/mixin/RestrictiveMixinConfigPlugin",
+            CM + "api/util/VersionChecker",
+            CM + "api/util/fabric/VersionCheckerImpl",
+            CM + "impl/AnnotationCleanerImpl",
+            CM + "impl/MemorizedRestrictionChecker",
+            CM + "impl/SimpleRestrictionChecker",
+            CM + "impl/SimpleRestrictionChecker$1",
+            CM + "impl/SimpleRestrictionChecker$Result",
+        ],
+        "nested": (
+            "META-INF/jars/conditional-mixin-fabric-0.6.3.jar",
+            "a47f6d77707f95243345b6e10086f83b4bcc329f66686904ea3c8ad1c3393f94",
+        ),
+        "token": "moreculling",
+    },
+    {
         # The shape accessors `BlockStateCacheImpl` works with, two of them with setters. While a
         # block state's cache is built it gives the block's `ArrayVoxelShape` the coordinate lists,
         # voxels and faces of another one that `ArrayVoxelShapeHash` calls equal. `ShapeMixinOracle`
@@ -335,6 +381,29 @@ GROUPS = [
         "stop": {MF + "annotation/RequiresMod": "read by modernfix's plugin, which the launch runs"},
         "token": "modernfix",
         "private": [MF + "blockstate/FakeStateMap"],
+    },
+    {
+        # Interns the name in `Property`'s only constructor and makes `equals` compare the class and
+        # the name with `==`. Every live Property then holds the canonical String of its name, so `==`
+        # is `String.equals`, and `Class.equals` is `==` already. `hashCode` is untouched, and
+        # EnumProperty and IntegerProperty still compare their values after `super.equals`. Vanilla's
+        # `StateHolder.valueIndex` compares properties with `==` and never asks `equals`.
+        #
+        # It names no class of the mod and adds one private method, so nothing is `private`.
+        # What does differ is no graph answer: a null name now throws in the constructor, `getName`
+        # returns the interned String, and `equals` calls the other property's `getName` and
+        # `getValueClass`, which a mod's subclass could override (docs/hotspot/mixin.md).
+        "name": "modernfix-5.27.21-property",
+        "jar": "modernfix-5.27.21-build.1.jar",
+        "sha256": "b9c2f7d7a7dfa48c37fc2178b37d8bd91e749b4d8b0339ffbf70d0ffe6d448b6",
+        "recognise": [
+            (
+                STATE + "properties/Property",
+                MF + "common/mixin/perf/model_optimizations/PropertyMixin",
+            ),
+        ],
+        "classes": [MF + "common/mixin/perf/model_optimizations/PropertyMixin"],
+        "token": "modernfix",
     },
     {
         "name": "modernfix-5.27.21-plugin",
@@ -494,6 +563,28 @@ def open_jar(jars, name, sha256=None):
     return zipfile.ZipFile(io.BytesIO(data))
 
 
+def open_nested(group, jar):
+    """The library jar a group also pins classes of, or None."""
+    if "nested" not in group:
+        return None
+    path, sha256 = group["nested"]
+    data = jar.read(path)
+    if hashlib.sha256(data).hexdigest() != sha256:
+        fail(f"{group['name']}: {path} is another file than the one that was read")
+    return zipfile.ZipFile(io.BytesIO(data))
+
+
+def check_nested(group, jar, nested):
+    own, library = set(jar.namelist()), set(nested.namelist())
+    for name in group["classes"]:
+        entry = name + ".class"
+        if (entry in own) == (entry in library):
+            fail(f"{group['name']}: {name} is not in exactly one of the two jars")
+        for other in Class((jar if entry in own else nested).read(entry)).named():
+            if other + ".class" in library and other not in group["classes"]:
+                fail(f"{group['name']}: {name} uses {other}, which is not pinned")
+
+
 def check_group(group, jar):
     names = set(jar.namelist())
     read = lambda name: Class(jar.read(name + ".class"))
@@ -524,13 +615,17 @@ def table(jars):
     for group in GROUPS:
         jar = open_jar(jars, group["jar"], group["sha256"])
         check_group(group, jar)
+        nested = open_nested(group, jar)
+        if nested:
+            check_nested(group, jar, nested)
         sha = lambda source, name: hashlib.sha256(source.read(name + ".class")).hexdigest()
+        holder = lambda name: nested if nested and name + ".class" in nested.namelist() else jar
         lines.append(f"group\t{group['name']}")
         for kind in ("recognise", "with", "array-cache"):
             lines += [f"{kind}\t{target}\t{mixin}" for target, mixin in group.get(kind, [])]
         if "plugin" in group:
             lines.append(f"plugin\t{group['plugin']}")
-        lines += [f"class\t{name}\t{sha(jar, name)}" for name in group["classes"]]
+        lines += [f"class\t{name}\t{sha(holder(name), name)}" for name in group["classes"]]
         lines.append(f"token\t{group['token']}")
         lines += [f"private\t{name}" for name in group.get("private", [])]
         for name, source in group.get("readers", {}).items():
