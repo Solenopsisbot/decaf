@@ -1,0 +1,233 @@
+//! What `BlockBehaviour$Properties.ofFullCopy` and `ofLegacyCopy` copy from a vanilla block of
+//! 26.3, for the sources whose `Blocks.<clinit>` dataflow is pinned.
+//!
+//! A copy reads its source's live `properties` (javap: `ofLegacyCopy` offset 8). For every other
+//! source the host does not know them, so the copied facets stay unknown and a block built from
+//! them has no declaration (review16 R1).
+//!
+//! From the 26.3 server jar (`a362163e...`): `Blocks.<clinit>` 26730..26763 is
+//! `register(BlockItemIds.NETHERITE_BLOCK, of().mapColor(COLOR_BLACK).requiresCorrectToolForDrops()
+//! .strength(50F, 1200F).sound(NETHERITE_BLOCK))`. A bootstrap of the original jar confirms the
+//! nine fields the declaration and the collision reader use, that only the map color and the sound
+//! differ from `of()` besides them, and that `ofFullCopy` of each of its 1,286 blocks holds that
+//! block's own values.
+//!
+//! The answer stands only while the launch's selected game Mixins leave that dataflow, both block
+//! constructors and the builder methods it ran as vanilla has them
+//! ([`StdHost::game_block_properties_exact`]), and until a counted member hands out a block's live
+//! builder ([`StdHost::block_properties_exposed`]). A handler on another game class that changes
+//! the builder through an accessor is not seen, as for every `game_static_exact` answer.
+use crate::runtime::builder_settings::{BuilderSettings, uncarried};
+use crate::runtime::{
+    BLOCK_PROPERTIES_CLASS, BLOCK_PROPERTIES_DESC, Host, HostKind, MethodRef, StdHost, Value,
+};
+
+/// One pinned source. A field left out (`hasCollision`, `canOcclude`, `isRandomlyTicking`,
+/// `speedFactor`, `jumpFactor`) holds what `of()` gives it, as an unset field of any builder does.
+#[derive(Debug, PartialEq)]
+pub(crate) struct CopySource {
+    /// Its `Blocks` field.
+    field: &'static str,
+    id: &'static str,
+    /// The settings a builder records for its fields, as `block_setter_effect` spells them.
+    settings: &'static [(&'static str, &'static str)],
+    /// Settings that differ from `of()` and that no declaration carries.
+    omitted: &'static [&'static str],
+}
+
+const SOURCES: &[CopySource] = &[CopySource {
+    field: "NETHERITE_BLOCK",
+    id: "minecraft:netherite_block",
+    settings: &[
+        ("destroyTime", "50"),
+        ("explosionResistance", "1200"),
+        ("friction", "0.6"),
+        ("requiresCorrectToolForDrops", "true"),
+    ],
+    omitted: &["mapColor", "sound"],
+}];
+
+/// The builder methods `Blocks` runs for the sources above, with their parameters.
+const BUILT_WITH: [(&str, &str); 6] = [
+    ("of", ""),
+    ("mapColor", "Lnet/minecraft/world/level/material/MapColor;"),
+    ("requiresCorrectToolForDrops", ""),
+    ("strength", "FF"),
+    ("sound", "Lnet/minecraft/world/level/block/SoundType;"),
+    ("setId", "Lnet/minecraft/resources/ResourceKey;"),
+];
+
+/// The builder fields a [`CopySource`] speaks for (26.3 javap).
+const FIELDS: [(&str, &str); 9] = [
+    ("destroyTime", "F"),
+    ("explosionResistance", "F"),
+    ("friction", "F"),
+    ("speedFactor", "F"),
+    ("jumpFactor", "F"),
+    ("hasCollision", "Z"),
+    ("canOcclude", "Z"),
+    ("isRandomlyTicking", "Z"),
+    ("requiresCorrectToolForDrops", "Z"),
+];
+
+impl CopySource {
+    /// Record the copy on its new builder: the settings the source holds, and the omissions a
+    /// declaration made from it is counted for. `copied`: the facets left unknown should the
+    /// builder not hold every setting.
+    pub(crate) fn write(&self, row: &mut BuilderSettings, copied: u32) {
+        let mut whole = true;
+        for &(setting, text) in self.settings {
+            whole &= row.insert(setting.into(), text.to_owned());
+        }
+        if !whole {
+            row.mark_unknown(copied);
+        }
+        for setting in self.omitted {
+            row.mark_uncarried(uncarried::block_setting(setting));
+        }
+    }
+}
+
+impl StdHost {
+    /// What a copy of `block` holds: only for the game's own registered block, while nothing in
+    /// the launch may have changed its builder.
+    pub(crate) fn vanilla_copy_source(&self, block: &Value) -> Option<&'static CopySource> {
+        let Value::Host(handle) = block else {
+            return None;
+        };
+        if handle.kind() != HostKind::GameRegistryObject || !handle.canonical() {
+            return None;
+        }
+        let id = handle.key().strip_prefix("game/block/")?;
+        let source = SOURCES.iter().find(|source| source.id == id)?;
+        (!self.is_neoforge_game_classes()
+            && !self.block_properties_exposed
+            && self
+                .observed_registry_entry("minecraft:block", id)
+                .is_none()
+            && self.game_block_properties_exact(source.field)
+            && BUILT_WITH.iter().all(|(name, params)| {
+                self.game_builder_exact(&MethodRef {
+                    owner: BLOCK_PROPERTIES_CLASS.into(),
+                    name: (*name).into(),
+                    descriptor: format!("({params}){BLOCK_PROPERTIES_DESC}"),
+                })
+            })
+            && FIELDS.iter().all(|(name, descriptor)| {
+                self.game_final_field_kept(BLOCK_PROPERTIES_CLASS, name, descriptor)
+            }))
+        .then_some(source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::GameMixins;
+    use crate::runtime::builder_settings::facet;
+
+    const NETHERITE: &str = "game/block/minecraft:netherite_block";
+
+    fn block(key: &str) -> Value {
+        crate::runtime::game_object::server_value(key.into())
+    }
+
+    fn settings(source: &CopySource, copied: u32) -> BuilderSettings {
+        let mut row = BuilderSettings::default();
+        source.write(&mut row, copied);
+        row
+    }
+
+    #[test]
+    fn a_captured_source_leaves_no_copied_facet_unknown() {
+        let host = StdHost::new();
+        let source = host.vanilla_copy_source(&block(NETHERITE)).unwrap();
+        for copied in [facet::LEGACY_COPY, facet::FULL_COPY] {
+            let row = settings(source, copied);
+            assert_eq!(row.unknown_bits(), 0);
+            assert_eq!(
+                row.iter().collect::<Vec<_>>(),
+                [
+                    ("destroyTime", &"50".to_owned()),
+                    ("explosionResistance", &"1200".to_owned()),
+                    ("friction", &"0.6".to_owned()),
+                    ("requiresCorrectToolForDrops", &"true".to_owned()),
+                ]
+            );
+            assert_eq!(
+                row.uncarried(),
+                uncarried::OPAQUE_MAP_COLOR | uncarried::OPAQUE_SOUND_TYPE
+            );
+        }
+    }
+
+    /// Only the registered object is a source: another block, an item or state of that id, text
+    /// spelling the key and `null` are not.
+    #[test]
+    fn nothing_else_is_a_captured_source() {
+        let host = StdHost::new();
+        for other in [
+            block("game/block/minecraft:stone"),
+            block("game/block/demo:netherite_block"),
+            block("game/item/minecraft:netherite_block"),
+            block("game/default-block-state/minecraft:netherite_block"),
+            Value::Ref(Some(NETHERITE.into())),
+            Value::Ref(None),
+        ] {
+            assert_eq!(host.vanilla_copy_source(&other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_source_needs_a_settled_fabric_selection_and_an_unexposed_builder() {
+        let netherite = block(NETHERITE);
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert_eq!(pending.vanilla_copy_source(&netherite), None);
+
+        let mut neoforge = StdHost::new();
+        neoforge.set_neoforge_game_classes_if_unset(true);
+        assert_eq!(neoforge.vanilla_copy_source(&netherite), None);
+
+        let member = |owner: &str, name: &str, descriptor: String| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor,
+        };
+        // A counted builder method answers the chain's own builder: no block's was handed out.
+        let mut host = StdHost::new();
+        host.unknown_host_call(&member(
+            BLOCK_PROPERTIES_CLASS,
+            "of",
+            format!("(){BLOCK_PROPERTIES_DESC}"),
+        ))
+        .unwrap();
+        assert!(host.vanilla_copy_source(&netherite).is_some());
+        for (owner, name, descriptor) in [
+            (
+                "net/minecraft/world/level/block/Block",
+                "properties",
+                format!("(){BLOCK_PROPERTIES_DESC}"),
+            ),
+            (
+                "demo/BlockBehaviourAccessor",
+                "getProperties",
+                format!("(){BLOCK_PROPERTIES_DESC}"),
+            ),
+            (
+                "net/minecraft/world/level/block/Block",
+                "properties",
+                BLOCK_PROPERTIES_DESC.to_owned(),
+            ),
+        ] {
+            let mut host = StdHost::new();
+            host.unknown_host_call(&member(owner, name, descriptor))
+                .unwrap();
+            assert_eq!(
+                host.vanilla_copy_source(&netherite),
+                None,
+                "{owner}.{name} may have handed out the live builder"
+            );
+        }
+    }
+}

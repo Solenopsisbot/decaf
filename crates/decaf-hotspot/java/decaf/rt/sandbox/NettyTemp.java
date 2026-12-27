@@ -1,0 +1,131 @@
+package decaf.rt.sandbox;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+
+/**
+ * M1 (docs/hotspot/sandbox.md, "Netty's platform checks"): the three {@code PlatformDependent}
+ * members a declared launch answers by running the real one.
+ *
+ * <p>The answer is Fabric's when Netty's inputs are: the pinned netty-common jar in the parent
+ * loader, the declared JVM and temporary directory, and no protected property Netty reads
+ * written by a mod ({@link SystemProperties#nettyInputsUnchanged}). A mod's write of any other
+ * property goes through to the real table, where Netty reads it as on Fabric. Running the
+ * initializer is bounded: it reads its own jar and {@code /etc/os-release}, starts no thread and
+ * writes no file or property (its {@code mkdirs} on the existing {@code /tmp} changes nothing).
+ * Every other member, site, thread and launch keeps the ordinary count, except a client's
+ * {@code isWindows()} during Mixin selection ({@link #clientWindows}).
+ */
+final class NettyTemp {
+    private NettyTemp() {}
+
+    static final String PLATFORM = "io/netty/util/internal/PlatformDependent";
+    private static final String NETTY_COMMON =
+            "9825ee68a0dc4cd2b53e2f532502401b2211bad9b77e8b04882d9e64487283ff";
+    private static volatile Thread dispatch;
+
+    // The standalone launcher calls this via JNI before selection and again before dispatch.
+    // No property can opt in a reusable VM. Rust independently requires a declared session.
+    private static boolean verify() {
+        if (!inputsMatch()) return false;
+        dispatch = Thread.currentThread();
+        return true;
+    }
+
+    private static boolean inputsMatch() {
+        return System.getProperty("io.netty.native.workdir") == null
+                && System.getenv("TMPDIR") == null && initializerInputsMatch();
+    }
+
+    /**
+     * What {@code PlatformDependent}'s initializer needs to write nothing on Linux. Its
+     * {@code tmpdir0} returns at {@code java.io.tmpdir} when that is a directory, before it asks
+     * for {@code TMPDIR}, and it never reads {@code io.netty.native.workdir}
+     * ({@code NativeLibraryLoader} does).
+     */
+    private static boolean initializerInputsMatch() {
+        try {
+            Path tmp = Path.of("/tmp");
+            return "Linux".equals(System.getProperty("os.name"))
+                    && "/tmp".equals(System.getProperty("java.io.tmpdir"))
+                    && System.getProperty("io.netty.tmpdir") == null
+                    && Files.isDirectory(tmp, LinkOption.NOFOLLOW_LINKS)
+                    && tmp.toRealPath().equals(tmp)
+                    // No existing host path can alias the virtual install's parent.
+                    && Files.notExists(Path.of("/horizon"), LinkOption.NOFOLLOW_LINKS);
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    /** The parent's {@code PlatformDependent}, once its jar's hash matched (one launch per JVM). */
+    private static volatile Class<?> pinned;
+
+    /** The real member, initializing Netty if this is its first use; what it throws is the answer too. */
+    static Object answer(String name, String desc) throws Throwable {
+        return java.lang.invoke.MethodHandles.publicLookup().findStatic(pinned, name,
+                java.lang.invoke.MethodType.fromMethodDescriptorString(desc, pinned.getClassLoader())).invoke();
+    }
+
+    /** Whether the site's answer is the real member's (see the class comment). Never initializes it. */
+    static boolean exact(ClassLoader loader, String name, String desc) {
+        // Only the declared launch's own thread. An inline task (test hooks only today) stands for
+        // another thread's run: its count keeps the ordinary effect.
+        if (Thread.currentThread() != dispatch || InlineExecutor.inTask() || loader != decaf.rt.Driver.loader
+                || loader == null || !LibraryPolicy.library(PLATFORM)) return false;
+        if (!(switch (name) {
+            case "isWindows", "isJ9Jvm" -> desc.equals("()Z");
+            case "newMpscQueue" -> desc.equals("()Ljava/util/Queue;");
+            default -> false;
+        })) return false;
+        return pin(loader) && inputsMatch() && SystemProperties.nettyInputsUnchanged(loader);
+    }
+
+    /**
+     * Whether a client's config plugin asks {@code isWindows()} while Mixin selects, and the real
+     * member can answer it without touching a file the model holds. The flag is a function of
+     * {@code os.name} alone, so neither {@code TMPDIR} nor the undeclared JVM options can change
+     * it. They can change other members, which stay counted with their root mark.
+     */
+    static boolean clientWindows(ClassLoader loader, String name, String desc) {
+        return name.equals("isWindows") && desc.equals("()Z") && PluginCalls.inWindow()
+                && ModThreads.onDispatch() && loader != null && loader == decaf.rt.Driver.loader
+                && decaf.rt.fabric.IMBlockerVersion.pinnedClient(loader) && LibraryPolicy.library(PLATFORM)
+                && pin(loader) && initializerInputsMatch() && SystemProperties.nettyInputsUnchanged(loader);
+    }
+
+    /** Count the call without a file mark, then run the real member. */
+    static Object answerClient(String name, String desc) throws Throwable {
+        Boundary.countInert(PLATFORM, name, desc);
+        return answer(name, desc);
+    }
+
+    /** Whether the loader's {@code PlatformDependent} is the parent's, from the pinned jar. */
+    private static boolean pin(ClassLoader loader) {
+        if (pinned != null) return true;
+        try {
+            // Boundary.link already resolved this owner without initialization. Do not
+            // ask the mod for a resource or invoke the initializer to prove its effects.
+            Class<?> platform = Class.forName(PLATFORM.replace('/', '.'), false, loader);
+            if (platform.getClassLoader() != NettyTemp.class.getClassLoader()) return false;
+            var source = platform.getProtectionDomain().getCodeSource();
+            if (source == null || !"file".equals(source.getLocation().getProtocol())) return false;
+            Path jar = Path.of(source.getLocation().toURI());
+            if (!Files.isRegularFile(jar, LinkOption.NOFOLLOW_LINKS)) return false;
+            var sha = MessageDigest.getInstance("SHA-256");
+            try (var in = Files.newInputStream(jar)) {
+                byte[] block = new byte[8192];
+                for (int n; (n = in.read(block)) != -1;) sha.update(block, 0, n);
+            }
+            if (!NETTY_COMMON.equals(HexFormat.of().formatHex(sha.digest()))) return false;
+            pinned = platform;
+            return true;
+        } catch (Exception | LinkageError unverified) {
+            return false;
+        }
+    }
+}

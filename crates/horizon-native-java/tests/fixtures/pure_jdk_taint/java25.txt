@@ -1,0 +1,5 @@
+clampKeepsStatics=1
+clampLongKeepsStaticValues=v
+handlerKeepsStatics=1
+subclassHandlerStaysOpaque=1
+startedThreadReachesItsHandler=0

@@ -1,0 +1,1334 @@
+//! realpack-r7/r8/r9: a jar mod's roots on HotSpot against the real Fabric Loader 0.20.1
+//! (`docs/hotspot/fabric.md`, "Mod roots"), in the install Decaf presents: the game at
+//! `/horizon/game`, mods in `/horizon/game/mods`.
+//!
+//! 1. `tests/roots/RootsOracle.java` builds, with the real loader's own classes, the containers
+//!    Fabric builds for a jar in `/horizon/game/mods` and for its Jar-in-Jar mod (extracted, as Fabric
+//!    does, to `/horizon/game/.fabric/processedMods/<Fabric's name>`), in a copy of that install
+//!    under a host directory it then cuts out of every line. It renders each container's roots
+//!    with `tests/roots/RootLines.java`: `getRootPaths`, `getRootPath`, the file system and its
+//!    text (`toString`, concatenation), `Path#toUri`, `findPath` and `getPath` of a list of
+//!    names, and the JDK's `Files` calls over what they answer, reads and (refused) writes. Its
+//!    output must be `tests/roots/expected.txt`, which pins what the loader and the JDK say.
+//! 2. A probe mod renders the same lines on HotSpot for itself and its nested mod and throws if
+//!    they differ. It also gathers the text of every channel that could name a mod jar without
+//!    being counted (the lines above, its origin's `toString`, a `getResource` URL, an
+//!    exception message, `toRealPath`/`toAbsolutePath`, its class loader's `toString`, the game
+//!    folders) and throws if any holds a host path (the test's work folder, the temp folder,
+//!    Decaf's private archive copies). The launch must be `ran-clean` with nothing counted.
+//! 3. `probe.Counted` takes what stays counted: the file system's `provider`, `getFileStore`
+//!    over a jar path, `Class#getProtectionDomain` on a parent shim,
+//!    the origin's `getPaths`, a `null` name, a `Files` call that
+//!    leaves the archive (a copy to a default file-system path), a default path's
+//!    `getFileSystem` and `Files.probeContentType` (the host's type detectors). The launch must
+//!    count exactly those; the mod's own directory stream runs its own code, uncounted. Since
+//!    r9 also `getFileStores`, `close`, `getCodeSourcePaths`, a default path's `toUri`, and the
+//!    time and attribute calls over a jar path (`getLastModifiedTime`, `readAttributes`,
+//!    `getAttribute`, `getPosixFilePermissions`, `walkFileTree`, `find`). Since wave-1220 P2 the
+//!    built-in containers' `findPath` answers (the probe pins the answers: the game jar's names,
+//!    the loader jar's bytes, an absent `java.home` name); what stays counted on them is the loader
+//!    jar root's `toUri` and `getFileSystem` (the launcher decides where that jar lies) and a read
+//!    of the game jar's bytes (only its names are committed).
+//! 4. realpack-r9: one launch per operation (a `roots_op_<name>` marker mod picks it in `Ops`)
+//!    on the presented install's own files from the default file system: the root jar's
+//!    `/horizon/game/mods/<file>`, the nested jar's `processedMods` path and that folder, read,
+//!    probed, created and listed. Each must be counted, never answered "absent" or written.
+//! 5. realpack-r9: under `TZ=UTC` and `TZ=America/New_York`, the uncounted answers over the jar
+//!    are the same text, and the time and attribute calls are counted alike.
+//!
+//! The probe's file name holds a space, `é` and `%`, so the pin covers `toUri`'s quoting.
+//! `a_second_launch_in_the_jvm_reads_its_own_jar` checks that a launch's reset closes the
+//! previous launch's jar file systems.
+//!
+//! The oracle reads only the jar's `fabric.mod.json`, `assets/` and the nested jar, so it runs
+//! over a jar holding those alone (the probe's classes embed its output); the nested jar's
+//! bytes, and so Fabric's name for its copy, are the same in both.
+//!
+//! `DECAF_ROOTS_ORACLE_OUT=<file>` writes the oracle's output there (to refresh the pin).
+//!
+//! Inputs as `tests/fabric_modmeta.rs` (skipped without them, failed with
+//! `DECAF_REQUIRE_MODMETA=1`): `DECAF_FABRIC_LOADER_JAR`, `DECAF_MODMETA_SHIMS`,
+//! `DECAF_FABRIC_CP`. Run under `unshare -rn` (the gate does): the oracle starts loader code.
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+const ROOTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/roots");
+
+struct Work(PathBuf);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Inputs {
+    loader: PathBuf,
+    facts: PathBuf,
+    cp: String,
+}
+
+/// The same inputs as `fabric_modmeta.rs`: a production Fabric shim release in place of the
+/// build's generated shim jar.
+fn inputs() -> Option<Inputs> {
+    let loader = std::env::var_os("DECAF_FABRIC_LOADER_JAR");
+    let shims = std::env::var_os("DECAF_MODMETA_SHIMS");
+    let cp = std::env::var("DECAF_FABRIC_CP").ok();
+    let (Some(loader), Some(shims), Some(cp)) = (loader, shims, cp) else {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_MODMETA").is_none(),
+            "DECAF_REQUIRE_MODMETA is set but DECAF_FABRIC_LOADER_JAR, DECAF_MODMETA_SHIMS or \
+             DECAF_FABRIC_CP is not"
+        );
+        eprintln!(
+            "skipped: needs DECAF_FABRIC_LOADER_JAR, DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP"
+        );
+        return None;
+    };
+    let shims = PathBuf::from(shims);
+    let release = shims.join("shims.jar");
+    // The build's own shim jar swapped for the release's in its place (realpack-r20): Decaf's
+    // runtime classes stay ahead of every shim, since the release has a stub of the Mixin
+    // service's name (`MixinServiceKnot`) and Decaf's own must be the one found.
+    let release_jar = release.to_str().unwrap().to_owned();
+    let cp = cp
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            if entry.ends_with("shims-fabric.jar") {
+                release_jar.clone()
+            } else {
+                entry.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(":");
+    assert!(
+        cp.split(':').any(|entry| entry == release_jar),
+        "the build's class path has no shims-fabric.jar to swap: {cp}"
+    );
+    Some(Inputs {
+        loader: PathBuf::from(loader),
+        facts: shims.join("facts.txt"),
+        cp,
+    })
+}
+
+fn javac(args: &[&str], sources: &[PathBuf], out: &Path) {
+    let compiled = Command::new("javac")
+        .args(["--release", "21", "-nowarn", "-d"])
+        .arg(out)
+        .args(args)
+        .args(sources)
+        .output()
+        .expect("javac");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+}
+
+fn jar(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in entries {
+        zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// One `decaf-hotspot run` over `jars`: the parsed report.
+fn launch(inputs: &Inputs, kind: &str, jars: &[PathBuf]) -> Value {
+    launch_env(inputs, kind, jars, &[])
+}
+
+/// [`launch`] with `env` set too. Every launch runs in a UTF-8 locale, as a player's game does:
+/// the probe jar's name is not ASCII, and the JVM's file names follow the locale.
+fn launch_env(inputs: &Inputs, kind: &str, jars: &[PathBuf], env: &[(&str, &str)]) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .args(["run", "--kind", kind, "--facts"])
+        .arg(&inputs.facts)
+        .arg("--cp")
+        .arg(&inputs.cp)
+        .args(jars)
+        .env("LC_ALL", "C.UTF-8")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    out.stdout
+        .split(|&b| b == b'\n')
+        .rev()
+        .find_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "no JSON report (exit {}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+}
+
+fn counted(report: &Value) -> BTreeMap<String, u64> {
+    report["unknown_host_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row[0].as_str().unwrap().to_owned(),
+                row[1].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The ASM jars (`asm-*.jar`) of class path `cp`, a `dir/*` entry listed out.
+fn asm_jars(cp: &str) -> Vec<String> {
+    let mut jars = Vec::new();
+    for entry in cp.split(':').filter(|entry| !entry.is_empty()) {
+        let files: Vec<PathBuf> = match entry.strip_suffix("/*") {
+            Some(dir) => fs::read_dir(dir)
+                .map(|dir| dir.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default(),
+            None => vec![PathBuf::from(entry)],
+        };
+        for file in files {
+            let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("asm") && name.ends_with(".jar") {
+                jars.push(file.to_str().unwrap().to_owned());
+            }
+        }
+    }
+    jars.sort();
+    jars
+}
+
+/// A Fabric Loader log line: `[hh:mm:ss] [LEVEL] ...`.
+fn is_loader_log(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() > 11 && b[0] == b'[' && b[3] == b':' && b[6] == b':' && b[9] == b']'
+}
+
+/// The probe jar's file name: a space, a non-ASCII letter and a `%`, each of which `toUri`
+/// quotes or keeps in its own way.
+const PROBE_FILE: &str = "roots probe café 100%.jar";
+
+const PROBE_JSON: &str = r#"{"schemaVersion":1,"id":"roots_probe","version":"1.0.0","entrypoints":{"main":["probe.Probe"],"server":["probe.Counted"]},"jars":[{"file":"META-INF/jars/rootslib.jar"}]}"#;
+const LIB_JSON: &str = r#"{"schemaVersion":1,"id":"roots_lib","version":"1.0.0"}"#;
+
+/// The probe's `assets/` entries, which the oracle's jar holds too, in the same order. The
+/// order is deliberately not sorted (realpack-r10, F2): zipfs lists siblings in an order of its
+/// own (reverse central-directory order), which `RootLines` renders unsorted.
+fn probe_assets() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("assets/roots/zeta.txt", b"z".to_vec()),
+        (
+            "assets/roots/lang/en_us.json",
+            b"{\n  \"roots.hello\": \"Hello\"\n}\n".to_vec(),
+        ),
+        ("assets/roots/alpha.txt", b"a".to_vec()),
+        ("assets/roots/mid/q.txt", b"q".to_vec()),
+        ("assets/roots/textures/x.png", b"PNG".to_vec()),
+        ("assets/roots/Beta.txt", b"B".to_vec()),
+    ]
+}
+
+#[test]
+fn source_urls_match_knot_for_root_and_extracted_jar() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    let loader = inputs.loader.to_str().unwrap();
+    let classes = root.join("classes");
+    let oracle = root.join("oracle");
+    let fixture = Path::new(ROOTS);
+    javac(&[], &[fixture.join("SourceRoutes.java")], &classes);
+    javac(
+        &["-cp", loader],
+        &[
+            fixture.join("RootsOracle.java"),
+            fixture.join("RootLines.java"),
+        ],
+        &oracle,
+    );
+    let bytes = |entry: &str| fs::read(classes.join(entry)).unwrap();
+    let nested = jar(&[
+        ("fabric.mod.json", LIB_JSON.as_bytes().to_vec()),
+        ("probe/Nested.class", bytes("probe/Nested.class")),
+        (
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nImplementation-Title: Nested\r\n\r\n".to_vec(),
+        ),
+    ]);
+    let mut entries = vec![
+        ("fabric.mod.json", PROBE_JSON.as_bytes().to_vec()),
+        ("META-INF/jars/rootslib.jar", nested),
+        (
+            "probe/SourceRoutes.class",
+            bytes("probe/SourceRoutes.class"),
+        ),
+        ("probe/Sibling.class", bytes("probe/Sibling.class")),
+        (
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nImplementation-Title: SourceRoutes\r\n\r\n".to_vec(),
+        ),
+    ];
+    let staging = root.join("staging");
+    fs::create_dir(&staging).unwrap();
+    let probe = staging.join(PROBE_FILE);
+    fs::write(&probe, jar(&entries)).unwrap();
+    let asm = asm_jars(&inputs.cp).join(":");
+    let out = Command::new("java")
+        .args([
+            "-cp",
+            &format!("{}:{loader}:{asm}", oracle.display()),
+            "RootsOracle",
+        ])
+        .arg(root)
+        .args([
+            "roots_probe",
+            PROBE_FILE,
+            "roots_lib",
+            "META-INF/jars/rootslib.jar",
+            "probe.SourceRoutes",
+        ])
+        .env("LC_ALL", "C.UTF-8")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let output = String::from_utf8(out.stdout).unwrap();
+    let expected = output
+        .lines()
+        .find_map(|s| s.strip_prefix("KNOT "))
+        .unwrap();
+    eprintln!("KNOT {expected}");
+    assert!(expected.contains("file:/horizon/game/mods/roots%20probe%20caf%C3%A9%20100%25.jar"));
+    assert!(expected.contains("jar:file:/horizon/game/.fabric/processedMods/roots_lib-"));
+    let main = root.join("Probe.java");
+    fs::write(
+        &main,
+        format!(
+            r#"package probe;
+public class Probe implements net.fabricmc.api.ModInitializer {{
+    public void onInitialize() {{
+        try {{
+            String actual = SourceRoutes.render();
+            if (!actual.equals({expected:?})) throw new AssertionError(actual);
+        }} catch (Throwable e) {{ throw new AssertionError(e); }}
+    }}
+}}"#
+        ),
+    )
+    .unwrap();
+    let negative = root.join("Counted.java");
+    fs::write(
+        &negative,
+        r#"package probe;
+public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
+    @SuppressWarnings("deprecation")
+    public void onInitializeServer() {
+        try {
+            Counted.class.getResource("Counted.class").openStream();
+            new java.net.URL("jar:file:/horizon/game/mods/missing.jar!/META-INF/MANIFEST.MF");
+            throw new AssertionError("foreign URL accepted");
+        } catch (java.io.IOException e) { throw new AssertionError(e); }
+    }
+}"#,
+    )
+    .unwrap();
+    javac(
+        &["-cp", &format!("{loader}:{}", classes.display())],
+        &[main, negative],
+        &classes,
+    );
+    entries.push(("probe/Probe.class", bytes("probe/Probe.class")));
+    entries.push(("probe/Counted.class", bytes("probe/Counted.class")));
+    fs::write(&probe, jar(&entries)).unwrap();
+    let report = launch(&inputs, "main", std::slice::from_ref(&probe));
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+
+    let report = launch(&inputs, "server", std::slice::from_ref(&probe));
+    assert_eq!(
+        counted(&report).get("java/net/URL#openStream()Ljava/io/InputStream;"),
+        Some(&1),
+        "{report}"
+    );
+    assert!(
+        report["bridge_refusals"]
+            .to_string()
+            .contains("java/net/URL#<init>(Ljava/lang/String;)V"),
+        "{report}"
+    );
+    // Two selected files with the same basename cannot both be presented
+    // under mods/. The domain must refuse before a private host URL escapes.
+    let collision = root.join(PROBE_FILE);
+    fs::write(
+        &collision,
+        jar(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"other_root","version":"1.0.0"}"#.to_vec(),
+        )]),
+    )
+    .unwrap();
+    let report = launch(&inputs, "main", &[probe, collision]);
+    assert!(
+        report["bridge_refusals"]
+            .to_string()
+            .contains("no exact Fabric code source for probe.Sibling"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = Work(std::env::temp_dir().join(format!("decaf-roots-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    let mods = work.0.join("mods");
+    fs::create_dir_all(&mods).unwrap();
+    let mods = fs::canonicalize(&mods).unwrap();
+    let loader = inputs.loader.to_str().unwrap();
+
+    // The nested mod, and the oracle's copy of the probe (its document, `assets/` and the
+    // nested jar only) where the presented install keeps it.
+    let lib = jar(&[
+        ("fabric.mod.json", LIB_JSON.as_bytes().to_vec()),
+        (
+            "assets/roots/lang/en_us.json",
+            br#"{"roots.lib": "Lib"}"#.to_vec(),
+        ),
+    ]);
+    let install = work.0.join("install");
+    // realpack-r12: the oracle copies the jar into the mods folder the real loader names.
+    fs::create_dir_all(install.join("staging")).unwrap();
+    let install = fs::canonicalize(&install).unwrap();
+    // The oracle cuts this folder out of `URI` text too: nothing in it may need quoting.
+    assert!(
+        install
+            .to_str()
+            .unwrap()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(&b))
+    );
+    let mut twin = vec![
+        ("fabric.mod.json", PROBE_JSON.as_bytes().to_vec()),
+        ("META-INF/jars/rootslib.jar", lib.clone()),
+    ];
+    twin.extend(probe_assets());
+    fs::write(install.join("staging").join(PROBE_FILE), jar(&twin)).unwrap();
+
+    // 1. The real loader's answers, pinned.
+    let oracle_classes = work.0.join("oracle");
+    javac(
+        &["-cp", loader],
+        &[
+            Path::new(ROOTS).join("RootsOracle.java"),
+            Path::new(ROOTS).join("RootLines.java"),
+        ],
+        &oracle_classes,
+    );
+    // realpack-r10: the loader's own `FabricLoaderImpl` needs ASM, which Fabric Loader declares
+    // as a dependency and every real game has on its class path. Only the ASM jars of the test's
+    // class path are added.
+    let asm = asm_jars(&inputs.cp).join(":");
+    assert!(!asm.is_empty(), "no ASM jar on {}", inputs.cp);
+    let oracle = Command::new("java")
+        .arg("-Dstdout.encoding=UTF-8")
+        .arg("-cp")
+        .arg(format!("{}:{loader}:{asm}", oracle_classes.display()))
+        .env("LC_ALL", "C.UTF-8")
+        .arg("RootsOracle")
+        .arg(&install)
+        .args([
+            "roots_probe",
+            PROBE_FILE,
+            "roots_lib",
+            "META-INF/jars/rootslib.jar",
+        ])
+        .current_dir(&work.0)
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let oracle: String = String::from_utf8(oracle.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !is_loader_log(line))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    // To refresh `expected.txt` after a deliberate change: the oracle's output, as printed.
+    if let Some(out) = std::env::var_os("DECAF_ROOTS_ORACLE_OUT") {
+        fs::write(out, &oracle).unwrap();
+    }
+    assert_eq!(
+        oracle,
+        fs::read_to_string(Path::new(ROOTS).join("expected.txt")).unwrap(),
+        "the real loader no longer prints tests/roots/expected.txt"
+    );
+    assert!(
+        oracle.contains(&format!(
+            "roots_probe fs.toString = /horizon/game/mods/{PROBE_FILE}\n"
+        )) && oracle.contains(
+            // The URI quotes the space and the `%`, and keeps the letter: zipfs decodes the
+            // file URI and `URI` quotes it again, leaving non-ASCII "other" characters as they are.
+            "roots_probe root.toUri = jar:file:///horizon/game/mods/roots%20probe%20café%20100%25.jar!/\n"
+        ) && oracle.contains(
+            "roots_probe root.toUri.ascii = jar:file:///horizon/game/mods/roots%20probe%20caf%C3%A9%20100%25.jar!/\n"
+        )
+            && oracle.contains(
+                "roots_lib fs.toString = /horizon/game/.fabric/processedMods/roots_lib-1.0.0-"
+            )
+            // realpack-r10: the config folder is always `<gameDir>/config` in 0.20.1.
+            // realpack-r12: with no `fabric.modsFolder`, the mods folder is `<gameDir>/mods`.
+            && oracle.ends_with(
+                "loader gameDir = /horizon/game\nloader configDir = /horizon/game/config\nloader modsDir = /horizon/game/mods\n"
+            ),
+        "{oracle}"
+    );
+
+    // 2. The probe: HotSpot's lines must be the oracle's, and no channel may name a host path.
+    let hosts: Vec<String> = [
+        work.0.to_str().unwrap().to_owned(),
+        fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        std::env::temp_dir().to_str().unwrap().to_owned(),
+        "decaf-fabric-".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    let src = work.0.join("src/probe");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("RootLines.java"),
+        format!(
+            "package probe;\n{}",
+            fs::read_to_string(Path::new(ROOTS).join("RootLines.java")).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        src.join("Probe.java"),
+        format!(
+            r#"package probe;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+public class Probe implements ModInitializer {{
+    static final String EXPECTED = {oracle:?};
+    static final String[] HOSTS = {{{hosts}}};
+    @Override public void onInitialize() {{
+        var loader = FabricLoader.getInstance();
+        var container = loader.getModContainer("roots_probe").get();
+        var lib = loader.getModContainer("roots_lib").get();
+        String seen = RootLines.render("roots_probe", container) + RootLines.render("roots_lib", lib)
+                + RootLines.folders(loader.getGameDir(), loader.getConfigDir(),
+                        Path.of(container.getOrigin().toString()).getParent());
+        if (!seen.equals(EXPECTED)) {{
+            throw new AssertionError("HotSpot's roots differ from the real loader's:\n" + seen);
+        }}
+        // Every uncounted channel that could name a mod jar: none may hold a host path.
+        List<String> texts = new ArrayList<>();
+        texts.add(seen);
+        try {{
+            for (var mod : List.of(container, lib)) {{
+                Path root = mod.getRootPath();
+                Path json = mod.findPath("fabric.mod.json").get();
+                texts.add(String.valueOf(root.getFileSystem()));
+                texts.add(root.toUri().toString());
+                texts.add(json.toUri().toString());
+                texts.add(json.toRealPath().toString());
+                texts.add(json.toAbsolutePath().toString());
+                try {{ Files.readString(root.resolve("absent")); }} catch (java.io.IOException e) {{ texts.add(String.valueOf(e)); }}
+                try {{ Files.writeString(json, "x"); }} catch (RuntimeException | java.io.IOException e) {{ texts.add(String.valueOf(e)); }}
+            }}
+        }} catch (java.io.IOException e) {{
+            throw new java.io.UncheckedIOException(e);
+        }}
+        texts.add(container.getOrigin().toString());
+        if (!container.getOrigin().toString().equals("/horizon/game/mods/{PROBE_FILE}")) {{
+            throw new AssertionError(container.getOrigin().toString());
+        }}
+        texts.add(String.valueOf(Probe.class.getResource("/fabric.mod.json")));
+        texts.add(String.valueOf(Probe.class.getClassLoader().getResource("fabric.mod.json")));
+        texts.add(String.valueOf(Probe.class.getClassLoader()));
+        texts.add(String.valueOf(loader.getGameDir()));
+        texts.add(String.valueOf(loader.getConfigDir()));
+        // The mod's own frame as a trace element (loader name, file). A whole trace taken here
+        // counts: it ends in Decaf's launcher frames (M-stack), so only this frame is read.
+        for (StackTraceElement frame : StackWalker.getInstance().walk(s -> s.limit(1).map(StackWalker.StackFrame::toStackTraceElement).toList())) texts.add(String.valueOf(frame));
+        for (String text : texts) {{
+            for (String host : HOSTS) {{
+                if (text.contains(host)) throw new AssertionError("a host path reaches the mod: " + text);
+            }}
+        }}
+        // Fabric API's `ModProtocolInit` (`LocalizedComponents`) and libjf read a resource so.
+        try {{
+            String lang = Files.readString(lib.findPath("assets/roots/lang/en_us.json").get());
+            if (!lang.contains("roots.lib")) throw new AssertionError(lang);
+        }} catch (java.io.IOException e) {{
+            throw new java.io.UncheckedIOException(e);
+        }}
+        // wave-1220 P2: the built-in containers' roots, as the real 0.20.1 server printed them
+        // (`builtin_roots.rs`): one root each; the game jar's names; the loader jar's own bytes;
+        // an absent name under `java.home`. None of these may be counted.
+        var minecraft = loader.getModContainer("minecraft").get();
+        var fabricLoader = loader.getModContainer("fabricloader").get();
+        var java = loader.getModContainer("java").get();
+        for (var builtin : List.of(minecraft, fabricLoader)) {{
+            if (builtin.getRootPaths().size() != 1) throw new AssertionError(builtin.getRootPaths());
+        }}
+        if (!Files.isRegularFile(minecraft.findPath("version.json").get())
+                || !Files.isDirectory(minecraft.findPath("data/minecraft").get())
+                || !Files.isRegularFile(minecraft.findPath("../version.json").get())
+                || minecraft.findPath("x").isPresent()
+                || minecraft.findPath("a//version.json").isPresent()
+                || minecraft.findPath("fabric.mod.json").isPresent()
+                || fabricLoader.findPath("data/x/moogs_structures/replace_vanilla.json").isPresent()
+                || java.findPath("decaf-absent-from-every-jdk").isPresent()) {{
+            throw new AssertionError("a built-in root answers unlike the real loader's");
+        }}
+        try {{
+            String own = Files.readString(fabricLoader.findPath("fabric.mod.json").get());
+            if (!own.contains("\"fabricloader\"")) throw new AssertionError(own);
+        }} catch (java.io.IOException e) {{
+            throw new java.io.UncheckedIOException(e);
+        }}
+    }}
+}}"#,
+            hosts = hosts
+                .iter()
+                .map(|h| format!("{h:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    )
+    .unwrap();
+    fs::write(src.join("Counted.java"), COUNTED).unwrap();
+    fs::write(src.join("Ops.java"), OPS).unwrap();
+    let classes = work.0.join("classes");
+    javac(
+        &["-cp", loader],
+        &[
+            src.join("RootLines.java"),
+            src.join("Probe.java"),
+            src.join("Counted.java"),
+            src.join("Ops.java"),
+        ],
+        &classes,
+    );
+    let mut entries = vec![
+        ("fabric.mod.json", PROBE_JSON.as_bytes().to_vec()),
+        ("META-INF/jars/rootslib.jar", lib),
+    ];
+    entries.extend(probe_assets());
+    for class in fs::read_dir(classes.join("probe")).unwrap() {
+        let class = class.unwrap().path();
+        let name = format!(
+            "probe/{}",
+            class.file_name().unwrap().to_str().unwrap().to_owned()
+        );
+        entries.push((Box::leak(name.into_boxed_str()), fs::read(&class).unwrap()));
+    }
+    let probe = mods.join(PROBE_FILE);
+    fs::write(&probe, jar(&entries)).unwrap();
+
+    let report = launch(&inputs, "main", std::slice::from_ref(&probe));
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+
+    // 3. What stays counted, each once. A container's `findPath` is counted under the member
+    // its shim stub names: since wave-1220 P2 only a null name on an otherwise exact mod (the
+    // built-ins' roots answer, part 2). `toUri` and `getFileSystem` count twice: a default path
+    // and the loader jar's unplaced root; `readAllBytes` reads the game jar's names-only root.
+    let report = launch(&inputs, "server", std::slice::from_ref(&probe));
+    let mut counts = counted(&report);
+    for (suffix, expected) in [
+        ("#findPath(Ljava/lang/String;)Ljava/util/Optional;", 1),
+        ("#getPaths()Ljava/util/List;", 1),
+        ("#getCodeSourcePaths()Ljava/util/List;", 1),
+    ] {
+        let n: u64 = counts
+            .iter()
+            .filter(|(key, _)| key.ends_with(suffix))
+            .map(|(_, n)| n)
+            .sum();
+        assert_eq!(n, expected, "{suffix}: {report}");
+        counts.retain(|key, _| !key.ends_with(suffix));
+    }
+    let files = |member: &str| format!("java/nio/file/Files#{member}");
+    assert_eq!(
+        counts,
+        BTreeMap::from([
+            (
+                "java/nio/file/FileSystem#provider()Ljava/nio/file/spi/FileSystemProvider;"
+                    .to_owned(),
+                1
+            ),
+            (
+                "java/nio/file/FileSystem#getFileStores()Ljava/lang/Iterable;".to_owned(),
+                1
+            ),
+            ("java/nio/file/FileSystem#close()V".to_owned(), 1),
+            (
+                files("getFileStore(Ljava/nio/file/Path;)Ljava/nio/file/FileStore;"),
+                1
+            ),
+            (
+                "java/lang/Class#getProtectionDomain()Ljava/security/ProtectionDomain;".to_owned(),
+                1
+            ),
+            (
+                files(
+                    "copy(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;"
+                ),
+                1
+            ),
+            (
+                "java/nio/file/Path#getFileSystem()Ljava/nio/file/FileSystem;".to_owned(),
+                2
+            ),
+            ("java/nio/file/Path#toUri()Ljava/net/URI;".to_owned(), 2),
+            (files("readAllBytes(Ljava/nio/file/Path;)[B"), 1),
+            (
+                files("probeContentType(Ljava/nio/file/Path;)Ljava/lang/String;"),
+                1
+            ),
+            (files("isExecutable(Ljava/nio/file/Path;)Z"), 1),
+            // realpack-r9: times, attributes and attribute-passing walks over a jar path.
+            (
+                files(
+                    "getLastModifiedTime(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/FileTime;"
+                ),
+                1
+            ),
+            (
+                files(
+                    "readAttributes(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;"
+                ),
+                1
+            ),
+            (
+                files(
+                    "readAttributes(Ljava/nio/file/Path;Ljava/lang/String;[Ljava/nio/file/LinkOption;)Ljava/util/Map;"
+                ),
+                1
+            ),
+            (
+                files(
+                    "getAttribute(Ljava/nio/file/Path;Ljava/lang/String;[Ljava/nio/file/LinkOption;)Ljava/lang/Object;"
+                ),
+                1
+            ),
+            (
+                files(
+                    "getPosixFilePermissions(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Ljava/util/Set;"
+                ),
+                1
+            ),
+            (
+                files(
+                    "walkFileTree(Ljava/nio/file/Path;Ljava/nio/file/FileVisitor;)Ljava/nio/file/Path;"
+                ),
+                1
+            ),
+            (
+                files(
+                    "find(Ljava/nio/file/Path;ILjava/util/function/BiPredicate;[Ljava/nio/file/FileVisitOption;)Ljava/util/stream/Stream;"
+                ),
+                1
+            ),
+        ]),
+        "{report}"
+    );
+
+    // 4. realpack-r9: the presented install's files, on the default file system. Each launch
+    // makes one call (`Ops`, picked by a marker mod in the launch), since a counted call that is
+    // not file-inert makes every later file call counted (the epoch), and a second call would
+    // be counted whatever its own rule. Each must be counted: the real install holds these
+    // files, and the file model does not.
+    let ops: &[(&str, &str)] = &[
+        (
+            "exists_root",
+            "Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
+        (
+            "regular_nested",
+            "Files#isRegularFile(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
+        ("size_root", "Files#size(Ljava/nio/file/Path;)J"),
+        (
+            "read_nested",
+            "Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
+        ),
+        (
+            "create_root",
+            "Files#createFile(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+        ),
+        (
+            "exists_processed",
+            "Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
+        (
+            "create_processed",
+            "Files#createFile(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+        ),
+        ("file_exists_root", "java/io/File#exists()Z"),
+        // realpack-r12: the mods folder is the game folder's own `mods`, so a path relative to
+        // the game folder names the root jar too, and is counted like its absolute path. With
+        // the mods at `/horizon/mods` it named a file the model answered "absent".
+        (
+            "exists_root_relative",
+            "Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
+        // A listing of the mods folder: it holds the launch's jars (pre-existing: it answered
+        // an empty folder before realpack-r9).
+        (
+            "list_mods",
+            "Files#list(Ljava/nio/file/Path;)Ljava/util/stream/Stream;",
+        ),
+        (
+            "stream_mods",
+            "Files#newDirectoryStream(Ljava/nio/file/Path;)Ljava/nio/file/DirectoryStream;",
+        ),
+        ("list_files_mods", "java/io/File#listFiles()[Ljava/io/File;"),
+        // `Path#toUri` of a default path stays counted (the file model counts it), with the
+        // counted placeholder; it is file-inert, so the game-folder file the op then writes and
+        // reads is answered.
+        ("touri_default", "java/nio/file/Path#toUri()Ljava/net/URI;"),
+        // realpack-r10 (F5): the presented mods folder holds exactly the launch's jars, Fabric's
+        // left-out ones too. A launch jar Fabric dropped is counted; any other name is absent,
+        // answered (an empty key).
+        (
+            "exists_dropped",
+            "Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
+        ("exists_other", ""),
+    ];
+    // Every op launch also holds a client-only mod, which Fabric leaves out of a server launch.
+    // It is still one of the launch's jars, so its file is in the presented mods folder.
+    let client = mods.join("roots-client.jar");
+    fs::write(
+        &client,
+        jar(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"roots_client","version":"1.0.0","environment":"client"}"#
+                .to_vec(),
+        )]),
+    )
+    .unwrap();
+    for (op, key) in ops {
+        let marker = mods.join(format!("roots-op-{op}.jar"));
+        fs::write(
+            &marker,
+            jar(&[(
+                "fabric.mod.json",
+                format!(r#"{{"schemaVersion":1,"id":"roots_op_{op}","version":"1.0.0"}}"#)
+                    .into_bytes(),
+            )]),
+        )
+        .unwrap();
+        let report = launch(
+            &inputs,
+            "server",
+            &[probe.clone(), marker.clone(), client.clone()],
+        );
+        if key.is_empty() {
+            // Answered: the presented mods folder holds exactly the launch's jars.
+            assert_eq!(counted(&report), BTreeMap::new(), "{op}: {report}");
+            assert_eq!(report["verdict"], "ran-clean", "{op}: {report}");
+            fs::remove_file(&marker).unwrap();
+            continue;
+        }
+        let key = if key.starts_with("java/") {
+            (*key).to_owned()
+        } else {
+            format!("java/nio/file/{key}")
+        };
+        assert_eq!(
+            counted(&report),
+            BTreeMap::from([(key, 1)]),
+            "{op}: {report}"
+        );
+        assert!(!report.to_string().contains("OPS-FAILED"), "{op}: {report}");
+        if *op == "touri_default" {
+            // The counted call answers the counted placeholder (a `URI` is final, so using it
+            // refuses), never the default model's answer for a path.
+            let refusals = report["bridge_refusals"].to_string();
+            assert!(
+                refusals.contains(
+                    "java/nio/file/Path#toUri()Ljava/net/URI;: unknown value from counted host call"
+                ),
+                "{report}"
+            );
+        }
+        fs::remove_file(&marker).unwrap();
+    }
+
+    // 5. realpack-r9: nothing a jar path answers uncounted depends on the host's time zone
+    // (or its clock): the same probe under two zones gives the same text, and the times are
+    // counted.
+    let marker = |op: &str| {
+        let marker = mods.join(format!("roots-op-{op}.jar"));
+        fs::write(
+            &marker,
+            jar(&[(
+                "fabric.mod.json",
+                format!(r#"{{"schemaVersion":1,"id":"roots_op_{op}","version":"1.0.0"}}"#)
+                    .into_bytes(),
+            )]),
+        )
+        .unwrap();
+        marker
+    };
+    let (tz, tz_counted) = (marker("tz"), marker("tz_counted"));
+    let mut texts = Vec::new();
+    let mut counts = Vec::new();
+    for zone in ["UTC", "America/New_York"] {
+        let env = [("TZ", zone)];
+        let report = launch_env(&inputs, "server", &[probe.clone(), tz.clone()], &env);
+        assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+        let text = report.to_string();
+        let start = text.find("TZPROBE<").unwrap_or_else(|| panic!("{report}"));
+        let end = text.find(">TZPROBE").unwrap_or_else(|| panic!("{report}"));
+        texts.push(text[start..end].to_owned());
+        let report = launch_env(
+            &inputs,
+            "server",
+            &[probe.clone(), tz_counted.clone()],
+            &env,
+        );
+        assert!(!report.to_string().contains("OPS-FAILED"), "{report}");
+        let count = counted(&report);
+        let mtime = "java/nio/file/Files#getLastModifiedTime(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/FileTime;";
+        assert_eq!(count.get(mtime), Some(&3), "{report}");
+        assert_eq!(count.len(), 6, "{report}");
+        counts.push(count);
+    }
+    assert_eq!(texts[0], texts[1]);
+    assert_eq!(counts[0], counts[1]);
+    let size = format!("size={};", PROBE_JSON.len());
+    for answered in [
+        "exists=true;",
+        size.as_str(),
+        "isDirectory=true;",
+        "list=[/assets/roots/Beta.txt, /assets/roots/alpha.txt, /assets/roots/lang, /assets/roots/mid, /assets/roots/textures, /assets/roots/zeta.txt];",
+    ] {
+        assert!(texts[0].contains(answered), "{answered}: {}", texts[0]);
+    }
+}
+
+/// The probe's server entrypoint: with no marker mod, each call that stays counted, once (a
+/// call whose answer cannot be a placeholder throws once counted, so each is caught); with a
+/// `roots_op_<name>` marker mod, only that operation (`Ops`).
+const COUNTED: &str = r#"package probe;
+import net.fabricmc.api.DedicatedServerModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+public class Counted implements DedicatedServerModInitializer {
+    public static Object kept;
+    interface Call { Object run() throws Throwable; }
+    static void keep(Call call) {
+        try { kept = call.run(); } catch (Throwable counted) { kept = counted; }
+    }
+    @Override public void onInitializeServer() {
+        var loader = FabricLoader.getInstance();
+        for (var mod : loader.getAllMods()) {
+            String id = mod.getMetadata().getId();
+            if (id.startsWith("roots_op_")) {
+                Ops.run(id.substring("roots_op_".length()));
+                return;
+            }
+        }
+        var container = loader.getModContainer("roots_probe").get();
+        Path root = container.getRootPath();
+        Path json = root.resolve("fabric.mod.json");
+        // Each would hand out a host object or path: the provider (its file systems are keyed
+        // by host paths), the file stores (host volumes), a parent shim code source, the
+        // origin's and the container's code source paths; `close` would end the root.
+        keep(() -> root.getFileSystem().provider());
+        keep(() -> root.getFileSystem().getFileStores());
+        keep(() -> { root.getFileSystem().close(); return null; });
+        keep(() -> Files.getFileStore(json));
+        keep(() -> net.fabricmc.api.ModInitializer.class.getProtectionDomain());
+        keep(() -> container.getOrigin().getPaths());
+        keep(() -> ((net.fabricmc.loader.impl.ModContainerImpl) container).getCodeSourcePaths());
+        // wave-1220 P2: the built-ins' `findPath` answers (the probe's main entrypoint pins the
+        // answers). What would print where the launcher keeps the loader jar, or read the game
+        // jar's bytes (only its names are here), stays counted.
+        var minecraft = loader.getModContainer("minecraft").get();
+        var self = loader.getModContainer("fabricloader").get();
+        keep(() -> minecraft.findPath("x"));
+        keep(() -> self.findPath("fabric.mod.json"));
+        keep(() -> self.findPath("data/" + self.getMetadata().getId() + "/moogs_structures/replace_vanilla.json"));
+        keep(() -> self.getRootPaths().get(0).toUri());
+        keep(() -> self.getRootPaths().get(0).getFileSystem());
+        keep(() -> Files.readAllBytes(minecraft.findPath("version.json").get()));
+        keep(() -> container.findPath(null));
+        keep(() -> Files.copy(json, Path.of("copied.json")));
+        keep(() -> Path.of("x").getFileSystem());
+        keep(() -> Path.of("x").toUri());
+        // Over a jar path too: the JDK would ask the host's type detectors.
+        keep(() -> Files.probeContentType(root.resolve("assets/roots/textures/x.png")));
+        // realpack-r9: a `Files` member off the jar allow-list that the default model would take
+        // (`Policy.nioModel`): counted for naming a jar path, not refused as a non-default path.
+        keep(() -> Files.isExecutable(json));
+        // realpack-r9: times and attributes of a jar path are this host's clock and zone.
+        keep(() -> Files.getLastModifiedTime(root));
+        keep(() -> Files.readAttributes(json, java.nio.file.attribute.BasicFileAttributes.class));
+        keep(() -> Files.readAttributes(json, "*"));
+        keep(() -> Files.getAttribute(json, "lastModifiedTime"));
+        keep(() -> Files.getPosixFilePermissions(json));
+        // A plain `FileVisitor`: the sandbox refuses `SimpleFileVisitor`'s protected constructor.
+        keep(() -> Files.walkFileTree(root, new Visit(new StringBuilder())));
+        keep(() -> Files.find(root, 9, (path, attributes) -> true));
+        // A mod's own directory stream runs its own `iterator()`: nothing to count.
+        java.nio.file.DirectoryStream<Path> own = new Own();
+        kept = own.iterator();
+    }
+    /** Records each file's modified time, which `walkFileTree` hands it. */
+    record Visit(StringBuilder seen) implements java.nio.file.FileVisitor<Path> {
+        public java.nio.file.FileVisitResult preVisitDirectory(Path dir, java.nio.file.attribute.BasicFileAttributes a) {
+            return java.nio.file.FileVisitResult.CONTINUE;
+        }
+        public java.nio.file.FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes a) {
+            seen.append(a.lastModifiedTime()).append(',');
+            return java.nio.file.FileVisitResult.CONTINUE;
+        }
+        public java.nio.file.FileVisitResult visitFileFailed(Path file, java.io.IOException e) {
+            return java.nio.file.FileVisitResult.CONTINUE;
+        }
+        public java.nio.file.FileVisitResult postVisitDirectory(Path dir, java.io.IOException e) {
+            return java.nio.file.FileVisitResult.CONTINUE;
+        }
+    }
+    static final class Own implements java.nio.file.DirectoryStream<Path> {
+        @Override public java.util.Iterator<Path> iterator() { return java.util.Collections.emptyIterator(); }
+        @Override public void close() {}
+    }
+}"#;
+
+/// One operation per launch (`roots_op_<name>`). A failure of the operation's own setup throws
+/// `OPS-FAILED`, which the test looks for. `tz` renders what each call over the probe's jar
+/// answers and throws it, so the report carries the text.
+const OPS: &str = r#"package probe;
+import net.fabricmc.loader.api.FabricLoader;
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+final class Ops {
+    interface Call { Object run() throws Throwable; }
+    static void run(String op) {
+        var loader = FabricLoader.getInstance();
+        var self = loader.getModContainer("roots_probe").get();
+        var lib = loader.getModContainer("roots_lib").get();
+        Path origin = Path.of(self.getOrigin().toString());
+        Path nested = Path.of(String.valueOf(lib.getRootPath().getFileSystem()));
+        Path processed = Path.of("/horizon/game/.fabric/processedMods");
+        Path mods = Path.of("/horizon/game/mods");
+        if (!origin.toString().startsWith("/horizon/game/mods/")
+                || !nested.toString().startsWith("/horizon/game/.fabric/processedMods/")) {
+            throw new AssertionError("OPS-FAILED " + origin + " " + nested);
+        }
+        switch (op) {
+            case "exists_root" -> Counted.keep(() -> Files.exists(origin));
+            case "regular_nested" -> Counted.keep(() -> Files.isRegularFile(nested));
+            case "size_root" -> Counted.keep(() -> Files.size(origin));
+            case "read_nested" -> Counted.keep(() -> Files.newInputStream(nested));
+            case "create_root" -> Counted.keep(() -> Files.createFile(origin));
+            case "exists_processed" -> Counted.keep(() -> Files.exists(processed));
+            case "create_processed" -> Counted.keep(() -> Files.createFile(processed.resolve("new.jar")));
+            case "file_exists_root" -> Counted.keep(() -> new File(origin.toString()).exists());
+            case "exists_root_relative" -> Counted.keep(() -> Files.exists(Path.of("mods").resolve(origin.getFileName())));
+            case "exists_dropped" -> Counted.keep(() -> Files.exists(mods.resolve("roots-client.jar")));
+            case "exists_other" -> {
+                if (Files.exists(mods.resolve("other.jar"))) throw new AssertionError("OPS-FAILED other.jar exists");
+            }
+            case "list_mods" -> Counted.keep(() -> Files.list(mods));
+            case "stream_mods" -> Counted.keep(() -> Files.newDirectoryStream(mods));
+            case "list_files_mods" -> Counted.keep(() -> new File("/horizon/game/mods").listFiles());
+            case "touri_default" -> {
+                Counted.keep(() -> String.valueOf(Path.of("touri.txt").toUri()));
+                try {
+                    Files.writeString(Path.of("touri.txt"), "a");
+                    if (!Files.readString(Path.of("touri.txt")).equals("a")) throw new AssertionError("OPS-FAILED read");
+                } catch (java.io.IOException e) {
+                    throw new AssertionError("OPS-FAILED " + e);
+                }
+            }
+            case "tz" -> throw new AssertionError("TZPROBE<" + tz(self) + ">TZPROBE");
+            case "tz_counted" -> timesCounted(self);
+            default -> throw new AssertionError("OPS-FAILED unknown " + op);
+        }
+    }
+
+    /**
+     * What each uncounted call over the probe's jar answers (or the class of what it threw, hash
+     * codes masked). The counted calls go in a launch of their own (`timesCounted`): the report
+     * keeps an entrypoint's first refusal, and a counted `FileTime` (a final class, so no
+     * placeholder) is one.
+     */
+    static String tz(net.fabricmc.loader.api.ModContainer self) {
+        Path root = self.getRootPath();
+        StringBuilder out = new StringBuilder();
+        answered(out, root, self.findPath("fabric.mod.json").get(), root.resolve("assets"));
+        return out.toString();
+    }
+
+    /** The time and attribute calls over the probe's jar, each counted, none of them used. */
+    static void timesCounted(net.fabricmc.loader.api.ModContainer self) {
+        Path root = self.getRootPath();
+        Path json = root.resolve("fabric.mod.json");
+        Path assets = root.resolve("assets");
+        StringBuilder seen = new StringBuilder();
+        Counted.keep(() -> Files.getLastModifiedTime(root));
+        Counted.keep(() -> Files.getLastModifiedTime(json));
+        Counted.keep(() -> Files.getLastModifiedTime(assets));
+        Counted.keep(() -> Files.readAttributes(json, java.nio.file.attribute.BasicFileAttributes.class));
+        Counted.keep(() -> Files.readAttributes(json, "*"));
+        Counted.keep(() -> Files.getAttribute(json, "creationTime"));
+        Counted.keep(() -> Files.walkFileTree(root, new Counted.Visit(seen)));
+        Counted.keep(() -> Files.find(root, 9, (p, a) -> { seen.append(a.lastModifiedTime()); return true; }));
+        // Neither visitor ran: both walks were counted.
+        if (seen.length() != 0) throw new AssertionError("OPS-FAILED " + seen);
+    }
+
+    static void answered(StringBuilder out, Path root, Path json, Path assets) {
+        line(out, "exists", () -> Files.exists(json));
+        line(out, "size", () -> Files.size(json));
+        line(out, "isDirectory", () -> Files.isDirectory(assets));
+        line(out, "readString", () -> Files.readString(json).length());
+        line(out, "list", () -> sorted(Files.list(assets.resolve("roots"))));
+        line(out, "walk", () -> sorted(Files.walk(root)));
+        line(out, "uri", () -> json.toUri());
+        line(out, "fs", () -> root.getFileSystem());
+    }
+
+    static String sorted(Stream<Path> paths) {
+        try (paths) {
+            return paths.map(Path::toString).sorted().collect(Collectors.toList()).toString();
+        }
+    }
+
+    static void line(StringBuilder out, String name, Call call) {
+        String text;
+        try {
+            text = String.valueOf(call.run());
+        } catch (Throwable t) {
+            text = t.getClass().getName();
+        }
+        out.append(name).append('=').append(text.replaceAll("@[0-9a-f]+", "@H")).append(';');
+    }
+}"#;
+
+/// realpack-r9: a second launch in one JVM reads its own jar, not the first launch's. A plain
+/// JVM over Decaf's runtime classes plays both launches' starts (`Entrypoints.resetLaunchState`,
+/// which `Entrypoints.open` runs first, and which calls no native) around `JarRoots`, the
+/// bridge's answer for a root member, over one jar path whose file is replaced in between.
+#[test]
+fn a_second_launch_in_the_jvm_reads_its_own_jar() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = Work(std::env::temp_dir().join(format!("decaf-roots2-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+    for (name, text) in [("one.jar", "one"), ("two.jar", "two")] {
+        fs::write(
+            work.0.join(name),
+            jar(&[("a.txt", text.as_bytes().to_vec())]),
+        )
+        .unwrap();
+    }
+    let runtime = &inputs.cp;
+    fs::write(
+        work.0.join("TwoLaunches.java"),
+        r#"import decaf.rt.fabric.Entrypoints;
+import decaf.rt.sandbox.JarRoots;
+import java.nio.file.ClosedFileSystemException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.Optional;
+public class TwoLaunches {
+    @SuppressWarnings("unchecked")
+    static Path find(Path jar) {
+        return ((Optional<Path>) JarRoots.answer("findPath", "m", jar.toString(), "/horizon/game/mods/m.jar", "a.txt")).get();
+    }
+    public static void main(String[] args) throws Exception {
+        Path dir = Path.of(args[0]);
+        Path jar = dir.resolve("m.jar");
+        Files.copy(dir.resolve("one.jar"), jar);
+        Entrypoints.resetLaunchState();
+        Path first = find(jar);
+        String one = Files.readString(first);
+        Files.copy(dir.resolve("two.jar"), dir.resolve("m.next"));
+        Files.move(dir.resolve("m.next"), jar, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        Entrypoints.resetLaunchState();
+        String two = Files.readString(find(jar));
+        String old;
+        try {
+            Files.readString(first);
+            old = "open";
+        } catch (ClosedFileSystemException closed) {
+            old = "closed";
+        }
+        // A NeoForge launch starts at `Driver.open`, which resets first (realpack-r10, F6);
+        // without real facts the loader then fails, which is no matter here.
+        Path third = find(jar);
+        try {
+            decaf.rt.Driver.open(new String[] {jar.toString()}, dir.resolve("no-facts").toString());
+        } catch (Throwable expected) {
+        }
+        String neo;
+        try {
+            Files.readString(third);
+            neo = "open";
+        } catch (ClosedFileSystemException closed) {
+            neo = "closed";
+        }
+        System.out.println(one + " " + two + " " + old + " " + neo);
+    }
+}"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(
+        &["-cp", runtime],
+        &[work.0.join("TwoLaunches.java")],
+        &classes,
+    );
+    let out = Command::new("java")
+        .arg("-cp")
+        .arg(format!("{}:{runtime}", classes.display()))
+        .arg("TwoLaunches")
+        .arg(&work.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The second launch reads the jar now at the path, and the first launch's file system
+    // was closed with it (its host file handle freed).
+    // ... and so was the second's, at the NeoForge launch start.
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "one two closed closed\n"
+    );
+}
+
+/// Integration 1220a (review P3-1): the built-in `minecraft` names root answers only while the
+/// whole proof of the pinned 26.3 server holds, the shim class bytes included
+/// (`FabricClassLoader.pinnedServerShims`), not on the facts' surface alone. One probe mod asks
+/// that root for `version.json` in two launches with the same pinned facts:
+///
+/// * over the release's class path, the root answers: nothing is counted;
+/// * with a jar ahead of it whose `net/minecraft/client/Minecraft.class` is the shim's bytes
+///   plus one byte (the class is never loaded on this side, so only its hash differs),
+///   `Plan::open` withdraws the root and the same call is counted.
+///
+/// Deleting the withdrawal in `Plan::open` turns the second launch's count into an answer, so
+/// this test pins that layer of the tie (`builtin_roots.rs` "Only for that game jar").
+#[test]
+fn the_minecraft_names_root_needs_the_pinned_shim_bytes() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    fs::write(
+        root.join("NamesProbe.java"),
+        r#"package probe;
+public class NamesProbe implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        net.fabricmc.loader.api.FabricLoader.getInstance()
+                .getModContainer("minecraft").get().findPath("version.json");
+    }
+}"#,
+    )
+    .unwrap();
+    let classes = root.join("classes");
+    javac(
+        &["-cp", inputs.loader.to_str().unwrap()],
+        &[root.join("NamesProbe.java")],
+        &classes,
+    );
+    let probe = root.join("names-probe.jar");
+    fs::write(
+        &probe,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"names_probe","version":"1.0.0","entrypoints":{"main":["probe.NamesProbe"]}}"#
+                    .to_vec(),
+            ),
+            (
+                "probe/NamesProbe.class",
+                fs::read(classes.join("probe/NamesProbe.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let find_path = |report: &Value| -> u64 {
+        counted(report)
+            .iter()
+            .filter(|(key, _)| key.ends_with("#findPath(Ljava/lang/String;)Ljava/util/Optional;"))
+            .map(|(_, n)| n)
+            .sum()
+    };
+
+    let pinned = launch(&inputs, "main", std::slice::from_ref(&probe));
+    assert_eq!(pinned["verdict"], "ran-clean", "{pinned}");
+    assert_eq!(find_path(&pinned), 0, "{pinned}");
+
+    let shims = inputs.facts.with_file_name("shims.jar");
+    let mut minecraft = Vec::new();
+    std::io::Read::read_to_end(
+        &mut zip::ZipArchive::new(fs::File::open(&shims).unwrap())
+            .unwrap()
+            .by_name("net/minecraft/client/Minecraft.class")
+            .unwrap(),
+        &mut minecraft,
+    )
+    .unwrap();
+    minecraft.push(0);
+    let tampered = root.join("tampered-client-shim.jar");
+    fs::write(
+        &tampered,
+        jar(&[("net/minecraft/client/Minecraft.class", minecraft)]),
+    )
+    .unwrap();
+    let inputs = Inputs {
+        loader: inputs.loader.clone(),
+        facts: inputs.facts.clone(),
+        cp: format!("{}:{}", tampered.display(), inputs.cp),
+    };
+    let unpinned = launch(&inputs, "main", std::slice::from_ref(&probe));
+    assert_eq!(find_path(&unpinned), 1, "{unpinned}");
+}

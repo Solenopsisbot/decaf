@@ -1,0 +1,5 @@
+constructors=1|1|b|17
+arrayConstructors=3|4|2
+staticAndVirtual=ff|9|L25769803776|D2.0|Integer:5|Long:6|Integer:6|Long:7
+nullUnboxing=java.lang.NullPointerException:null|java.lang.NullPointerException:null|java.lang.NullPointerException:null
+supplierStillWorks=ArrayList

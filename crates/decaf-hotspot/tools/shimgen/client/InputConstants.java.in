@@ -1,0 +1,98 @@
+package com.mojang.blaze3d.platform;
+
+import decaf.rt.Bridge;
+import it.unimi.dsi.fastutil.ints.Int2ObjectFunction;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.OptionalInt;
+import java.util.function.BiFunction;
+import net.minecraft.network.chat.Component;
+
+public class InputConstants {
+    private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
+    public static final Key UNKNOWN = Type.KEYBOARD.getOrCreate(0);
+
+    public static Key getKey(String name) {
+        decaf.rt.Placeholders.check(name, "InputConstants#getKey");
+        if (Key.NAME_MAP.containsKey(name)) return Key.NAME_MAP.get(name);
+        for (Type type : Type.values()) {
+            // The separator itself isn't validated. Preserve substring and parseInt failures.
+            if (name.startsWith(type.defaultPrefix)) {
+                return type.getOrCreate(Integer.parseInt(name.substring(type.defaultPrefix.length() + 1)));
+            }
+        }
+        throw new IllegalArgumentException(@UNKNOWN@ + name);
+    }
+
+    public enum Type {
+        KEYBOARD(@KEYBOARD@, (code, name) -> {
+            throw Bridge.countAndRefuse("com/mojang/blaze3d/platform/InputConstants$Key",
+                    "getDisplayName", "()Lnet/minecraft/network/chat/Component;", "keyboard display");
+        }),
+        MOUSE(@MOUSE@, (code, name) -> {
+            throw Bridge.countAndRefuse("com/mojang/blaze3d/platform/InputConstants$Key",
+                    "getDisplayName", "()Lnet/minecraft/network/chat/Component;", "mouse display");
+        });
+
+        private final Int2ObjectMap<Key> map = new Int2ObjectOpenHashMap<>();
+        private final String defaultPrefix;
+        private final BiFunction<Integer, String, Component> displayTextSupplier;
+
+        Type(String prefix, BiFunction<Integer, String, Component> display) {
+            defaultPrefix = prefix;
+            displayTextSupplier = display;
+        }
+
+        private static void addKey(Type type, String name, int code) {
+            Key key = new Key(name, type, code);
+            type.map.put(code, key);
+        }
+
+        static {
+            @KEYS@
+        }
+
+        public Key getOrCreate(int code) {
+            return map.computeIfAbsent(code,
+                    (Int2ObjectFunction<Key>) n -> new Key(defaultPrefix + "." + n, this, n));
+        }
+    }
+
+    public static final class Key {
+        private static final Map<String, Key> NAME_MAP = com.google.common.collect.Maps.newHashMap();
+        private final String name;
+        private final Type type;
+        private final int value;
+
+        private Key(String name, Type type, int value) {
+            this.name = name;
+            this.type = type;
+            this.value = value;
+            NAME_MAP.put(name, this);
+        }
+
+        public String getName() { return name; }
+        public String toString() { return name; }
+        public Type getType() { return type; }
+        public int getValue() { return value; }
+
+        public Component getDisplayName() {
+            return type.displayTextSupplier.apply(value, name);
+        }
+
+        public OptionalInt getNumericKeyValue() {
+            return switch (value) {
+                @DIGITS@
+                default -> OptionalInt.empty();
+            };
+        }
+
+        public boolean equals(Object other) {
+            return other instanceof Key key && value == key.value && type == key.type;
+        }
+
+        public int hashCode() { return Objects.hash(type, value); }
+    }
+}

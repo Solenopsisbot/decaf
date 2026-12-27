@@ -1,0 +1,279 @@
+//! Explicit Fabric CLI inputs. Only the requested client jar is read here.
+use crate::runtime::{NativeJar, StdHost};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+
+/// Private launch input. The jar is never added to either class path or the host resource map.
+#[derive(Clone)]
+pub(crate) struct ClientVersion(Vec<u8>);
+
+impl ClientVersion {
+    const JAR: &str = "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d";
+    const ENTRY: &str = "70444a856374443fbd57e4b23e9acfdd50309b25906ced3e3cf658abf25dd3ae";
+
+    pub fn read(path: &str) -> Result<Self, String> {
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+        if format!("{:x}", hash.finalize()) != Self::JAR {
+            return Err("expected the pinned Fabric 26.3 client jar".into());
+        }
+        let mut jar = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        jar.by_name("version.json")
+            .map_err(|e| e.to_string())?
+            .take(422 + 1) // bound a replacement between the jar and entry checks
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if format!("{:x}", Sha256::digest(&bytes)) != Self::ENTRY {
+            return Err("changed 26.3 client version.json".into());
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// The declared game folder, as text. `decaf.rt.FabricInstall` reads it and checks it against the
+/// launch. It never adds a jar, and no path it names is opened.
+#[derive(Clone)]
+pub(crate) struct InstallView(Vec<u8>);
+
+impl InstallView {
+    const LIMIT: u64 = 4 << 20;
+
+    pub fn read(path: &str) -> Result<Self, String> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .map_err(|e| e.to_string())?
+            .take(Self::LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > Self::LIMIT {
+            return Err(format!("larger than {} bytes", Self::LIMIT));
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FabricConfig {
+    files: BTreeMap<String, String>,
+    session_files: BTreeSet<String>,
+    pub load_late: Option<String>,
+    pub use_server_arguments: bool,
+    /// The declared launch (`declared_launch.rs`): the default for an eligible configured
+    /// launch, or asked for with `--fabric-tmpdir /tmp`.
+    pub declared_tmpdir: bool,
+    /// `--fabric-undeclared`: run a configured launch undeclared.
+    pub undeclared: bool,
+    /// Why a configured launch runs undeclared, for the report.
+    pub undeclared_reason: Option<&'static str>,
+    /// The declared launch's inputs as the JVM answered them right after it was created.
+    pub launch: std::sync::OnceLock<Value>,
+    /// `--fabric-epoch-ladder`: the opt-in first-mark diagnostic (`fabric_epoch_ladder`).
+    /// Changes no answer, so it is neither part of [`Self::is_empty`] nor of the cache key.
+    pub epoch_ladder: bool,
+    pub game_effects: Option<crate::hotspot::game_file_effects::Proofs>,
+    pub production_client: bool,
+    /// Also declare the four Fabric data generation and game test inputs absent.
+    pub play_client: bool,
+    pub client_version: Option<ClientVersion>,
+    pub install_view: Option<InstallView>,
+}
+
+impl FabricConfig {
+    /// The embedded owner checks these before selection, while it can still decline the pack.
+    pub fn client_unset(&self) -> &'static [&'static str] {
+        const KEYS: &[&str] = &[
+            "fabric.development",
+            "fabric.client.gametest",
+            "fabric-api.datagen",
+            "fabric-api.datagen.output-dir",
+            "fabric.client.gametest.testModResourcesPath",
+            "fabric.client.gametest.disableJoinAsyncStackTraces",
+        ];
+        if !self.production_client {
+            &[]
+        } else if self.play_client {
+            KEYS
+        } else {
+            &KEYS[..2]
+        }
+    }
+
+    pub fn add(&mut self, input: &str) -> Result<(), String> {
+        let (name, text) = input
+            .split_once('=')
+            .ok_or("--fabric-config expects NAME=TEXT")?;
+        if name.is_empty()
+            || name.len() > 255
+            || matches!(name, "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err("--fabric-config requires a plain file name using ASCII letters, digits, dot, dash or underscore".into());
+        }
+        if self.files.contains_key(name) {
+            return Err(format!("duplicate --fabric-config file {name}"));
+        }
+        self.files.insert(name.into(), text.into());
+        Ok(())
+    }
+
+    pub fn has_session_files(&self) -> bool {
+        !self.session_files.is_empty()
+    }
+
+    pub fn add_session_file(&mut self, input: &str) -> Result<(), String> {
+        self.add(input)
+            .map_err(|e| e.replace("--fabric-config", "--fabric-session-config"))?;
+        let (name, _) = input.split_once('=').expect("validated input");
+        self.session_files.insert(name.to_owned());
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+            && self.load_late.is_none()
+            && !self.use_server_arguments
+            && !self.declared_tmpdir
+            && !self.undeclared
+            && self.game_effects.is_none()
+            && !self.production_client
+            && !self.play_client
+            && self.client_version.is_none()
+            && self.install_view.is_none()
+    }
+
+    /// Install once, before the first plugin. Normal snapshot and restore then
+    /// give the JVM the same original files as the interpreter.
+    pub fn seed(&self, host: &mut StdHost) -> Result<(), String> {
+        host.seed_fabric_files(&self.files, &self.session_files)
+    }
+
+    /// Include isolated Mixin planning hosts before any selected jar is linked.
+    pub fn configure_plugins<'a>(&self, jars: impl Iterator<Item = &'a mut NativeJar>) {
+        NativeJar::configure_fabric_plugins(jars, self.load_late.as_deref(), &self.files);
+    }
+
+    fn tmpdir_inputs() -> Value {
+        json!({"os.name": "Linux", "java.io.tmpdir": "/tmp", "io.netty.tmpdir": null,
+               "io.netty.native.workdir": null, "TMPDIR": null})
+    }
+
+    pub fn annotate(&self, report: &mut Value) {
+        if let Some(proofs) = &self.game_effects {
+            report["fabric_game_file_effects"] = proofs.report(report);
+        }
+        if self.declared_tmpdir {
+            report["fabric_tmpdir"] = Self::tmpdir_inputs();
+            report["fabric_declared_launch"] = match self.launch.get() {
+                Some(inputs) => {
+                    crate::hotspot::declared_launch::report(inputs, crate::hotspot::declared_launch::options())
+                }
+                None => json!({"declared": true, "inputs": "unrecorded"}),
+            };
+        } else if let Some(reason) = self.undeclared_reason {
+            report["fabric_declared_launch"] = json!({"declared": false, "reason": reason});
+        }
+        if self.production_client {
+            report["fabric_client_unset"] = json!(self.client_unset());
+        }
+        if self.client_version.is_some() {
+            report["fabric_client_version_input"] = json!({
+                "client_sha256": ClientVersion::JAR, "entry_sha256": ClientVersion::ENTRY
+            });
+        }
+        if let Some(view) = &self.install_view {
+            report["fabric_install_view"] =
+                json!({"sha256": format!("{:x}", Sha256::digest(view.bytes()))});
+        }
+        if self.use_server_arguments {
+            report["fabric_argument_policy"] = json!("resolver");
+        }
+        if let Some(value) = &self.load_late {
+            report["fabric_load_late"] = json!(value);
+        }
+        if !self.files.is_empty() {
+            report["fabric_config"] = self.manifest();
+        }
+        if self.has_session_files() {
+            report["fabric_session_config"] = json!({
+                "files": self.session_files,
+                "writes": "executed Decaf operations only",
+                "persistent": false,
+                "experiment": true,
+                "full_play": false,
+            });
+            if report["verdict"] == "ran-clean" {
+                report["verdict"] = json!("ran-partial");
+            }
+        }
+    }
+
+    /// A plugin can change woven methods without changing the selected mixin names.
+    pub fn cache_key(&self) -> Option<String> {
+        (!self.is_empty()).then(|| {
+            let mut manifest = match (&self.load_late, self.use_server_arguments) {
+                (raw, true) => json!({"files": self.manifest(), "fabric_load_late": raw,
+                    "fabric_argument_policy": "resolver"}),
+                (Some(raw), false) => json!({"files": self.manifest(), "fabric_load_late": raw}),
+                (None, false) => self.manifest(),
+            };
+            if self.has_session_files() {
+                manifest = json!({"session_config_v1": self.session_files, "config": manifest});
+            }
+            if self.production_client {
+                manifest = json!({"production_client": true, "config": manifest});
+            }
+            if self.play_client {
+                manifest = json!({"play_client": true, "config": manifest});
+            }
+            if self.client_version.is_some() {
+                manifest = json!({"client_version": ClientVersion::ENTRY, "config": manifest});
+            }
+            // Only that there is one. A view changes no answer: it lets the version lookup give
+            // its one answer, or not. Its text changes with every log file in the game folder.
+            if self.install_view.is_some() {
+                manifest = json!({"install_view": true, "config": manifest});
+            }
+            let manifest = if self.declared_tmpdir {
+                json!({"fabric_tmpdir": Self::tmpdir_inputs(), "config": manifest,
+                    "declared_launch": crate::hotspot::declared_launch::keyed(
+                        self.launch.get(), crate::hotspot::declared_launch::options())})
+            } else {
+                manifest
+            };
+            let manifest = if self.game_effects.is_some() {
+                json!({"game_file_effects": crate::hotspot::game_file_effects::identity(), "config": manifest})
+            } else {
+                manifest
+            };
+            let digest = format!("{:x}", Sha256::digest(manifest.to_string()));
+            // The prefix makes the Fabric loader compute the Mixin-changed member set
+            // (`gameFileChanges`). w1220 P5 review: the declared launch needs it too, for the
+            // host's Mixin-hook rule (horizon-native-java `game_mixin_hooks.rs`).
+            if self.game_effects.is_some() || self.declared_tmpdir {
+                format!("game-file-effects-v2:{digest}")
+            } else {
+                digest
+            }
+        })
+    }
+
+    fn manifest(&self) -> Value {
+        Value::Array(self.files.iter().map(|(name, text)| json!({
+            "name": name, "bytes": text.len(), "sha256": format!("{:x}", Sha256::digest(text.as_bytes()))
+        })).collect())
+    }
+}

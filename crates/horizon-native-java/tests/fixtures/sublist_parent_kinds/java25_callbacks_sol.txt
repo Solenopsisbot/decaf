@@ -1,0 +1,3 @@
+sol=java.util.ConcurrentModificationException:null
+asList=java.util.ConcurrentModificationException:null
+arrayListRemoveIf=true|[a, b, z, e]|[b, z]

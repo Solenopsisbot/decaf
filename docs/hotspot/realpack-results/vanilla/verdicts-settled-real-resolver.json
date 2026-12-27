@@ -1,0 +1,3210 @@
+{
+ "fabric-api": {
+  "verdict": "ran-partial",
+  "entrypoints": 19,
+  "failed": 2,
+  "counted": 35,
+  "first_stop": "main net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl: com/mojang/serialization/Codec#dispatch(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;: unknown value from counted host call net/minecraft/util/ExtraCodecs#idResolverCodec(Lcom/mojang/serialization/Codec;Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1875408,
+  "fabric_api_added": false
+ },
+ "cloth-config": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 1135028,
+  "fabric_api_added": false
+ },
+ "ferrite-core": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 72677,
+  "fabric_api_added": false
+ },
+ "lithium": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: decaf.rt.Refused: ifnonnull: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 924082,
+  "fabric_api_added": false
+ },
+ "yacl": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1125377,
+  "fabric_api_added": false
+ },
+ "fabric-language-kotlin": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 8344584,
+  "fabric_api_added": false
+ },
+ "xaeros-minimap": {
+  "verdict": "ran-partial",
+  "entrypoints": 2,
+  "failed": 1,
+  "counted": 67,
+  "first_stop": "server xaero.minimap.XaeroMinimapFabric: net/fabricmc/loader/api/Version#getFriendlyString()Ljava/lang/String;: unknown value from counted host call net/fabricmc/loader/impl/metadata/V1ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version; was used",
+  "cause": "Fabric API / loader member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 2233178,
+  "fabric_api_added": false
+ },
+ "architectury-api": {
+  "verdict": "ran-hollow",
+  "entrypoints": 2,
+  "failed": 0,
+  "counted": 1,
+  "first_stop": "com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger;",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 652866,
+  "fabric_api_added": false
+ },
+ "veinminer": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main de.miraculixx.veinminer.Veinminer: ifnonnull: unknown value from counted host call com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api",
+   "fabric-language-kotlin"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 998164,
+  "fabric_api_added": false
+ },
+ "xaeros-world-map": {
+  "verdict": "ran-partial",
+  "entrypoints": 2,
+  "failed": 1,
+  "counted": 65,
+  "first_stop": "server xaero.map.WorldMapFabric: net/fabricmc/loader/api/Version#getFriendlyString()Ljava/lang/String;: unknown value from counted host call net/fabricmc/loader/impl/metadata/V1ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version; was used",
+  "cause": "Fabric API / loader member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1488742,
+  "fabric_api_added": false
+ },
+ "appleskin": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 180194,
+  "fabric_api_added": false
+ },
+ "jei": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 3,
+  "first_stop": "main mezz.jei.fabric.JustEnoughItems: encoding an answer: unknown value from counted host call net/minecraft/network/chat/Component#getString()Ljava/lang/String; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api",
+   "mezzconfig"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 7142239,
+  "fabric_api_added": false
+ },
+ "geckolib": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 30,
+  "first_stop": "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry#register(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1191230,
+  "fabric_api_added": true
+ },
+ "simple-voice-chat": {
+  "verdict": "ran-partial",
+  "entrypoints": 4,
+  "failed": 1,
+  "counted": 6,
+  "first_stop": "main de.maxhenkel.voicechat.FabricVoicechatMod: net/fabricmc/loader/api/Version#getFriendlyString()Ljava/lang/String;: unknown value from counted host call net/fabricmc/loader/impl/metadata/V1ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version; was used",
+  "cause": "Fabric API / loader member (counted)",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 5611159,
+  "fabric_api_added": false
+ },
+ "placeholder-api": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 254959,
+  "fabric_api_added": false
+ },
+ "moreculling": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [
+   "cloth-config"
+  ],
+  "base_booted": false,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 297119,
+  "fabric_api_added": false
+ },
+ "jade": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 9,
+  "first_stop": "main snownee.jade.util.CommonProxy: net/minecraft/network/codec/StreamCodec#apply(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;: unknown value from counted host call net/minecraft/network/codec/ByteBufCodecs#registry(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1092685,
+  "fabric_api_added": false
+ },
+ "forge-config-api-port": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 1,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 609574,
+  "fabric_api_added": false
+ },
+ "collective": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main com.natamus.collective.CollectiveFabric: org/slf4j/Logger#info(Ljava/lang/String;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1666462,
+  "fabric_api_added": true
+ },
+ "fancymenu": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 10,
+  "first_stop": "main de.keksuccino.fancymenu.FancyMenuFabric: java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;: unknown value from counted host call java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "konkrete",
+   "melody"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 38727202,
+  "fabric_api_added": false
+ },
+ "puzzles-lib": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main fuzs.puzzleslib.fabric.impl.PuzzlesLibFabric: encoding an answer: Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#9\" }) declared java/lang/Object: no shim class",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1097860,
+  "fabric_api_added": false
+ },
+ "balm": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 8,
+  "first_stop": "main net.blay09.mods.balm.fabric.internal.FabricBalm: org/slf4j/Logger#info(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/Class;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1216682,
+  "fabric_api_added": false
+ },
+ "no-chat-reports": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 11,
+  "first_stop": "com/aizistral/nochatreports/common/NCRCore#<load>()V",
+  "cause": "other",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 226791,
+  "fabric_api_added": false
+ },
+ "sound-physics-remastered": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 205629,
+  "fabric_api_added": false
+ },
+ "creativecore": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main team.creative.creativecore.CreativeCore: Mixin transformation of team.creative.creativecore.mixin.ArgumentTypeInfosAccessor failed: org.spongepowered.asm.mixin.transformer.throwables.IllegalClassLoadError: Illegal classload request for accessor mixin team.creative.creativecore.mixin.ArgumentTypeInfosAccessor. The mixin is missing from creativecore.mixins.json which owns package team.creative.creativecore.mixin.* and the mixin has not been applied.",
+  "cause": "Mixin (other)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1422746,
+  "fabric_api_added": false
+ },
+ "bookshelf-lib": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main net.darkhax.bookshelf.fabric.BookshelfFabric: org/slf4j/Logger#debug(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 297692,
+  "fabric_api_added": false
+ },
+ "fzzy-config": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main me.fzzyhmstrs.fzzy_config.FC: ifnonnull: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "fabric-language-kotlin"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 2375413,
+  "fabric_api_added": false
+ },
+ "terrablender": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main terrablender.core.TerraBlenderFabric: java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;: unknown value from counted host call java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String; was used",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 358202,
+  "fabric_api_added": false
+ },
+ "clumps": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 20154,
+  "fabric_api_added": false
+ },
+ "c2me-fabric": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: decaf.rt.Refused: org/slf4j/Logger#info(Ljava/lang/String;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 4706917,
+  "fabric_api_added": false
+ },
+ "shulkerboxtooltip": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 5,
+  "first_stop": "java/io/FileWriter#<init>(Ljava/io/File;)V",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 424841,
+  "fabric_api_added": false
+ },
+ "enchantment-descriptions": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api",
+   "prickle"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 81219,
+  "fabric_api_added": false
+ },
+ "debugify": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 63,
+  "first_stop": "main dev.isxander.debugify.Debugify: org/slf4j/Logger#info(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 355344,
+  "fabric_api_added": true
+ },
+ "biomes-o-plenty": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "Fabric Loader 0.20.1 refuses the mod set: Some of your mods are incompatible with the game or each other!\nA potential solution has been determined, this may resolve your problem:\n\t - Install terrablender, version 26.3.0.0.6 or later.\nMore details:\n\t - Mod 'BiomesOPlenty' (biomesoplenty) 26.3.0.0.7 requires version 26.3.0.0.6 or later of terrablender, which is missing!",
+  "cause": "missing dependency",
+  "closure": [
+   "fabric-api",
+   "glitchcore"
+  ],
+  "base_booted": true,
+  "alone_status": "error",
+  "alone_stage": "resolve",
+  "mod_size": 23090044,
+  "fabric_api_added": false
+ },
+ "iceberg": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 361211,
+  "fabric_api_added": false
+ },
+ "distanthorizons": {
+  "verdict": "ran-partial",
+  "entrypoints": 18,
+  "failed": 1,
+  "counted": 59,
+  "first_stop": "server com.seibel.distanthorizons.fabric.FabricMain: dhcomgithubluben/zstd/Zstd#native member",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 30645374,
+  "fabric_api_added": false
+ },
+ "resourceful-lib": {
+  "verdict": "ran-hollow",
+  "entrypoints": 2,
+  "failed": 0,
+  "counted": 6,
+  "first_stop": "java/nio/file/Files#createDirectories(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 458351,
+  "fabric_api_added": false
+ },
+ "supermartijn642s-config-lib": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 1,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 206151,
+  "fabric_api_added": false
+ },
+ "packet-fixer": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: decaf.rt.Refused: java/io/InputStream#read([B)I: unknown value from counted host call java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream; was used",
+  "cause": "file I/O",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 32477,
+  "fabric_api_added": false
+ },
+ "midnightlib": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 65973,
+  "fabric_api_added": false
+ },
+ "waystones": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 4,
+  "first_stop": "main net.blay09.mods.waystones.fabric.FabricWaystones: net/minecraft/network/codec/StreamCodec#apply(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;: unknown value from counted host call net/minecraft/network/codec/ByteBufCodecs#idMapper(Ljava/util/function/IntFunction;Ljava/util/function/ToIntFunction;)Lnet/minecraft/network/codec/StreamCodec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "balm",
+   "fabric-api",
+   "shogi"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1262628,
+  "fabric_api_added": false
+ },
+ "carry-on": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 4,
+  "first_stop": "main tschipp.carryon.CarryOnFabricMod: org/slf4j/Logger#debug(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 380139,
+  "fabric_api_added": false
+ },
+ "natures-compass": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 4,
+  "first_stop": "java/io/File#exists()Z",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 232647,
+  "fabric_api_added": true
+ },
+ "resourceful-config": {
+  "verdict": "ran-partial",
+  "entrypoints": 4,
+  "failed": 2,
+  "counted": 5,
+  "first_stop": "main com.teamresourceful.resourcefulconfig.web.server.WebServer: com/mojang/serialization/Codec#listOf()Lcom/mojang/serialization/Codec;: unknown value from counted host call net/minecraft/core/UUIDUtil#AUTHLIB_CODECLcom/mojang/serialization/Codec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 444092,
+  "fabric_api_added": false
+ },
+ "rei": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main me.shedaniel.rei.impl.init.RoughlyEnoughItemsInitializer: net/fabricmc/loader/api/Version#getFriendlyString()Ljava/lang/String;: unknown value from counted host call net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper#getVersion()Lnet/fabricmc/loader/api/Version; was used",
+  "cause": "Fabric API / loader member (counted)",
+  "closure": [
+   "architectury-api",
+   "cloth-config",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 2421605,
+  "fabric_api_added": false
+ },
+ "visual-workbench": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 0,
+  "first_stop": "main fuzs.visualworkbench.fabric.VisualWorkbenchFabric: java.lang.NoClassDefFoundError: Could not initialize class fuzs.puzzleslib.common.impl.core.proxy.ProxyImpl (at fuzs.puzzleslib.common.api.core.v1.ModConstructor.construct(ModConstructor.java:37)) <- caused by java.lang.ExceptionInInitializerError: Exception decaf.rt.Refused: encoding an answer: Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#9\" }) declared java/lang/Object: no shim class [in thread \"Thread-2\"] (at decaf.rt.Bridge.call(Native Method))",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port",
+   "puzzles-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 64535,
+  "fabric_api_added": false
+ },
+ "e4mc": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 5,
+  "first_stop": "main link.e4mc.fabric.E4mcClientFabric: java/io/OutputStream#write([BII)V: unknown value from counted host call java/nio/file/Files#newOutputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream; was used",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 663905,
+  "fabric_api_added": false
+ },
+ "fast-ip-ping": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no Fabric mod for this side",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "load",
+  "mod_size": 11310,
+  "fabric_api_added": false
+ },
+ "lithostitched": {
+  "verdict": "ran-partial",
+  "entrypoints": 2,
+  "failed": 1,
+  "counted": 9,
+  "first_stop": "main dev.worldgen.lithostitched.impl.platform.fabric.LithostitchedFabric: java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;: unknown value from counted host call java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String; was used",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1056586,
+  "fabric_api_added": false
+ },
+ "netherportalfix": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 1,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "balm",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 215448,
+  "fabric_api_added": false
+ },
+ "sodium-shadowy-path-blocks": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no Fabric mod for this side",
+  "cause": "other",
+  "closure": [
+   "sodium"
+  ],
+  "base_booted": false,
+  "alone_status": "error",
+  "alone_stage": "load",
+  "mod_size": 70232,
+  "fabric_api_added": false
+ },
+ "lmd": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main com.frikinjay.letmedespawn.LetMeDespawn: org/slf4j/Logger#debug(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "almanac",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 30356,
+  "fabric_api_added": false
+ },
+ "controlify": {
+  "verdict": "ran-partial",
+  "entrypoints": 2,
+  "failed": 1,
+  "counted": 11,
+  "first_stop": "server dev.isxander.controlify.fabric.ControlifyBootstrap: org/slf4j/Logger#info(Ljava/lang/String;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "yacl"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 6410187,
+  "fabric_api_added": false
+ },
+ "terralith": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 6,
+  "first_stop": "main net.stardustlabs.terralith.TerralithFabric: java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;: unknown value from counted host call java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String; was used",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api",
+   "lithostitched"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 2954218,
+  "fabric_api_added": false
+ },
+ "spark": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: decaf.rt.Refused: instanceof org/spongepowered/asm/mixin/transformer/IMixinTransformer: unknown value from counted host call org/spongepowered/asm/mixin/MixinEnvironment#getActiveTransformer()Ljava/lang/Object; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 3838499,
+  "fabric_api_added": true
+ },
+ "lootr": {
+  "verdict": "ran-partial",
+  "entrypoints": 5,
+  "failed": 2,
+  "counted": 6,
+  "first_stop": "main noobanidus.mods.lootr.fabric.Lootr: checkcast java/lang/String: unknown value from counted host call com/teamresourceful/resourcefulconfig/api/annotations/Comment#value()Ljava/lang/String; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1583342,
+  "fabric_api_added": false
+ },
+ "open-parties-and-claims": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 17,
+  "first_stop": "server xaero.pac.OpenPartiesAndClaimsFabric: encoding an answer: unknown value from counted host call net/minecraft/client/Minecraft#getInstance()Lnet/minecraft/client/Minecraft; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 2122624,
+  "fabric_api_added": false
+ },
+ "attributefix": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api",
+   "prickle"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 20980,
+  "fabric_api_added": false
+ },
+ "particle-rain": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 631030,
+  "fabric_api_added": false
+ },
+ "kiwi": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: decaf.rt.Refused: java/io/File#listFiles(Ljava/io/FileFilter;)[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles(Ljava/io/FileFilter;)[Ljava/io/File; was used",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1625669,
+  "fabric_api_added": false
+ },
+ "dungeons-and-taverns": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 42569145,
+  "fabric_api_added": true
+ },
+ "mru": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 1,
+  "first_stop": "net/fabricmc/loader/api/FabricLoader#invokeEntrypoints(Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V",
+  "cause": "Fabric API / loader member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 169134,
+  "fabric_api_added": false
+ },
+ "travelersbackpack": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 8,
+  "first_stop": "main com.tiviacz.travelersbackpack.TravelersBackpack: java/nio/charset/CharsetDecoder#onMalformedInput(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetDecoder;: unknown value from counted host call java/nio/charset/CharsetDecoder#onMalformedInput(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetDecoder; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1586259,
+  "fabric_api_added": false
+ },
+ "toms-storage": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 6,
+  "first_stop": "main com.tom.storagemod.StorageMod: com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;: unknown value from counted host call net/minecraft/core/Direction#CODECLnet/minecraft/util/StringRepresentable$EnumCodec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1879286,
+  "fabric_api_added": true
+ },
+ "better-stats": {
+  "verdict": "ran-partial",
+  "entrypoints": 2,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "server com.thecsdev.betterstats.fabric.BetterStatsFabric: org/slf4j/Logger#info(Ljava/lang/String;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "tcdcommons"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 427675,
+  "fabric_api_added": true
+ },
+ "chunky": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 442176,
+  "fabric_api_added": false
+ },
+ "yeetus-experimentus": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 565922,
+  "fabric_api_added": false
+ },
+ "enhancedvisuals": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 1,
+  "first_stop": "fuzs/mutantmonsters/world/entity/mutant/MutantEnderman#<load>()V",
+  "cause": "other",
+  "closure": [
+   "creativecore",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 4739689,
+  "fabric_api_added": false
+ },
+ "sound": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api",
+   "mru",
+   "yacl"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 8143246,
+  "fabric_api_added": false
+ },
+ "supermartijn642s-core-lib": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: refused while selecting: net/fabricmc/loader/api/FabricLoader#isDevelopmentEnvironment()Z: unknown value from counted host call net/fabricmc/loader/FabricLoader#INSTANCELnet/fabricmc/loader/FabricLoader; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 715676,
+  "fabric_api_added": false
+ },
+ "servercore": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: java.util.ServiceConfigurationError: me.wesley1808.servercore.common.services.platform.ModPlatform: Provider me.wesley1808.servercore.fabric.common.FabricModPlatform could not be instantiated <- decaf.rt.Refused: net/fabricmc/loader/api/Version#getFriendlyString()Ljava/lang/String;: unknown value from counted host call net/fabricmc/loader/impl/metadata/V1ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 899475,
+  "fabric_api_added": true
+ },
+ "cristel-lib": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main de.cristelknight.cristellib.CristelLibFabric: java.lang.NullPointerException: Cannot invoke net.minecraft.WorldVersion.packVersion(PackType)PackFormat/invokeInterface with null receiver (at de.cristelknight.cristellib.CristelLib.<clinit>(CristelLib.java:28))",
+  "cause": "other",
+  "closure": [
+   "cloth-config",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 588323,
+  "fabric_api_added": false
+ },
+ "towns-and-towers": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "cloth-config",
+   "cristel-lib",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 3194933,
+  "fabric_api_added": false
+ },
+ "veinminer-enchantment": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main de.miraculixx.veinminerEnchant.fabric.VeinminerEnchantment: org/slf4j/Logger#info(Ljava/lang/String;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/Class;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "fabric-language-kotlin",
+   "veinminer"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 21584,
+  "fabric_api_added": false
+ },
+ "vmp-fabric": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: decaf.rt.Refused: ifnull: unknown value from counted host call net/fabricmc/loader/impl/metadata/AbstractModMetadata#getCustomValue(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 409480,
+  "fabric_api_added": false
+ },
+ "tectonic": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 7,
+  "first_stop": "main dev.worldgen.tectonic.platform.fabric.TectonicFabric: java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;: unknown value from counted host call java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String; was used",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api",
+   "lithostitched"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 390056,
+  "fabric_api_added": false
+ },
+ "shatterbyte-lib": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 419976,
+  "fabric_api_added": false
+ },
+ "easy-anvils": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 2,
+  "counted": 0,
+  "first_stop": "main fuzs.easyanvils.fabric.EasyAnvilsFabric: encoding an answer: Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#9\" }) declared java/lang/Object: no shim class",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port",
+   "puzzles-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 115499,
+  "fabric_api_added": false
+ },
+ "better-combat": {
+  "verdict": "ran-hollow",
+  "entrypoints": 2,
+  "failed": 0,
+  "counted": 17,
+  "first_stop": "com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger;",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "cloth-config",
+   "fabric-api",
+   "player-animation-library"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 931245,
+  "fabric_api_added": false
+ },
+ "libjf": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: decaf.rt.Refused: instanceof dev/jfronny/commons/logger/SystemLoggerPlus: unknown value from counted host call java/lang/System#getLogger(Ljava/lang/String;)Ljava/lang/System$Logger; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1758379,
+  "fabric_api_added": true
+ },
+ "farmers-delight-refabricated": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 13,
+  "first_stop": "main vectorwing.farmersdelight.FarmersDelight: net/minecraft/world/level/block/state/StateDefinition#any()Lnet/minecraft/world/level/block/state/StateHolder;: unknown value from counted host call net/minecraft/world/level/block/Block#stateDefinitionLnet/minecraft/world/level/block/state/StateDefinition; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 3482244,
+  "fabric_api_added": false
+ },
+ "scalablelux": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 192490,
+  "fabric_api_added": false
+ },
+ "notenoughcrashes": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: decaf.rt.Refused: instanceof org/spongepowered/asm/mixin/transformer/IMixinTransformer: unknown value from counted host call org/spongepowered/asm/mixin/MixinEnvironment#getActiveTransformer()Ljava/lang/Object; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 632223,
+  "fabric_api_added": false
+ },
+ "cicada": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main nl.enjarai.cicada.Cicada: com/google/common/util/concurrent/ThreadFactoryBuilder#<init>()V",
+  "cause": "other",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 360542,
+  "fabric_api_added": false
+ },
+ "globalpacks": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 396595,
+  "fabric_api_added": false
+ },
+ "cardinal-components-api": {
+  "verdict": "ran-partial",
+  "entrypoints": 8,
+  "failed": 8,
+  "counted": 8,
+  "first_stop": "main org.ladysnake.cca.internal.base.ComponentsInternals: java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;: unknown value from counted host call java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String; was used",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 237037,
+  "fabric_api_added": true
+ },
+ "betterend": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "de/ambertation/wover/feature/mixin/CherryFoliagePlacerMixin#wover_writeTheCornerHoleChance at the end of net/minecraft/world/level/levelgen/feature/foliageplacers/CherryFoliagePlacer.<clinit>: unknown value from counted host call net/minecraft/util/valueproviders/IntProviders#codec(II)Lcom/mojang/serialization/Codec; was used",
+  "cause": "Mixin (other)",
+  "closure": [
+   "bclib",
+   "fabric-api",
+   "worldweaver"
+  ],
+  "base_booted": false,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 95019529,
+  "fabric_api_added": false
+ },
+ "jamlib": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 5,
+  "first_stop": "main io.github.jamalam360.jamlib.impl.fabric.JamLibFabric: net/fabricmc/loader/api/Version#getFriendlyString()Ljava/lang/String;: unknown value from counted host call net/fabricmc/loader/impl/metadata/V1ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version; was used",
+  "cause": "Fabric API / loader member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 265518,
+  "fabric_api_added": false
+ },
+ "journeymap": {
+  "verdict": "ran-partial",
+  "entrypoints": 2,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main journeymap.common.JourneymapFabric: org/slf4j/Logger#debug(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 4390864,
+  "fabric_api_added": false
+ },
+ "repurposed-structures-fabric": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 2,
+  "counted": 3,
+  "first_stop": "main com.telepathicgrunt.repurposedstructures.RepurposedStructuresFabric: java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;: unknown value from counted host call java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String; was used",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api",
+   "midnightlib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 8914425,
+  "fabric_api_added": false
+ },
+ "imblocker-original": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 204747,
+  "fabric_api_added": false
+ },
+ "ping-wheel": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main nx.pingwheel.fabric.FabricMain: net/fabricmc/loader/api/Version#getFriendlyString()Ljava/lang/String;: unknown value from counted host call net/fabricmc/loader/impl/metadata/V1ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version; was used",
+  "cause": "Fabric API / loader member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 154123,
+  "fabric_api_added": false
+ },
+ "easy-magic": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 2,
+  "counted": 0,
+  "first_stop": "main fuzs.easymagic.fabric.EasyMagicFabric: encoding an answer: Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#9\" }) declared java/lang/Object: no shim class",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port",
+   "puzzles-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 123456,
+  "fabric_api_added": false
+ },
+ "axiom": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: refused while selecting: java/lang/invoke/MethodHandles#privateLookupIn(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;",
+  "cause": "Mixin config selection refused",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 46078644,
+  "fabric_api_added": false
+ },
+ "betternether": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "de/ambertation/wover/feature/mixin/CherryFoliagePlacerMixin#wover_writeTheCornerHoleChance at the end of net/minecraft/world/level/levelgen/feature/foliageplacers/CherryFoliagePlacer.<clinit>: unknown value from counted host call net/minecraft/util/valueproviders/IntProviders#codec(II)Lcom/mojang/serialization/Codec; was used",
+  "cause": "Mixin (other)",
+  "closure": [
+   "bclib",
+   "fabric-api",
+   "worldweaver"
+  ],
+  "base_booted": false,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 24702375,
+  "fabric_api_added": false
+ },
+ "leaves-be-gone": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 2,
+  "counted": 1,
+  "first_stop": "main fuzs.leavesbegone.fabric.LeavesBeGoneFabric: encoding an answer: Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#9\" }) declared java/lang/Object: no shim class",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port",
+   "puzzles-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 42796,
+  "fabric_api_added": false
+ },
+ "rightclickharvest": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 5,
+  "first_stop": "main io.github.jamalam360.rightclickharvest.fabric.RightClickHarvestFabric: org/slf4j/Logger#info(Ljava/lang/String;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "jamlib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 280709,
+  "fabric_api_added": false
+ },
+ "subtle-effects": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: refused while selecting: java/lang/invoke/MethodHandles#privateLookupIn(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;",
+  "cause": "Mixin config selection refused",
+  "closure": [
+   "fabric-api",
+   "fabric-language-kotlin",
+   "fzzy-config"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 3546137,
+  "fabric_api_added": false
+ },
+ "fallingtree": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 4,
+  "first_stop": "main fr.rakambda.fallingtree.fabric.FallingTree: java/nio/file/Files#newBufferedWriter(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/BufferedWriter;: unknown value from counted host call java/nio/file/Files#newBufferedWriter(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/BufferedWriter; was used",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 493854,
+  "fabric_api_added": true
+ },
+ "modernfix-mvus": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: refused while selecting: net/fabricmc/loader/api/Version#getFriendlyString()Ljava/lang/String;: unknown value from counted host call net/fabricmc/loader/impl/metadata/V1ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1180570,
+  "fabric_api_added": false
+ },
+ "trek": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 12755472,
+  "fabric_api_added": true
+ },
+ "villager-names-serilum": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 26,
+  "first_stop": "main com.serilum.villagernames.ModFabric: java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;: unknown value from counted host call java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String; was used",
+  "cause": "file I/O",
+  "closure": [
+   "collective",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 82309,
+  "fabric_api_added": true
+ },
+ "explorers-compass": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 178009,
+  "fabric_api_added": true
+ },
+ "alternate-current": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 52230,
+  "fabric_api_added": false
+ },
+ "xaeroplus": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api",
+   "xaeros-minimap",
+   "xaeros-world-map"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 8216817,
+  "fabric_api_added": false
+ },
+ "friends-and-foes": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 5,
+  "first_stop": "main com.faboslav.friendsandfoes.fabric.FriendsAndFoesFabric: com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;: unknown value from counted host call net/minecraft/world/level/block/state/BlockState#CODECLcom/mojang/serialization/Codec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api",
+   "resourceful-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 4422479,
+  "fabric_api_added": false
+ },
+ "azurelib": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main mod.azure.azurelib.fabric.FabricAzureLibMod: net/minecraft/core/component/DataComponentType$Builder#networkSynchronized(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/core/component/DataComponentType$Builder;: unknown value from counted host call net/minecraft/core/component/DataComponentType$Builder#persistent(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1436744,
+  "fabric_api_added": true
+ },
+ "respackopts": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: decaf.rt.Refused: instanceof dev/jfronny/commons/logger/SystemLoggerPlus: unknown value from counted host call java/lang/System#getLogger(Ljava/lang/String;)Ljava/lang/System$Logger; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [
+   "fabric-api",
+   "libjf"
+  ],
+  "base_booted": false,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 944457,
+  "fabric_api_added": true
+ },
+ "worldedit": {
+  "verdict": "ran-partial",
+  "entrypoints": 6,
+  "failed": 1,
+  "counted": 6,
+  "first_stop": "main com.sk89q.worldedit.fabric.internal.FabricWorldEdit: java/lang/invoke/LambdaMetafactory#metafactory(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+  "cause": "JDK member (counted)",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 5166790,
+  "fabric_api_added": false
+ },
+ "carpet": {
+  "verdict": "ran-partial",
+  "entrypoints": 2,
+  "failed": 2,
+  "counted": 3,
+  "first_stop": "server carpet.CarpetServer: java/lang/Object#toString()Ljava/lang/String;: unknown value from counted host call net/fabricmc/loader/impl/metadata/V1ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version; was used",
+  "cause": "Fabric API / loader member (counted)",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1541420,
+  "fabric_api_added": false
+ },
+ "diagonal-fences": {
+  "verdict": "ran-partial",
+  "entrypoints": 2,
+  "failed": 3,
+  "counted": 0,
+  "first_stop": "main fuzs.diagonalblocks.fabric.impl.DiagonalBlocksFabric: encoding an answer: Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#9\" }) declared java/lang/Object: no shim class",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port",
+   "puzzles-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 126116,
+  "fabric_api_added": false
+ },
+ "macaws-windows": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 5,
+  "first_stop": "main net.kikoz.mcwwindows.MacawsWindows: net/minecraft/world/level/block/state/BlockBehaviour$Properties#sound(Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;: unknown value from counted host call net/minecraft/world/level/block/state/BlockBehaviour$Properties#mapColor(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1394517,
+  "fabric_api_added": false
+ },
+ "naturalist": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 6,
+  "first_stop": "main com.crispytwig.naturalist.fabric.NaturalistFabric: org/slf4j/Logger#debug(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V: unknown value from counted host call com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 11406776,
+  "fabric_api_added": false
+ },
+ "do-a-barrel-roll": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: decaf.rt.Refused: checkcast org/spongepowered/asm/mixin/transformer/IMixinTransformer: unknown value from counted host call org/spongepowered/asm/mixin/MixinEnvironment#getActiveTransformer()Ljava/lang/Object; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [
+   "cicada",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 560685,
+  "fabric_api_added": false
+ },
+ "advanced-netherite": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main com.autovw.advancednetherite.AdvancedNetheriteFabric: org/slf4j/Logger#info(Ljava/lang/String;)V: unknown value from counted host call com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 568803,
+  "fabric_api_added": false
+ },
+ "macaws-fences-and-walls": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 3,
+  "first_stop": "main net.kikoz.mcwfences.MacawsFences: net/minecraft/world/level/block/state/BlockBehaviour$Properties#sound(Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;: unknown value from counted host call net/minecraft/world/level/block/state/BlockBehaviour$Properties#mapColor(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 668316,
+  "fabric_api_added": false
+ },
+ "the-lost-cities": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 11,
+  "first_stop": "main mcjty.lostcities.LostCities: checkcast net/minecraft/world/level/block/state/BlockState: unknown value from counted host call net/minecraft/world/level/block/state/BlockState#setValue(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1534482,
+  "fabric_api_added": false
+ },
+ "geophilic": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1115993,
+  "fabric_api_added": true
+ },
+ "mes-moogs-end-structures": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api",
+   "moogs-structure-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 3362385,
+  "fabric_api_added": true
+ },
+ "ct-overhaul-village": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main net.choicetheorem.ctov.fabric.CTOVFabric: java.lang.NoClassDefFoundError: me/shedaniel/autoconfig/ConfigData (at decaf.rt.ModClassLoader.timedDefine(ModClassLoader.java:396)) <- caused by java.lang.ClassNotFoundException: me.shedaniel.autoconfig.ConfigData (at decaf.rt.ModClassLoader.find(ModClassLoader.java:341))",
+  "cause": "other",
+  "closure": [
+   "fabric-api",
+   "lithostitched"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 7207975,
+  "fabric_api_added": false
+ },
+ "beautify-refabricated": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 7,
+  "first_stop": "main io.github.suel_ki.beautify.platform.fabric.FabricEntrypoint: com/mojang/serialization/Codec#sizeLimitedListOf(I)Lcom/mojang/serialization/Codec;: unknown value from counted host call net/minecraft/network/chat/ComponentSerialization#CODECLcom/mojang/serialization/Codec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "cloth-config",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 970754,
+  "fabric_api_added": false
+ },
+ "neruina": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 21,
+  "first_stop": "com/bawnorton/neruina/NeruinaMixinPlugin#<load>()V",
+  "cause": "Mixin (other)",
+  "closure": [
+   "configurable",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1811429,
+  "fabric_api_added": false
+ },
+ "starter-kit": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 26,
+  "first_stop": "main com.serilum.starterkit.ModFabric: java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;: unknown value from counted host call java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String; was used",
+  "cause": "file I/O",
+  "closure": [
+   "collective",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 313853,
+  "fabric_api_added": true
+ },
+ "crafting-tweaks": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 7,
+  "first_stop": "main net.blay09.mods.craftingtweaks.fabric.FabricCraftingTweaks: net/minecraft/network/codec/StreamCodec#cast()Lnet/minecraft/network/codec/StreamCodec;: unknown value from counted host call net/minecraft/network/codec/ByteBufCodecs#idMapper(Ljava/util/function/IntFunction;Ljava/util/function/ToIntFunction;)Lnet/minecraft/network/codec/StreamCodec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "balm",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 266402,
+  "fabric_api_added": false
+ },
+ "incendium": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 4087185,
+  "fabric_api_added": false
+ },
+ "stoneworks": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 0,
+  "first_stop": "main fuzs.stoneworks.fabric.StoneworksFabric: java.lang.NoClassDefFoundError: Could not initialize class fuzs.puzzleslib.common.impl.core.proxy.ProxyImpl (at fuzs.puzzleslib.common.api.core.v1.ModConstructor.construct(ModConstructor.java:37)) <- caused by java.lang.ExceptionInInitializerError: Exception decaf.rt.Refused: encoding an answer: Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#9\" }) declared java/lang/Object: no shim class [in thread \"Thread-2\"] (at decaf.rt.Bridge.call(Native Method))",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port",
+   "puzzles-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 2630864,
+  "fabric_api_added": false
+ },
+ "zfastnoise": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [
+   "zconfig"
+  ],
+  "base_booted": false,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 47956,
+  "fabric_api_added": false
+ },
+ "hardcore-revival": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 4,
+  "first_stop": "main net.blay09.mods.hardcorerevival.fabric.FabricHardcoreRevival: org/slf4j/Logger#error(Ljava/lang/String;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/Class;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "balm",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 370684,
+  "fabric_api_added": false
+ },
+ "explorify": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 775401,
+  "fabric_api_added": true
+ },
+ "structory-towers": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 483525,
+  "fabric_api_added": false
+ },
+ "macaws-bridges": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 3,
+  "first_stop": "main net.kikoz.mcwbridges.MacawsBridges: net/minecraft/world/level/block/state/BlockBehaviour$Properties#strength(FF)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;: unknown value from counted host call net/minecraft/world/level/block/state/BlockBehaviour$Properties#mapColor(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 683015,
+  "fabric_api_added": false
+ },
+ "trading-post": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 0,
+  "first_stop": "main fuzs.tradingpost.fabric.TradingPostFabric: java.lang.NoClassDefFoundError: Could not initialize class fuzs.puzzleslib.common.impl.core.proxy.ProxyImpl (at fuzs.puzzleslib.common.api.core.v1.ModConstructor.construct(ModConstructor.java:37)) <- caused by java.lang.ExceptionInInitializerError: Exception decaf.rt.Refused: encoding an answer: Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#9\" }) declared java/lang/Object: no shim class [in thread \"Thread-2\"] (at decaf.rt.Bridge.call(Native Method))",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port",
+   "puzzles-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 104431,
+  "fabric_api_added": false
+ },
+ "badpackets": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 54465,
+  "fabric_api_added": false
+ },
+ "double-doors": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 26,
+  "first_stop": "main com.serilum.doubledoors.ModFabric: java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;: unknown value from counted host call java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String; was used",
+  "cause": "file I/O",
+  "closure": [
+   "collective",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 71619,
+  "fabric_api_added": true
+ },
+ "chefs-delight": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "Fabric Loader 0.20.1 refuses the mod set: Some of your mods are incompatible with the game or each other!\nA potential solution has been determined, this may resolve your problem:\n\t - Install farmersdelight, version 26.3-3.6.30+refabricated or later.\nMore details:\n\t - Mod 'Chefs Delight' (chefsdelight) 1.0.61-fabric-26.3 requires version 26.3-3.6.30+refabricated or later of farmersdelight, which is missing!",
+  "cause": "missing dependency",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "error",
+  "alone_stage": "resolve",
+  "mod_size": 139777,
+  "fabric_api_added": true
+ },
+ "structory": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 1261901,
+  "fabric_api_added": false
+ },
+ "immersive-melodies": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 6,
+  "first_stop": "com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger;",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 5589071,
+  "fabric_api_added": false
+ },
+ "ksyxis": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 4,
+  "first_stop": "net/minecraft/class_864#<clinit>",
+  "cause": "game member (counted answer used)",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 23873,
+  "fabric_api_added": false
+ },
+ "rechiseled": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: refused while selecting: net/fabricmc/loader/api/FabricLoader#isDevelopmentEnvironment()Z: unknown value from counted host call net/fabricmc/loader/FabricLoader#INSTANCELnet/fabricmc/loader/FabricLoader; was used",
+  "cause": "Mixin config selection refused",
+  "closure": [
+   "fabric-api",
+   "fusion-connected-textures",
+   "supermartijn642s-config-lib",
+   "supermartijn642s-core-lib"
+  ],
+  "base_booted": false,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 12611776,
+  "fabric_api_added": false
+ },
+ "villages-and-pillages": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main com.faboslav.villagesandpillages.fabric.VillagesAndPillagesFabric: com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;: unknown value from counted host call net/minecraft/world/level/block/state/BlockState#CODECLcom/mojang/serialization/Codec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 154180,
+  "fabric_api_added": false
+ },
+ "moogs-voyager-structures": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api",
+   "moogs-structure-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 2346698,
+  "fabric_api_added": true
+ },
+ "villagersplus": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 11,
+  "first_stop": "main com.lion.villagersplus.fabric.VillagersPlusFabric: net/minecraft/world/level/block/state/StateDefinition#any()Lnet/minecraft/world/level/block/state/StateHolder;: unknown value from counted host call net/minecraft/world/level/block/Block#stateDefinitionLnet/minecraft/world/level/block/state/StateDefinition; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api",
+   "villagerstradingplus"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 465480,
+  "fabric_api_added": false
+ },
+ "structure-layout-optimizer": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main telepathicgrunt.structure_layout_optimizer.fabric.entrypoints.Main: checkcast java/lang/String: unknown value from counted host call com/teamresourceful/resourcefulconfig/api/annotations/Comment#value()Ljava/lang/String; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "resourceful-config"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 103483,
+  "fabric_api_added": false
+ },
+ "notenoughrecipebook": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 3,
+  "first_stop": "java/nio/file/Files#createDirectories(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api",
+   "shatterbyte-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 41033,
+  "fabric_api_added": false
+ },
+ "animal_feeding_trough": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 4,
+  "first_stop": "main slexom.animal_feeding_trough.platform.fabric.AnimalFeedingTroughModFabric: net/minecraft/world/level/block/state/BlockBehaviour$Properties#instrument(Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;: unknown value from counted host call net/minecraft/world/level/block/state/BlockBehaviour$Properties#mapColor(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 274338,
+  "fabric_api_added": true
+ },
+ "sparsestructures": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main io.github.maxencedc.sparsestructures.SparseStructuresFabric: org/slf4j/Logger#debug(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 121078,
+  "fabric_api_added": true
+ },
+ "magnum-torch": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 2,
+  "counted": 0,
+  "first_stop": "main fuzs.magnumtorch.fabric.MagnumTorchFabric: encoding an answer: Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#9\" }) declared java/lang/Object: no shim class",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port",
+   "puzzles-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 94010,
+  "fabric_api_added": false
+ },
+ "enchanting-infuser": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 2,
+  "counted": 0,
+  "first_stop": "main fuzs.enchantinginfuser.fabric.EnchantingInfuserFabric: encoding an answer: Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#9\" }) declared java/lang/Object: no shim class",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port",
+   "puzzles-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 185717,
+  "fabric_api_added": false
+ },
+ "macaws-doors": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main net.kikoz.mcwdoors.MacawsDoors: net/minecraft/world/level/block/state/BlockBehaviour$Properties#noOcclusion()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;: unknown value from counted host call net/minecraft/world/level/block/state/BlockBehaviour$Properties#mapColor(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1496115,
+  "fabric_api_added": false
+ },
+ "adorabuild-structures": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 764949,
+  "fabric_api_added": false
+ },
+ "macaws-roofs": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 3,
+  "first_stop": "main net.kikoz.mcwroofs.MacawsRoofs: net/minecraft/world/level/block/state/BlockBehaviour$Properties#strength(FF)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;: unknown value from counted host call net/minecraft/world/level/block/state/BlockBehaviour$Properties#mapColor(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1805356,
+  "fabric_api_added": false
+ },
+ "tslatentitystatus": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "Fabric Loader 0.20.1 refuses the mod set: Some of your mods are incompatible with the game or each other!\nA potential solution has been determined, this may resolve your problem:\n\t - Install forgeconfigapiport, version 26.3.1 or later.\nMore details:\n\t - Mod 'TslatEntityStatus' (tslatentitystatus) 1.10.3 requires version 26.3.1 or later of forgeconfigapiport, which is missing!",
+  "cause": "missing dependency",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "error",
+  "alone_stage": "resolve",
+  "mod_size": 229175,
+  "fabric_api_added": false
+ },
+ "custom-villager-trades": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main uk.co.dotcode.customvillagertrades.fabric.CVTFabric: java/io/File#listFiles()[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles()[Ljava/io/File; was used",
+  "cause": "file I/O",
+  "closure": [
+   "architectury-api",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 57279,
+  "fabric_api_added": false
+ },
+ "advanced-loot-info": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 4,
+  "first_stop": "main com.yanny.ali.fabric.CommonAliMod: checkcast com/yanny/ali/api/IPlugin: unknown value from counted host call net/fabricmc/loader/api/entrypoint/EntrypointContainer#getEntrypoint()Ljava/lang/Object; was used",
+  "cause": "Fabric API / loader member (counted)",
+  "closure": [
+   "advanced-core-info",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 709923,
+  "fabric_api_added": true
+ },
+ "snow-real-magic": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "mixin config selection: decaf.rt.Refused: java/io/File#listFiles(Ljava/io/FileFilter;)[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles(Ljava/io/FileFilter;)[Ljava/io/File; was used",
+  "cause": "file I/O",
+  "closure": [
+   "fabric-api",
+   "kiwi"
+  ],
+  "base_booted": false,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 302366,
+  "fabric_api_added": false
+ },
+ "cobblefurnies": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 9,
+  "first_stop": "main com.lunazstudios.cobblefurnies.fabric.CobbleFurniesFabric: net/minecraft/world/level/block/state/BlockBehaviour$Properties#mapColor(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;: unknown value from counted host call net/minecraft/world/level/block/state/BlockBehaviour$Properties#sound(Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "architectury-api",
+   "athena-ctm",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 2440837,
+  "fabric_api_added": false
+ },
+ "oh-the-trees-youll-grow": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 0,
+  "first_stop": "main dev.corgitaco.ohthetreesyoullgrow.fabric.OhTheTreesYoullGrowFabric: encoding an answer: Host(HostRef { kind: JarObject, key: \"dev/corgitaco/ohthetreesyoullgrow/fabric/platform/FabricModPlatform#5\" }) declared java/lang/Object: no shim class",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 155938,
+  "fabric_api_added": false
+ },
+ "configmanager": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api",
+   "modmenu",
+   "placeholder-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 87323,
+  "fabric_api_added": false
+ },
+ "emotecraft": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main io.github.kosmx.emotes.fabric.EmotecraftFabricMod: org/slf4j/Logger#debug(Ljava/lang/String;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "player-animation-library"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 2246411,
+  "fabric_api_added": true
+ },
+ "crawl": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 3,
+  "first_stop": "net/minecraft/world/entity/Avatar#<clinit>",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 41659,
+  "fabric_api_added": true
+ },
+ "serene-seasons": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api",
+   "glitchcore"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 410645,
+  "fabric_api_added": false
+ },
+ "tree-harvester": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 26,
+  "first_stop": "main com.serilum.treeharvester.ModFabric: java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;: unknown value from counted host call java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String; was used",
+  "cause": "file I/O",
+  "closure": [
+   "collective",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 169562,
+  "fabric_api_added": true
+ },
+ "macaws-stairs": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 3,
+  "first_stop": "main com.mcwstairs.kikoz.MacawsStairs: net/minecraft/world/level/block/state/BlockBehaviour$Properties#strength(FF)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;: unknown value from counted host call net/minecraft/world/level/block/state/BlockBehaviour$Properties#mapColor(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 531385,
+  "fabric_api_added": false
+ },
+ "immersive-armors": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main immersive_armors.fabric.CommonFabric: net/minecraft/util/Util#make(Ljava/lang/Object;Ljava/util/function/Consumer;)Ljava/lang/Object;: host: unknown value from counted host call net/minecraft/world/item/equipment/ArmorType#BOOTSLnet/minecraft/world/item/equipment/ArmorType; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1285675,
+  "fabric_api_added": false
+ },
+ "srdp": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api",
+   "nanite-library"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 76802,
+  "fabric_api_added": false
+ },
+ "macaws-furniture": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 6,
+  "first_stop": "main net.kikoz.mcwfurnitures.MacawsFurniture: net/minecraft/world/level/block/state/BlockBehaviour$Properties#strength(FF)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;: unknown value from counted host call net/minecraft/world/level/block/state/BlockBehaviour$Properties#mapColor(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 2351343,
+  "fabric_api_added": false
+ },
+ "better-archeology": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main net.Pandarix.fabric.BAFabric: checkcast java/lang/String: unknown value from counted host call com/teamresourceful/resourcefulconfig/api/annotations/Comment#value()Ljava/lang/String; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "architectury-api",
+   "fabric-api",
+   "resourceful-config"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 3113287,
+  "fabric_api_added": false
+ },
+ "bartering-station": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 2,
+  "counted": 0,
+  "first_stop": "main fuzs.barteringstation.fabric.BarteringStationFabric: encoding an answer: Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#9\" }) declared java/lang/Object: no shim class",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api",
+   "forge-config-api-port",
+   "puzzles-lib"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 80938,
+  "fabric_api_added": false
+ },
+ "auth-me": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1539994,
+  "fabric_api_added": true
+ },
+ "mcwifipnp": {
+  "verdict": "ran-clean",
+  "entrypoints": 2,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 128115,
+  "fabric_api_added": false
+ },
+ "adventurez": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main net.adventurez.fabric.AdventureFabric: net/minecraft/world/level/block/state/StateDefinition#any()Lnet/minecraft/world/level/block/state/StateHolder;: unknown value from counted host call net/minecraft/world/level/block/Block#stateDefinitionLnet/minecraft/world/level/block/state/StateDefinition; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "cloth-config",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 5696702,
+  "fabric_api_added": false
+ },
+ "better-compatibility-checker": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main dev.wuffs.bcc.fabric.BetterCompatabilityCheckerFabric: org/slf4j/Logger#info(Ljava/lang/String;)V: unknown value from counted host call com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 30678,
+  "fabric_api_added": false
+ },
+ "formations": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main com.supermartijn642.formations.Formations: encoding an answer: unknown value from counted host call net/minecraft/world/level/levelgen/structure/Structure$StructureSettings#CODECLcom/mojang/serialization/MapCodec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 292174,
+  "fabric_api_added": true
+ },
+ "spawn-animations": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main net.tschipcraft.spawnanimations.fabric.Init: ifnull: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 240770,
+  "fabric_api_added": false
+ },
+ "difficulty-lock": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 26,
+  "first_stop": "main com.serilum.difficultylock.ModFabric: java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;: unknown value from counted host call java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String; was used",
+  "cause": "file I/O",
+  "closure": [
+   "collective",
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 56245,
+  "fabric_api_added": true
+ },
+ "trade-cycling": {
+  "verdict": "ran-hollow",
+  "entrypoints": 4,
+  "failed": 0,
+  "counted": 4,
+  "first_stop": "net/fabricmc/fabric/impl/event/lifecycle/LifecycleEventsImpl#onInitialize()V",
+  "cause": "Fabric API / loader member (counted)",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 554933,
+  "fabric_api_added": false
+ },
+ "smartbrainlib": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 0,
+  "first_stop": "main net.tslat.smartbrainlib.SmartBrainLib: java.lang.IncompatibleClassChangeError: class net.tslat.smartbrainlib.api.core.sensor.ExtendedSensor overrides final method net.minecraft.world.entity.ai.sensing.Sensor.tick(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;)V (at decaf.rt.ModClassLoader.timedDefine(ModClassLoader.java:396))",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 518085,
+  "fabric_api_added": false
+ },
+ "advanced-core-info": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 274908,
+  "fabric_api_added": true
+ },
+ "almanac": {
+  "verdict": "ran-partial",
+  "entrypoints": 2,
+  "failed": 1,
+  "counted": 12,
+  "first_stop": "main com.frikinjay.almanac.Almanac: org/slf4j/Logger#info(Ljava/lang/String;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 438706,
+  "fabric_api_added": false
+ },
+ "athena-ctm": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 171387,
+  "fabric_api_added": false
+ },
+ "bclib": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "de/ambertation/wover/feature/mixin/CherryFoliagePlacerMixin#wover_writeTheCornerHoleChance at the end of net/minecraft/world/level/levelgen/feature/foliageplacers/CherryFoliagePlacer.<clinit>: unknown value from counted host call net/minecraft/util/valueproviders/IntProviders#codec(II)Lcom/mojang/serialization/Codec; was used",
+  "cause": "Mixin (other)",
+  "closure": [
+   "fabric-api",
+   "worldweaver"
+  ],
+  "base_booted": false,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1093846,
+  "fabric_api_added": false
+ },
+ "configurable": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 2,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 543473,
+  "fabric_api_added": false
+ },
+ "fusion-connected-textures": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 1,
+  "first_stop": "org/spongepowered/asm/service/MixinService#getService()Lorg/spongepowered/asm/service/IMixinService;",
+  "cause": "Mixin (other)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 959076,
+  "fabric_api_added": false
+ },
+ "glitchcore": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 0,
+  "first_stop": "main glitchcore.fabric.core.GlitchCoreFabric: java.lang.ClassFormatError: Class file version does not support constant tag 15 in class file net/jodah/typetools/TypeResolver (at decaf.rt.ModClassLoader.timedDefine(ModClassLoader.java:396))",
+  "cause": "other",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 339788,
+  "fabric_api_added": false
+ },
+ "konkrete": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1214374,
+  "fabric_api_added": false
+ },
+ "melody": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 681316,
+  "fabric_api_added": false
+ },
+ "mezzconfig": {
+  "verdict": "ran-clean",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 390537,
+  "fabric_api_added": false
+ },
+ "modmenu": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api",
+   "placeholder-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 864098,
+  "fabric_api_added": false
+ },
+ "moogs-structure-lib": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main com.finndog.moogs_structures.fabric.MoogsStructuresFabric: com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;: unknown value from counted host call net/minecraft/util/valueproviders/IntProviders#codec(II)Lcom/mojang/serialization/Codec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 1188197,
+  "fabric_api_added": true
+ },
+ "nanite-library": {
+  "verdict": "ran-hollow",
+  "entrypoints": 1,
+  "failed": 0,
+  "counted": 3,
+  "first_stop": "org/slf4j/LoggerFactory#getLogger(Ljava/lang/Class;)Lorg/slf4j/Logger;",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 132795,
+  "fabric_api_added": false
+ },
+ "player-animation-library": {
+  "verdict": "no-entrypoint",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": null,
+  "cause": null,
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 412466,
+  "fabric_api_added": true
+ },
+ "prickle": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "main net.darkhax.pricklemc.fabric.PrickleMCFabric: org/slf4j/Logger#debug(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 85386,
+  "fabric_api_added": false
+ },
+ "shogi": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 2,
+  "first_stop": "main net.blay09.mods.shogi.fabric.FabricShogi: net/minecraft/network/codec/StreamCodec#cast()Lnet/minecraft/network/codec/StreamCodec;: unknown value from counted host call net/minecraft/network/codec/ByteBufCodecs#lenientJson(I)Lnet/minecraft/network/codec/StreamCodec; was used",
+  "cause": "game member (counted answer used)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 466899,
+  "fabric_api_added": false
+ },
+ "sodium": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no Fabric mod for this side",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "load",
+  "mod_size": 1918734,
+  "fabric_api_added": false
+ },
+ "tcdcommons": {
+  "verdict": "ran-partial",
+  "entrypoints": 2,
+  "failed": 1,
+  "counted": 1,
+  "first_stop": "server com.thecsdev.commonmc.fabric.TCDCommonsFabric: org/slf4j/Logger#info(Ljava/lang/String;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 542496,
+  "fabric_api_added": true
+ },
+ "villagerstradingplus": {
+  "verdict": "ran-partial",
+  "entrypoints": 1,
+  "failed": 1,
+  "counted": 7,
+  "first_stop": "main com.lion.villagertradingplus.fabric.VillagerTradingPlusFabric: org/slf4j/Logger#info(Ljava/lang/String;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used",
+  "cause": "JDK member (counted)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 266767,
+  "fabric_api_added": false
+ },
+ "worldweaver": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "de/ambertation/wover/feature/mixin/CherryFoliagePlacerMixin#wover_writeTheCornerHoleChance at the end of net/minecraft/world/level/levelgen/feature/foliageplacers/CherryFoliagePlacer.<clinit>: unknown value from counted host call net/minecraft/util/valueproviders/IntProviders#codec(II)Lcom/mojang/serialization/Codec; was used",
+  "cause": "Mixin (other)",
+  "closure": [
+   "fabric-api"
+  ],
+  "base_booted": true,
+  "alone_status": "ok",
+  "alone_stage": null,
+  "mod_size": 7571447,
+  "fabric_api_added": false
+ },
+ "zconfig": {
+  "verdict": "refused",
+  "entrypoints": 0,
+  "failed": 0,
+  "counted": 0,
+  "first_stop": "no fabric entrypoint",
+  "cause": "other",
+  "closure": [],
+  "base_booted": null,
+  "alone_status": "error",
+  "alone_stage": "discover",
+  "mod_size": 405423,
+  "fabric_api_added": false
+ }
+}

@@ -1,0 +1,1 @@
+{"schemaVersion":1,"id":"logprobe","version":"1.0.0","environment":"*","entrypoints":{"main":["probe.FabricInit"]}}

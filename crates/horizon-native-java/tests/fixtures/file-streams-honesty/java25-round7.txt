@@ -1,0 +1,24 @@
+stacked=3:42,42,42
+reassigned=1,9
+bufferedZero=java.lang.IllegalArgumentException:Buffer size <= 0
+pushbackZero=java.lang.IllegalArgumentException:size <= 0
+bufferedNull=java.io.IOException:Stream closed
+pushbackNull=java.io.IOException:Stream closed
+dataNull=java.lang.NullPointerException:Cannot invoke "java.io.InputStream.read()" because "this.in" is null
+readerCharset=233
+readerName=233
+existsNullArray=java.lang.NullPointerException:Cannot read the array length because "<local2>" is null
+existsNullOption=java.lang.NullPointerException:null
+isDirectoryNull=java.lang.NullPointerException:null
+copyNullArray=java.lang.NullPointerException:Cannot read the array length because "<local2>" is null
+moveNullArray=java.lang.NullPointerException:Cannot read the array length because "<local2>" is null
+fileNull=java.lang.NullPointerException:null
+fileChildNull=java.lang.NullPointerException:null
+fileParentChildNull=java.lang.NullPointerException:null
+fileSuperNull=java.lang.NullPointerException:null
+fileParentNull=hon7/x.txt
+tryThree=line
+channelClass=sun.nio.ch.ChannelOutputStream
+defaultEvilSkip=evil
+defaultEvilReader=evil
+defaultSneakyFile=fake

@@ -1,0 +1,55 @@
+C 0x0601 net/minecraft/core/Holder java/lang/Object net/neoforged/neoforge/common/extensions/IHolderExtension known
+C 0x0021 net/minecraft/core/Holder$Reference java/lang/Object net/minecraft/core/Holder known
+C 0x0031 net/minecraft/resources/Identifier java/lang/Object java/lang/Comparable known
+M 0x0009 net/minecraft/resources/Identifier fromNamespaceAndPath (Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier; known
+C 0x4031 net/neoforged/api/distmarker/Dist java/lang/Enum - known
+E net/neoforged/api/distmarker/Dist CLIENT 0
+E net/neoforged/api/distmarker/Dist DEDICATED_SERVER 1
+C 0x0421 net/neoforged/bus/api/Event java/lang/Object - known
+C 0x0601 net/neoforged/bus/api/IEventBus java/lang/Object - known
+M 0x0401 net/neoforged/bus/api/IEventBus addListener (Ljava/lang/Class;Ljava/util/function/Consumer;)V known
+M 0x0401 net/neoforged/bus/api/IEventBus register (Ljava/lang/Object;)V known
+C 0x0421 net/neoforged/fml/ModContainer java/lang/Object - known
+M 0x0401 net/neoforged/fml/ModContainer getEventBus ()Lnet/neoforged/bus/api/IEventBus; known
+C 0x0601 net/neoforged/fml/event/IModBusEvent java/lang/Object - known
+C 0x0021 net/neoforged/fml/event/lifecycle/FMLCommonSetupEvent net/neoforged/fml/event/lifecycle/ParallelDispatchEvent - known
+C 0x0421 net/neoforged/fml/event/lifecycle/ModLifecycleEvent net/neoforged/bus/api/Event net/neoforged/fml/event/IModBusEvent known
+C 0x0421 net/neoforged/fml/event/lifecycle/ParallelDispatchEvent net/neoforged/fml/event/lifecycle/ModLifecycleEvent - known
+C 0x0021 net/neoforged/neoforge/registries/DeferredHolder net/minecraft/core/Holder$Reference java/util/function/Supplier known
+C 0x0021 net/neoforged/neoforge/registries/DeferredRegister java/lang/Object - known
+M 0x0001 net/neoforged/neoforge/registries/DeferredRegister register (Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder; known
+M 0x0001 net/neoforged/neoforge/registries/DeferredRegister register (Lnet/neoforged/bus/api/IEventBus;)V known
+M 0x0009 net/neoforged/neoforge/registries/DeferredRegister create (Lnet/minecraft/resources/Identifier;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister; known
+M 0x0001 net/neoforged/fml/event/lifecycle/ModLifecycleEvent getContainer ()Lnet/neoforged/fml/ModContainer; known
+M 0x0001 net/neoforged/fml/event/lifecycle/ParallelDispatchEvent enqueueWork (Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture; known
+C 0x0601 net/neoforged/neoforge/common/extensions/IHolderExtension java/lang/Object - known
+M 0x0001 net/neoforged/fml/ModContainer registerConfig (Lnet/neoforged/fml/config/ModConfig$Type;Lnet/neoforged/fml/config/IConfigSpec;)V known
+C 0x0601 net/neoforged/fml/config/IConfigSpec java/lang/Object - known
+C 0x4031 net/neoforged/fml/config/ModConfig$Type java/lang/Enum - known
+E net/neoforged/fml/config/ModConfig$Type LOCAL 0
+E net/neoforged/fml/config/ModConfig$Type CLIENT 1
+E net/neoforged/fml/config/ModConfig$Type SYNCED 2
+E net/neoforged/fml/config/ModConfig$Type STARTUP 3
+C 0x0021 net/neoforged/neoforge/common/ModConfigSpec java/lang/Object net/neoforged/fml/config/IConfigSpec known
+C 0x0021 net/neoforged/neoforge/common/ModConfigSpec$BooleanValue net/neoforged/neoforge/common/ModConfigSpec$ConfigValue java/util/function/BooleanSupplier known
+C 0x0021 net/neoforged/neoforge/common/ModConfigSpec$Builder java/lang/Object - known
+M 0x0001 net/neoforged/neoforge/common/ModConfigSpec$Builder <init> ()V known
+M 0x0001 net/neoforged/neoforge/common/ModConfigSpec$Builder build ()Lnet/neoforged/neoforge/common/ModConfigSpec; known
+M 0x0001 net/neoforged/neoforge/common/ModConfigSpec$Builder comment (Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder; known
+M 0x0001 net/neoforged/neoforge/common/ModConfigSpec$Builder define (Ljava/lang/String;Z)Lnet/neoforged/neoforge/common/ModConfigSpec$BooleanValue; known
+C 0x0021 net/neoforged/neoforge/common/ModConfigSpec$ConfigValue java/lang/Object java/util/function/Supplier known
+C 0x0031 net/neoforged/neoforge/attachment/AttachmentType java/lang/Object - known
+M 0x0009 net/neoforged/neoforge/attachment/AttachmentType builder (Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/attachment/AttachmentType$Builder; known
+C 0x0021 net/neoforged/neoforge/attachment/AttachmentType$Builder java/lang/Object - known
+M 0x0001 net/neoforged/neoforge/attachment/AttachmentType$Builder build ()Lnet/neoforged/neoforge/attachment/AttachmentType; known
+M 0x0001 net/neoforged/neoforge/registries/DeferredHolder get ()Ljava/lang/Object; known
+C 0x0021 net/neoforged/fml/InterModComms java/lang/Object - known
+M 0x0009 net/neoforged/fml/InterModComms sendTo (Ljava/lang/String;Ljava/lang/String;Ljava/util/function/Supplier;)Z known
+M 0x0009 net/neoforged/fml/InterModComms getMessages (Ljava/lang/String;)Ljava/util/stream/Stream; known
+C 0x0021 net/neoforged/fml/event/lifecycle/InterModEnqueueEvent net/neoforged/fml/event/lifecycle/ParallelDispatchEvent - known
+C 0x0021 net/neoforged/fml/event/lifecycle/InterModProcessEvent net/neoforged/fml/event/lifecycle/ParallelDispatchEvent - known
+M 0x0009 net/neoforged/fml/InterModComms getMessages (Ljava/lang/String;Ljava/util/function/Predicate;)Ljava/util/stream/Stream; known
+C 0x0031 net/neoforged/fml/InterModComms$IMCMessage java/lang/Record - known
+M 0x0001 net/neoforged/fml/InterModComms$IMCMessage method ()Ljava/lang/String; known
+M 0x0001 net/neoforged/fml/InterModComms$IMCMessage senderModId ()Ljava/lang/String; known
+M 0x0001 net/neoforged/fml/InterModComms$IMCMessage messageSupplier ()Ljava/util/function/Supplier; known

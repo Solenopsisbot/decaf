@@ -1,0 +1,5 @@
+cast=true
+dispatch=net.minecraft.network.codec.StreamCodec$6 true
+nulls=net.minecraft.network.codec.StreamCodec$6
+map=net.minecraft.network.codec.StreamCodec$4
+over=true true 2

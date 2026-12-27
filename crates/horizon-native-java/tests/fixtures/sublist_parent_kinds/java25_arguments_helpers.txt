@@ -1,0 +1,10 @@
+0=caught ConcurrentModificationException
+1=caught ConcurrentModificationException
+2=caught ConcurrentModificationException
+3=caught ConcurrentModificationException
+4=[a, b, z]/caught ConcurrentModificationException
+5=untouched
+6=caught IndexOutOfBoundsException
+7=caught ConcurrentModificationException
+8=caught ConcurrentModificationException
+9=caught ConcurrentModificationException

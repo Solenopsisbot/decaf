@@ -1,0 +1,4265 @@
+{
+ "base": [
+  "BedrockSkins-26.3-2.2.0.jar",
+  "CustomPlayerModels-Fabric-26.3-0.6.27f.jar",
+  "Jade-mc26.3-Fabric-26.3.5.jar",
+  "NoChatRestrictions-Fabric-MC26.3-v1.4.0.jar",
+  "PatPat-1.3.2+26.3+fabric.jar",
+  "StringDupersReturn-1.0.0-Fabric-26.3.jar",
+  "appleskin-fabric-mc26.3-3.0.10.jar",
+  "architectury-fabric-22.1.7.jar",
+  "armor-stand-poses-fabric-26.3-1.4.0.jar",
+  "baguettelib-26.3-Fabric-2.0.8.jar",
+  "clientsort-fabric-3.104.1+26.3.jar",
+  "collective-26.3.0-8.88.jar",
+  "e4mc-fabric-6.2.3-modern.jar",
+  "jei-26.3-fabric-31.14.0.72.jar",
+  "konkrete_fabric_1.11.1_MC_26.3.jar",
+  "locator-heads-2.5.0.jar",
+  "mcwifipnp-2.1.4-26.3-fabric.jar",
+  "modernregsyncfix-2.0.0.jar",
+  "naturally_trimmed-3.6.1+26.3-fabric.jar",
+  "runes-fabric-1.3.2+26.3.jar",
+  "shogi-fabric-26.3-26.3.0.3.jar",
+  "swinginglanterns-fabric-26.3-2.1.1.jar",
+  "takeitout-1.2.1-26.3.jar"
+ ],
+ "single": {
+  "AdvancementScreenshot+26.2-1.2.0.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "no Fabric mod for this side",
+   "failed": []
+  },
+  "BedrockSkins-26.3-2.2.0.jar": {
+   "booted": true,
+   "verdict": "ran-hollow",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  },
+  "CrashAssistant-fabric-26.2-26.3-1.11.14.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "mixin config selection: decaf.rt.Refused: java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;: unknown value from counted host call java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; was used"
+   ]
+  },
+  "CustomPlayerModels-Fabric-26.3-0.6.27f.jar": {
+   "booted": true,
+   "verdict": "ran-clean",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  },
+  "ImmediatelyFast-Fabric-1.17.1+26.3.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "no Fabric mod for this side",
+   "failed": []
+  },
+  "InventoryProfilesNext-fabric-26.3-2.3.8.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "no Fabric mod for this side",
+   "failed": []
+  },
+  "Jade-mc26.3-Fabric-26.3.5.jar": {
+   "booted": true,
+   "verdict": "refused",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "main snownee.jade.util.CommonProxy: net/minecraft/network/codec/StreamCodec#apply(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;: unknown value from counted host call net/minecraft/network/codec/ByteBufCodecs#registry(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec; was used"
+   ]
+  },
+  "NoChatRestrictions-Fabric-MC26.3-v1.4.0.jar": {
+   "booted": true,
+   "verdict": "ran-clean",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  },
+  "PatPat-1.3.2+26.3+fabric.jar": {
+   "booted": true,
+   "verdict": "ran-partial",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "main net.lopymine.patpat.entrypoint.impl.fabric.FabricCommonEntrypoint: java/io/FileWriter#<init>(Ljava/io/File;Ljava/nio/charset/Charset;)V"
+   ]
+  },
+  "StringDupersReturn-1.0.0-Fabric-26.3.jar": {
+   "booted": true,
+   "verdict": "ran-clean",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  },
+  "appleskin-fabric-mc26.3-3.0.10.jar": {
+   "booted": true,
+   "verdict": "ran-clean",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  },
+  "architectury-fabric-22.1.7.jar": {
+   "booted": true,
+   "verdict": "ran-partial",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "server dev.architectury.init.fabric.ArchitecturyServer: java.lang.RuntimeException: java.lang.reflect.InvocationTargetException (at dev.architectury.impl.NetworkAggregator.lambda$static$0(NetworkAggregator.java:53)) <- caused by java.lang.ClassNotFoundException: com.mojang.logging.LogUtils (at decaf.rt.ModClassLoader.find(ModClassLoader.java:341))"
+   ]
+  },
+  "armor-stand-poses-fabric-26.3-1.4.0.jar": {
+   "booted": true,
+   "verdict": "refused",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "main dev.lpsmods.poses.ArmorStandPoses: com/mojang/serialization/Codec#optionalFieldOf(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;: unknown value from counted host call net/minecraft/network/chat/ComponentSerialization#CODECLcom/mojang/serialization/Codec; was used"
+   ]
+  },
+  "baguettelib-26.3-Fabric-2.0.8.jar": {
+   "booted": true,
+   "verdict": "ran-hollow",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  },
+  "bannerpoint-fabric-1.2.0+26.3.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "bannerpoint requires fzzy_config",
+   "failed": []
+  },
+  "clientsort-fabric-3.104.1+26.3.jar": {
+   "booted": true,
+   "verdict": "refused",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "main dev.terminalmc.clientsort.ClientSortFabric: java/io/FileOutputStream#<init>(Ljava/io/File;)V"
+   ]
+  },
+  "cloth-config-fabric-26.3.161.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "no fabric entrypoint",
+   "failed": []
+  },
+  "collective-26.3.0-8.88.jar": {
+   "booted": true,
+   "verdict": "refused",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "main com.natamus.collective.CollectiveFabric: java/net/URL#openConnection()Ljava/net/URLConnection;: unknown value from counted host call java/net/URL#openConnection()Ljava/net/URLConnection; was used"
+   ]
+  },
+  "combat-hitbox-1.0.11.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "combat-hitboxes requires cloth-config",
+   "failed": []
+  },
+  "e4mc-fabric-6.2.3-modern.jar": {
+   "booted": true,
+   "verdict": "refused",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "main link.e4mc.fabric.E4mcClientFabric: java/io/OutputStream#write([BII)V: unknown value from counted host call java/nio/file/Files#newOutputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream; was used"
+   ]
+  },
+  "entity_model_features-3.3.15-26.3-fabric.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "no Fabric mod for this side",
+   "failed": []
+  },
+  "entityculling-fabric-1.12.2-mc26.3.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "no fabric entrypoint",
+   "failed": []
+  },
+  "fancymenu_fabric_3.11.0_MC_26.3.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "fancymenu requires konkrete, melody",
+   "failed": []
+  },
+  "iris-fabric-1.11.7+mc26.3.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "no Fabric mod for this side",
+   "failed": []
+  },
+  "jei-26.3-fabric-31.14.0.72.jar": {
+   "booted": true,
+   "verdict": "ran-partial",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "main mezz.jei.fabric.JustEnoughItems: encoding an answer: unknown value from counted host call net/minecraft/network/chat/Component#getString()Ljava/lang/String; was used"
+   ]
+  },
+  "konkrete_fabric_1.11.1_MC_26.3.jar": {
+   "booted": true,
+   "verdict": "ran-clean",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  },
+  "lithium-fabric-0.26.4+mc26.3.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "mixin config selection: decaf.rt.Refused: java/io/FileInputStream#<init>(Ljava/io/File;)V"
+   ]
+  },
+  "locator-heads-2.5.0.jar": {
+   "booted": true,
+   "verdict": "ran-clean",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  },
+  "mcwifipnp-2.1.4-26.3-fabric.jar": {
+   "booted": true,
+   "verdict": "ran-clean",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  },
+  "midnightlib-fabric-1.10.0+26.3.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "midnightlib requires fabric-resource-loader-v0",
+   "failed": []
+  },
+  "modernregsyncfix-2.0.0.jar": {
+   "booted": true,
+   "verdict": "ran-clean",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  },
+  "moreculling-fabric-26.3-1.9.2.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "no Fabric mod for this side",
+   "failed": []
+  },
+  "naturally_trimmed-3.6.1+26.3-fabric.jar": {
+   "booted": true,
+   "verdict": "ran-clean",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  },
+  "runes-fabric-1.3.2+26.3.jar": {
+   "booted": true,
+   "verdict": "ran-partial",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "main com.github.theredbrain.fabric.FabricMod: monitorenter: unknown value from counted host call net/minecraft/world/level/storage/loot/ContainerComponentManipulators#ALL_MANIPULATORSLjava/util/Map; was used"
+   ]
+  },
+  "servux-fabric-26.3-0.12.3.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "fi/dy/masa/servux/mixin/debug/MixinSharedConstants#servux_enableServerDevelopmentMode at the end of net/minecraft/SharedConstants.<clinit>: unknown value from counted host call net/fabricmc/loader/api/metadata/ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version; was used"
+   ]
+  },
+  "shogi-fabric-26.3-26.3.0.3.jar": {
+   "booted": true,
+   "verdict": "refused",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "main net.blay09.mods.shogi.fabric.FabricShogi: net/minecraft/network/codec/StreamCodec#cast()Lnet/minecraft/network/codec/StreamCodec;: unknown value from counted host call net/minecraft/network/codec/ByteBufCodecs#lenientJson(I)Lnet/minecraft/network/codec/StreamCodec; was used"
+   ]
+  },
+  "sodium-extra-fabric-0.9.6+mc26.3.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "no Fabric mod for this side",
+   "failed": []
+  },
+  "sodium-fabric-0.9.3+mc26.3.jar": {
+   "booted": false,
+   "verdict": "refused",
+   "status": "error",
+   "error": "no Fabric mod for this side",
+   "failed": []
+  },
+  "swinginglanterns-fabric-26.3-2.1.1.jar": {
+   "booted": true,
+   "verdict": "refused",
+   "status": "ok",
+   "error": null,
+   "failed": [
+    "main dev.rilith.swinginglanterns.fabric.SwingingLanternsFabric: net/minecraft/world/level/block/WeatheringCopperCollection#forEach(Ljava/util/function/Consumer;)V: unknown value from counted host call net/minecraft/world/level/block/Blocks#COPPER_LANTERNLnet/minecraft/world/level/block/WeatheringCopperCollection; was used"
+   ]
+  },
+  "takeitout-1.2.1-26.3.jar": {
+   "booted": true,
+   "verdict": "ran-clean",
+   "status": "ok",
+   "error": null,
+   "failed": []
+  }
+ },
+ "rejected": [],
+ "sizes": [
+  10,
+  32,
+  84,
+  168,
+  200
+ ],
+ "reps": 3,
+ "machine": "5344ea8374ff3f5f18fbe8a2506884cb8fba3f52aba40311959d3bdce3937e5",
+ "cpus": 4,
+ "hotspot": {
+  "10": {
+   "none/cold": {
+    "median": {
+     "status": [
+      "\"ok\""
+     ],
+     "verdict": [
+      "\"ran-partial\""
+     ],
+     "entrypoints": 12,
+     "entrypoints_spread": [
+      12,
+      12
+     ],
+     "failed": 4,
+     "failed_spread": [
+      4,
+      4
+     ],
+     "counted": 22,
+     "counted_spread": [
+      22,
+      22
+     ],
+     "refusals": 1,
+     "refusals_spread": [
+      1,
+      1
+     ],
+     "registrations": 1,
+     "registrations_spread": [
+      1,
+      1
+     ],
+     "mixin_woven": 0,
+     "mixin_woven_spread": [
+      0,
+      0
+     ],
+     "total_ms": 1020.447252,
+     "total_ms_spread": [
+      1016.678535,
+      1045.419189
+     ],
+     "resolve_ms": 112.40401999999999,
+     "resolve_ms_spread": [
+      110.367643,
+      120.70330799999999
+     ],
+     "jvm_create_ms": 16.274361000000003,
+     "jvm_create_ms_spread": [
+      16.191786999999998,
+      17.537437
+     ],
+     "open_ms": 321.411799,
+     "open_ms_spread": [
+      314.021464,
+      322.606332
+     ],
+     "entry_ms": 550.3428980000001,
+     "entry_ms_spread": [
+      544.679636,
+      577.1625689999998
+     ],
+     "loader_ms": 46.204181,
+     "loader_ms_spread": [
+      45.494416,
+      47.820808
+     ],
+     "mixin_select_ms": 193.223996,
+     "mixin_select_ms_spread": [
+      187.394454,
+      193.28668
+     ],
+     "shim_parent_ms": 39.731919,
+     "shim_parent_ms_spread": [
+      39.50445,
+      40.98451
+     ],
+     "missing_ms": 0.047492,
+     "missing_ms_spread": [
+      0.043576,
+      0.048594
+     ],
+     "lookup_ms": 18.01963,
+     "lookup_ms_spread": [
+      16.204059,
+      22.113418
+     ],
+     "weave_ms": 4.252017,
+     "weave_ms_spread": [
+      4.154871,
+      4.542137
+     ],
+     "rewrite_ms": 311.163866,
+     "rewrite_ms_spread": [
+      305.52478,
+      326.661722
+     ],
+     "define_ms": 16.514161,
+     "define_ms_spread": [
+      16.380954,
+      17.523203
+     ],
+     "run_ms": 161.28582399999993,
+     "run_ms_spread": [
+      160.9423440000001,
+      166.54157599999985
+     ],
+     "parent_loads": 278,
+     "parent_loads_spread": [
+      278,
+      278
+     ],
+     "mod_defines": 208,
+     "mod_defines_spread": [
+      208,
+      208
+     ],
+     "classes_loaded": 3989,
+     "classes_loaded_spread": [
+      3989,
+      3989
+     ],
+     "cache_hits": 0,
+     "cache_hits_spread": [
+      0,
+      0
+     ],
+     "classes_transformed": 135,
+     "classes_transformed_spread": [
+      135,
+      135
+     ],
+     "rss_after_vm_mib": 61.53515625,
+     "rss_after_vm_mib_spread": [
+      61.42578125,
+      62.1640625
+     ],
+     "rss_after_entry_mib": 125.54296875,
+     "rss_after_entry_mib_spread": [
+      125.1484375,
+      125.73046875
+     ],
+     "peak_rss_mib": 127.53515625,
+     "peak_rss_mib_spread": [
+      127.26171875,
+      127.8125
+     ],
+     "rss_before_vm_mib": 28.62890625,
+     "rss_before_vm_mib_spread": [
+      28.515625,
+      29.29296875
+     ],
+     "heap_after_gc_mib": 9.679069519042969,
+     "heap_after_gc_mib_spread": [
+      9.678504943847656,
+      9.694358825683594
+     ],
+     "heap_committed_mib": 24.625,
+     "heap_committed_mib_spread": [
+      24.4375,
+      24.625
+     ],
+     "malloc_mib": 19.257034301757812,
+     "malloc_mib_spread": [
+      19.222869873046875,
+      19.502593994140625
+     ],
+     "rss_after_gc_mib": 115.125,
+     "rss_after_gc_mib_spread": [
+      114.73046875,
+      115.24609375
+     ],
+     "metaspace_mib": 13.112815856933594,
+     "metaspace_mib_spread": [
+      13.112815856933594,
+      13.114547729492188
+     ],
+     "class_space_mib": 2.960113525390625,
+     "class_space_mib_spread": [
+      2.954254150390625,
+      2.960113525390625
+     ],
+     "code_cache_mib": 5.34814453125,
+     "code_cache_mib_spread": [
+      5.3472900390625,
+      5.354736328125
+     ],
+     "wall_s": 1.072084249004547,
+     "wall_s_spread": [
+      1.0613088519967278,
+      1.0916879779979354
+     ],
+     "archive_ok": true,
+     "archive_ok_spread": [
+      true,
+      true
+     ],
+     "gc_count": 21,
+     "gc_count_spread": [
+      21,
+      21
+     ],
+     "gc_full_count": 0,
+     "gc_full_count_spread": [
+      0,
+      0
+     ],
+     "gc_total_ms": 50.113,
+     "gc_total_ms_spread": [
+      49.927,
+      55.272
+     ],
+     "gc_max_ms": 4.847,
+     "gc_max_ms_spread": [
+      4.334,
+      4.921
+     ],
+     "trim_ms": 14.692,
+     "trim_ms_spread": [
+      14.094,
+      14.96
+     ],
+     "committed_after_trim_mib": 20,
+     "committed_after_trim_mib_spread": [
+      20,
+      20
+     ]
+    },
+    "runs": [
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 12,
+      "failed": 4,
+      "counted": 22,
+      "refusals": 1,
+      "registrations": 1,
+      "mixin_woven": 0,
+      "total_ms": 1020.447252,
+      "resolve_ms": 120.70330799999999,
+      "jvm_create_ms": 16.274361000000003,
+      "open_ms": 314.021464,
+      "entry_ms": 550.3428980000001,
+      "loader_ms": 45.494416,
+      "mixin_select_ms": 187.394454,
+      "shim_parent_ms": 39.50445,
+      "missing_ms": 0.043576,
+      "lookup_ms": 18.01963,
+      "weave_ms": 4.154871,
+      "rewrite_ms": 311.163866,
+      "define_ms": 16.514161,
+      "run_ms": 160.9423440000001,
+      "parent_loads": 278,
+      "mod_defines": 208,
+      "classes_loaded": 3989,
+      "cache_hits": 0,
+      "classes_transformed": 135,
+      "rss_after_vm_mib": 62.1640625,
+      "rss_after_entry_mib": 125.1484375,
+      "peak_rss_mib": 127.26171875,
+      "rss_before_vm_mib": 29.29296875,
+      "heap_after_gc_mib": 9.694358825683594,
+      "heap_committed_mib": 24.625,
+      "malloc_mib": 19.222869873046875,
+      "rss_after_gc_mib": 114.73046875,
+      "metaspace_mib": 13.114547729492188,
+      "class_space_mib": 2.954254150390625,
+      "code_cache_mib": 5.3472900390625,
+      "wall_s": 1.072084249004547,
+      "archive_ok": true,
+      "gc_count": 21,
+      "gc_full_count": 0,
+      "gc_total_ms": 50.113,
+      "gc_max_ms": 4.334,
+      "trim_ms": 14.094,
+      "committed_after_trim_mib": 20
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 12,
+      "failed": 4,
+      "counted": 22,
+      "refusals": 1,
+      "registrations": 1,
+      "mixin_woven": 0,
+      "total_ms": 1016.678535,
+      "resolve_ms": 112.40401999999999,
+      "jvm_create_ms": 17.537437,
+      "open_ms": 321.411799,
+      "entry_ms": 544.679636,
+      "loader_ms": 46.204181,
+      "mixin_select_ms": 193.28668,
+      "shim_parent_ms": 40.98451,
+      "missing_ms": 0.047492,
+      "lookup_ms": 16.204059,
+      "weave_ms": 4.252017,
+      "rewrite_ms": 305.52478,
+      "define_ms": 16.380954,
+      "run_ms": 161.28582399999993,
+      "parent_loads": 278,
+      "mod_defines": 208,
+      "classes_loaded": 3989,
+      "cache_hits": 0,
+      "classes_transformed": 135,
+      "rss_after_vm_mib": 61.53515625,
+      "rss_after_entry_mib": 125.54296875,
+      "peak_rss_mib": 127.53515625,
+      "rss_before_vm_mib": 28.62890625,
+      "heap_after_gc_mib": 9.679069519042969,
+      "heap_committed_mib": 24.4375,
+      "malloc_mib": 19.257034301757812,
+      "rss_after_gc_mib": 115.125,
+      "metaspace_mib": 13.112815856933594,
+      "class_space_mib": 2.960113525390625,
+      "code_cache_mib": 5.354736328125,
+      "wall_s": 1.0613088519967278,
+      "archive_ok": true,
+      "gc_count": 21,
+      "gc_full_count": 0,
+      "gc_total_ms": 49.927,
+      "gc_max_ms": 4.847,
+      "trim_ms": 14.692,
+      "committed_after_trim_mib": 20
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 12,
+      "failed": 4,
+      "counted": 22,
+      "refusals": 1,
+      "registrations": 1,
+      "mixin_woven": 0,
+      "total_ms": 1045.419189,
+      "resolve_ms": 110.367643,
+      "jvm_create_ms": 16.191786999999998,
+      "open_ms": 322.606332,
+      "entry_ms": 577.1625689999998,
+      "loader_ms": 47.820808,
+      "mixin_select_ms": 193.223996,
+      "shim_parent_ms": 39.731919,
+      "missing_ms": 0.048594,
+      "lookup_ms": 22.113418,
+      "weave_ms": 4.542137,
+      "rewrite_ms": 326.661722,
+      "define_ms": 17.523203,
+      "run_ms": 166.54157599999985,
+      "parent_loads": 278,
+      "mod_defines": 208,
+      "classes_loaded": 3989,
+      "cache_hits": 0,
+      "classes_transformed": 135,
+      "rss_after_vm_mib": 61.42578125,
+      "rss_after_entry_mib": 125.73046875,
+      "peak_rss_mib": 127.8125,
+      "rss_before_vm_mib": 28.515625,
+      "heap_after_gc_mib": 9.678504943847656,
+      "heap_committed_mib": 24.625,
+      "malloc_mib": 19.502593994140625,
+      "rss_after_gc_mib": 115.24609375,
+      "metaspace_mib": 13.112815856933594,
+      "class_space_mib": 2.960113525390625,
+      "code_cache_mib": 5.34814453125,
+      "wall_s": 1.0916879779979354,
+      "archive_ok": true,
+      "gc_count": 21,
+      "gc_full_count": 0,
+      "gc_total_ms": 55.272,
+      "gc_max_ms": 4.921,
+      "trim_ms": 14.96,
+      "committed_after_trim_mib": 20
+     }
+    ]
+   },
+   "none/warm": {
+    "median": {
+     "status": [
+      "\"ok\""
+     ],
+     "verdict": [
+      "\"ran-partial\""
+     ],
+     "entrypoints": 12,
+     "entrypoints_spread": [
+      12,
+      12
+     ],
+     "failed": 4,
+     "failed_spread": [
+      4,
+      4
+     ],
+     "counted": 22,
+     "counted_spread": [
+      22,
+      22
+     ],
+     "refusals": 1,
+     "refusals_spread": [
+      1,
+      1
+     ],
+     "registrations": 1,
+     "registrations_spread": [
+      1,
+      1
+     ],
+     "mixin_woven": 0,
+     "mixin_woven_spread": [
+      0,
+      0
+     ],
+     "total_ms": 734.324738,
+     "total_ms_spread": [
+      728.799565,
+      739.951776
+     ],
+     "resolve_ms": 110.413862,
+     "resolve_ms_spread": [
+      106.344994,
+      111.677819
+     ],
+     "jvm_create_ms": 16.408161,
+     "jvm_create_ms_spread": [
+      15.824195,
+      16.460929999999998
+     ],
+     "open_ms": 310.092246,
+     "open_ms_spread": [
+      307.46783700000003,
+      315.229348
+     ],
+     "entry_ms": 276.85977899999995,
+     "entry_ms_spread": [
+      275.897834,
+      283.128038
+     ],
+     "loader_ms": 46.219875,
+     "loader_ms_spread": [
+      44.326292,
+      48.662592
+     ],
+     "mixin_select_ms": 184.09314,
+     "mixin_select_ms_spread": [
+      182.396773,
+      189.757851
+     ],
+     "shim_parent_ms": 40.36637,
+     "shim_parent_ms_spread": [
+      39.996117,
+      43.579077
+     ],
+     "missing_ms": 0.055102,
+     "missing_ms_spread": [
+      0.05318,
+      0.055925
+     ],
+     "lookup_ms": 18.011247,
+     "lookup_ms_spread": [
+      17.884175,
+      21.840588
+     ],
+     "weave_ms": 3.808388,
+     "weave_ms_spread": [
+      3.765637,
+      3.843973
+     ],
+     "rewrite_ms": 50.370479,
+     "rewrite_ms_spread": [
+      48.281579,
+      51.731618
+     ],
+     "define_ms": 14.182814,
+     "define_ms_spread": [
+      14.021508,
+      14.651741
+     ],
+     "run_ms": 149.64351,
+     "run_ms_spread": [
+      148.86472299999994,
+      150.8779
+     ],
+     "parent_loads": 278,
+     "parent_loads_spread": [
+      278,
+      278
+     ],
+     "mod_defines": 208,
+     "mod_defines_spread": [
+      208,
+      208
+     ],
+     "classes_loaded": 3897,
+     "classes_loaded_spread": [
+      3897,
+      3897
+     ],
+     "cache_hits": 201,
+     "cache_hits_spread": [
+      201,
+      201
+     ],
+     "classes_transformed": 3,
+     "classes_transformed_spread": [
+      3,
+      3
+     ],
+     "rss_after_vm_mib": 61.67578125,
+     "rss_after_vm_mib_spread": [
+      61.22265625,
+      62.05078125
+     ],
+     "rss_after_entry_mib": 115.59765625,
+     "rss_after_entry_mib_spread": [
+      115.3125,
+      115.640625
+     ],
+     "peak_rss_mib": 117.75,
+     "peak_rss_mib_spread": [
+      117.3125,
+      117.87109375
+     ],
+     "rss_before_vm_mib": 28.76953125,
+     "rss_before_vm_mib_spread": [
+      28.40234375,
+      29.07421875
+     ],
+     "heap_after_gc_mib": 9.303878784179688,
+     "heap_after_gc_mib_spread": [
+      9.299285888671875,
+      9.328170776367188
+     ],
+     "heap_committed_mib": 17.3125,
+     "heap_committed_mib_spread": [
+      17.3125,
+      17.3125
+     ],
+     "malloc_mib": 18.607192993164062,
+     "malloc_mib_spread": [
+      18.569488525390625,
+      19.1580810546875
+     ],
+     "rss_after_gc_mib": 108.25,
+     "rss_after_gc_mib_spread": [
+      108.1875,
+      108.54296875
+     ],
+     "metaspace_mib": 12.814468383789062,
+     "metaspace_mib_spread": [
+      12.814468383789062,
+      12.814468383789062
+     ],
+     "class_space_mib": 2.8585357666015625,
+     "class_space_mib_spread": [
+      2.8585357666015625,
+      2.8585357666015625
+     ],
+     "code_cache_mib": 4.4473876953125,
+     "code_cache_mib_spread": [
+      4.4473876953125,
+      4.447998046875
+     ],
+     "wall_s": 0.7782654410038958,
+     "wall_s_spread": [
+      0.7680882539934828,
+      0.7802603370000725
+     ],
+     "archive_ok": true,
+     "archive_ok_spread": [
+      true,
+      true
+     ],
+     "gc_count": 10,
+     "gc_count_spread": [
+      10,
+      10
+     ],
+     "gc_full_count": 0,
+     "gc_full_count_spread": [
+      0,
+      0
+     ],
+     "gc_total_ms": 21.736,
+     "gc_total_ms_spread": [
+      20.687,
+      23.444
+     ],
+     "gc_max_ms": 3.74,
+     "gc_max_ms_spread": [
+      3.58,
+      4.304
+     ],
+     "trim_ms": 11.587,
+     "trim_ms_spread": [
+      10.572,
+      11.85
+     ],
+     "committed_after_trim_mib": 17,
+     "committed_after_trim_mib_spread": [
+      17,
+      17
+     ]
+    },
+    "runs": [
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 12,
+      "failed": 4,
+      "counted": 22,
+      "refusals": 1,
+      "registrations": 1,
+      "mixin_woven": 0,
+      "total_ms": 728.799565,
+      "resolve_ms": 110.413862,
+      "jvm_create_ms": 15.824195,
+      "open_ms": 307.46783700000003,
+      "entry_ms": 275.897834,
+      "loader_ms": 44.326292,
+      "mixin_select_ms": 184.09314,
+      "shim_parent_ms": 39.996117,
+      "missing_ms": 0.055102,
+      "lookup_ms": 17.884175,
+      "weave_ms": 3.765637,
+      "rewrite_ms": 50.370479,
+      "define_ms": 14.182814,
+      "run_ms": 149.64351,
+      "parent_loads": 278,
+      "mod_defines": 208,
+      "classes_loaded": 3897,
+      "cache_hits": 201,
+      "classes_transformed": 3,
+      "rss_after_vm_mib": 62.05078125,
+      "rss_after_entry_mib": 115.640625,
+      "peak_rss_mib": 117.87109375,
+      "rss_before_vm_mib": 29.07421875,
+      "heap_after_gc_mib": 9.328170776367188,
+      "heap_committed_mib": 17.3125,
+      "malloc_mib": 18.607192993164062,
+      "rss_after_gc_mib": 108.1875,
+      "metaspace_mib": 12.814468383789062,
+      "class_space_mib": 2.8585357666015625,
+      "code_cache_mib": 4.447998046875,
+      "wall_s": 0.7680882539934828,
+      "archive_ok": true,
+      "gc_count": 10,
+      "gc_full_count": 0,
+      "gc_total_ms": 20.687,
+      "gc_max_ms": 3.74,
+      "trim_ms": 11.85,
+      "committed_after_trim_mib": 17
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 12,
+      "failed": 4,
+      "counted": 22,
+      "refusals": 1,
+      "registrations": 1,
+      "mixin_woven": 0,
+      "total_ms": 739.951776,
+      "resolve_ms": 106.344994,
+      "jvm_create_ms": 16.408161,
+      "open_ms": 315.229348,
+      "entry_ms": 283.128038,
+      "loader_ms": 46.219875,
+      "mixin_select_ms": 189.757851,
+      "shim_parent_ms": 43.579077,
+      "missing_ms": 0.05318,
+      "lookup_ms": 21.840588,
+      "weave_ms": 3.843973,
+      "rewrite_ms": 48.281579,
+      "define_ms": 14.651741,
+      "run_ms": 150.8779,
+      "parent_loads": 278,
+      "mod_defines": 208,
+      "classes_loaded": 3897,
+      "cache_hits": 201,
+      "classes_transformed": 3,
+      "rss_after_vm_mib": 61.67578125,
+      "rss_after_entry_mib": 115.3125,
+      "peak_rss_mib": 117.3125,
+      "rss_before_vm_mib": 28.76953125,
+      "heap_after_gc_mib": 9.303878784179688,
+      "heap_committed_mib": 17.3125,
+      "malloc_mib": 18.569488525390625,
+      "rss_after_gc_mib": 108.25,
+      "metaspace_mib": 12.814468383789062,
+      "class_space_mib": 2.8585357666015625,
+      "code_cache_mib": 4.4473876953125,
+      "wall_s": 0.7802603370000725,
+      "archive_ok": true,
+      "gc_count": 10,
+      "gc_full_count": 0,
+      "gc_total_ms": 23.444,
+      "gc_max_ms": 4.304,
+      "trim_ms": 10.572,
+      "committed_after_trim_mib": 17
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 12,
+      "failed": 4,
+      "counted": 22,
+      "refusals": 1,
+      "registrations": 1,
+      "mixin_woven": 0,
+      "total_ms": 734.324738,
+      "resolve_ms": 111.677819,
+      "jvm_create_ms": 16.460929999999998,
+      "open_ms": 310.092246,
+      "entry_ms": 276.85977899999995,
+      "loader_ms": 48.662592,
+      "mixin_select_ms": 182.396773,
+      "shim_parent_ms": 40.36637,
+      "missing_ms": 0.055925,
+      "lookup_ms": 18.011247,
+      "weave_ms": 3.808388,
+      "rewrite_ms": 51.731618,
+      "define_ms": 14.021508,
+      "run_ms": 148.86472299999994,
+      "parent_loads": 278,
+      "mod_defines": 208,
+      "classes_loaded": 3897,
+      "cache_hits": 201,
+      "classes_transformed": 3,
+      "rss_after_vm_mib": 61.22265625,
+      "rss_after_entry_mib": 115.59765625,
+      "peak_rss_mib": 117.75,
+      "rss_before_vm_mib": 28.40234375,
+      "heap_after_gc_mib": 9.299285888671875,
+      "heap_committed_mib": 17.3125,
+      "malloc_mib": 19.1580810546875,
+      "rss_after_gc_mib": 108.54296875,
+      "metaspace_mib": 12.814468383789062,
+      "class_space_mib": 2.8585357666015625,
+      "code_cache_mib": 4.4473876953125,
+      "wall_s": 0.7782654410038958,
+      "archive_ok": true,
+      "gc_count": 10,
+      "gc_full_count": 0,
+      "gc_total_ms": 21.736,
+      "gc_max_ms": 3.58,
+      "trim_ms": 11.587,
+      "committed_after_trim_mib": 17
+     }
+    ]
+   }
+  },
+  "32": {
+   "none/cold": {
+    "median": {
+     "status": [
+      "\"ok\""
+     ],
+     "verdict": [
+      "\"ran-partial\""
+     ],
+     "entrypoints": 41,
+     "entrypoints_spread": [
+      41,
+      41
+     ],
+     "failed": 15,
+     "failed_spread": [
+      15,
+      15
+     ],
+     "counted": 63,
+     "counted_spread": [
+      63,
+      63
+     ],
+     "refusals": 4,
+     "refusals_spread": [
+      4,
+      4
+     ],
+     "registrations": 19,
+     "registrations_spread": [
+      19,
+      19
+     ],
+     "mixin_woven": 0,
+     "mixin_woven_spread": [
+      0,
+      0
+     ],
+     "total_ms": 2119.654668,
+     "total_ms_spread": [
+      2079.3510140000003,
+      2135.051371
+     ],
+     "resolve_ms": 428.157113,
+     "resolve_ms_spread": [
+      411.086548,
+      471.98035999999996
+     ],
+     "jvm_create_ms": 16.533029000000003,
+     "jvm_create_ms_spread": [
+      16.434832,
+      17.077596
+     ],
+     "open_ms": 413.79729599999996,
+     "open_ms_spread": [
+      395.12635800000004,
+      414.23729799999995
+     ],
+     "entry_ms": 1232.361285,
+     "entry_ms_spread": [
+      1217.3021690000003,
+      1241.383619
+     ],
+     "loader_ms": 65.017263,
+     "loader_ms_spread": [
+      64.012214,
+      66.325167
+     ],
+     "mixin_select_ms": 253.101294,
+     "mixin_select_ms_spread": [
+      238.534133,
+      253.64591000000001
+     ],
+     "shim_parent_ms": 64.706483,
+     "shim_parent_ms_spread": [
+      62.638921,
+      64.912513
+     ],
+     "missing_ms": 0.082683,
+     "missing_ms_spread": [
+      0.076745,
+      0.083245
+     ],
+     "lookup_ms": 57.019694,
+     "lookup_ms_spread": [
+      56.975235,
+      60.643709
+     ],
+     "weave_ms": 10.515372,
+     "weave_ms_spread": [
+      10.484443,
+      10.51702
+     ],
+     "rewrite_ms": 616.952908,
+     "rewrite_ms_spread": [
+      613.081854,
+      624.762791
+     ],
+     "define_ms": 65.272166,
+     "define_ms_spread": [
+      65.028959,
+      66.03099
+     ],
+     "run_ms": 416.7091529999999,
+     "run_ms_spread": [
+      402.7878300000003,
+      421.7643589999999
+     ],
+     "parent_loads": 460,
+     "parent_loads_spread": [
+      460,
+      460
+     ],
+     "mod_defines": 863,
+     "mod_defines_spread": [
+      863,
+      863
+     ],
+     "classes_loaded": 5669,
+     "classes_loaded_spread": [
+      5669,
+      5670
+     ],
+     "cache_hits": 0,
+     "cache_hits_spread": [
+      0,
+      0
+     ],
+     "classes_transformed": 550,
+     "classes_transformed_spread": [
+      550,
+      550
+     ],
+     "rss_after_vm_mib": 66.15234375,
+     "rss_after_vm_mib_spread": [
+      66.00390625,
+      68.453125
+     ],
+     "rss_after_entry_mib": 159.6875,
+     "rss_after_entry_mib_spread": [
+      158.19921875,
+      160.42578125
+     ],
+     "peak_rss_mib": 160.91796875,
+     "peak_rss_mib_spread": [
+      159.6171875,
+      161.80078125
+     ],
+     "rss_before_vm_mib": 33.36328125,
+     "rss_before_vm_mib_spread": [
+      33.1015625,
+      35.546875
+     ],
+     "heap_after_gc_mib": 12.699577331542969,
+     "heap_after_gc_mib_spread": [
+      12.638824462890625,
+      12.703140258789062
+     ],
+     "heap_committed_mib": 37.5625,
+     "heap_committed_mib_spread": [
+      37.5625,
+      39.25
+     ],
+     "malloc_mib": 26.564300537109375,
+     "malloc_mib_spread": [
+      26.517440795898438,
+      26.671707153320312
+     ],
+     "rss_after_gc_mib": 138.00390625,
+     "rss_after_gc_mib_spread": [
+      137.86328125,
+      140.34765625
+     ],
+     "metaspace_mib": 20.01038360595703,
+     "metaspace_mib_spread": [
+      20.005401611328125,
+      20.011474609375
+     ],
+     "class_space_mib": 4.616981506347656,
+     "class_space_mib_spread": [
+      4.616981506347656,
+      4.617485046386719
+     ],
+     "code_cache_mib": 6.1251220703125,
+     "code_cache_mib_spread": [
+      6.1212158203125,
+      6.1346435546875
+     ],
+     "wall_s": 2.191683817000012,
+     "wall_s_spread": [
+      2.151403118004964,
+      2.2124044130032416
+     ],
+     "archive_ok": true,
+     "archive_ok_spread": [
+      true,
+      true
+     ],
+     "gc_count": 50,
+     "gc_count_spread": [
+      50,
+      51
+     ],
+     "gc_full_count": 0,
+     "gc_full_count_spread": [
+      0,
+      0
+     ],
+     "gc_total_ms": 104.908,
+     "gc_total_ms_spread": [
+      99.415,
+      105.509
+     ],
+     "gc_max_ms": 5.863,
+     "gc_max_ms_spread": [
+      4.491,
+      6.886
+     ],
+     "trim_ms": 25.249,
+     "trim_ms_spread": [
+      23.637,
+      27.78
+     ],
+     "committed_after_trim_mib": 25,
+     "committed_after_trim_mib_spread": [
+      25,
+      25
+     ]
+    },
+    "runs": [
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 41,
+      "failed": 15,
+      "counted": 63,
+      "refusals": 4,
+      "registrations": 19,
+      "mixin_woven": 0,
+      "total_ms": 2135.051371,
+      "resolve_ms": 471.98035999999996,
+      "jvm_create_ms": 16.533029000000003,
+      "open_ms": 395.12635800000004,
+      "entry_ms": 1232.361285,
+      "loader_ms": 64.012214,
+      "mixin_select_ms": 238.534133,
+      "shim_parent_ms": 64.706483,
+      "missing_ms": 0.076745,
+      "lookup_ms": 56.975235,
+      "weave_ms": 10.484443,
+      "rewrite_ms": 613.081854,
+      "define_ms": 65.272166,
+      "run_ms": 421.7643589999999,
+      "parent_loads": 460,
+      "mod_defines": 863,
+      "classes_loaded": 5670,
+      "cache_hits": 0,
+      "classes_transformed": 550,
+      "rss_after_vm_mib": 68.453125,
+      "rss_after_entry_mib": 160.42578125,
+      "peak_rss_mib": 161.80078125,
+      "rss_before_vm_mib": 35.546875,
+      "heap_after_gc_mib": 12.703140258789062,
+      "heap_committed_mib": 37.5625,
+      "malloc_mib": 26.671707153320312,
+      "rss_after_gc_mib": 140.34765625,
+      "metaspace_mib": 20.01038360595703,
+      "class_space_mib": 4.617485046386719,
+      "code_cache_mib": 6.1251220703125,
+      "wall_s": 2.2124044130032416,
+      "archive_ok": true,
+      "gc_count": 50,
+      "gc_full_count": 0,
+      "gc_total_ms": 105.509,
+      "gc_max_ms": 5.863,
+      "trim_ms": 27.78,
+      "committed_after_trim_mib": 25
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 41,
+      "failed": 15,
+      "counted": 63,
+      "refusals": 4,
+      "registrations": 19,
+      "mixin_woven": 0,
+      "total_ms": 2079.3510140000003,
+      "resolve_ms": 411.086548,
+      "jvm_create_ms": 17.077596,
+      "open_ms": 413.79729599999996,
+      "entry_ms": 1217.3021690000003,
+      "loader_ms": 65.017263,
+      "mixin_select_ms": 253.101294,
+      "shim_parent_ms": 64.912513,
+      "missing_ms": 0.083245,
+      "lookup_ms": 57.019694,
+      "weave_ms": 10.51702,
+      "rewrite_ms": 616.952908,
+      "define_ms": 65.028959,
+      "run_ms": 402.7878300000003,
+      "parent_loads": 460,
+      "mod_defines": 863,
+      "classes_loaded": 5669,
+      "cache_hits": 0,
+      "classes_transformed": 550,
+      "rss_after_vm_mib": 66.00390625,
+      "rss_after_entry_mib": 159.6875,
+      "peak_rss_mib": 160.91796875,
+      "rss_before_vm_mib": 33.1015625,
+      "heap_after_gc_mib": 12.699577331542969,
+      "heap_committed_mib": 39.25,
+      "malloc_mib": 26.517440795898438,
+      "rss_after_gc_mib": 137.86328125,
+      "metaspace_mib": 20.011474609375,
+      "class_space_mib": 4.616981506347656,
+      "code_cache_mib": 6.1346435546875,
+      "wall_s": 2.151403118004964,
+      "archive_ok": true,
+      "gc_count": 51,
+      "gc_full_count": 0,
+      "gc_total_ms": 104.908,
+      "gc_max_ms": 6.886,
+      "trim_ms": 23.637,
+      "committed_after_trim_mib": 25
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 41,
+      "failed": 15,
+      "counted": 63,
+      "refusals": 4,
+      "registrations": 19,
+      "mixin_woven": 0,
+      "total_ms": 2119.654668,
+      "resolve_ms": 428.157113,
+      "jvm_create_ms": 16.434832,
+      "open_ms": 414.23729799999995,
+      "entry_ms": 1241.383619,
+      "loader_ms": 66.325167,
+      "mixin_select_ms": 253.64591000000001,
+      "shim_parent_ms": 62.638921,
+      "missing_ms": 0.082683,
+      "lookup_ms": 60.643709,
+      "weave_ms": 10.515372,
+      "rewrite_ms": 624.762791,
+      "define_ms": 66.03099,
+      "run_ms": 416.7091529999999,
+      "parent_loads": 460,
+      "mod_defines": 863,
+      "classes_loaded": 5669,
+      "cache_hits": 0,
+      "classes_transformed": 550,
+      "rss_after_vm_mib": 66.15234375,
+      "rss_after_entry_mib": 158.19921875,
+      "peak_rss_mib": 159.6171875,
+      "rss_before_vm_mib": 33.36328125,
+      "heap_after_gc_mib": 12.638824462890625,
+      "heap_committed_mib": 37.5625,
+      "malloc_mib": 26.564300537109375,
+      "rss_after_gc_mib": 138.00390625,
+      "metaspace_mib": 20.005401611328125,
+      "class_space_mib": 4.616981506347656,
+      "code_cache_mib": 6.1212158203125,
+      "wall_s": 2.191683817000012,
+      "archive_ok": true,
+      "gc_count": 50,
+      "gc_full_count": 0,
+      "gc_total_ms": 99.415,
+      "gc_max_ms": 4.491,
+      "trim_ms": 25.249,
+      "committed_after_trim_mib": 25
+     }
+    ]
+   },
+   "none/warm": {
+    "median": {
+     "status": [
+      "\"ok\""
+     ],
+     "verdict": [
+      "\"ran-partial\""
+     ],
+     "entrypoints": 41,
+     "entrypoints_spread": [
+      41,
+      41
+     ],
+     "failed": 15,
+     "failed_spread": [
+      15,
+      15
+     ],
+     "counted": 63,
+     "counted_spread": [
+      63,
+      63
+     ],
+     "refusals": 4,
+     "refusals_spread": [
+      4,
+      4
+     ],
+     "registrations": 19,
+     "registrations_spread": [
+      19,
+      19
+     ],
+     "mixin_woven": 0,
+     "mixin_woven_spread": [
+      0,
+      0
+     ],
+     "total_ms": 1458.2404310000002,
+     "total_ms_spread": [
+      1430.418916,
+      1472.5127659999998
+     ],
+     "resolve_ms": 421.897386,
+     "resolve_ms_spread": [
+      414.73556499999995,
+      423.160293
+     ],
+     "jvm_create_ms": 15.572977999999999,
+     "jvm_create_ms_spread": [
+      15.551216,
+      16.591538
+     ],
+     "open_ms": 398.666472,
+     "open_ms_spread": [
+      369.12850099999997,
+      413.17136700000003
+     ],
+     "entry_ms": 601.302197,
+     "entry_ms_spread": [
+      588.0801189999999,
+      624.728284
+     ],
+     "loader_ms": 63.224892,
+     "loader_ms_spread": [
+      59.983416,
+      73.412906
+     ],
+     "mixin_select_ms": 244.110926,
+     "mixin_select_ms_spread": [
+      223.06436300000001,
+      244.72052300000001
+     ],
+     "shim_parent_ms": 58.273733,
+     "shim_parent_ms_spread": [
+      56.955873,
+      61.163628
+     ],
+     "missing_ms": 0.084327,
+     "missing_ms_spread": [
+      0.076085,
+      0.088923
+     ],
+     "lookup_ms": 58.410723000000004,
+     "lookup_ms_spread": [
+      57.654628,
+      61.21399
+     ],
+     "weave_ms": 8.852515,
+     "weave_ms_spread": [
+      8.849237,
+      9.399417
+     ],
+     "rewrite_ms": 72.153128,
+     "rewrite_ms_spread": [
+      70.332798,
+      74.562816
+     ],
+     "define_ms": 55.69882,
+     "define_ms_spread": [
+      54.129573,
+      57.103168
+     ],
+     "run_ms": 349.660801,
+     "run_ms_spread": [
+      338.25007499999987,
+      361.196342
+     ],
+     "parent_loads": 460,
+     "parent_loads_spread": [
+      460,
+      460
+     ],
+     "mod_defines": 863,
+     "mod_defines_spread": [
+      863,
+      863
+     ],
+     "classes_loaded": 5578,
+     "classes_loaded_spread": [
+      5578,
+      5578
+     ],
+     "cache_hits": 845,
+     "cache_hits_spread": [
+      845,
+      845
+     ],
+     "classes_transformed": 8,
+     "classes_transformed_spread": [
+      8,
+      8
+     ],
+     "rss_after_vm_mib": 69.49609375,
+     "rss_after_vm_mib_spread": [
+      66.98828125,
+      69.54296875
+     ],
+     "rss_after_entry_mib": 143.61328125,
+     "rss_after_entry_mib_spread": [
+      141.3671875,
+      143.73828125
+     ],
+     "peak_rss_mib": 145.0078125,
+     "peak_rss_mib_spread": [
+      142.640625,
+      145.0390625
+     ],
+     "rss_before_vm_mib": 36.63671875,
+     "rss_before_vm_mib_spread": [
+      34.1328125,
+      36.6875
+     ],
+     "heap_after_gc_mib": 11.792266845703125,
+     "heap_after_gc_mib_spread": [
+      11.790817260742188,
+      11.792266845703125
+     ],
+     "heap_committed_mib": 23.5,
+     "heap_committed_mib_spread": [
+      23.5,
+      23.5
+     ],
+     "malloc_mib": 26.181564331054688,
+     "malloc_mib_spread": [
+      26.094467163085938,
+      26.226486206054688
+     ],
+     "rss_after_gc_mib": 135.859375,
+     "rss_after_gc_mib_spread": [
+      133.6796875,
+      135.9765625
+     ],
+     "metaspace_mib": 19.70281982421875,
+     "metaspace_mib_spread": [
+      19.70281982421875,
+      19.70281982421875
+     ],
+     "class_space_mib": 4.520317077636719,
+     "class_space_mib_spread": [
+      4.520317077636719,
+      4.520317077636719
+     ],
+     "code_cache_mib": 5.2652587890625,
+     "code_cache_mib_spread": [
+      5.2474365234375,
+      5.265869140625
+     ],
+     "wall_s": 1.5182182289936463,
+     "wall_s_spread": [
+      1.4958808469964424,
+      1.538193455999135
+     ],
+     "archive_ok": true,
+     "archive_ok_spread": [
+      true,
+      true
+     ],
+     "gc_count": 21,
+     "gc_count_spread": [
+      21,
+      21
+     ],
+     "gc_full_count": 0,
+     "gc_full_count_spread": [
+      0,
+      0
+     ],
+     "gc_total_ms": 39.71,
+     "gc_total_ms_spread": [
+      38.764,
+      41.578
+     ],
+     "gc_max_ms": 4.103,
+     "gc_max_ms_spread": [
+      4.017,
+      4.206
+     ],
+     "trim_ms": 19.108,
+     "trim_ms_spread": [
+      18.783,
+      20.318
+     ],
+     "committed_after_trim_mib": 23,
+     "committed_after_trim_mib_spread": [
+      23,
+      23
+     ]
+    },
+    "runs": [
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 41,
+      "failed": 15,
+      "counted": 63,
+      "refusals": 4,
+      "registrations": 19,
+      "mixin_woven": 0,
+      "total_ms": 1458.2404310000002,
+      "resolve_ms": 421.897386,
+      "jvm_create_ms": 15.572977999999999,
+      "open_ms": 413.17136700000003,
+      "entry_ms": 588.0801189999999,
+      "loader_ms": 73.412906,
+      "mixin_select_ms": 244.110926,
+      "shim_parent_ms": 56.955873,
+      "missing_ms": 0.084327,
+      "lookup_ms": 57.654628,
+      "weave_ms": 8.852515,
+      "rewrite_ms": 72.153128,
+      "define_ms": 54.129573,
+      "run_ms": 338.25007499999987,
+      "parent_loads": 460,
+      "mod_defines": 863,
+      "classes_loaded": 5578,
+      "cache_hits": 845,
+      "classes_transformed": 8,
+      "rss_after_vm_mib": 66.98828125,
+      "rss_after_entry_mib": 141.3671875,
+      "peak_rss_mib": 142.640625,
+      "rss_before_vm_mib": 34.1328125,
+      "heap_after_gc_mib": 11.792266845703125,
+      "heap_committed_mib": 23.5,
+      "malloc_mib": 26.226486206054688,
+      "rss_after_gc_mib": 133.6796875,
+      "metaspace_mib": 19.70281982421875,
+      "class_space_mib": 4.520317077636719,
+      "code_cache_mib": 5.265869140625,
+      "wall_s": 1.5182182289936463,
+      "archive_ok": true,
+      "gc_count": 21,
+      "gc_full_count": 0,
+      "gc_total_ms": 38.764,
+      "gc_max_ms": 4.103,
+      "trim_ms": 18.783,
+      "committed_after_trim_mib": 23
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 41,
+      "failed": 15,
+      "counted": 63,
+      "refusals": 4,
+      "registrations": 19,
+      "mixin_woven": 0,
+      "total_ms": 1430.418916,
+      "resolve_ms": 423.160293,
+      "jvm_create_ms": 16.591538,
+      "open_ms": 369.12850099999997,
+      "entry_ms": 601.302197,
+      "loader_ms": 59.983416,
+      "mixin_select_ms": 223.06436300000001,
+      "shim_parent_ms": 58.273733,
+      "missing_ms": 0.076085,
+      "lookup_ms": 58.410723000000004,
+      "weave_ms": 8.849237,
+      "rewrite_ms": 70.332798,
+      "define_ms": 55.69882,
+      "run_ms": 349.660801,
+      "parent_loads": 460,
+      "mod_defines": 863,
+      "classes_loaded": 5578,
+      "cache_hits": 845,
+      "classes_transformed": 8,
+      "rss_after_vm_mib": 69.54296875,
+      "rss_after_entry_mib": 143.73828125,
+      "peak_rss_mib": 145.0390625,
+      "rss_before_vm_mib": 36.63671875,
+      "heap_after_gc_mib": 11.792266845703125,
+      "heap_committed_mib": 23.5,
+      "malloc_mib": 26.094467163085938,
+      "rss_after_gc_mib": 135.9765625,
+      "metaspace_mib": 19.70281982421875,
+      "class_space_mib": 4.520317077636719,
+      "code_cache_mib": 5.2652587890625,
+      "wall_s": 1.4958808469964424,
+      "archive_ok": true,
+      "gc_count": 21,
+      "gc_full_count": 0,
+      "gc_total_ms": 39.71,
+      "gc_max_ms": 4.017,
+      "trim_ms": 19.108,
+      "committed_after_trim_mib": 23
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 41,
+      "failed": 15,
+      "counted": 63,
+      "refusals": 4,
+      "registrations": 19,
+      "mixin_woven": 0,
+      "total_ms": 1472.5127659999998,
+      "resolve_ms": 414.73556499999995,
+      "jvm_create_ms": 15.551216,
+      "open_ms": 398.666472,
+      "entry_ms": 624.728284,
+      "loader_ms": 63.224892,
+      "mixin_select_ms": 244.72052300000001,
+      "shim_parent_ms": 61.163628,
+      "missing_ms": 0.088923,
+      "lookup_ms": 61.21399,
+      "weave_ms": 9.399417,
+      "rewrite_ms": 74.562816,
+      "define_ms": 57.103168,
+      "run_ms": 361.196342,
+      "parent_loads": 460,
+      "mod_defines": 863,
+      "classes_loaded": 5578,
+      "cache_hits": 845,
+      "classes_transformed": 8,
+      "rss_after_vm_mib": 69.49609375,
+      "rss_after_entry_mib": 143.61328125,
+      "peak_rss_mib": 145.0078125,
+      "rss_before_vm_mib": 36.6875,
+      "heap_after_gc_mib": 11.790817260742188,
+      "heap_committed_mib": 23.5,
+      "malloc_mib": 26.181564331054688,
+      "rss_after_gc_mib": 135.859375,
+      "metaspace_mib": 19.70281982421875,
+      "class_space_mib": 4.520317077636719,
+      "code_cache_mib": 5.2474365234375,
+      "wall_s": 1.538193455999135,
+      "archive_ok": true,
+      "gc_count": 21,
+      "gc_full_count": 0,
+      "gc_total_ms": 41.578,
+      "gc_max_ms": 4.206,
+      "trim_ms": 20.318,
+      "committed_after_trim_mib": 23
+     }
+    ]
+   }
+  },
+  "84": {
+   "none/cold": {
+    "median": {
+     "status": [
+      "\"ok\""
+     ],
+     "verdict": [
+      "\"ran-partial\""
+     ],
+     "entrypoints": 103,
+     "entrypoints_spread": [
+      103,
+      103
+     ],
+     "failed": 39,
+     "failed_spread": [
+      39,
+      39
+     ],
+     "counted": 138,
+     "counted_spread": [
+      138,
+      138
+     ],
+     "refusals": 12,
+     "refusals_spread": [
+      12,
+      12
+     ],
+     "registrations": 51,
+     "registrations_spread": [
+      51,
+      51
+     ],
+     "mixin_woven": 0,
+     "mixin_woven_spread": [
+      0,
+      0
+     ],
+     "total_ms": 4100.553937,
+     "total_ms_spread": [
+      4004.7125819999997,
+      4132.489078
+     ],
+     "resolve_ms": 1210.0912230000001,
+     "resolve_ms_spread": [
+      1154.018537,
+      1233.325622
+     ],
+     "jvm_create_ms": 16.436214,
+     "jvm_create_ms_spread": [
+      16.41397,
+      16.802373
+     ],
+     "open_ms": 528.143932,
+     "open_ms_spread": [
+      527.587367,
+      528.622231
+     ],
+     "entry_ms": 2302.387764,
+     "entry_ms_spread": [
+      2285.196708,
+      2357.886919
+     ],
+     "loader_ms": 94.85138,
+     "loader_ms_spread": [
+      94.467433,
+      95.518441
+     ],
+     "mixin_select_ms": 319.309308,
+     "mixin_select_ms_spread": [
+      315.740687,
+      319.80976
+     ],
+     "shim_parent_ms": 59.443967,
+     "shim_parent_ms_spread": [
+      59.373263,
+      64.052276
+     ],
+     "missing_ms": 0.136024,
+     "missing_ms_spread": [
+      0.123257,
+      0.165987
+     ],
+     "lookup_ms": 123.747213,
+     "lookup_ms_spread": [
+      113.363838,
+      124.55587
+     ],
+     "weave_ms": 23.656527,
+     "weave_ms_spread": [
+      23.323555,
+      24.049282
+     ],
+     "rewrite_ms": 1094.188034,
+     "rewrite_ms_spread": [
+      1081.84676,
+      1112.649704
+     ],
+     "define_ms": 145.207356,
+     "define_ms_spread": [
+      141.323326,
+      189.485665
+     ],
+     "run_ms": 870.276048,
+     "run_ms_spread": [
+      802.617982,
+      891.8854570000001
+     ],
+     "parent_loads": 470,
+     "parent_loads_spread": [
+      470,
+      470
+     ],
+     "mod_defines": 1904,
+     "mod_defines_spread": [
+      1904,
+      1904
+     ],
+     "classes_loaded": 7728,
+     "classes_loaded_spread": [
+      7728,
+      7729
+     ],
+     "cache_hits": 0,
+     "cache_hits_spread": [
+      0,
+      0
+     ],
+     "classes_transformed": 1223,
+     "classes_transformed_spread": [
+      1223,
+      1223
+     ],
+     "rss_after_vm_mib": 76.94921875,
+     "rss_after_vm_mib_spread": [
+      75.984375,
+      77.5390625
+     ],
+     "rss_after_entry_mib": 205.5,
+     "rss_after_entry_mib_spread": [
+      204.109375,
+      206.4375
+     ],
+     "peak_rss_mib": 206.87890625,
+     "peak_rss_mib_spread": [
+      205.65234375,
+      207.734375
+     ],
+     "rss_before_vm_mib": 43.984375,
+     "rss_before_vm_mib_spread": [
+      43.14453125,
+      44.6328125
+     ],
+     "heap_after_gc_mib": 17.12305450439453,
+     "heap_after_gc_mib_spread": [
+      17.122955322265625,
+      17.124252319335938
+     ],
+     "heap_committed_mib": 61.703125,
+     "heap_committed_mib_spread": [
+      61.515625,
+      62.30859375
+     ],
+     "malloc_mib": 36.23683166503906,
+     "malloc_mib_spread": [
+      36.043121337890625,
+      36.26325988769531
+     ],
+     "rss_after_gc_mib": 167.58203125,
+     "rss_after_gc_mib_spread": [
+      166.3203125,
+      167.85546875
+     ],
+     "metaspace_mib": 26.62921142578125,
+     "metaspace_mib_spread": [
+      26.62921142578125,
+      26.63329315185547
+     ],
+     "class_space_mib": 6.735984802246094,
+     "class_space_mib_spread": [
+      6.735984802246094,
+      6.736488342285156
+     ],
+     "code_cache_mib": 6.7376708984375,
+     "code_cache_mib_spread": [
+      6.7369384765625,
+      6.73828125
+     ],
+     "wall_s": 4.213353000006464,
+     "wall_s_spread": [
+      4.121611709000717,
+      4.235840248002205
+     ],
+     "archive_ok": true,
+     "archive_ok_spread": [
+      true,
+      true
+     ],
+     "gc_count": 95,
+     "gc_count_spread": [
+      95,
+      95
+     ],
+     "gc_full_count": 1,
+     "gc_full_count_spread": [
+      1,
+      1
+     ],
+     "gc_total_ms": 246.242,
+     "gc_total_ms_spread": [
+      242.964,
+      249.777
+     ],
+     "gc_max_ms": 51.199,
+     "gc_max_ms_spread": [
+      48.394,
+      51.856
+     ],
+     "trim_ms": 39.019,
+     "trim_ms_spread": [
+      36.655,
+      43.553
+     ],
+     "committed_after_trim_mib": 31,
+     "committed_after_trim_mib_spread": [
+      31,
+      31
+     ]
+    },
+    "runs": [
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 103,
+      "failed": 39,
+      "counted": 138,
+      "refusals": 12,
+      "registrations": 51,
+      "mixin_woven": 0,
+      "total_ms": 4004.7125819999997,
+      "resolve_ms": 1154.018537,
+      "jvm_create_ms": 16.436214,
+      "open_ms": 528.143932,
+      "entry_ms": 2285.196708,
+      "loader_ms": 94.467433,
+      "mixin_select_ms": 315.740687,
+      "shim_parent_ms": 64.052276,
+      "missing_ms": 0.123257,
+      "lookup_ms": 123.747213,
+      "weave_ms": 23.323555,
+      "rewrite_ms": 1081.84676,
+      "define_ms": 189.485665,
+      "run_ms": 802.617982,
+      "parent_loads": 470,
+      "mod_defines": 1904,
+      "classes_loaded": 7729,
+      "cache_hits": 0,
+      "classes_transformed": 1223,
+      "rss_after_vm_mib": 75.984375,
+      "rss_after_entry_mib": 204.109375,
+      "peak_rss_mib": 205.65234375,
+      "rss_before_vm_mib": 43.14453125,
+      "heap_after_gc_mib": 17.122955322265625,
+      "heap_committed_mib": 61.515625,
+      "malloc_mib": 36.043121337890625,
+      "rss_after_gc_mib": 166.3203125,
+      "metaspace_mib": 26.63329315185547,
+      "class_space_mib": 6.736488342285156,
+      "code_cache_mib": 6.7376708984375,
+      "wall_s": 4.121611709000717,
+      "archive_ok": true,
+      "gc_count": 95,
+      "gc_full_count": 1,
+      "gc_total_ms": 242.964,
+      "gc_max_ms": 48.394,
+      "trim_ms": 39.019,
+      "committed_after_trim_mib": 31
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 103,
+      "failed": 39,
+      "counted": 138,
+      "refusals": 12,
+      "registrations": 51,
+      "mixin_woven": 0,
+      "total_ms": 4132.489078,
+      "resolve_ms": 1210.0912230000001,
+      "jvm_create_ms": 16.802373,
+      "open_ms": 527.587367,
+      "entry_ms": 2357.886919,
+      "loader_ms": 94.85138,
+      "mixin_select_ms": 319.80976,
+      "shim_parent_ms": 59.373263,
+      "missing_ms": 0.165987,
+      "lookup_ms": 124.55587,
+      "weave_ms": 24.049282,
+      "rewrite_ms": 1112.649704,
+      "define_ms": 145.207356,
+      "run_ms": 891.8854570000001,
+      "parent_loads": 470,
+      "mod_defines": 1904,
+      "classes_loaded": 7728,
+      "cache_hits": 0,
+      "classes_transformed": 1223,
+      "rss_after_vm_mib": 77.5390625,
+      "rss_after_entry_mib": 206.4375,
+      "peak_rss_mib": 207.734375,
+      "rss_before_vm_mib": 44.6328125,
+      "heap_after_gc_mib": 17.124252319335938,
+      "heap_committed_mib": 62.30859375,
+      "malloc_mib": 36.23683166503906,
+      "rss_after_gc_mib": 167.85546875,
+      "metaspace_mib": 26.62921142578125,
+      "class_space_mib": 6.735984802246094,
+      "code_cache_mib": 6.7369384765625,
+      "wall_s": 4.235840248002205,
+      "archive_ok": true,
+      "gc_count": 95,
+      "gc_full_count": 1,
+      "gc_total_ms": 249.777,
+      "gc_max_ms": 51.199,
+      "trim_ms": 36.655,
+      "committed_after_trim_mib": 31
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 103,
+      "failed": 39,
+      "counted": 138,
+      "refusals": 12,
+      "registrations": 51,
+      "mixin_woven": 0,
+      "total_ms": 4100.553937,
+      "resolve_ms": 1233.325622,
+      "jvm_create_ms": 16.41397,
+      "open_ms": 528.622231,
+      "entry_ms": 2302.387764,
+      "loader_ms": 95.518441,
+      "mixin_select_ms": 319.309308,
+      "shim_parent_ms": 59.443967,
+      "missing_ms": 0.136024,
+      "lookup_ms": 113.363838,
+      "weave_ms": 23.656527,
+      "rewrite_ms": 1094.188034,
+      "define_ms": 141.323326,
+      "run_ms": 870.276048,
+      "parent_loads": 470,
+      "mod_defines": 1904,
+      "classes_loaded": 7728,
+      "cache_hits": 0,
+      "classes_transformed": 1223,
+      "rss_after_vm_mib": 76.94921875,
+      "rss_after_entry_mib": 205.5,
+      "peak_rss_mib": 206.87890625,
+      "rss_before_vm_mib": 43.984375,
+      "heap_after_gc_mib": 17.12305450439453,
+      "heap_committed_mib": 61.703125,
+      "malloc_mib": 36.26325988769531,
+      "rss_after_gc_mib": 167.58203125,
+      "metaspace_mib": 26.62921142578125,
+      "class_space_mib": 6.735984802246094,
+      "code_cache_mib": 6.73828125,
+      "wall_s": 4.213353000006464,
+      "archive_ok": true,
+      "gc_count": 95,
+      "gc_full_count": 1,
+      "gc_total_ms": 246.242,
+      "gc_max_ms": 51.856,
+      "trim_ms": 43.553,
+      "committed_after_trim_mib": 31
+     }
+    ]
+   },
+   "none/warm": {
+    "median": {
+     "status": [
+      "\"ok\""
+     ],
+     "verdict": [
+      "\"ran-partial\""
+     ],
+     "entrypoints": 103,
+     "entrypoints_spread": [
+      103,
+      103
+     ],
+     "failed": 39,
+     "failed_spread": [
+      39,
+      39
+     ],
+     "counted": 138,
+     "counted_spread": [
+      138,
+      138
+     ],
+     "refusals": 12,
+     "refusals_spread": [
+      12,
+      12
+     ],
+     "registrations": 51,
+     "registrations_spread": [
+      51,
+      51
+     ],
+     "mixin_woven": 0,
+     "mixin_woven_spread": [
+      0,
+      0
+     ],
+     "total_ms": 2855.665588,
+     "total_ms_spread": [
+      2847.620901,
+      2968.0471329999996
+     ],
+     "resolve_ms": 1206.236387,
+     "resolve_ms_spread": [
+      1176.296411,
+      1227.497864
+     ],
+     "jvm_create_ms": 17.414273,
+     "jvm_create_ms_spread": [
+      16.398478,
+      20.682218
+     ],
+     "open_ms": 529.6830729999999,
+     "open_ms_spread": [
+      519.06273,
+      562.484514
+     ],
+     "entry_ms": 1112.297606,
+     "entry_ms_spread": [
+      1077.573519,
+      1142.297773
+     ],
+     "loader_ms": 95.361365,
+     "loader_ms_spread": [
+      94.368685,
+      98.353927
+     ],
+     "mixin_select_ms": 317.621398,
+     "mixin_select_ms_spread": [
+      312.132435,
+      345.94604699999996
+     ],
+     "shim_parent_ms": 82.318433,
+     "shim_parent_ms_spread": [
+      79.472545,
+      85.713727
+     ],
+     "missing_ms": 0.14167,
+     "missing_ms_spread": [
+      0.115512,
+      0.160239
+     ],
+     "lookup_ms": 123.990898,
+     "lookup_ms_spread": [
+      123.489014,
+      124.518169
+     ],
+     "weave_ms": 20.540634,
+     "weave_ms_spread": [
+      20.479045,
+      21.483298
+     ],
+     "rewrite_ms": 95.369436,
+     "rewrite_ms_spread": [
+      94.915091,
+      103.311087
+     ],
+     "define_ms": 121.854511,
+     "define_ms_spread": [
+      119.353914,
+      128.19048
+     ],
+     "run_ms": 665.2316340000001,
+     "run_ms_spread": [
+      639.184925,
+      682.334636
+     ],
+     "parent_loads": 470,
+     "parent_loads_spread": [
+      470,
+      470
+     ],
+     "mod_defines": 1904,
+     "mod_defines_spread": [
+      1904,
+      1904
+     ],
+     "classes_loaded": 7635,
+     "classes_loaded_spread": [
+      7635,
+      7635
+     ],
+     "cache_hits": 1861,
+     "cache_hits_spread": [
+      1861,
+      1861
+     ],
+     "classes_transformed": 19,
+     "classes_transformed_spread": [
+      19,
+      19
+     ],
+     "rss_after_vm_mib": 76.84375,
+     "rss_after_vm_mib_spread": [
+      73.4453125,
+      76.87109375
+     ],
+     "rss_after_entry_mib": 177.14453125,
+     "rss_after_entry_mib_spread": [
+      174.27734375,
+      177.27734375
+     ],
+     "peak_rss_mib": 178.46875,
+     "peak_rss_mib_spread": [
+      175.5703125,
+      178.59375
+     ],
+     "rss_before_vm_mib": 44.01953125,
+     "rss_before_vm_mib_spread": [
+      40.5390625,
+      44.0703125
+     ],
+     "heap_after_gc_mib": 15.315101623535156,
+     "heap_after_gc_mib_spread": [
+      15.308265686035156,
+      15.31610107421875
+     ],
+     "heap_committed_mib": 37.203125,
+     "heap_committed_mib_spread": [
+      37.203125,
+      37.203125
+     ],
+     "malloc_mib": 35.8770751953125,
+     "malloc_mib_spread": [
+      35.77351379394531,
+      36.23912048339844
+     ],
+     "rss_after_gc_mib": 161.140625,
+     "rss_after_gc_mib_spread": [
+      158.328125,
+      161.39453125
+     ],
+     "metaspace_mib": 26.31432342529297,
+     "metaspace_mib_spread": [
+      26.31432342529297,
+      26.31444549560547
+     ],
+     "class_space_mib": 6.650032043457031,
+     "class_space_mib_spread": [
+      6.650032043457031,
+      6.650032043457031
+     ],
+     "code_cache_mib": 5.9937744140625,
+     "code_cache_mib_spread": [
+      5.988525390625,
+      5.998291015625
+     ],
+     "wall_s": 2.944555527996272,
+     "wall_s_spread": [
+      2.9394854259953718,
+      3.0620213559959666
+     ],
+     "archive_ok": true,
+     "archive_ok_spread": [
+      true,
+      true
+     ],
+     "gc_count": 41,
+     "gc_count_spread": [
+      41,
+      41
+     ],
+     "gc_full_count": 1,
+     "gc_full_count_spread": [
+      1,
+      1
+     ],
+     "gc_total_ms": 101.27799999999999,
+     "gc_total_ms_spread": [
+      97.713,
+      105.768
+     ],
+     "gc_max_ms": 23.589,
+     "gc_max_ms_spread": [
+      22.651,
+      25.644
+     ],
+     "trim_ms": 26.51,
+     "trim_ms_spread": [
+      26.468,
+      29.567
+     ],
+     "committed_after_trim_mib": 28,
+     "committed_after_trim_mib_spread": [
+      28,
+      28
+     ]
+    },
+    "runs": [
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 103,
+      "failed": 39,
+      "counted": 138,
+      "refusals": 12,
+      "registrations": 51,
+      "mixin_woven": 0,
+      "total_ms": 2968.0471329999996,
+      "resolve_ms": 1227.497864,
+      "jvm_create_ms": 16.398478,
+      "open_ms": 562.484514,
+      "entry_ms": 1142.297773,
+      "loader_ms": 94.368685,
+      "mixin_select_ms": 345.94604699999996,
+      "shim_parent_ms": 82.318433,
+      "missing_ms": 0.14167,
+      "lookup_ms": 124.518169,
+      "weave_ms": 21.483298,
+      "rewrite_ms": 103.311087,
+      "define_ms": 128.19048,
+      "run_ms": 682.334636,
+      "parent_loads": 470,
+      "mod_defines": 1904,
+      "classes_loaded": 7635,
+      "cache_hits": 1861,
+      "classes_transformed": 19,
+      "rss_after_vm_mib": 76.87109375,
+      "rss_after_entry_mib": 177.14453125,
+      "peak_rss_mib": 178.46875,
+      "rss_before_vm_mib": 44.01953125,
+      "heap_after_gc_mib": 15.308265686035156,
+      "heap_committed_mib": 37.203125,
+      "malloc_mib": 35.8770751953125,
+      "rss_after_gc_mib": 161.140625,
+      "metaspace_mib": 26.31432342529297,
+      "class_space_mib": 6.650032043457031,
+      "code_cache_mib": 5.988525390625,
+      "wall_s": 3.0620213559959666,
+      "archive_ok": true,
+      "gc_count": 41,
+      "gc_full_count": 1,
+      "gc_total_ms": 105.768,
+      "gc_max_ms": 22.651,
+      "trim_ms": 29.567,
+      "committed_after_trim_mib": 28
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 103,
+      "failed": 39,
+      "counted": 138,
+      "refusals": 12,
+      "registrations": 51,
+      "mixin_woven": 0,
+      "total_ms": 2847.620901,
+      "resolve_ms": 1206.236387,
+      "jvm_create_ms": 20.682218,
+      "open_ms": 519.06273,
+      "entry_ms": 1077.573519,
+      "loader_ms": 95.361365,
+      "mixin_select_ms": 312.132435,
+      "shim_parent_ms": 79.472545,
+      "missing_ms": 0.115512,
+      "lookup_ms": 123.990898,
+      "weave_ms": 20.540634,
+      "rewrite_ms": 94.915091,
+      "define_ms": 119.353914,
+      "run_ms": 639.184925,
+      "parent_loads": 470,
+      "mod_defines": 1904,
+      "classes_loaded": 7635,
+      "cache_hits": 1861,
+      "classes_transformed": 19,
+      "rss_after_vm_mib": 73.4453125,
+      "rss_after_entry_mib": 174.27734375,
+      "peak_rss_mib": 175.5703125,
+      "rss_before_vm_mib": 40.5390625,
+      "heap_after_gc_mib": 15.315101623535156,
+      "heap_committed_mib": 37.203125,
+      "malloc_mib": 36.23912048339844,
+      "rss_after_gc_mib": 158.328125,
+      "metaspace_mib": 26.31444549560547,
+      "class_space_mib": 6.650032043457031,
+      "code_cache_mib": 5.9937744140625,
+      "wall_s": 2.9394854259953718,
+      "archive_ok": true,
+      "gc_count": 41,
+      "gc_full_count": 1,
+      "gc_total_ms": 97.713,
+      "gc_max_ms": 23.589,
+      "trim_ms": 26.468,
+      "committed_after_trim_mib": 28
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 103,
+      "failed": 39,
+      "counted": 138,
+      "refusals": 12,
+      "registrations": 51,
+      "mixin_woven": 0,
+      "total_ms": 2855.665588,
+      "resolve_ms": 1176.296411,
+      "jvm_create_ms": 17.414273,
+      "open_ms": 529.6830729999999,
+      "entry_ms": 1112.297606,
+      "loader_ms": 98.353927,
+      "mixin_select_ms": 317.621398,
+      "shim_parent_ms": 85.713727,
+      "missing_ms": 0.160239,
+      "lookup_ms": 123.489014,
+      "weave_ms": 20.479045,
+      "rewrite_ms": 95.369436,
+      "define_ms": 121.854511,
+      "run_ms": 665.2316340000001,
+      "parent_loads": 470,
+      "mod_defines": 1904,
+      "classes_loaded": 7635,
+      "cache_hits": 1861,
+      "classes_transformed": 19,
+      "rss_after_vm_mib": 76.84375,
+      "rss_after_entry_mib": 177.27734375,
+      "peak_rss_mib": 178.59375,
+      "rss_before_vm_mib": 44.0703125,
+      "heap_after_gc_mib": 15.31610107421875,
+      "heap_committed_mib": 37.203125,
+      "malloc_mib": 35.77351379394531,
+      "rss_after_gc_mib": 161.39453125,
+      "metaspace_mib": 26.31432342529297,
+      "class_space_mib": 6.650032043457031,
+      "code_cache_mib": 5.998291015625,
+      "wall_s": 2.944555527996272,
+      "archive_ok": true,
+      "gc_count": 41,
+      "gc_full_count": 1,
+      "gc_total_ms": 101.27799999999999,
+      "gc_max_ms": 25.644,
+      "trim_ms": 26.51,
+      "committed_after_trim_mib": 28
+     }
+    ]
+   }
+  },
+  "168": {
+   "none/cold": {
+    "median": {
+     "status": [
+      "\"ok\""
+     ],
+     "verdict": [
+      "\"ran-partial\""
+     ],
+     "entrypoints": 206,
+     "entrypoints_spread": [
+      206,
+      206
+     ],
+     "failed": 73,
+     "failed_spread": [
+      73,
+      73
+     ],
+     "counted": 264,
+     "counted_spread": [
+      264,
+      264
+     ],
+     "refusals": 22,
+     "refusals_spread": [
+      22,
+      22
+     ],
+     "registrations": 114,
+     "registrations_spread": [
+      114,
+      114
+     ],
+     "mixin_woven": 0,
+     "mixin_woven_spread": [
+      0,
+      0
+     ],
+     "total_ms": 6811.948056,
+     "total_ms_spread": [
+      6757.47365,
+      6888.288918
+     ],
+     "resolve_ms": 2230.883502,
+     "resolve_ms_spread": [
+      2203.417581,
+      2261.417169
+     ],
+     "jvm_create_ms": 16.477196,
+     "jvm_create_ms_spread": [
+      15.825506999999998,
+      16.49399
+     ],
+     "open_ms": 661.739474,
+     "open_ms_spread": [
+      658.095634,
+      666.043466
+     ],
+     "entry_ms": 3915.067768,
+     "entry_ms_spread": [
+      3828.705142,
+      3922.277771
+     ],
+     "loader_ms": 138.246374,
+     "loader_ms_spread": [
+      133.738507,
+      149.164304
+     ],
+     "mixin_select_ms": 394.23499499999997,
+     "mixin_select_ms_spread": [
+      391.322204,
+      394.492883
+     ],
+     "shim_parent_ms": 57.699649,
+     "shim_parent_ms_spread": [
+      56.1349,
+      58.327349
+     ],
+     "missing_ms": 0.217235,
+     "missing_ms_spread": [
+      0.197155,
+      0.224848
+     ],
+     "lookup_ms": 210.314192,
+     "lookup_ms_spread": [
+      208.62525,
+      214.31641000000002
+     ],
+     "weave_ms": 56.932089,
+     "weave_ms_spread": [
+      56.126452,
+      57.604078
+     ],
+     "rewrite_ms": 1710.674417,
+     "rewrite_ms_spread": [
+      1664.911029,
+      1713.719381
+     ],
+     "define_ms": 256.366581,
+     "define_ms_spread": [
+      250.061978,
+      258.886216
+     ],
+     "run_ms": 1616.334139,
+     "run_ms_spread": [
+      1590.9594359999996,
+      1627.4178969999998
+     ],
+     "parent_loads": 470,
+     "parent_loads_spread": [
+      470,
+      470
+     ],
+     "mod_defines": 3449,
+     "mod_defines_spread": [
+      3449,
+      3449
+     ],
+     "classes_loaded": 10850,
+     "classes_loaded_spread": [
+      10850,
+      10851
+     ],
+     "cache_hits": 0,
+     "cache_hits_spread": [
+      0,
+      0
+     ],
+     "classes_transformed": 2252,
+     "classes_transformed_spread": [
+      2252,
+      2252
+     ],
+     "rss_after_vm_mib": 90.50390625,
+     "rss_after_vm_mib_spread": [
+      88.8984375,
+      92.3828125
+     ],
+     "rss_after_entry_mib": 262.26171875,
+     "rss_after_entry_mib_spread": [
+      260.1875,
+      263.80078125
+     ],
+     "peak_rss_mib": 264.61328125,
+     "peak_rss_mib_spread": [
+      262.70703125,
+      266.08984375
+     ],
+     "rss_before_vm_mib": 57.52734375,
+     "rss_before_vm_mib_spread": [
+      55.9609375,
+      59.41796875
+     ],
+     "heap_after_gc_mib": 23.331573486328125,
+     "heap_after_gc_mib_spread": [
+      23.327178955078125,
+      23.33343505859375
+     ],
+     "heap_committed_mib": 90.3828125,
+     "heap_committed_mib_spread": [
+      90.3359375,
+      90.390625
+     ],
+     "malloc_mib": 50.282470703125,
+     "malloc_mib_spread": [
+      50.280609130859375,
+      50.391754150390625
+     ],
+     "rss_after_gc_mib": 208.85546875,
+     "rss_after_gc_mib_spread": [
+      207.1015625,
+      210.3046875
+     ],
+     "metaspace_mib": 36.928009033203125,
+     "metaspace_mib_spread": [
+      36.92344665527344,
+      36.93098449707031
+     ],
+     "class_space_mib": 9.965278625488281,
+     "class_space_mib_spread": [
+      9.965278625488281,
+      9.965782165527344
+     ],
+     "code_cache_mib": 7.3199462890625,
+     "code_cache_mib_spread": [
+      7.3145751953125,
+      7.3212890625
+     ],
+     "wall_s": 6.970073181000771,
+     "wall_s_spread": [
+      6.915057342004729,
+      7.060841482001706
+     ],
+     "archive_ok": true,
+     "archive_ok_spread": [
+      true,
+      true
+     ],
+     "gc_count": 166,
+     "gc_count_spread": [
+      166,
+      166
+     ],
+     "gc_full_count": 2,
+     "gc_full_count_spread": [
+      2,
+      2
+     ],
+     "gc_total_ms": 467.027,
+     "gc_total_ms_spread": [
+      452.98199999999997,
+      468.765
+     ],
+     "gc_max_ms": 107.916,
+     "gc_max_ms_spread": [
+      100.964,
+      109.33
+     ],
+     "trim_ms": 51.981,
+     "trim_ms_spread": [
+      51.698,
+      57.81
+     ],
+     "committed_after_trim_mib": 40,
+     "committed_after_trim_mib_spread": [
+      40,
+      40
+     ]
+    },
+    "runs": [
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 206,
+      "failed": 73,
+      "counted": 264,
+      "refusals": 22,
+      "registrations": 114,
+      "mixin_woven": 0,
+      "total_ms": 6757.47365,
+      "resolve_ms": 2230.883502,
+      "jvm_create_ms": 16.477196,
+      "open_ms": 661.739474,
+      "entry_ms": 3828.705142,
+      "loader_ms": 138.246374,
+      "mixin_select_ms": 394.23499499999997,
+      "shim_parent_ms": 56.1349,
+      "missing_ms": 0.197155,
+      "lookup_ms": 210.314192,
+      "weave_ms": 56.126452,
+      "rewrite_ms": 1664.911029,
+      "define_ms": 250.061978,
+      "run_ms": 1590.9594359999996,
+      "parent_loads": 470,
+      "mod_defines": 3449,
+      "classes_loaded": 10850,
+      "cache_hits": 0,
+      "classes_transformed": 2252,
+      "rss_after_vm_mib": 88.8984375,
+      "rss_after_entry_mib": 260.1875,
+      "peak_rss_mib": 262.70703125,
+      "rss_before_vm_mib": 55.9609375,
+      "heap_after_gc_mib": 23.327178955078125,
+      "heap_committed_mib": 90.3359375,
+      "malloc_mib": 50.391754150390625,
+      "rss_after_gc_mib": 207.1015625,
+      "metaspace_mib": 36.92344665527344,
+      "class_space_mib": 9.965278625488281,
+      "code_cache_mib": 7.3199462890625,
+      "wall_s": 6.915057342004729,
+      "archive_ok": true,
+      "gc_count": 166,
+      "gc_full_count": 2,
+      "gc_total_ms": 452.98199999999997,
+      "gc_max_ms": 107.916,
+      "trim_ms": 51.698,
+      "committed_after_trim_mib": 40
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 206,
+      "failed": 73,
+      "counted": 264,
+      "refusals": 22,
+      "registrations": 114,
+      "mixin_woven": 0,
+      "total_ms": 6888.288918,
+      "resolve_ms": 2261.417169,
+      "jvm_create_ms": 16.49399,
+      "open_ms": 666.043466,
+      "entry_ms": 3922.277771,
+      "loader_ms": 149.164304,
+      "mixin_select_ms": 391.322204,
+      "shim_parent_ms": 58.327349,
+      "missing_ms": 0.217235,
+      "lookup_ms": 208.62525,
+      "weave_ms": 57.604078,
+      "rewrite_ms": 1713.719381,
+      "define_ms": 256.366581,
+      "run_ms": 1627.4178969999998,
+      "parent_loads": 470,
+      "mod_defines": 3449,
+      "classes_loaded": 10851,
+      "cache_hits": 0,
+      "classes_transformed": 2252,
+      "rss_after_vm_mib": 92.3828125,
+      "rss_after_entry_mib": 263.80078125,
+      "peak_rss_mib": 266.08984375,
+      "rss_before_vm_mib": 59.41796875,
+      "heap_after_gc_mib": 23.33343505859375,
+      "heap_committed_mib": 90.390625,
+      "malloc_mib": 50.282470703125,
+      "rss_after_gc_mib": 210.3046875,
+      "metaspace_mib": 36.928009033203125,
+      "class_space_mib": 9.965782165527344,
+      "code_cache_mib": 7.3145751953125,
+      "wall_s": 7.060841482001706,
+      "archive_ok": true,
+      "gc_count": 166,
+      "gc_full_count": 2,
+      "gc_total_ms": 468.765,
+      "gc_max_ms": 109.33,
+      "trim_ms": 57.81,
+      "committed_after_trim_mib": 40
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 206,
+      "failed": 73,
+      "counted": 264,
+      "refusals": 22,
+      "registrations": 114,
+      "mixin_woven": 0,
+      "total_ms": 6811.948056,
+      "resolve_ms": 2203.417581,
+      "jvm_create_ms": 15.825506999999998,
+      "open_ms": 658.095634,
+      "entry_ms": 3915.067768,
+      "loader_ms": 133.738507,
+      "mixin_select_ms": 394.492883,
+      "shim_parent_ms": 57.699649,
+      "missing_ms": 0.224848,
+      "lookup_ms": 214.31641000000002,
+      "weave_ms": 56.932089,
+      "rewrite_ms": 1710.674417,
+      "define_ms": 258.886216,
+      "run_ms": 1616.334139,
+      "parent_loads": 470,
+      "mod_defines": 3449,
+      "classes_loaded": 10850,
+      "cache_hits": 0,
+      "classes_transformed": 2252,
+      "rss_after_vm_mib": 90.50390625,
+      "rss_after_entry_mib": 262.26171875,
+      "peak_rss_mib": 264.61328125,
+      "rss_before_vm_mib": 57.52734375,
+      "heap_after_gc_mib": 23.331573486328125,
+      "heap_committed_mib": 90.3828125,
+      "malloc_mib": 50.280609130859375,
+      "rss_after_gc_mib": 208.85546875,
+      "metaspace_mib": 36.93098449707031,
+      "class_space_mib": 9.965278625488281,
+      "code_cache_mib": 7.3212890625,
+      "wall_s": 6.970073181000771,
+      "archive_ok": true,
+      "gc_count": 166,
+      "gc_full_count": 2,
+      "gc_total_ms": 467.027,
+      "gc_max_ms": 100.964,
+      "trim_ms": 51.981,
+      "committed_after_trim_mib": 40
+     }
+    ]
+   },
+   "none/warm": {
+    "median": {
+     "status": [
+      "\"ok\""
+     ],
+     "verdict": [
+      "\"ran-partial\""
+     ],
+     "entrypoints": 206,
+     "entrypoints_spread": [
+      206,
+      206
+     ],
+     "failed": 73,
+     "failed_spread": [
+      73,
+      73
+     ],
+     "counted": 264,
+     "counted_spread": [
+      264,
+      264
+     ],
+     "refusals": 22,
+     "refusals_spread": [
+      22,
+      22
+     ],
+     "registrations": 114,
+     "registrations_spread": [
+      114,
+      114
+     ],
+     "mixin_woven": 0,
+     "mixin_woven_spread": [
+      0,
+      0
+     ],
+     "total_ms": 4750.599517000001,
+     "total_ms_spread": [
+      4670.887914999999,
+      4771.206421999999
+     ],
+     "resolve_ms": 2252.9396930000003,
+     "resolve_ms_spread": [
+      2199.796896,
+      2253.016358
+     ],
+     "jvm_create_ms": 16.086459,
+     "jvm_create_ms_spread": [
+      15.812397999999998,
+      17.121613
+     ],
+     "open_ms": 686.908338,
+     "open_ms_spread": [
+      660.3428279999999,
+      704.923942
+     ],
+     "entry_ms": 1773.994296,
+     "entry_ms_spread": [
+      1773.241967,
+      1775.069912
+     ],
+     "loader_ms": 143.500631,
+     "loader_ms_spread": [
+      143.431027,
+      147.982099
+     ],
+     "mixin_select_ms": 408.239057,
+     "mixin_select_ms_spread": [
+      388.058528,
+      417.247543
+     ],
+     "shim_parent_ms": 62.09292,
+     "shim_parent_ms_spread": [
+      58.729803,
+      63.009128
+     ],
+     "missing_ms": 0.223835,
+     "missing_ms_spread": [
+      0.185929,
+      0.260904
+     ],
+     "lookup_ms": 199.759488,
+     "lookup_ms_spread": [
+      197.220224,
+      202.818917
+     ],
+     "weave_ms": 49.190046,
+     "weave_ms_spread": [
+      48.760488,
+      50.364389
+     ],
+     "rewrite_ms": 122.572295,
+     "rewrite_ms_spread": [
+      120.668836,
+      122.714833
+     ],
+     "define_ms": 280.914056,
+     "define_ms_spread": [
+      275.9561,
+      282.842931
+     ],
+     "run_ms": 1059.9743839999999,
+     "run_ms_spread": [
+      1059.560037,
+      1064.486632
+     ],
+     "parent_loads": 470,
+     "parent_loads_spread": [
+      470,
+      470
+     ],
+     "mod_defines": 3449,
+     "mod_defines_spread": [
+      3449,
+      3449
+     ],
+     "classes_loaded": 10759,
+     "classes_loaded_spread": [
+      10759,
+      10759
+     ],
+     "cache_hits": 3366,
+     "cache_hits_spread": [
+      3366,
+      3366
+     ],
+     "classes_transformed": 37,
+     "classes_transformed_spread": [
+      37,
+      37
+     ],
+     "rss_after_vm_mib": 90.34375,
+     "rss_after_vm_mib_spread": [
+      84.73046875,
+      90.53515625
+     ],
+     "rss_after_entry_mib": 224.64453125,
+     "rss_after_entry_mib_spread": [
+      219.21484375,
+      224.87890625
+     ],
+     "peak_rss_mib": 227.0390625,
+     "peak_rss_mib_spread": [
+      221.65234375,
+      227.328125
+     ],
+     "rss_before_vm_mib": 57.5,
+     "rss_before_vm_mib_spread": [
+      51.8828125,
+      57.6328125
+     ],
+     "heap_after_gc_mib": 21.319320678710938,
+     "heap_after_gc_mib_spread": [
+      21.317840576171875,
+      21.319717407226562
+     ],
+     "heap_committed_mib": 55.5703125,
+     "heap_committed_mib_spread": [
+      55.5703125,
+      55.57421875
+     ],
+     "malloc_mib": 49.75352478027344,
+     "malloc_mib_spread": [
+      49.749267578125,
+      49.90045166015625
+     ],
+     "rss_after_gc_mib": 202.16015625,
+     "rss_after_gc_mib_spread": [
+      196.67578125,
+      202.37109375
+     ],
+     "metaspace_mib": 36.63152313232422,
+     "metaspace_mib_spread": [
+      36.63029479980469,
+      36.63152313232422
+     ],
+     "class_space_mib": 9.872520446777344,
+     "class_space_mib_spread": [
+      9.872520446777344,
+      9.872520446777344
+     ],
+     "code_cache_mib": 6.6009521484375,
+     "code_cache_mib_spread": [
+      6.5919189453125,
+      6.607666015625
+     ],
+     "wall_s": 4.894927310997446,
+     "wall_s_spread": [
+      4.806383308998193,
+      4.90870422199805
+     ],
+     "archive_ok": true,
+     "archive_ok_spread": [
+      true,
+      true
+     ],
+     "gc_count": 71,
+     "gc_count_spread": [
+      71,
+      71
+     ],
+     "gc_full_count": 2,
+     "gc_full_count_spread": [
+      2,
+      2
+     ],
+     "gc_total_ms": 183.804,
+     "gc_total_ms_spread": [
+      183.65,
+      187.383
+     ],
+     "gc_max_ms": 39.708,
+     "gc_max_ms_spread": [
+      39.549,
+      43.867
+     ],
+     "trim_ms": 36.403,
+     "trim_ms_spread": [
+      35.628,
+      39.134
+     ],
+     "committed_after_trim_mib": 37,
+     "committed_after_trim_mib_spread": [
+      37,
+      37
+     ]
+    },
+    "runs": [
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 206,
+      "failed": 73,
+      "counted": 264,
+      "refusals": 22,
+      "registrations": 114,
+      "mixin_woven": 0,
+      "total_ms": 4750.599517000001,
+      "resolve_ms": 2252.9396930000003,
+      "jvm_create_ms": 16.086459,
+      "open_ms": 686.908338,
+      "entry_ms": 1773.994296,
+      "loader_ms": 143.500631,
+      "mixin_select_ms": 408.239057,
+      "shim_parent_ms": 62.09292,
+      "missing_ms": 0.223835,
+      "lookup_ms": 199.759488,
+      "weave_ms": 48.760488,
+      "rewrite_ms": 122.714833,
+      "define_ms": 275.9561,
+      "run_ms": 1064.486632,
+      "parent_loads": 470,
+      "mod_defines": 3449,
+      "classes_loaded": 10759,
+      "cache_hits": 3366,
+      "classes_transformed": 37,
+      "rss_after_vm_mib": 84.73046875,
+      "rss_after_entry_mib": 219.21484375,
+      "peak_rss_mib": 221.65234375,
+      "rss_before_vm_mib": 51.8828125,
+      "heap_after_gc_mib": 21.319717407226562,
+      "heap_committed_mib": 55.5703125,
+      "malloc_mib": 49.90045166015625,
+      "rss_after_gc_mib": 196.67578125,
+      "metaspace_mib": 36.63152313232422,
+      "class_space_mib": 9.872520446777344,
+      "code_cache_mib": 6.6009521484375,
+      "wall_s": 4.894927310997446,
+      "archive_ok": true,
+      "gc_count": 71,
+      "gc_full_count": 2,
+      "gc_total_ms": 183.65,
+      "gc_max_ms": 39.708,
+      "trim_ms": 39.134,
+      "committed_after_trim_mib": 37
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 206,
+      "failed": 73,
+      "counted": 264,
+      "refusals": 22,
+      "registrations": 114,
+      "mixin_woven": 0,
+      "total_ms": 4771.206421999999,
+      "resolve_ms": 2253.016358,
+      "jvm_create_ms": 17.121613,
+      "open_ms": 704.923942,
+      "entry_ms": 1775.069912,
+      "loader_ms": 147.982099,
+      "mixin_select_ms": 417.247543,
+      "shim_parent_ms": 63.009128,
+      "missing_ms": 0.260904,
+      "lookup_ms": 197.220224,
+      "weave_ms": 49.190046,
+      "rewrite_ms": 122.572295,
+      "define_ms": 282.842931,
+      "run_ms": 1059.9743839999999,
+      "parent_loads": 470,
+      "mod_defines": 3449,
+      "classes_loaded": 10759,
+      "cache_hits": 3366,
+      "classes_transformed": 37,
+      "rss_after_vm_mib": 90.53515625,
+      "rss_after_entry_mib": 224.87890625,
+      "peak_rss_mib": 227.328125,
+      "rss_before_vm_mib": 57.6328125,
+      "heap_after_gc_mib": 21.317840576171875,
+      "heap_committed_mib": 55.5703125,
+      "malloc_mib": 49.75352478027344,
+      "rss_after_gc_mib": 202.37109375,
+      "metaspace_mib": 36.63152313232422,
+      "class_space_mib": 9.872520446777344,
+      "code_cache_mib": 6.607666015625,
+      "wall_s": 4.90870422199805,
+      "archive_ok": true,
+      "gc_count": 71,
+      "gc_full_count": 2,
+      "gc_total_ms": 187.383,
+      "gc_max_ms": 43.867,
+      "trim_ms": 36.403,
+      "committed_after_trim_mib": 37
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 206,
+      "failed": 73,
+      "counted": 264,
+      "refusals": 22,
+      "registrations": 114,
+      "mixin_woven": 0,
+      "total_ms": 4670.887914999999,
+      "resolve_ms": 2199.796896,
+      "jvm_create_ms": 15.812397999999998,
+      "open_ms": 660.3428279999999,
+      "entry_ms": 1773.241967,
+      "loader_ms": 143.431027,
+      "mixin_select_ms": 388.058528,
+      "shim_parent_ms": 58.729803,
+      "missing_ms": 0.185929,
+      "lookup_ms": 202.818917,
+      "weave_ms": 50.364389,
+      "rewrite_ms": 120.668836,
+      "define_ms": 280.914056,
+      "run_ms": 1059.560037,
+      "parent_loads": 470,
+      "mod_defines": 3449,
+      "classes_loaded": 10759,
+      "cache_hits": 3366,
+      "classes_transformed": 37,
+      "rss_after_vm_mib": 90.34375,
+      "rss_after_entry_mib": 224.64453125,
+      "peak_rss_mib": 227.0390625,
+      "rss_before_vm_mib": 57.5,
+      "heap_after_gc_mib": 21.319320678710938,
+      "heap_committed_mib": 55.57421875,
+      "malloc_mib": 49.749267578125,
+      "rss_after_gc_mib": 202.16015625,
+      "metaspace_mib": 36.63029479980469,
+      "class_space_mib": 9.872520446777344,
+      "code_cache_mib": 6.5919189453125,
+      "wall_s": 4.806383308998193,
+      "archive_ok": true,
+      "gc_count": 71,
+      "gc_full_count": 2,
+      "gc_total_ms": 183.804,
+      "gc_max_ms": 39.549,
+      "trim_ms": 35.628,
+      "committed_after_trim_mib": 37
+     }
+    ]
+   }
+  },
+  "200": {
+   "none/cold": {
+    "median": {
+     "status": [
+      "\"ok\""
+     ],
+     "verdict": [
+      "\"ran-partial\""
+     ],
+     "entrypoints": 244,
+     "entrypoints_spread": [
+      244,
+      244
+     ],
+     "failed": 89,
+     "failed_spread": [
+      89,
+      89
+     ],
+     "counted": 308,
+     "counted_spread": [
+      308,
+      308
+     ],
+     "refusals": 27,
+     "refusals_spread": [
+      27,
+      27
+     ],
+     "registrations": 131,
+     "registrations_spread": [
+      131,
+      131
+     ],
+     "mixin_woven": 0,
+     "mixin_woven_spread": [
+      0,
+      0
+     ],
+     "total_ms": 8198.301222,
+     "total_ms_spread": [
+      8041.667064,
+      8300.097206
+     ],
+     "resolve_ms": 2831.156074,
+     "resolve_ms_spread": [
+      2788.110635,
+      2851.169468
+     ],
+     "jvm_create_ms": 16.224616,
+     "jvm_create_ms_spread": [
+      15.538176,
+      17.004756999999998
+     ],
+     "open_ms": 736.596979,
+     "open_ms_spread": [
+      725.453872,
+      761.886314
+     ],
+     "entry_ms": 4595.974767000001,
+     "entry_ms_spread": [
+      4491.561803,
+      4647.232763999999
+     ],
+     "loader_ms": 159.208071,
+     "loader_ms_spread": [
+      153.942046,
+      163.186944
+     ],
+     "mixin_select_ms": 432.461182,
+     "mixin_select_ms_spread": [
+      420.06023,
+      448.584453
+     ],
+     "shim_parent_ms": 59.333983,
+     "shim_parent_ms_spread": [
+      58.708924,
+      60.792873
+     ],
+     "missing_ms": 0.326067,
+     "missing_ms_spread": [
+      0.255083,
+      0.373191
+     ],
+     "lookup_ms": 245.616103,
+     "lookup_ms_spread": [
+      233.505966,
+      262.83846800000003
+     ],
+     "weave_ms": 83.133002,
+     "weave_ms_spread": [
+      78.54216,
+      83.523279
+     ],
+     "rewrite_ms": 1989.429907,
+     "rewrite_ms_spread": [
+      1918.825955,
+      2011.14407
+     ],
+     "define_ms": 409.715092,
+     "define_ms_spread": [
+      399.540718,
+      414.336808
+     ],
+     "run_ms": 1808.6716680000004,
+     "run_ms_spread": [
+      1775.2366599999996,
+      1840.9193569999993
+     ],
+     "parent_loads": 470,
+     "parent_loads_spread": [
+      470,
+      470
+     ],
+     "mod_defines": 4096,
+     "mod_defines_spread": [
+      4096,
+      4096
+     ],
+     "classes_loaded": 12113,
+     "classes_loaded_spread": [
+      12113,
+      12113
+     ],
+     "cache_hits": 0,
+     "cache_hits_spread": [
+      0,
+      0
+     ],
+     "classes_transformed": 2664,
+     "classes_transformed_spread": [
+      2664,
+      2664
+     ],
+     "rss_after_vm_mib": 91.8359375,
+     "rss_after_vm_mib_spread": [
+      91.1015625,
+      99.640625
+     ],
+     "rss_after_entry_mib": 283.3671875,
+     "rss_after_entry_mib_spread": [
+      275.98828125,
+      285.01953125
+     ],
+     "peak_rss_mib": 290.29296875,
+     "peak_rss_mib_spread": [
+      284.140625,
+      292.046875
+     ],
+     "rss_before_vm_mib": 58.97265625,
+     "rss_before_vm_mib_spread": [
+      58.1953125,
+      66.83203125
+     ],
+     "heap_after_gc_mib": 25.804428100585938,
+     "heap_after_gc_mib_spread": [
+      25.803009033203125,
+      26.037796020507812
+     ],
+     "heap_committed_mib": 96.94140625,
+     "heap_committed_mib_spread": [
+      96.86328125,
+      103.96484375
+     ],
+     "malloc_mib": 51.78730773925781,
+     "malloc_mib_spread": [
+      50.62120056152344,
+      51.7906494140625
+     ],
+     "rss_after_gc_mib": 216.04296875,
+     "rss_after_gc_mib_spread": [
+      215.46875,
+      224.50390625
+     ],
+     "metaspace_mib": 41.05696105957031,
+     "metaspace_mib_spread": [
+      41.05638885498047,
+      41.057708740234375
+     ],
+     "class_space_mib": 11.290122985839844,
+     "class_space_mib_spread": [
+      11.290122985839844,
+      11.290122985839844
+     ],
+     "code_cache_mib": 7.44775390625,
+     "code_cache_mib_spread": [
+      7.43310546875,
+      7.450439453125
+     ],
+     "wall_s": 8.373881640996842,
+     "wall_s_spread": [
+      8.22002474200417,
+      8.470089255999483
+     ],
+     "archive_ok": true,
+     "archive_ok_spread": [
+      true,
+      true
+     ],
+     "gc_count": 196,
+     "gc_count_spread": [
+      196,
+      196
+     ],
+     "gc_full_count": 2,
+     "gc_full_count_spread": [
+      2,
+      2
+     ],
+     "gc_total_ms": 520.007,
+     "gc_total_ms_spread": [
+      510.711,
+      529.951
+     ],
+     "gc_max_ms": 106.823,
+     "gc_max_ms_spread": [
+      89.592,
+      108.712
+     ],
+     "trim_ms": 58.703,
+     "trim_ms_spread": [
+      57.42,
+      61.589
+     ],
+     "committed_after_trim_mib": 43,
+     "committed_after_trim_mib_spread": [
+      43,
+      44
+     ]
+    },
+    "runs": [
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 244,
+      "failed": 89,
+      "counted": 308,
+      "refusals": 27,
+      "registrations": 131,
+      "mixin_woven": 0,
+      "total_ms": 8041.667064,
+      "resolve_ms": 2788.110635,
+      "jvm_create_ms": 16.224616,
+      "open_ms": 725.453872,
+      "entry_ms": 4491.561803,
+      "loader_ms": 159.208071,
+      "mixin_select_ms": 420.06023,
+      "shim_parent_ms": 58.708924,
+      "missing_ms": 0.326067,
+      "lookup_ms": 245.616103,
+      "weave_ms": 83.133002,
+      "rewrite_ms": 1918.825955,
+      "define_ms": 409.715092,
+      "run_ms": 1775.2366599999996,
+      "parent_loads": 470,
+      "mod_defines": 4096,
+      "classes_loaded": 12113,
+      "cache_hits": 0,
+      "classes_transformed": 2664,
+      "rss_after_vm_mib": 91.8359375,
+      "rss_after_entry_mib": 275.98828125,
+      "peak_rss_mib": 284.140625,
+      "rss_before_vm_mib": 58.97265625,
+      "heap_after_gc_mib": 25.803009033203125,
+      "heap_committed_mib": 96.94140625,
+      "malloc_mib": 50.62120056152344,
+      "rss_after_gc_mib": 215.46875,
+      "metaspace_mib": 41.057708740234375,
+      "class_space_mib": 11.290122985839844,
+      "code_cache_mib": 7.44775390625,
+      "wall_s": 8.22002474200417,
+      "archive_ok": true,
+      "gc_count": 196,
+      "gc_full_count": 2,
+      "gc_total_ms": 510.711,
+      "gc_max_ms": 108.712,
+      "trim_ms": 61.589,
+      "committed_after_trim_mib": 43
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 244,
+      "failed": 89,
+      "counted": 308,
+      "refusals": 27,
+      "registrations": 131,
+      "mixin_woven": 0,
+      "total_ms": 8198.301222,
+      "resolve_ms": 2831.156074,
+      "jvm_create_ms": 15.538176,
+      "open_ms": 736.596979,
+      "entry_ms": 4595.974767000001,
+      "loader_ms": 153.942046,
+      "mixin_select_ms": 432.461182,
+      "shim_parent_ms": 59.333983,
+      "missing_ms": 0.255083,
+      "lookup_ms": 233.505966,
+      "weave_ms": 83.523279,
+      "rewrite_ms": 2011.14407,
+      "define_ms": 399.540718,
+      "run_ms": 1808.6716680000004,
+      "parent_loads": 470,
+      "mod_defines": 4096,
+      "classes_loaded": 12113,
+      "cache_hits": 0,
+      "classes_transformed": 2664,
+      "rss_after_vm_mib": 91.1015625,
+      "rss_after_entry_mib": 283.3671875,
+      "peak_rss_mib": 290.29296875,
+      "rss_before_vm_mib": 58.1953125,
+      "heap_after_gc_mib": 26.037796020507812,
+      "heap_committed_mib": 103.96484375,
+      "malloc_mib": 51.78730773925781,
+      "rss_after_gc_mib": 216.04296875,
+      "metaspace_mib": 41.05638885498047,
+      "class_space_mib": 11.290122985839844,
+      "code_cache_mib": 7.43310546875,
+      "wall_s": 8.373881640996842,
+      "archive_ok": true,
+      "gc_count": 196,
+      "gc_full_count": 2,
+      "gc_total_ms": 520.007,
+      "gc_max_ms": 89.592,
+      "trim_ms": 57.42,
+      "committed_after_trim_mib": 44
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 244,
+      "failed": 89,
+      "counted": 308,
+      "refusals": 27,
+      "registrations": 131,
+      "mixin_woven": 0,
+      "total_ms": 8300.097206,
+      "resolve_ms": 2851.169468,
+      "jvm_create_ms": 17.004756999999998,
+      "open_ms": 761.886314,
+      "entry_ms": 4647.232763999999,
+      "loader_ms": 163.186944,
+      "mixin_select_ms": 448.584453,
+      "shim_parent_ms": 60.792873,
+      "missing_ms": 0.373191,
+      "lookup_ms": 262.83846800000003,
+      "weave_ms": 78.54216,
+      "rewrite_ms": 1989.429907,
+      "define_ms": 414.336808,
+      "run_ms": 1840.9193569999993,
+      "parent_loads": 470,
+      "mod_defines": 4096,
+      "classes_loaded": 12113,
+      "cache_hits": 0,
+      "classes_transformed": 2664,
+      "rss_after_vm_mib": 99.640625,
+      "rss_after_entry_mib": 285.01953125,
+      "peak_rss_mib": 292.046875,
+      "rss_before_vm_mib": 66.83203125,
+      "heap_after_gc_mib": 25.804428100585938,
+      "heap_committed_mib": 96.86328125,
+      "malloc_mib": 51.7906494140625,
+      "rss_after_gc_mib": 224.50390625,
+      "metaspace_mib": 41.05696105957031,
+      "class_space_mib": 11.290122985839844,
+      "code_cache_mib": 7.450439453125,
+      "wall_s": 8.470089255999483,
+      "archive_ok": true,
+      "gc_count": 196,
+      "gc_full_count": 2,
+      "gc_total_ms": 529.951,
+      "gc_max_ms": 106.823,
+      "trim_ms": 58.703,
+      "committed_after_trim_mib": 43
+     }
+    ]
+   },
+   "none/warm": {
+    "median": {
+     "status": [
+      "\"ok\""
+     ],
+     "verdict": [
+      "\"ran-partial\""
+     ],
+     "entrypoints": 244,
+     "entrypoints_spread": [
+      244,
+      244
+     ],
+     "failed": 89,
+     "failed_spread": [
+      89,
+      89
+     ],
+     "counted": 308,
+     "counted_spread": [
+      308,
+      308
+     ],
+     "refusals": 27,
+     "refusals_spread": [
+      27,
+      27
+     ],
+     "registrations": 131,
+     "registrations_spread": [
+      131,
+      131
+     ],
+     "mixin_woven": 0,
+     "mixin_woven_spread": [
+      0,
+      0
+     ],
+     "total_ms": 5746.398187000001,
+     "total_ms_spread": [
+      5624.47672,
+      5795.982232
+     ],
+     "resolve_ms": 2794.205715,
+     "resolve_ms_spread": [
+      2793.1458039999998,
+      2861.902741
+     ],
+     "jvm_create_ms": 16.519028000000002,
+     "jvm_create_ms_spread": [
+      15.856573,
+      16.646479
+     ],
+     "open_ms": 738.317984,
+     "open_ms_spread": [
+      727.236879,
+      744.832032
+     ],
+     "entry_ms": 2156.663915,
+     "entry_ms_spread": [
+      2067.422337,
+      2170.581008
+     ],
+     "loader_ms": 153.746202,
+     "loader_ms_spread": [
+      147.43644,
+      163.150399
+     ],
+     "mixin_select_ms": 432.816301,
+     "mixin_select_ms_spread": [
+      429.050751,
+      442.279172
+     ],
+     "shim_parent_ms": 60.062037,
+     "shim_parent_ms_spread": [
+      55.8955,
+      61.763554
+     ],
+     "missing_ms": 0.270178,
+     "missing_ms_spread": [
+      0.252549,
+      0.271426
+     ],
+     "lookup_ms": 259.664033,
+     "lookup_ms_spread": [
+      242.85249699999997,
+      262.648845
+     ],
+     "weave_ms": 74.759462,
+     "weave_ms_spread": [
+      70.209129,
+      75.376879
+     ],
+     "rewrite_ms": 141.64727,
+     "rewrite_ms_spread": [
+      134.483849,
+      147.332443
+     ],
+     "define_ms": 338.457047,
+     "define_ms_spread": [
+      323.90539,
+      342.421197
+     ],
+     "run_ms": 1281.186471,
+     "run_ms_spread": [
+      1239.8234229999998,
+      1281.3840810000002
+     ],
+     "parent_loads": 470,
+     "parent_loads_spread": [
+      470,
+      470
+     ],
+     "mod_defines": 4096,
+     "mod_defines_spread": [
+      4096,
+      4096
+     ],
+     "classes_loaded": 12021,
+     "classes_loaded_spread": [
+      12021,
+      12022
+     ],
+     "cache_hits": 3998,
+     "cache_hits_spread": [
+      3998,
+      3998
+     ],
+     "classes_transformed": 44,
+     "classes_transformed_spread": [
+      44,
+      44
+     ],
+     "rss_after_vm_mib": 99.6328125,
+     "rss_after_vm_mib_spread": [
+      96.1875,
+      101.1875
+     ],
+     "rss_after_entry_mib": 247.10546875,
+     "rss_after_entry_mib_spread": [
+      243.6953125,
+      248.51953125
+     ],
+     "peak_rss_mib": 249.828125,
+     "peak_rss_mib_spread": [
+      246.36328125,
+      251.375
+     ],
+     "rss_before_vm_mib": 66.74609375,
+     "rss_before_vm_mib_spread": [
+      63.33203125,
+      68.32421875
+     ],
+     "heap_after_gc_mib": 23.295211791992188,
+     "heap_after_gc_mib_spread": [
+      23.29473876953125,
+      23.313735961914062
+     ],
+     "heap_committed_mib": 58.734375,
+     "heap_committed_mib_spread": [
+      58.72265625,
+      58.75390625
+     ],
+     "malloc_mib": 55.657806396484375,
+     "malloc_mib_spread": [
+      55.6126708984375,
+      55.707672119140625
+     ],
+     "rss_after_gc_mib": 221.33984375,
+     "rss_after_gc_mib_spread": [
+      217.94921875,
+      222.78125
+     ],
+     "metaspace_mib": 40.755706787109375,
+     "metaspace_mib_spread": [
+      40.754615783691406,
+      40.75647735595703
+     ],
+     "class_space_mib": 11.204673767089844,
+     "class_space_mib_spread": [
+      11.204673767089844,
+      11.205177307128906
+     ],
+     "code_cache_mib": 6.726806640625,
+     "code_cache_mib_spread": [
+      6.72021484375,
+      6.730224609375
+     ],
+     "wall_s": 5.9100864630017895,
+     "wall_s_spread": [
+      5.776688578000176,
+      5.955908179996186
+     ],
+     "archive_ok": true,
+     "archive_ok_spread": [
+      true,
+      true
+     ],
+     "gc_count": 84,
+     "gc_count_spread": [
+      84,
+      84
+     ],
+     "gc_full_count": 2,
+     "gc_full_count_spread": [
+      2,
+      2
+     ],
+     "gc_total_ms": 213.377,
+     "gc_total_ms_spread": [
+      203.286,
+      217.308
+     ],
+     "gc_max_ms": 42.249,
+     "gc_max_ms_spread": [
+      39.599,
+      44.339
+     ],
+     "trim_ms": 44.646,
+     "trim_ms_spread": [
+      43.039,
+      47.025
+     ],
+     "committed_after_trim_mib": 40,
+     "committed_after_trim_mib_spread": [
+      40,
+      40
+     ]
+    },
+    "runs": [
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 244,
+      "failed": 89,
+      "counted": 308,
+      "refusals": 27,
+      "registrations": 131,
+      "mixin_woven": 0,
+      "total_ms": 5624.47672,
+      "resolve_ms": 2793.1458039999998,
+      "jvm_create_ms": 15.856573,
+      "open_ms": 727.236879,
+      "entry_ms": 2067.422337,
+      "loader_ms": 147.43644,
+      "mixin_select_ms": 432.816301,
+      "shim_parent_ms": 55.8955,
+      "missing_ms": 0.252549,
+      "lookup_ms": 242.85249699999997,
+      "weave_ms": 70.209129,
+      "rewrite_ms": 134.483849,
+      "define_ms": 323.90539,
+      "run_ms": 1239.8234229999998,
+      "parent_loads": 470,
+      "mod_defines": 4096,
+      "classes_loaded": 12022,
+      "cache_hits": 3998,
+      "classes_transformed": 44,
+      "rss_after_vm_mib": 101.1875,
+      "rss_after_entry_mib": 248.51953125,
+      "peak_rss_mib": 251.375,
+      "rss_before_vm_mib": 68.32421875,
+      "heap_after_gc_mib": 23.295211791992188,
+      "heap_committed_mib": 58.72265625,
+      "malloc_mib": 55.707672119140625,
+      "rss_after_gc_mib": 222.78125,
+      "metaspace_mib": 40.754615783691406,
+      "class_space_mib": 11.205177307128906,
+      "code_cache_mib": 6.730224609375,
+      "wall_s": 5.776688578000176,
+      "archive_ok": true,
+      "gc_count": 84,
+      "gc_full_count": 2,
+      "gc_total_ms": 203.286,
+      "gc_max_ms": 39.599,
+      "trim_ms": 43.039,
+      "committed_after_trim_mib": 40
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 244,
+      "failed": 89,
+      "counted": 308,
+      "refusals": 27,
+      "registrations": 131,
+      "mixin_woven": 0,
+      "total_ms": 5746.398187000001,
+      "resolve_ms": 2794.205715,
+      "jvm_create_ms": 16.646479,
+      "open_ms": 744.832032,
+      "entry_ms": 2170.581008,
+      "loader_ms": 153.746202,
+      "mixin_select_ms": 442.279172,
+      "shim_parent_ms": 61.763554,
+      "missing_ms": 0.271426,
+      "lookup_ms": 262.648845,
+      "weave_ms": 74.759462,
+      "rewrite_ms": 147.332443,
+      "define_ms": 342.421197,
+      "run_ms": 1281.3840810000002,
+      "parent_loads": 470,
+      "mod_defines": 4096,
+      "classes_loaded": 12021,
+      "cache_hits": 3998,
+      "classes_transformed": 44,
+      "rss_after_vm_mib": 99.6328125,
+      "rss_after_entry_mib": 247.10546875,
+      "peak_rss_mib": 249.828125,
+      "rss_before_vm_mib": 66.74609375,
+      "heap_after_gc_mib": 23.313735961914062,
+      "heap_committed_mib": 58.734375,
+      "malloc_mib": 55.6126708984375,
+      "rss_after_gc_mib": 221.33984375,
+      "metaspace_mib": 40.755706787109375,
+      "class_space_mib": 11.204673767089844,
+      "code_cache_mib": 6.726806640625,
+      "wall_s": 5.9100864630017895,
+      "archive_ok": true,
+      "gc_count": 84,
+      "gc_full_count": 2,
+      "gc_total_ms": 217.308,
+      "gc_max_ms": 42.249,
+      "trim_ms": 47.025,
+      "committed_after_trim_mib": 40
+     },
+     {
+      "status": "ok",
+      "verdict": "ran-partial",
+      "entrypoints": 244,
+      "failed": 89,
+      "counted": 308,
+      "refusals": 27,
+      "registrations": 131,
+      "mixin_woven": 0,
+      "total_ms": 5795.982232,
+      "resolve_ms": 2861.902741,
+      "jvm_create_ms": 16.519028000000002,
+      "open_ms": 738.317984,
+      "entry_ms": 2156.663915,
+      "loader_ms": 163.150399,
+      "mixin_select_ms": 429.050751,
+      "shim_parent_ms": 60.062037,
+      "missing_ms": 0.270178,
+      "lookup_ms": 259.664033,
+      "weave_ms": 75.376879,
+      "rewrite_ms": 141.64727,
+      "define_ms": 338.457047,
+      "run_ms": 1281.186471,
+      "parent_loads": 470,
+      "mod_defines": 4096,
+      "classes_loaded": 12021,
+      "cache_hits": 3998,
+      "classes_transformed": 44,
+      "rss_after_vm_mib": 96.1875,
+      "rss_after_entry_mib": 243.6953125,
+      "peak_rss_mib": 246.36328125,
+      "rss_before_vm_mib": 63.33203125,
+      "heap_after_gc_mib": 23.29473876953125,
+      "heap_committed_mib": 58.75390625,
+      "malloc_mib": 55.657806396484375,
+      "rss_after_gc_mib": 217.94921875,
+      "metaspace_mib": 40.75647735595703,
+      "class_space_mib": 11.204673767089844,
+      "code_cache_mib": 6.72021484375,
+      "wall_s": 5.955908179996186,
+      "archive_ok": true,
+      "gc_count": 84,
+      "gc_full_count": 2,
+      "gc_total_ms": 213.377,
+      "gc_max_ms": 44.339,
+      "trim_ms": 44.646,
+      "committed_after_trim_mib": 40
+     }
+    ]
+   }
+  }
+ },
+ "interpreter": {},
+ "load": [
+  [
+   1.38134765625,
+   1.03369140625,
+   0.45361328125
+  ],
+  [
+   1.2705078125,
+   1.01611328125,
+   0.451171875
+  ],
+  [
+   1.2705078125,
+   1.01611328125,
+   0.451171875
+  ],
+  [
+   1.16845703125,
+   0.9990234375,
+   0.44873046875
+  ],
+  [
+   1.15478515625,
+   0.99951171875,
+   0.4521484375
+  ],
+  [
+   1.14208984375,
+   1.0,
+   0.45556640625
+  ],
+  [
+   1.3603515625,
+   1.0498046875,
+   0.4775390625
+  ],
+  [
+   1.3310546875,
+   1.048828125,
+   0.48046875
+  ],
+  [
+   1.58154296875,
+   1.11328125,
+   0.5078125
+  ],
+  [
+   1.41552734375,
+   1.10546875,
+   0.51953125
+  ],
+  [
+   1.35107421875,
+   1.1015625,
+   0.525390625
+  ],
+  [
+   1.53759765625,
+   1.14794921875,
+   0.54736328125
+  ],
+  [
+   1.52587890625,
+   1.181640625,
+   0.57568359375
+  ],
+  [
+   1.40869140625,
+   1.171875,
+   0.5830078125
+  ],
+  [
+   1.53857421875,
+   1.21240234375,
+   0.6064453125
+  ]
+ ],
+ "variants": {
+  "lowmem": ""
+ },
+ "tick": {},
+ "prime": {
+  "10/lowmem/none": {
+   "wall_s": 1.0731044200001634,
+   "total_ms": 1017.676733,
+   "jvm_create_ms": 17.057757,
+   "archive": {
+    "mode": "none",
+    "requested": 0,
+    "without": [],
+    "hotspot": []
+   },
+   "archive_bytes": 0
+  },
+  "32/lowmem/none": {
+   "wall_s": 2.2419209519939614,
+   "total_ms": 2164.966329,
+   "jvm_create_ms": 16.744126,
+   "archive": {
+    "mode": "none",
+    "requested": 0,
+    "without": [],
+    "hotspot": []
+   },
+   "archive_bytes": 0
+  },
+  "84/lowmem/none": {
+   "wall_s": 4.22007726400625,
+   "total_ms": 4105.30529,
+   "jvm_create_ms": 16.118657000000002,
+   "archive": {
+    "mode": "none",
+    "requested": 0,
+    "without": [],
+    "hotspot": []
+   },
+   "archive_bytes": 0
+  },
+  "168/lowmem/none": {
+   "wall_s": 7.045650847998331,
+   "total_ms": 6883.887531,
+   "jvm_create_ms": 16.222351999999997,
+   "archive": {
+    "mode": "none",
+    "requested": 0,
+    "without": [],
+    "hotspot": []
+   },
+   "archive_bytes": 0
+  },
+  "200/lowmem/none": {
+   "wall_s": 8.37944062599854,
+   "total_ms": 8202.7435,
+   "jvm_create_ms": 15.786407999999998,
+   "archive": {
+    "mode": "none",
+    "requested": 0,
+    "without": [],
+    "hotspot": []
+   },
+   "archive_bytes": 0
+  }
+ },
+ "shared_loads": {}
+}

@@ -1,0 +1,4 @@
+textAfterThrownSort=CME[1, 2, 3, 4, 0]
+sizeAfterThrownSort=CME5
+otherAfterThrownSort=CME[7, 8]
+plainSort=[4, 3, 2, 1]4

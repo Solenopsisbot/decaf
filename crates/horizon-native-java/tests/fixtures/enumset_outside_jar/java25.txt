@@ -1,0 +1,9 @@
+exact=[RED, GREEN, blue]|[]|[RED, GREEN]|[RED, blue]|[RED, GREEN, blue]|[GREEN]|[RED, blue]|[RED, blue]|{RED=r, GREEN=g}|{RED=r, GREEN=g}
+arities=[blue]|[RED, blue]|[RED, GREEN, blue]|[RED, GREEN, blue]|[RED, GREEN, blue]|[RED, GREEN, blue]
+emptyCopies=[]|[]|{}|{}
+addOrder=true|true|false|[RED, blue]
+direction=6|2|3|1|2|3|4|5|6|4|2|2|1|1
+capturedJdk=[NANOSECONDS, MICROSECONDS, MILLISECONDS, SECONDS, MINUTES, HOURS, DAYS]|[]|[SECONDS, MINUTES, HOURS]|[HOURS]|[SECONDS, HOURS]|[SECONDS, HOURS, DAYS]|[SECONDS, MINUTES, HOURS, DAYS]|[NANOSECONDS, SECONDS, MINUTES, HOURS, DAYS]|[NANOSECONDS, MICROSECONDS, SECONDS, MINUTES, HOURS, DAYS]|[NANOSECONDS, MICROSECONDS, MILLISECONDS, MINUTES, DAYS]|[SECONDS, HOURS]|[SECONDS, HOURS]|{SECONDS=s, HOURS=h}|{SECONDS=s, HOURS=h}|[RETAIN_CLASS_REFERENCE, DROP_METHOD_INFO, SHOW_REFLECT_FRAMES, SHOW_HIDDEN_FRAMES]
+errors=java.lang.IllegalArgumentException:GREEN > RED|java.lang.IllegalArgumentException:Collection is empty|java.lang.IllegalArgumentException:blue > RED|java.lang.IllegalArgumentException:Specified map is empty
+nullErrors=java.lang.NullPointerException:Cannot invoke "java.lang.Class.getEnumConstantsShared()" because "klass" is null|java.lang.NullPointerException:Cannot invoke "java.lang.Class.getEnumConstantsShared()" because "klass" is null|java.lang.NullPointerException:Cannot invoke "java.lang.Class.getEnumConstantsShared()" because "klass" is null|java.lang.NullPointerException:Cannot invoke "java.util.Map.isEmpty()" because "m" is null|java.lang.NullPointerException:Cannot read field "keyType" because "m" is null
+fmlMapClass=0

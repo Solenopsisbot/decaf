@@ -1,0 +1,953 @@
+package decaf.rt.fabric;
+
+import decaf.rt.ModClassLoader;
+import decaf.rt.sandbox.Rewrite;
+import decaf.rt.sandbox.Tweaks;
+import decaf.rt.Refused;
+import decaf.rt.Scale;
+import decaf.rt.mixin.Weaving;
+import java.io.IOException;
+import java.net.URL;
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
+import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.MethodHandleDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+
+/** One context loader for the entire selected set, including declared libraries and services. */
+final class FabricClassLoader extends ModClassLoader {
+    // The host models Fabric API, including its implementation state. Only libraries
+    // the game itself ships are parent-first: a mod may bundle its own copy of any other
+    // library (night-config, for instance), and Knot would load that copy first.
+    static final String[] PARENT_FIRST_PREFIXES = {
+        "java.", "decaf.",
+        "net.minecraft.", "com.mojang.",
+        "net.fabricmc.api.", "net.fabricmc.loader.", "net.fabricmc.fabric.",
+        "com.google.gson.", "com.google.common.", "com.google.thirdparty.", "com.google.errorprone.",
+        "org.slf4j.",
+        "it.unimi.dsi.fastutil.", "io.netty.",
+        "org.apache.", "org.joml.", "org.lwjgl.", "org.objectweb.asm.",
+        // H7: Mixin and the MixinExtras the host runs, as Knot shares them with every mod.
+        "org.spongepowered.", "com.llamalad7.mixinextras."
+    };
+    private static final String[][] DOT_PREFIXES_BY_CHAR = prefixesByFirstChar(PARENT_FIRST_PREFIXES, false);
+    private static final String[][] SLASH_PREFIXES_BY_CHAR = prefixesByFirstChar(PARENT_FIRST_PREFIXES, true);
+    private static final String[] NON_ASCII_DOT_PREFIXES = nonAsciiPrefixes(PARENT_FIRST_PREFIXES, false);
+    private static final String[] NON_ASCII_SLASH_PREFIXES = nonAsciiPrefixes(PARENT_FIRST_PREFIXES, true);
+
+    private static final Set<String> PLATFORM_PACKAGES = bootPackages();
+    private static final Set<String> PLATFORM_INTERNAL_PACKAGES = internalPackages(PLATFORM_PACKAGES);
+    /** Second-segment allow-lists for boot-layer packages under {@code com.*} and {@code org.*}. */
+    private static final String[] COM_PLATFORM_SEG2 = platformSecondSegments("com");
+    private static final String[] ORG_PLATFORM_SEG2 = platformSecondSegments("org");
+    private static final boolean PLATFORM_HAS_BARE_COM = PLATFORM_PACKAGES.contains("com");
+    private static final boolean PLATFORM_HAS_BARE_ORG = PLATFORM_PACKAGES.contains("org");
+    /** First segments of boot-layer packages outside {@code java}, {@code com} and {@code org}. */
+    private static final String[] OTHER_PLATFORM_ROOTS = otherPlatformRoots();
+    private static final boolean[] OTHER_PLATFORM_FIRST_ASCII = firstCharTable(OTHER_PLATFORM_ROOTS);
+
+    private static String[][] prefixesByFirstChar(String[] prefixes, boolean slash) {
+        int[] counts = new int[128];
+        for (String p : prefixes) {
+            if (!p.isEmpty() && p.charAt(0) < 128) counts[p.charAt(0)]++;
+        }
+        String[][] buckets = new String[128][];
+        int[] fill = new int[128];
+        for (int i = 0; i < 128; i++) {
+            if (counts[i] > 0) buckets[i] = new String[counts[i]];
+        }
+        for (String p : prefixes) {
+            if (!p.isEmpty() && p.charAt(0) < 128) {
+                int c = p.charAt(0);
+                buckets[c][fill[c]++] = slash ? p.replace('.', '/') : p;
+            }
+        }
+        return buckets;
+    }
+
+    private static String[] nonAsciiPrefixes(String[] prefixes, boolean slash) {
+        int count = 0;
+        for (String p : prefixes) {
+            if (!p.isEmpty() && p.charAt(0) >= 128) count++;
+        }
+        if (count == 0) return null;
+        String[] out = new String[count];
+        int i = 0;
+        for (String p : prefixes) {
+            if (!p.isEmpty() && p.charAt(0) >= 128) {
+                out[i++] = slash ? p.replace('.', '/') : p;
+            }
+        }
+        return out;
+    }
+
+    private static Set<String> bootPackages() {
+        var set = new java.util.HashSet<String>(512);
+        for (Module module : ModuleLayer.boot().modules()) {
+            set.addAll(module.getPackages());
+        }
+        return Set.copyOf(set);
+    }
+
+    private static Set<String> internalPackages(Set<String> dotPackages) {
+        var set = new java.util.HashSet<String>(dotPackages.size() * 2);
+        for (String pkg : dotPackages) {
+            set.add(pkg.replace('.', '/'));
+        }
+        return Set.copyOf(set);
+    }
+
+    private static String[] platformSecondSegments(String root) {
+        String prefix = root + ".";
+        var segs = new java.util.HashSet<String>();
+        for (String pkg : PLATFORM_PACKAGES) {
+            if (!pkg.startsWith(prefix)) continue;
+            int dot = pkg.indexOf('.', prefix.length());
+            segs.add(dot < 0 ? pkg.substring(prefix.length()) : pkg.substring(prefix.length(), dot));
+        }
+        return segs.toArray(new String[0]);
+    }
+
+    private static String[] otherPlatformRoots() {
+        var roots = new java.util.HashSet<String>();
+        for (String pkg : PLATFORM_PACKAGES) {
+            int dot = pkg.indexOf('.');
+            String root = dot < 0 ? pkg : pkg.substring(0, dot);
+            if (!root.equals("java") && !root.equals("com") && !root.equals("org")) {
+                roots.add(root);
+            }
+        }
+        return roots.toArray(new String[0]);
+    }
+
+    private static boolean[] firstCharTable(String[] roots) {
+        boolean[] table = new boolean[128];
+        for (String root : roots) {
+            if (!root.isEmpty()) {
+                char c = root.charAt(0);
+                if (c < 128) table[c] = true;
+            }
+        }
+        return table;
+    }
+    private final Map<String, Integer> refused = new HashMap<>();
+    private final AtomicIntegerArray counts;
+    /** H7: counted loads made on each thread, for Weaving.Owners.countedLoads. */
+    private static final ThreadLocal<long[]> COUNTED_LOADS = ThreadLocal.withInitial(() -> new long[1]);
+    /** Per index of {@link #counts}: whether a load of that class is refused as well as counted. */
+    private final boolean[] refuses;
+    /** H7: the first index of the plugin-state list in {@link #counts}. */
+    private final int pluginStart;
+    /** H7: the real Mixin weave for this mod set, or null when the Mixin libraries are absent. */
+    final Weaving weaving;
+    /** The class whose {@code main} starts the game on this side. */
+    private final String launchClass;
+    private final boolean checkGameFiles;
+    private volatile String[] gameFileChanges = {"?"};
+    private volatile boolean reselected;
+    private final Tweaks.Table gameFileTweaks;
+    final boolean emptyServerArguments;
+    private final long optionsSession;
+    // Zero means the module set was not selected. A negative value refuses
+    // a selected but shadowed set. Neither can enable a launch-local factory.
+    final long transferEpoch;
+    private final boolean blockEntities;
+    final boolean verifiedBlockEntities;
+
+    // Fabric API 0.168.0+26.3. This plugin reads the selected mods' custom
+    // metadata lazily. The generated parent shim cannot run that code and
+    // the Mixin service must never instantiate a parent shim as a plugin.
+    private static final String INDIGO =
+            "net.fabricmc.fabric.impl.client.indigo.IndigoMixinConfigPlugin";
+    private static final String INDIGO_SHA256 =
+            "934ac8f2002a53fcf5a095d44cfd1ce97625ff362058b2556b5d4f59941f0d47";
+    private final boolean indigo;
+    final boolean lattice;
+    final IMBlockerVersion imblocker;
+    /** {@link Weaving#open}'s rows: every config the launch selected, in Fabric's order. */
+    final String[] mixinRows;
+    private boolean kuma;
+    private final boolean clientMods;
+    /** P8: a 26.3 dedicated server, where CreativeCore's pinned accessor is selected as well. */
+    private final boolean serverMaps;
+    private final Map<String, ClientMapAccessor> accessors = new HashMap<>();
+
+    private static boolean selectsIndigo(String side, String[] rows) {
+        if (!"CLIENT".equals(side)) return false;
+        for (int i = 0; i < rows.length; i += 4) {
+            if ("fabric-renderer-indigo".equals(rows[i])
+                    && "fabric-renderer-indigo.mixins.json".equals(rows[i + 1])) return true;
+        }
+        return false;
+    }
+
+    // fdcd7c055 combines both 26.3 distributions. The dedicated server has no client
+    // application class (see docs/hotspot/shims.md). Scope the negative lookup to
+    // that exact indexed parent shim and retain normal selection if a mod supplies it.
+    private static final String CLIENT_APP = "net/minecraft/client/Minecraft";
+    private static final String CLIENT_RESOURCE = CLIENT_APP + ".class";
+    private static final String CLIENT_CATEGORY = "net/minecraft/client/gui/screens/recipebook/SearchRecipeBookCategory";
+    private static final String CATEGORY_RESOURCE = CLIENT_CATEGORY + ".class";
+    private final boolean clientAppAbsent;
+    private final boolean clientCategoryAbsent;
+
+    // Pin the parent-first definitions as well as the bridge's facts and routes.
+    // Hash only these fixed, local shim resources, without initializing a class.
+    static boolean pinnedServerShims() {
+        return pinnedShim(CLIENT_RESOURCE,
+                        "f8621660df8c91611e773125baf7b0c6c4abd62a949829bebf9aba375c2d4129")
+                && pinnedShim("net/fabricmc/loader/api/FabricLoader.class",
+                        "35eeddbd5736e4524158f05947229ab5c4c6b44198cefbb7537ba0059b6c54a0")
+                && pinnedShim("net/fabricmc/loader/FabricLoader.class",
+                        "0e459e4ce26dab96e7dc51aa1d395f2be7aa1a650670d5d15953d6feb101f03e");
+    }
+
+    static boolean pinnedMixinExtrasBootstrap() {
+        return pinnedShim("com/llamalad7/mixinextras/MixinExtrasBootstrap.class",
+                "89c9354e735f91b52f7739954a1376c452bc8d708d2a90d877f0e089c406e314");
+    }
+
+    private volatile Boolean kotlinAdapter;
+
+    /**
+     * Whether the {@code KotlinAdapter} this launch would define is the one
+     * {@link KotlinEntrypoints} models. The jar's own bytes decide: Fabric Loader 0.20.1
+     * instantiates its adapters before Mixin starts, so no Mixin changes that class.
+     */
+    boolean pinnedKotlinAdapter() {
+        // No monitor: the caller holds its declaration's. Two callers read the same bytes.
+        Boolean known = kotlinAdapter;
+        if (known == null) {
+            URL url = findResource(KotlinEntrypoints.ADAPTER.replace('.', '/') + ".class");
+            boolean pinned = false;
+            if (url != null) {
+                try (var in = openResource(url)) {
+                    pinned = decaf.rt.sandbox.AsyncFiles.digest(in.readAllBytes())
+                            .equals(KotlinEntrypoints.ADAPTER_SHA256);
+                } catch (IOException unreadable) {
+                    // Not the known adapter.
+                }
+            }
+            kotlinAdapter = known = pinned;
+        }
+        return known;
+    }
+
+    static boolean pinnedShim(String path, String sha256) {
+        URL url = FabricClassLoader.class.getClassLoader().getResource(path);
+        if (url == null || !(url.getProtocol().equals("file") || url.toExternalForm().startsWith("jar:file:"))) {
+            return false;
+        }
+        try (var in = decaf.rt.sandbox.ClassInputs.open(url)) {
+            return decaf.rt.sandbox.AsyncFiles.digest(in.readAllBytes()).equals(sha256);
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
+    @Override
+    protected boolean absentOnSide(String name) {
+        return clientAppAbsent && (name.equals(CLIENT_APP) || name.equals("net.minecraft.client.Minecraft"))
+                || clientCategoryAbsent && (name.equals(CLIENT_CATEGORY)
+                        || name.equals("net.minecraft.client.gui.screens.recipebook.SearchRecipeBookCategory"));
+    }
+
+    private boolean absentResource(String name) {
+        return clientAppAbsent && name.equals(CLIENT_RESOURCE) || clientCategoryAbsent && name.equals(CATEGORY_RESOURCE);
+    }
+
+    /**
+     * Realpack-r22: the rewrite cache's context with the pack's class-tweaker table
+     * ({@link decaf.rt.sandbox.Tweaks#read}), which decides which sites are counted. An empty
+     * table leaves the context as it was.
+     */
+    private static String tweakContext(String weave, String tweaks) {
+        if (tweaks.isEmpty()) return weave;
+        return decaf.rt.sandbox.ClassInputs.digest(("tweaks\n" + weave + "\n" + tweaks)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /**
+     * @param weaveRefused classes H5a refuses because a selected weave changes them (H7)
+     * @param weaveCounted classes H5a counts for the same reason
+     * @param pluginCounted classes whose static state only an interpreted config plugin set
+     *     (H7 adversarial round: Collective's {@code DuskConfig} classes)
+     * @param mixinRows {@link Weaving#open}'s rows; when the real Mixin runs, it weaves those
+     *     classes itself, so the two weave lists are not applied. It also reruns the plugins, so
+     *     a plugin-state load counts only while {@link Weaving#pluginExact} is false. The
+     *     counts array keeps all five lists in order: refused, counted, weaveRefused,
+     *     weaveCounted, pluginCounted.
+     */
+    FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
+            String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey,
+            boolean pinnedServer, boolean emptyServerArguments, boolean transfer) throws IOException {
+        this(jars, facts, refused, counted, weaveRefused, weaveCounted, pluginCounted, side, mixinRows,
+                configKey, pinnedServer, emptyServerArguments, transfer, false);
+    }
+
+    FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
+            String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey,
+            boolean pinnedServer, boolean emptyServerArguments, boolean transfer, boolean blockEntities) throws IOException {
+        this(jars, facts, refused, counted, weaveRefused, weaveCounted, pluginCounted, side, mixinRows,
+                configKey, pinnedServer, emptyServerArguments, transfer, blockEntities, null);
+    }
+
+    FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
+            String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey,
+            boolean pinnedServer, boolean emptyServerArguments, boolean transfer, boolean blockEntities,
+            byte[] clientVersion) throws IOException {
+        this(jars, facts, refused, counted, weaveRefused, weaveCounted, pluginCounted, side, mixinRows,
+                configKey, pinnedServer, emptyServerArguments, transfer, blockEntities, clientVersion, Tweaks.read(jars, facts,
+                        pinnedServer && "SERVER".equals(side) && mixinRows.length == 0));
+    }
+
+    private FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted,
+            String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side,
+            String[] mixinRows, String configKey, boolean pinnedServer, boolean emptyServerArguments,
+            boolean transfer, boolean blockEntities, byte[] clientVersion, Tweaks.Table table) throws IOException {
+        // The five guards can change independently of class resources and the tweak table.
+        // A newly guarded package needs the original load and its normal guard accounting.
+        String[][] lists = {refused, counted, weaveRefused, weaveCounted, pluginCounted};
+        boolean clientPlugin = selectsIndigo(side, mixinRows);
+        boolean versionReader = LatticeVersion.selected(side, mixinRows);
+        boolean localOptions = emptyServerArguments && ServerOptions.unguarded(lists, table);
+        // Use this loader's immutable snapshot for both the plan and the rewrite cache.
+        super(jars, facts, FabricClassLoader.class.getClassLoader(),
+                tweakContext(Weaving.context(side, mixinRows), table.digest())
+                        + "\nside\n" + side // Weaving.context is empty for launches without Mixin.
+                        + (pinnedServer ? "\npinned-server" : "")
+                        + (emptyServerArguments ? "\nempty-server-arguments" : "")
+                        + (localOptions ? "\nlocal-server-options" : "")
+                        + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v2" : "")
+                        + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
+                        + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
+                        + (versionReader ? "\nlattice-world-version-v2-" + LatticeVersion.DIGEST : "")
+                        + (clientVersion == null ? "" : "\nimblocker-protocol-v1-" + IMBlockerVersion.DIGEST)
+                        + (transfer ? "\ntransfer-api-8.0.29" : "")
+                        + (transfer && blockEntities ? "\nobject-builder-24.1.15" : "")
+                        + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table,
+                versionReader ? "version.json" : null);
+        clientMods = "CLIENT".equals(side) && hasSurface(FABRIC_26_3);
+        imblocker = clientMods && clientVersion != null ? new IMBlockerVersion(clientVersion) : null;
+        this.mixinRows = mixinRows;
+        serverMaps = "SERVER".equals(side) && hasSurface(FABRIC_26_3);
+        indigo = clientPlugin && hasSurface(FABRIC_26_3);
+        lattice = versionReader && hasSurface(FABRIC_26_3) && !cacheResourceVisible;
+        launchClass = "SERVER".equals(side) ? "net.minecraft.server.Main" : "net.minecraft.client.main.Main";
+        checkGameFiles = configKey.startsWith("game-file-effects-v2:");
+        gameFileTweaks = table;
+        boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
+        this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
+        clientAppAbsent = release
+                && isShim(CLIENT_APP) && findResource(CLIENT_RESOURCE) == null;
+        // The class tweaker is a transform on load. A declaration targeting a
+        // client enum does not create the enum on a dedicated server.
+        clientCategoryAbsent = release && isShim(CLIENT_CATEGORY) && findResource(CATEGORY_RESOURCE) == null
+                && pinnedShim(CATEGORY_RESOURCE, "11db81947849d308295da9ee77b43f0e4b06e006a08a6e70048ac874243d2e26");
+        optionsSession = this.emptyServerArguments && localOptions ? decaf.rt.Bridge.serverOptionSession() : 0;
+        transferEpoch = !transfer ? 0
+                : TransferApi.verify(this) && decaf.rt.Bridge.apiEpoch() > 0 ? decaf.rt.Bridge.apiEpoch() : -1;
+        this.blockEntities = transfer && blockEntities;
+        verifiedBlockEntities = this.blockEntities && transferEpoch > 0 && BlockEntityBuilders.verify(this);
+        int total = 0;
+        for (String[] list : lists) total += list.length;
+        counts = new AtomicIntegerArray(total);
+        refuses = new boolean[total];
+        // H7 (docs/hotspot/mixin.md): no config, no Mixin, and no startup cost. Opening reads
+        // configs and class bytes but loads no mod class: selection waits for start().
+        // H9 (docs/hotspot/scale.md): reading the configs is the MIXIN_OPEN phase.
+        Scale.begin();
+        try {
+        weaving = mixinRows.length == 0 ? null : Weaving.open(this, new Weaving.Owners() {
+            @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
+            @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
+            @Override public boolean shimAccessor(String mod, String path, String name) {
+                if (clientMods && mod.equals("kuma_api") && path.equals("kuma_api.mixins.json")
+                        && name.equals(ClientKeyAccessor.ACCESSOR.replace('/', '.'))
+                        && isShim(ClientKeyAccessor.MAPPING) && owner(name) == Weaving.MOD
+                        && owner(ClientKeyAccessor.MAPPING.replace('/', '.')) == Weaving.PARENT) {
+                    kuma = ClientKeyAccessor.selected(FabricClassLoader.this, path);
+                    return kuma;
+                }
+                ClientMapAccessor getter = clientMods || serverMaps ? ClientMapAccessor.named(name, clientMods) : null;
+                if (getter == null || !getter.mod().equals(mod) || !getter.config().equals(path)
+                        || !isShim(getter.target()) || owner(name) != Weaving.MOD
+                        || owner(getter.target().replace('/', '.')) != Weaving.PARENT) return false;
+                URL url = findResource(name.replace('.', '/') + ".class");
+                if (url == null) return false;
+                try (var in = openResource(url)) {
+                    if (!getter.digest().equals(decaf.rt.sandbox.AsyncFiles.digest(in.readAllBytes()))) return false;
+                } catch (IOException unreadable) {
+                    return false;
+                }
+                accessors.put(getter.source(), getter);
+                return true;
+            }
+            @Override public long countedLoads() { return COUNTED_LOADS.get()[0]; }
+            @Override public void reselecting() {
+                if (checkGameFiles && !reselected) {
+                    reselected = true;
+                    decaf.rt.Bridge.gameFileReselected();
+                }
+            }
+            @Override public void reselected(java.util.Map<String, String> kept) { weaveReselected(kept); }
+        }, side, mixinRows);
+        } finally {
+            Scale.end(Scale.MIXIN_OPEN);
+        }
+        // H7: until startWeaving, plugins may still choose which mixins apply.
+        if (weaving != null) weaveSelecting();
+        else if (checkGameFiles) gameFileChanges = changes(new String[0]);
+        int[] start = new int[lists.length];
+        for (int l = 0, at = 0; l < lists.length; at += lists[l].length, l++) start[l] = at;
+        pluginStart = start[4];
+        // A class on a refused list wins over the same class on a counted one; a plugin-state
+        // class on any other list takes that list's rule.
+        for (int l : weaving == null ? new int[] {4, 3, 1, 2, 0} : new int[] {4, 1, 0}) {
+            for (int i = 0; i < lists[l].length; i++) {
+                this.refused.put(lists[l][i], start[l] + i);
+                refuses[start[l] + i] = l == 0 || l == 2;
+            }
+        }
+    }
+
+    // Both 0.168.0 interfaces declare defaults, so the VM initializes them
+    // before the implementing class. The pinned originals have no <clinit>
+    // and no superinterfaces. This establishes no behavior for their methods.
+    private static final String BLOCK_ENTITY_INTERFACE =
+            "net/fabricmc/fabric/api/object/builder/v1/block/entity/FabricBlockEntityType";
+    private static final String BUILDER_INTERFACE =
+            "net/fabricmc/fabric/api/object/builder/v1/entity/FabricEntityType$Builder";
+
+    boolean entityOwnerKnown(String owner) {
+        if (reselected || gameFileTweaks.enums().containsKey(owner)
+                || (weaving != null && weaving.selectionUncertain(owner))) return false;
+        Set<String> added = gameFileTweaks.injected().get(owner);
+        if (added == null) return true;
+        String iface = switch (owner) {
+            case "net/minecraft/world/level/block/entity/BlockEntityType" -> BLOCK_ENTITY_INTERFACE;
+            case "net/minecraft/world/entity/EntityType$Builder" -> BUILDER_INTERFACE;
+            default -> null;
+        };
+        if (iface == null || !added.equals(Set.of(iface))
+                || gameFileTweaks.injected().containsKey(iface)
+                || gameFileTweaks.enums().containsKey(iface)
+                || decaf.rt.GameMixins.targeted(iface)
+                || (weaving != null && (weaving.selectionUncertain(iface)
+                        || weaving.keptTargets().containsKey(iface.replace('/', '.'))))) return false;
+        boolean block = BLOCK_ENTITY_INTERFACE.equals(iface);
+        try {
+            return TransferApi.verify(this, Map.of(iface + ".class", block
+                    ? "b6b918d647e2d2cb442c829226078f2a5fe9a69eb9cd644f362eaa39a84a17f8"
+                    : "5b41ab57f7944dc67d8f138c998795bb3a200036adfb196b529170c2deae86f7"),
+                    Map.of(iface.replace('/', '.'), block
+                    ? "262362aefbbdbe5f22567549811b9f525ea748881f23a9bc97dfc0f288eac8da"
+                    : "df0748a987a6211072b49f0ede0c29f567f310cf132099becfb5e05c0bdcf29a"));
+        } catch (IOException unknown) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether every mixin that may be on {@code owner} is known and no class tweak adds an
+     * interface or a constant to it. Unlike {@link #entityOwnerKnown}, a plugin's vote on one of
+     * those mixins may be uncertain, so this only serves a proof that holds with and without each.
+     */
+    boolean entityOwnerBounded(String owner) {
+        return !reselected && !gameFileTweaks.enums().containsKey(owner)
+                && !gameFileTweaks.injected().containsKey(owner)
+                && weaving != null && weaving.selectionBounded();
+    }
+
+    /** Whether a mod's access widener makes {@code owner#name:descriptor} accessible. */
+    boolean fieldOpened(String field) {
+        return (gameFileTweaks.fields().getOrDefault(field, 0) & 1) != 0;
+    }
+
+    private String[] changes(String[] hooks) {
+        if (!emptyServerArguments) return new String[]{"?"};
+        var changed = new java.util.TreeSet<>(gameFileTweaks.classes().keySet());
+        changed.addAll(gameFileTweaks.injected().keySet());
+        changed.addAll(gameFileTweaks.enums().keySet());
+        for (String field : gameFileTweaks.fields().keySet()) changed.add(field.substring(0, field.indexOf('#')));
+        java.util.Collections.addAll(changed, hooks);
+        return changed.toArray(String[]::new);
+    }
+
+    String[] gameFileChanges() {
+        return reselected ? new String[]{"?"} : gameFileChanges;
+    }
+
+    /** H7: where this loader takes a class from, as {@link #loadClass} decides it. */
+    private int owner(String name) {
+        if (absentOnSide(name)) return Weaving.ABSENT;
+        String path = name.replace('.', '/') + ".class";
+        if ((!parentFirst(name) || localClass(name)) && findResource(path) != null) return Weaving.MOD;
+        if (getParent().getResource(path) != null) return Weaving.PARENT;
+        return findResource(path) != null ? Weaving.MOD : Weaving.ABSENT;
+    }
+
+    @Override
+    protected byte[] weave(String name, byte[] bytes) {
+        if (indigo && INDIGO.equals(name) && !INDIGO_SHA256.equals(decaf.rt.sandbox.AsyncFiles.digest(bytes))) {
+            throw decaf.rt.Bridge.refuse(name + ": selected Indigo plugin changed");
+        }
+        if (transferClass(name) && !TransferApi.matches(name, bytes) && !BlockEntityBuilders.matches(name, bytes)) {
+            throw decaf.rt.Bridge.refuse(name + ": selected transfer implementation changed");
+        }
+        byte[] result = weaving == null ? bytes : weaving.weave(name, bytes);
+        if (kuma && name.equals(ClientKeyAccessor.BINDING.replace('/', '.'))
+                && !ClientKeyAccessor.BINDING_DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
+            throw decaf.rt.Bridge.countAndRefuse(ClientKeyAccessor.BINDING, "<load>", "()V", "unverified Kuma binding");
+        }
+        if (lattice && LatticeVersion.PLUGIN.equals(name)
+                && !LatticeVersion.DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
+            throw decaf.rt.Bridge.refuse(name + ": selected Lattice plugin changed");
+        }
+        return verifiedBlockEntities ? BlockEntityBuilders.adapt(name, result) : result;
+    }
+
+    @Override
+    protected byte[] generateClass(String name) {
+        return weaving == null ? null : weaving.generate(name);
+    }
+
+    @Override
+    public boolean hasExcludedMixins() {
+        return weaving != null && weaving.hasExcludedMixins();
+    }
+
+    @Override
+    public void noteLateMixinConfig() {
+        if (weaving != null) {
+            weaving.noteLateConfig();
+        } else if (decaf.rt.mixin.Counted.isBound()) {
+            // Launch started with zero Mixin configs, then code called Mixins.addConfiguration.
+            decaf.rt.mixin.Counted.decided(new String[] {"*\tglobal"});
+        }
+    }
+
+    int[] refusedCounts() {
+        int[] result = new int[counts.length()];
+        for (int i = 0; i < result.length; i++) result[i] = counts.get(i);
+        return result;
+    }
+
+    // The host models Fabric API, including its implementation state. Only libraries
+    // the game itself ships are parent-first: a mod may bundle its own copy of any other
+    // library (night-config, for instance), and Knot would load that copy first.
+    static boolean parentFirst(String name) {
+        return parentFirst(name, name.length(), '.');
+    }
+
+    static boolean parentFirstResource(String name) {
+        int end = name.length() - 6;
+        // Strict allow-list: only scan in slash form when there is no literal '.' in [0, end),
+        // matching name.substring(0, end).replace('/', '.') for every possible string.
+        if (name.indexOf('.') == end) {
+            return parentFirst(name, end, '/');
+        }
+        return parentFirst(name.substring(0, end).replace('/', '.'));
+    }
+
+    static boolean parentFirstInternal(String name) {
+        if (name.indexOf('.') < 0) {
+            return parentFirst(name, name.length(), '/');
+        }
+        return parentFirst(name.replace('/', '.'));
+    }
+
+    private static boolean matchesAnySegment(String name, int start, int len, String[] segments) {
+        for (String seg : segments) {
+            if (seg.length() == len && name.regionMatches(start, seg, 0, len)) return true;
+        }
+        return false;
+    }
+
+    private static boolean inPlatformPackages(String name, int end, char sep) {
+        int lastSep = name.lastIndexOf(sep, end - 1);
+        if (lastSep < 0) return false;
+        Set<String> set = sep == '.' ? PLATFORM_PACKAGES : PLATFORM_INTERNAL_PACKAGES;
+        return set.contains(name.substring(0, lastSep));
+    }
+
+    private static boolean parentFirst(String name, int end, char sep) {
+        if (end <= 0) return false;
+        char c0 = name.charAt(0);
+        String[] bucket = c0 < 128
+                ? (sep == '.' ? DOT_PREFIXES_BY_CHAR[c0] : SLASH_PREFIXES_BY_CHAR[c0])
+                : (sep == '.' ? NON_ASCII_DOT_PREFIXES : NON_ASCII_SLASH_PREFIXES);
+        if (bucket != null) {
+            for (String prefix : bucket) {
+                if (end >= prefix.length() && name.startsWith(prefix)) return true;
+            }
+        }
+        int firstSep = name.indexOf(sep);
+        if (firstSep <= 0 || firstSep >= end) return false;
+        if (c0 == 'c' && firstSep == 3 && name.startsWith("com")) {
+            int secondSep = name.indexOf(sep, 4);
+            if (secondSep < 0 || secondSep >= end) return PLATFORM_HAS_BARE_COM;
+            return matchesAnySegment(name, 4, secondSep - 4, COM_PLATFORM_SEG2)
+                    && inPlatformPackages(name, end, sep);
+        }
+        if (c0 == 'o' && firstSep == 3 && name.startsWith("org")) {
+            int secondSep = name.indexOf(sep, 4);
+            if (secondSep < 0 || secondSep >= end) return PLATFORM_HAS_BARE_ORG;
+            return matchesAnySegment(name, 4, secondSep - 4, ORG_PLATFORM_SEG2)
+                    && inPlatformPackages(name, end, sep);
+        }
+        if (c0 < 128 && !OTHER_PLATFORM_FIRST_ASCII[c0]) return false;
+        return matchesAnySegment(name, 0, firstSep, OTHER_PLATFORM_ROOTS)
+                && inPlatformPackages(name, end, sep);
+    }
+
+    private static final ClassDesc ENTRYPOINTS = ClassDesc.of("decaf.rt.fabric.Entrypoints");
+    private static final MethodTypeDesc GET_ENTRYPOINTS_DESC =
+            MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
+    private static final MethodTypeDesc INVOKE_ENTRYPOINTS_DESC =
+            MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V");
+
+    /** A mod's {@code invokeEntrypoints(String, Class, Consumer)}, answered by {@code Entrypoints}. */
+    private static boolean invokeEntrypointsQuery(InvokeInstruction call) {
+        if (!call.name().equalsString("invokeEntrypoints")
+                || !call.type().equalsString("(Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V")) {
+            return false;
+        }
+        String owner = call.owner().asInternalName();
+        return call.opcode() == Opcode.INVOKEINTERFACE
+                ? owner.equals("net/fabricmc/loader/api/FabricLoader")
+                : call.opcode() == Opcode.INVOKEVIRTUAL && owner.equals("net/fabricmc/loader/FabricLoader");
+    }
+    /**
+     * Both spellings a mod can compile: the API interface's ({@code INVOKEINTERFACE}) and the
+     * deprecated {@code net.fabricmc.loader.FabricLoader} class's ({@code INVOKEVIRTUAL}, realpack-r6
+     * NB4; its {@code INSTANCE} is the same loader). {@code Entrypoints} answers only this launch's
+     * loader and dispatches any other receiver to its own method.
+     */
+    private static boolean entrypointQuery(InvokeInstruction call, String name) {
+        if (!call.name().equalsString(name)
+                || !call.type().equalsString("(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;")) {
+            return false;
+        }
+        String owner = call.owner().asInternalName();
+        return call.opcode() == Opcode.INVOKEINTERFACE
+                ? owner.equals("net/fabricmc/loader/api/FabricLoader")
+                : call.opcode() == Opcode.INVOKEVIRTUAL && owner.equals("net/fabricmc/loader/FabricLoader");
+    }
+
+    boolean canModelOptions() {
+        return optionsSession != 0 && (weaving == null || weaving.untouchedPackage("joptsimple."))
+                && ServerOptions.absent(this::unprovided);
+    }
+
+    boolean activeOptionSession() {
+        return optionsSession != 0 && optionsSession == decaf.rt.Bridge.serverOptionSession();
+    }
+
+    @Override
+    protected Map<String, Map<Integer, java.util.function.Consumer<CodeBuilder>>> localLibraryPlans(
+            ClassModel model, Set<String> rewritten, byte[] bytes) {
+        if (imblocker != null && model.thisClass().name().equalsString(IMBlockerVersion.UTIL)) {
+            return IMBlockerVersion.plan(model, bytes, e -> tweakPlan(IMBlockerVersion.UTIL, e) != null);
+        }
+        if (optionsSession != 0 && ServerOptions.referencesParser(model) && canModelOptions()) {
+            String caller = model.thisClass().asInternalName();
+            return ServerOptions.plan(model, rewritten, element -> tweakPlan(caller, element) != null);
+        }
+        return Map.of();
+    }
+
+    private boolean launchArgumentsQuery(InvokeInstruction call) {
+        if (!emptyServerArguments || !call.name().equalsString("getLaunchArguments")
+                || !call.type().equalsString("(Z)[Ljava/lang/String;")) return false;
+        String owner = call.owner().asInternalName();
+        return call.opcode() == Opcode.INVOKEINTERFACE && call.isInterface()
+                && owner.equals("net/fabricmc/loader/api/FabricLoader")
+                || call.opcode() == Opcode.INVOKEVIRTUAL && !call.isInterface()
+                && owner.equals("net/fabricmc/loader/FabricLoader") && isShim(owner);
+    }
+
+    private static final ClassDesc MOD_CONTAINER = ClassDesc.of("net.fabricmc.loader.api.ModContainer");
+
+    /**
+     * realpack-r5b: the {@code Entrypoints} method a call to one of an entrypoint container's
+     * three methods is rewritten to, or null. Both spellings a mod can compile count: the
+     * interface's ({@code INVOKEINTERFACE EntrypointContainer}) and the implementation's
+     * ({@code INVOKEVIRTUAL EntrypointContainerImpl}, a {@code public final} class mod code can
+     * name). {@code Entrypoints} answers the containers it built and dispatches any other receiver
+     * to its own method.
+     */
+    private static String containerCall(InvokeInstruction call) {
+        String owner = call.owner().asInternalName();
+        boolean shape = call.opcode() == Opcode.INVOKEINTERFACE
+                ? owner.equals("net/fabricmc/loader/api/entrypoint/EntrypointContainer")
+                : call.opcode() == Opcode.INVOKEVIRTUAL
+                        && owner.equals("net/fabricmc/loader/impl/entrypoint/EntrypointContainerImpl");
+        if (!shape) return null;
+        return containerMethod(call.name().stringValue(), call.type().stringValue());
+    }
+
+    /** {@link #containerCall}'s {@code Entrypoints} method for a container method's name and type. */
+    private static String containerMethod(String name, String type) {
+        return switch (name) {
+            case "getEntrypoint" -> type.equals("()Ljava/lang/Object;") ? "containerGetEntrypoint" : null;
+            case "getProvider" -> type.equals("()Lnet/fabricmc/loader/api/ModContainer;") ? "containerGetProvider" : null;
+            case "getDefinition" -> type.equals("()Ljava/lang/String;") ? "containerGetDefinition" : null;
+            default -> null;
+        };
+    }
+
+    /**
+     * wave-1220 P2: a method reference to one of a container's three methods
+     * ({@code EntrypointContainer::getEntrypoint}, as Simple Voice Chat maps its plugin
+     * containers with {@code stream().map(...)}) links to the same {@code Entrypoints} method as
+     * the call written out ({@link #containerCall}), so its containers answer the instance
+     * Fabric's {@code getEntrypoint()} builds instead of the host's counted answer. Only a plain
+     * {@code LambdaMetafactory.metafactory} site: an {@code altMetafactory} one may be
+     * serializable, and its serialized form names the implementation. The static method takes
+     * the receiver as {@code Object}, which {@code LambdaMetafactory} accepts for the site's
+     * {@code EntrypointContainer} parameter, and its result is cast back by the site's own
+     * erased return type, as the call written out's is.
+     */
+    @Override
+    protected DirectMethodHandleDesc lambdaImplementation(InvokeDynamicInstruction idi) {
+        if (!idi.bootstrapMethod().methodName().equals("metafactory") || idi.bootstrapArgs().size() != 3
+                || !(idi.bootstrapArgs().get(1) instanceof DirectMethodHandleDesc target)) {
+            return null;
+        }
+        // Only an unbound reference (`EntrypointContainer::getEntrypoint`, no captured
+        // arguments) can be relinked. A bound one (`c::getEntrypoint`) captures the receiver,
+        // and LambdaMetafactory requires a captured argument's type to match the
+        // implementation's parameter exactly, so the static `(Object)` method would fail to
+        // link with LambdaConversionException where real Fabric links. Leave it on the
+        // ordinary path, which counts the call.
+        if (idi.typeSymbol().parameterCount() != 0) return null;
+        String owner = target.owner().descriptorString();
+        boolean shape = target.kind() == DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL
+                ? owner.equals("Lnet/fabricmc/loader/api/entrypoint/EntrypointContainer;")
+                : target.kind() == DirectMethodHandleDesc.Kind.VIRTUAL
+                        && owner.equals("Lnet/fabricmc/loader/impl/entrypoint/EntrypointContainerImpl;");
+        if (!shape) return null;
+        String container = containerMethod(target.methodName(), target.lookupDescriptor());
+        if (container == null) return null;
+        return MethodHandleDesc.ofMethod(DirectMethodHandleDesc.Kind.STATIC, ENTRYPOINTS, container,
+                MethodTypeDesc.ofDescriptor(container.equals("containerGetDefinition")
+                        ? "(Ljava/lang/Object;)Ljava/lang/String;" : "(Ljava/lang/Object;)Ljava/lang/Object;"));
+    }
+
+    @Override
+    protected boolean clientVersionSurface() {
+        return clientMods;
+    }
+
+    @Override
+    protected boolean hasFabricLoader() {
+        return true;
+    }
+
+    // Decaf's own entrypoint query joins the methods a weave rewrites: the JDK dispatches a
+    // proxy itself, so the query reaches the host's declarations instead. Hooked directly into
+    // ModClassLoader's single-pass scan to avoid scanning every method's bytecode twice.
+    @Override
+    protected boolean needsCustomRewrite(CodeElement element) {
+        if (kuma && ClientKeyAccessor.relevant(element)) return true;
+        if (!(element instanceof InvokeInstruction call)) return false;
+        return (!accessors.isEmpty() && ClientMapAccessor.proxyCall(call))
+                || launchArgumentsQuery(call)
+                || entrypointQuery(call, "getEntrypoints")
+                || entrypointQuery(call, "getEntrypointContainers")
+                || invokeEntrypointsQuery(call)
+                || containerCall(call) != null;
+    }
+
+    @Override
+    protected void rewrite(CodeBuilder code, CodeElement element, String source, int siteOffset,
+            Rewrite.Pass sandboxPass) {
+        if (kuma && ClientKeyAccessor.rewrite(code, element, source, siteOffset)) return;
+        if (lattice && LatticeVersion.rewrite(code, source, siteOffset, element)) return;
+        if (element instanceof InvokeInstruction call) {
+            if (siteOffset == 0 && !accessors.isEmpty() && ClientMapAccessor.proxyCall(call)) {
+                var getter = accessors.get(source);
+                if (getter != null && getter.target().equals(call.owner().asInternalName())) {
+                    getter.emit(code, serverMaps);
+                    return;
+                }
+            }
+            String container;
+            if (launchArgumentsQuery(call) && tweakPlan(source.substring(0, source.lastIndexOf('#')), call) == null) {
+                // Preserve symbolic owner resolution through this loader's load guards.
+                code.ldc(call.owner().asSymbol()).pop().invokestatic(ENTRYPOINTS, "getLaunchArguments",
+                        MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Z)[Ljava/lang/String;"));
+                return;
+            } else if (entrypointQuery(call, "getEntrypoints")) {
+                code.invokestatic(ENTRYPOINTS, "getEntrypoints", GET_ENTRYPOINTS_DESC);
+                return;
+            } else if (entrypointQuery(call, "getEntrypointContainers")) {
+                code.invokestatic(ENTRYPOINTS, "getEntrypointContainers", GET_ENTRYPOINTS_DESC);
+                return;
+            } else if (invokeEntrypointsQuery(call)) {
+                code.invokestatic(ENTRYPOINTS, "invokeEntrypoints", INVOKE_ENTRYPOINTS_DESC);
+                return;
+            } else if ((container = containerCall(call)) != null) {
+                switch (container) {
+                    case "containerGetDefinition" -> code.invokestatic(ENTRYPOINTS, container,
+                            MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/String;"));
+                    default -> {
+                        code.invokestatic(ENTRYPOINTS, container,
+                                MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/Object;"));
+                        if (container.equals("containerGetProvider")) code.checkcast(MOD_CONTAINER);
+                    }
+                }
+                return;
+            }
+        }
+        super.rewrite(code, element, source, siteOffset, sandboxPass);
+    }
+
+    private boolean localClass(String name) {
+        return (indigo && INDIGO.equals(name)) || transferClass(name);
+    }
+
+    private boolean transferClass(String name) {
+        return transferEpoch != 0 && (TransferApi.contains(name)
+                || blockEntities && BlockEntityBuilders.contains(name));
+    }
+
+    @Override
+    protected boolean localImplementation(String internal) {
+        return (indigo || transferEpoch != 0) && internal.startsWith("net/fabricmc/fabric/")
+                && localClass(internal.replace('/', '.'));
+    }
+
+    @Override
+    protected CodeTransform implementationGuard(ClassModel owner, MethodModel method, CodeTransform next) {
+        return transferClass(owner.thisClass().asInternalName().replace('/', '.'))
+                ? TransferApi.guard(owner, method, next) : next;
+    }
+
+    // Classfile hierarchy queries must see the same bytes that loadClass defines.
+    @Override
+    public java.util.Enumeration<URL> getResources(String name) throws IOException {
+        if (absentResource(name)) return java.util.Collections.emptyEnumeration();
+        return super.getResources(name);
+    }
+
+    @Override
+    public URL getResource(String name) {
+        if (absentResource(name)) return null;
+        if (name.endsWith(".class") && (!parentFirstResource(name) || ((indigo || transferEpoch != 0)
+                && localImplementation(name.substring(0, name.length() - 6))))) {
+            URL selected = findResource(name);
+            if (selected != null) return selected;
+        }
+        return super.getResource(name);
+    }
+
+    // The rewrite cache fingerprints the copy this loader would define, not just a local one.
+    @Override
+    protected boolean childFirst(String name) {
+        return !parentFirstInternal(name) || localImplementation(name);
+    }
+
+    @Override
+    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        // H9: this loader's own lookup (guards, the resource search) is LOOKUP; the parent's
+        // load and findClass are timed inside it and charged to their own phases.
+        Scale.begin();
+        try {
+            return lookUp(name, resolve);
+        } finally {
+            Scale.end(Scale.LOOKUP);
+        }
+    }
+
+    private Class<?> lookUp(String name, boolean resolve) throws ClassNotFoundException {
+        Integer index = refused.get(name);
+        // H7: with the real Mixin running, a mixin package is Mixin's to enforce, as on Knot.
+        // H5a's model of it would refuse the plugin loads Mixin itself makes there.
+        if (index != null && weaving != null && weaving.mixinPackage(name)) index = null;
+        // H7 adversarial round: the JVM's plugins ran exactly as Fabric's, so their state is
+        // the JVM's own answer (docs/hotspot/mixin.md, "Plugin state").
+        if (index != null && index >= pluginStart && weaving != null && weaving.pluginExact(name)) index = null;
+        if (index != null) {
+            counts.incrementAndGet(index);
+            COUNTED_LOADS.get()[0]++;
+            decaf.rt.sandbox.PluginCalls.counted(name.replace('.', '/') + "#<load>()V");
+            if (refuses[index]) throw new Refused("Mixin transformation of " + name + " failed");
+        }
+        Class<?> type = select(name, resolve);
+        // H7: a class whose weave is uncertain counts on every load, a parent library's too.
+        if (weaving != null) weaving.loaded(name);
+        return type;
+    }
+
+    private Class<?> select(String name, boolean resolve) throws ClassNotFoundException {
+        if (blockEntities && !verifiedBlockEntities && BlockEntityBuilders.contains(name)) {
+            throw decaf.rt.Bridge.refuse(name + ": unverified Fabric block entity implementation set");
+        }
+        if (transferEpoch < 0 && transferClass(name)) {
+            throw decaf.rt.Bridge.refuse(name + ": unverified Fabric transfer implementation set");
+        }
+        if (parentFirst(name) && !localClass(name)) return super.loadClass(name, resolve);
+        synchronized (getClassLoadingLock(name)) {
+            Class<?> type = findLoadedClass(name);
+            if (type == null) {
+                if (findResource(name.replace('.', '/') + ".class") == null) {
+                    if (transferClass(name)) throw decaf.rt.Bridge.refuse(name + ": missing transfer implementation");
+                    if (indigo && INDIGO.equals(name)) throw decaf.rt.Bridge.refuse(name + ": missing Indigo plugin");
+                    return super.loadClass(name, resolve);
+                }
+                type = findClass(name);
+            }
+            if (resolve) resolveClass(type);
+            return type;
+        }
+    }
+
+    /**
+     * The {@code HEAD} hooks of the side's launch class ({@code Weaving.launchMain}). Read them
+     * after every {@code preLaunch} entrypoint: one can still add a Mixin config.
+     */
+    java.util.List<Weaving.LaunchHook> launchMain() {
+        return weaving == null ? java.util.List.of() : settled(weaving.launchMain(launchClass));
+    }
+
+    /** The hooks at the end of the game's bootstrap ({@code Weaving.bootstrapTail}), read when it ends. */
+    java.util.List<Weaving.LaunchHook> bootstrapTail() {
+        return weaving == null ? java.util.List.of() : settled(weaving.bootstrapTail());
+    }
+
+    private java.util.List<Weaving.LaunchHook> settled(java.util.List<Weaving.LaunchHook> hooks) {
+        if (!reselected) return hooks;
+        return hooks.stream().map(hook -> hook.left("the Mixin selection is not certain")).toList();
+    }
+
+    /** Define a hook's carrier and answer its handler. */
+    java.lang.reflect.Method launchHandler(Weaving.LaunchHook hook) throws ClassNotFoundException {
+        return defineFrom(hook.mixin(), hook.name(), hook.carrier()).getDeclaredMethods()[0];
+    }
+
+    /**
+     * H7 (docs/hotspot/mixin.md): Mixin selects every config, running plugin {@code onLoad},
+     * {@code getMixins} and {@code shouldApplyMixin}, then H6 learns the targets of the mixins
+     * it will apply. That happens even when selection fails: every later weave refuses then.
+     */
+    void startWeaving() {
+        // H9: Mixin's boot and selection are the MIXIN_SELECT phase.
+        Scale.begin();
+        try {
+            weaving.start();
+            if (checkGameFiles) gameFileChanges = changes(weaving.gameFileHooks());
+        } finally {
+            weaveTargets(weaving.keptTargets(), checkGameFiles ? gameFileChanges() : null);
+            Scale.end(Scale.MIXIN_SELECT);
+        }
+    }
+}

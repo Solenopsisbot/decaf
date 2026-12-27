@@ -1,0 +1,11 @@
+-XX:+UseSerialGC
+-XX:+UseCompactObjectHeaders
+-Xms16m
+-Xmx512m
+-Xmn8m
+-XX:MinHeapFreeRatio=5
+-XX:MaxHeapFreeRatio=20
+-XX:-ShrinkHeapInSteps
+-Xss512k
+-XX:ReservedCodeCacheSize=48m
+-XX:TieredStopAtLevel=1

@@ -1,0 +1,10 @@
+prepare=prepared,x,false
+prepareWide=prepared,x,false
+copyOf=prepared,x,false
+copyRange=prepared,x,false
+copyTyped=prepared,x,false
+rangeTyped=prepared,x,false
+toArray=prepared,x,false
+toArrayWide=prepared,x,false
+toArrayTyped=prepared,x,false
+copyList=prepared,x,false

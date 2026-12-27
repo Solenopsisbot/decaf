@@ -1,0 +1,72 @@
+package net.minecraft.client;
+
+import com.mojang.blaze3d.platform.InputConstants;
+import decaf.rt.Bridge;
+import decaf.rt.Placeholders;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+
+public class KeyMapping {
+    // Install writes these in each boxed constructor, before host registration.
+    private final String name;
+    protected InputConstants.Key key;
+    private final InputConstants.Key defaultKey;
+    private final Category category;
+    private final int order;
+
+    private KeyMapping(String name, InputConstants.Key initial, Category category, int order) {
+        this.name = name;
+        key = defaultKey = initial;
+        this.category = category;
+        this.order = order;
+    }
+
+    public String getName() { return name; }
+    public Category getCategory() { return category; }
+    public InputConstants.Key getDefaultKey() { return defaultKey; }
+    public boolean isUnbound() { return key.equals(InputConstants.UNKNOWN); }
+    public String saveString() { return key.getName(); }
+
+    public void setKey(InputConstants.Key value) {
+        Placeholders.check(value, "KeyMapping#setKey");
+        key = value;
+        // The CLI can update the Java field, but cannot update a live
+        // input binding or assume injected conflict contexts are known.
+        decaf.rt.sandbox.Boundary.countTrusted("net/minecraft/client/KeyMapping", "setKey",
+                "(Lcom/mojang/blaze3d/platform/InputConstants$Key;)V");
+    }
+
+    public boolean same(KeyMapping other) {
+        throw Bridge.countAndRefuse("net/minecraft/client/KeyMapping", "same",
+                "(Lnet/minecraft/client/KeyMapping;)Z", "injected conflict contexts");
+    }
+
+    // Compiler-generated ObjectMethods use the caller's Identifier reference.
+
+    public record Category(Identifier id) {
+        private static final List<Category> SORT_ORDER = new ArrayList<>();
+        @CATEGORIES@
+
+        private static Category register(String path) {
+            return register(Identifier.withDefaultNamespace(path));
+        }
+
+        public static Category register(Identifier id) {
+            Category candidate = new Category(id);
+            if (SORT_ORDER.contains(candidate)) {
+                throw new IllegalArgumentException(String.format(Locale.ROOT, @DUPLICATE@, id));
+            }
+            SORT_ORDER.add(candidate);
+            @AFTER_REGISTER@
+            return candidate;
+        }
+
+        public Component label() {
+            throw Bridge.countAndRefuse("net/minecraft/client/KeyMapping$Category", "label",
+                    "()Lnet/minecraft/network/chat/Component;", "category translation");
+        }
+    }
+}

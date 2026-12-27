@@ -1,0 +1,18 @@
+jar	count	host_member_or_refusal
+NaturesCompass-26.3-3.3.1-neoforge.jar	1	net/minecraft/core/BlockPos#CODECLcom/mojang/serialization/Codec;
+NaturesCompass-26.3-3.3.1-neoforge.jar	9	net/minecraft/core/component/DataComponentType$Builder#persistent(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder;
+NaturesCompass-26.3-3.3.1-neoforge.jar	1	net/neoforged/bus/api/IEventBus#addListener(Ljava/util/function/Consumer;)V (no game event fires net/neoforged/neoforge/event/BuildCreativeModeTabContentsEvent)
+NaturesCompass-26.3-3.3.1-neoforge.jar	1	net/neoforged/neoforge/common/ModConfigSpec$Builder#comment(Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;
+NaturesCompass-26.3-3.3.1-neoforge.jar	1	net/neoforged/neoforge/common/ModConfigSpec$Builder#push(Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;
+NaturesCompass-26.3-3.3.1-neoforge.jar	1	net/neoforged/neoforge/server/permission/nodes/PermissionTypes#BOOLEANLnet/neoforged/neoforge/server/permission/nodes/PermissionType;
+carryon-neoforge-26.3-2.12.1.jar	3	net/neoforged/neoforge/common/ModConfigSpec$Builder#comment(Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;
+carryon-neoforge-26.3-2.12.1.jar	1	net/neoforged/neoforge/common/ModConfigSpec$Builder#define(Ljava/lang/String;Z)Lnet/neoforged/neoforge/common/ModConfigSpec$BooleanValue;
+carryon-neoforge-26.3-2.12.1.jar	1	net/neoforged/neoforge/common/ModConfigSpec$Builder#defineInRange(Ljava/lang/String;DDD)Lnet/neoforged/neoforge/common/ModConfigSpec$DoubleValue;
+carryon-neoforge-26.3-2.12.1.jar	1	net/neoforged/neoforge/common/ModConfigSpec$Builder#push(Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;
+collective-26.3.0-8.88.jar	1	net/minecraft/world/level/material/MapColor#ICELnet/minecraft/world/level/material/MapColor;
+collective-26.3.0-8.88.jar	1	net/minecraft/world/level/material/MapColor#WATERLnet/minecraft/world/level/material/MapColor;
+runes-fabric-1.3.2+26.3.jar	1	net/fabricmc/fabric/api/recipe/v1/sync/RecipeSynchronization#synchronizeRecipeSerializer(Lnet/minecraft/world/item/crafting/RecipeSerializer;)V
+runes-fabric-1.3.2+26.3.jar	1	net/minecraft/core/component/DataComponentType$Builder#persistent(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder;
+runes-fabric-1.3.2+26.3.jar	3	net/minecraft/world/item/component/ItemLore#CODEC
+runes-fabric-1.3.2+26.3.jar	1	net/minecraft/world/item/crafting/RecipeSerializer#streamCodec()Lnet/minecraft/network/codec/StreamCodec;
+runes-fabric-1.3.2+26.3.jar	1	net/minecraft/world/phys/shapes/Shapes#or(Lnet/minecraft/world/phys/shapes/VoxelShape;[Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;

@@ -1,0 +1,28 @@
+[workspace]
+members = ["crates/horizon-native-java", "crates/horizon-jvm"]
+# `mod/` is a Horizon native mod: one flat crate with its own dependency rules (Horizon's
+# Cargo.lock), built by the game's launcher rather than by this workspace. Excluding it keeps it
+# out of this workspace's formatting, lints and dependency resolution.
+exclude = ["mod", "mod-horizon", "crates/decaf-hotspot"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+
+# Ports mirror vanilla's Java signatures, index loops and nested generic types
+# one to one so they can be checked against the decompiled sources.
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+needless_range_loop = "allow"
+large_enum_variant = "allow"
+
+# Optimized but quick to link, matching Horizon's profile of the same name: the
+# corpus tools and CI build the probe with it.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

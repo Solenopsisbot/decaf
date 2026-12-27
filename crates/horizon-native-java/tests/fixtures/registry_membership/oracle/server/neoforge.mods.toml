@@ -1,0 +1,15 @@
+modLoader = "javafml"
+loaderVersion = "[4,)"
+license = "MIT"
+
+[[mods]]
+modId = "oracle723"
+version = "1"
+displayName = "#721 escape oracle"
+
+[[dependencies.oracle723]]
+modId = "neoforge"
+type = "required"
+versionRange = "[26.3.0.101,)"
+ordering = "NONE"
+side = "BOTH"

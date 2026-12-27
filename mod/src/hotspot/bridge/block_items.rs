@@ -1,0 +1,331 @@
+//! BlockItemId.create allocates a record. Its components are interned
+//! ResourceKeys. A weak interner alone would let a key disappear while its
+//! record is still live, changing both identity and the record's hash.
+
+use std::sync::Arc;
+
+use super::{
+    Fail, GlobalRef, HashMap, JNIEnv, JObject, JValue, Route, RouteKind, State, Value, hotspot_api,
+};
+
+pub(super) const BLOCK_ITEM_ID: &str = "net/minecraft/references/BlockItemId";
+pub(super) const TAG_KEY: &str = "net/minecraft/tags/TagKey";
+pub(super) const RESOURCE_KEY: &str = "net/minecraft/resources/ResourceKey";
+const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
+const ID: &str = "Lnet/minecraft/resources/Identifier;";
+
+/// Edges owned by live Java receivers, indexed by generation-aware handle.
+/// No edge holds its owner. A key holds the two Identifiers, never the
+/// registry key that supplied the registry name. A tag holds the registry
+/// key itself and its location.
+#[derive(Default)]
+pub(super) struct References {
+    verified: bool,
+    records: HashMap<i64, [GlobalRef; 2]>,
+    fields: HashMap<i64, [Option<GlobalRef>; 2]>,
+}
+
+impl References {
+    pub(super) fn hold(&mut self, record: i64, keys: [GlobalRef; 2]) {
+        self.records.insert(record, keys);
+    }
+
+    pub(super) fn hold_fields(&mut self, owner: i64, fields: [Option<GlobalRef>; 2]) {
+        self.fields.insert(owner, fields);
+    }
+
+    pub(super) fn release(&mut self, owner: i64) {
+        self.records.remove(&owner);
+        self.fields.remove(&owner);
+    }
+
+    /// Java 25's two-component record hash, in declaration order. Both exact
+    /// ResourceKey instances inherit Object.hashCode, checked at materialization.
+    pub(super) fn hash(
+        &self,
+        env: &mut JNIEnv,
+        route: &Route,
+        receiver: i64,
+    ) -> Result<Option<i32>, Fail> {
+        if route.kind != RouteKind::Virtual
+            || route.member.name != "hashCode"
+            || route.member.descriptor != "()I"
+            || route.member.owner != BLOCK_ITEM_ID
+        {
+            return Ok(None);
+        }
+        let Some(keys) = self.records.get(&receiver) else {
+            return Ok(None);
+        };
+        let mut hash = 0_i32;
+        for key in keys {
+            let part = env
+                .call_static_method(
+                    "java/lang/System",
+                    "identityHashCode",
+                    "(Ljava/lang/Object;)I",
+                    &[JValue::Object(key.as_obj())],
+                )?
+                .i()?;
+            hash = hash.wrapping_mul(31).wrapping_add(part);
+        }
+        Ok(Some(hash))
+    }
+}
+
+/// A completed built-in Identifier or String registration. Unlike the argument of
+/// a ResourceKey overload, this key may still need a Java carrier.
+pub(crate) struct Registration {
+    session: u64,
+    route: Arc<Route>,
+    key: Value,
+    ids: [i64; 3],
+}
+
+impl Registration {
+    pub(super) fn finish(self, env: &mut JNIEnv, answer: Value) -> Result<(Value, Arc<str>), Fail> {
+        // The key and its fields can each request initialization. Finish
+        // promotion before checking the answer. Encoding the returned object
+        // (possibly a new holder) has its own retry loop in native_object.
+        let answer = super::retrying(env, |state, env| {
+            if self.session != state.session_id {
+                return Err(Fail::Refuse("stale registration".into()));
+            }
+            // Hold a local across promotion, including on the first intern.
+            let local = state.encode_value(env, self.key.clone(), KEY)?;
+            state.retain_registered_key(env, &self.key)?;
+            env.delete_local_ref(local)?;
+
+            let answer = state.count_unshimmed_loader(&self.route, answer.clone())?;
+            let answer = state.downgrade_unshimmed_answer(env, &self.route, answer)?;
+            state.keep_model_arguments(env, &self.route, 0, &self.ids, &answer)?;
+            Ok(answer)
+        })?;
+        Ok((answer, Arc::clone(&self.route.result)))
+    }
+}
+
+impl State {
+    /// Verify once per installation, before materializing either component.
+    pub(super) fn block_item_keys(
+        &mut self,
+        env: &mut JNIEnv,
+        value: &Value,
+    ) -> Result<[GlobalRef; 2], Fail> {
+        if !self.block_items.verified {
+            let cls = self.carriers[BLOCK_ITEM_ID].jclass.as_obj();
+            if !env
+                .call_static_method(
+                    "decaf/rt/Carriers",
+                    "isBlockItemIdShim",
+                    "(Ljava/lang/Class;)Z",
+                    &[JValue::Object(cls)],
+                )?
+                .z()?
+            {
+                return Err(Fail::Refuse("unaudited BlockItemId shim".into()));
+            }
+            self.block_items.verified = true;
+        }
+        let Value::Host(h) = value else {
+            return Err(Fail::Refuse("missing BlockItemId".into()));
+        };
+        let Some([block, item]) = hotspot_api::block_item_components(h) else {
+            return Err(Fail::Refuse("unverified BlockItemId components".into()));
+        };
+        let mut keep = |(key, id): (Value, Value)| -> Result<GlobalRef, Fail> {
+            let obj = self.encode_block_item_key(env, &key, &id)?;
+            let reference = env.new_global_ref(&obj)?;
+            env.delete_local_ref(obj)?;
+            Ok(reference)
+        };
+        Ok([keep(block)?, keep(item)?])
+    }
+
+    /// BlockItemId and Registry.register also intern keys without calling
+    /// the public Java factory. Give these the same field provenance.
+    pub(super) fn encode_block_item_key<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        key: &Value,
+        identifier: &Value,
+    ) -> Result<JObject<'l>, Fail> {
+        let key = self
+            .backend
+            .host()
+            .bind_resource_key(key.clone(), None, identifier);
+        self.encode_value(env, key, KEY)
+    }
+
+    /// Initializing one static also roots its already interned siblings.
+    /// A stale Rust slot alone cannot establish that a JVM generation survived.
+    pub(crate) fn promote_static_keys(&mut self, env: &mut JNIEnv) -> Result<(), Fail> {
+        for key in self.backend.host().take_static_key_candidates() {
+            let Some(id) = self.handles.id(&key) else {
+                continue;
+            };
+            let obj = self.object_for(env, id)?;
+            if !obj.is_null() {
+                self.pin_for_session(env, id, &obj)?;
+                env.delete_local_ref(obj)?;
+                if let Some(live) = self.handles.get(id) {
+                    self.backend.host().retain_static_key_fields(live);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Both transports arrive here after ordinary dispatch, checks and
+    /// weak-handle reuse. Only a new generation acquires the caller's fields.
+    /// A pinned key can still own fields with no independent session root.
+    pub(super) fn key_references(
+        &mut self,
+        env: &mut JNIEnv,
+        key: &Value,
+    ) -> Result<Option<[Option<GlobalRef>; 2]>, Fail> {
+        let Value::Host(handle) = key else {
+            return Ok(None);
+        };
+        let Some(fields) = handle.key_fields() else {
+            return Ok(None);
+        };
+        let tag = handle.kind() == super::HostKind::TagKey;
+        if !self.pinned_fabric_surface() {
+            return Ok(None);
+        }
+        let mut refs = [None, None];
+        for ((slot, field), ty) in refs
+            .iter_mut()
+            .zip(fields)
+            .zip([if tag { KEY } else { ID }, ID])
+        {
+            if !self.should_session_pin(field) {
+                let obj = self.encode_value(env, field.clone(), ty)?;
+                *slot = Some(env.new_global_ref(&obj)?);
+                env.delete_local_ref(obj)?;
+            }
+        }
+        Ok(Some(refs))
+    }
+
+    /// Boxed and scalar registrations must promote the same live generation.
+    /// A holder result is distinct from the object that was registered.
+    pub(super) fn retain_registration(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Arc<Route>,
+        args: &[Value],
+        lanes: Option<&[i64]>,
+        answer: &Value,
+    ) -> Result<Option<Registration>, Fail> {
+        if super::placeholder_call(answer).is_some() {
+            return Ok(None);
+        }
+        self.retain_registered_product(env, route, args, lanes, answer)?;
+        if !self.pinned_fabric_surface() {
+            return Ok(None);
+        }
+        let holder = route.simple_registry_insertion()
+            && route.member.name == "registerForHolder"
+            && matches!(answer, Value::Host(h) if h.kind() == super::HostKind::RegistryHolder);
+        if let [registry, argument, object] = args {
+            let key = if holder || route.returns_object_for_identifier(answer, args) {
+                hotspot_api::registration_key(registry, argument)
+                    .map(|key| self.backend.host().bind_resource_key(key, None, argument))
+            } else if route.kind == RouteKind::Static {
+                self.backend
+                    .host()
+                    .string_entity_registration_key(&route.member, args, answer)
+            } else {
+                None
+            };
+            if let Some(key) = key {
+                let ids = match lanes {
+                    Some(&[a, b, c]) => [a, b, c],
+                    _ => [registry, argument, object].map(|v| self.handles.id(v).unwrap_or(0)),
+                };
+                return Ok(Some(Registration {
+                    session: self.session_id,
+                    route: Arc::clone(route),
+                    key,
+                    ids,
+                }));
+            }
+        }
+        if let Some(key) = args.get(usize::from(route.kind == RouteKind::Static)) {
+            self.retain_registered_key(env, key)?;
+        }
+        Ok(None)
+    }
+
+    /// `Registry.register` returns the product, and the built-in registry holds that Java
+    /// object from then on. The caller may drop it and read it back later, as Architectury's
+    /// `RegistrySupplier` does. Root the exact allocation the host just recorded.
+    /// Holder-returning registrations do the same in `downgrade_unshimmed_answer`.
+    fn retain_registered_product(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        args: &[Value],
+        lanes: Option<&[i64]>,
+        answer: &Value,
+    ) -> Result<(), Fail> {
+        let [registry, _, object @ Value::Host(product)] = args else {
+            return Ok(());
+        };
+        if route.kind != RouteKind::Static
+            || route.member.name != "register"
+            || route.member.owner != "net/minecraft/core/Registry"
+            || !super::java_allocated(object)
+            || !matches!(answer, Value::Host(h) if h.origin() == product.origin())
+            || !self
+                .backend
+                .host()
+                .is_current_registration(registry, object)
+        {
+            return Ok(());
+        }
+        let id = match lanes {
+            Some(&[_, _, id]) => id,
+            _ => self.handles.id(object).unwrap_or(0),
+        };
+        if id == 0 || !self.handles.java_origin(id) || self.session_pins.contains_key(&id) {
+            return Ok(());
+        }
+        let local = self.object_for(env, id)?;
+        if local.is_null() {
+            return Err(Fail::Refuse("collected registered object".into()));
+        }
+        self.pin_for_session(env, id, &local)?;
+        env.delete_local_ref(local)?;
+        Ok(())
+    }
+
+    /// Promote the existing weak key only after a registration. A fresh
+    /// Identifier with the same spelling cannot replace the first location.
+    fn retain_registered_key(&mut self, env: &mut JNIEnv, key: &Value) -> Result<(), Fail> {
+        let Some(id) = self.handles.id(key) else {
+            return Ok(());
+        };
+        let Some(Value::Host(handle)) = self.handles.get(id) else {
+            return Ok(());
+        };
+        let Some([_, location]) = handle.resource_key_fields() else {
+            return Ok(());
+        };
+        if self
+            .backend
+            .host()
+            .retain_registered_location(key, location)
+        {
+            let obj = self.object_for(env, id)?;
+            if obj.is_null() {
+                return Err(Fail::Refuse("collected registered key".into()));
+            }
+            self.pin_for_session(env, id, &obj)?;
+            env.delete_local_ref(obj)?;
+        }
+        Ok(())
+    }
+}

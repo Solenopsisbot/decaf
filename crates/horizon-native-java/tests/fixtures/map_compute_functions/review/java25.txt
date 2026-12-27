@@ -1,0 +1,22 @@
+chmComputeIfAbsentNull=null {a=1} false
+enumMapComputeNullKey=NullPointerException:Cannot invoke "Object.getClass()" because "key" is null
+hashtableComputeIfAbsentNullKey=NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null
+hmComputeIfAbsentListAppend={even=[0, 2], odd=[1, 3]}
+hmComputeIfAbsentMutates=ConcurrentModificationException:null {a=1, b=2, c=3, y=7}
+hmComputeIfPresentOnNullValue=null calls=0 {a=null}
+hmComputeReturnSameObjectKeepsIdentity=true [x]
+hmComputeThrows=IllegalStateException:boom {a=1, b=2, c=3} 1
+hmEntrySetRemoveIfSetValue={a=100, c=300}
+hmIteratorDiesAfterComputeRemove=ConcurrentModificationException:null {b=2}
+hmIteratorSurvivesComputeOnExisting=b {a=2, b=2}
+hmMergeAbsentNoCall=calls=0 4 size=4
+hmMergeNullValue=NullPointerException:null {a=1, b=2, c=3}
+hmMergeRemoveThenSize=2 false
+hmReplaceAllThrowsMidway=IllegalStateException:mid {a=10, b=2, c=3}
+lhmAccessOrderCompute={b=2, c=3, a=11}
+lhmAccessOrderComputeIfAbsentPresent={b=2, c=3, a=1}
+lhmAccessOrderMerge={a=1, c=3, b=7}
+lhmKeySetRemoveIfThrowsMidway=IllegalStateException:mid {c=3}
+treeMapComparatorComputeInsert={c=3, b=2, a=1}
+treeMapComputeIfAbsentMutates=ConcurrentModificationException:null {a=1, c=3}
+treeMapValuesRemoveIf={b=2} first=b

@@ -1,0 +1,8 @@
+object=Cannot cast demo.Probe to demo.Probe$Marker|Cannot cast demo.Probe to demo.Probe$Other
+record=Cannot cast demo.Probe$Point to demo.Probe|Cannot cast demo.Probe$Point to demo.Probe$Marker
+constant=Cannot cast demo.Probe$Local to demo.Probe|Cannot cast demo.Probe$Local to demo.Probe$Marker
+constantWithBody=Cannot cast demo.Probe$Local$1 to demo.Probe|ok
+list=Cannot cast java.util.ArrayList to demo.Probe
+category=Cannot cast net.minecraft.world.entity.MobCategory to demo.Probe
+categoryMarker=Cannot cast net.minecraft.world.entity.MobCategory to demo.Probe$Marker
+text=Cannot cast java.lang.String to demo.Probe|Cannot cast java.lang.String to demo.Probe$Marker

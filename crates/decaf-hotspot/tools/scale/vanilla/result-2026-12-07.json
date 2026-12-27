@@ -1,0 +1,1610 @@
+{
+ "cells": {
+  "0/lowmem": [
+   {
+    "init": {
+     "ms": 7675.0595703125,
+     "uptime_ms": 7671,
+     "rss_mib": 266.17578125,
+     "hwm_mib": 266.17578125
+    },
+    "done": {
+     "ms": 10176.12361907959,
+     "rss_mib": 339.34765625,
+     "hwm_mib": 339.34765625,
+     "server_s": 0.421
+    },
+    "exit": 0,
+    "wall_s": 10.779921770095825,
+    "mods_loaded": 43,
+    "load1": 8.76513671875
+   },
+   {
+    "init": {
+     "ms": 7781.099365234375,
+     "uptime_ms": 7777,
+     "rss_mib": 265.546875,
+     "hwm_mib": 265.546875
+    },
+    "done": {
+     "ms": 10060.720920562744,
+     "rss_mib": 340.37890625,
+     "hwm_mib": 340.37890625,
+     "server_s": 0.375
+    },
+    "exit": 0,
+    "wall_s": 10.678648233413696,
+    "mods_loaded": 43,
+    "load1": 9.923828125
+   },
+   {
+    "init": {
+     "ms": 7749.49169921875,
+     "uptime_ms": 7745,
+     "rss_mib": 264.9453125,
+     "hwm_mib": 264.9453125
+    },
+    "done": {
+     "ms": 10041.335105895996,
+     "rss_mib": 335.30078125,
+     "hwm_mib": 335.30078125,
+     "server_s": 0.348
+    },
+    "exit": 0,
+    "wall_s": 10.676423072814941,
+    "mods_loaded": 43,
+    "load1": 5.9560546875
+   }
+  ],
+  "0/default": [
+   {
+    "init": {
+     "ms": 6648.028564453125,
+     "uptime_ms": 6644,
+     "rss_mib": 628.01171875,
+     "hwm_mib": 628.01171875
+    },
+    "done": {
+     "ms": 8843.259334564209,
+     "rss_mib": 783.3046875,
+     "hwm_mib": 783.3046875,
+     "server_s": 0.573
+    },
+    "exit": 0,
+    "wall_s": 10.094566345214844,
+    "mods_loaded": 43,
+    "load1": 9.890625
+   },
+   {
+    "init": {
+     "ms": 9335.316650390625,
+     "uptime_ms": 9330,
+     "rss_mib": 651.46484375,
+     "hwm_mib": 651.46484375
+    },
+    "done": {
+     "ms": 11384.72867012024,
+     "rss_mib": 1013.296875,
+     "hwm_mib": 1013.296875,
+     "server_s": 0.418
+    },
+    "exit": 0,
+    "wall_s": 12.705572843551636,
+    "mods_loaded": 43,
+    "load1": 13.3984375
+   },
+   {
+    "init": {
+     "ms": 6430.8798828125,
+     "uptime_ms": 6426,
+     "rss_mib": 638.578125,
+     "hwm_mib": 638.578125
+    },
+    "done": {
+     "ms": 8283.453941345215,
+     "rss_mib": 749.60546875,
+     "hwm_mib": 749.60546875,
+     "server_s": 0.263
+    },
+    "exit": 0,
+    "wall_s": 9.629129409790039,
+    "mods_loaded": 43,
+    "load1": 5.73486328125
+   }
+  ],
+  "10/lowmem": [
+   {
+    "init": {
+     "ms": 8438.7998046875,
+     "uptime_ms": 8431,
+     "rss_mib": 278.5234375,
+     "hwm_mib": 278.5234375
+    },
+    "done": {
+     "ms": 11004.518747329712,
+     "rss_mib": 348.71484375,
+     "hwm_mib": 348.71484375,
+     "server_s": 0.318
+    },
+    "exit": 0,
+    "wall_s": 11.730416059494019,
+    "mods_loaded": 54,
+    "load1": 11.12744140625
+   },
+   {
+    "init": {
+     "ms": 7952.277099609375,
+     "uptime_ms": 7948,
+     "rss_mib": 278.203125,
+     "hwm_mib": 278.203125
+    },
+    "done": {
+     "ms": 10143.08476448059,
+     "rss_mib": 362.1796875,
+     "hwm_mib": 362.1796875,
+     "server_s": 0.263
+    },
+    "exit": 0,
+    "wall_s": 10.822739124298096,
+    "mods_loaded": 54,
+    "load1": 11.87939453125
+   },
+   {
+    "init": {
+     "ms": 8102.536376953125,
+     "uptime_ms": 8099,
+     "rss_mib": 277.19921875,
+     "hwm_mib": 277.19921875
+    },
+    "done": {
+     "ms": 10215.356826782227,
+     "rss_mib": 361.24609375,
+     "hwm_mib": 361.24609375,
+     "server_s": 0.269
+    },
+    "exit": 0,
+    "wall_s": 10.87268590927124,
+    "mods_loaded": 54,
+    "load1": 5.38134765625
+   }
+  ],
+  "10/default": [
+   {
+    "init": {
+     "ms": 7069.22900390625,
+     "uptime_ms": 7061,
+     "rss_mib": 611.2109375,
+     "hwm_mib": 611.2109375
+    },
+    "done": {
+     "ms": 9038.410425186157,
+     "rss_mib": 732.09375,
+     "hwm_mib": 732.10546875,
+     "server_s": 0.262
+    },
+    "exit": 0,
+    "wall_s": 10.54099726676941,
+    "mods_loaded": 54,
+    "load1": 10.47314453125
+   },
+   {
+    "init": {
+     "ms": 6828.462646484375,
+     "uptime_ms": 6825,
+     "rss_mib": 638.76171875,
+     "hwm_mib": 638.76171875
+    },
+    "done": {
+     "ms": 8727.689027786255,
+     "rss_mib": 810.125,
+     "hwm_mib": 810.125,
+     "server_s": 0.273
+    },
+    "exit": 0,
+    "wall_s": 9.735857486724854,
+    "mods_loaded": 54,
+    "load1": 11.12841796875
+   },
+   {
+    "init": {
+     "ms": 6836.935302734375,
+     "uptime_ms": 6834,
+     "rss_mib": 631.94921875,
+     "hwm_mib": 631.94921875
+    },
+    "done": {
+     "ms": 8660.513401031494,
+     "rss_mib": 758.51953125,
+     "hwm_mib": 758.51953125,
+     "server_s": 0.258
+    },
+    "exit": 0,
+    "wall_s": 9.679345846176147,
+    "mods_loaded": 54,
+    "load1": 5.791015625
+   }
+  ],
+  "23/lowmem": [
+   {
+    "init": {
+     "ms": 8941.420654296875,
+     "uptime_ms": 8937,
+     "rss_mib": 296.6875,
+     "hwm_mib": 296.6875
+    },
+    "done": {
+     "ms": 11648.490905761719,
+     "rss_mib": 382.71875,
+     "hwm_mib": 382.71875,
+     "server_s": 0.444
+    },
+    "exit": 0,
+    "wall_s": 12.427778244018555,
+    "mods_loaded": 73,
+    "load1": 9.130859375
+   },
+   {
+    "init": {
+     "ms": 8501.498291015625,
+     "uptime_ms": 8498,
+     "rss_mib": 306.6953125,
+     "hwm_mib": 306.6953125
+    },
+    "done": {
+     "ms": 10671.623945236206,
+     "rss_mib": 363.359375,
+     "hwm_mib": 363.359375,
+     "server_s": 0.368
+    },
+    "exit": 0,
+    "wall_s": 11.325770139694214,
+    "mods_loaded": 73,
+    "load1": 9.87158203125
+   },
+   {
+    "init": {
+     "ms": 8713.712158203125,
+     "uptime_ms": 8710,
+     "rss_mib": 296.65234375,
+     "hwm_mib": 296.65234375
+    },
+    "done": {
+     "ms": 10951.038360595703,
+     "rss_mib": 382.81640625,
+     "hwm_mib": 382.81640625,
+     "server_s": 0.303
+    },
+    "exit": 0,
+    "wall_s": 11.572237968444824,
+    "mods_loaded": 73,
+    "load1": 6.767578125
+   }
+  ],
+  "23/default": [
+   {
+    "init": {
+     "ms": 8256.1650390625,
+     "uptime_ms": 8247,
+     "rss_mib": 663.375,
+     "hwm_mib": 663.375
+    },
+    "done": {
+     "ms": 10812.326669692993,
+     "rss_mib": 875.33203125,
+     "hwm_mib": 875.33203125,
+     "server_s": 0.808
+    },
+    "exit": 0,
+    "wall_s": 12.098268747329712,
+    "mods_loaded": 73,
+    "load1": 10.70654296875
+   },
+   {
+    "init": {
+     "ms": 7241.397216796875,
+     "uptime_ms": 7238,
+     "rss_mib": 625.34375,
+     "hwm_mib": 625.34375
+    },
+    "done": {
+     "ms": 9376.46222114563,
+     "rss_mib": 775.80078125,
+     "hwm_mib": 775.9453125,
+     "server_s": 0.449
+    },
+    "exit": 0,
+    "wall_s": 10.485422611236572,
+    "mods_loaded": 73,
+    "load1": 9.4912109375
+   },
+   {
+    "init": {
+     "ms": 7151.48583984375,
+     "uptime_ms": 7148,
+     "rss_mib": 651.609375,
+     "hwm_mib": 651.609375
+    },
+    "done": {
+     "ms": 9172.300577163696,
+     "rss_mib": 786.98046875,
+     "hwm_mib": 786.98046875,
+     "server_s": 0.329
+    },
+    "exit": 0,
+    "wall_s": 10.478924751281738,
+    "mods_loaded": 73,
+    "load1": 8.39892578125
+   }
+  ],
+  "50a/lowmem": [
+   {
+    "init": {
+     "ms": 9372.607421875,
+     "uptime_ms": 9365,
+     "rss_mib": 307.19140625,
+     "hwm_mib": 307.19140625
+    },
+    "done": {
+     "ms": 11633.665323257446,
+     "rss_mib": 368.015625,
+     "hwm_mib": 368.015625,
+     "server_s": 0.323
+    },
+    "exit": 0,
+    "wall_s": 12.346679210662842,
+    "mods_loaded": 82,
+    "load1": 10.93310546875
+   },
+   {
+    "init": {
+     "ms": 8636.4375,
+     "uptime_ms": 8632,
+     "rss_mib": 305.91015625,
+     "hwm_mib": 305.91015625
+    },
+    "done": {
+     "ms": 10888.587474822998,
+     "rss_mib": 364.2421875,
+     "hwm_mib": 364.2421875,
+     "server_s": 0.377
+    },
+    "exit": 0,
+    "wall_s": 11.526484727859497,
+    "mods_loaded": 82,
+    "load1": 8.20068359375
+   },
+   {
+    "init": {
+     "ms": 8482.413818359375,
+     "uptime_ms": 8479,
+     "rss_mib": 299.51171875,
+     "hwm_mib": 299.51171875
+    },
+    "done": {
+     "ms": 10897.08399772644,
+     "rss_mib": 383.375,
+     "hwm_mib": 383.375,
+     "server_s": 0.359
+    },
+    "exit": 0,
+    "wall_s": 11.572972536087036,
+    "mods_loaded": 82,
+    "load1": 7.7958984375
+   }
+  ],
+  "50a/default": [
+   {
+    "init": {
+     "ms": 7492.1044921875,
+     "uptime_ms": 7489,
+     "rss_mib": 670.203125,
+     "hwm_mib": 670.203125
+    },
+    "done": {
+     "ms": 9645.875453948975,
+     "rss_mib": 799.19140625,
+     "hwm_mib": 799.19140625,
+     "server_s": 0.532
+    },
+    "exit": 0,
+    "wall_s": 10.979805707931519,
+    "mods_loaded": 82,
+    "load1": 12.30517578125
+   },
+   {
+    "init": {
+     "ms": 7173.782958984375,
+     "uptime_ms": 7170,
+     "rss_mib": 653.00390625,
+     "hwm_mib": 653.00390625
+    },
+    "done": {
+     "ms": 9044.826030731201,
+     "rss_mib": 757.02734375,
+     "hwm_mib": 757.02734375,
+     "server_s": 0.33
+    },
+    "exit": 0,
+    "wall_s": 10.431699752807617,
+    "mods_loaded": 82,
+    "load1": 9.07666015625
+   },
+   {
+    "init": {
+     "ms": 7204.374755859375,
+     "uptime_ms": 7200,
+     "rss_mib": 644.5,
+     "hwm_mib": 644.5
+    },
+    "done": {
+     "ms": 9112.793445587158,
+     "rss_mib": 747.5703125,
+     "hwm_mib": 747.5703125,
+     "server_s": 0.319
+    },
+    "exit": 0,
+    "wall_s": 10.786497354507446,
+    "mods_loaded": 82,
+    "load1": 7.7666015625
+   }
+  ],
+  "200a/lowmem": [
+   {
+    "init": {
+     "ms": 9186.807861328125,
+     "uptime_ms": 9182,
+     "rss_mib": 313.390625,
+     "hwm_mib": 313.390625
+    },
+    "done": {
+     "ms": 11482.02633857727,
+     "rss_mib": 385.42578125,
+     "hwm_mib": 385.42578125,
+     "server_s": 0.338
+    },
+    "exit": 0,
+    "wall_s": 12.173644304275513,
+    "mods_loaded": 134,
+    "load1": 11.39599609375
+   },
+   {
+    "init": {
+     "ms": 8978.311279296875,
+     "uptime_ms": 8974,
+     "rss_mib": 309.6875,
+     "hwm_mib": 309.6875
+    },
+    "done": {
+     "ms": 11381.649017333984,
+     "rss_mib": 396.44140625,
+     "hwm_mib": 396.44140625,
+     "server_s": 0.342
+    },
+    "exit": 0,
+    "wall_s": 12.0244722366333,
+    "mods_loaded": 134,
+    "load1": 8.1484375
+   },
+   {
+    "init": {
+     "ms": 8848.369140625,
+     "uptime_ms": 8843,
+     "rss_mib": 310.35546875,
+     "hwm_mib": 310.35546875
+    },
+    "done": {
+     "ms": 11334.865093231201,
+     "rss_mib": 397.7265625,
+     "hwm_mib": 397.7265625,
+     "server_s": 0.383
+    },
+    "exit": 0,
+    "wall_s": 11.975992679595947,
+    "mods_loaded": 134,
+    "load1": 8.53955078125
+   }
+  ],
+  "200a/default": [
+   {
+    "init": {
+     "ms": 8778.904052734375,
+     "uptime_ms": 8774,
+     "rss_mib": 675.0546875,
+     "hwm_mib": 675.0546875
+    },
+    "done": {
+     "ms": 10889.238357543945,
+     "rss_mib": 805.74609375,
+     "hwm_mib": 805.75390625,
+     "server_s": 0.286
+    },
+    "exit": 0,
+    "wall_s": 12.082800388336182,
+    "mods_loaded": 134,
+    "load1": 13.34521484375
+   },
+   {
+    "init": {
+     "ms": 7585.654052734375,
+     "uptime_ms": 7580,
+     "rss_mib": 680.5078125,
+     "hwm_mib": 680.5078125
+    },
+    "done": {
+     "ms": 9449.204444885254,
+     "rss_mib": 780.6328125,
+     "hwm_mib": 780.6328125,
+     "server_s": 0.295
+    },
+    "exit": 0,
+    "wall_s": 10.635013341903687,
+    "mods_loaded": 134,
+    "load1": 7.958984375
+   },
+   {
+    "init": {
+     "ms": 7920.89404296875,
+     "uptime_ms": 7917,
+     "rss_mib": 701.1171875,
+     "hwm_mib": 701.1171875
+    },
+    "done": {
+     "ms": 9894.466161727905,
+     "rss_mib": 846.26171875,
+     "hwm_mib": 846.26171875,
+     "server_s": 0.375
+    },
+    "exit": 0,
+    "wall_s": 11.189812660217285,
+    "mods_loaded": 134,
+    "load1": 8.27734375
+   }
+  ]
+ },
+ "decaf": {
+  "10/cold": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 1.7768206596374512,
+    "total_ms": 1676.924828,
+    "resolve_ms": 289.18046400000003,
+    "entry_ms": 1234.744474,
+    "rss_after_entry_mib": 317.05078125,
+    "hwm_mib": 317.05078125,
+    "load1": 13.34521484375
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 1.5919189453125,
+    "total_ms": 1514.7854619999998,
+    "resolve_ms": 238.332146,
+    "entry_ms": 1159.71317,
+    "rss_after_entry_mib": 232.23046875,
+    "hwm_mib": 301.859375,
+    "load1": 7.958984375
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 1.6380441188812256,
+    "total_ms": 1551.5166680000002,
+    "resolve_ms": 280.689448,
+    "entry_ms": 1144.137935,
+    "rss_after_entry_mib": 315.5703125,
+    "hwm_mib": 315.5703125,
+    "load1": 8.27734375
+   }
+  ],
+  "10/warm": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 1.6806299686431885,
+    "total_ms": 1577.5958879999998,
+    "resolve_ms": 273.087695,
+    "entry_ms": 1169.4789910000002,
+    "rss_after_entry_mib": 316.671875,
+    "hwm_mib": 316.671875,
+    "load1": 13.34521484375
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 1.7497403621673584,
+    "total_ms": 1660.437435,
+    "resolve_ms": 300.233143,
+    "entry_ms": 1206.653877,
+    "rss_after_entry_mib": 316.296875,
+    "hwm_mib": 316.296875,
+    "load1": 7.6416015625
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 1.717101812362671,
+    "total_ms": 1636.145797,
+    "resolve_ms": 272.422414,
+    "entry_ms": 1223.9630969999998,
+    "rss_after_entry_mib": 230.60546875,
+    "hwm_mib": 300.25,
+    "load1": 8.0146484375
+   }
+  ],
+  "23/cold": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.7641351222991943,
+    "total_ms": 2646.783579,
+    "resolve_ms": 628.698208,
+    "entry_ms": 1886.825968,
+    "rss_after_entry_mib": 365.3515625,
+    "hwm_mib": 365.3515625,
+    "load1": 12.5166015625
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.7491371631622314,
+    "total_ms": 2636.835273,
+    "resolve_ms": 613.731346,
+    "entry_ms": 1892.3966380000002,
+    "rss_after_entry_mib": 365.68359375,
+    "hwm_mib": 365.68359375,
+    "load1": 7.6416015625
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.6787219047546387,
+    "total_ms": 2580.969262,
+    "resolve_ms": 603.422172,
+    "entry_ms": 1850.8404120000002,
+    "rss_after_entry_mib": 276.859375,
+    "hwm_mib": 341.43359375,
+    "load1": 8.0146484375
+   }
+  ],
+  "23/warm": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.698439359664917,
+    "total_ms": 2597.934108,
+    "resolve_ms": 618.284381,
+    "entry_ms": 1844.448885,
+    "rss_after_entry_mib": 277.6875,
+    "hwm_mib": 341.83203125,
+    "load1": 12.5166015625
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.708475112915039,
+    "total_ms": 2605.472219,
+    "resolve_ms": 625.710898,
+    "entry_ms": 1849.244852,
+    "rss_after_entry_mib": 277.9453125,
+    "hwm_mib": 341.2890625,
+    "load1": 7.26953125
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.6662352085113525,
+    "total_ms": 2558.667183,
+    "resolve_ms": 612.479699,
+    "entry_ms": 1818.374456,
+    "rss_after_entry_mib": 277.1875,
+    "hwm_mib": 341.91015625,
+    "load1": 7.61279296875
+   }
+  ],
+  "50/cold": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 4.248519659042358,
+    "total_ms": 4109.1850699999995,
+    "resolve_ms": 1342.5823079999998,
+    "entry_ms": 2625.69681,
+    "rss_after_entry_mib": 354.15234375,
+    "hwm_mib": 420.12109375,
+    "load1": 12.7958984375
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 4.160017490386963,
+    "total_ms": 4029.643473,
+    "resolve_ms": 1258.1327039999999,
+    "entry_ms": 2637.385413,
+    "rss_after_entry_mib": 357.12109375,
+    "hwm_mib": 397.375,
+    "load1": 6.84716796875
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 4.274809837341309,
+    "total_ms": 4144.779707,
+    "resolve_ms": 1282.9354130000002,
+    "entry_ms": 2731.082265,
+    "rss_after_entry_mib": 357.96875,
+    "hwm_mib": 398.08203125,
+    "load1": 7.61279296875
+   }
+  ],
+  "50/warm": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 4.323267698287964,
+    "total_ms": 4193.676188,
+    "resolve_ms": 1315.3255960000001,
+    "entry_ms": 2740.9009210000004,
+    "rss_after_entry_mib": 358.390625,
+    "hwm_mib": 398.28125,
+    "load1": 12.25146484375
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 4.2518393993377686,
+    "total_ms": 4118.689342,
+    "resolve_ms": 1271.961012,
+    "entry_ms": 2713.190872,
+    "rss_after_entry_mib": 354.5625,
+    "hwm_mib": 421.11328125,
+    "load1": 6.619140625
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 4.4258434772491455,
+    "total_ms": 4288.375722,
+    "resolve_ms": 1360.574719,
+    "entry_ms": 2787.054703,
+    "rss_after_entry_mib": 355.96484375,
+    "hwm_mib": 395.52734375,
+    "load1": 8.44482421875
+   }
+  ],
+  "200/cold": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 12.793850421905518,
+    "total_ms": 12480.684938999999,
+    "resolve_ms": 5232.296508,
+    "entry_ms": 7096.246318,
+    "rss_after_entry_mib": 707.67578125,
+    "hwm_mib": 707.67578125,
+    "load1": 11.15380859375
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 12.209076881408691,
+    "total_ms": 11873.794251,
+    "resolve_ms": 4829.742977000001,
+    "entry_ms": 6900.554857,
+    "rss_after_entry_mib": 701.984375,
+    "hwm_mib": 701.984375,
+    "load1": 6.36328125
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 12.034337997436523,
+    "total_ms": 11729.440590999999,
+    "resolve_ms": 4831.652144,
+    "entry_ms": 6739.184468,
+    "rss_after_entry_mib": 707.2734375,
+    "hwm_mib": 707.2734375,
+    "load1": 8.1875
+   }
+  ],
+  "200/warm": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 12.767203330993652,
+    "total_ms": 12420.968025,
+    "resolve_ms": 5270.478715,
+    "entry_ms": 6998.42674,
+    "rss_after_entry_mib": 707.4609375,
+    "hwm_mib": 707.4609375,
+    "load1": 10.71044921875
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 12.157367467880249,
+    "total_ms": 11849.619267,
+    "resolve_ms": 4887.152594,
+    "entry_ms": 6820.773405,
+    "rss_after_entry_mib": 701.4375,
+    "hwm_mib": 701.4375,
+    "load1": 6.81005859375
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 12.17766261100769,
+    "total_ms": 11855.684651000001,
+    "resolve_ms": 4793.250521,
+    "entry_ms": 6914.413931,
+    "rss_after_entry_mib": 701.1328125,
+    "hwm_mib": 701.1328125,
+    "load1": 7.4697265625
+   }
+  ],
+  "50a/cold": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.9620490074157715,
+    "total_ms": 2858.345665,
+    "resolve_ms": 770.512765,
+    "entry_ms": 1962.6669100000001,
+    "rss_after_entry_mib": 283.7265625,
+    "hwm_mib": 344.58984375,
+    "load1": 10.2529296875
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.8279476165771484,
+    "total_ms": 2727.235276,
+    "resolve_ms": 719.718525,
+    "entry_ms": 1883.7651680000001,
+    "rss_after_entry_mib": 284.1015625,
+    "hwm_mib": 345.20703125,
+    "load1": 7.14599609375
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.862344741821289,
+    "total_ms": 2755.844406,
+    "resolve_ms": 736.8148100000001,
+    "entry_ms": 1891.572085,
+    "rss_after_entry_mib": 283.390625,
+    "hwm_mib": 334.79296875,
+    "load1": 7.67236328125
+   }
+  ],
+  "50a/warm": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.994507312774658,
+    "total_ms": 2882.5013569999996,
+    "resolve_ms": 745.622781,
+    "entry_ms": 1997.177125,
+    "rss_after_entry_mib": 285.75390625,
+    "hwm_mib": 346.2890625,
+    "load1": 10.2529296875
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.878857374191284,
+    "total_ms": 2766.49454,
+    "resolve_ms": 719.984057,
+    "entry_ms": 1921.232501,
+    "rss_after_entry_mib": 292.94921875,
+    "hwm_mib": 365.88671875,
+    "load1": 6.81396484375
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 2.891282320022583,
+    "total_ms": 2773.023898,
+    "resolve_ms": 708.413143,
+    "entry_ms": 1930.641563,
+    "rss_after_entry_mib": 284.0546875,
+    "hwm_mib": 344.54296875,
+    "load1": 7.67236328125
+   }
+  ],
+  "200a/cold": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 3.894564151763916,
+    "total_ms": 3774.270947,
+    "resolve_ms": 1324.720024,
+    "entry_ms": 2316.277325,
+    "rss_after_entry_mib": 312.7734375,
+    "hwm_mib": 367.30859375,
+    "load1": 11.03369140625
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 3.8232412338256836,
+    "total_ms": 3706.611101,
+    "resolve_ms": 1291.670451,
+    "entry_ms": 2271.53327,
+    "rss_after_entry_mib": 311.8515625,
+    "hwm_mib": 366.8125,
+    "load1": 6.81396484375
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 3.812901258468628,
+    "total_ms": 3690.120237,
+    "resolve_ms": 1308.8231320000002,
+    "entry_ms": 2249.79877,
+    "rss_after_entry_mib": 316.828125,
+    "hwm_mib": 382.74609375,
+    "load1": 7.2978515625
+   }
+  ],
+  "200a/warm": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 3.9843733310699463,
+    "total_ms": 3856.881861,
+    "resolve_ms": 1442.639116,
+    "entry_ms": 2274.372219,
+    "rss_after_entry_mib": 313.01953125,
+    "hwm_mib": 367.20703125,
+    "load1": 10.55029296875
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 4.028998851776123,
+    "total_ms": 3903.668952,
+    "resolve_ms": 1381.138894,
+    "entry_ms": 2388.791642,
+    "rss_after_entry_mib": 312.55078125,
+    "hwm_mib": 378.7265625,
+    "load1": 6.58837890625
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "exit": 0,
+    "wall_s": 3.8310296535491943,
+    "total_ms": 3711.251464,
+    "resolve_ms": 1344.0236850000001,
+    "entry_ms": 2234.108494,
+    "rss_after_entry_mib": 314.60546875,
+    "hwm_mib": 380.78515625,
+    "load1": 6.95361328125
+   }
+  ]
+ },
+ "load": [
+  [
+   9.00732421875,
+   8.69921875,
+   8.06396484375
+  ],
+  [
+   10.55029296875,
+   9.80810546875,
+   8.61181640625
+  ],
+  [
+   6.58837890625,
+   8.701171875,
+   8.416015625
+  ],
+  [
+   6.95361328125,
+   8.1259765625,
+   8.23779296875
+  ]
+ ],
+ "machine": "cytonic",
+ "cpus": 16,
+ "settle": {
+  "10": {
+   "requested": 10,
+   "accepted": 10,
+   "refused": [],
+   "mods_loaded_by_fabric": 54
+  },
+  "23": {
+   "requested": 23,
+   "accepted": 23,
+   "refused": [],
+   "mods_loaded_by_fabric": 73
+  },
+  "50": {
+   "requested": 50,
+   "accepted": 32,
+   "refused": [
+    [
+     "r2-architectury-fabric-22.1.7.jar",
+     "Caused by: org.spongepowered.asm.mixin.injection.throwables.InjectionError: Critical injection failure: Constant modifier method architectury$modifyLifespan(I)I in decaf_r2_architectury.mixins.json:MixinItemEntity from mod architectury_r2 failed injection check, (0/1) succeeded. Scanned 0 target(s)."
+    ],
+    [
+     "r2-collective-26.3.0-8.88.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-runes-fabric-1.3.2+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-Jade-mc26.3-Fabric-26.3.5.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r3-Jade-mc26.3-Fabric-26.3.5.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-swinginglanterns-fabric-26.3-2.1.1.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-armor-stand-poses-fabric-26.3-1.4.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-clientsort-fabric-3.104.1+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-CustomPlayerModels-Fabric-26.3-0.6.27f.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r3-CustomPlayerModels-Fabric-26.3-0.6.27f.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-appleskin-fabric-mc26.3-3.0.10.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-BedrockSkins-26.3-2.2.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=bedrockskins:skin_update] is already registered!"
+    ],
+    [
+     "r3-BedrockSkins-26.3-2.2.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=bedrockskins:skin_update] is already registered!"
+    ],
+    [
+     "r2-e4mc-fabric-6.2.3-modern.jar",
+     "Caused by: folk.sisby.kaleido.lib.quiltconfig.api.exceptions.ConfigCreationException: Config 'e4mc:e4mc' already exists"
+    ],
+    [
+     "r2-jei-26.3-fabric-31.14.0.72.jar",
+     "Caused by: java.lang.IllegalArgumentException: There is already a config schema registered for: RegistrationKey[type=SERVER, identity=ServerConfigKey[modId=jei, configFileName=jei-server.ini]]"
+    ],
+    [
+     "r2-PatPat-1.3.2+26.3+fabric.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=patpat:hello_patpat_server_c2s_packet] is already registered!"
+    ],
+    [
+     "r2-shogi-fabric-26.3-26.3.0.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=shogi:value_result] is already registered!"
+    ],
+    [
+     "r2-takeitout-1.2.1-26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=takeitout:getstack] is already registered!"
+    ]
+   ],
+   "mods_loaded_by_fabric": 82
+  },
+  "200": {
+   "requested": 200,
+   "accepted": 84,
+   "refused": [
+    [
+     "r2-BedrockSkins-26.3-2.2.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=bedrockskins:skin_update] is already registered!"
+    ],
+    [
+     "r2-CustomPlayerModels-Fabric-26.3-0.6.27f.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-Jade-mc26.3-Fabric-26.3.5.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-PatPat-1.3.2+26.3+fabric.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=patpat:hello_patpat_server_c2s_packet] is already registered!"
+    ],
+    [
+     "r2-appleskin-fabric-mc26.3-3.0.10.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-architectury-fabric-22.1.7.jar",
+     "Caused by: org.spongepowered.asm.mixin.injection.throwables.InjectionError: Critical injection failure: Constant modifier method architectury$modifyLifespan(I)I in decaf_r2_architectury.mixins.json:MixinItemEntity from mod architectury_r2 failed injection check, (0/1) succeeded. Scanned 0 target(s)."
+    ],
+    [
+     "r2-armor-stand-poses-fabric-26.3-1.4.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-clientsort-fabric-3.104.1+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-collective-26.3.0-8.88.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-e4mc-fabric-6.2.3-modern.jar",
+     "Caused by: folk.sisby.kaleido.lib.quiltconfig.api.exceptions.ConfigCreationException: Config 'e4mc:e4mc' already exists"
+    ],
+    [
+     "r2-jei-26.3-fabric-31.14.0.72.jar",
+     "Caused by: java.lang.IllegalArgumentException: There is already a config schema registered for: RegistrationKey[type=SERVER, identity=ServerConfigKey[modId=jei, configFileName=jei-server.ini]]"
+    ],
+    [
+     "r2-runes-fabric-1.3.2+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-shogi-fabric-26.3-26.3.0.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=shogi:value_result] is already registered!"
+    ],
+    [
+     "r2-swinginglanterns-fabric-26.3-2.1.1.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r2-takeitout-1.2.1-26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=takeitout:getstack] is already registered!"
+    ],
+    [
+     "r3-BedrockSkins-26.3-2.2.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=bedrockskins:skin_update] is already registered!"
+    ],
+    [
+     "r3-CustomPlayerModels-Fabric-26.3-0.6.27f.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r3-Jade-mc26.3-Fabric-26.3.5.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r3-architectury-fabric-22.1.7.jar",
+     "Caused by: org.spongepowered.asm.mixin.injection.throwables.InjectionError: Critical injection failure: Constant modifier method architectury$modifyLifespan(I)I in decaf_r3_architectury.mixins.json:MixinItemEntity from mod architectury_r3 failed injection check, (0/1) succeeded. Scanned 0 target(s)."
+    ],
+    [
+     "r4-architectury-fabric-22.1.7.jar",
+     "Caused by: org.spongepowered.asm.mixin.injection.throwables.InjectionError: Critical injection failure: Constant modifier method architectury$modifyLifespan(I)I in decaf_r4_architectury.mixins.json:MixinItemEntity from mod architectury_r4 failed injection check, (0/1) succeeded. Scanned 0 target(s)."
+    ],
+    [
+     "r5-architectury-fabric-22.1.7.jar",
+     "Caused by: org.spongepowered.asm.mixin.injection.throwables.InjectionError: Critical injection failure: Constant modifier method architectury$modifyLifespan(I)I in decaf_r5_architectury.mixins.json:MixinItemEntity from mod architectury_r5 failed injection check, (0/1) succeeded. Scanned 0 target(s)."
+    ],
+    [
+     "r6-architectury-fabric-22.1.7.jar",
+     "Caused by: org.spongepowered.asm.mixin.injection.throwables.InjectionError: Critical injection failure: Constant modifier method architectury$modifyLifespan(I)I in decaf_r6_architectury.mixins.json:MixinItemEntity from mod architectury_r6 failed injection check, (0/1) succeeded. Scanned 0 target(s)."
+    ],
+    [
+     "r7-architectury-fabric-22.1.7.jar",
+     "Caused by: org.spongepowered.asm.mixin.injection.throwables.InjectionError: Critical injection failure: Constant modifier method architectury$modifyLifespan(I)I in decaf_r7_architectury.mixins.json:MixinItemEntity from mod architectury_r7 failed injection check, (0/1) succeeded. Scanned 0 target(s)."
+    ],
+    [
+     "r8-architectury-fabric-22.1.7.jar",
+     "Caused by: org.spongepowered.asm.mixin.injection.throwables.InjectionError: Critical injection failure: Constant modifier method architectury$modifyLifespan(I)I in decaf_r8_architectury.mixins.json:MixinItemEntity from mod architectury_r8 failed injection check, (0/1) succeeded. Scanned 0 target(s)."
+    ],
+    [
+     "r9-architectury-fabric-22.1.7.jar",
+     "Caused by: org.spongepowered.asm.mixin.injection.throwables.InjectionError: Critical injection failure: Constant modifier method architectury$modifyLifespan(I)I in decaf_r9_architectury.mixins.json:MixinItemEntity from mod architectury_r9 failed injection check, (0/1) succeeded. Scanned 0 target(s)."
+    ],
+    [
+     "r3-collective-26.3.0-8.88.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r4-collective-26.3.0-8.88.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r5-collective-26.3.0-8.88.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r6-collective-26.3.0-8.88.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r7-collective-26.3.0-8.88.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r8-collective-26.3.0-8.88.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r9-collective-26.3.0-8.88.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r3-runes-fabric-1.3.2+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r4-runes-fabric-1.3.2+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r5-runes-fabric-1.3.2+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r6-runes-fabric-1.3.2+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r7-runes-fabric-1.3.2+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r8-runes-fabric-1.3.2+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r4-Jade-mc26.3-Fabric-26.3.5.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r5-Jade-mc26.3-Fabric-26.3.5.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r6-Jade-mc26.3-Fabric-26.3.5.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r7-Jade-mc26.3-Fabric-26.3.5.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r8-Jade-mc26.3-Fabric-26.3.5.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r9-Jade-mc26.3-Fabric-26.3.5.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r3-swinginglanterns-fabric-26.3-2.1.1.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r4-swinginglanterns-fabric-26.3-2.1.1.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r5-swinginglanterns-fabric-26.3-2.1.1.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r6-swinginglanterns-fabric-26.3-2.1.1.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r7-swinginglanterns-fabric-26.3-2.1.1.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r8-swinginglanterns-fabric-26.3-2.1.1.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r3-armor-stand-poses-fabric-26.3-1.4.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r4-armor-stand-poses-fabric-26.3-1.4.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r5-armor-stand-poses-fabric-26.3-1.4.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r6-armor-stand-poses-fabric-26.3-1.4.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r7-armor-stand-poses-fabric-26.3-1.4.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r8-armor-stand-poses-fabric-26.3-1.4.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r9-armor-stand-poses-fabric-26.3-1.4.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r3-clientsort-fabric-3.104.1+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r4-clientsort-fabric-3.104.1+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r5-clientsort-fabric-3.104.1+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r6-clientsort-fabric-3.104.1+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r7-clientsort-fabric-3.104.1+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r8-clientsort-fabric-3.104.1+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r9-clientsort-fabric-3.104.1+26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r4-CustomPlayerModels-Fabric-26.3-0.6.27f.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r5-CustomPlayerModels-Fabric-26.3-0.6.27f.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r6-CustomPlayerModels-Fabric-26.3-0.6.27f.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r7-CustomPlayerModels-Fabric-26.3-0.6.27f.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r8-CustomPlayerModels-Fabric-26.3-0.6.27f.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r9-CustomPlayerModels-Fabric-26.3-0.6.27f.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r3-appleskin-fabric-mc26.3-3.0.10.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r4-appleskin-fabric-mc26.3-3.0.10.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r5-appleskin-fabric-mc26.3-3.0.10.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r6-appleskin-fabric-mc26.3-3.0.10.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r7-appleskin-fabric-mc26.3-3.0.10.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r8-appleskin-fabric-mc26.3-3.0.10.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r9-appleskin-fabric-mc26.3-3.0.10.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=appleskin:exhaustion] is already registered!"
+    ],
+    [
+     "r4-BedrockSkins-26.3-2.2.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=bedrockskins:skin_update] is already registered!"
+    ],
+    [
+     "r5-BedrockSkins-26.3-2.2.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=bedrockskins:skin_update] is already registered!"
+    ],
+    [
+     "r6-BedrockSkins-26.3-2.2.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=bedrockskins:skin_update] is already registered!"
+    ],
+    [
+     "r7-BedrockSkins-26.3-2.2.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=bedrockskins:skin_update] is already registered!"
+    ],
+    [
+     "r8-BedrockSkins-26.3-2.2.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=bedrockskins:skin_update] is already registered!"
+    ],
+    [
+     "r9-BedrockSkins-26.3-2.2.0.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=bedrockskins:skin_update] is already registered!"
+    ],
+    [
+     "r3-e4mc-fabric-6.2.3-modern.jar",
+     "Caused by: folk.sisby.kaleido.lib.quiltconfig.api.exceptions.ConfigCreationException: Config 'e4mc:e4mc' already exists"
+    ],
+    [
+     "r4-e4mc-fabric-6.2.3-modern.jar",
+     "Caused by: folk.sisby.kaleido.lib.quiltconfig.api.exceptions.ConfigCreationException: Config 'e4mc:e4mc' already exists"
+    ],
+    [
+     "r5-e4mc-fabric-6.2.3-modern.jar",
+     "Caused by: folk.sisby.kaleido.lib.quiltconfig.api.exceptions.ConfigCreationException: Config 'e4mc:e4mc' already exists"
+    ],
+    [
+     "r6-e4mc-fabric-6.2.3-modern.jar",
+     "Caused by: folk.sisby.kaleido.lib.quiltconfig.api.exceptions.ConfigCreationException: Config 'e4mc:e4mc' already exists"
+    ],
+    [
+     "r7-e4mc-fabric-6.2.3-modern.jar",
+     "Caused by: folk.sisby.kaleido.lib.quiltconfig.api.exceptions.ConfigCreationException: Config 'e4mc:e4mc' already exists"
+    ],
+    [
+     "r8-e4mc-fabric-6.2.3-modern.jar",
+     "Caused by: folk.sisby.kaleido.lib.quiltconfig.api.exceptions.ConfigCreationException: Config 'e4mc:e4mc' already exists"
+    ],
+    [
+     "r9-e4mc-fabric-6.2.3-modern.jar",
+     "Caused by: folk.sisby.kaleido.lib.quiltconfig.api.exceptions.ConfigCreationException: Config 'e4mc:e4mc' already exists"
+    ],
+    [
+     "r3-jei-26.3-fabric-31.14.0.72.jar",
+     "Caused by: java.lang.IllegalArgumentException: There is already a config schema registered for: RegistrationKey[type=SERVER, identity=ServerConfigKey[modId=jei, configFileName=jei-server.ini]]"
+    ],
+    [
+     "r4-jei-26.3-fabric-31.14.0.72.jar",
+     "Caused by: java.lang.IllegalArgumentException: There is already a config schema registered for: RegistrationKey[type=SERVER, identity=ServerConfigKey[modId=jei, configFileName=jei-server.ini]]"
+    ],
+    [
+     "r5-jei-26.3-fabric-31.14.0.72.jar",
+     "Caused by: java.lang.IllegalArgumentException: There is already a config schema registered for: RegistrationKey[type=SERVER, identity=ServerConfigKey[modId=jei, configFileName=jei-server.ini]]"
+    ],
+    [
+     "r6-jei-26.3-fabric-31.14.0.72.jar",
+     "Caused by: java.lang.IllegalArgumentException: There is already a config schema registered for: RegistrationKey[type=SERVER, identity=ServerConfigKey[modId=jei, configFileName=jei-server.ini]]"
+    ],
+    [
+     "r7-jei-26.3-fabric-31.14.0.72.jar",
+     "Caused by: java.lang.IllegalArgumentException: There is already a config schema registered for: RegistrationKey[type=SERVER, identity=ServerConfigKey[modId=jei, configFileName=jei-server.ini]]"
+    ],
+    [
+     "r8-jei-26.3-fabric-31.14.0.72.jar",
+     "Caused by: java.lang.IllegalArgumentException: There is already a config schema registered for: RegistrationKey[type=SERVER, identity=ServerConfigKey[modId=jei, configFileName=jei-server.ini]]"
+    ],
+    [
+     "r9-jei-26.3-fabric-31.14.0.72.jar",
+     "Caused by: java.lang.IllegalArgumentException: There is already a config schema registered for: RegistrationKey[type=SERVER, identity=ServerConfigKey[modId=jei, configFileName=jei-server.ini]]"
+    ],
+    [
+     "r3-PatPat-1.3.2+26.3+fabric.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=patpat:hello_patpat_server_c2s_packet] is already registered!"
+    ],
+    [
+     "r4-PatPat-1.3.2+26.3+fabric.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=patpat:hello_patpat_server_c2s_packet] is already registered!"
+    ],
+    [
+     "r5-PatPat-1.3.2+26.3+fabric.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=patpat:hello_patpat_server_c2s_packet] is already registered!"
+    ],
+    [
+     "r6-PatPat-1.3.2+26.3+fabric.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=patpat:hello_patpat_server_c2s_packet] is already registered!"
+    ],
+    [
+     "r7-PatPat-1.3.2+26.3+fabric.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=patpat:hello_patpat_server_c2s_packet] is already registered!"
+    ],
+    [
+     "r8-PatPat-1.3.2+26.3+fabric.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=patpat:hello_patpat_server_c2s_packet] is already registered!"
+    ],
+    [
+     "r9-PatPat-1.3.2+26.3+fabric.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=patpat:hello_patpat_server_c2s_packet] is already registered!"
+    ],
+    [
+     "r3-shogi-fabric-26.3-26.3.0.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=shogi:value_result] is already registered!"
+    ],
+    [
+     "r4-shogi-fabric-26.3-26.3.0.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=shogi:value_result] is already registered!"
+    ],
+    [
+     "r5-shogi-fabric-26.3-26.3.0.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=shogi:value_result] is already registered!"
+    ],
+    [
+     "r6-shogi-fabric-26.3-26.3.0.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=shogi:value_result] is already registered!"
+    ],
+    [
+     "r7-shogi-fabric-26.3-26.3.0.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=shogi:value_result] is already registered!"
+    ],
+    [
+     "r8-shogi-fabric-26.3-26.3.0.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=shogi:value_result] is already registered!"
+    ],
+    [
+     "r3-takeitout-1.2.1-26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=takeitout:getstack] is already registered!"
+    ],
+    [
+     "r4-takeitout-1.2.1-26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=takeitout:getstack] is already registered!"
+    ],
+    [
+     "r5-takeitout-1.2.1-26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=takeitout:getstack] is already registered!"
+    ],
+    [
+     "r6-takeitout-1.2.1-26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=takeitout:getstack] is already registered!"
+    ],
+    [
+     "r7-takeitout-1.2.1-26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=takeitout:getstack] is already registered!"
+    ],
+    [
+     "r8-takeitout-1.2.1-26.3.jar",
+     "Caused by: java.lang.IllegalArgumentException: Packet type Type[id=takeitout:getstack] is already registered!"
+    ]
+   ],
+   "mods_loaded_by_fabric": 134
+  }
+ }
+}

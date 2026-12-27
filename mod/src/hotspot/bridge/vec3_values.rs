@@ -1,0 +1,215 @@
+//! `new Vec3(x, y, z)` in a mod's code, and reading `x`, `y` and `z` back.
+//!
+//! A mod turns a shape by rebuilding its boxes from `Vec3` corners (CobbleFurnies'
+//! `ShapeUtil.rotateShape`). The shim of `Vec3` counts its constructor, so every corner was unknown
+//! and its read refused (`Backend::dispatch_checked`: a made-up `0.0` flattens the box). Here the
+//! three `double`s that reached the constructor are kept beside the object, and a read of its
+//! fields, or `x()`, `y()` and `z()`, answers them. Everything else about a `Vec3` stays with the
+//! host, and so does every `Vec3` this module does not know: that read still counts and refuses.
+//!
+//! The numbers live in this table and never in the shim's own Java fields, which stay `0.0`:
+//! `entity_data.rs` relies on those saying nothing.
+//!
+//! # What is recorded
+//!
+//! Only `Vec3(DDD)` on the pinned surface, run for an object whose class is `Vec3` itself, while
+//! the launch's Mixins leave the constructor and the fields as they are
+//! (`HostContext::vec3_coordinates_open`). A `Vec3` made any other way (`Vec3(Vector3fc)`, a
+//! subclass, a factory, a host answer) or made while that does not hold is never known later.
+//! Two Java objects never share an entry, and every alias of one object finds the same one: the
+//! key is the object's handle ID, which holds its generation, and an entry leaves with its handle.
+//!
+//! A counted call that answers a number answers `0`, and nothing marks what the mod computes from
+//! it. So once the session has counted one, no later constructor is recorded
+//! (`StdHost::counted_call_gave_a_number` has the exact rule).
+//!
+//! # When it is forgotten
+//!
+//! The fields are `final` in 26.3, but not under a Mixin such as Cicada's `Vec3dMixin`, whose
+//! `fromVector3d` overwrites them. Decaf runs no such body, so what matters is that a mod which
+//! asked for one never reads the old numbers after it. Every entry is dropped when, since the last
+//! look, anything was counted or any refusal was raised, on any thread, whether or not a mod
+//! caught it. That covers:
+//!
+//! * a counted call that may write a `Vec3` it can reach, directly or through another object;
+//! * a write a class tweaker's `mutable` allows, which is counted at its site;
+//! * a cast or an interface call to the interface a Mixin adds, a reflective or method-handle
+//!   write, and `Bridge.putField`, all of which refuse.
+//!
+//! Two ways of asking make the JVM itself throw, with no count and no refusal: a plain `putfield`
+//! of the `final` field and a call of `fromVector3d` on `Vec3`, which has no such method.
+//! `ModClassLoader` puts [`written`] before both. It ends this module for the session, from any
+//! thread.
+//!
+//! A read asks for the launch's Mixins again, so a selection that arrives late or changes takes
+//! the answers with it.
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const VEC3: &str = "net/minecraft/world/phys/Vec3";
+
+/// How often [`written`] ran in this process. A thread that may not enter the bridge can still ask
+/// for a write, so this does not go through the state.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// What the session knows. See the module docs.
+pub(super) struct Coordinates {
+    live: HashMap<i64, [f64; 3]>,
+    /// The counted calls and raised refusals when `live` was last looked at.
+    seen: (usize, usize),
+    /// A counted call has answered a number.
+    number: bool,
+    /// [`WRITES`] when the session opened. Another value closes the module.
+    writes: u64,
+}
+
+impl Default for Coordinates {
+    fn default() -> Self {
+        Self {
+            live: HashMap::new(),
+            seen: (0, 0),
+            number: false,
+            writes: WRITES.load(Ordering::SeqCst),
+        }
+    }
+}
+
+impl Coordinates {
+    /// Forget what a call since the last look may have changed. True when there was one.
+    fn look(&mut self, now: (usize, usize)) -> bool {
+        let moved = self.seen != now;
+        if moved {
+            self.live.clear();
+            self.seen = now;
+        }
+        moved
+    }
+
+    fn record(&mut self, id: i64, coordinates: [f64; 3]) -> bool {
+        let known = !self.closed() && !self.number;
+        if known {
+            self.live.insert(id, coordinates);
+        }
+        known
+    }
+
+    fn read(&self, id: i64, axis: usize) -> Option<f64> {
+        if self.closed() {
+            return None;
+        }
+        self.live.get(&id).map(|coordinates| coordinates[axis])
+    }
+
+    pub(super) fn released(&mut self, id: i64) {
+        self.live.remove(&id);
+    }
+
+    fn closed(&self) -> bool {
+        self.writes != WRITES.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Member {
+    New,
+    Read(usize),
+}
+
+/// `route`'s place in this module: the constructor, a field, or the `final` accessor of one.
+fn member(kind: RouteKind, constructor: bool, r: &MethodRef) -> Option<Member> {
+    if r.owner != VEC3 {
+        return None;
+    }
+    let axis = || ["x", "y", "z"].iter().position(|name| *name == r.name);
+    match (kind, r.descriptor.as_str()) {
+        (RouteKind::Virtual, "(DDD)V") if constructor && r.name == "<init>" => Some(Member::New),
+        (RouteKind::InstanceField, "D") | (RouteKind::Virtual, "()D") => axis().map(Member::Read),
+        _ => None,
+    }
+}
+
+impl State {
+    /// `None` leaves the call to the host, which counts it.
+    pub(super) fn vec3_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let Some(member) = member(route.kind, route.is_constructor, &route.member) else {
+            return Ok(None);
+        };
+        let Some(receiver) = receiver else {
+            return Ok(None);
+        };
+        if self.vec3.closed()
+            || self.backend.host_only
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !java_allocated(receiver)
+            || !matches!(receiver, Value::Host(h) if h.class() == Some(VEC3))
+        {
+            return Ok(None);
+        }
+        let Some(id) = self
+            .handles
+            .id(receiver)
+            .filter(|id| self.handles.java_origin(*id))
+        else {
+            return Ok(None);
+        };
+        let args = args.filter(|a| !a.is_null());
+        let arity = args.map_or(Ok(0), |a| env.get_array_length(a))? as usize;
+        if arity != route.params.len() {
+            return Ok(None);
+        }
+        let now = (self.unknown_count(), self.raised.len());
+        if self.vec3.look(now) && !self.vec3.number {
+            self.vec3.number = self.backend.host().counted_call_gave_a_number();
+        }
+        // After `look`: what a closed gate leaves behind must not answer once it opens.
+        if !self.backend.model_context().vec3_coordinates_open() {
+            self.vec3.live.clear();
+            return Ok(None);
+        }
+        let answer = match (member, args) {
+            (Member::New, Some(args)) => {
+                let mut coordinates = [0.0; 3];
+                for (index, slot) in (0..).zip(&mut coordinates) {
+                    *slot = self.record_operand(env, args, index, "D")?.d()?;
+                }
+                if !self.vec3.record(id, coordinates) {
+                    return Ok(None);
+                }
+                Value::Void
+            }
+            (Member::Read(axis), _) => match self.vec3.read(id, axis) {
+                Some(coordinate) => Value::Float(coordinate),
+                None => return Ok(None),
+            },
+            (Member::New, None) => return Ok(None),
+        };
+        self.backend.host_calls += 1;
+        Ok(Some(Produced::Value(answer, Arc::clone(&route.result))))
+    }
+}
+
+/// `Bridge.vec3Written()`, before an instruction that writes a `Vec3` on real Fabric and makes the
+/// JVM throw here. The error itself is the mod's to see, as it was.
+pub(super) extern "system" fn written(_: JNIEnv, _: JClass) {
+    WRITES.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Whether the host must not answer `r` because a mod may have overwritten a `Vec3` past the
+/// bridge ([`written`], in this process): the two calls of `facade_distance.rs`, whose vector is
+/// the host's and not one of [`Coordinates`]. A read of such a vector's own `x`, `y` or `z` too.
+pub(super) fn closes(r: &MethodRef, receiver: Option<&Value>) -> bool {
+    let center = r.owner == VEC3 && r.name == "atCenterOf";
+    let distance =
+        r.name == "distanceToSqr" && r.descriptor == "(Lnet/minecraft/world/phys/Vec3;)D";
+    let read = r.owner == VEC3
+        && matches!(r.name.as_str(), "x" | "y" | "z")
+        && matches!(receiver, Some(Value::Host(h)) if h.key().starts_with("game/vec3/"));
+    (center || distance || read) && WRITES.load(Ordering::SeqCst) != 0
+}

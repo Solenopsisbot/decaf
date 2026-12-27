@@ -1,0 +1,1225 @@
+use super::{fabric, real};
+use crate::{
+    Args, bridge, crossings, extract_nested, facts, java_error, jstrings, ms, rss, sandbox,
+    tick_bench,
+};
+use decaf_hotspot::vm::Vm;
+use jni::objects::JValue;
+use serde_json::json;
+use std::{path::PathBuf, time::Instant};
+
+/// Sample the active JVM namespace. The process trace can refer to a different
+/// interpreter run, including one whose file effects were rolled back.
+fn file_epoch(state: &mut bridge::State) -> serde_json::Value {
+    let context = state.backend.model_context();
+    let (unknown, cause) = context.file_epoch();
+    let mut result = json!({
+        "root_unknown": unknown,
+        "cause": cause.map(|(call, tier)| json!({
+            "member": format!("{}#{}{}", call.owner, call.name, call.descriptor),
+            "operand_tier": format!("{tier:?}"),
+        })),
+    });
+    let mut snapshots = context.session_config_snapshot().peekable();
+    if snapshots.peek().is_some() {
+        use sha2::{Digest, Sha256};
+        result["session_files"] = json!(
+            snapshots
+                .map(|(path, bytes)| json!({
+                    "path": path,
+                    "bytes": bytes.map(<[u8]>::len),
+                    "sha256": bytes.map(|b| format!("{:x}", Sha256::digest(b))),
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    result
+}
+
+/// w1220 P5 stage 1.3: the report's `fabric_epoch_ladder`. Slots are `bootstrap` (the bootstrap
+/// pass) and `checks` (the entrypoint checks' config plugins), both from `fabric.rs`, then
+/// `open`, the entrypoint index (as in `entrypoint_results`) and `end` (after the last
+/// entrypoint).
+fn epoch_ladder_json(
+    ladder: Option<horizon_native_java::epoch_ladder::Ladder>,
+) -> serde_json::Value {
+    use horizon_native_java::epoch_ladder::{ROWS, Row, TRANSITIONS};
+    let Some(ladder) = ladder else {
+        return serde_json::Value::Null;
+    };
+    let row = |row: &Row| {
+        json!({"seq": row.seq, "slot": row.slot, "member": row.member, "tier": row.tier,
+            "already_unknown": row.already})
+    };
+    let causes = ladder.causes.as_ref().map(causes_json);
+    let mut report = json!({
+        "first_transition": ladder.transitions.first().map(row),
+        "transitions": ladder.transitions.iter().map(row).collect::<Vec<_>>(),
+        "transitions_kept": TRANSITIONS,
+        "attempts": ladder.next,
+        "rows": ladder.rows.iter().map(row).collect::<Vec<_>>(),
+        "rows_kept": ROWS,
+        "by_slot": ladder.by_slot.iter().map(|(slot, members)| json!({
+            "slot": slot,
+            "members": members.iter().map(|(member, n)| json!({"member": member, "attempts": n}))
+                .collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    });
+    // Absent on a server, whose ladder has no such list.
+    if let Some(causes) = causes {
+        report["causes"] = causes;
+    }
+    report
+}
+
+/// A client ladder's `causes`: every distinct reason the files are unknown, hidden ones included.
+fn causes_json(causes: &horizon_native_java::epoch_ladder::Causes) -> serde_json::Value {
+    use horizon_native_java::epoch_ladder::{CAUSES, DETAILED_CAUSES, SITES, Site};
+    json!({
+        "counted_reads": causes.counted_reads.iter().map(|read| json!({
+            "slot": read.slot,
+            "stage": read.stage,
+            "member": read.member,
+            "path": read.path,
+            "worker": read.worker,
+            "discarded": read.slot == "checks",
+        })).collect::<Vec<_>>(),
+        "reads_dropped": causes.reads_dropped,
+        "read_limit": horizon_native_java::epoch_ladder::READ_LIMIT,
+        "rows": causes.kept.iter().map(|cause| json!({
+            "seq": cause.seq,
+            "slot": cause.slot,
+            "stage": cause.stage,
+            "source": cause.source.text(),
+            "member": cause.member,
+            "tier": cause.tier,
+            "already_unknown": cause.already,
+            "paths": cause.paths,
+            "worker": cause.worker,
+            // The entrypoint checks' file changes are put back before the JVM runs.
+            "discarded": cause.slot == "checks",
+            "site": match &cause.site {
+                Site::Frames(frames) => json!(frames),
+                Site::None | Site::Limit => serde_json::Value::Null,
+            },
+            "site_limit": cause.site == Site::Limit,
+            "attempts": cause.attempts,
+        })).collect::<Vec<_>>(),
+        "rows_kept": CAUSES,
+        "sites_read_per_member": SITES,
+        "rows_with_site_budget": DETAILED_CAUSES,
+        "attempts": causes.noted,
+        "attempts_dropped": causes.dropped,
+        "unnamed_fast_calls": causes.unnamed_fast_calls,
+    })
+}
+
+/// The report's `fabric_entity_factory_refusals` (`bridge/entity_refusals.rs`), in the ladder's
+/// slots. Null when nothing recorded.
+fn entity_refusals_json(refusals: Option<bridge::entity_refusals::Refusals>) -> serde_json::Value {
+    let Some(refusals) = refusals else {
+        return serde_json::Value::Null;
+    };
+    json!({
+        "refused": refusals.refused,
+        "rows": refusals.rows.iter().map(|row| json!({
+            "seq": row.seq,
+            "slot": row.slot,
+            "member": row.member,
+            "check": row.check,
+            "owner": row.owner,
+            "touched": row.touched.iter().map(|companion| json!({
+                "owner": companion.owner,
+                "known": companion.known,
+                "targeted": companion.targeted,
+                "mixins": companion.mixins,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "rows_kept": bridge::entity_refusals::ROWS,
+    })
+}
+
+/// Name the slot of both `--fabric-epoch-ladder` diagnostics.
+fn diagnostic_slot(label: &str) {
+    horizon_native_java::epoch_ladder::slot(label);
+    let _ = bridge::try_with(|s| {
+        if let Some(refusals) = &mut s.entity_refusals {
+            refusals.slot(label);
+        }
+    });
+}
+
+/// M1: what the host's own Mixin index follows (`Counted.decided`), for the report: how many of the
+/// launch's selection rows it holds and knows, whether the launch is globally uncertain, any
+/// target-level uncertain classes, and the selection of each class asked for (`--mixin-selection`;
+/// `"*"` dumps every class in `by_target`). Null when the launch handed none over (or cleared it).
+fn host_index(state: &mut bridge::State, classes: &[String]) -> serde_json::Value {
+    let context = state.model_context();
+    let Some(selection) = context.launch_mixin_selection() else {
+        return serde_json::Value::Null;
+    };
+    let (mixins, known) = context.launch_mixin_decision_counts().unwrap_or((0, 0));
+    let mut index = json!({
+        "mixins": mixins,
+        "known": known,
+        "all_uncertain": selection.all_uncertain,
+        "uncertain_targets": selection
+            .uncertain_targets
+            .iter()
+            .map(|t| t.replace('/', "."))
+            .collect::<Vec<_>>(),
+    });
+    let dump_all = classes.iter().any(|c| c == "*");
+    if dump_all {
+        let mut map = serde_json::Map::new();
+        for target in selection.by_target.keys() {
+            let sel = selection.for_class(target);
+            let rows: Vec<_> = sel
+                .mixins
+                .iter()
+                .map(|mixin| json!([mixin.name.replace('/', "."), mixin.certain]))
+                .collect();
+            map.insert(
+                target.replace('/', "."),
+                json!({"certain": sel.certain, "complete": sel.complete, "mixins": rows}),
+            );
+        }
+        index["selection"] = serde_json::Value::Object(map);
+    }
+    for class in classes {
+        if class == "*" {
+            continue;
+        }
+        let sel = selection.for_class(&class.replace('.', "/"));
+        let rows: Vec<_> = sel
+            .mixins
+            .iter()
+            .map(|mixin| json!([mixin.name.replace('/', "."), mixin.certain]))
+            .collect();
+        index["selection"][class.as_str()] = json!({
+            "certain": sel.certain,
+            "complete": sel.complete,
+            "mixins": rows,
+        });
+    }
+    index
+}
+
+/// The declared launch's checks before and after opening: the temporary directory's identity
+/// (`NettyTemp.verify`) and every input `recorded` right after the JVM was created
+/// (`declared_launch.rs`), unchanged.
+fn verify_tmpdir(
+    env: &mut jni::JNIEnv,
+    recorded: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    let valid = env
+        .call_static_method("decaf/rt/sandbox/NettyTemp", "verify", "()Z", &[])
+        .and_then(|v| v.z())
+        .map_err(|_| crate::java_error(env))?;
+    if !valid {
+        return Err("refused: --fabric-tmpdir launch inputs or directory identity differ".into());
+    }
+    if recorded != Some(&crate::declared_launch::snapshot(env)?) {
+        return Err("refused: declared launch (--fabric-tmpdir /tmp) inputs changed".into());
+    }
+    // M1: from here `Runtime.maxMemory()` answers a mod with the recorded value.
+    let heap: i64 = recorded
+        .and_then(|inputs| inputs["runtime:maxMemory"].as_str()?.parse().ok())
+        .ok_or("declared launch: no recorded Runtime.maxMemory")?;
+    env.call_static_method(
+        "decaf/rt/sandbox/DeclaredLaunch",
+        "declareHeap",
+        "(J)V",
+        &[heap.into()],
+    )
+    .map_err(|_| crate::java_error(env))?;
+    Ok(())
+}
+
+pub(crate) fn run<'vm>(
+    args: &Args,
+    owner: &'vm mut Option<Vm>,
+    command_attachment: &mut Option<crate::vm::ThreadAttachment<'vm>>,
+    game_overlay: &mut Option<tempfile::TempDir>,
+) -> Result<serde_json::Value, String> {
+    let t_all = Instant::now();
+    let rss_start = rss();
+    // lazyjars: the refusal counter is process-wide; this launch reports its own.
+    let jar_refusals_start = horizon_native_java::jar_source_refusals();
+    let path = PathBuf::from(args.jars.first().ok_or("no jar")?);
+    let server = !fabric::stages(&args.kind).0;
+    if args.facts_json && args.kind == "decaf" {
+        return crate::parity::warm(args, None);
+    }
+    // The shim surface first (r21 review F5): on a stale Fabric or Servux release nothing of
+    // the pack is selected, opened or run, and no VM is created, as on NeoForge.
+    if let Some(release) = facts::stale_release_at(&args.facts) {
+        let reason = facts::stale_surface_reason(release);
+        if args.facts_json {
+            return Ok(json!({"schema_version":2, "verdict":"refused",
+                "stage":facts::STALE_SURFACE_STAGE, "reason":reason, "nested_entrypoints":false,
+                "phases":[],"registrations":[],"counted_calls":{},"events":{"events":{},"unsupported":{}},
+                "timings_ms":{"wall":ms(t_all)},"peak_rss_kib":rss().1}));
+        }
+        return Err(format!("refused: {reason}"));
+    }
+
+    // 1. The real Fabric Loader 0.20.1 selects the mods (`loader::real`), before any mod code:
+    // in the launch's own JVM, created first for it, or, for `DECAF_RESOLVE_ONLY` (no JVM), in
+    // a `java` process of its own running the same class.
+    let side = fabric::side(&args.kind);
+    let t = Instant::now();
+    let (selection, vm) = if std::env::var_os("DECAF_RESOLVE_ONLY").is_some() {
+        let selection =
+            real::select_in_process(real::Program::ClassPath(&args.cp), &args.jars, side);
+        (selection, None)
+    } else {
+        let rss_before_vm = rss();
+        let (vm, create_ms) = super::create_fabric_vm(
+            owner,
+            &args.cp,
+            game_overlay,
+            args.fabric_config.declared_tmpdir,
+        )?;
+        let rss_after_vm = rss();
+        // w1220 P5 stage 1.1: the declared launch's inputs, asserted before the real Fabric
+        // Loader selects anything and recorded for the report and the cache key.
+        if args.fabric_config.declared_tmpdir {
+            let inputs = crate::attached(vm, |env| {
+                let inputs = crate::declared_launch::snapshot(env)?;
+                crate::declared_launch::check(&inputs, crate::declared_launch::options())?;
+                Ok(inputs)
+            })?;
+            let _ = args.fabric_config.launch.set(inputs);
+        }
+        // A missing or unpinned loader jar refuses the launch like Fabric's own refusal; a
+        // failed attach or detach is an error of the run. `select_in_vm` checks the pins as it
+        // copies the jars, so the value is read and hashed once.
+        let selection = match real::class_path_value() {
+            Ok(cp) => crate::attached(vm, |env| {
+                let selected = real::select_in_vm(env, &cp, &args.jars, side);
+                if selected.is_ok() {
+                    super::reserve_game_access(env, game_overlay.as_ref())?;
+                }
+                Ok(selected)
+            })?,
+            Err(e) => Err(fabric::Refusal::at("resolve", e)),
+        };
+        (
+            selection,
+            Some((vm, rss_before_vm, create_ms, rss_after_vm)),
+        )
+    };
+    let select_ms = ms(t);
+
+    // 2. Decaf's own reading of the jars Fabric selected: metadata, entrypoints, and the host
+    // seeded with them (resources, mod list), exactly as `horizon-native-java`'s probe does.
+    let t = Instant::now();
+    let facts = facts::Facts::read(&args.facts);
+    // NeoForge runs go through `loader::neoforge::run`; this path is Fabric only.
+    let (jar, host, mut fabric, bootstrap) = {
+        let game_classes: Vec<&str> = facts
+            .as_ref()
+            .map(facts::Facts::minecraft_classes)
+            .unwrap_or_default();
+        let loader_exact = facts
+            .as_ref()
+            .is_ok_and(super::exact::loader_exact_shims_present);
+        let game_jar = facts
+            .as_ref()
+            .ok()
+            .and_then(super::builtin_roots::server_game_jar);
+        // `--facts-json`'s bootstrap phase reads the jar's listeners, which can parse a
+        // dropped class again (lazyparse). That read is resolve's: a jar that changed on disk
+        // by now refuses the launch at `load`, as it does during resolve.
+        let prepared = selection
+            .and_then(|selection| {
+                fabric::prepare_staged(
+                    &args.jars,
+                    &args.kind,
+                    &game_classes,
+                    loader_exact,
+                    game_jar,
+                    selection,
+                    &args.fabric_config,
+                )
+            })
+            .and_then(|(jar, host, plan)| {
+                let bootstrap = if args.facts_json {
+                    Some(fabric::refuse_changed_jar(|| {
+                        Ok(json!({"stage": "bootstrap_mixins", "failures": plan.bootstrap_failures,
+                               "registrations": horizon_native_java::verdict::registration_facts(&host),
+                               "events": horizon_native_java::verdict::event_facts(&host, &jar, server)}))
+                    })?)
+                } else {
+                    None
+                };
+                Ok((jar, host, plan, bootstrap))
+            });
+        match prepared {
+            Ok((jar, host, plan, bootstrap)) => (jar, host, Some(plan), bootstrap),
+            Err(refusal) => {
+                let (stage, error) = (refusal.stage, refusal.reason);
+                if args.facts_json {
+                    // `stage` and `reason` name the rule that refused the launch. A report
+                    // with no phases must not read as "no entrypoint": a missing dependency
+                    // stops Fabric before any entrypoint is discovered (docs/hotspot/fabric.md).
+                    return Ok(
+                        json!({"schema_version":2, "verdict":"refused","stage":stage,"reason":error,
+                        "nested_entrypoints":false,
+                        "phases":[],"registrations":[],"counted_calls":{},"events":{"events":{},"unsupported":{}},
+                        "timings_ms":{"wall":ms(t_all)},"peak_rss_kib":rss().1}),
+                    );
+                }
+                return Ok(json!({
+                    "status": "error", "runtime": "hotspot", "stage": stage, "error": error,
+                    "verdict": "refused", "entrypoints": [], "registrations": [], "nested_entrypoints": false,
+                    "unknown_host_call_count": 0, "unknown_host_calls": [], "bridge_refusals": [],
+                }));
+            }
+        }
+    };
+    // Scale-2: resolve dropped the providers it parsed and left the linked classes dormant.
+    // Their constant-pool text is only in the interner's table now: release it, then give the
+    // freed pages back.
+    horizon_native_java::release_unused_pool_text();
+    crate::scale::trim_malloc();
+    let entrypoints = std::mem::take(&mut fabric.as_mut().expect("fabric plan").entries);
+    let seed_ms = ms(t);
+    // H9/scale-2: `DECAF_RESOLVE_ONLY=1` stops here, with the resolved jar, host and plan still
+    // alive, so a heap profiler run on the process sees what resolve leaves resident. No JVM
+    // is created.
+    if std::env::var_os("DECAF_RESOLVE_ONLY").is_some() {
+        if let Ok(ref read) = facts {
+            read.verify_integrity()?;
+        }
+        let plan = fabric.as_ref().expect("fabric plan");
+        let mut report = json!({"status": "resolved", "entrypoints": entrypoints.len(),
+            "entry_failures": plan.entry_failures.len(), "seed_ms": seed_ms, "real_select_ms": select_ms,
+            "resolve_steps": plan.steps.json(), "rss_kib": rss().0, "hwm_kib": rss().1,
+            "dormant": plan.dormant, "revived": horizon_native_java::linked_class_revivals(),
+            "reparsed": horizon_native_java::jar_class_reparses(),
+            "reparse_trace": horizon_native_java::jar_class_reparse_trace(),
+            "jar_source_refusals": horizon_native_java::jar_source_refusals() - jar_refusals_start,
+            "malloc_bytes": crate::scale::malloc_in_use(),
+            "memory": std::env::var_os("DECAF_RESOLVE_SMAPS").map(|_| crate::scale::memory_breakdown())});
+        args.fabric_config.annotate(&mut report);
+        // realpack-r6: the report goes where every other report goes. `driver` has already
+        // created `--report-file` (empty), and this path exits without returning to it.
+        match &args.report_file {
+            Some(path) => std::fs::write(path, format!("{report}\n"))
+                .map_err(|e| format!("writing report {}: {e}", path.display()))?,
+            None => println!("{report}"),
+        }
+        if let Some(path) = std::env::var_os("DECAF_RESOLVE_DECISIONS") {
+            // The host's own counts so far (bootstrap, checks) and the plan, for diffing.
+            let mut decisions = plan.decisions_json();
+            args.fabric_config.annotate(&mut decisions);
+            decisions["host_counted"] = json!(host.unknown_host_call_count());
+            decisions["host_calls"] = json!(format!("{:?}", host.unknown_host_calls()));
+            decisions["registrations"] =
+                json!(horizon_native_java::verdict::registration_facts(&host));
+            let _ = std::fs::write(
+                path,
+                serde_json::to_string_pretty(&decisions).unwrap_or_default(),
+            );
+        }
+        std::process::exit(0);
+    }
+    // Match `ticks`: the resolver verified the minecraft builtin. Seed the game-side
+    // WorldVersion after interpreter bootstrap and before opening the bridge.
+    let host = host.with_game_version(real::MINECRAFT);
+    // The bridge takes the jar by shared reference.
+    let jar = std::sync::Arc::new(jar);
+    let facts = facts?;
+    if args.fabric_config.game_effects.is_some() && !facts.pinned_fabric_surface() {
+        return Err("--fabric-game-file-effects requires the pinned Fabric 26.3 facts".into());
+    }
+
+    // 3. The natives, the mod class loader, on the JVM step 1 created.
+    let (vm, rss_before_vm, create_ms, rss_after_vm) = vm.ok_or("no JVM")?;
+    // Keep this guard in the dispatcher across every return, including
+    // errors, so the CLI can publish before a potentially blocked detach.
+    let attachment = command_attachment.insert(vm.attach().map_err(|e| e.to_string())?);
+    // SAFETY: JNI references stay inside this command and the dispatcher owns the VM.
+    let mut env = unsafe { attachment.raw_env() };
+    // H6's natives. The bridge registers its own when the session opens.
+    sandbox::register(&mut env)?;
+    crate::scale::bridge_prof::reset();
+    // One bridge session for the whole load: the natives, the state and its teardown.
+    let mut session_id = 0u64;
+    let mut report = bridge::scope(&mut env, |env| -> Result<serde_json::Value, String> {
+        let t_bridge = Instant::now();
+        let _session = bridge::try_install(bridge::State::try_new(host, facts)?)?.single_launch();
+        session_id = bridge::active_session_id();
+        let bridge_init_ms = ms(t_bridge);
+
+        let t = Instant::now();
+        let (mut open_ms, mut rss_after_open) = (0.0, (0, 0));
+        let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));
+        let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
+        let mut fabric_boot = None;
+        if let Some(plan) = &mut fabric {
+            // Restrict the refusal window to this open on the dispatch thread.
+            // Missing diagnostics must never become an additional launch failure.
+            let dispatch = bridge::current_exec_context();
+            let prior_failures = plan.bootstrap_failures.len();
+            let before = if args.facts_json {
+                None
+            } else {
+                bridge::try_with(|s| (s.context_refusal_count(dispatch), file_epoch(s))).ok()
+            };
+            // H7: opening also records a failed Mixin selection as a bootstrap failure.
+            if args.fabric_config.declared_tmpdir {
+                verify_tmpdir(env, args.fabric_config.launch.get())?;
+            }
+            if args.fabric_config.epoch_ladder {
+                horizon_native_java::epoch_ladder::continue_at("open");
+                horizon_native_java::epoch_ladder::stage("loader open and Mixin selection");
+                // A session that cannot record leaves the field null and the launch as it was.
+                let _ = bridge::try_with(|s| {
+                    s.entity_refusals = Some(bridge::entity_refusals::Refusals::at("open"));
+                });
+            }
+            let opened = plan.open(env, &jfacts).and_then(|()| {
+                if args.fabric_config.declared_tmpdir {
+                    verify_tmpdir(env, args.fabric_config.launch.get())?;
+                }
+                // w1220 P5 review (P1-3, P2-1): what the selected game-target Mixins hook, for
+                // the host's answers and registration verdicts. `?` (not computed, or unknown)
+                // hooks every game member.
+                let hooks = crate::mixin::strings(env, "gameFileChanges")?;
+                bridge::try_with(|s| {
+                    s.backend
+                        .model_context()
+                        .settle_game_mixin_hooks(Some(hooks))
+                })
+                .map_err(|e| format!("{e:?}"))
+            });
+            // w1220 P5 review (P1-1, P1-2): selection is done (or failed). What the bootstrap
+            // pass did before it, which real Fabric's `Bootstrap.bootStrap()` does after it, is
+            // accounted now, before slot 0: the file epoch it set (`loader/fabric.rs` held it)
+            // and its registrations' listener verdicts, against the hooks just settled.
+            horizon_native_java::epoch_ladder::stage("bootstrap effects after Mixin selection");
+            bridge::try_with(|s| {
+                let mut context = s.backend.model_context();
+                context.apply_deferred_file_epoch();
+                context.account_pending_registration_effects();
+            })
+            .map_err(|e| format!("{e:?}"))?;
+            opened?;
+            if let Some(proofs) = &args.fabric_config.game_effects {
+                let selection = crate::game_file_effects::selection();
+                let changes = crate::mixin::strings(env, "gameFileChanges")?;
+                let digests = crate::game_file_effects::pinned_digests(env, proofs)?;
+                let active = proofs.activate(&changes, selection, &digests);
+                bridge::try_with(|s| s.backend.game_effects = active)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            // H9: the loader and Mixin's selection, before any entrypoint runs.
+            open_ms = ms(t);
+            rss_after_open = rss();
+            if let Some((index, before_open)) = before {
+                fabric_boot = bridge::try_with(|s| {
+                    json!({
+                        "before_open": before_open,
+                        "after_open": file_epoch(s),
+                        "first_open_refusal": s.context_refusal_at(dispatch, index),
+                        "selection_failure": plan.bootstrap_failures.get(prior_failures),
+                    })
+                })
+                .ok();
+            }
+        } else {
+            super::install_game_logging(env, if server { "SERVER" } else { "CLIENT" })?;
+            let mut paths = vec![path.display().to_string()];
+            extract_nested(&path, &nested_dir, &mut paths)?;
+            let jjars = jstrings(env, &paths)?;
+            env.call_static_method(
+                "decaf/rt/Driver",
+                "open",
+                "([Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&jjars), JValue::Object(&jfacts)],
+            )
+            .map_err(|_| java_error(env))?;
+        }
+
+        // 3. The entrypoints, in Decaf's order.
+        let mut ran = 0usize;
+        let mut failures = fabric
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.bootstrap_failures))
+            .unwrap_or_default();
+        let booted = failures.is_empty();
+        // Record outcomes by slot, including adapter and preflight failures.
+        // Repeated declarations can have the same stage and class.
+        let mut returned = vec![false; if booted { entrypoints.len() } else { 0 }];
+        let mut pre_launch = false;
+        // The launch class's `main`, once, between `preLaunch` and what the game starts itself.
+        let mut launch_main = None;
+        // Then the end of the game's bootstrap, before the first `main` entrypoint.
+        let mut bootstrap_tail = None;
+        for (index, (kind, entry)) in entrypoints.iter().enumerate().filter(|_| booted) {
+            if fabric.is_some() && kind != "preLaunch" && launch_main.is_none() {
+                let failure = run_launch_main(env, &mut pre_launch, &mut launch_main)?;
+                if let Some(failure) = failure {
+                    failures.push(failure);
+                    break;
+                }
+                // Its failure does not stop the launch (`fabric::BootstrapTail`).
+                let failure =
+                    run_bootstrap_tail(env, fabric.as_ref(), &mut pre_launch, &mut bootstrap_tail)?;
+                failures.extend(failure);
+            }
+            enter_pre_launch(env, &mut pre_launch, kind == "preLaunch")?;
+            if args.fabric_config.epoch_ladder {
+                diagnostic_slot(&index.to_string());
+                horizon_native_java::epoch_ladder::stage(&format!("{kind} {}", entry.class));
+            }
+            if let Some(reason) = fabric
+                .as_ref()
+                .and_then(|plan| plan.entry_failures.get(&index))
+            {
+                failures.push(format!("{kind} {}: {reason}", entry.class));
+                continue;
+            }
+            if let Some(adapter) = &entry.adapter {
+                failures.push(format!("{}: adapter {adapter} not supported", entry.class));
+                continue;
+            }
+            if fabric.is_some() && matches!(kind.as_str(), "main" | "client") {
+                // Fabric runs both inside `Minecraft.<init>`; `embed.rs` says the same.
+                bridge::try_with(|s| s.backend.host().begin_client_entrypoints())
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            let cls = env.new_string(&entry.class).map_err(|e| e.to_string())?;
+            let outcome = fabric::invoke(
+                env,
+                &cls,
+                entry,
+                kind,
+                fabric.as_ref().unwrap().slots[index],
+            );
+            match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
+                Ok(o) if o.is_null() => {
+                    returned[index] = true;
+                    ran += 1;
+                }
+                Ok(o) => {
+                    let text: String = env
+                        .get_string((&o).into())
+                        .map(Into::into)
+                        .unwrap_or_default();
+                    failures.push(format!("{kind} {}: {text}", entry.class));
+                }
+                Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
+            }
+        }
+        if booted && fabric.is_some() && launch_main.is_none() {
+            // Only `preLaunch` entrypoints, or none.
+            let failure = run_launch_main(env, &mut pre_launch, &mut launch_main)?;
+            if failure.is_none() {
+                let failure =
+                    run_bootstrap_tail(env, fabric.as_ref(), &mut pre_launch, &mut bootstrap_tail)?;
+                failures.extend(failure);
+            }
+            failures.extend(failure);
+        }
+        bridge::try_with(|s| s.backend.host().finish_client_entrypoints())
+            .map_err(|e| format!("{e:?}"))?;
+        let t_ep_end = Instant::now();
+        if args.fabric_config.epoch_ladder {
+            diagnostic_slot("end");
+            horizon_native_java::epoch_ladder::stage("after the last entrypoint");
+        }
+        if let Some(boot) = &mut fabric_boot {
+            boot["after_entrypoints"] = bridge::try_with(file_epoch).ok().into();
+        }
+        if let Some(plan) = &fabric {
+            fabric::record_refused_loads(env, plan)?;
+        }
+        fabric::record_missing_loads(env)?;
+        let t_rel = Instant::now();
+        env.call_static_method("decaf/rt/Driver", "releaseStartupCaches", "()V", &[])
+            .map_err(|_| java_error(env))?;
+        let release_caches_ms = ms(t_rel);
+        let t_ver = Instant::now();
+        bridge::verify_rewrite_cache(env)?;
+        let verify_cache_ms = ms(t_ver);
+        let _ = bridge::finish_window(env)?;
+        let t_trim = Instant::now();
+        crate::scale::trim_malloc();
+        let trim_ms = ms(t_trim);
+        let post_entry_ms = ms(t_ep_end);
+        let entry_ms = ms(t);
+        let rss_after_entry = rss();
+        // FabricLoaderImpl gathers all preLaunch failures before Knot.init
+        // aborts. Only subsequent stages are hypothetical, even if a later
+        // declaration in the same early stage succeeds.
+        let mut failed_prelaunch = false;
+        let mut after_failed_prelaunch = false;
+        let mut results = Vec::with_capacity(returned.len());
+        for ((stage, entry), returned) in entrypoints.iter().zip(returned) {
+            if stage == "preLaunch" {
+                failed_prelaunch |= !returned;
+            } else {
+                after_failed_prelaunch |= failed_prelaunch;
+            }
+            results.push(json!({
+                "stage": stage, "class": entry.class, "returned": returned,
+                "after_failed_prelaunch": after_failed_prelaunch,
+            }));
+        }
+        let add_results = |report: &mut serde_json::Value| {
+            report["after_failed_prelaunch"] = after_failed_prelaunch.into();
+            report["entrypoint_results"] = results.into();
+        };
+        // The block each registered `BlockItem` places, as the interpreter settles it. It reads
+        // the items' classes: a jar that changed on disk refuses the report (`State::read_jar`).
+        bridge::try_with(|s| {
+            let _ = s.read_jar(|s| jar.link_block_items(s.backend.host()));
+        })
+        .map_err(|fail| format!("report session: {fail:?}"))?;
+        if args.facts_json {
+            let mut report = bridge::try_with(|s| {
+                bridge::seal_report(s, &mut failures);
+                crate::parity::facts_json(s, &jar, server, ran, &failures, bootstrap, t_all)
+            })
+            .map_err(|fail| format!("report session: {fail:?}"))?;
+            add_results(&mut report);
+            report["nested_entrypoints"] =
+                json!(fabric.as_ref().is_some_and(|p| p.nested_entrypoints));
+            if fabric.is_none() {
+                let _ = std::fs::remove_dir_all(&nested_dir);
+            }
+            return Ok(report);
+        }
+        let transformed = env
+            .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
+            .and_then(|l| l.l())
+            .and_then(|l| env.get_field(&l, "transformed", "I"))
+            .and_then(|v| v.i())
+            .map_err(|e| format!("{e}: {}", java_error(env)))?;
+
+        // H7: what the real Mixin wove, or null when it did not run. Read before the report takes
+        // its counts: a selection that changed since the host read it is a counted call.
+        let mixin_summary = match &fabric {
+            Some(_) => crate::mixin::summary(env)?,
+            None => None,
+        };
+
+        // 4. The report, in the probe's terms.
+        let mut report = bridge::try_with(|s| {
+            bridge::seal_report(s, &mut failures);
+            // Re-verify mapped facts.bin and read the jar first: a mutated facts.bin or
+            // refused re-parse of a dropped listener class (lazyparse) is counted, poisons
+            // the session and refuses the verdict.
+            let _ = s.verify_facts();
+            let listeners = s.read_jar(|s| s.backend.host().game_listeners(&jar, server));
+            let outside = bridge::outside_context_refusals();
+            let reentrant = bridge::reentrant_refusals();
+            // A poisoned session's counts (`bridge::State::poison`) are the bridge's own.
+            let counted = s.backend.host().unknown_host_call_count()
+                + s.refusals.len()
+                + s.poison_count()
+                + outside
+                + reentrant;
+            let verdict = match s.report_refused() {
+                Some(_) => "refused",
+                None => horizon_native_java::verdict::verdict(ran, failures.len(), counted),
+            };
+            json!({
+                "status": "ok",
+                "runtime": "hotspot",
+                "kind": args.kind,
+                "entrypoints": entrypoints.iter().map(|(_, e)| &e.class).collect::<Vec<_>>(),
+                "verdict": verdict,
+                // Why the report's own read of the jar was refused, if it was.
+                "report_refused": s.report_refused(),
+                // H9: false when a bootstrap failure (resolution, Mixin selection) stopped
+                // every entrypoint; the pack harness keeps only mods that leave it true.
+                "booted": booted,
+                "failed": failures,
+                "host_calls": s.backend.host_calls,
+                "unknown_host_call_count": s.unknown_count(),
+                "unknown_host_calls": s.unknown_calls(),
+                "bridge_refusals": s.refusals,
+                // Why the session stopped answering model calls, if a panic poisoned it.
+                "bridge_poisoned": s.poisoned(),
+                "outside_context_refusals": outside,
+                "reentrant_bridge_refusals": reentrant,
+                "registrations": horizon_native_java::verdict::registration_facts(s.backend.host()),
+                "listeners": s.backend.host().listener_registrations().count(),
+                "game_listeners": match &listeners {
+                    Ok(listeners) => json!({
+                        "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
+                            *m.entry(l.event.name().to_owned()).or_default() += 1; m
+                        }),
+                        "unsupported": listeners.unsupported,
+                    }),
+                    Err(refused) => json!({"refused": refused}),
+                },
+                "lambdas_crossed": s.lambdas_crossed(),
+                "lambdas_live": s.live_lambdas(),
+                "model_pins": s.model_pin_count(),
+                "timing": {
+                    "seed_ms": seed_ms, "real_select_ms": select_ms, "jvm_create_ms": create_ms,
+                    "bridge_init_ms": bridge_init_ms,
+                    "game_logging_ms": fabric.as_ref().map(|p| p.game_logging_ms),
+                    "load_and_entry_ms": entry_ms,
+                    "open_ms": open_ms, "post_entry_ms": post_entry_ms,
+                    "release_caches_ms": release_caches_ms,
+                    "verify_cache_ms": verify_cache_ms,
+                    "trim_ms": trim_ms,
+                    "total_ms": ms(t_all), "classes_transformed": transformed,
+                    "resolve_steps": fabric.as_ref().map(|p| p.steps.json()),
+                    // Scale-2: classes resolve left dormant, and how many were parsed again.
+                    "linked_dormant": fabric.as_ref().map(|p| p.dormant),
+                    "linked_revived": horizon_native_java::linked_class_revivals(),
+                    "jar_class_reparses": horizon_native_java::jar_class_reparses(),
+                    // lazyjars: disk-backed jar reads this launch refused because a jar changed
+                    // on disk. Each one also poisoned the bridge session and is counted in
+                    // the verdict (`bridge::POISONED_BY_JAR`).
+                    "jar_source_refusals": horizon_native_java::jar_source_refusals() - jar_refusals_start,
+                },
+                "rss_kib": {
+                    "start": rss_start.0, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,
+                    "after_open": rss_after_open.0, "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
+                },
+            })
+        }).map_err(|fail| format!("report session: {fail:?}"))?;
+        add_results(&mut report);
+        if let Some(plan) = &fabric {
+            if plan.empty_server_arguments {
+                report["fabric_argument_source"] = json!("resolver");
+            }
+            if args.fabric_config.epoch_ladder {
+                report["fabric_epoch_ladder"] =
+                    epoch_ladder_json(horizon_native_java::epoch_ladder::take());
+                report["fabric_entity_factory_refusals"] = entity_refusals_json(
+                    bridge::try_with(|s| s.entity_refusals.take())
+                        .ok()
+                        .flatten(),
+                );
+            }
+            if args.fabric_config.game_effects.is_some() {
+                report["game_file_selection_sha256"] =
+                    bridge::try_with(|s| s.backend.game_effects.digest.clone())
+                        .map_err(|e| format!("{e:?}"))?
+                        .into();
+                report["game_file_proofs_active"] =
+                    bridge::try_with(|s| s.backend.game_effects.len())
+                        .map_err(|e| format!("{e:?}"))?
+                        .into();
+            }
+            report["fabric_boot"] = fabric_boot.into();
+            report["nested_entrypoints"] = json!(plan.nested_entrypoints);
+            report["mixin_configs"] = json!(plan.configs);
+            report["mixin"] = mixin_summary.into();
+            report["launch_main"] = launch_main.as_ref().map(fabric::LaunchMain::report).into();
+            report["bootstrap_tail"] = bootstrap_tail
+                .as_ref()
+                .map(fabric::BootstrapTail::report)
+                .into();
+            // M1: the decisions the host's own Mixin index follows (`Counted.decided`); null when
+            // it has none and still reads the interpreter's plugin sessions. When no Mixin configs
+            // ran (`report["mixin"]` is null) and `--mixin-selection` was requested, expose the
+            // empty host selection under `mixin_host_index` without changing `report["mixin"]`.
+            if report["mixin"].is_object() {
+                report["mixin"]["host_index"] =
+                    bridge::try_with(|s| host_index(s, &args.mixin_selection))
+                        .map_err(|e| format!("{e:?}"))?;
+            } else if !args.mixin_selection.is_empty() {
+                report["mixin_host_index"] =
+                    bridge::try_with(|s| host_index(s, &args.mixin_selection))
+                        .map_err(|e| format!("{e:?}"))?;
+            }
+            report["entrypoint_stages"] =
+                json!(entrypoints.iter().map(|(kind, _)| kind).collect::<Vec<_>>());
+        } else {
+            let _ = std::fs::remove_dir_all(&nested_dir);
+        }
+
+        // H9 (docs/hotspot/scale.md): phases and memory pools, after every field above is read
+        // (DECAF_SCALE_GC collects, which clears weak references).
+        report["scale"] = crate::scale::snapshot(env)?;
+        if let Some(substr) = &args.bench_listener {
+            report["tick_bench"] = tick_bench(env, substr, args.tick_loop.as_deref())
+                .unwrap_or_else(|e| json!({"error": e}));
+        }
+        if args.crossings {
+            report["crossings"] = crossings(env).unwrap_or_else(|e| json!({"error": e}));
+        }
+        report["rss_kib"]["end"] = rss().0.into();
+        report["rss_kib"]["hwm_end"] = rss().1.into();
+        Ok(report)
+    })?;
+    // Stage 1 (B1', m5, m6): cooperative teardown and post-teardown durable ledger re-read so
+    // any late post-close refusal or count lands in Session 1's report and never yields ran-clean.
+    fold_late_events(&mut report, &bridge::session_late_events(session_id))?;
+    Ok(report)
+}
+
+/// Tell the host whether the code that runs next runs before the game's bootstrap.
+fn enter_pre_launch(env: &mut jni::JNIEnv, now: &mut bool, before: bool) -> Result<(), String> {
+    if *now == before {
+        return Ok(());
+    }
+    *now = before;
+    bridge::try_with(|s| {
+        s.backend.host().set_resource_key_pre_launch(before);
+        s.promote_static_keys(env)
+    })
+    .map_err(|e| format!("{e:?}"))?
+    .map_err(|e| format!("{e:?}"))
+}
+
+/// [`fabric::LaunchMain`] in the state `preLaunch` entrypoints run in; `Some` when a hook failed.
+fn run_launch_main(
+    env: &mut jni::JNIEnv,
+    pre_launch: &mut bool,
+    report: &mut Option<fabric::LaunchMain>,
+) -> Result<Option<String>, String> {
+    let hooks = report.insert(fabric::launch_main_hooks(env)?);
+    if !hooks.ready() {
+        return Ok(None);
+    }
+    horizon_native_java::epoch_ladder::stage("launch class main hooks");
+    enter_pre_launch(env, pre_launch, true)?;
+    let failure = hooks.run(env)?;
+    enter_pre_launch(env, pre_launch, false)?;
+    Ok(failure)
+}
+
+/// [`fabric::BootstrapTail`], in the state the game's bootstrap leaves; `Some` when a hook failed.
+fn run_bootstrap_tail(
+    env: &mut jni::JNIEnv,
+    plan: Option<&fabric::Plan>,
+    pre_launch: &mut bool,
+    report: &mut Option<fabric::BootstrapTail>,
+) -> Result<Option<String>, String> {
+    let left = plan.map_or(&[][..], |plan| plan.bootstrap_left.as_slice());
+    let hooks = report.insert(fabric::bootstrap_tail_hooks(env, left)?);
+    if !hooks.ready() {
+        return Ok(None);
+    }
+    enter_pre_launch(env, pre_launch, false)?;
+    hooks.run(env)
+}
+
+/// The CLI has already serialized the host by teardown. Apply the same delta
+/// as the embedder, once per event even when it has several attributed owners.
+fn fold_late_events(
+    report: &mut serde_json::Value,
+    late: &[bridge::AttributedEvent],
+) -> Result<(), String> {
+    if late.is_empty() {
+        return Ok(());
+    }
+    let mut failures = Vec::new();
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for event in late {
+        bridge::append_failures(&mut failures, event);
+        *counts
+            .entry(format!("bridge: {}", bridge::late_event_hook(event)))
+            .or_default() += 1;
+    }
+    report["late_mod_thread_events"] = json!(late.len());
+    // A report-level refusal or zero successful entrypoints still wins. For
+    // every other verdict, a new failed stage makes the launch partial.
+    let refused = report["verdict"] == "refused";
+    if report.get("counted_calls").is_some() {
+        for (key, n) in counts {
+            let entry = &mut report["counted_calls"][key];
+            *entry = json!(entry.as_u64().unwrap_or_default() + n as u64);
+        }
+        if let Some(phase) = report["phases"]
+            .as_array_mut()
+            .and_then(|phases| phases.last_mut())
+        {
+            let rows = phase["failures"]
+                .as_array_mut()
+                .ok_or("missing phase failures")?;
+            rows.extend(failures.iter().cloned().map(serde_json::Value::String));
+        }
+        if !refused {
+            let mut reasons = Vec::new();
+            if report["verdict"] == "partial"
+                && let Some(reason) = report["reason"].as_str()
+            {
+                reasons.push(reason.to_owned());
+            }
+            reasons.extend(failures);
+            report["reason"] = json!(reasons.join("\n"));
+            report["verdict"] = json!("partial");
+        }
+    } else {
+        let previous: Vec<(String, usize)> =
+            serde_json::from_value(report["unknown_host_calls"].take())
+                .map_err(|e| format!("read host counts: {e}"))?;
+        for (key, n) in previous {
+            *counts.entry(key).or_default() += n;
+        }
+        report["unknown_host_calls"] = json!(counts.into_iter().collect::<Vec<_>>());
+        report["unknown_host_call_count"] = json!(
+            report["unknown_host_call_count"]
+                .as_u64()
+                .ok_or("missing host count")?
+                + late.len() as u64
+        );
+        report["failed"]
+            .as_array_mut()
+            .ok_or("missing failures")?
+            .extend(failures.into_iter().map(serde_json::Value::String));
+        if !refused {
+            report["verdict"] = json!("ran-partial");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod late_report_tests {
+    use super::*;
+
+    #[test]
+    fn late_events_count_once_per_event_and_keep_refusals() {
+        let event = bridge::AttributedEvent {
+            mod_ids: vec!["a".into(), "b".into()],
+            stage: "main".into(),
+            thread_name: "worker".into(),
+            reason: "reason".into(),
+            counted: false,
+            post_close: true,
+        };
+        let key = "bridge: hotspot: late mod-thread event (a, b): reason";
+        let late = [event.clone(), event];
+        let mut report = json!({"verdict":"refused", "unknown_host_calls":[[key, 1]],
+            "unknown_host_call_count":1, "failed":["prior"]});
+        fold_late_events(&mut report, &late).unwrap();
+        assert_eq!(report["verdict"], "refused");
+        assert_eq!(report["unknown_host_calls"], json!([[key, 3]]));
+        assert_eq!(report["unknown_host_call_count"], 3);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 5);
+        let mut census = json!({"verdict":"partial","reason":"prior","counted_calls":{},
+            "phases":[{"stage":"entrypoints","failures":["prior"]}]});
+        fold_late_events(&mut census, &late).unwrap();
+        assert_eq!(census["counted_calls"][key], 2);
+        assert_eq!(census["phases"][0]["failures"], report["failed"]);
+        assert_eq!(census["reason"].as_str().unwrap().lines().count(), 5);
+    }
+}
+
+#[cfg(test)]
+mod stale_surface_tests {
+    //! A Fabric or Servux run on the stale `70d9b323f` shim surface is refused before anything
+    //! of the pack runs (r21 review F5): the jar is never opened (it does not exist here), the
+    //! real loader never selects, and no VM is created. A surface with any other digest goes
+    //! on to the launch.
+
+    use super::{Args, run};
+
+    fn args(dir: &std::path::Path, digest: &str, facts_json: bool) -> Args {
+        let facts = dir.join(format!("facts-{digest}.txt"));
+        std::fs::write(&facts, format!("# decaf-shims 1 {digest}\n")).unwrap();
+        Args {
+            cmd: "run".into(),
+            report_file: None,
+            facts: facts.display().to_string(),
+            cp: String::new(),
+            kind: "main".into(),
+            facts_json,
+            bench_listener: None,
+            crossings: false,
+            mixin_selection: Vec::new(),
+            tick_loop: None,
+            collect_per_firing: false,
+            gc_between: false,
+            use_block: false,
+            clicked: None,
+            player: false,
+            respawns: Vec::new(),
+            leave: None,
+            join: None,
+            n: 1,
+            jars: vec![dir.join("absent-mod.jar").display().to_string()],
+            links: Vec::new(),
+            fabric_config: Default::default(),
+            config_error: None,
+        }
+    }
+
+    #[test]
+    fn a_fabric_or_servux_run_on_the_stale_70d9b323f_surface_is_refused_before_the_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        // Its own facts cache: the facts files here are written by this test, and a shared cache
+        // once answered another test's digest for them (wave 1220 stale-surface flake).
+        let _cache = crate::facts::PrivateFactsCache::under(&dir.path().join("cache"));
+        for (stale, release) in [
+            (
+                "a38186c5b7f1b00e3ddecb61dd7ab89ddba1a742c1daade72d90b2c68ef4a436",
+                "Fabric",
+            ),
+            (
+                "8ac2c32df81e63a3679abd9ed39280c7c182db2cf682417e79a884eeb63fcef9",
+                "Servux",
+            ),
+        ] {
+            let mut owner = None;
+            let refused = run(
+                &args(dir.path(), stale, false),
+                &mut owner,
+                &mut None,
+                &mut None,
+            );
+            let expected = format!("refused: stale {release} shim release 70d9b323f:");
+            assert!(
+                refused.as_ref().is_err_and(|e| e.starts_with(&expected)),
+                "{refused:?}"
+            );
+            assert!(owner.is_none(), "a VM was created");
+            let census = run(
+                &args(dir.path(), stale, true),
+                &mut owner,
+                &mut None,
+                &mut None,
+            )
+            .unwrap();
+            assert_eq!(census["verdict"], "refused", "{census}");
+            assert_eq!(census["stage"], "shims", "{census}");
+            assert!(
+                census["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("stale {release} shim release 70d9b323f:")),
+                "{census}"
+            );
+            assert!(owner.is_none(), "a VM was created");
+        }
+    }
+}
+
+#[cfg(test)]
+mod epoch_ladder_tests {
+    use super::{entity_refusals_json, epoch_ladder_json};
+    use crate::bridge::entity_refusals::{Companion, Refusals};
+    use horizon_native_java::epoch_ladder::{Ladder, Row};
+    use serde_json::json;
+
+    /// The report field names the first transition, keeps every row and groups by slot.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // `Ladder` has a private field.
+    fn the_report_names_the_first_transition() {
+        assert_eq!(epoch_ladder_json(None), serde_json::Value::Null);
+        let row = |seq, slot: &str, member: &str, already| Row {
+            seq,
+            slot: slot.into(),
+            member: member.into(),
+            tier: "Other".into(),
+            already,
+        };
+        let mut ladder = Ladder::default();
+        ladder.next = 2;
+        ladder.rows = vec![
+            row(0, "3", "demo/A#a()V", false),
+            row(1, "end", "demo/B#b()V", true),
+        ];
+        ladder.transitions = vec![ladder.rows[0].clone()];
+        ladder.by_slot = vec![
+            ("3".into(), vec![("demo/A#a()V".into(), 1)]),
+            ("end".into(), vec![("demo/B#b()V".into(), 1)]),
+        ];
+        let report = epoch_ladder_json(Some(ladder));
+        assert_eq!(
+            report["first_transition"],
+            json!({"seq": 0, "slot": "3", "member": "demo/A#a()V", "tier": "Other",
+                "already_unknown": false})
+        );
+        assert_eq!(report["attempts"], 2);
+        assert_eq!(report["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            report["by_slot"][1],
+            json!({"slot": "end", "members": [{"member": "demo/B#b()V", "attempts": 1}]})
+        );
+        assert!(
+            report.get("causes").is_none(),
+            "a server's report is as it was"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // Both have private fields.
+    fn a_clients_causes_name_the_rule_the_place_and_the_paths() {
+        use horizon_native_java::epoch_ladder::{Cause, Causes, Site, Source};
+        let cause = |seq, slot: &str, source, site| Cause {
+            seq,
+            slot: slot.into(),
+            stage: "client demo.Main".into(),
+            source,
+            member: "demo/A#a()V".into(),
+            tier: "Other".into(),
+            already: seq > 0,
+            paths: vec!["/horizon/game/config/a.toml".into()],
+            worker: false,
+            site,
+            attempts: 2,
+        };
+        let mut causes = Causes::default();
+        causes.noted = 6;
+        causes.kept = vec![
+            cause(0, "checks", Source::Counted, Site::None),
+            cause(
+                1,
+                "3",
+                Source::Hooked,
+                Site::Frames(vec!["demo.Main.run(Main.java:3)".into()]),
+            ),
+            cause(2, "3", Source::Hooked, Site::Limit),
+        ];
+        let mut ladder = Ladder::default();
+        ladder.causes = Some(causes);
+        let report = epoch_ladder_json(Some(ladder));
+        assert_eq!(
+            report["causes"]["rows"][1],
+            json!({"seq": 1, "slot": "3", "stage": "client demo.Main",
+                "source": "mixin_hooked_answer", "member": "demo/A#a()V", "tier": "Other",
+                "already_unknown": true, "paths": ["/horizon/game/config/a.toml"],
+                "worker": false, "discarded": false, "site": ["demo.Main.run(Main.java:3)"],
+                "site_limit": false, "attempts": 2})
+        );
+        let rows = &report["causes"]["rows"];
+        assert_eq!(
+            (&rows[0]["discarded"], &rows[0]["site"]),
+            (&json!(true), &json!(null))
+        );
+        assert_eq!(
+            (&rows[2]["site_limit"], &rows[2]["site"]),
+            (&json!(true), &json!(null))
+        );
+        assert_eq!(report["causes"]["attempts"], 6);
+    }
+
+    #[test]
+    fn the_report_names_the_check_that_refused_a_factory() {
+        assert_eq!(entity_refusals_json(None), serde_json::Value::Null);
+        let mut refusals = Refusals::at("open");
+        refusals.slot("16");
+        refusals.begin();
+        refusals.note("mixin_targeted", Some("demo/Vec"));
+        let vec = Companion {
+            owner: "demo/Vec".into(),
+            known: true,
+            targeted: Some(true),
+            mixins: Some(vec!["demo/VecMixin".into()]),
+        };
+        refusals.refuse("demo/B#of()V".into(), vec![vec]);
+        assert_eq!(
+            entity_refusals_json(Some(refusals)),
+            json!({"refused": 1, "rows_kept": 64, "rows": [{
+                "seq": 0, "slot": "16", "member": "demo/B#of()V", "check": "mixin_targeted",
+                "owner": "demo/Vec", "touched": [{"owner": "demo/Vec", "known": true,
+                    "targeted": true, "mixins": ["demo/VecMixin"]}]
+            }]})
+        );
+    }
+}

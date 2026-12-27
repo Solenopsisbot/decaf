@@ -1,0 +1,9 @@
+objectSuperEqualsSelf=T
+objectEqualsOther=false
+enumToString=A
+enumName=B
+enumOrdinal=1
+enumEquals=true,false
+enumCompareTo=-1
+overriddenHashCodeReadsMap=2
+enumOverriddenToStringReadsMap={a=99}
