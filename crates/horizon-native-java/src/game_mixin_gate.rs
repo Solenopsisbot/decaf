@@ -200,6 +200,9 @@ pub struct Selection {
     /// Nothing in the pack but Carpet itself can store `CommandSourceStack.silent` by name
     /// ([`PackScan::source_silent_unstored`]). Unproved until a scan of the pack says so.
     pub(crate) source_silent_unstored: bool,
+    /// Nothing in the pack can replace the client's default `Language` by name
+    /// ([`PackScan::language_uninjected`]). Unproved until a scan of the pack says so.
+    pub(crate) language_uninjected: bool,
     /// Both original category ordering classes in the selected Fabric module match.
     pub(crate) category_sort_verified: bool,
     /// Which graph Mixins and config plugins change no answer ([`Self::judge_graph`]).
@@ -674,6 +677,7 @@ impl Selection {
             arrays_kept: BTreeSet::new(),
             bootstrap_once: false,
             source_silent_unstored: false,
+            language_uninjected: false,
             category_sort_verified: crate::client_surface::category_sort_verified(selected, lookup),
             launch_classes: None,
             graph: Default::default(),
@@ -715,6 +719,7 @@ impl Selection {
     /// other one is not proved.
     pub fn prove_arrays(&mut self, scan: &PackScan) -> Vec<(ArrayAccessor, String)> {
         self.source_silent_unstored = scan.source_silent_unstored().is_ok();
+        self.language_uninjected = scan.language_uninjected().is_ok();
         let mut unproved = Vec::new();
         for accessor in self.array_accessors() {
             match scan.never_stored(&accessor) {
@@ -732,8 +737,9 @@ impl Selection {
     pub fn prove_bootstrap(&mut self, scan: &PackScan) -> Result<(), String> {
         let proof = scan.bootstrap_once();
         self.bootstrap_once = proof.is_ok();
-        // The same scan answers this one, and a launch may ask for either proof alone.
+        // The same scan answers these two, and a launch may ask for either proof alone.
         self.source_silent_unstored = scan.source_silent_unstored().is_ok();
+        self.language_uninjected = scan.language_uninjected().is_ok();
         proof
     }
 
@@ -859,7 +865,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v25");
+        sink(b"game-mixin-selection-v26");
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
             sink(name.as_bytes());
             sink(handler.as_bytes());
@@ -906,6 +912,7 @@ impl Selection {
         crate::mixin_handlers::feed_cache_schema(&mut sink);
         crate::array_alias::feed_cache_schema(&mut sink);
         crate::source_silent::feed_cache_schema(&mut sink);
+        crate::default_language::feed_cache_schema(&mut sink);
         crate::plugin_edits::feed_cache_schema(&mut sink);
     }
 
@@ -1679,6 +1686,45 @@ fn initializer_safe(s: &MixinSummary, member: &MemberSummary) -> bool {
                 && s.added_fields
                     .iter()
                     .any(|(n, d)| *n == f.name && *d == f.descriptor)
+        })
+}
+
+/// Whether `m` leaves 26.3's `Language.getInstance()` answering the result of `loadDefault`: it
+/// only reads, or runs a plain `@Inject` once that result is made. A store of `instance` in a
+/// Mixin's own code is the pack scan's to find ([`PackScan::language_uninjected`]).
+fn default_language_kept(m: &SelectedMixin) -> bool {
+    let s = &*m.summary;
+    let field = |name: &str| matches!(name, "instance" | "DEFAULT_INSTANCE");
+    s.opaque.is_none()
+        && s.mutable.is_empty()
+        && !s.added_fields.iter().any(|(name, _)| field(name))
+        && s.members.iter().all(|member| {
+            let kept = match &member.role {
+                Role::Shadow => true,
+                Role::Accessor => member.descriptor.starts_with("()") && member.descriptor != "()V",
+                Role::Initializer => initializer_safe(s, member),
+                Role::Injector(kind) => {
+                    plain_inject(member, kind)
+                        && !member.selectors.is_empty()
+                        && member.selectors.iter().all(|selector| {
+                            matches!(selector, Selector::Exact { name, descriptor }
+                            if name == "loadDefault"
+                                && descriptor.as_deref().is_none_or(|d| {
+                                    d.strip_prefix("()")
+                                        == Some(crate::default_language::LANGUAGE_DESCRIPTOR)
+                                }))
+                        })
+                        && !member.points.is_empty()
+                        && member
+                            .points
+                            .iter()
+                            .all(|point| matches!(point, Point::Return | Point::Tail))
+                }
+                _ => false,
+            };
+            kept && !member.effects.writes.iter().any(|f| {
+                field(&f.name) && f.descriptor == crate::default_language::LANGUAGE_DESCRIPTOR
+            })
         })
 }
 
@@ -2778,6 +2824,39 @@ impl StdHost {
             && all(CLIENT_MAIN, client_main_kept)
             && all(GAME_CONFIG, |_| false)
             && all(FOLDER_DATA, |_| false)
+    }
+
+    /// Whether 26.3's `Language.getInstance()` answers what `loadDefault` read: the client is
+    /// running its entrypoints, before it makes the `LanguageManager` that injects another, and
+    /// neither a Mixin nor a class of the pack replaces it ([`crate::default_language`]).
+    pub(crate) fn default_language_exact(&self) -> bool {
+        use crate::default_language::{INJECT_DESCRIPTOR, LANGUAGE, READERS};
+        let GameMixins::Selected(selection) = self.game_mixins() else {
+            return false;
+        };
+        let inject = MethodRef {
+            owner: LANGUAGE.into(),
+            name: "inject".into(),
+            descriptor: INJECT_DESCRIPTOR.into(),
+        };
+        let all = |class: &str, kept: fn(&SelectedMixin) -> bool| {
+            self.possible_mixins(class)
+                .is_some_and(|mixins| mixins.iter().all(|m| kept(m)))
+        };
+        // `isSameThread()` compares with `getRunningThread()`, which answers `gameThread`.
+        let threads: fn(&SelectedMixin) -> bool = |m| {
+            client_method_unedited(m, "isSameThread")
+                && client_method_unedited(m, "getRunningThread")
+        };
+        self.client.phase == crate::client_surface::ClientPhase::Entrypoints
+            && selection.language_uninjected
+            && crate::Host::counted_unknown_method_calls(self, &inject) == 0
+            && self.client_instance_exact()
+            && self.client_field_unstored(GAME_THREAD.0, GAME_THREAD.1)
+            && all(MINECRAFT_CLASS, threads)
+            && CLIENT_TASK_LOOPS.iter().all(|class| all(class, threads))
+            && all(LANGUAGE, default_language_kept)
+            && READERS.iter().all(|class| all(class, |_| false))
     }
 
     /// Whether no Mixin that may apply edits `Minecraft`'s method `name`.
@@ -5636,6 +5715,74 @@ mod tests {
             assert!(host(&classes, &[]).game_static_exact(owner, field, STREAM));
             let changed = host(&classes, &[("demo/TagArg", owner)]);
             assert!(!changed.game_static_exact(owner, field, STREAM), "{owner}");
+        }
+    }
+
+    /// Shulker Box Tooltip's cancellable `addToTooltip` handler and Fabric transfer's `items`
+    /// accessor cannot change the two codecs `ItemContainerContents.<clinit>` stores. A handler
+    /// on a store's own call or on a function a codec holds changes that codec only.
+    #[test]
+    fn container_codecs_survive_only_mixins_off_their_dataflow() {
+        const OWNER: &str = "net/minecraft/world/item/component/ItemContainerContents";
+        const DESC: &str = "Lcom/mojang/serialization/Codec;";
+        const STREAM: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+        let mixin = |kind: &str, name: &str, body: &str| {
+            (
+                format!("demo/{name}.java"),
+                format!(
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.gen.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(targets = \"net.minecraft.world.item.component.ItemContainerContents\")\n\
+                     public {kind} {name} {{ {body} }}\n"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            mixin(
+                "class",
+                "BoxTooltip",
+                "@Inject(method = \"addToTooltip\", at = @At(\"HEAD\"), cancellable = true)\n\
+                 void tip(CallbackInfo ci) { ci.cancel(); }",
+            ),
+            mixin(
+                "interface",
+                "BoxItems",
+                "@Accessor(\"items\") java.util.List demo$items();",
+            ),
+            mixin(
+                "class",
+                "BoxCodec",
+                "@ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lcom/mojang/serialization/Codec;xmap(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;\"))\n\
+                 private static java.util.function.Function read(java.util.function.Function old) { return null; }",
+            ),
+            mixin(
+                "class",
+                "BoxStream",
+                "@Overwrite private static java.util.List lambda$static$0(Object value) { return null; }",
+            ),
+        ]) else {
+            return;
+        };
+        for (name, codec, stream) in [
+            ("demo/BoxTooltip", true, true),
+            ("demo/BoxItems", true, true),
+            ("demo/BoxCodec", false, true),
+            ("demo/BoxStream", true, false),
+        ] {
+            let host = host(&classes, &[(name, OWNER)]);
+            assert_eq!(
+                host.game_static_exact(OWNER, "CODEC", DESC),
+                codec,
+                "{name}"
+            );
+            assert_eq!(
+                host.game_static_exact(OWNER, "STREAM_CODEC", STREAM),
+                stream,
+                "{name}"
+            );
         }
     }
 
@@ -8548,6 +8695,7 @@ mod tests {
         );
         original.bootstrap_once = true;
         original.source_silent_unstored = true;
+        original.language_uninjected = true;
         original.arrays_kept.insert(ArrayAccessor {
             mixin: "demo/KeysAccess".into(),
             name: "keys".into(),
@@ -8592,6 +8740,7 @@ mod tests {
         assert_eq!(decoded.arrays_kept, original.arrays_kept);
         assert!(decoded.bootstrap_once);
         assert!(decoded.source_silent_unstored);
+        assert!(decoded.language_uninjected);
         // Review P2-1: explicit cache-invariant opacity queries match cold vs decoded.
         for (target, mixin_name, want_opaque, want_harmless) in [
             (BLOCK_POS, "demo/Shared", true, false),
@@ -8714,6 +8863,10 @@ mod tests {
         let mut v28 = valid.clone();
         v28[..8].copy_from_slice(b"DCGM0028");
         assert!(Selection::from_bytes(&v28).is_none());
+        // v29 did not say whether a class of the pack may replace the default `Language`.
+        let mut v29 = valid.clone();
+        v29[..8].copy_from_slice(b"DCGM0029");
+        assert!(Selection::from_bytes(&v29).is_none());
         // Bad magic, truncated prefixes, and trailing garbage all return None cleanly.
         let mut bad_magic = valid.clone();
         bad_magic[0] ^= 0xff;
@@ -8744,7 +8897,7 @@ mod codec {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const MAGIC: &[u8; 8] = b"DCGM0029";
+    const MAGIC: &[u8; 8] = b"DCGM0030";
 
     struct Encoder {
         intern: HashMap<String, u32>,
@@ -9152,6 +9305,7 @@ mod codec {
         }
         enc.u8(u8::from(selection.bootstrap_once));
         enc.bool(selection.source_silent_unstored);
+        enc.bool(selection.language_uninjected);
         enc.bool(selection.category_sort_verified);
         enc.finish()
     }
@@ -9672,6 +9826,7 @@ mod codec {
             _ => return None,
         };
         let source_silent_unstored = dec.bool()?;
+        let language_uninjected = dec.bool()?;
         let category_sort_verified = dec.bool()?;
         if dec.pos != dec.bytes.len() {
             return None;
@@ -9684,6 +9839,7 @@ mod codec {
             arrays_kept,
             bootstrap_once,
             source_silent_unstored,
+            language_uninjected,
             category_sort_verified,
             launch_classes,
             refused: Default::default(),

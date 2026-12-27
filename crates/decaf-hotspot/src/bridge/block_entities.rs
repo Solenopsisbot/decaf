@@ -173,6 +173,20 @@ const SQUARED_CANCEL: &str = "com.bawnorton.mixinsquared.canceller.ExtensionCanc
 const SQUARED_ADJUST: &str = "com.bawnorton.mixinsquared.adjuster.ExtensionAnnotationAdjust";
 const MIXIN_CONSTRAINTS: &str = "com.moulberry.mixinconstraints.mixin.ConstraintsMixinExtension";
 
+/// The registrar that each MixinSquared extension asks, and the field with what is registered.
+const EXTENSION_REGISTRARS: [(&str, &str, &str); 2] = [
+    (
+        SQUARED_CANCEL,
+        "com.bawnorton.mixinsquared.canceller.MixinCancellerRegistrar",
+        "cancellers",
+    ),
+    (
+        SQUARED_ADJUST,
+        "com.bawnorton.mixinsquared.adjuster.MixinAnnotationAdjusterRegistrar",
+        "adjusters",
+    ),
+];
+
 /// Audited live non-builtin Mixin `IExtension`s, each with its
 /// helper classes whose bytes are also SHA-256 verified and checked against self-targeting.
 const AUDITED_EXTENSIONS: &[(&str, &[&str])] = &[
@@ -839,6 +853,51 @@ pub(super) fn extensions_spare(env: &mut JNIEnv, session: u64, mixins: &[String]
         clear_pending_exception(env);
         false
     })
+}
+
+/// Load the registrars that [`collect_live_extensions`] reads, while no bridge state is borrowed.
+///
+/// MixinSquared loads one only when a mod registers with it, or when a Mixin is first applied. The
+/// mod loader's own natives need the state, so a first load by an audit that runs with it borrowed
+/// is refused as a reentrant call, and that audit fails. This proves nothing: only a registrar
+/// with audited bytes, whose initializer makes a set and a logger, is loaded, and the audit still
+/// reads and checks everything itself.
+pub(super) fn load_extension_registrars(env: &mut JNIEnv, session: u64) {
+    let live = env
+        .call_static_method(
+            "decaf/rt/mixin/impl/MixinWeaver",
+            "liveExtensions",
+            "()Ljava/util/List;",
+            &[],
+        )
+        .and_then(|v| v.l());
+    let Ok(live) = live else {
+        clear_pending_exception(env);
+        return;
+    };
+    let extensions = jni_collection_to_vec(env, &live).unwrap_or_default();
+    for ext in extensions.iter().filter(|ext| !ext.is_null()) {
+        let name = env
+            .get_object_class(ext)
+            .and_then(|class| env.call_method(&class, "getName", "()Ljava/lang/String;", &[]))
+            .and_then(|v| v.l());
+        let Ok(name) = name else {
+            clear_pending_exception(env);
+            continue;
+        };
+        let name = jni_string(env, &name);
+        let Some(&(_, registrar, field)) = EXTENSION_REGISTRARS
+            .iter()
+            .find(|(extension, ..)| name.as_deref() == Some(*extension))
+        else {
+            continue;
+        };
+        let found = loader_resource_sha256(env, session, registrar);
+        if extension_pin_matches(registrar, found.as_deref()) {
+            let _ = read_static_registrar_collection(env, registrar, field);
+        }
+    }
+    clear_pending_exception(env);
 }
 
 // Use Java-side reflection. AccessibleObject.setAccessible

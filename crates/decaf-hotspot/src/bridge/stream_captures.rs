@@ -1,6 +1,6 @@
 //! A factory's model stores its constructor operands as host values. They cannot
 //! keep a Java callback alive. On the pinned surface populate the actual final
-//! references of the fresh, already admitted shim. Only the three guarded
+//! references of the fresh, already admitted shim. Only the four guarded
 //! static fields can have session roots. The shim owns all callback edges.
 
 use super::{
@@ -15,9 +15,13 @@ const LEAF_OWNERS: &[&str] = &[
     "net/minecraft/world/item/component/SuspiciousStewEffects$Entry",
     "net/minecraft/core/component/DataComponentPatch",
 ];
+/// Its `CODEC` is the one DFU leaf: `ByteBufCodecs.fromCodec` stores it and calls nothing on it.
+const COMPOUND_TAG: &str = "net/minecraft/nbt/CompoundTag";
+const CODEC_DESC: &str = "Lcom/mojang/serialization/Codec;";
 const PAIR_CLASS: &str = "net/minecraft/network/codec/StreamCodec$8";
 const FIVE_CLASS: &str = "net/minecraft/network/codec/StreamCodec$11";
 const COLLECTION_CLASS: &str = "net/minecraft/network/codec/ByteBufCodecs$26";
+const FROM_CODEC_CLASS: &str = "net/minecraft/network/codec/ByteBufCodecs$19";
 const FROM_CODEC: &str =
     "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;";
 const COLLECTION: &str = "(Ljava/util/function/IntFunction;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;";
@@ -36,8 +40,10 @@ impl State {
         let Value::Host(handle) = value else {
             return None;
         };
-        if handle.kind() != HostKind::OpaqueCodec
-            || !handle.canonical()
+        if !matches!(
+            handle.kind(),
+            HostKind::OpaqueCodec | HostKind::ModelledCodec
+        ) || !handle.canonical()
             || handle.class().is_some()
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
@@ -45,12 +51,14 @@ impl State {
             return None;
         }
         let field = self.facts.try_member(id as usize)?;
-        (field.field
-            && field.is_static
-            && field.name == "STREAM_CODEC"
-            && field.desc == STREAM_DESC
-            && LEAF_OWNERS.contains(&field.owner))
-        .then(|| value.clone())
+        let known = if handle.kind() == HostKind::ModelledCodec {
+            field.name == "CODEC" && field.desc == CODEC_DESC && field.owner == COMPOUND_TAG
+        } else {
+            field.name == "STREAM_CODEC"
+                && field.desc == STREAM_DESC
+                && LEAF_OWNERS.contains(&field.owner)
+        };
+        (field.field && field.is_static && known).then(|| value.clone())
     }
 
     pub(super) fn retain_stream_leaf(
@@ -65,7 +73,10 @@ impl State {
         };
         if self.handles.java_origin(id)
             || self.stream_leaves.contains_key(&id)
-            || self.stream_leaves.len() >= LEAF_OWNERS.len()
+            || self.stream_leaves.len() > LEAF_OWNERS.len()
+            // A Mixin that may change the codec leaves its uses counted.
+            || (matches!(leaf, Value::Host(h) if h.kind() == HostKind::ModelledCodec)
+                && !self.selected_mixins_leave(COMPOUND_TAG, "CODEC", CODEC_DESC, &[]))
             || !env
                 .call_static_method("decaf/rt/Carriers", "pinnedStreamConstructors", "()Z", &[])?
                 .z()?
@@ -189,7 +200,7 @@ impl StreamCaptures<'_> {
         !state.stream_leaves.is_empty()
             && matches!(
                 self.class.as_str(),
-                PAIR_CLASS | FIVE_CLASS | COLLECTION_CLASS
+                PAIR_CLASS | FIVE_CLASS | COLLECTION_CLASS | FROM_CODEC_CLASS
             )
     }
 
@@ -209,7 +220,7 @@ impl StreamCaptures<'_> {
             }
             // Mixed, stale or unrelated unknowns must take the ordinary
             // guarded path with all the original operands unchanged.
-            if self.fields[i].1 != STREAM_DESC {
+            if self.fields[i].1 != STREAM_DESC && self.class != FROM_CODEC_CLASS {
                 return Ok(());
             }
             let Some(id) = state.handles.id(arg) else {

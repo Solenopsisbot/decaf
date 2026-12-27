@@ -473,8 +473,10 @@ fn on_own_host(
 /// served package's namespaces to this mod
 /// (`sunrise-mod-vocab/src/parts/owned_namespaces.rs` `NamespaceAuthority::from_packages`).
 ///
-/// A baked package that ships declarations stays the only source of its content: the game stops
-/// at an id declared twice. A package whose files cannot be listed is left out too.
+/// A baked package that ships declarations stays the only source of its content, unless it leaves
+/// the rest of a namespace to this mod ([`DECLARES_REST`]). The game stops at an id declared twice,
+/// so the ids such a package declares are never declared here ([`package_declared_ids`]). A package
+/// whose files cannot be listed is left out too.
 pub(crate) fn owned_namespaces(context: &RegistrationContext) -> Vec<String> {
     let mut owned: Vec<String> = match context.mods().get(MOD_ID) {
         Some(package) => package.namespaces().map(str::to_owned).collect(),
@@ -485,13 +487,16 @@ pub(crate) fn owned_namespaces(context: &RegistrationContext) -> Vec<String> {
             continue;
         }
         match context.package_files(package.id()) {
-            Ok(files) if !ships_declarations(files.list("data")) => owned.extend(
-                package
-                    .namespaces()
-                    .filter(|namespace| !matches!(*namespace, "minecraft" | "c" | "sunrise"))
-                    .map(str::to_owned),
-            ),
-            Ok(_) => {}
+            Ok(files) => {
+                let names: Vec<&str> = files.list("data").collect();
+                owned.extend(
+                    package
+                        .namespaces()
+                        .filter(|namespace| !matches!(*namespace, "minecraft" | "c" | "sunrise"))
+                        .filter(|namespace| leaves_to_mod(&names, namespace))
+                        .map(str::to_owned),
+                );
+            }
             Err(error) => log::warn!(
                 "{LOG}: package {}: its namespaces are not used at registration: {error}",
                 package.id()
@@ -499,6 +504,40 @@ pub(crate) fn owned_namespaces(context: &RegistrationContext) -> Vec<String> {
         }
     }
     owned
+}
+
+/// The file under `data/<namespace>/` by which a package that ships declarations leaves every other
+/// id of that namespace to this mod. It is an empty block tag, a kind of file the game always takes.
+const DECLARES_REST: &str = "tags/block/horizon_java/declares_rest.json";
+
+/// Whether a served package with these `data/` files lets this mod declare content in `namespace`.
+fn leaves_to_mod(files: &[&str], namespace: &str) -> bool {
+    let marker = format!("data/{namespace}/{DECLARES_REST}");
+    !ships_declarations(files.iter().copied()) || files.contains(&marker.as_str())
+}
+
+/// The id a package file declares as a block or an item (`data/<ns>/sunrise/{block,item}/<path>.json`).
+fn declared_id(file: &str) -> Option<String> {
+    let (namespace, rest) = file.strip_prefix("data/")?.split_once('/')?;
+    let (kind, path) = rest.strip_prefix("sunrise/")?.split_once('/')?;
+    let path = path.strip_suffix(".json")?;
+    matches!(kind, "block" | "item").then(|| format!("{namespace}:{path}"))
+}
+
+/// The block and item ids the packages this mod serves declare themselves. This mod declares neither
+/// a block nor an item with such an id: a native block may bring an item of its own.
+fn package_declared_ids(context: &RegistrationContext) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for package in context.mods().iter() {
+        if package.kind() != PackageKind::Content || package.served_by() != Some(MOD_ID) {
+            continue;
+        }
+        // An unreadable package gives no namespace either (`owned_namespaces`).
+        if let Ok(files) = context.package_files(package.id()) {
+            ids.extend(files.list("data").filter_map(declared_id));
+        }
+    }
+    ids
 }
 
 /// Whether any of a package's `data/` files is a content declaration (`data/<ns>/sunrise/..`).
@@ -674,7 +713,8 @@ pub(crate) fn declare_blocks(
 ) {
     state.ensure_loaded(context, registration_game_version(context));
     let owned = owned_namespaces(context);
-    let items = declarable_ids(state, &owned, false);
+    let native = package_declared_ids(context);
+    let items = declarable_ids(state, &owned, &native, false);
     let mut declared = BTreeSet::new();
     let mut count = 0;
     for jar in &mut state.jars {
@@ -695,6 +735,10 @@ pub(crate) fn declare_blocks(
             if !owns(&owned, &id) {
                 // The game's declaration fence would refuse it, and a refusal is fatal at start.
                 // It is in the row's `content.skipped`; a baked content package declares it.
+                continue;
+            }
+            if native.contains(&id) {
+                // Its package declares it, and the game stops at an id declared twice.
                 continue;
             }
             if !declared.insert(id.clone()) {
@@ -745,7 +789,8 @@ pub(crate) fn declare_items(
 ) {
     state.ensure_loaded(context, registration_game_version(context));
     let owned = owned_namespaces(context);
-    let blocks = declarable_ids(state, &owned, true);
+    let native = package_declared_ids(context);
+    let blocks = declarable_ids(state, &owned, &native, true);
     let tags = served_tags(context);
     state.tool_defaults.0.clear();
     let mut declared = BTreeSet::new();
@@ -769,6 +814,9 @@ pub(crate) fn declare_items(
             if !owns(&owned, &id) {
                 // See the block counterpart: refused by the game's fence, counted in the row,
                 // and declared by a baked content package instead.
+                continue;
+            }
+            if native.contains(&id) {
                 continue;
             }
             if !declared.insert(id.clone()) {
@@ -983,14 +1031,19 @@ fn owns_assets(context: &RegistrationContext, id: &str) -> bool {
 
 /// The ids of the typed blocks (or items) of every jar that this mod declares: `declare_blocks`
 /// and `declare_items` register the first declaration of each of these ids.
-fn declarable_ids(state: &State, owned: &[String], blocks: bool) -> BTreeSet<String> {
+fn declarable_ids(
+    state: &State,
+    owned: &[String],
+    native: &BTreeSet<String>,
+    blocks: bool,
+) -> BTreeSet<String> {
     state
         .jars
         .iter()
         .flat_map(|jar| runtime::content::declarations(jar.host.registrations()))
         .filter(|declaration| declaration.is_block() == blocks)
         .map(|declaration| declaration.id().to_owned())
-        .filter(|id| usable_id(id) && owns(owned, id))
+        .filter(|id| usable_id(id) && owns(owned, id) && !native.contains(id))
         .collect()
 }
 
@@ -1799,6 +1852,33 @@ public final class Main {
             "data/ruby/sunrise/item/gem.json",
         ] {
             assert!(ships_declarations([name].into_iter()), "{name}");
+        }
+    }
+
+    /// A package with declarations opens one namespace, by its marker, and keeps its own ids.
+    #[test]
+    fn a_package_can_leave_the_rest_of_its_namespace_to_this_mod() {
+        let native = "data/ruby/sunrise/block/fence/oak.json";
+        let marker = "data/ruby/tags/block/horizon_java/declares_rest.json";
+        assert!(leaves_to_mod(&[], "ruby"));
+        assert!(leaves_to_mod(&["data/ruby/recipe/a.json"], "ruby"));
+        assert!(!leaves_to_mod(&[native], "ruby"));
+        assert!(leaves_to_mod(&[native, marker], "ruby"));
+        assert!(!leaves_to_mod(&[native, marker], "opal"));
+
+        assert_eq!(declared_id(native).as_deref(), Some("ruby:fence/oak"));
+        assert_eq!(
+            declared_id("data/ruby/sunrise/item/gem.json").as_deref(),
+            Some("ruby:gem")
+        );
+        for name in [
+            marker,
+            "data/ruby/sunrise/menu/altar.json",
+            "data/ruby/recipe/sunrise/item/gem.json",
+            "data/ruby/sunrise/item/gem.txt",
+            "assets/ruby/sunrise/item/gem.json",
+        ] {
+            assert_eq!(declared_id(name), None, "{name}");
         }
     }
 

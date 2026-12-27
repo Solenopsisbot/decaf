@@ -1,5 +1,5 @@
 //! Explicit Fabric CLI inputs. Only the requested client jar is read here.
-use horizon_native_java::{NativeJar, StdHost};
+use horizon_native_java::{DefaultLanguage, NativeJar, StdHost};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +16,8 @@ pub(crate) struct ClientVersion {
     names: Arc<str>,
     /// The bytes of the few entries a mod may read through that root ([`Self::READABLE`]).
     data: Arc<[(String, Vec<u8>)]>,
+    /// The keys of the default `Language`, from [`Self::LANGUAGE_FILES`]. Their text is not kept.
+    language: DefaultLanguage,
 }
 
 impl ClientVersion {
@@ -29,6 +31,13 @@ impl ClientVersion {
     /// SHA-256 of [`Self::data`] over that jar: for each of the 21 `.json` entries under
     /// [`Self::READABLE`], in the jar's order, its name, a newline and its 7,882 bytes in all.
     const DATA: &str = "839e559a52242e7376a7fc85a02d2a76dbd8e3ece4d1b89173d9da48df82dde2";
+    /// What `Language.loadDefault` reads, with each size.
+    const LANGUAGE_FILES: [(&str, u64); 2] = [
+        ("assets/minecraft/lang/en_us.json", 546_577),
+        ("assets/minecraft/lang/deprecated.json", 29_552),
+    ];
+    /// SHA-256 of [`Self::LANGUAGE_FILES`] over that jar: each name, a newline and its bytes.
+    const LANGUAGE: &str = "c215f69c3e5a28f3a574efdddb78be4cfef47f3c1ec1735caa75529825678090";
 
     pub fn read(path: &str) -> Result<Self, String> {
         let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -78,10 +87,28 @@ impl ClientVersion {
         if format!("{:x}", hash.finalize()) != Self::DATA {
             return Err("changed 26.3 client structure sets".into());
         }
+        let mut files = Vec::new();
+        let mut hash = Sha256::new();
+        for (name, size) in Self::LANGUAGE_FILES {
+            let mut bytes = Vec::new();
+            jar.by_name(name)
+                .map_err(|e| e.to_string())?
+                .take(size + 1) // bounded as above
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            hash.update(name);
+            hash.update(b"\n");
+            hash.update(&bytes);
+            files.push(bytes);
+        }
+        if format!("{:x}", hash.finalize()) != Self::LANGUAGE {
+            return Err("changed 26.3 client default language".into());
+        }
         Ok(Self {
             version: bytes,
             names: names.into(),
             data: data.into(),
+            language: DefaultLanguage::vanilla(&files[0], &files[1])?,
         })
     }
 
@@ -96,6 +123,11 @@ impl ClientVersion {
     /// Entry names and their exact bytes, in the jar's order.
     pub fn data(&self) -> &[(String, Vec<u8>)] {
         &self.data
+    }
+
+    /// The default `Language` of a launch with no other copy of its files.
+    pub fn language(&self) -> &DefaultLanguage {
+        &self.language
     }
 }
 
@@ -469,6 +501,36 @@ mod tests {
             assert!(input.names().lines().any(|line| line == name), "{name}");
             let set: Value = serde_json::from_slice(bytes).unwrap();
             assert!(set["placement"]["type"].is_string(), "{name}");
+        }
+    }
+
+    /// Needs the real client jar, as above.
+    #[test]
+    fn the_client_jar_gives_the_default_language_after_its_deprecations() {
+        let Some(path) = std::env::var_os("DECAF_FABRIC_CLIENT_JAR") else {
+            eprintln!("skipped: needs DECAF_FABRIC_CLIENT_JAR");
+            return;
+        };
+        let input = ClientVersion::read(path.to_str().unwrap()).unwrap();
+        let language = input.language();
+        assert_eq!(language.len(), 8098);
+        for (key, there) in [
+            ("block.minecraft.shulker_box", true),
+            // Removed, renamed from and renamed to.
+            ("upgrade.minecraft.netherite_upgrade", false),
+            (
+                "item.minecraft.dune_armor_trim_smithing_template.new",
+                false,
+            ),
+            ("item.minecraft.dune_armor_trim_smithing_template", true),
+            ("subtitles.entity.sulfur_cube.squish", true),
+            // A mod's own key: its language file is not loaded in the entrypoints.
+            (
+                "shulkerboxtooltip.config.option.server.client_integration.prefix",
+                false,
+            ),
+        ] {
+            assert_eq!(language.has(key), Some(there), "{key}");
         }
     }
 

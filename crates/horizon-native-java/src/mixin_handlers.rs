@@ -1961,7 +1961,7 @@ pub(crate) mod testing {
         ),
         (
             "org/spongepowered/asm/mixin/injection/callback/CallbackInfo.java",
-            "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfo {}",
+            "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfo { public void cancel() {} }",
         ),
         (
             "net/minecraft/Target.java",

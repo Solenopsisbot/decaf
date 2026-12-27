@@ -438,9 +438,16 @@ public final class Carriers {
                 {"net/minecraft/core/HolderGetter", "51e6282db938569dc29752626c5576525a6542541a6a39ab27df2c1df6347014"},
                 {"net/minecraft/core/MappedRegistry", "7f7c180537153efa534dd1299c3d133c83c16b740bfdba2dcda841182058643a"},
                 {"net/minecraft/core/DefaultedMappedRegistry", "e94fecc160da3109fa3b2425a2a6c9dcbad87b412523d6cecf983922a4531677"},
-                {"net/minecraft/core/registries/BuiltInRegistries", "a5a9a25fe2666a0c75618570e119ca59f22ee408e8b705550ad81e377cd4da39"},
             };
-            return pinnedSurface(pins);
+            if (!pinnedSurface(pins)) return false;
+            // LaunchAccess may make registerSimple and the RegistryBootstrap
+            // inner-class entry public. The second pin differs only in those
+            // two access flags, with identical lookup method and route bytes.
+            var owner = load("net/minecraft/core/registries/BuiltInRegistries");
+            return isShim(owner) && (pinnedClass(owner,
+                    "a5a9a25fe2666a0c75618570e119ca59f22ee408e8b705550ad81e377cd4da39")
+                    || pinnedClass(owner,
+                    "097f696eae4401c073d2d8829a03a8541c6119e62746bfb7628c43c4dc1d474d"));
         } catch (Throwable unavailable) {
             return false;
         }
@@ -678,9 +685,13 @@ public final class Carriers {
 
     // Fabric fdcd7c055. Only these constructor bodies and their final
     // fields are audited for capture of an already counted component.
+    // ByteBufCodecs$19 is not among them: StreamCaptures::install checks its class
+    // and sets its one codec field, as for a codec that is no placeholder.
     static boolean pinnedStreamConstructors() {
         try {
-            return pinnedClass(load("net/minecraft/world/phys/Vec3"),
+            return pinnedClass(load("net/minecraft/nbt/CompoundTag"),
+                            "cb5a3d280f8949d99773755b5e2f551763e1bb4c78f20ee8698b3f73e951629a")
+                    && pinnedClass(load("net/minecraft/world/phys/Vec3"),
                             "3b5d585deef551ab59283aded55eae44d1a6ac2a08f5f596088667a329d36624")
                     && pinnedClass(load("net/minecraft/world/item/component/SuspiciousStewEffects$Entry"),
                             "47515bc53ca021b948016900510e88d830ab897fffc0528159af775623f29bc4")
@@ -1445,6 +1456,8 @@ public final class Carriers {
                         && pinnedClass(owner, "cb5a3d280f8949d99773755b5e2f551763e1bb4c78f20ee8698b3f73e951629a") ? 2 : -1;
                 case "net/minecraft/world/level/block/state/BlockState" -> owner == load(name)
                         && pinnedClass(owner, "2791c794824fbbbc2a0b788758a62c17c423c54b2ee5ba76d40252d78e5e71b7") ? 4 : -1;
+                case "net/minecraft/world/item/component/ItemContainerContents" -> owner == load(name)
+                        && pinnedClass(owner, "ad0b59b0459ca04f175660d1e3bf827f26ca5aa925ebd0cf4ba4edce90ff18d8") ? 5 : -1;
                 default -> -1;
             };
         } catch (Exception | LinkageError unavailable) {

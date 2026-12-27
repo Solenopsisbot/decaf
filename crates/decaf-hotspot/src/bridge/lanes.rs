@@ -429,7 +429,7 @@ macro_rules! lane {
                     let leaf = s.stream_leaf(id, &answer);
                     let answer = s.downgrade_unshimmed_answer(env, &route, answer)?;
                     if let Some(leaf) = leaf && super::placeholder_call(&answer).is_some() {
-                        return Ok(Produced::StreamLeaf(answer, Arc::clone(&route.result), leaf));
+                        return Ok(Produced::StreamLeaf(answer, Arc::clone(&route.result), leaf, id));
                     }
                     if route.is_constructor {
                         s.install_constructor(&route, recv, &answer)?;
@@ -445,9 +445,9 @@ macro_rules! lane {
                     }
                     return Ok(Produced::StreamCodec(answer, Arc::clone(&route.result), captures));
                 }
-                if route.member.name == "uniformFields" && recv == 0
+                if matches!(route.member.name.as_str(), "uniformFields" | "settingsCodec") && recv == 0
                     && let [instance] = args.as_slice()
-                    && let Some(result) = s.counted_uniform_fields(env, &route, *instance, &answer)?
+                    && let Some(result) = s.counted_record_fields(env, &route, *instance, &answer)?
                 {
                     return Ok(result);
                 }

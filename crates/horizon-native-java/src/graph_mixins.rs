@@ -1465,7 +1465,19 @@ mod tests {
     }
 
     impl Launch {
+        /// The state-graph verdicts alone. No Mixin is marked for what its config plugin may edit;
+        /// a gate that reads that mark needs [`Self::settle`].
         fn judge(&self) -> (Selection, Vec<String>) {
+            self.judge_with(false)
+        }
+
+        /// The selection as the launcher settles it (`mixin/game.rs`, `build_or_load`): every
+        /// config plugin is judged before the graph is.
+        fn settle(&self) -> Selection {
+            self.judge_with(true).0
+        }
+
+        fn judge_with(&self, plugins: bool) -> (Selection, Vec<String>) {
             let parsed: BTreeMap<&String, ClassFile> = self
                 .files
                 .iter()
@@ -1480,6 +1492,16 @@ mod tests {
             let mut selection = Selection::build(&selected, Vec::new(), &lookup);
             if let Some(target) = self.incomplete {
                 selection.mark_incomplete(&BTreeSet::from([target.to_owned()]));
+            }
+            if plugins {
+                // The launcher installs no selection while a config is unread.
+                let configs: Option<Vec<MixinConfig>> = self.configs.iter().cloned().collect();
+                let plugins = selection.plugin_configs(&configs.unwrap(), &lookup);
+                let mut scan = crate::PackScan::new([]).watch(plugins.watched());
+                for (name, bytes) in &self.files {
+                    scan.add(name, bytes);
+                }
+                selection.judge_plugins(&plugins, &lookup, &scan);
             }
             let pins = GraphPins::parse(&self.pins).unwrap();
             let mut names = NameScan::wanted(&pins, &selection).filter(|_| self.scanned);
@@ -1617,6 +1639,16 @@ mod tests {
 
         /// The 26.3 host of this launch, for the version answers.
         fn version_host(&self) -> StdHost {
+            self.host_of(self.judge().0)
+        }
+
+        /// The 26.3 host of this launch with its config plugins judged, for the answers that rest
+        /// on what a Mixin's target became.
+        fn settled_host(&self) -> StdHost {
+            self.host_of(self.settle())
+        }
+
+        fn host_of(&self, selection: Selection) -> StdHost {
             let mut rows: Vec<String> = self
                 .selected
                 .iter()
@@ -1628,7 +1660,7 @@ mod tests {
             rows.extend(self.incomplete.map(|target| format!("?\t{target}")));
             let mut host = StdHost::new().with_game_version("26.3");
             host.set_launch_mixin_decisions(LaunchMixinDecisions::parse(&rows).unwrap());
-            host.install_game_mixins(GameMixins::Selected(Arc::new(self.judge().0)));
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
             host
         }
 
@@ -1910,6 +1942,90 @@ mod tests {
         }
     }
 
+    /// Friends & Foes' shape: an empty Mixin on `Block` extends an empty one on `BlockBehaviour`.
+    /// Neither class shows what their config's plugin does to the targets, so a plugin that may
+    /// edit either one closes every answer that rests on it, through the child as well.
+    #[test]
+    fn a_plugin_that_may_edit_one_target_closes_an_empty_mixin_chain() {
+        const BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
+        let Some(mut good) = launch() else { return };
+        let hook = |name: &str, body: &str| {
+            format!(
+                "package plug; import org.objectweb.asm.tree.ClassNode; import org.spongepowered.asm.mixin.extensibility.IMixinInfo; public class {name} {{ public void postApply(String t, ClassNode c, String m, IMixinInfo i) {{ {body} }} }}"
+            )
+        };
+        let reads = hook("Reads", "if (c.access == 0) System.out.println(t);");
+        let parent = hook(
+            "EditsParent",
+            "if (t.equals(\"net.minecraft.world.level.block.state.BlockBehaviour\")) c.access = 1;",
+        );
+        let child = hook("EditsChild", "if (m.equals(\"empty.Child\")) c.access = 1;");
+        let classes = javac_release(
+            "17",
+            "empty-mixin-chain",
+            &[
+                (
+                    "org/objectweb/asm/tree/ClassNode.java",
+                    "package org.objectweb.asm.tree; public class ClassNode { public int access; }",
+                ),
+                (
+                    "org/spongepowered/asm/mixin/extensibility/IMixinInfo.java",
+                    "package org.spongepowered.asm.mixin.extensibility; public interface IMixinInfo {}",
+                ),
+                (
+                    "empty/Parent.java",
+                    "package empty; @org.spongepowered.asm.mixin.Mixin(targets = \"net.minecraft.world.level.block.state.BlockBehaviour\") public class Parent {}",
+                ),
+                (
+                    "empty/Child.java",
+                    "package empty; @org.spongepowered.asm.mixin.Mixin(targets = \"net.minecraft.world.level.block.Block\") public abstract class Child extends Parent {}",
+                ),
+                ("plug/Reads.java", &reads),
+                ("plug/EditsParent.java", &parent),
+                ("plug/EditsChild.java", &child),
+            ],
+        )
+        .unwrap();
+        good.files.extend(
+            classes
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("empty/") || name.starts_with("plug/")),
+        );
+        good.selected = vec![
+            ("empty/Child", crate::BLOCK_CLASS),
+            ("empty/Parent", BEHAVIOUR),
+        ];
+        // The config's plugin, and whether each class still keeps the JVM's identity methods.
+        for (plugin, block, behaviour) in [
+            (None, true, true),
+            (Some("plug.Reads"), true, true),
+            (Some("plug.EditsParent"), false, false),
+            (Some("plug.EditsChild"), false, true),
+            (Some("fast.EditingPlugin"), false, false),
+            (Some("fast.PreEditingPlugin"), false, false),
+            (Some("plug.Gone"), false, false),
+        ] {
+            let launch = good.with(|l| l.configs.push(config("empty", plugin, None)));
+            let host = launch.settled_host();
+            for (class, kept) in [(crate::BLOCK_CLASS, block), (BEHAVIOUR, behaviour)] {
+                assert_eq!(
+                    host.keyed_by_identity(&[class.to_owned()]),
+                    kept,
+                    "{plugin:?} {class}"
+                );
+            }
+            // A plain config over the same package does not excuse the plugin of another.
+            let second = launch.with(|l| l.configs.insert(0, config("empty", None, None)));
+            assert_eq!(
+                second
+                    .settled_host()
+                    .keyed_by_identity(&[crate::BLOCK_CLASS.to_owned()]),
+                block,
+                "{plugin:?}"
+            );
+        }
+    }
+
     #[test]
     #[ignore = "requires the 26.3 Friends & Foes jar and JDK"]
     fn real_empty_block_mixin_chain_requires_both_constructors() {
@@ -1943,14 +2059,30 @@ mod tests {
             crate::BLOCK_CLASS.to_owned(),
             "net/minecraft/world/level/block/state/BlockBehaviour".to_owned(),
         ];
-        assert!(good.version_host().keyed_by_identity(&bases));
+        assert!(good.settled_host().keyed_by_identity(&bases));
+        // The plugin the mod ships: both of its hooks are a bare return.
+        let shipped = good.with(|l| {
+            let plugin = format!("{PKG}.plugin.FriendsAndFoesMixinPlugin");
+            let name = plugin.replace('.', "/");
+            let mut bytes = Vec::new();
+            zip.by_name(&format!("{name}.class"))
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            l.files.insert(name, bytes);
+            *l.configs.last_mut().unwrap() = config(PKG, Some(&plugin), None);
+        });
+        assert!(shipped.settled_host().keyed_by_identity(&bases));
         let missing_parent = good.with(|l| l.selected.retain(|(name, _)| *name != PARENT));
-        assert!(!missing_parent.version_host().keyed_by_identity(&bases));
+        assert!(!missing_parent.settled_host().keyed_by_identity(&bases));
         let edited = good.with(|l| {
             l.configs
                 .push(config(PKG, Some("fast.EditingPlugin"), None))
         });
-        assert!(!edited.version_host().keyed_by_identity(&bases));
+        // Only the plugin makes the parent opaque: it extends no Mixin.
+        assert!(!good.settle().is_opaque(&bases[1], PARENT));
+        assert!(edited.settle().is_opaque(&bases[1], PARENT));
+        assert!(!edited.settled_host().keyed_by_identity(&bases));
         assert!(!good.counts());
         for name in [CHILD, PARENT] {
             assert!(

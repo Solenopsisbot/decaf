@@ -4896,6 +4896,18 @@ fn category_probe(
     plugin: Option<&str>,
     methods: &[&str],
 ) -> Value {
+    category_probe_with(source, extra, loader, plugin, methods, None)
+}
+
+/// [`category_probe`] with one more jar nested in the probe's.
+fn category_probe_with(
+    source: &str,
+    extra: &str,
+    loader: &str,
+    plugin: Option<&str>,
+    methods: &[&str],
+    nested: Option<Vec<u8>>,
+) -> Value {
     let inputs = inputs();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -4981,17 +4993,23 @@ import org.spongepowered.asm.mixin.injection.callback.*;
         config["plugin"] = json!("fx.Decision");
     }
     javac(&inputs.cp, &sources, &classes);
-    let meta = json!({
+    let mut meta = json!({
         "schemaVersion": 1, "id": "entityprobe", "version": "1",
         "depends": {"fabricloader": loader}, "mixins": ["category.json"],
         "entrypoints": {
             "preLaunch": methods.iter().map(|m| format!("fx.Probe::{m}")).collect::<Vec<_>>()
         }
     });
+    if nested.is_some() {
+        meta["jars"] = json!([{"file": "META-INF/jars/nested.jar"}]);
+    }
     let mut files = vec![
         ("fabric.mod.json".into(), meta.to_string().into_bytes()),
         ("category.json".into(), config.to_string().into_bytes()),
     ];
+    if let Some(jar) = nested {
+        files.push(("META-INF/jars/nested.jar".into(), jar));
+    }
     for entry in walk(&classes) {
         let name = entry.strip_prefix(&classes).unwrap().to_str().unwrap();
         files.push((name.into(), fs::read(&entry).unwrap()));
@@ -5080,6 +5098,36 @@ fn entity_probe_category_extension_adds_the_mixins_constants() {
             .any(|row| row[0] == capacity),
         "{r}"
     );
+}
+
+/// With MixinSquared and no adjuster, nothing has loaded its adjuster registrar when the launch
+/// opens. The audit of its live extensions must not be the first to, with the bridge state borrowed.
+#[test]
+#[ignore = "requires DECAF_FACTORY_HELPER_JARS, pinned Fabric runtime and release shims"]
+fn entity_probe_category_extension_with_unloaded_extension_registrars() {
+    let jars = PathBuf::from(std::env::var_os("DECAF_FACTORY_HELPER_JARS").unwrap());
+    let pack = jars.join("c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar");
+    let mut archive = ZipArchive::new(fs::File::open(pack).unwrap()).unwrap();
+    let mut squared = Vec::new();
+    let mut entry = archive
+        .by_name("META-INF/jars/mixinsquared-fabric-0.3.7-beta.1.jar")
+        .unwrap();
+    entry.read_to_end(&mut squared).unwrap();
+    let r = category_probe_with(
+        CATEGORY_TRIO,
+        "",
+        ">=0.19.0",
+        None,
+        &["added"],
+        Some(squared),
+    );
+    assert_eq!(r["reentrant_bridge_refusals"], 0, "{r}");
+    assert_eq!(
+        r["category_lines"],
+        json!(["decaf: MobCategory has added constants: GLARES RASCALS"]),
+        "{r}"
+    );
+    assert_eq!(r["failed"], json!([]), "{r}");
 }
 
 /// Without the whole proof the enum keeps its eight constants. Mixin itself leaves out the enum

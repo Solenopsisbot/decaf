@@ -15,6 +15,9 @@
 //! * `FluidVariant.PACKET_CODEC`, Fabric Transfer API 8.0.29's two-component composite
 //!   (`StdHost::fluid_variant_stream_codec`): one session-pinned `StreamCodec$8`. Its `encode` and
 //!   `decode` stay counted.
+//! * `ItemContainerContents.STREAM_CODEC` (`StdHost::container_contents_codec`): one
+//!   session-pinned `StreamCodec$4`. Its `encode` and `decode` stay counted. No Java object is
+//!   made for its `CODEC`: only `set_component_codec` stores that one.
 //! * `TagKey#hashCode` of a named tag whose registry key is one session-pinned JVM object
 //!   (w1220-p1b): `31 * System.identityHashCode(registry key) + location.hashCode()`, the 26.3
 //!   record hash (`StdHost::tag_hash_parts`). The identity hash is read from that very object, so
@@ -30,6 +33,8 @@ const COLOR_DESC: &str = "Lnet/minecraft/world/level/block/ColorCollection;";
 const FLUIDS: &str = "net/minecraft/world/level/material/Fluids";
 const FLUID_VARIANT: &str = "net/fabricmc/fabric/api/transfer/v1/fluid/FluidVariant";
 const VARIANT_CODECS: &str = "net/fabricmc/fabric/impl/transfer/VariantCodecs";
+pub(super) const CONTAINER_CONTENTS: &str =
+    "net/minecraft/world/item/component/ItemContainerContents";
 const TAG_KEY: &str = "net/minecraft/tags/TagKey";
 const RESOURCE_KEY_DESC: &str = "Lnet/minecraft/resources/ResourceKey;";
 
@@ -46,6 +51,9 @@ impl State {
             return Ok(Some(answer));
         }
         if let Some(answer) = self.variant_stream_answer(env, route, recv, args)? {
+            return Ok(Some(answer));
+        }
+        if let Some(answer) = self.container_stream_answer(env, route, recv, args)? {
             return Ok(Some(answer));
         }
         if let Some(answer) = self.tag_hash_answer(env, route, receiver, args)? {
@@ -158,6 +166,43 @@ impl State {
         if !recv.is_null() || args.is_some_and(|a| !a.is_null()) {
             return Err(Fail::Refuse(
                 "malformed FluidVariant static field read".into(),
+            ));
+        }
+        let value = self.downgrade_unshimmed_answer(env, route, value)?;
+        self.backend.host_calls += 1;
+        Ok(Some(Produced::Value(value, Arc::clone(&route.result))))
+    }
+
+    /// `ItemContainerContents.STREAM_CODEC`: see the module docs. A Mixin that may change the
+    /// field leaves the read an ordinary counted static field.
+    fn container_stream_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        if route.kind != RouteKind::StaticField
+            || r.owner != CONTAINER_CONTENTS
+            || r.name != "STREAM_CODEC"
+        {
+            return Ok(None);
+        }
+        let Some(value) = StdHost::container_contents_codec(r) else {
+            return Ok(None);
+        };
+        if !self.pinned_fabric_surface()
+            || !self
+                .routes
+                .fact_static_field(CONTAINER_CONTENTS, &r.name, &r.descriptor)
+            || !self.selected_mixins_leave(CONTAINER_CONTENTS, &r.name, &r.descriptor, &[])
+        {
+            return Ok(None);
+        }
+        if !recv.is_null() || args.is_some_and(|a| !a.is_null()) {
+            return Err(Fail::Refuse(
+                "malformed ItemContainerContents static field read".into(),
             ));
         }
         let value = self.downgrade_unshimmed_answer(env, route, value)?;

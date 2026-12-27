@@ -1523,6 +1523,12 @@ pub(crate) fn mixin_extensions_spare(env: &mut JNIEnv, mixins: &[String]) -> boo
     block_entities::extensions_spare(env, active_session_id(), mixins)
 }
 
+/// Load what an audit of the live Mixin extensions reads. Call it with no state borrowed, before
+/// an audit that has it borrowed (`block_entities::load_extension_registrars`).
+pub(crate) fn load_mixin_extension_registrars(env: &mut JNIEnv) {
+    block_entities::load_extension_registrars(env, active_session_id());
+}
+
 /// Active session ID, or `0` if none is currently active.
 pub fn active_session_id() -> u64 {
     if LIFECYCLE.load(Ordering::Acquire) != ACTIVE {
@@ -2482,6 +2488,7 @@ impl State {
     /// (`Plan::open`). Every root member on `minecraft` is then counted, never answered from the
     /// 26.3 index.
     pub(crate) fn withdraw_unpinned_game_names(&mut self) {
+        self.backend.host().withdraw_client_default_language();
         self.backend
             .host()
             .withdraw_fabric_builtin_root("minecraft");
@@ -5244,37 +5251,49 @@ impl State {
     }
 
     /// The normal dispatch already charged this call. Only the actual DFU
-    /// instance can produce the fresh group. Keep a JNI local until construction
-    /// finishes outside the state borrow, never a pin on the unknown result.
-    fn counted_uniform_fields<'l>(
+    /// instance can produce the fresh group or builder. Keep a JNI local until
+    /// construction finishes outside the state borrow, never a pin on the
+    /// unknown result.
+    fn counted_record_fields<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         route: &Route,
         input: i64,
         answer: &Value,
     ) -> Result<Option<Produced<'l>>, Fail> {
-        const DECLARING: &str =
-            "net/minecraft/world/level/storage/loot/entries/UniformContainerBase";
-        const INHERITED: &str =
+        const LOOT: &str = "net/minecraft/world/level/storage/loot/entries/UniformContainerBase";
+        const LOOT_ALIAS: &str =
             "net/minecraft/world/level/storage/loot/entries/SingleEntryContainerBase";
-        const DESC: &str = "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P4;";
+        const STRUCTURE: &str = "net/minecraft/world/level/levelgen/structure/Structure";
         const INSTANCE: &str = "com/mojang/serialization/codecs/RecordCodecBuilder$Instance";
+        let member = &route.member;
+        let (declaring, descriptor, factory) = match (member.owner.as_str(), member.name.as_str()) {
+            (LOOT | LOOT_ALIAS, "uniformFields") => (
+                LOOT,
+                "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P4;",
+                "makeUniformFields",
+            ),
+            (STRUCTURE, "settingsCodec") => (
+                STRUCTURE,
+                "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
+                "makeSettingsBuilder",
+            ),
+            _ => return Ok(None),
+        };
         if route.kind != RouteKind::Static
-            || !matches!(route.member.owner.as_str(), DECLARING | INHERITED)
-            || route.member.name != "uniformFields"
-            || route.member.descriptor != DESC
+            || member.descriptor != descriptor
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
             || !self
                 .routes
-                .declared(DECLARING, "uniformFields", DESC)
+                .declared(declaring, &member.name, descriptor)
                 .and_then(|id| self.facts.try_member(id as usize))
                 .is_some_and(|declaration| {
                     declaration.is_static
                         && !declaration.field
-                        && declaration.owner == DECLARING
-                        && declaration.name == "uniformFields"
-                        && declaration.desc == DESC
+                        && declaration.owner == declaring
+                        && declaration.name == member.name
+                        && declaration.desc == descriptor
                 })
             || !self.handles.java_origin(input)
             || !matches!(self.handles.get(input), Some(Value::Host(h))
@@ -5292,7 +5311,8 @@ impl State {
         let Value::Host(unknown) = self.checked_output(answer.clone())? else {
             return Ok(None);
         };
-        Ok(Some(Produced::CountedUniformFields(
+        Ok(Some(Produced::CountedRecordFields(
+            factory,
             instance,
             unknown.key().to_owned(),
             self.session_id,
@@ -8172,6 +8192,7 @@ impl State {
                 answer,
                 Arc::clone(&route.result),
                 leaf,
+                id,
             ));
         }
         if let Some(keys) =
@@ -8221,13 +8242,15 @@ impl State {
                 captures,
             ));
         }
-        if route.member.name == "uniformFields"
-            && recv.is_null()
+        if matches!(
+            route.member.name.as_str(),
+            "uniformFields" | "settingsCodec"
+        ) && recv.is_null()
             && let Some(original) = boxed.filter(|args| !args.is_null())
             && env.get_array_length(original)? == 1
             && let [instance] = args.as_slice()
             && let Some(input) = self.handles.id(instance)
-            && let Some(result) = self.counted_uniform_fields(env, &route, input, &answer)?
+            && let Some(result) = self.counted_record_fields(env, &route, input, &answer)?
         {
             return Ok(result);
         }
@@ -9658,8 +9681,9 @@ pub(crate) enum Produced<'l> {
     CountedSettingsField(Value, Arc<str>, i32),
     /// Three counted registrations need fresh, independently verified results.
     CountedWeighted(Value, JObject<'l>, u64),
-    /// A fresh parent DFU product with four already-counted field captures.
-    CountedUniformFields(JObject<'l>, String, u64),
+    /// A `Placeholders` factory and its verified DFU instance. It makes a fresh
+    /// parent product or record builder with already-counted field captures.
+    CountedRecordFields(&'static str, JObject<'l>, String, u64),
     /// Still a #705 placeholder, eligible only as an unevaluated DFU capture.
     CountedEnumLookup(Value, u64),
     /// A stored field's `String` (`Route::stored_string`) read through route `route` on the
@@ -9705,8 +9729,8 @@ pub(crate) enum Produced<'l> {
     ConfigureSpec(ConfigureSpec<'l>),
     /// A cached per-session Java object already materialized and pinned in `State`.
     GlobalObject(JObject<'l>),
-    /// Counted static field alongside its original canonical host value.
-    StreamLeaf(Value, Arc<str>, Value),
+    /// Counted static field alongside its original canonical host value, with its route.
+    StreamLeaf(Value, Arc<str>, Value, i32),
     /// A lookup factory or dyed item consumer which must run without the state borrow.
     Transfer(transfer::Call<'l>),
     /// Static `final` DFU `Codec`/`MapCodec` field to materialize via `DfuCodecs.build` with the
@@ -10991,13 +11015,13 @@ fn native_object<'l>(
                     }
                 };
             }
-            Ok(Produced::CountedUniformFields(instance, key, session)) => {
+            Ok(Produced::CountedRecordFields(factory, instance, key, session)) => {
                 let mut build = || -> Result<JObject<'l>, Fail> {
                     let j_key = env.new_string(&key)?;
                     let j_call = env.new_string(placeholder_member(&key))?;
                     let result = env.call_static_method(
                         "decaf/rt/Placeholders",
-                        "makeUniformFields",
+                        factory,
                         "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
                         &[JValue::Object(&instance), JValue::Object(&j_key), JValue::Object(&j_call)],
                     )?.l()?;
@@ -11047,9 +11071,11 @@ fn native_object<'l>(
                     }
                 };
             }
-            Ok(Produced::StreamLeaf(answer, ty, leaf)) => {
+            Ok(Produced::StreamLeaf(answer, ty, leaf, route)) => {
                 return match retrying(env, |state, env| {
                     let object = state.encode_value(env, answer.clone(), &ty)?;
+                    // CompoundTag.CODEC is also a deferred DFU operand, as before.
+                    state.admit_counted_static_field(env, route, &answer, &object)?;
                     state.retain_stream_leaf(env, &answer, &object, &leaf)?;
                     Ok(object)
                 }) {
@@ -14087,7 +14113,7 @@ const COMPONENT_BUILDER: &str = "net/minecraft/core/component/DataComponentType$
 const COMPONENT_TYPE: &str = "net/minecraft/core/component/DataComponentType";
 
 /// These fields are canonical constants in the game models. UUIDUtil.CODEC and
-/// CustomData.CODEC and BlockState.CODEC have verified JVM classes. CompoundTag.CODEC is the attachment codec root.
+/// CustomData.CODEC, BlockState.CODEC and ItemContainerContents.CODEC have verified JVM classes. CompoundTag.CODEC is the attachment codec root.
 /// Dispatch both real members. The intermediate Value stays in the interpreter, exactly as
 /// it would between two interpreted instructions. An actual Codec result still goes through
 /// the regular exact-shim gate, including when the mod reads it back from a built type.
@@ -14103,12 +14129,14 @@ extern "system" fn set_component_codec(
     const COMPOUND_TAG: jint = 2;
     const CUSTOM_DATA: jint = 3;
     const BLOCK_STATE: jint = 4;
+    const CONTAINER_CONTENTS: jint = 5;
     let (owner, name, descriptor, method, setter_desc) = match source {
-        UUID | COMPOUND_TAG | CUSTOM_DATA | BLOCK_STATE => (
+        UUID | COMPOUND_TAG | CUSTOM_DATA | BLOCK_STATE | CONTAINER_CONTENTS => (
             match source {
                 UUID => "net/minecraft/core/UUIDUtil",
                 BLOCK_STATE => "net/minecraft/world/level/block/state/BlockState",
                 CUSTOM_DATA => "net/minecraft/world/item/component/CustomData",
+                CONTAINER_CONTENTS => vanilla_statics::CONTAINER_CONTENTS,
                 _ => "net/minecraft/nbt/CompoundTag",
             },
             "CODEC",
@@ -14165,7 +14193,19 @@ extern "system" fn set_component_codec(
                 return Ok(0);
             }
             s.ensure_models_bound()?;
-            let codec = s.backend.dispatch(&field, None, &[], &[])?;
+            let codec = if source == CONTAINER_CONTENTS {
+                // A Mixin that may change the field leaves the original pair, which counts it.
+                if !s.selected_mixins_leave(owner, name, descriptor, &[]) {
+                    return Ok(0);
+                }
+                let Some(codec) = StdHost::container_contents_codec(&field.member) else {
+                    return Ok(0);
+                };
+                s.backend.host_calls += 1;
+                codec
+            } else {
+                s.backend.dispatch(&field, None, &[], &[])?
+            };
             if let Some(call) = placeholder_call(&codec) {
                 return Err(Fail::Placeholder(call));
             }
@@ -14174,7 +14214,7 @@ extern "system" fn set_component_codec(
                     if h.canonical() && s.backend.host().is_strongly_reachable_handle(h) =>
                 {
                     match source {
-                        UUID | CUSTOM_DATA | BLOCK_STATE => {
+                        UUID | CUSTOM_DATA | BLOCK_STATE | CONTAINER_CONTENTS => {
                             h.kind() == HostKind::OpaqueCodec
                                 && h.class() == Some("com/mojang/serialization/Codec$2")
                         }

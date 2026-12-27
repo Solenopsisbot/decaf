@@ -341,15 +341,11 @@ impl Plan {
             .as_ref()
             .map_err(Clone::clone)
             .and_then(|plan| plan.checked(&self.paths));
-        let (pinned_facts, client_game_names) = crate::hotspot::bridge::try_with(|s| {
+        let pinned_facts = crate::hotspot::bridge::try_with(|s| {
             s.fabric_api_audit.install(audit);
             s.install_registry_sync(false);
             s.install_root_walk(None);
-            let pinned = s.pinned_fabric_surface();
-            (
-                (self.side == "SERVER" || self.client_version.is_some()) && pinned,
-                self.client_game_names && pinned,
-            )
+            s.pinned_fabric_surface()
         })
         .map_err(|e| format!("installing Fabric API audit: {e:?}"))?;
         crate::hotspot::mixin::game::pend()?;
@@ -381,7 +377,9 @@ impl Plan {
         let mixin_rows = crate::hotspot::jstrings(env, &self.mixin_rows)?;
         let declared = crate::hotspot::jstrings(env, &self.query_entries)?;
         // Both names roots require the same client marker and Fabric loader shims.
-        let names_shims = (self.side == "SERVER" || client_game_names)
+        // The names root requires the verified game jar. The separate version.json
+        // input is private to IMBlocker's plugin and can be absent on a valid client.
+        let names_shims = (self.side == "SERVER" || self.client_game_names)
             && pinned_facts
             && env
                 .call_static_method(
@@ -1750,6 +1748,13 @@ fn resolve(
     let unknown = presented_unknown_paths(&launched);
     host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
     config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
+    // The default language of the same game, unless a mod's jar may change what it was read from.
+    if client_game_names && let Some(input) = &config.client_version {
+        match input.language().beside(&providers) {
+            Ok(language) => host.set_client_default_language(language),
+            Err(why) => eprintln!("decaf: the default language stays counted: {why}"),
+        }
+    }
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();

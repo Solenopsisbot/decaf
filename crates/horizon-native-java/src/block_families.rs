@@ -370,6 +370,94 @@ QUARTZ_BRICKS";
         assert_eq!(host.block_family_member(&family, "SLAB"), None);
     }
 
+    /// Friends & Foes' shape: an empty Mixin on `Block` extends an empty one on `BlockBehaviour`.
+    /// The general gate refuses the child. The key check reads both, so only an `equals` or
+    /// `hashCode` in one of them, a parent that is not selected or a config plugin withholds.
+    #[test]
+    fn a_family_key_reads_a_mixin_through_the_mixin_it_extends() {
+        const BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
+        const HASH: &str = "public int hashCode() { return 1; }";
+        const EQUALS: &str = "public boolean equals(Object other) { return true; }";
+        // Not a class of the key, so only the walk from the child can find the parent's method.
+        const ELSEWHERE: &str = "net/minecraft/world/level/block/SlabBlock";
+        let sources: Vec<(String, String)> = [
+            ("Parent", BEHAVIOUR, "", ""),
+            ("HashParent", ELSEWHERE, "", HASH),
+            ("EqualsParent", ELSEWHERE, "", EQUALS),
+            ("Child", BLOCK_CLASS, "extends Parent", ""),
+            ("HashChild", BLOCK_CLASS, "extends Parent", HASH),
+            ("ChildOfHash", BLOCK_CLASS, "extends HashParent", ""),
+            ("ChildOfEquals", BLOCK_CLASS, "extends EqualsParent", ""),
+        ]
+        .into_iter()
+        .map(|(name, target, extends, body)| {
+            let target = target.replace('/', ".");
+            (
+                format!("demo/{name}.java"),
+                format!(
+                    "package demo; import org.spongepowered.asm.mixin.*; \
+                     @Mixin(targets = \"{target}\") public abstract class {name} {extends} {{ {body} }}"
+                ),
+            )
+        })
+        .collect();
+        let sources: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let Some(classes) = crate::mixin_handlers::testing::javac("block-key-chain", &sources)
+        else {
+            return;
+        };
+        let classes: BTreeMap<String, crate::ClassFile> = classes
+            .into_iter()
+            .map(|(name, bytes)| (name, crate::ClassFile::parse(&bytes).unwrap()))
+            .collect();
+        let build = |mixins: &[(&str, &str)]| {
+            let rows: BTreeMap<String, BTreeSet<String>> = mixins
+                .iter()
+                .map(|(name, target)| (format!("demo/{name}"), [(*target).to_owned()].into()))
+                .collect();
+            Selection::build(&rows, vec![], &|class| classes.get(class))
+        };
+        let answers = |selection: Selection| {
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(selection.into()));
+            let keyed = host.keyed_by_identity(&[BLOCK_CLASS.to_owned(), BEHAVIOUR.to_owned()]);
+            assert_eq!(answers_stone(&host), keyed);
+            // The general gate still refuses every Mixin that extends another.
+            assert!(!host.game_method_exact(BLOCK_CLASS, "hashCode", "()I"));
+            keyed
+        };
+        for (mixins, kept) in [
+            (&[("Child", BLOCK_CLASS), ("Parent", BEHAVIOUR)][..], true),
+            (&[("Child", BLOCK_CLASS)][..], false),
+            (
+                &[("HashChild", BLOCK_CLASS), ("Parent", BEHAVIOUR)][..],
+                false,
+            ),
+            (
+                &[("ChildOfHash", BLOCK_CLASS), ("HashParent", ELSEWHERE)][..],
+                false,
+            ),
+            (
+                &[("ChildOfEquals", BLOCK_CLASS), ("EqualsParent", ELSEWHERE)][..],
+                false,
+            ),
+        ] {
+            // A cold launch builds the selection, a warm one reads it from the cache.
+            let warm = Selection::from_bytes(&build(mixins).to_bytes()).unwrap();
+            assert_eq!(answers(build(mixins)), kept, "{mixins:?}");
+            assert_eq!(answers(warm), kept, "{mixins:?} from the cache");
+        }
+
+        // A plugin that may edit the class is not excused by an empty chain.
+        let mut edited = build(&[("Child", BLOCK_CLASS), ("Parent", BEHAVIOUR)]);
+        let configs = edited.plugin_configs(&[], &|_| None);
+        edited.judge_plugins(&configs, &|_| None, &crate::PackScan::new([]));
+        assert!(!answers(edited));
+    }
+
     /// Any Mixin on the four family classes withholds the answers, even one that adds nothing.
     /// On the block classes only an `equals` or `hashCode` does, and on `Blocks` only what may
     /// change the block a constant holds.

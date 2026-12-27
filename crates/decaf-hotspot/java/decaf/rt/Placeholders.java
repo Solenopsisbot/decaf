@@ -66,7 +66,7 @@ import java.util.Set;
  *       refuses at return, as before.
  * </ul>
  *
- * <p>The counted {@code StructureSettings.CODEC} and {@code uniformFields} plans call the real parent
+ * <p>The counted {@code StructureSettings.CODEC}, {@code settingsCodec} and {@code uniformFields} plans call the real parent
  * {@code MapCodec} constructor and inherits the verified final {@code forGetter}.
  * Otherwise an object is allocated without a constructor ({@code Unsafe.allocateInstance}), so no
  * shim constructor route runs and nothing is counted again. A JDK or library class that is
@@ -279,16 +279,58 @@ public final class Placeholders {
                     || instance.getClass() != plan.instance() || isPlaceholder(instance)) return null;
             Object[] fields = new Object[4];
             for (int index = 0; index < fields.length; index++) {
-                Object leaf = makeCountedMapCodec(key, call);
-                if (leaf == null) return null;
-                java.util.function.Function<Object, Object> getter = ignored -> {
-                    throw used(leaf, "com/mojang/serialization/MapEncoder#encode");
-                };
-                fields[index] = plan.forGetter().invoke(leaf, getter);
+                fields[index] = opaqueBuilder(plan.forGetter(), key, call);
+                if (fields[index] == null) return null;
             }
             return plan.group().invoke(instance, fields);
         } catch (Throwable unavailable) {
             return null;
+        }
+    }
+
+    /** A fresh DFU builder whose leaf and getter both refuse against the counted call. */
+    private static Object opaqueBuilder(Method forGetter, String key, String call)
+            throws ReflectiveOperationException {
+        Object leaf = makeCountedMapCodec(key, call);
+        if (leaf == null) return null;
+        java.util.function.Function<Object, Object> getter = ignored -> {
+            throw used(leaf, "com/mojang/serialization/MapEncoder#encode");
+        };
+        return forGetter.invoke(leaf, getter);
+    }
+
+    /**
+     * {@code Structure.settingsCodec} makes one fresh builder from a static MapCodec and a
+     * getter, and ignores its instance. The answer is final, so it has no ordinary placeholder.
+     * The keys, codec and settings stay unknown and refuse against the counted call.
+     */
+    private static Object makeSettingsBuilder(Object instance, String key, String call) {
+        try {
+            SettingsPlan plan = SettingsPlan.PINNED;
+            if (plan == null || Driver.loader == null || instance == null
+                    || instance.getClass() != plan.instance() || isPlaceholder(instance)) return null;
+            return opaqueBuilder(plan.forGetter(), key, call);
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    private record SettingsPlan(Class<?> instance, Method forGetter) {
+        static final SettingsPlan PINNED = load();
+
+        private static SettingsPlan load() {
+            try {
+                ClassLoader parent = Placeholders.class.getClassLoader();
+                Class<?> instance = Class.forName(
+                        "com.mojang.serialization.codecs.RecordCodecBuilder$Instance", false, parent);
+                // CountedMapCodecPlan pins MapCodec, its forGetter and RecordCodecBuilder.
+                if (CountedMapCodecPlan.CTOR == null || !Carriers.pinnedClass(instance,
+                        "694823519364866636d3bc6f1a34fe900433eebb7f0e173a16588abdcdf390a0")) return null;
+                return new SettingsPlan(instance, Class.forName("com.mojang.serialization.MapCodec", false, parent)
+                        .getDeclaredMethod("forGetter", java.util.function.Function.class));
+            } catch (Exception | LinkageError unavailable) {
+                return null;
+            }
         }
     }
 

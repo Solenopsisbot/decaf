@@ -7966,6 +7966,167 @@ public class LootFields {{
     }
 }
 
+/// The game's structure helper returns one final builder. Registration may
+/// compose it, but every observation refuses against the counted helper.
+#[test]
+fn counted_structure_settings_codec_registers_fresh_builder_and_refuses_data() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-settings-codec";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+
+    let helper = s.dir.join(tag).join("helper");
+    let src = write_file(
+        &helper.join("fixture/SettingsTransport.java"),
+        r#"package fixture;
+import decaf.rt.Bridge;
+public final class SettingsTransport {
+    private static int route() {
+        return Bridge.declaredRoute("net/minecraft/world/level/levelgen/structure/Structure", "settingsCodec",
+                "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/serialization/codecs/RecordCodecBuilder;");
+    }
+    public static Object boxed(Object... args) {
+        return Bridge.call(route(), null, args);
+    }
+    public static Object lane(Object arg) {
+        try {
+            return Bridge.object1(route(), 0, Bridge.linkHandle(arg));
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(arg);
+        }
+    }
+}"#,
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp"])
+        .arg(s.dir.join("runtime"))
+        .arg("-d")
+        .arg(&helper)
+        .arg(src));
+    cp.push(helper);
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/SettingsBuilder.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import com.mojang.serialization.codecs.RecordCodecBuilder.Instance;
+import fixture.SettingsTransport;
+import net.minecraft.world.level.levelgen.structure.Structure;
+@SuppressWarnings({{"rawtypes", "unchecked"}})
+public class SettingsBuilder {{
+    private record Entry(Object settings, int size) {{}}
+    private static RecordCodecBuilder<Entry, Object> settings(Instance<Entry> i) {{
+        return (RecordCodecBuilder) Structure.settingsCodec((Instance) i);
+    }}
+    private static MapCodec<Entry> registration() {{
+        return RecordCodecBuilder.mapCodec(i -> i.group(
+            settings(i),
+            Codec.INT.fieldOf("size").forGetter(Entry::size)
+        ).apply(i, Entry::new));
+    }}
+    public void onInitialize() {{
+        Instance<Entry> i = RecordCodecBuilder.instance();
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let member = "Structure#settingsCodec";
+    let report = launch(
+        "settings_registration",
+        r#"
+        Object first = settings(i);
+        Object second = settings(i);
+        Object boxed = SettingsTransport.boxed(i);
+        Object lane = SettingsTransport.lane(i);
+        if (java.util.Set.of(first, second, boxed, lane).size() != 4)
+            throw new AssertionError("shared builder");
+        for (Object builder : new Object[] {first, second, boxed, lane})
+            if (builder.getClass() != RecordCodecBuilder.class) throw new AssertionError("foreign builder");
+        // Like the mod's own codec, wrap the record without evaluating it.
+        MapCodec<Entry> checked = registration().validate(v -> { throw new AssertionError("eager check"); });
+        if (checked == null) throw new AssertionError("registration");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 1, "{report}");
+    assert!(counts[0].0.contains(member), "{report}");
+    assert_eq!(counts[0].1, 5, "{report}");
+
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    for (name, code, surface) in [
+        ("settings_unpinned", "settings(i);", &changed),
+        ("settings_null", "settings(null);", &facts),
+        (
+            "settings_wrong_boxed",
+            "SettingsTransport.boxed(new Object());",
+            &facts,
+        ),
+        (
+            "settings_wrong_lane",
+            "SettingsTransport.lane(new Object());",
+            &facts,
+        ),
+        ("settings_extra", "SettingsTransport.boxed(i, i);", &facts),
+        (
+            "settings_keys",
+            "registration().keys(JavaOps.INSTANCE).toList();",
+            &facts,
+        ),
+        ("settings_name", "registration().toString();", &facts),
+        (
+            "settings_parse",
+            "registration().codec().parse(JavaOps.INSTANCE, java.util.Map.of(\"size\", 1));",
+            &facts,
+        ),
+        (
+            "settings_encode",
+            "registration().codec().encodeStart(JavaOps.INSTANCE, new Entry(null, 1));",
+            &facts,
+        ),
+    ] {
+        let report = launch(name, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        let reason = failed[0].as_str().unwrap();
+        assert!(
+            reason.contains(member) && reason.contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 1, "{name}: {report}");
+        assert!(counts[0].0.contains(member), "{name}: {report}");
+        assert_eq!(counts[0].1, 1, "{name}: {report}");
+    }
+}
+
 /// Both unknown inputs and the default-valued registration count separately.
 /// Even an absent input would read a counted fallback, so it must refuse.
 #[test]
@@ -17492,7 +17653,11 @@ fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -
     cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
     if matches!(
         tag,
-        "global-position" | "fluid-variant" | "fluid-variant-stream" | "model-records"
+        "global-position"
+            | "fluid-variant"
+            | "fluid-variant-stream"
+            | "container-contents"
+            | "model-records"
     ) {
         for name in [
             "joml-1.10.9.jar",
@@ -19118,6 +19283,160 @@ fn fluid_variant_packet_codec_reaches_a_component_builder() {
                 .any(|(k, n)| k.contains("FluidVariant#PACKET_CODEC") && *n == 1),
             "{unpinned}"
         );
+    });
+}
+
+/// Traveler's Backpack's `STARTER_UPGRADES`, `RENDER_INFO` and `SLOTS` components: vanilla's
+/// container codecs given straight to a builder, `CompoundTag.CODEC` in a record and in
+/// `ByteBufCodecs.fromCodec`, and a pair codec over `ItemStack.OPTIONAL_CODEC`. A stored codec,
+/// a read back one, wire operations and an unpinned surface still count.
+#[test]
+fn container_and_tag_codecs_reach_component_builders() {
+    const CONTENTS: &str = "net.minecraft.world.item.component.ItemContainerContents";
+    const TYPE: &str = "net.minecraft.core.component.DataComponentType";
+    const RENDER: &str = r#"
+        record Info(net.minecraft.nbt.CompoundTag tag) {}
+        Codec<Info> saved = RecordCodecBuilder.create(i -> i.group(
+                net.minecraft.nbt.CompoundTag.CODEC.fieldOf("RenderInfo").forGetter(Info::tag)
+        ).apply(i, Info::new));
+        var inner = net.minecraft.network.codec.ByteBufCodecs.fromCodec(net.minecraft.nbt.CompoundTag.CODEC);
+        var wire = net.minecraft.network.codec.StreamCodec.composite(inner, Info::tag, Info::new);
+    "#;
+    registration_probe("container-contents", |launch, facts| {
+        let contents = launch(
+            "container_component",
+            &format!(
+                r#"
+            var builder = {TYPE}.<{CONTENTS}>builder();
+            if (builder.persistent({CONTENTS}.CODEC) != builder
+                    || builder.networkSynchronized({CONTENTS}.STREAM_CODEC) != builder)
+                throw new AssertionError("builder identity");
+            var type = builder.build();
+            if (type.isTransient() || (Object) type.streamCodec() != {CONTENTS}.STREAM_CODEC
+                    || !{CONTENTS}.STREAM_CODEC.getClass().getName().endsWith("StreamCodec$4"))
+                throw new AssertionError("container component");
+            var second = {TYPE}.<{CONTENTS}>builder().persistent({CONTENTS}.CODEC)
+                    .networkSynchronized({CONTENTS}.STREAM_CODEC).build();
+            if (second == type) throw new AssertionError("component identity");
+        "#
+            ),
+            facts,
+        );
+        assert_eq!(contents["failed"], serde_json::json!([]), "{contents}");
+        assert!(hotspot_counts(&contents).is_empty(), "{contents}");
+
+        let render = launch(
+            "tag_component",
+            &format!(
+                r#"{RENDER}
+            if (!inner.getClass().getName().endsWith("ByteBufCodecs$19")
+                    || inner == net.minecraft.network.codec.ByteBufCodecs.fromCodec(
+                            net.minecraft.nbt.CompoundTag.CODEC))
+                throw new AssertionError("tag stream codec");
+            var type = {TYPE}.<Info>builder().persistent(saved).networkSynchronized(wire).build();
+            if (type.codec() != saved || (Object) type.streamCodec() != wire)
+                throw new AssertionError("tag component");
+        "#
+            ),
+            facts,
+        );
+        assert_eq!(render["failed"], serde_json::json!([]), "{render}");
+        let counts = hotspot_counts(&render);
+        assert!(
+            counts.len() == 1 && counts.iter().all(|(k, _)| k.contains("CompoundTag#CODEC")),
+            "{render}"
+        );
+
+        let slots = launch(
+            "slots_component",
+            &format!(
+                r#"
+            var memory = Codec.mapPair(Codec.INT.fieldOf("index"), Codec.mapPair(
+                    net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("item"),
+                    Codec.BOOL.fieldOf("matchComponents"))).codec();
+            var one = net.minecraft.network.codec.ByteBufCodecs.fromCodecWithRegistries(memory);
+            var all = one.apply(net.minecraft.network.codec.ByteBufCodecs.list());
+            var saved = memory.listOf();
+            var type = {TYPE}.<List<com.mojang.datafixers.util.Pair<Integer,
+                    com.mojang.datafixers.util.Pair<net.minecraft.world.item.ItemStack, Boolean>>>>builder()
+                    .persistent(saved).networkSynchronized(all).build();
+            if (type.codec() != saved || (Object) type.streamCodec() != all)
+                throw new AssertionError("slots component");
+        "#
+            ),
+            facts,
+        );
+        assert_eq!(slots["failed"], serde_json::json!([]), "{slots}");
+        let counts = hotspot_counts(&slots);
+        assert!(
+            counts.len() == 1
+                && counts
+                    .iter()
+                    .all(|(k, _)| k.contains("ItemStack#OPTIONAL_CODEC")),
+            "{slots}"
+        );
+
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        let altered = altered.as_path();
+        for (tag, body, member, surface) in [
+            (
+                "container_stored",
+                format!(
+                    "Codec<{CONTENTS}> codec = {CONTENTS}.CODEC; {TYPE}.<{CONTENTS}>builder().persistent(codec).build();"
+                ),
+                "ItemContainerContents#CODEC",
+                facts,
+            ),
+            (
+                "container_read_back",
+                format!(
+                    "{TYPE}.<{CONTENTS}>builder().persistent({CONTENTS}.CODEC).build().codec().toString();"
+                ),
+                "DataComponentType#codec",
+                facts,
+            ),
+            (
+                "container_decode",
+                format!("{CONTENTS}.STREAM_CODEC.decode(null).getClass();"),
+                "#decode",
+                facts,
+            ),
+            (
+                "container_unpinned",
+                format!("{TYPE}.<{CONTENTS}>builder().persistent({CONTENTS}.CODEC).build();"),
+                "ItemContainerContents#CODEC",
+                altered,
+            ),
+            (
+                "container_stream_unpinned",
+                format!("{CONTENTS}.STREAM_CODEC.getClass();"),
+                "ItemContainerContents#STREAM_CODEC",
+                altered,
+            ),
+            (
+                "tag_stream_decode",
+                format!("{RENDER} wire.decode(null).getClass();"),
+                "#decode",
+                facts,
+            ),
+            (
+                "tag_stream_unpinned",
+                "net.minecraft.network.codec.ByteBufCodecs.fromCodec(net.minecraft.nbt.CompoundTag.CODEC).getClass();".to_owned(),
+                "ByteBufCodecs#fromCodec",
+                altered,
+            ),
+        ] {
+            let report = launch(tag, &body, surface);
+            assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{tag}: {report}");
+            assert!(
+                hotspot_counts(&report).iter().any(|(k, _)| k.contains(member)),
+                "{tag}: {report}"
+            );
+        }
     });
 }
 

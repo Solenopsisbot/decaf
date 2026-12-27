@@ -1317,6 +1317,16 @@ public class NamesProbe implements net.fabricmc.api.ModInitializer {
     assert_eq!(pinned["verdict"], "ran-clean", "{pinned}");
     assert_eq!(find_path(&pinned), 0, "{pinned}");
 
+    // The client names root is independent of any plugin's private version read.
+    let client = std::env::var_os("DECAF_FABRIC_CLIENT_JAR").map(PathBuf::from);
+    if let Some(game) = &client {
+        let pinned = launch_client(&inputs, game, std::slice::from_ref(&probe));
+        assert_eq!(pinned["verdict"], "ran-clean", "{pinned}");
+        assert_eq!(find_path(&pinned), 0, "{pinned}");
+        let no_input = launch(&inputs, "fabric-client", std::slice::from_ref(&probe));
+        assert_eq!(find_path(&no_input), 1, "{no_input}");
+    }
+
     let shims = inputs.facts.with_file_name("shims.jar");
     let mut minecraft = Vec::new();
     std::io::Read::read_to_end(
@@ -1341,6 +1351,10 @@ public class NamesProbe implements net.fabricmc.api.ModInitializer {
     };
     let unpinned = launch(&inputs, "main", std::slice::from_ref(&probe));
     assert_eq!(find_path(&unpinned), 1, "{unpinned}");
+    if let Some(game) = &client {
+        let unpinned = launch_client(&inputs, game, std::slice::from_ref(&probe));
+        assert_eq!(find_path(&unpinned), 1, "{unpinned}");
+    }
 }
 
 /// Moog's Structure Lib on a client: `getStructureSetJsons("minecraft")` walks the game's structure

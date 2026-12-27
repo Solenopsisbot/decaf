@@ -4,7 +4,7 @@ import decaf.rt.Refused;
 import net.minecraft.core.HolderGetter;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.core.registries.Registries;
+import net.minecraft.core.Registry;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.tags.TagKey;
@@ -17,6 +17,7 @@ import net.minecraft.world.level.block.Block;
 public final class RegistrationLookupProbe {
     private RegistrationLookupProbe() {}
 
+    private static Registry<Block> blocks;
     private static TagKey<Block> tag;
     private static ResourceKey<Block> key;
     private static HolderGetter<Block> lookup;
@@ -36,15 +37,16 @@ public final class RegistrationLookupProbe {
     }
 
     private static HolderGetter<Block> acquire() {
-        return BuiltInRegistries.acquireBootstrapRegistrationLookup(BuiltInRegistries.BLOCK);
+        return BuiltInRegistries.acquireBootstrapRegistrationLookup(blocks);
     }
 
     /** Everything the calls below read, so that they count nothing of their own. */
-    public static void prepare() {
+    public static void prepare(ResourceKey<Registry<Block>> registryKey, Registry<Block> registry) {
+        blocks = registry;
         var id = Identifier.parse("lookupprobe:thing");
-        tag = TagKey.create(Registries.BLOCK, id);
-        key = ResourceKey.create(Registries.BLOCK, id);
-        check(BuiltInRegistries.BLOCK != null, "BLOCK");
+        tag = TagKey.create(registryKey, id);
+        key = ResourceKey.create(registryKey, id);
+        check(blocks != null, "BLOCK");
     }
 
     /** The game's class, another object for each call, with Object's own identity methods. */

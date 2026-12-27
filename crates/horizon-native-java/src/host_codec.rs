@@ -248,6 +248,69 @@ impl crate::StdHost {
     }
 }
 
+const CONTAINER_CONTENTS: &str = "net/minecraft/world/item/component/ItemContainerContents";
+/// Fourth key value of [`crate::StdHost::container_contents_codec`]'s handles, for the reason
+/// [`VERIFIED_TRANSFER`] is one.
+const VERIFIED_CONTAINER: &str = "container-contents";
+
+impl crate::StdHost {
+    /// `ItemContainerContents.CODEC` or `STREAM_CODEC` of 26.3. `<clinit>` 13..39 stores
+    /// `Slot.CODEC.sizeLimitedListOf(256).xmap(..)`: DFU 10.0.21's `ListCodec` inherits
+    /// `Codec.xmap`, whose `Codec.of(Encoder, Decoder, String)` makes a `Codec$2`. `<clinit>`
+    /// 42..81 stores `ItemStackTemplate.STREAM_CODEC.apply(..).apply(list(256)).map(..)`:
+    /// `ByteBufCodecs$26` inherits `StreamCodec.map`, which makes a `StreamCodec$4`. The caller
+    /// must have checked the pinned Fabric surface and the field's Mixins.
+    pub fn container_contents_codec(r: &crate::MethodRef) -> Option<Value> {
+        let declared = match (r.name.as_str(), r.descriptor.as_str()) {
+            ("CODEC", "Lcom/mojang/serialization/Codec;") => CODEC,
+            ("STREAM_CODEC", "Lnet/minecraft/network/codec/StreamCodec;") => {
+                "net/minecraft/network/codec/StreamCodec"
+            }
+            _ => return None,
+        };
+        (r.owner == CONTAINER_CONTENTS).then(|| {
+            Value::Host(HostRef::of_values(
+                HostKind::OpaqueCodec,
+                &[
+                    declared,
+                    CONTAINER_CONTENTS,
+                    r.name.as_str(),
+                    VERIFIED_CONTAINER,
+                ]
+                .map(|part| Value::Ref(Some(part.to_owned()))),
+            ))
+        })
+    }
+}
+
+/// The exact class of a [`crate::StdHost::container_contents_codec`] handle's key, `None` for any
+/// other key.
+fn verified_container_class(key: &str) -> Option<&'static str> {
+    if is_opaque_type(key) {
+        return None;
+    }
+    match HostRef::new(HostKind::OpaqueCodec, key)
+        .values()?
+        .as_slice()
+    {
+        [
+            Value::Ref(Some(declared)),
+            Value::Ref(Some(owner)),
+            Value::Ref(Some(name)),
+            Value::Ref(Some(marker)),
+        ] if owner == CONTAINER_CONTENTS && marker == VERIFIED_CONTAINER => {
+            match (declared.as_str(), name.as_str()) {
+                (CODEC, "CODEC") => Some("com/mojang/serialization/Codec$2"),
+                ("net/minecraft/network/codec/StreamCodec", "STREAM_CODEC") => {
+                    Some("net/minecraft/network/codec/StreamCodec$4")
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Whether `key` is [`crate::StdHost::fluid_variant_stream_codec`]'s.
 fn is_verified_variant_stream(key: &str) -> bool {
     !is_opaque_type(key)
@@ -350,6 +413,7 @@ pub(crate) fn is_static_game_codec_handle(handle: &HostRef, neoforge: bool) -> b
         CODEC => {
             crate::game_codecs::vanilla_dfu_codec_class(&owner, &name).is_some()
                 || (owner == "net/minecraft/resources/Identifier" && name == "CODEC")
+                || (!neoforge && verified_container_class(handle.key()).is_some())
         }
         _ => false,
     }
@@ -440,6 +504,9 @@ pub(crate) const OPAQUE_CODEC_METHODS: Methods = Methods {
 /// `None` for unmodelled call results and other opaque codecs.
 pub(crate) fn opaque_codec_class(key: &str) -> Option<&'static str> {
     let (declared, owner, name, neoforge) = static_field_with_loader(key)?;
+    if owner == CONTAINER_CONTENTS {
+        return verified_container_class(key);
+    }
     if declared == CODEC {
         return crate::game_codecs::vanilla_dfu_codec_class(&owner, &name);
     }

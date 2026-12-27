@@ -1301,6 +1301,9 @@ pub(crate) struct ClientState {
     char_sequences: BTreeMap<String, ClientText>,
     /// The next line handle's number; never reused.
     next_char_sequence: u64,
+    /// The keys of the default `Language`, when the launch could name every file it may have
+    /// been read from ([`crate::runtime::default_language`]).
+    pub(crate) default_language: Option<crate::runtime::DefaultLanguage>,
 }
 
 #[derive(Clone, Debug)]
@@ -2458,6 +2461,14 @@ impl StdHost {
         if let Some(value) = client_registrations::invoke(&mut self.client.registrations, r, args) {
             return Some(value);
         }
+        if r.owner == crate::runtime::default_language::LANGUAGE
+            && r.name == "getInstance"
+            && r.descriptor == "()Lnet/minecraft/locale/Language;"
+            && self.client.default_language.is_some()
+            && self.default_language_exact()
+        {
+            return Some(Ok(marker(crate::runtime::default_language::DEFAULT_LANGUAGE)));
+        }
         let state = &mut self.client;
         match (r.owner.as_str(), r.name.as_str()) {
             (MINECRAFT_CLASS, "getInstance") => Some(Ok(marker(MINECRAFT))),
@@ -2557,6 +2568,23 @@ impl StdHost {
         }
         if !self.client_environment() {
             return None;
+        }
+        // The object is immutable: it keeps its answers after the entrypoints that got it.
+        if let Value::Host(handle) = receiver
+            && handle.key() == crate::runtime::default_language::DEFAULT_LANGUAGE
+        {
+            let there = match (r.name.as_str(), r.descriptor.as_str(), args) {
+                ("has", "(Ljava/lang/String;)Z", [Value::Ref(Some(key))]) => self
+                    .client
+                    .default_language
+                    .as_ref()
+                    .and_then(|language| language.has(key)),
+                _ => None,
+            };
+            return Some(match there {
+                Some(there) => Ok(flag(there)),
+                None => Err(self.refuse_client_call(r)),
+            });
         }
         if let Some(answer) = self.screen_scope_call(r, receiver, args) {
             return Some(answer);

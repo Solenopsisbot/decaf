@@ -169,6 +169,26 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String], mixin_rows: &[String])
 /// the enum keeps its eight. Whenever a Mixin is on the enum, stderr says which it was, unless the
 /// proven Mixins add no constant.
 pub(crate) fn extend_categories(env: &mut JNIEnv) {
+    // `State::category_extension` runs with the bridge state borrowed, and no Mixin has been
+    // applied yet. A launch without a Mixin on the enum has nothing to audit.
+    let targeted = env
+        .new_string(horizon_native_java::entity_builder::MOB_CATEGORY)
+        .and_then(|owner| {
+            env.call_static_method(
+                "decaf/rt/GameMixins",
+                "targeted",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&owner)],
+            )
+        })
+        .and_then(|v| v.z());
+    match targeted {
+        Ok(true) => crate::bridge::load_mixin_extension_registrars(env),
+        Ok(false) => {}
+        Err(_) => {
+            let _ = env.exception_clear();
+        }
+    }
     let edit = match crate::bridge::try_with(|s| s.category_extension(env)) {
         Ok(Ok(Some(edit))) => edit,
         Ok(Ok(None)) => return,
@@ -1884,6 +1904,7 @@ mod tests {
                 b"DCGM0021",
                 b"DCGM0022",
                 b"DCGM0028",
+                b"DCGM0029",
                 b"DCGMA013",
             ] {
                 previous[..8].copy_from_slice(old);

@@ -241,8 +241,33 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn a_lookup_before_the_freeze_is_real_and_its_tag_sets_stay_unknown() {
+        exercise_lookup(
+            "a_lookup_before_the_freeze_is_real_and_its_tag_sets_stay_unknown",
+            &[],
+        );
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn a_lookup_before_the_freeze_accepts_the_pinned_callback_access_overlay() {
+        exercise_lookup(
+            "a_lookup_before_the_freeze_accepts_the_pinned_callback_access_overlay",
+            &[40882, 43579],
+        );
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn a_lookup_before_the_freeze_rejects_another_access_edit() {
+        exercise_lookup(
+            "a_lookup_before_the_freeze_rejects_another_access_edit",
+            &[40882],
+        );
+    }
+
+    fn exercise_lookup(name: &str, edits: &[usize]) {
         let Some((vm, out)) = super::super::block_entities::tests::pinned_vm_for_test(
-            "bridge::registration_lookup::tests::a_lookup_before_the_freeze_is_real_and_its_tag_sets_stay_unknown",
+            &format!("bridge::registration_lookup::tests::{name}"),
             Some((
                 "testprobe/RegistrationLookupProbe.java",
                 include_str!("../../tests/fixtures/holder/RegistrationLookupProbe.java"),
@@ -251,6 +276,24 @@ mod tests {
             return;
         };
         let shims = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        if !edits.is_empty() {
+            // The private test directory heads the class path, just as the
+            // access overlay does in the launcher. Reproduce the two observed
+            // private-static -> public-static edits to the pinned release.
+            use std::io::Read;
+            let file = std::fs::File::open(shims.join("shims.jar")).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            let path = format!("{REGISTRIES}.class");
+            let mut bytes = Vec::new();
+            zip.by_name(&path).unwrap().read_to_end(&mut bytes).unwrap();
+            for &at in edits {
+                assert_eq!(bytes[at], 0x0a);
+                bytes[at] = 0x09;
+            }
+            let dst = out.join(path);
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            std::fs::write(dst, bytes).unwrap();
+        }
         let mut attachment = vm.attach().unwrap();
         // SAFETY: JNI references stay within this attachment.
         let mut env = unsafe { attachment.raw_env() };
@@ -259,6 +302,20 @@ mod tests {
             let facts = Facts::read(shims.join("facts.txt").to_str().unwrap())?;
             let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
             with(|s| s.open_entity_types_for_test());
+            let verified = env
+                .call_static_method(
+                    "decaf/rt/Carriers",
+                    "isRegistrationLookupSurface",
+                    "()Z",
+                    &[],
+                )
+                .unwrap()
+                .z()
+                .unwrap();
+            assert_eq!(verified, edits.len() != 1);
+            if !verified {
+                return Ok(());
+            }
             let count = || with(|s| s.backend.host().unknown_host_call_count());
             // How often the host has counted a member whose key contains `member`.
             let counted = |member: &str| -> usize {
@@ -277,7 +334,34 @@ mod tests {
                     .map(|_| ())
                     .map_err(|_| format!("{name}: {}", crate::java_error(env)))
             };
-            run(env, "prepare")?;
+            // This fixture runs on the VM class path. Normal mod classes get
+            // GETSTATIC rewritten by ModClassLoader, but the direct fields in
+            // the shims are null. Use the same generated getters here.
+            let registry_key = env
+                .call_static_method(
+                    "net/minecraft/core/registries/Registries",
+                    "$decaf$get$BLOCK",
+                    "()Lnet/minecraft/resources/ResourceKey;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let registry = env
+                .call_static_method(
+                    "net/minecraft/core/registries/BuiltInRegistries",
+                    "$decaf$get$BLOCK",
+                    "()Lnet/minecraft/core/DefaultedRegistry;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            env.call_static_method(
+                PROBE,
+                "prepare",
+                "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/core/Registry;)V",
+                &[JValue::Object(&registry_key), JValue::Object(&registry)],
+            )
+            .map_err(|_| format!("prepare: {}", crate::java_error(env)))?;
 
             let before = count();
             run(env, "acquired")?;

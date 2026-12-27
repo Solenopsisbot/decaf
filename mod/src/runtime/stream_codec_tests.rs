@@ -900,3 +900,54 @@ fn fluid_variant_stream_codec_is_exact_only_when_verified() {
         assert_eq!(StdHost::fluid_variant_stream_codec(&r), None, "{r:?}");
     }
 }
+
+/// Only the verified reads of `ItemContainerContents`' two codecs have a class. The ordinary
+/// `CODEC` read stays counted, and the ordinary `STREAM_CODEC` read keeps no class.
+#[test]
+fn container_contents_codecs_are_exact_only_when_verified() {
+    use crate::runtime::Host;
+
+    const OWNER: &str = "net/minecraft/world/item/component/ItemContainerContents";
+    const SC: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+    const CODEC: &str = "Lcom/mojang/serialization/Codec;";
+    let member = |owner: &str, name: &str, descriptor: &str| crate::runtime::MethodRef {
+        owner: owner.into(),
+        name: name.into(),
+        descriptor: descriptor.into(),
+    };
+    let saved = member(OWNER, "CODEC", CODEC);
+    let wire = member(OWNER, "STREAM_CODEC", SC);
+    let mut host = StdHost::new();
+    for (r, class) in [
+        (&saved, "com/mojang/serialization/Codec$2"),
+        (&wire, "net/minecraft/network/codec/StreamCodec$4"),
+    ] {
+        let verified = StdHost::container_contents_codec(r).unwrap();
+        assert_eq!(StdHost::container_contents_codec(r), Some(verified.clone()));
+        let Value::Host(handle) = &verified else {
+            panic!("{verified:?}");
+        };
+        assert!(handle.canonical());
+        assert_eq!(handle.class(), Some(class));
+        assert!(host.is_strongly_reachable_handle(handle));
+        let ordinary = host.get_static(r).unwrap();
+        assert_ne!(ordinary, verified, "{r:?}");
+        if let Value::Host(ordinary) = &ordinary {
+            assert_eq!(ordinary.class(), None, "{r:?}");
+        }
+    }
+    // `STREAM_CODEC` is a listed field, which the bridge counts when it has no class.
+    assert_eq!(host.unknown_host_call_count(), 1);
+    for r in [
+        member(OWNER, "CODEC", SC),
+        member(OWNER, "STREAM_CODEC", CODEC),
+        member(OWNER, "EMPTY", CODEC),
+        member(
+            "net/minecraft/world/item/component/ItemContainerContents$Slot",
+            "CODEC",
+            CODEC,
+        ),
+    ] {
+        assert_eq!(StdHost::container_contents_codec(&r), None, "{r:?}");
+    }
+}
