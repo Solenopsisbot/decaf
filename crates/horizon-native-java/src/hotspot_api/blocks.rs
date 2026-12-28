@@ -479,7 +479,11 @@ fn declared_source(
             let own = current.name == class.name;
             let fixed = match found.access & 0x18 {
                 0x18 => true,
-                0x08 => own && property_type(&field.descriptor) && stored_once(current, field),
+                0x08 => {
+                    property_type(&field.descriptor)
+                        && stored_once(current, field)
+                        && (own || classes[..depth].iter().all(|c| never_stored(c, field)))
+                }
                 _ => false,
             };
             if !fixed || (found.access & 1 == 0 && !own) {
@@ -529,8 +533,14 @@ fn declared_source(
 
 /// Whether `class` stores its non-final static `field` exactly once, in its
 /// own `<clinit>`: a property whose author left out `final` (Farmer's
-/// Delight's `OrganicCompostBlock.COMPOSTING`). Only asked for a field the
-/// class's own createBlockStateDefinition reads.
+/// Delight's `OrganicCompostBlock.COMPOSTING`). Only asked for a field that a
+/// createBlockStateDefinition of the receiver's chain reads from its own class
+/// or inherits from a superclass (Better Archeology's `FossilBaseHeadBlock
+/// .FACING`), and in a superclass the field must be public. The JVM initializes
+/// a superclass before any instance of the subclass exists, so an inherited
+/// field is read at the same moment and holds the same object as an own one.
+/// No class of the receiver's chain below that superclass may store it either
+/// ([`never_stored`]).
 ///
 /// Another class can still store a field it can see. This does not claim
 /// otherwise and assumes no value: the bridge reads the object the field
@@ -543,6 +553,19 @@ fn declared_source(
 /// A store anywhere else in the class, a second one, a method handle that
 /// stores it, or code this cannot read is refused.
 fn stored_once(class: &ClassFile, field: &MethodRef) -> bool {
+    static_stores(class, field) == Some((1, 0))
+}
+
+/// Whether no code of `class`, a subclass of the one that declares `field`,
+/// stores a static of that name and type.
+fn never_stored(class: &ClassFile, field: &MethodRef) -> bool {
+    static_stores(class, field) == Some((0, 0))
+}
+
+/// How often `class` stores the static `field`: as its own in its `<clinit>`,
+/// and in any other way. `None` for a method handle that stores it, or code
+/// this cannot read.
+fn static_stores(class: &ClassFile, field: &MethodRef) -> Option<(usize, usize)> {
     const PUT_STATIC: u8 = 4;
     let same = |r: &MethodRef| r.name == field.name && r.descriptor == field.descriptor;
     let by_handle = class.pool.iter().any(|entry| {
@@ -551,9 +574,9 @@ fn stored_once(class: &ClassFile, field: &MethodRef) -> bool {
                 && !class.field_ref_cached(*reference_index).is_ok_and(|r| !same(r)))
     });
     if !class.meta.reparsable || by_handle {
-        return false;
+        return None;
     }
-    let mut stores = 0;
+    let (mut own, mut other) = (0, 0);
     for method in &class.methods {
         let Some(code) = method.code.as_deref() else {
             continue;
@@ -561,26 +584,22 @@ fn stored_once(class: &ClassFile, field: &MethodRef) -> bool {
         let mut pc = 0;
         while pc < code.len() {
             if code[pc] == 0xb3 {
-                let Some(&[hi, lo]) = code.get(pc + 1..pc + 3) else {
-                    return false;
+                let &[hi, lo] = code.get(pc + 1..pc + 3)? else {
+                    return None;
                 };
-                let Ok(stored) = class.field_ref_cached(u16::from_be_bytes([hi, lo])) else {
-                    return false;
-                };
+                let stored = class.field_ref_cached(u16::from_be_bytes([hi, lo])).ok()?;
                 if same(stored) {
-                    if method.name != "<clinit>" || stored.owner != class.name {
-                        return false;
+                    if method.name == "<clinit>" && stored.owner == class.name {
+                        own += 1;
+                    } else {
+                        other += 1;
                     }
-                    stores += 1;
                 }
             }
-            let Some(len) = crate::reference_identity::instruction_length(code, pc) else {
-                return false;
-            };
-            pc += len;
+            pc += crate::reference_identity::instruction_length(code, pc)?;
         }
     }
-    stores == 1
+    Some((own, other))
 }
 
 /// A shared holder class: `getstatic Holder.P` where `Holder` is a mod class
@@ -2886,9 +2905,9 @@ mod tests {
 
     /// Farmer's Delight's OrganicCompostBlock declares its property `public
     /// static` without `final`, and the forms next to it, from javac's own
-    /// bytecode.
+    /// bytecode. A subclass may read it too (Better Archeology's fossil heads).
     #[test]
-    fn verified_block_own_property_may_lack_final_when_stored_once() {
+    fn verified_block_property_may_lack_final_when_stored_once() {
         const PACKAGE: &str = "net/minecraft/world/level/block/state/properties";
         let Some(classes) = crate::mixin_handlers::testing::javac(
             "stored-once",
@@ -2934,6 +2953,29 @@ mod tests {
                          protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(Q); super.createBlockStateDefinition(b); } }\n\
                        public static class Inherits extends Compost {\n\
                          protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Middle extends Compost {}\n\
+                       public static class Deep extends Middle {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Stores extends Compost {\n\
+                         static { P = IntegerProperty.create(\"p\", 0, 3); }\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class StoresAsBase extends Compost {\n\
+                         static void reset() { Compost.P = null; }\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Below extends Inherits {\n\
+                         static void reset() { P = null; } }\n\
+                       public static class Reads extends Middle {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(Compost.P); } }\n\
+                       public static class Narrow extends Block {\n\
+                         protected static IntegerProperty P = IntegerProperty.create(\"p\", 0, 7); }\n\
+                       public static class ReadsNarrow extends Narrow {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class ReadsUnset extends Unset {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class ReadsTwice extends Twice {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class ReadsReset extends Resets {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
                        public static class Foreign extends Block {\n\
                          protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(Holder.OPEN); } }\n\
                        public static class Unset extends Block {\n\
@@ -2974,18 +3016,29 @@ mod tests {
                 .map(|name| parse(&format!("demo/Cases${name}")))
                 .collect();
             let files: Vec<_> = files.iter().collect();
-            let method = files[0]
-                .methods
+            // The one the receiver runs, which may be a superclass's.
+            let (at, method) = files
                 .iter()
-                .find(|m| m.name == "createBlockStateDefinition" && m.descriptor == OVERRIDE)
+                .enumerate()
+                .find_map(|(at, file)| {
+                    let own = |m: &&_| {
+                        let m: &crate::Method = m;
+                        m.name == "createBlockStateDefinition" && m.descriptor == OVERRIDE
+                    };
+                    file.methods.iter().find(own).map(|m| (at, m))
+                })
                 .unwrap();
-            declaration_fields(&host, &pack(&host), &files, 0, method)
+            declaration_fields(&host, &pack(&host), &files, at, method)
         };
         for (chain, expected) in [
             (&["Compost"][..], &[(0, "P")][..]),
             (&["Hidden"][..], &[(0, "P")][..]),
             // The superclass's own definition reads the superclass's own field.
             (&["Extends", "Compost"][..], &[(0, "Q"), (1, "P")][..]),
+            // A subclass reads the public field it inherits.
+            (&["Inherits", "Compost"][..], &[(1, "P")][..]),
+            (&["Deep", "Middle", "Compost"][..], &[(2, "P")][..]),
+            (&["Reads", "Middle", "Compost"][..], &[(2, "P")][..]),
         ] {
             let found = discover(chain).unwrap_or_else(|| panic!("{chain:?}"));
             assert_eq!(found.len(), expected.len(), "{chain:?}");
@@ -3002,10 +3055,17 @@ mod tests {
                 );
             }
         }
-        // Read by another class, never stored, stored twice, stored outside
-        // `<clinit>` (a method, the constructor, a lambda), or an array.
+        // Read by an unrelated class, never stored, stored twice, stored outside
+        // `<clinit>` (a method, the constructor, a lambda), or an array. The same for a field a
+        // subclass inherits, and one it or a class below it stores, or that is not public.
         for chain in [
-            &["Inherits", "Compost"][..],
+            &["Stores", "Compost"][..],
+            &["StoresAsBase", "Compost"][..],
+            &["Below", "Inherits", "Compost"][..],
+            &["ReadsNarrow", "Narrow"][..],
+            &["ReadsUnset", "Unset"][..],
+            &["ReadsTwice", "Twice"][..],
+            &["ReadsReset", "Resets"][..],
             &["Foreign"][..],
             &["Unset"][..],
             &["Twice"][..],
