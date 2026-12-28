@@ -226,9 +226,8 @@ impl HostContext<'_, '_> {
         if !row.insert(TEMPLATE.into(), STONE_BRICK_WALL.to_owned()) {
             return false;
         }
-        // The template lends these whether or not this builder set the same.
         for setting in LENT {
-            row.mark_uncarried(uncarried::block_setting(setting));
+            super::lend(row, setting);
         }
         host.block_property_builders
             .insert(marker.to_owned(), settings);
@@ -462,8 +461,9 @@ mod tests {
                     ]),
                     "{source}"
                 );
-                // The color and the instrument it would lend are stated, the solid flag is not.
-                assert_eq!(counts(host), declared(&["forceSolidOn"]), "{source} {road}");
+                // The color and the instrument it would lend are stated; the solid flag is one the
+                // builder asked for.
+                assert_eq!(counts(host), declared(&[]), "{source} {road}");
             }
         }
     }

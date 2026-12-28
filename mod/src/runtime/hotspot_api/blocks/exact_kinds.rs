@@ -16,7 +16,7 @@
 //! It changes nothing: `calculateSolid` answers true anyway for a collision shape at least one
 //! block high (126..144), and every state of a fence has its post, which is one and a half
 //! (`FenceBlock.<init>` 9). An open gate has no collision shape at all, so there the template's
-//! flag is counted.
+//! flag is counted, unless the gate's own builder forced it too ([`lend`]).
 //!
 //! **Joining.** A fence joins by the tags `fences` and `wooden_fences`, bars and panes by the class
 //! and the tag `walls`. Tags are data of the mod's jar, delivered as every other tag of a block is:
@@ -437,9 +437,8 @@ impl HostContext<'_, '_> {
             row.clear_uncarried(uncarried::OPAQUE_SOUND_TYPE);
             row.gameplay.sound = wood_sound(constant);
         }
-        // The template lends these whether or not this builder set the same.
         for setting in lends {
-            row.mark_uncarried(uncarried::block_setting(setting));
+            super::lend(row, setting);
         }
         host.block_property_builders
             .insert(marker.to_owned(), settings);
@@ -722,6 +721,53 @@ mod tests {
                 };
                 assert_eq!(counts(host), once(left_out), "{class} {road}");
             }
+        }
+    }
+
+    /// An open gate is solid only by the flag: one that asked for it has the template's. A copy of
+    /// either block reads the builder, and a full block's template has no such flag.
+    #[test]
+    fn a_solid_flag_the_builder_forced_is_the_templates_own() {
+        const SOLID: &[(&str, &str, Vec<Value>)] = &[("forceSolidOn", "", vec![])];
+        for (class, constant, id, _) in KINDS
+            .into_iter()
+            .filter(|row| [FENCE, GATE].contains(&row.0))
+        {
+            let mut session = session(StdHost::new());
+            let mut ctx = session.enter();
+            let builder = builder(ctx.runtime.host, SOLID);
+            assert!(construct(
+                &mut ctx,
+                BlockHooks::default(),
+                (class, constant),
+                &builder
+            ));
+            let host = &mut *ctx.runtime.host;
+            assert!(matches!(
+                register(host, "register", &marker(class)),
+                Some(RegistryDeclaration::Block { template, .. }) if template == id
+            ));
+            assert_eq!(counts(host), BTreeMap::new(), "{class}");
+            let copy = host
+                .invoke(
+                    &member(
+                        crate::runtime::BLOCK_PROPERTIES_CLASS,
+                        "ofFullCopy",
+                        &format!(
+                            "(L{};){}",
+                            crate::runtime::block_map_color::BEHAVIOUR,
+                            crate::runtime::BLOCK_PROPERTIES_DESC
+                        ),
+                    ),
+                    &[object(&marker(class))],
+                )
+                .unwrap();
+            let row = &host.block_property_builders[expect_ref(&copy).unwrap()];
+            assert_ne!(
+                row.uncarried() & uncarried::block_setting("forceSolidOn"),
+                0,
+                "{class}"
+            );
         }
     }
 

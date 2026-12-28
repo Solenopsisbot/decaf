@@ -34,6 +34,18 @@ pub use created::{EnumPlan, factory};
 pub(crate) use hook_memo::HookMemo;
 pub use hooks::{BlockHooks, block_state_answer};
 
+/// Note `setting` of a template no declaration takes back: counted whether or not `row`'s builder
+/// set the same. One it did set is what the block has. `calculateSolid` reads `forceSolidOn` first
+/// (0..26), so that flag set on both sides makes each state of both solid.
+fn lend(row: &mut crate::builder_settings::BuilderSettings, setting: &str) {
+    let bit = uncarried::block_setting(setting);
+    if setting == "forceSolidOn" && row.uncarried() & bit != 0 {
+        row.clear_uncarried(bit);
+    } else {
+        row.mark_uncarried(bit);
+    }
+}
+
 pub const DEFINITION: &str = "net/minecraft/world/level/block/state/StateDefinition";
 pub const STATE: &str = "net/minecraft/world/level/block/state/BlockState";
 const HOLDER: &str = "net/minecraft/world/level/block/state/StateHolder";
