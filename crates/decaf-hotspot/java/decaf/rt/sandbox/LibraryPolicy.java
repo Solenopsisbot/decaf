@@ -118,7 +118,17 @@ final class LibraryPolicy {
 
     /** Whether {@code owner} (internal name) is a parent library class. */
     static boolean library(String owner) {
-        return family(owner) != null && !modCopy.test(owner);
+        return family(owner) != null && !modCopy.test(owner) && !modCopy.test(lambdaHost(owner));
+    }
+
+    /**
+     * The class whose lambda expression {@code owner} is, or {@code owner}. The JDK names such a
+     * hidden class {@code <host>$$Lambda/0x...} and defines it with the host's loader, so a mod's
+     * copy of a library has mod lambdas, which no loader finds by name.
+     */
+    private static String lambdaHost(String owner) {
+        int hidden = owner.lastIndexOf("$$Lambda/");
+        return hidden < 0 ? owner : owner.substring(0, hidden);
     }
 
     /** The action for a member of a library owner; callers check {@link #library} first. */

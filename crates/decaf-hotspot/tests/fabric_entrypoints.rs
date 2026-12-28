@@ -1803,6 +1803,69 @@ public final class ModCharsetProvider extends CharsetProvider {
     );
 }
 
+/// docs/hotspot/sandbox.md, "Game libraries": a mod's copy of a library is mod code, and so are
+/// its lambdas. Night-config 3.8 saves with `retryIfAccessDenied(() -> Files.move(...))`, which
+/// calls the lambda through an interface of its own with a method named as `Thread.run` is, so the
+/// boundary asks whose the receiver's method is. The hidden class `...$$Lambda/0x...` is in no jar,
+/// and used to pass for the parent's library: the call was counted and the lambda left out.
+/// What a receiver inherits from the JDK, and what a lambda does itself, keep their policies.
+#[test]
+fn a_bundled_librarys_lambda_is_the_mods() {
+    let work = work("library-lambda-fixture");
+    let rt = runtime(&work);
+    let retry = write(
+        &work
+            .0
+            .join("com/electronwill/nightconfig/core/io/Retry.java"),
+        r#"package com.electronwill.nightconfig.core.io;
+public class Retry {
+    public interface Task { void run() throws java.io.IOException; }
+    public interface Start { void start(); }
+    static final class Worker extends Thread implements Start {}
+    static void go(Task task) {
+        try { task.run(); } catch (java.io.IOException e) { throw new RuntimeException(e); }
+    }
+    public static void save() {
+        StringBuilder ran = new StringBuilder();
+        go(() -> ran.append("ran"));
+        if (!ran.toString().equals("ran")) throw new AssertionError("the lambda was left out");
+    }
+    public static void inherited() { Start start = new Worker(); start.start(); }
+    public static void gated() { go(() -> Runtime.getRuntime().totalMemory()); }
+}"#,
+    );
+    javac(&["--release", "25"], &[retry], &rt.fixture);
+    let run = |method: &str| {
+        let path = work.0.join(format!("{method}.jar"));
+        let entry = format!("com.electronwill.nightconfig.core.io.Retry::{method}");
+        let classes = ["Retry", "Retry$Task", "Retry$Start", "Retry$Worker"].map(|name| {
+            let name = format!("com/electronwill/nightconfig/core/io/{name}.class");
+            let bytes = class(&rt.fixture, &name);
+            (name, bytes)
+        });
+        let classes = classes
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()));
+        let mod_json =
+            json!({"schemaVersion":1,"id":"retry","version":"1","entrypoints":{"main":[entry]}});
+        fs::write(&path, jar(mod_json, classes.collect())).unwrap();
+        launch(&rt, &[&path], "main", true)
+    };
+
+    let census = run("save");
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    let census = run("inherited");
+    assert_ne!(census["verdict"], "ran-clean", "{census}");
+    let census = run("gated");
+    assert_eq!(
+        census["counted_calls"],
+        json!({"java/lang/Runtime#totalMemory()J": 1}),
+        "{census}"
+    );
+}
+
 /// Realpack-r14 (docs/hotspot/parity.md, "Charset transcoding"): nightconfig 3.6's
 /// `WriteAsyncFileConfig.save` (Iceberg, GlitchCore, c2me...) encodes its text with
 /// `charset.encode(CharBuffer.wrap(chars))`, which zfastnoise's Mixin plugin reaches through
