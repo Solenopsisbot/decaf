@@ -631,7 +631,7 @@ public final class Entrypoints {
                     "net/fabricmc/loader/api/FabricLoader#getLaunchArguments(Z)[Ljava/lang/String;");
         }
         // The loader is a carrier or, on the exact surface, a bare shim. A mod's own loader is neither.
-        if ((loader instanceof decaf.rt.HostCarrier || hostShim(loader.getClass()))
+        if ((loader instanceof decaf.rt.HostCarrier || loader.getClass().getName().equals(LOADER_IMPL))
                 && decaf.rt.Bridge.queryFabricLaunchArguments(loader)) {
             return new String[0];
         }
@@ -640,6 +640,7 @@ public final class Entrypoints {
     }
 
     private static final String FABRIC_LOADER = "net.fabricmc.loader.api.FabricLoader";
+    private static final String LOADER_IMPL = "net.fabricmc.loader.impl.FabricLoaderImpl";
 
     /** This launch's {@code FabricLoader.getInstance()} (a pinned host object), once asked. */
     private static volatile Object realLoader;

@@ -2491,9 +2491,11 @@ public final class LoaderProbe implements ModInitializer {
         } catch (NullPointerException expected) {}
     }
 
-    public static void placeholderArguments() {
-        FabricLoader placeholder = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
-        placeholder.getLaunchArguments(false);
+    public static void implementationArguments() {
+        var impl = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
+        FabricLoader api = impl;
+        check(impl.getLaunchArguments(false).length == 0 && api.getLaunchArguments(true).length == 0
+                && impl.getLaunchArguments(true) != impl.getLaunchArguments(true), "implementation arguments");
     }
 
     public static void checkMappedLaunchArgsCounted() {
@@ -2696,14 +2698,10 @@ public final class LoaderProbe implements ModInitializer {
     let no_jar = launch(&inputs, "fabric", &[]);
     assert!(no_jar.get("fabric_argument_source").is_none(), "{no_jar}");
 
-    let placeholder = server(&inputs, "placeholderArguments");
-    assert_eq!(placeholder["verdict"], "refused", "{placeholder}");
-    assert!(
-        placeholder["failed"]
-            .to_string()
-            .contains("api/FabricLoader#getLaunchArguments(Z)[Ljava/lang/String;: unknown value"),
-        "{placeholder}"
-    );
+    // The loader is an object of its final class, so both spellings reach the same answer.
+    let implementation = server(&inputs, "implementationArguments");
+    assert_eq!(implementation["verdict"], "ran-clean", "{implementation}");
+    assert!(counted(&implementation).is_empty(), "{implementation}");
 }
 
 fn with_changed_facts(work: &Work, inputs: &Inputs) -> Inputs {
