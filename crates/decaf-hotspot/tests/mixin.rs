@@ -1692,6 +1692,160 @@ public class Main {
     }
 }
 
+/// XaeroPlus makes two temporary files and moves one onto the other to see whether the disk can.
+/// The names are random, so making them counts. The move does not depend on the names. Once
+/// anything may have touched the files, or where the directory is another one, the old rule holds:
+/// a counted `File` cannot be used.
+#[test]
+fn two_new_temporary_files_move_onto_each_other() {
+    let work = work("temp-files");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.io.File;
+import java.nio.file.*;
+import static java.nio.file.StandardCopyOption.*;
+public class Main {
+    static File make() throws Exception {
+        File made = File.createTempFile("move-test", "end");
+        made.deleteOnExit();
+        return made;
+    }
+    static void move(File from, File to, CopyOption... options) throws Exception {
+        Path source = from.toPath(), target = to.toPath();
+        if (Files.move(source, target, options) != target) throw new AssertionError("target");
+    }
+    public static void run() throws Exception {
+        Path known = Path.of("config/probe.txt");
+        Files.writeString(known, "known");
+        File one = make(), two = make();
+        if (!one.getPath().matches("/tmp/move-test[0-9]+end") || one.equals(two))
+            throw new AssertionError("name " + one);
+        if (!File.createTempFile("abc", null).getName().matches("abc[0-9]+\\.tmp"))
+            throw new AssertionError("default suffix");
+        move(one, two, ATOMIC_MOVE, REPLACE_EXISTING);
+        move(two, make(), REPLACE_EXISTING, ATOMIC_MOVE);
+        throw new AssertionError("OBSERVED " + Files.readString(known));
+    }
+    // The source is gone after the first move.
+    public static void twice() throws Exception {
+        File one = make(), two = make();
+        move(one, two, ATOMIC_MOVE);
+        move(one, two, ATOMIC_MOVE);
+    }
+    // This one copies when the disk cannot rename.
+    public static void plain() throws Exception { move(make(), make(), REPLACE_EXISTING); }
+    public static void itself() throws Exception { File one = make(); move(one, one, ATOMIC_MOVE); }
+    public static void deleted() throws Exception {
+        File one = make(), two = make();
+        one.delete();
+        move(one, two, ATOMIC_MOVE);
+    }
+    public static void counted() throws Exception {
+        File one = make(), two = make();
+        Runtime.getRuntime().freeMemory();
+        move(one, two, ATOMIC_MOVE);
+    }
+    public static void other() throws Exception {
+        move(make(), new File("/tmp/move-test1end"), ATOMIC_MOVE);
+    }
+    public static void shortPrefix() throws Exception { File.createTempFile("ab", "end"); }
+    public static void nested() throws Exception { File.createTempFile("a/b/move", "end"); }
+    public static void directory() throws Exception {
+        File.createTempFile("move-test", "end", new File("config"));
+    }
+    public static void property() throws Exception {
+        try { System.setProperty("java.io.tmpdir", "config"); } catch (Error refused) {}
+        make();
+    }
+    public static void worker() throws Exception {
+        Thread t = new Thread(() -> { try { make(); } catch (Exception e) { throw new Error(e); } });
+        t.start(); t.join();
+    }
+    public static void exit() { new File("config/probe.txt").deleteOnExit(); }
+}"#,
+    )]);
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let launch = |method: &str, opts: &str, args: &[&str]| {
+        let jar = rt.jar(
+            "temp.jar",
+            json!({"schemaVersion":1,"id":"temp","version":"1",
+            "entrypoints":{"main":[format!("demo.Main::{method}")]}}),
+            &["demo/Main"],
+            vec![],
+        );
+        rt.run_output(&rt.work, &[&jar], "fabric", &parent, opts, args)
+            .0
+    };
+    const CREATE: &str =
+        "java/io/File#createTempFile(Ljava/lang/String;Ljava/lang/String;)Ljava/io/File;";
+    const MOVE: &str = "java/nio/file/Files#move(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;";
+    let calls = |report: &Value| -> Vec<String> {
+        report["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[0].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let unknown =
+        |report: &Value| report["fabric_boot"]["after_entrypoints"]["root_unknown"].clone();
+
+    let before: std::collections::BTreeSet<_> = temporary("move-test");
+    let good = launch("run", "", &[]);
+    assert_eq!(observed(&good), "known", "{good}");
+    assert_eq!(good["unknown_host_calls"], json!([[CREATE, 4]]), "{good}");
+    assert_eq!(unknown(&good), false, "{good}");
+    // Nothing is made on this machine.
+    assert_eq!(temporary("move-test"), before);
+
+    for method in ["twice", "plain", "itself", "deleted", "counted", "other"] {
+        let report = launch(method, "", &[]);
+        assert!(
+            calls(&report).iter().any(|c| c == MOVE),
+            "{method}: {report}"
+        );
+        assert_eq!(unknown(&report), true, "{method}: {report}");
+    }
+    for (method, opts, args) in [
+        ("shortPrefix", "", &[][..]),
+        ("nested", "", &[]),
+        ("directory", "", &[]),
+        ("property", "", &[]),
+        ("worker", "", &[]),
+        (
+            "run",
+            "-Djava.io.tmpdir=/tmp/../tmp",
+            &["--fabric-undeclared"],
+        ),
+    ] {
+        let report = launch(method, opts, args);
+        assert_eq!(unknown(&report), true, "{method}: {report}");
+        assert!(
+            report
+                .to_string()
+                .contains("unknown value from counted host call java/io/File#createTempFile"),
+            "{method}: {report}"
+        );
+    }
+    let exit = launch("exit", "", &[]);
+    assert_eq!(calls(&exit), ["java/io/File#deleteOnExit()V"], "{exit}");
+}
+
+/// The names in `/tmp` that start with `prefix`.
+fn temporary(prefix: &str) -> std::collections::BTreeSet<std::ffi::OsString> {
+    fs::read_dir("/tmp")
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().starts_with(prefix))
+        .collect()
+}
+
 /// A client's config plugin asks Netty for the OS, the VM and a queue while Mixin selects, as
 /// C2ME's does. With the pinned client the real members answer, uncounted, whatever `TMPDIR`
 /// says: the reference is real Fabric in a JVM with this one's options and environment. Another

@@ -684,6 +684,27 @@ and counts the rest:
   the modelled roots or unknown (rules 1 to 3 first). A counted filtered listing is noted at
   the Other tier, so it sets the epoch; an unfiltered one is JDK data (entry B).
 
+### Temporary files
+
+XaeroPlus's `Globals` makes two files with `File.createTempFile(prefix, suffix)`, asks for their
+deletion at exit and moves one onto the other with `ATOMIC_MOVE`, to learn whether the disk can
+rename. `TempFiles` answers this in the launch's temporary directory.
+
+- **`File.createTempFile(String, String)`** stays counted, without marking the files unknown. JDK 25
+  names the file `prefix`, an unsigned random `long`, `suffix`, so its name is random on Fabric too.
+  The answer is a `File` with a name drawn the same way, and nothing is made on the host. This needs
+  the dispatch thread, a prefix of 3 to 32 and a suffix of up to 32 letters, digits, `-`, `_` and `.`
+  (or a `null` suffix, `.tmp`), and `java.io.tmpdir` at a writable, real `/tmp` that no mod may have
+  changed. `/tmp` is outside the game folder, so the new file changes nothing the file model holds.
+- **`deleteOnExit()`** on such a file does nothing before the JVM exits, and is not counted.
+- **`Files.move` with `ATOMIC_MOVE`**, alone or with `REPLACE_EXISTING`, from one such file onto
+  another is one `rename` in one directory, which succeeds whatever the names are. It returns the
+  target and is not counted. The source is gone afterwards.
+
+The files are forgotten as soon as the session counts or refuses any call on any thread, because
+that call may have removed them. Anything else that names such a path is counted, as every path
+outside the game folder is. So is `createTempFile` with a directory, and `Files.createTempFile`.
+
 ### Config plugins and the file model
 
 A Mixin config plugin's file I/O takes the same path as entrypoint code once the JVM runs it: the

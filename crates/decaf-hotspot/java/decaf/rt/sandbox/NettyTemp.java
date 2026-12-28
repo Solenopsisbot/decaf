@@ -69,6 +69,16 @@ final class NettyTemp {
         }
     }
 
+    /**
+     * Whether the launch's temporary directory is {@code /tmp}, a directory this process may write,
+     * outside every folder the file model holds. The JDK keeps the property's first value, so a mod
+     * that wrote it, or may have, ends the answer.
+     */
+    static boolean temporaryDirectory(ClassLoader loader) {
+        return loader != null && loader == decaf.rt.Driver.loader && initializerInputsMatch()
+                && Files.isWritable(Path.of("/tmp")) && SystemProperties.nettyInputsUnchanged(loader);
+    }
+
     /** The parent's {@code PlatformDependent}, once its jar's hash matched (one launch per JVM). */
     private static volatile Class<?> pinned;
 

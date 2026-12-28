@@ -408,6 +408,8 @@ public final class Boundary {
     public static native int refusalCount();
     /** Realpack-r16: counted calls in this execution context; -1 when there is no session. */
     static native long countedCalls();
+    /** Counted calls and raised refusals so far, on every thread; -1 when there is no session. */
+    static native long sessionSkips();
     /**
      * Realpack-r16 review B2: whole-file model calls and file-stream calls so far, on any thread
      * ({@code FILE_CALLS} in {@code sandbox.rs}).
@@ -1565,6 +1567,9 @@ public final class Boundary {
                     if (isStatic && args.length == 0 && owner.equals(NettyTemp.PLATFORM)
                             && NettyTemp.clientPlatform(lookup.lookupClass().getClassLoader(), name, desc)) {
                         yield NettyTemp.answerClient(name, desc);
+                    }
+                    if (TempFiles.answers(lookup.lookupClass().getClassLoader(), owner, name, desc, args)) {
+                        yield TempFiles.answer(name, desc, args);
                     }
                     // A store into a stand-in stream makes only that file unknown.
                     if (FileStreams.storeIntoStandIn(owner, name, desc, args)) yield FileStreams.store(args);
