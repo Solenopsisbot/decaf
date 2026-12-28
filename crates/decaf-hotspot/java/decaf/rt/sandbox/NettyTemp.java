@@ -17,8 +17,8 @@ import java.util.HexFormat;
  * property goes through to the real table, where Netty reads it as on Fabric. Running the
  * initializer is bounded: it reads its own jar and {@code /etc/os-release}, starts no thread and
  * writes no file or property (its {@code mkdirs} on the existing {@code /tmp} changes nothing).
- * Every other member, site, thread and launch keeps the ordinary count, except an undeclared
- * client's platform flags during Mixin selection ({@link #clientPlatform}).
+ * Every other member, site, thread and launch keeps the ordinary count, except the same three
+ * members in an undeclared client's config plugin ({@link #clientExact}, {@link #clientPlatform}).
  */
 final class NettyTemp {
     private NettyTemp() {}
@@ -84,26 +84,46 @@ final class NettyTemp {
         // another thread's run: its count keeps the ordinary effect.
         if (Thread.currentThread() != dispatch || InlineExecutor.inTask() || loader != decaf.rt.Driver.loader
                 || loader == null || !LibraryPolicy.library(PLATFORM)) return false;
-        if (!(switch (name) {
+        return member(name, desc) && pin(loader) && inputsMatch()
+                && SystemProperties.nettyInputsUnchanged(loader);
+    }
+
+    private static boolean member(String name, String desc) {
+        return switch (name) {
             case "isWindows", "isJ9Jvm" -> desc.equals("()Z");
             case "newMpscQueue" -> desc.equals("()Ljava/util/Queue;");
             default -> false;
-        })) return false;
-        return pin(loader) && inputsMatch() && SystemProperties.nettyInputsUnchanged(loader);
+        };
     }
 
     /**
-     * Whether a client's config plugin asks {@code isWindows()} or, on a standalone run,
-     * {@code isJ9Jvm()} while Mixin selects, and the real member can answer it without touching a
-     * file the model holds. The flags are functions of {@code os.name} and {@code java.vm.name}
-     * alone, which {@link SystemProperties} answers exactly on every launch, so {@code TMPDIR}
-     * cannot change them. It and the undeclared JVM options can change other members, which stay
-     * counted with their root mark.
+     * The three members in a config plugin of the standalone launcher's client. Its reference is
+     * real Fabric in a JVM with this one's build, options and environment, so the real member
+     * answers for it, on the {@link #clientPlatform} conditions. {@code TMPDIR} may be set: with
+     * {@code java.io.tmpdir} a directory the initializer never asks for it. The queue is JCTools'
+     * atomic-array one unless the JVM's own options allow {@code Unsafe}, and it follows them here
+     * as it does there. {@code JDK_JAVA_OPTIONS} would reach the {@code java} command alone. An
+     * embedded client has another process's options, and stays counted.
+     */
+    static boolean clientExact(ClassLoader loader, String name, String desc) {
+        return standaloneClient && member(name, desc) && System.getenv("JDK_JAVA_OPTIONS") == null
+                && clientInputs(loader);
+    }
+
+    /**
+     * Whether an embedded client's config plugin asks {@code isWindows()} while Mixin selects, and
+     * the real member can answer it without touching a file the model holds. The flag is a function
+     * of {@code os.name} alone, which {@link SystemProperties} answers exactly on every launch, so
+     * {@code TMPDIR} cannot change it. It and the embedder's JVM options can change other members,
+     * which stay counted with their root mark.
      */
     static boolean clientPlatform(ClassLoader loader, String name, String desc) {
-        return (name.equals("isWindows") || standaloneClient && name.equals("isJ9Jvm"))
-                && desc.equals("()Z") && PluginCalls.inWindow()
-                && ModThreads.onDispatch() && loader != null && loader == decaf.rt.Driver.loader
+        return name.equals("isWindows") && desc.equals("()Z") && clientInputs(loader);
+    }
+
+    private static boolean clientInputs(ClassLoader loader) {
+        return PluginCalls.inWindow() && ModThreads.onDispatch() && loader != null
+                && loader == decaf.rt.Driver.loader
                 && decaf.rt.fabric.IMBlockerVersion.pinnedClient(loader) && LibraryPolicy.library(PLATFORM)
                 && pin(loader) && initializerInputsMatch() && SystemProperties.nettyInputsUnchanged(loader);
     }
