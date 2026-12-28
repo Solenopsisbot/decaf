@@ -238,6 +238,19 @@ returns, such as the probe's `== null` check. This is a
 deliberate HotSpot-better difference. `Locale.setDefault` and `TimeZone.setDefault` count. Nothing
 in production pins either value; the parity harness pins them only to compare the two runtimes.
 
+## Counted numbers that are only compared
+
+A counted call that answers a number answers `0`, and nothing marks it. So two rules stop answering
+once one was counted: the coordinates of a mod's `Vec3` (`bridge/vec3_values.rs`) and an `int` in its
+own tag (`bridge/own_tag_ints.rs`). A mod thread can count one at any time, and then whether another
+mod is answered depends on which came first.
+
+`Math.random()` is left out of those rules where `decaf.rt.ComparedNumbers` proves from the bytecode
+that the number leaves the method only as a branch: it may be multiplied by locals, it goes to one
+local, and every load of that local is an operand of `dcmpl` or `dcmpg`. The call is still counted.
+Cicada's `Weighted.chooseWeighted` is such a method, on its own thread. Every other use keeps the
+old rule.
+
 ## Counted placeholders after #705 (main merge, 2026-12-04)
 
 On `main` the interpreter answers a counted reference call with an unknown value and refuses any use of it. The sandbox

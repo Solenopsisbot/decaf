@@ -143,6 +143,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: count_audited as *mut c_void,
             },
             NativeMethod {
+                name: "countCompared".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
+                fn_ptr: count_compared as *mut c_void,
+            },
+            NativeMethod {
                 name: "countFileInert".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
                 fn_ptr: count_file_inert as *mut c_void,
@@ -890,6 +895,22 @@ extern "system" fn count_file_inert<'l>(
     desc: JString<'l>,
 ) -> i32 {
     counted(env, owner, name, desc, FileEffect::Inert, |_, _, _| Ok(()))
+}
+
+/// `Boundary.countCompared`: [`count`] for a call without operands whose made-up number the
+/// caller's bytecode only compares (`decaf.rt.ComparedNumbers`).
+extern "system" fn count_compared<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+) -> i32 {
+    let effect = FileEffect::Classify(OperandTier::Pure);
+    counted(env, owner, name, desc, effect, |s, _, _| {
+        s.host().note_compared_number();
+        Ok(())
+    })
 }
 
 /// Explicit file effects share the same count, attribution and placeholder path.
@@ -4906,6 +4927,9 @@ mod tests {
             ("getBoolean", "false"),
             ("ambientProperties", "/horizon/game|Linux|1"),
             ("mathRandom", "0.0"),
+            ("randomCompared", "0"),
+            ("randomKept", "0.0"),
+            ("randomDerived", "less"),
             ("localDate", "true"),
             ("commonPool", "true"),
             ("stackTraces", "0"),
@@ -4951,7 +4975,14 @@ mod tests {
             let before = interpreter.unknown_host_calls();
             let (counted, refused) =
                 bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+            let compared = bridge::with(|s| s.host().compared_numbers());
             let actual = hotspot(&mut env, &class, method);
+            // `ComparedNumbers`: only where every use of the number is a comparison.
+            assert_eq!(
+                bridge::with(|s| s.host().compared_numbers()) - compared,
+                usize::from(method == "randomCompared"),
+                "{method}"
+            );
             let reference =
                 jar.invoke_method_with_args(CLASS, method, DESC, None, &[], &mut interpreter);
             let mut interpreter_counts = delta(&before, interpreter.unknown_host_calls());

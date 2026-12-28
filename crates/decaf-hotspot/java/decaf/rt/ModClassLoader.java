@@ -909,6 +909,7 @@ public class ModClassLoader extends URLClassLoader {
                                 || e instanceof InvokeInstruction i && fullFields != null
                                         && fullFields.routedOwner(i) != null);
                         var replacements = libraries.isEmpty() ? null : libraries.get(methodKey(mm));
+                        var compared = ComparedNumbers.sites(mm);
                         int[] offset = {0};
                         clb.transformMethod(mm, (mb, me) -> {
                             if (me instanceof CodeModel code) {
@@ -926,6 +927,11 @@ public class ModClassLoader extends URLClassLoader {
                                                     return;
                                                 }
                                             }
+                                        }
+                                        if (coe instanceof InvokeInstruction && compared.contains(siteOffset)) {
+                                            cob.invokestatic(ClassDesc.of("decaf.rt.sandbox.Boundary"), "comparedRandom",
+                                                    MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_double));
+                                            return;
                                         }
                                         if (callerScan && siteOffset == 3 && coe instanceof InvokeInstruction) {
                                             InitializerCaller.guard(cob);
@@ -1640,7 +1646,7 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     /** Next bytecode offset after {@code ins} at {@code pos}, matching Decaf's interpreter. */
-    private static int advanceOffset(int pos, Instruction ins) {
+    static int advanceOffset(int pos, Instruction ins) {
         if (ins instanceof TableSwitchInstruction ts) {
             int pad = (4 - ((pos + 1) % 4)) % 4;
             return pos + 1 + pad + 12 + 4 * (ts.highValue() - ts.lowValue() + 1);

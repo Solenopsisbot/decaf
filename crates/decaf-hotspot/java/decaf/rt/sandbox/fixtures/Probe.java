@@ -716,6 +716,32 @@ public final class Probe {
     }
 
     public static String mathRandom() { return "" + Math.random(); }
+    /** The number only picks one of the method's own values. */
+    public static String randomCompared() {
+        double total = 2.0;
+        double pick = Math.random() * total;
+        double seen = 0.0;
+        for (int i = 0; i < 3; i++) {
+            seen += 1.0;
+            if (seen >= pick) return "" + i;
+        }
+        return "none";
+    }
+
+    /** One use of the number is not a comparison. */
+    public static String randomKept() {
+        double total = 2.0;
+        double pick = Math.random() * total;
+        return total >= pick ? "" + pick : "none";
+    }
+
+    /** The comparison is of a number made from it. */
+    public static String randomDerived() {
+        double total = 2.0;
+        double pick = Math.random();
+        double half = total * pick;
+        return total >= half ? "less" : "more";
+    }
     public static String localDate() { return "" + (java.time.LocalDate.now() == null); }
     public static String commonPool() { return "" + (java.util.concurrent.ForkJoinPool.commonPool() == null); }
 
