@@ -32,9 +32,9 @@ mkdir dependencies
 echo 'package fixture; public class OptionalDependency { public static void call() {} }' >OptionalDependency.java
 javac --release 25 -d dependencies OptionalDependency.java
 jar cf dependency.jar -C dependencies .
-# An H6 refusal the mod catches. `new URL(String)` is refused; H6's ledger still records it,
+# An H6 refusal the mod catches. `new URL(String)` of an ftp URL is refused with a network and without; H6's ledger still records it,
 # and the lifecycle must fail the stage it happened in. One jar per callback kind.
-caught='try { new java.net.URL("https://example.invalid/"); } catch (Throwable expected) { }'
+caught='try { new java.net.URL("ftp://example.invalid/"); } catch (Throwable expected) { }'
 helper='    static void caughtRefusal() { '"$caught"'; }'
 # Jars whose whole class is written here: a class on no class path, a primitive constructor
 # parameter, and the caught refusal in the constructor.

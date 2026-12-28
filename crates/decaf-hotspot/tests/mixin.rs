@@ -3905,10 +3905,11 @@ public class B8RefusePlugin implements IMixinConfigPlugin {
     public boolean shouldApplyMixin(String target, String mixin) { return true; }
     public void acceptTargets(Set<String> mine, Set<String> others) {}
     public List<String> getMixins() { return null; }
-    // Runs while Mixin weaves B8Target, on the task's worker. The refusal is swallowed here.
+    // Runs while Mixin weaves B8Target, on the task's worker. The refusal, which an ftp URL gets
+    // without a network too, is swallowed here.
     public void preApply(String t, ClassNode n, String m, IMixinInfo i) {
         try {
-            new java.net.URL("http://example.invalid/");
+            new java.net.URL("ftp://example.invalid/");
         } catch (Throwable ignored) {
         }
     }
