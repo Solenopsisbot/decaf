@@ -51,7 +51,8 @@ public final class Probe {
     private static String echo(String text) { return text; }
 
     public static String url() throws Exception {
-        return URI.create("http://127.0.0.1:9/").toURL().openConnection() == null ? "null" : "connected";
+        // Not http, whose connection is the JDK's own in a process without a network (Offline).
+        return URI.create("ftp://127.0.0.1:9/").toURL().openConnection() == null ? "null" : "connected";
     }
 
     public static String http() throws Exception {
