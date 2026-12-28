@@ -937,6 +937,19 @@ default and a vanilla template of the very class. The bridge captures such a
 block before it dispatches the constructor. A selected Mixin on the class, a
 collision, speed, jump or random tick setting, or a subclass keeps the count.
 
+A block built directly as a `CarpetBlock`, `IronBarsBlock`,
+`StainedGlassPaneBlock`, `FenceBlock` or `FenceGateBlock` is handled the same way
+(`hotspot_api/blocks/exact_kinds.rs`). Its template is the vanilla block of that
+class with the same dye or `WoodType`, which the bridge proves by the constant's
+identity: a mod's own wood type keeps the count. A gate takes its wood's sound,
+and so does its builder. Two Mixins on these classes are admitted. Handlers on
+`FenceBlock.connectsTo`, and any on `Block.isExceptionForConnection` or
+`FenceGateBlock.connectsToDirection`, leave one count per declared fence, bars or
+pane, because Sunrise joins by the engine's own rules. Farmer's Delight
+Refabricated's gate sound Mixin, pinned by its digest, changes only its own
+subclass. `forceSolidOn` is not counted on a fence, whose post is always taller
+than a block, and is counted on a gate.
+
 An exact `SlabBlock` needs a known definition and default state, complete
 settings, and unchanged slab behavior. Its `minecraft:stone_slab` template
 provides shape, placement, merging and waterlogging. View blocking still

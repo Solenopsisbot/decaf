@@ -90,8 +90,8 @@ impl StdHost {
             })
     }
 
-    /// Spell out, on the declaration of a door, slab, stair, wall, pillar or block with a block
-    /// entity (`entity_blocks.rs`), each setting its builder never wrote: a template lends its own
+    /// Spell out, on the declaration of a door, slab, stair, wall, pillar, one of
+    /// `exact_kinds.rs`'s or a block with a block entity (`entity_blocks.rs`), each setting its builder never wrote: a template lends its own
     /// for one left out.
     pub(crate) fn declare_door_defaults(
         &self,
@@ -103,7 +103,7 @@ impl StdHost {
             !matches!(
                 owner.vanilla_base.as_str(),
                 CLASS | pillars::CLASS | slabs::CLASS | stairs::CLASS | walls::CLASS | ENTITY_BASE
-            )
+            ) && !exact_kinds::handles(&owner.vanilla_base)
         }) {
             return;
         }

@@ -3047,6 +3047,18 @@ mod tests {
                 1,
             ),
             (super::super::bases::SLAB, BLOCK_INIT.descriptor, 2),
+            (super::super::bases::CARPET, BLOCK_INIT.descriptor, 1),
+            (super::super::bases::IRON_BARS, BLOCK_INIT.descriptor, 2),
+            (
+                super::super::bases::STAINED_PANE,
+                super::super::bases::DYED_CTOR,
+                3,
+            ),
+            (
+                super::super::bases::FENCE_GATE,
+                super::super::bases::FENCE_GATE_CTOR,
+                2,
+            ),
             (super::super::bases::WALL, BLOCK_INIT.descriptor, 2),
             (
                 super::super::bases::STAIR,

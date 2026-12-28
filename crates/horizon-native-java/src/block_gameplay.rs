@@ -355,11 +355,11 @@ impl StdHost {
             return None;
         }
         let method = file.method(&target.name, BODY)?;
-        let level = match method.code.as_deref()? {
+        let level = match *method.code.as_deref()? {
             // iconst_0 to iconst_5, then ireturn.
-            &[constant @ 0x03..=0x08, 0xac] => constant - 0x03,
+            [constant @ 0x03..=0x08, 0xac] => constant - 0x03,
             // bipush, then ireturn.
-            &[0x10, level, 0xac] => level,
+            [0x10, level, 0xac] => level,
             _ => return None,
         };
         (method.is_static() && level <= 15).then_some(level)
@@ -400,6 +400,33 @@ impl StdHost {
                 std::sync::Arc::make_mut(row)
                     .gameplay
                     .take(setting, &Recorded::UNKNOWN);
+            }
+        }
+    }
+
+    /// Forget the sound of the builders among `args` when the counted constructor of the vanilla
+    /// block class `owner`, or one it calls, writes its type's sound to the builder it was handed
+    /// (26.3 javap: every `invokevirtual BlockBehaviour$Properties.sound` in a constructor). A
+    /// later block of the same builder has that sound.
+    pub(crate) fn forget_constructor_sound(&mut self, owner: &str, args: &[Value]) {
+        const WRITERS: [&str; 9] = [
+            "BasePressurePlateBlock",
+            "ButtonBlock",
+            "CeilingHangingSignBlock",
+            "DoorBlock",
+            "FenceGateBlock",
+            "StandingSignBlock",
+            "TrapDoorBlock",
+            "WallHangingSignBlock",
+            "WallSignBlock",
+        ];
+        let writes = WRITERS.iter().any(|name| {
+            let writer = format!("net/minecraft/world/level/block/{name}");
+            vanilla_block_use_methods::extends(owner, &writer)
+        });
+        if writes {
+            for marker in args.iter().filter_map(expect_ref) {
+                self.record_block_setting(marker, Setting::Sound, &Recorded::UNKNOWN);
             }
         }
     }

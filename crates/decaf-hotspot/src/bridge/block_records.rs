@@ -279,10 +279,19 @@ impl State {
     /// The `BlockSetType` constant `value` is, by its identity: a mod's own set type is none,
     /// whatever its components say.
     pub(super) fn block_set_type(&self, value: &Value) -> Option<&'static str> {
+        self.record_constant(SET, value)
+    }
+
+    /// The same for a `WoodType`.
+    pub(super) fn wood_type(&self, value: &Value) -> Option<&'static str> {
+        self.record_constant(WOOD, value)
+    }
+
+    fn record_constant(&self, class: &str, value: &Value) -> Option<&'static str> {
         let id = self.handles.id(value)?;
         self.block_record_roots
             .iter()
-            .find(|((owner, _), root)| *owner == SET && **root == id)
+            .find(|((owner, _), root)| *owner == class && **root == id)
             .map(|((_, name), _)| *name)
     }
 

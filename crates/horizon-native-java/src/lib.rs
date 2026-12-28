@@ -9849,6 +9849,9 @@ impl StdHost {
             for omission in self.declared_wall_omissions(value) {
                 self.count_declaration_omission(omission);
             }
+            if let Some(omission) = self.declared_kind_omission(value) {
+                self.count_declaration_omission(omission);
+            }
         }
         declaration
     }
@@ -9894,6 +9897,7 @@ impl StdHost {
                 self.slab_omission(value)
                     .or_else(|| self.stair_omission(value))
                     .or_else(|| self.wall_omission(value))
+                    .or_else(|| self.exact_kind_omission(value))
             }
             _ => None,
         }
@@ -9952,6 +9956,7 @@ impl StdHost {
                                 && !hotspot_api::blocks::slabs::on_template(builder, name)
                                 && !hotspot_api::blocks::stairs::on_template(builder, name)
                                 && !hotspot_api::blocks::walls::on_template(builder, name)
+                                && !hotspot_api::blocks::exact_kinds::on_template(builder, name)
                             {
                                 properties.insert(
                                     format!("state_property:{name}"),
@@ -11204,6 +11209,7 @@ impl StdHost {
                     && owner != BLOCK_CLASS
                     && owner.starts_with("net/minecraft/world/level/block/") =>
             {
+                self.forget_constructor_sound(owner, args);
                 self.unknown_host_call(r).map(Some)
             }
             "net/minecraft/world/item/BlockItem" if r.name == "<init>" => {

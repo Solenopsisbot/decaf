@@ -8,6 +8,7 @@ mod enum_property;
 pub(crate) use enum_property::EnumProperty;
 
 const BLOCK: &str = "net/minecraft/world/level/block/Block";
+const PANE: &str = "net/minecraft/world/level/block/StainedGlassPaneBlock";
 const DEF_DESC: &str = "Lnet/minecraft/world/level/block/state/StateDefinition;";
 const STATE_DESC: &str = "Lnet/minecraft/world/level/block/state/BlockState;";
 const LIST: &str = "com/google/common/collect/ImmutableList";
@@ -492,6 +493,18 @@ impl State {
         if plan.finish(self.backend.host(), &values) {
             // Counted by its route. The settings alone let the registration declare it.
             let set_type = args.first().and_then(|arg| self.block_set_type(arg));
+            let constant = match raw {
+                Some(raw) if route.member.owner == PANE && env.get_array_length(raw)? == 2 => {
+                    let dye = env.get_object_array_element(raw, 0)?;
+                    let name = self.dye_name(env, &dye)?;
+                    env.delete_local_ref(dye)?;
+                    name
+                }
+                _ => args
+                    .first()
+                    .and_then(|arg| self.wood_type(arg))
+                    .map(str::to_owned),
+            };
             let mut model = self.backend.model_context();
             if let Some(set_type) = set_type {
                 model.retain_door(&route.member, receiver, args, set_type);
@@ -499,6 +512,7 @@ impl State {
                 && !model.retain_slab(&route.member, receiver, args)
                 && !model.retain_stair(&route.member, receiver, args)
                 && !model.retain_wall(&route.member, receiver, args)
+                && !model.retain_exact_kind(&route.member, receiver, args, constant.as_deref())
             {
                 model.retain_entity_block(&route.member, receiver, args);
             }

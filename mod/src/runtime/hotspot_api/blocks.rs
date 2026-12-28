@@ -12,6 +12,7 @@ mod cross_collision;
 pub(crate) mod doors;
 mod entity_blocks;
 mod equivalent;
+pub(crate) mod exact_kinds;
 mod fieldless;
 mod hook_memo;
 mod hooks;
@@ -117,6 +118,9 @@ pub(crate) struct JvmBlockOwner {
     written: bool,
     /// The product is above the eager bound: no caller may expand it.
     lazy: bool,
+    /// Every selected Mixin on the class was read and leaves an object of exactly it as vanilla's,
+    /// or what it changes is counted at the registration (`exact_kinds.rs`).
+    class_proven: bool,
 }
 
 impl JvmBlockOwner {
@@ -283,6 +287,7 @@ impl BlockDeclaration {
                 known_initial,
                 written: false,
                 lazy,
+                class_proven: false,
             },
         );
         true
@@ -677,7 +682,8 @@ const CHEST_CTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour
 ///
 /// DoorBlock(BlockSetType, Properties), StairBlock(BlockState, Properties),
 /// ShulkerBoxBlock(DyeColor, Properties),
-/// StainedGlassBlock(DyeColor, Properties), BedBlock(DyeColor, Properties) and
+/// StainedGlassBlock(DyeColor, Properties), StainedGlassPaneBlock(DyeColor, Properties),
+/// FenceGateBlock(WoodType, Properties), BedBlock(DyeColor, Properties) and
 /// PipeBlock(float, Properties) take the Properties second,
 /// and CrossCollisionBlock takes them after five floats; their whole constructor chains are pinned
 /// in [`bases`].
@@ -690,9 +696,14 @@ pub fn declaration_constructor(ctor: &MethodRef, args: &[Value]) -> bool {
             matches!(h.kind(), HostKind::Callback | HostKind::JarObject)
         }
         (bases::DOOR, bases::DOOR_CTOR, [_, _])
+        | (bases::FENCE_GATE, bases::FENCE_GATE_CTOR, [_, _])
         | (bases::STAIR, bases::STAIR_CTOR, [_, _])
         | (bases::PIPE, bases::PIPE_CTOR, [_, _])
-        | (bases::SHULKER | bases::STAINED_GLASS | bases::BED, bases::DYED_CTOR, [_, _]) => true,
+        | (
+            bases::SHULKER | bases::STAINED_GLASS | bases::STAINED_PANE | bases::BED,
+            bases::DYED_CTOR,
+            [_, _],
+        ) => true,
         (cross_collision::CLASS, cross_collision::CTOR, [_, _, _, _, _, _]) => true,
         (owner, PROPS_CTOR, [_]) => owner != CHEST,
         _ => false,
@@ -709,40 +720,41 @@ pub fn chest_constructor(ctor: &MethodRef) -> bool {
 /// class is one whose blocks a declaration can carry whole ([`StdHost::template_block_built`]).
 /// The bridge captures such a block before it dispatches the constructor.
 pub fn template_constructor(ctor: &MethodRef, block: &Value) -> bool {
-    matches!(
+    (matches!(
         ctor.owner.as_str(),
         bases::DOOR | bases::SLAB | bases::STAIR | bases::WALL | bases::ROTATED_PILLAR
-    ) && jar_object::object_class(block) == Some(ctor.owner.as_str())
+    ) || exact_kinds::handles(&ctor.owner))
+        && jar_object::object_class(block) == Some(ctor.owner.as_str())
 }
 
 impl StdHost {
     /// Whether everything the constructor of `block`, an object of exactly `owner`, did is held
     /// here, so that it needs no count of its own.
     ///
-    /// Each of the five constructors (javap, the modules of [`template_constructor`]'s classes)
+    /// Each constructor (javap, the modules of [`template_constructor`]'s classes)
     /// is `Block.<init>`, which is answered uncounted for a plain block, and the registration of
-    /// a default state. A door's also writes its set type's sound to the builder and keeps the
-    /// type, a stair's keeps its base state and block. The states, the default and the settings
+    /// a default state. A door's and a gate's also write their type's sound to the builder and keep
+    /// the type, a stair's keeps its base state and block, a pane's its dye. The states, the default and the settings
     /// are on the block's record, and the vanilla block of the same class and type that its
     /// declaration names has the rest. A read of a kept field is counted by its own route.
     ///
     /// So the class must be the game's own in every method: a selected Mixin's change to it
-    /// would be in no answer. What the declaration leaves out is counted at the registration,
+    /// would be in no answer. `exact_kinds.rs` admits two whose change is known. What the declaration leaves out is counted at the registration,
     /// except a behaviour the vocabulary has no word for ([`crate::runtime::holder_blocks::plain_behaviour`]), which keeps the
     /// constructor counted.
     pub(crate) fn template_block_built(&self, owner: &str, marker: &str) -> bool {
         let settings = |row: &BuilderSettings| {
             row.get("__template")
-                .is_some_and(|id| crate::runtime::vanilla_blocks::block_class(id) == Some(owner))
+                .is_some_and(|id| exact_kinds::template_class(id) == Some(owner))
                 && crate::runtime::holder_blocks::plain_behaviour(row)
         };
         jar_object::key_class(marker) == Some(owner)
-            && self.game_class_exact(owner)
             && !self.unknown_block_state_definitions.contains(marker)
-            && self
-                .jvm_block_owners
-                .get(marker)
-                .is_some_and(|built| built.vanilla_base == owner && built.default_known())
+            && self.jvm_block_owners.get(marker).is_some_and(|built| {
+                built.vanilla_base == owner
+                    && built.default_known()
+                    && (built.class_proven || self.game_class_exact(owner))
+            })
             && self
                 .block_property_builders
                 .get(marker)
@@ -754,7 +766,11 @@ impl StdHost {
 fn properties_argument(ctor: &MethodRef) -> usize {
     match ctor.descriptor.as_str() {
         cross_collision::CTOR => 5,
-        bases::DOOR_CTOR | bases::STAIR_CTOR | bases::DYED_CTOR | bases::PIPE_CTOR => 1,
+        bases::DOOR_CTOR
+        | bases::FENCE_GATE_CTOR
+        | bases::STAIR_CTOR
+        | bases::DYED_CTOR
+        | bases::PIPE_CTOR => 1,
         _ => 0,
     }
 }
@@ -1170,14 +1186,15 @@ impl HostContext<'_, '_> {
         // (retain_door needs them), a slab's two, a stair's four, a wall's six, a pillar's
         // axis and none for Block, whose
         // createBlockStateDefinition is empty (0) and whose constructor
-        // registers any(), its only state (50..61). Keep other direct game
-        // constructors outside the declaration path.
+        // registers any(), its only state (50..61). `exact_kinds.rs` has five more, each with
+        // its base's pinned definition. Keep other direct game constructors outside the
+        // declaration path.
         let direct = match ctor.owner.as_str() {
             BLOCK_CLASS | bases::SLAB | bases::STAIR | bases::WALL | bases::ROTATED_PILLAR => {
                 self.loads_game_block_graph()
             }
             bases::DOOR => true,
-            _ => false,
+            owner => exact_kinds::handles(owner) && self.loads_game_block_graph(),
         };
         let fields = if selected.is_none()
             && (!classes.is_empty() || direct)
@@ -1188,7 +1205,7 @@ impl HostContext<'_, '_> {
             // were proved unable to replace it ([`BlockHooks`]).
             bases::fields(self.runtime.host, mixed, base)?
         } else if ctor.owner == FENCE {
-            if classes.is_empty() || selected.is_some() {
+            if classes.is_empty() && !direct || selected.is_some() {
                 return None;
             }
             inherited_fence(self.runtime.host, mixed)?
@@ -2453,6 +2470,13 @@ mod tests {
 
     #[test]
     fn verified_block_vanilla_bases_pin_definitions_and_defaults() {
+        const NOT_JOINED: [(&str, &str); 5] = [
+            ("north", "false"),
+            ("east", "false"),
+            ("west", "false"),
+            ("south", "false"),
+            ("waterlogged", "false"),
+        ];
         let get = |base: &str| {
             member(
                 base,
@@ -2493,6 +2517,19 @@ mod tests {
                 ][..],
             ),
             (bases::ROTATED_PILLAR, 3, &[("axis", "y")][..]),
+            (bases::CARPET, 1, &[][..]),
+            (bases::IRON_BARS, 32, &NOT_JOINED[..]),
+            (bases::STAINED_PANE, 32, &NOT_JOINED[..]),
+            (
+                bases::FENCE_GATE,
+                32,
+                &[
+                    ("facing", "north"),
+                    ("open", "false"),
+                    ("powered", "false"),
+                    ("in_wall", "false"),
+                ][..],
+            ),
             (bases::SHULKER, 6, &[("facing", "up")][..]),
             (bases::DOUBLE_PLANT, 2, &[("half", "lower")][..]),
             (
@@ -2551,7 +2588,8 @@ mod tests {
                     .jvm_block_call(&member(DEFINITION, "any", ANY), &def, &[])
                     .unwrap()
                     .unwrap();
-                assert_ne!(any, Value::Host(state), "{base}");
+                // A carpet has one state.
+                assert_eq!(any == Value::Host(state), count == 1, "{base}");
             }
         }
         // A definition missing a property the base constructor sets throws in
@@ -3352,6 +3390,8 @@ mod tests {
             (bases::STAIR, bases::STAIR_CTOR),
             (bases::SHULKER, bases::DYED_CTOR),
             (bases::STAINED_GLASS, bases::DYED_CTOR),
+            (bases::STAINED_PANE, bases::DYED_CTOR),
+            (bases::FENCE_GATE, bases::FENCE_GATE_CTOR),
             (bases::BED, bases::DYED_CTOR),
             (bases::PIPE, bases::PIPE_CTOR),
         ] {

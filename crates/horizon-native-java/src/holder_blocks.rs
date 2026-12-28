@@ -4,7 +4,7 @@
 //! `register` and differs only in what it returns. Puzzles Lib's `registerBlock` uses it, so each
 //! of Stoneworks' 607 blocks reached the host by this road alone and stayed without a declaration.
 //! This path shares the normal registration checks for plain blocks, slabs, stairs,
-//! walls, rotated pillars and verified block entities. Subclasses and unverified
+//! walls, rotated pillars, the kinds of `exact_kinds.rs` and verified block entities. Subclasses and unverified
 //! settings never imply a template.
 //!
 //! A plain block still gets no declaration, and one count that says why, when:
@@ -48,6 +48,7 @@ impl StdHost {
     ) -> Option<RegistryDeclaration> {
         if !self.is_entity_block(block)
             && !self.is_retained_pillar(block)
+            && !self.is_retained_exact_kind(block)
             // `declare_registration` asks these three for their own proof.
             && !matches!(
                 jar_object::object_class(block),

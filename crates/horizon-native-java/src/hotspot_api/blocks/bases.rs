@@ -20,7 +20,12 @@ pub(super) const VEGETATION: &str = "net/minecraft/world/level/block/VegetationB
 pub(super) const LANTERN: &str = "net/minecraft/world/level/block/LanternBlock";
 pub(super) const ROTATED_PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock";
 const DIRECTIONAL: &str = "net/minecraft/world/level/block/DirectionalBlock";
-const HORIZONTAL: &str = "net/minecraft/world/level/block/HorizontalDirectionalBlock";
+pub(super) const HORIZONTAL: &str = "net/minecraft/world/level/block/HorizontalDirectionalBlock";
+pub(super) const CARPET: &str = "net/minecraft/world/level/block/CarpetBlock";
+pub(super) const IRON_BARS: &str = "net/minecraft/world/level/block/IronBarsBlock";
+pub(super) const STAINED_PANE: &str = "net/minecraft/world/level/block/StainedGlassPaneBlock";
+pub(super) const FENCE_GATE: &str = "net/minecraft/world/level/block/FenceGateBlock";
+pub(super) const FENCE_GATE_CTOR: &str = "(Lnet/minecraft/world/level/block/state/properties/WoodType;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
 pub(super) const BEEHIVE: &str = "net/minecraft/world/level/block/BeehiveBlock";
 pub(super) const PIPE: &str = "net/minecraft/world/level/block/PipeBlock";
 pub(super) const VINE: &str = "net/minecraft/world/level/block/VineBlock";
@@ -112,6 +117,24 @@ pub(super) fn multiface_calls_inherited(classes: &[&ClassFile]) -> bool {
         .flat_map(|class| &class.methods)
         .any(|m| matches!(&*m.name, "isFaceSupported" | "getShapeForEachState"))
 }
+
+/// IronBarsBlock.createBlockStateDefinition 0..35. It declares no field and has no interface, so
+/// each `getstatic IronBarsBlock.X` is CrossCollisionBlock's (JVMS 5.4.3.2).
+const BARS_PROPERTIES: &[&str] = &["NORTH", "EAST", "WEST", "SOUTH", "WATERLOGGED"];
+const BARS_READS: &[(&str, &str, &[&str])] = &[
+    (cross_collision::CLASS, "NORTH", &[IRON_BARS]),
+    (cross_collision::CLASS, "EAST", &[IRON_BARS]),
+    (cross_collision::CLASS, "WEST", &[IRON_BARS]),
+    (cross_collision::CLASS, "SOUTH", &[IRON_BARS]),
+    (cross_collision::CLASS, "WATERLOGGED", &[IRON_BARS]),
+];
+const BARS_DEFAULT: &[(&str, &str)] = &[
+    ("NORTH", "false"),
+    ("EAST", "false"),
+    ("WEST", "false"),
+    ("SOUTH", "false"),
+    ("WATERLOGGED", "false"),
+];
 
 const BASES: &[Base] = &[
     // Block.<init> 50..61 registers any().
@@ -358,6 +381,53 @@ const BASES: &[Base] = &[
         default: &[("BED_PART", "foot"), ("OCCUPIED", "false")],
         registers: 2,
     },
+    // CarpetBlock.<init> only calls Block (0..2). It declares no definition.
+    Base {
+        class: CARPET,
+        properties: &[],
+        reads: &[],
+        default: &[],
+        registers: 1,
+    },
+    // IronBarsBlock.<init> 0..10 calls CrossCollisionBlock, which calls Block and makes shapes,
+    // then 13..89 registers any() with its five properties false.
+    Base {
+        class: IRON_BARS,
+        properties: BARS_PROPERTIES,
+        reads: BARS_READS,
+        default: BARS_DEFAULT,
+        registers: 2,
+    },
+    // StainedGlassPaneBlock(DyeColor, Properties) 0..2 calls IronBarsBlock, stores `color`
+    // (5..7), then 10..86 registers the same default again. It declares no definition.
+    Base {
+        class: STAINED_PANE,
+        properties: BARS_PROPERTIES,
+        reads: BARS_READS,
+        default: BARS_DEFAULT,
+        registers: 3,
+    },
+    // FenceGateBlock.createBlockStateDefinition adds FACING, OPEN, POWERED and IN_WALL (0..29).
+    // FenceGateBlock(WoodType, Properties) 0..9 calls HorizontalDirectionalBlock, which only
+    // calls Block, stores `type`, then 17..67 registers any() with the three flags false.
+    Base {
+        class: FENCE_GATE,
+        properties: &["HORIZONTAL_FACING", "OPEN", "POWERED", "IN_WALL"],
+        // getstatic FenceGateBlock.FACING (7), the superclass's, OPEN (13), POWERED (19) and
+        // IN_WALL (25).
+        reads: &[
+            (FENCE_GATE, "FACING", &[]),
+            (FENCE_GATE, "OPEN", &[]),
+            (FENCE_GATE, "POWERED", &[]),
+            (FENCE_GATE, "IN_WALL", &[]),
+        ],
+        default: &[
+            ("OPEN", "false"),
+            ("POWERED", "false"),
+            ("IN_WALL", "false"),
+        ],
+        registers: 2,
+    },
     // MultifaceBlock.<init> 0..2 calls Block, then 5..13 registers
     // getDefaultMultifaceState(stateDefinition). The rest stores its shapes and
     // three flags.
@@ -414,6 +484,10 @@ pub(super) fn registers_only_in_constructors(class: &str) -> bool {
             | TURTLE_EGG
             | FENCE
             | ROTATED_PILLAR
+            | CARPET
+            | IRON_BARS
+            | STAINED_PANE
+            | FENCE_GATE
             | "net/minecraft/world/level/block/HalfTransparentBlock"
             | "net/minecraft/world/level/block/TransparentBlock"
     )
@@ -450,6 +524,24 @@ const ALIASES: &[(&str, &str, &str, &str, &str)] = &[
     (WALL, "WEST", ENUM, PROPERTIES, "WEST_WALL"),
     (WALL, "SOUTH", ENUM, PROPERTIES, "SOUTH_WALL"),
     (WALL, "WATERLOGGED", BOOLEAN, PROPERTIES, "WATERLOGGED"),
+    // CrossCollisionBlock.<clinit> 0..27. `StdHost::block_property_alias` answers these reads
+    // first; the rows give [`fields`] the same descriptors.
+    (cross_collision::CLASS, "NORTH", BOOLEAN, PIPE, "NORTH"),
+    (cross_collision::CLASS, "EAST", BOOLEAN, PIPE, "EAST"),
+    (cross_collision::CLASS, "SOUTH", BOOLEAN, PIPE, "SOUTH"),
+    (cross_collision::CLASS, "WEST", BOOLEAN, PIPE, "WEST"),
+    (
+        cross_collision::CLASS,
+        "WATERLOGGED",
+        BOOLEAN,
+        PROPERTIES,
+        "WATERLOGGED",
+    ),
+    // FenceGateBlock.<clinit> 0..15. FACING is HorizontalDirectionalBlock's.
+    (FENCE_GATE, "FACING", ENUM, HORIZONTAL, "FACING"),
+    (FENCE_GATE, "OPEN", BOOLEAN, PROPERTIES, "OPEN"),
+    (FENCE_GATE, "POWERED", BOOLEAN, PROPERTIES, "POWERED"),
+    (FENCE_GATE, "IN_WALL", BOOLEAN, PROPERTIES, "IN_WALL"),
     // DirectionalBlock.<clinit> 0..3, ShulkerBoxBlock.<clinit> 14..17.
     (DIRECTIONAL, "FACING", ENUM, PROPERTIES, "FACING"),
     (SHULKER, "FACING", ENUM, DIRECTIONAL, "FACING"),
@@ -595,6 +687,25 @@ pub(super) const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
     (STAIR, &[]),
     // Its maps and test shapes come from Maps, Direction, Block and Shapes methods only.
     (WALL, &[]),
+    // Its shape is `Block.column` (0..5).
+    (CARPET, &[]),
+    // No `<clinit>`.
+    (IRON_BARS, &[]),
+    (STAINED_PANE, &[]),
+    // Its shapes come from Block, Shapes, Util and VoxelShape methods and two lambdas.
+    (
+        FENCE_GATE,
+        &[
+            (
+                "lambda$static$0",
+                "(Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+            ),
+            (
+                "lambda$static$1",
+                "(Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+            ),
+        ],
+    ),
     (HORIZONTAL, &[]),
     (DIRECTIONAL, &[]),
     (SHULKER, &[]),
