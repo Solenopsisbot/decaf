@@ -184,6 +184,15 @@ impl Setting {
 
 type MethodName = (&'static str, &'static str);
 
+const BUDDING_AMETHYST: &str = "net/minecraft/world/level/block/BuddingAmethystBlock";
+/// Fabric Carpet 26.3+v260915's Mixin on `BlockStateBase`. Its one handler answers `PUSH_PULL` at
+/// the head of `getPistonPushReaction` when the rule `movableAmethyst` is on and the state's block
+/// is a [`BUDDING_AMETHYST`], and leaves every other call alone. It adds nothing else.
+const MOVABLE_AMETHYST: (&str, &str) = (
+    "carpet/mixins/BlockBehaviourBlockStateBase_mixin",
+    "1c929db9026cbc26fd393eb8dc820b27a55db2e42dc79c306dd8d5ea1f949672",
+);
+
 /// What a builder's record knows of each [`Setting`]; `None` is not known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Recorded {
@@ -328,7 +337,7 @@ impl StdHost {
     /// Whether no Mixin of the pack targets the mod class `class`, so that its methods are its
     /// jar's. The gate for game classes does not list Mixins on a mod's class: the launch's own
     /// answers do ([`Self::launch_mixin_decisions`]), or the pack map where there is no launch.
-    fn mod_class_unmixed(&self, class: &str) -> bool {
+    pub(crate) fn mod_class_unmixed(&self, class: &str) -> bool {
         self.pack_mixin_configs(class).is_empty()
             && match self.launch_mixin_decisions() {
                 Some(launch) => launch.complete(class) && launch.mixins_targeting(class).is_empty(),
@@ -442,7 +451,12 @@ impl StdHost {
     /// `false` while the selection is pending, incomplete or changed since it was read. What
     /// reflection in a handler's unfollowed code does stays unproven (`game_mixin_gate.rs`, R1).
     pub fn block_setting_kept(&self, setting: Setting) -> bool {
-        let none = |_: &str| false;
+        // Counted per block instead ([`Self::pushed_as_stated`]).
+        let none = |mixin: &str| {
+            setting == Setting::PushReaction
+                && mixin == MOVABLE_AMETHYST.0
+                && self.movable_amethyst()
+        };
         let (keeper, kept, kept_descriptor, (getter, returns)) = setting.kept_in();
         let (field, descriptor) = setting.field();
         !self.is_neoforge_game_classes()
@@ -474,6 +488,40 @@ impl StdHost {
                 || [BLOCK_CLASS, BEHAVIOUR].iter().all(|owner| {
                     self.game_method_untouched(owner, "getSoundType", SOUND_GETTER, &none)
                 }))
+    }
+
+    /// Whether the launch has [`MOVABLE_AMETHYST`], by content.
+    fn movable_amethyst(&self) -> bool {
+        crate::runtime::graph_mixins::digest(MOVABLE_AMETHYST.1)
+            .is_some_and(|digest| self.launch_mixin_is(MOVABLE_AMETHYST.0, &digest))
+    }
+
+    /// Whether pistons move a state of `block` by the reaction it stores, as far as
+    /// [`MOVABLE_AMETHYST`] goes: that handler reads the block's class alone.
+    fn pushed_as_stated(&self, block: &Value) -> bool {
+        !self.movable_amethyst() || self.descends_from(block, &[BUDDING_AMETHYST]) == Some(false)
+    }
+
+    /// Whether the class of the object `value` is one of `ancestors` or extends one: `None` when a
+    /// class on the way to the game's was not read, or a game class is not a block's of the table.
+    pub(crate) fn descends_from(&self, value: &Value, ancestors: &[&str]) -> Option<bool> {
+        let vanilla = |class: &str| class.starts_with("net/minecraft/");
+        let mut class = jar_object::value_marker_class(value)?;
+        for _ in 0..64 {
+            if ancestors.contains(&class) {
+                return Some(true);
+            }
+            if !vanilla(class) {
+                class = &self.linked_classes.get(class)?.super_name;
+                continue;
+            }
+            // The game extends no mod's class.
+            if class == BLOCK_CLASS || !ancestors.iter().any(|class| vanilla(class)) {
+                return Some(false);
+            }
+            class = vanilla_block_use_methods::superclass(class)?;
+        }
+        None
     }
 
     /// Whether `block`'s class leaves `getSoundType(BlockState)` to `BlockBehaviour`, which
@@ -521,6 +569,7 @@ impl StdHost {
         for setting in Setting::ALL {
             if let Some(value) = builder.gameplay.text(setting)
                 && (setting != Setting::Sound || self.inherits_sound_type(block) == Some(true))
+                && (setting != Setting::PushReaction || self.pushed_as_stated(block))
                 && self.block_setting_kept(setting)
             {
                 properties.insert(setting.property().to_owned(), value);
@@ -1336,6 +1385,89 @@ mod tests {
                 .into_iter()
                 .collect();
             assert_eq!(counted, expected, "{name}");
+        }
+    }
+
+    /// Carpet's handler, known by its content, answers for budding amethyst alone: every other
+    /// block keeps its builder's reaction. Any other file of that name withholds them all.
+    #[test]
+    fn a_rule_for_budding_amethyst_leaves_other_blocks_their_reaction() {
+        let own = |name: &str, base: &str| {
+            (
+                format!("demo/{name}"),
+                format!("public class {name} extends {base} {{}}"),
+            )
+        };
+        let owned = [
+            own("Plain", "net.minecraft.world.level.block.Block"),
+            own("Budding", BUDDING_AMETHYST.replace('/', ".").as_str()),
+            own("Grown", "Budding"),
+        ];
+        let mut files: Vec<(&str, String)> = owned
+            .iter()
+            .map(|(name, body)| (name.as_str(), body.clone()))
+            .collect();
+        files.push((
+            BUDDING_AMETHYST,
+            "public class BuddingAmethystBlock extends Block {}".into(),
+        ));
+        let Some(classes) = sources(&files) else {
+            return;
+        };
+        let body = "@Inject(method = \"getPistonPushReaction\", at = @At(\"HEAD\"), cancellable = true) \
+                    private void h(CallbackInfo ci) {}";
+        let other = "00".repeat(32);
+        let (name, read) = MOVABLE_AMETHYST;
+        for (class, mixin, digest, kept) in [
+            (BLOCK_CLASS, name, read, true),
+            ("demo/Plain", name, read, true),
+            (
+                "net/minecraft/world/level/block/AmethystBlock",
+                name,
+                read,
+                true,
+            ),
+            ("demo/Budding", name, read, false),
+            ("demo/Grown", name, read, false),
+            (BUDDING_AMETHYST, name, read, false),
+            ("demo/Unread", name, read, false),
+            (BLOCK_CLASS, name, other.as_str(), false),
+            (BLOCK_CLASS, "demo/Amethyst", read, false),
+        ] {
+            let mut host = StdHost::new();
+            host.link_classes(
+                "fixture",
+                classes
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("demo/"))
+                    .map(|(_, class)| class.clone()),
+            )
+            .unwrap();
+            let Some(mixins) =
+                crate::runtime::item_fuel::tests::one_mixin(mixin, STATE_BASE, body, Some(digest))
+            else {
+                return;
+            };
+            let props = builder(&mut host);
+            set(
+                &mut host,
+                &props,
+                "pushReaction",
+                PUSH,
+                &[constant(PUSH, "IMMOVEABLE")],
+            );
+            let built = block_of(&mut host, &props, class, "own", 1);
+            host.install_game_mixins(mixins);
+            register(&mut host, "own", &built);
+            let (stated, counted) = stated(&host);
+            let key = key(Setting::PushReaction).to_owned();
+            let reaction = stated.get(Setting::PushReaction.property());
+            assert_eq!(
+                reaction.map(String::as_str),
+                kept.then_some("IMMOVEABLE"),
+                "{class} {mixin} {digest}"
+            );
+            assert_eq!(counted.contains(&key), !kept, "{class} {mixin} {digest}");
         }
     }
 
