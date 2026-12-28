@@ -894,7 +894,6 @@ public final class FixtureMod implements ModInitializer {
 /// Round 18 (review17 F5): an item registration whose builder set a component the Sunrise
 /// declaration cannot carry is counted once, so a fixture that uses one starts a count up.
 const DECLARED_FEATURES: &str = "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's required features";
-const DECLARED_MAX_DAMAGE: &str = "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry minecraft:max_damage";
 
 fn report_row(java: &HorizonJava) -> serde_json::Value {
     java.lock_client()
@@ -2000,10 +1999,9 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
         mod_api::testing::rebuild_parts(|| {
             let mut host = TestClientHost::new(&["demo:probe_item", "demo:opaque_probe_item"]);
             mod_api::dispatch_client_setup(&mut host);
-            // Round 18 (review17 F5): the probe item's `durability(100)` cannot ride the Sunrise
-            // declaration, so its registration is counted once; nothing else is.
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
-            assert_eq!(report_row(&java)["counted"], serde_json::json!({ DECLARED_MAX_DAMAGE: 1 }));
+            // The probe item's literal `durability(100)` is on its declaration: nothing is counted.
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
+            assert_eq!(report_row(&java)["counted"], serde_json::json!({}));
 
             // A) Real stack with damage, unbreakable, custom_data, and hidden `minecraft:lore`.
             let mut rich = host.stack("demo:probe_item");
@@ -2053,7 +2051,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
                     ),
                 ]
             );
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
 
             // B) Ominous banner implicit TooltipDisplay hides `minecraft:banner_patterns`.
             let plain = host.stack("demo:probe_item");
@@ -2081,7 +2079,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
                     ),
                 ]
             );
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
 
             // C) `hide_tooltip: 1b` in creative mode passes `hideTooltip() == true` and
             //    `shows(...) == false` for every component (Java 25 TooltipDisplay semantics).
@@ -2119,7 +2117,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
                     ),
                 ]
             );
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
 
             // D) Stack with an unrepresentable component (`minecraft:enchantments`): modelled
             //    `CUSTOM_DATA` still reads accurately, while reading `ENCHANTMENTS` is counted.
@@ -2351,7 +2349,7 @@ fn item_tooltip_every_frame_roots_nothing_and_collections_stay_bounded() {
                 rooted_after, rooted,
                 "recipe rows outside a closed scope after {FRAMES} tooltip frames"
             );
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
             Ok::<_, ()>(())
         })
         .unwrap();

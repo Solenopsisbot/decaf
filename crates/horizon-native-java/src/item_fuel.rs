@@ -13,8 +13,8 @@
 //! surface, and a fuel the launch's Mixins may change on its way to the item
 //! ([`StdHost::item_fuel_kept`]).
 //!
-//! The registration keeps its omission count in every case: the runtime only records the fuel. An
-//! embedder that declares it to a game reports what it declared beside that count.
+//! A registration whose declaration states the fuel is not counted for it. An embedder that
+//! declares it to a game reports what the game took (`mod/src/item_fuels.rs`).
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -386,6 +386,18 @@ impl StdHost {
             .filter_map(|(id, fuel)| Some((id, fuel?)))
             .collect()
     }
+
+    /// How many items were registered with the component in their declaration: each is one the
+    /// registration did not count.
+    pub fn stated_item_fuels(&self) -> usize {
+        self.registrations()
+            .iter()
+            .filter(|entry| {
+                matches!(&entry.declaration, Some(RegistryDeclaration::Item { properties, .. })
+                    if properties.contains_key(PROPERTY))
+            })
+            .count()
+    }
 }
 
 /// The provider id in a component this module wrote, `None` for any other text.
@@ -559,7 +571,7 @@ pub(crate) mod tests {
     }
 
     /// Trading Post's block item: the declaration holds the exact component, the content file
-    /// has it, and the registration is counted once as before.
+    /// has it, and nothing is counted.
     #[test]
     fn a_registered_item_declares_the_fuel_it_was_built_with() {
         let mut host = StdHost::new();
@@ -591,12 +603,12 @@ pub(crate) mod tests {
             } })
         );
         assert!(files[1].get("components").is_none());
-        assert_eq!(omissions(&host), 1);
-        assert_eq!(host.unknown_host_call_count(), 1);
+        assert_eq!(omissions(&host), 0);
+        assert_eq!(host.unknown_host_call_count(), 0);
     }
 
     /// A later call that may set another fuel withdraws a proven one, and only another proven
-    /// `cookingFuel` brings one back. Each item stays typed and counted.
+    /// `cookingFuel` brings one back. An item without a proven one stays typed and is counted.
     #[test]
     fn a_later_fuel_replaces_a_proven_one() {
         let unread = Value::Host(HostRef::new(HostKind::JarObject, "demo/Value#9"));
@@ -647,8 +659,13 @@ pub(crate) mod tests {
                 }
                 let item = item(&mut host, &builder, BLOCK_ITEM, 1);
                 register(&mut host, "fuel", &item);
-                assert_eq!(recorded(&host).is_some(), kept || again, "{name} {params}");
-                assert_eq!(omissions(&host), 1, "{name} {params}");
+                let stated = recorded(&host).is_some();
+                assert_eq!(stated, kept || again, "{name} {params}");
+                // A brewing fuel is another component no declaration has.
+                let brewing = name == "brewingFuel"
+                    || args.first() == Some(&component_type("minecraft:brewing_fuel"));
+                let missing = !stated || brewing;
+                assert_eq!(omissions(&host), usize::from(missing), "{name} {params}");
             }
         }
     }
@@ -666,7 +683,7 @@ pub(crate) mod tests {
         let item = item(&mut host, &builder, BLOCK_ITEM, 1);
         register(&mut host, "partial", &item);
         assert!(recorded(&host).is_some());
-        // The declaration has the fire resistance. The other two are one kind.
+        // The declaration has the fire resistance and the fuel, not the compost chance.
         assert_eq!(omissions(&host), 1);
         assert_eq!(host.unknown_host_call_count(), 1);
         assert_eq!(host.declaration_omission_count(), 1);
@@ -754,7 +771,7 @@ pub(crate) mod tests {
         fuel(&mut host, &builder, WOOD);
         let row = &host.item_property_builders[expect_ref(&builder).unwrap()];
         assert_eq!(row.cooking_fuel(), None);
-        assert_eq!(row.uncarried(), uncarried::OTHER);
+        assert_eq!(row.uncarried(), uncarried::FUEL);
     }
 
     #[test]
@@ -773,8 +790,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Whether `demo:guarded`, a wood fuel of `class`, is declared under `mixins`. It stays typed
-    /// and counted once, alone, whatever the answer.
+    /// Whether `demo:guarded`, a wood fuel of `class`, is declared under `mixins`. It stays typed,
+    /// and is counted once, alone, when the fuel is not declared.
     fn declares_wood(mixins: GameMixins, class: &str) -> bool {
         declares_wood_in(StdHost::new(), mixins, class)
     }
@@ -786,8 +803,9 @@ pub(crate) mod tests {
         host.install_game_mixins(mixins);
         register(&mut host, "guarded", &item);
         let declared = recorded(&host).is_some();
-        assert_eq!(omissions(&host), 1);
-        assert_eq!(host.unknown_host_call_count(), 1);
+        let counted = usize::from(!declared);
+        assert_eq!(omissions(&host), counted);
+        assert_eq!(host.unknown_host_call_count(), counted);
         assert_eq!(!host.declared_item_fuels().is_empty(), declared);
         declared
     }
@@ -848,8 +866,9 @@ pub(crate) mod tests {
         register(&mut host, "late", &item);
         assert_eq!(host.declared_item_fuels().len(), 1);
         host.note_late_selection();
+        // Not counted at its registration: the embedder's report has it as undelivered.
         assert!(host.declared_item_fuels().is_empty());
-        assert_eq!(omissions(&host), 1);
+        assert_eq!((host.stated_item_fuels(), omissions(&host)), (1, 0));
     }
 
     /// `name`, compiled with `body` as the one Mixin on `target`, with `found` as the digest the

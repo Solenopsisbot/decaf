@@ -10533,6 +10533,9 @@ impl StdHost {
         if item_food::states_food(properties) {
             kinds &= !uncarried::FOOD;
         }
+        if kinds & uncarried::FUEL != 0 && !properties.contains_key(item_fuel::PROPERTY) {
+            kinds |= uncarried::OTHER;
+        }
         // `Item$Properties.<init>` sets `FeatureFlags.VANILLA_SET`; anything else (a mod's flag,
         // or one the host could not read) gates the item in a way the declaration cannot say.
         if self
@@ -21885,6 +21888,7 @@ fn item_setter_uncarried(method: &str, descriptor: &str, args: &[Value]) -> u32 
         ("delayedComponent" | "delayedHolderComponent", _) => vanilla_type(args.first()),
         ("durability", "I") => u::MAX_DAMAGE,
         ("fireResistant", "") => u::FIRE_RESISTANT,
+        ("cookingFuel", _) => u::FUEL,
         ("tool" | "pickaxe" | "axe" | "hoe" | "shovel" | "sword", _) => tool,
         // `spear` adds the kinetic and piercing weapon components and more.
         ("spear", _) => tool | u::OTHER,
@@ -21909,7 +21913,6 @@ fn item_setter_uncarried(method: &str, descriptor: &str, args: &[Value]) -> u32 
             | "potPattern"
             | "trimMaterial"
             | "signText"
-            | "cookingFuel"
             | "brewingFuel"
             | "compostable"
             | "loweredMobVisibility",
@@ -74553,10 +74556,10 @@ mandatory = true
     }
 
     /// Trading Post's block item: `cookingFuel(ContextIntProviders.COOKING_TIME_WOOD_BLOCKS)`.
-    /// The key is known and the declaration carries the exact component (`item_fuel.rs`). The
-    /// runtime delivers nothing by itself, so the registration is still counted, once and alone.
+    /// The key is known and the declaration carries the exact component (`item_fuel.rs`), so
+    /// nothing of the item is missing from it.
     #[test]
-    fn cooking_fuel_is_declared_and_the_registration_stays_counted() {
+    fn cooking_fuel_is_declared_and_the_registration_is_not_counted() {
         const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
         let mut host = StdHost::new();
         let fuel = Host::get_static(
@@ -74596,13 +74599,8 @@ mandatory = true
                 "speed_multiplier": "minecraft:cooking/speed_default",
             }))
         );
-        let omitted = uncarried::KEYS
-            .iter()
-            .find(|(kind, _)| *kind == uncarried::OTHER)
-            .map(|(_, key)| key.to_string())
-            .unwrap();
-        assert_eq!(host.unknown_host_calls(), vec![(omitted, 1)]);
-        assert_eq!(host.declaration_omission_count(), 1);
+        assert!(host.unknown_host_calls().is_empty());
+        assert_eq!(host.declaration_omission_count(), 0);
     }
 
     /// Trading Post registers its item through Puzzles Lib: `new BlockItem(block, properties)`,
@@ -74672,8 +74670,7 @@ mandatory = true
         };
         for key in ["Identifier", "ResourceKey"] {
             let (direct, ..) = run("register", key, "Ljava/lang/Object;", false);
-            let (host, register, before, item, holder) =
-                run("registerForHolder", key, HOLDER, false);
+            let (host, _, before, item, holder) = run("registerForHolder", key, HOLDER, false);
             let declared = r17_declaration(&host, "minecraft:item", "post");
             let Some(RegistryDeclaration::Item { properties, .. }) = declared else {
                 panic!("{key}: the item is declared");
@@ -74685,10 +74682,10 @@ mandatory = true
                 "{key}"
             );
             assert_eq!(host.unknown_host_calls(), direct.unknown_host_calls());
-            // The fuel is counted. The title is stated.
+            // The fuel and the title are stated.
             assert!(properties.contains_key("component:minecraft:item_name"));
-            assert_eq!(host.declaration_omission_count(), 1, "{key}: fuel");
-            assert!(Host::declaration_omissions_only(&host, &register, before));
+            assert_eq!(host.declaration_omission_count(), 0, "{key}");
+            assert_eq!(host.unknown_host_call_count(), before);
             assert!(r17_declaration(&host, "minecraft:block", "post").is_none());
             let Value::Host(holder) = &holder else {
                 panic!("{key}: a holder");

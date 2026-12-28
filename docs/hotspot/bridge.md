@@ -834,10 +834,10 @@ row's `content.map_colors` says how many proven colors were `delivered`.
 An item's `cookingFuel(ResourceKey)` with one of 26.3's own `ContextIntProviders`
 keys reaches the game the same way, as the exact `minecraft:cooking_fuel`
 component of Sunrise's item declaration (`item_fuel.rs`,
-`mod/src/item_fuels.rs`). The registration is still counted, and the jar row's
-`content.item_fuels` says how many proven fuels were `delivered` and
+`mod/src/item_fuels.rs`). The registration is then not counted for it, and the
+jar row's `content.item_fuels` says how many proven fuels were `delivered` and
 `undelivered`. A fuel set any other way, and one the launch's Mixins may change
-between the setter and the item's component map, is in the count alone. Fabric
+between the setter and the item's component map, is counted. Fabric
 API's `ItemMixin` is known by the file in the mods' jars, since the parent class
 path has a Decaf shim of the same name and the loader then has no one answer.
 

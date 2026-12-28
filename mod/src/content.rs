@@ -810,7 +810,7 @@ pub(crate) fn declare_items(
     let mut count = 0;
     for jar in &mut state.jars {
         let fuels = jar.host.declared_item_fuels();
-        jar.row.item_fuels.proven(fuels.len());
+        jar.row.item_fuels.proven(jar.host.stated_item_fuels());
         let names = jar.host.declared_item_names();
         jar.row.item_names.proven(jar.host.stated_item_names());
         let resistant = jar.host.declared_fire_resistant_items();

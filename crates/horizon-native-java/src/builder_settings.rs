@@ -146,6 +146,8 @@ pub(crate) mod uncarried {
     /// The item is a vanilla `Item` subclass (`SpawnEggItem`, `ArrowItem`) whose own methods are
     /// vanilla behaviour the inferred `minecraft:brick` declaration does not carry.
     pub(crate) const VANILLA_CLASS: u32 = 1 << 10;
+    /// `COOKING_FUEL`: counted as [`OTHER`] unless the declaration states it (`item_fuel.rs`).
+    pub(crate) const FUEL: u32 = 1 << 11;
 
     // Item and block builders have independent rows. An omission belongs
     // to the constructor snapshot even if a later setter changes its value.
@@ -333,6 +335,7 @@ pub(crate) mod uncarried {
             "minecraft:attribute_modifiers" => ATTRIBUTES,
             "minecraft:enchantable" | "minecraft:repairable" => ENCHANT_REPAIR,
             "minecraft:damage_resistant" => FIRE_RESISTANT,
+            "minecraft:cooking_fuel" => FUEL,
             _ => OTHER,
         }
     }

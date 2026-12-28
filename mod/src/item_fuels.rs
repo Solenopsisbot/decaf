@@ -1,10 +1,9 @@
 //! The item fuels handed to the game: Sunrise's own `Item.components`, for the
 //! `minecraft:cooking_fuel` components the runtime proved exact (`runtime/item_fuel.rs`).
 //!
-//! The runtime counts every component a declaration may lack at registration, before any game has
-//! it, and that count stays as it is. It names no component, so this tally says beside it how many
-//! fuels were proven and how many of those the game's declaration event then accepted. A fuel the
-//! runtime could not prove is in the count alone.
+//! The runtime counts a fuel it could not prove, at registration, before any game has the item.
+//! This tally says how many fuels were proven and how many of those the game's declaration event
+//! then accepted.
 use serde_json::json;
 
 use crate::runtime::item_fuel::{COMPONENT, SPEED_MULTIPLIER};
