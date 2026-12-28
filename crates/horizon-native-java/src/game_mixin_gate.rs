@@ -2543,6 +2543,28 @@ fn leaves_block_properties(m: &SelectedMixin, class: &str) -> bool {
         })
 }
 
+/// Whether an initializer of the Mixin `s` stores nothing in the game but the fields the Mixin
+/// adds. Code outside the target is not asked to be read whole: a target's final or private field
+/// is out of its reach without reflection, and a closure that was cut is reflective.
+fn stores_only_added(s: &MixinSummary, member: &MemberSummary) -> bool {
+    !member.effects.reflective()
+        && member.effects.writes.iter().all(|f| {
+            let target = match &f.owner {
+                Owner::Target => true,
+                Owner::Class(owner) => {
+                    if !owner.starts_with("net/minecraft/") && !owner.starts_with("com/mojang/") {
+                        return true;
+                    }
+                    s.targets.contains(owner)
+                }
+            };
+            target
+                && s.added_fields
+                    .iter()
+                    .any(|(n, d)| *n == f.name && *d == f.descriptor)
+        })
+}
+
 /// Whether `member` may have code in, or in place of, `owner.name(descriptor)`
 /// ([`StdHost::game_method_unselected`]).
 fn may_run_in(member: &MemberSummary, owner: &str, name: &str, descriptor: &str) -> bool {
@@ -4099,6 +4121,70 @@ impl StdHost {
                 .members
                 .iter()
                 .find(|member| may_run_in(member, owner, name, descriptor))
+                .map(|member| format!("{:?} {}", member.role, member.name))
+        })
+    }
+
+    /// Whether an object `owner`'s constructor `descriptor` makes holds what 26.3 leaves in it, by
+    /// the same rule as [`Self::game_method_untouched`]. Besides code in the constructor itself
+    /// this asks about the Mixins' own initializers: the field ones are merged into it, where a
+    /// final field may be stored again, and the static one runs before it. Each may store only
+    /// what its Mixin adds.
+    pub(crate) fn game_constructor_kept(
+        &self,
+        owner: &str,
+        descriptor: &str,
+        known: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        self.game_member_untouched(owner, &format!("<init>{descriptor}"), &|m| {
+            if known(&m.summary.mixin) {
+                return None;
+            }
+            m.summary
+                .members
+                .iter()
+                .find(|member| match member.role {
+                    Role::Initializer | Role::StaticInitializer => {
+                        !stores_only_added(&m.summary, member)
+                    }
+                    _ => may_run_in(member, owner, "<init>", descriptor),
+                })
+                .map(|member| format!("{:?} {}", member.role, member.name))
+        })
+    }
+
+    /// Whether every method the vanilla item class `owner` inherits still answers as it does in
+    /// 26.3, by the same rule as [`Self::game_method_untouched`]. A Mixin overrides one by merging
+    /// a method of its name (an accessor's own name included), or by an interface with a default
+    /// the superclasses do not implement (`FeatureElement.isEnabled`). No method of `Item`, of
+    /// what it extends or of the interfaces Fabric API gives it has a `$` in its name, lambdas
+    /// aside, so a merged name with one overrides nothing, unless a Mixin on `Item` adds it there.
+    pub(crate) fn game_item_overrides_nothing(&self, owner: &str) -> bool {
+        let on_item = |name: &str| match &*self.game_mixins {
+            GameMixins::Selected(selection) => selection
+                .on(crate::ITEM_CLASS)
+                .iter()
+                .any(|m| m.summary.members.iter().any(|member| member.name == name)),
+            _ => false,
+        };
+        self.game_member_untouched(owner, "<inherited methods>", &|m| {
+            if let Some(added) = m.summary.interfaces.first() {
+                return Some(format!("it adds {added}"));
+            }
+            m.summary
+                .members
+                .iter()
+                .find(|member| {
+                    let merged = match member.role {
+                        Role::Merged | Role::Overwrite | Role::Accessor | Role::Invoker => true,
+                        Role::Injector(_)
+                        | Role::Shadow
+                        | Role::Initializer
+                        | Role::StaticInitializer => false,
+                    };
+                    let lambda = member.name.starts_with("lambda$");
+                    merged && !lambda && (!member.name.contains('$') || on_item(&member.name))
+                })
                 .map(|member| format!("{:?} {}", member.role, member.name))
         })
     }
