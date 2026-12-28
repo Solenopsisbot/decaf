@@ -1727,7 +1727,9 @@ def _without_unestablished_settings(file: object, vanilla: Vanilla | None) -> tu
     drop = {key for key in HORIZON_UNESTABLISHED_SETTINGS if key in properties}
     if vanilla is not None and "sounds" in properties:
         sounds = properties["sounds"]
-        if isinstance(sounds, str) and sounds not in vanilla.blocks:
+        # A vanilla block that has an item and is outside the checked table. Any other name is
+        # still refused with its block (`_horizon_declaration_problem`).
+        if isinstance(sounds, str) and sounds not in vanilla.blocks and sounds in vanilla.items:
             drop.add("sounds")
     if not drop:
         return file, False

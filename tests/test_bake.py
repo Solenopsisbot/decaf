@@ -1054,6 +1054,37 @@ class HorizonTargetTests(unittest.TestCase):
         # An item file beside a block without its item is the official game's `bi_sep` case.
         self.assertIn("data/ruby_mod/horizon/item/ghost.json", self.names())
 
+    def test_a_block_is_written_without_the_settings_the_official_game_does_not_take(self):
+        # The runtime states these for Sunrise. The block keeps the template's, and is reported.
+        # A name that is no vanilla block at all is refused with its block, as before.
+        settings = {
+            "instrument": "bass",
+            "ignited_by_lava": True,
+            "replaceable": True,
+            "push_reaction": "destroy",
+            "sounds": "minecraft:copper_block",
+        }
+        blocks = [
+            {"id": f"ruby_mod:{key}", "file": block(properties={key: value, "hardness": 2.0})}
+            for key, value in settings.items()
+        ]
+        for name, sounds in [("kept", "minecraft:stone"), ("bogus", "minecraft:bogus")]:
+            file = block(properties={"sounds": sounds})
+            blocks.append({"id": f"ruby_mod:{name}", "file": file})
+        self.declare(blocks=blocks)
+        make_jar(self.mods / "ruby_mod.jar", ruby_jar())
+        report = self.bake()
+        counts = {entry["reason"]: entry["count"] for entry in report["jars"][0]["skipped"]}
+        self.assertEqual(counts[BAKE_MODULE.HORIZON_SETTINGS_REASON], len(settings))
+        self.assertEqual(counts[SOUNDS], 1)
+        with zipfile.ZipFile(self.game / "horizon-mods" / "ruby_mod.hmod") as archive:
+            for key in settings:
+                written = json.loads(archive.read(f"data/ruby_mod/horizon/block/{key}.json"))
+                self.assertEqual(written["properties"], {"hardness": 2.0}, key)
+            kept = json.loads(archive.read("data/ruby_mod/horizon/block/kept.json"))
+            self.assertEqual(kept["properties"], {"sounds": "minecraft:stone"})
+        self.assertNotIn("data/ruby_mod/horizon/block/bogus.json", self.names())
+
     def test_every_block_the_official_game_refuses_or_stops_on_is_left_out(self):
         enum = {"type": "enum", "values": ["x", "y"]}
         cases = {
@@ -1104,10 +1135,6 @@ class HorizonTargetTests(unittest.TestCase):
                 "block property map_color is not an integer 0 to 61 (refused, 3.2, R6)",
             ),
             "unknown sounds": (block(properties={"sounds": "minecraft:bogus_sound_type"}), SOUNDS),
-            "sounds of a block outside the table": (
-                block(properties={"sounds": "minecraft:copper_block"}),
-                SOUNDS,
-            ),
             "list sounds": (block(properties={"sounds": ["minecraft:stone"]}), SOUNDS),
             "not established property": (
                 block(properties={"render_shape": "model"}),
