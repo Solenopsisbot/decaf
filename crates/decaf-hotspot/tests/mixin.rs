@@ -1804,7 +1804,7 @@ public class Main {{
             io.netty.util.internal.PlatformDependent.newMpscQueue();
         q.add("first"); q.add("second");
         Main.seen = q.getClass().getName() + " " + q.poll() + " " + q.poll() + " " + q.poll();"#;
-    let plain = work.join("plain");
+    let plain = work.0.join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     std::fs::write(
         plain.join("Ask.java"),
@@ -1815,7 +1815,7 @@ public class Main {{
     .unwrap();
     let java = Command::new("java")
         .arg("-Djava.io.tmpdir=/tmp")
-        .env("TMPDIR", &work)
+        .env("TMPDIR", &work.0)
         .env_remove("JDK_JAVA_OPTIONS")
         .arg("-cp")
         .arg(std::env::join_paths(&libs).unwrap())
