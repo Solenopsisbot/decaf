@@ -21740,6 +21740,8 @@ fn hash_order_reads_live_loops_in_every_tier() {
     // where the loop would be missed.
     let hiding = [
         "-XX:TieredStopAtLevel=4",
+        // The loop waits for its compiler, however busy the machine is.
+        "-Xbatch",
         "-XX:CompileCommand=quiet",
         "-XX:CompileCommand=dontinline,HashOrderProbe::slow",
     ];
