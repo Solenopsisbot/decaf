@@ -6643,6 +6643,11 @@ mod tests {
             &format!("(){CODEC}"),
         );
         let mut host = StdHost::with_counted_history();
+        let read_member = MethodRef {
+            owner: UUID.into(),
+            name: "CODEC".into(),
+            descriptor: CODEC.into(),
+        };
         with_host_context(&NativeJar::default(), &mut host, &routes, |ctx| {
             let compound = ctx.call(tag, None, &[])?;
             assert!(matches!(&compound, Value::Host(h)
@@ -6747,8 +6752,9 @@ mod tests {
             assert!(is_unknown_value(&wrong));
             assert_eq!(ctx.host().unknown_host_call_count(), 2);
             assert_eq!(ctx.host().data_component_inputs(&b), replaced);
+            // Counted, and still `return this`.
             let counted = ctx.call_keeping_placeholder(persistent, Some(&b), &[wrong])?;
-            assert!(is_unknown_value(&counted));
+            assert_eq!(counted, b);
             assert_eq!(ctx.host().unknown_host_call_count(), 3);
             let uncertain = ctx.call(build, Some(&b), &[])?;
             for value in [&b, &uncertain] {
@@ -6796,12 +6802,93 @@ mod tests {
             ctx.call_keeping_placeholder(persistent, Some(&fresh), &[erased_result])?;
             assert!(is_unknown_value(&ctx.call_keeping_placeholder(build,Some(&fresh),&[])?));
             assert_eq!(ctx.host().unknown_host_call_count(),start+2);
+            // DFU's `listOf` ends in `new ListCodec`, so `build` has the codec it needs. What the
+            // codec is stays unknown, and a null or an unknown one after it is no such codec.
+            let source = |name: &str, desc: &str| {
+                unknown_value(&MethodRef {
+                    owner: "com/mojang/serialization/Codec".into(),
+                    name: name.into(),
+                    descriptor: desc.into(),
+                })
+            };
+            let list = source("listOf", &format!("(){CODEC}"));
+            assert_eq!(ctx.call_keeping_placeholder(persistent, Some(&fresh), std::slice::from_ref(&list))?, fresh);
+            let listed = ctx.call(build, Some(&fresh), &[])?;
+            assert!(!is_unknown_value(&listed));
+            assert_eq!(ctx.host().data_component_inputs(&listed), Some([None, None]));
+            assert!(is_unknown_value(&ctx.call_keeping_placeholder(read, Some(&listed), &[])?));
+            for other in [source("fieldOf", &format!("(){CODEC}")), source("listOf", "()Ljava/lang/Object;"), unknown_value(&read_member)] {
+                assert_eq!(ctx.call_keeping_placeholder(persistent, Some(&fresh), &[other])?, fresh);
+                assert!(is_unknown_value(&ctx.call_keeping_placeholder(build,Some(&fresh),&[])?));
+            }
+            ctx.call_keeping_placeholder(persistent, Some(&fresh), std::slice::from_ref(&list))?;
+            assert_eq!(ctx.call(persistent, Some(&fresh), &[Value::Ref(None)])?, fresh);
+            assert!(ctx.call(build, Some(&fresh), &[]).is_err());
             assert_eq!(ctx.host().data_component_inputs(&b), Some([None, None]));
             assert_eq!(ctx.host().data_component_inputs(&first), original);
             assert_eq!(ctx.host().data_component_inputs(&second), replaced);
             Ok(Value::Void)
         })
         .unwrap();
+    }
+
+    /// The setters answer their receiver for an unknown codec only while no Mixin is on the builder.
+    #[test]
+    fn a_counted_component_codec_answers_its_builder_unless_a_mixin_is_on_it() {
+        const TYPE: &str = "net/minecraft/core/component/DataComponentType";
+        const BUILDER: &str = "net/minecraft/core/component/DataComponentType$Builder";
+        for (target, answered) in [(BLOCK_PROPERTIES_CLASS, true), (BUILDER, false)] {
+            let mixin = mixin_class_bytes("demo/mixin/Extras", target);
+            let jar = jar_from_entries(&[
+                ("demo/mixin/Extras.class", &mixin),
+                (
+                    "demo.mixins.json",
+                    br#"{"package":"demo.mixin","mixins":["Extras"]}"#,
+                ),
+                (
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                ),
+            ]);
+            let mut session = HostSession::new(jar, StdHost::new(), Arc::new(Routes::default()));
+            let mut ctx = session.enter();
+            assert!(ctx.runtime.has_mixin_for_target(target));
+            let member = |owner: &str, name: &str, descriptor: String| MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor,
+            };
+            let builder = ctx
+                .call_member(
+                    Access::Static,
+                    member(TYPE, "builder", format!("()L{BUILDER};")),
+                    None,
+                    &[],
+                )
+                .unwrap();
+            for (at, (name, codec)) in [
+                ("persistent", "com/mojang/serialization/Codec"),
+                (
+                    "networkSynchronized",
+                    "net/minecraft/network/codec/StreamCodec",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let setter = member(BUILDER, name, format!("(L{codec};)L{BUILDER};"));
+                let unknown = unknown_value(&member("demo/Host", "codec", format!("()L{codec};")));
+                let result = ctx
+                    .call_member(Access::Virtual, setter.clone(), Some(&builder), &[unknown])
+                    .unwrap();
+                if answered {
+                    assert_eq!(result, builder);
+                } else {
+                    assert_eq!(unknown_value_call(&result), Some(setter));
+                }
+                assert_eq!(ctx.host().unknown_host_call_count(), at + 1);
+            }
+        }
     }
 
     #[test]
