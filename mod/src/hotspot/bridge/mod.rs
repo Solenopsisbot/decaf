@@ -53,6 +53,7 @@ mod player_identity;
 mod poi_types;
 mod registration_effects;
 mod registration_lookup;
+pub(crate) mod registration_order;
 mod registry_keys;
 mod reload_listeners;
 mod root_stream;
@@ -210,6 +211,8 @@ pub struct State {
     /// None without pinned registry sync. Some(true) only while inside
     /// a server-side Fabric main initializer.
     registry_initialization: Option<bool>,
+    /// The registrations made in a loop whose order Java does not fix (`registration_order.rs`).
+    registration_order: registration_order::Open,
     /// The pinned registry sync archive delays the registry freeze on this launch. Unlike
     /// `registry_initialization`, this also covers a client.
     delayed_freeze: bool,
@@ -1653,7 +1656,9 @@ pub(crate) fn worker_boundary<'l, T: Copy>(
         {
             return fallback;
         }
-        body(env)
+        let out = body(env);
+        registration_order::observe(env);
+        out
     })
 }
 
@@ -2199,7 +2204,11 @@ fn borrow_active_state<const CHARGE: bool, R>(
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let b = state.unknown_count();
                     before = Some(b);
+                    let rows = state.backend.host().registrations().len();
                     let answer = f(&mut *state);
+                    if state.backend.session.is_some() {
+                        registration_order::added(rows, state.backend.host().registrations().len());
+                    }
                     let delta = if CHARGE {
                         state.unknown_count().saturating_sub(b) as u64
                     } else {
@@ -2578,6 +2587,7 @@ impl State {
             loader_exact,
             empty_server_arguments: false,
             registry_initialization: None,
+            registration_order: Default::default(),
             delayed_freeze: false,
             before_freeze: false,
             entity_types: entity_freeze::Window::default(),
@@ -2988,6 +2998,20 @@ impl State {
     pub(crate) fn install_registry_sync(&mut self, selected: bool) {
         self.registry_initialization = selected.then_some(false);
         self.install_delayed_freeze(selected);
+    }
+
+    /// The code Fabric runs before the game's bootstrap is over. `Plan::open` judged the registry
+    /// sync and the root registry's contents from the selection of that time. A config added since
+    /// can still apply to classes the bootstrap loads, so nothing read from the old selection holds.
+    pub(crate) fn keep_registry_sync_after_pre_launch(&mut self) {
+        let settled = self
+            .model_context()
+            .launch_mixin_selection()
+            .is_some_and(|selection| !selection.all_uncertain);
+        if !settled {
+            self.install_registry_sync(false);
+            self.install_root_walk(None);
+        }
     }
 
     /// Only that built-in registries still accept intrusive holders during main. The other
@@ -6232,7 +6256,11 @@ impl State {
                 return Ok(obj);
             }
             if crate::hotspot::loader::exact::is_loader_singleton_kind(handle.kind())
-                && (self.loader_exact || handle.kind() != HostKind::FabricModContainer)
+                && (self.loader_exact
+                    || !matches!(
+                        handle.kind(),
+                        HostKind::FabricModContainer | HostKind::FabricLoaderInstance
+                    ))
             {
                 let exact = self
                     .loader_exact
@@ -12383,6 +12411,11 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
         why: "Loader 0.20.1 and fdcd7c055 shim extend Object, inherit identity equals/hashCode and only Predicate.and/negate/or defaults. Shim toString and both test descriptors route to the host.",
     },
     ExactShimEntry {
+        class: "net/fabricmc/loader/impl/FabricLoaderImpl",
+        pin: PinPolicy::Always("pinned: the static final FabricLoaderImpl.INSTANCE"),
+        why: "final, Fabric Loader 0.20.1's one loader (loader/exact.rs); super=FabricLoader (legacy, abstract) -> Object, all shims; inherits Object toString/equals/hashCode, 0 defaults on api.FabricLoader",
+    },
+    ExactShimEntry {
         class: "net/fabricmc/loader/impl/ModContainerImpl",
         pin: PinPolicy::Always(
             "pinned: reachable from FabricLoaderImpl.mods / modMap for JVM lifetime",
@@ -14277,6 +14310,19 @@ extern "system" fn query_fabric_launch_arguments<'l>(
     )
 }
 
+/// `LoaderStorage.java` hands a mod the loader's `entryMap`.
+extern "system" fn expose_entrypoint_storage(mut env: JNIEnv, _c: JClass) {
+    native_call(
+        &mut env,
+        (),
+        |_| "net/fabricmc/loader/impl/entrypoint/EntrypointStorage#entryMap".into(),
+        |s, _| {
+            s.backend.host().expose_fabric_entrypoint_storage();
+            Ok(())
+        },
+    )
+}
+
 extern "system" fn carrier_get_class<'l>(
     mut env: JNIEnv<'l>,
     _c: JClass<'l>,
@@ -15145,6 +15191,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "serverOptionSession",
             "()J",
             server_option_session as *mut std::ffi::c_void,
+        ),
+        native(
+            "exposeEntrypointStorage",
+            "()V",
+            expose_entrypoint_storage as *mut std::ffi::c_void,
         ),
         native(
             "queryFabricLaunchArguments",
