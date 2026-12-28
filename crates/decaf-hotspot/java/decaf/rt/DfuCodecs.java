@@ -3298,7 +3298,9 @@ public final class DfuCodecs {
      * and exact {@code toString()} ({@code net.minecraft.core.registries.codec.HolderSetCodec@<hex>[flatXmapped][xmapped]}).
      * An ingredient that lists vanilla items is written as their names, one alone as its own name,
      * and those names are read back ({@code HolderSetCodec} over {@code Item.CODEC}, compact
-     * lists). A tag, any other name and any bad input count and refuse {@code Ingredient#CODEC}.
+     * lists). For a tag, any other name and any bad input {@code decode} is {@code HolderSetCodec}'s
+     * shim stub (counted, with a placeholder), and {@code encode} counts and refuses
+     * {@code Ingredient#CODEC}.
      */
     private static Object buildIngredientCodec(Class<?> codecCls, ClassLoader parent) throws Throwable {
         Object holderSet = allocateShimCodec(HOLDER_SET_CODEC, codecCls, parent);
@@ -3314,6 +3316,8 @@ public final class DfuCodecs {
         Method success = resultCls.getMethod("success", Object.class);
         Method map = resultCls.getMethod("map", Function.class);
         Method isSuccess = resultCls.getMethod("isSuccess");
+        Method getOrThrow = resultCls.getMethod("getOrThrow");
+        Method getFirst = pairCls.getMethod("getFirst");
         Method mapFirst = pairCls.getMethod("mapFirst", Function.class);
         String decoder = "com/mojang/serialization/Decoder#decode";
         String encoder = "com/mojang/serialization/Encoder#encode";
@@ -3327,13 +3331,16 @@ public final class DfuCodecs {
             case "encode" -> invokeUnwrapped(encode, names, args);
             case "decode" -> {
                 Object read = invokeUnwrapped(decode, names, args);
-                if (!(boolean) invokeUnwrapped(isSuccess, read)) throw ingredientRefusal(decoder);
-                Function<Object, Object> ingredient = raw -> {
-                    Object made = onOwner() ? Bridge.ingredientOfKeys(((java.util.List<?>) raw).toArray()) : null;
-                    if (made == null) throw ingredientRefusal(decoder);
-                    return made;
-                };
-                Function<Object, Object> first = pair -> invokeUnwrapped(mapFirst, pair, ingredient);
+                Object made = null;
+                if ((boolean) invokeUnwrapped(isSuccess, read) && onOwner()) {
+                    Object pair = invokeUnwrapped(getOrThrow, read);
+                    java.util.List<?> keys = (java.util.List<?>) invokeUnwrapped(getFirst, pair);
+                    made = Bridge.ingredientOfKeys(keys.toArray());
+                }
+                // The set's own decode, which Decaf does not have: counted, with a placeholder.
+                if (made == null) yield invokeUnwrapped(decode, holderSet, args);
+                Object ingredient = made;
+                Function<Object, Object> first = pair -> invokeUnwrapped(mapFirst, pair, (Function<Object, Object>) raw -> ingredient);
                 yield invokeUnwrapped(map, read, first);
             }
             default -> {

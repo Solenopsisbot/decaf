@@ -7032,6 +7032,144 @@ public class JsonFields {{
     assert_eq!(counts[0].1, 1, "{report}");
 }
 
+/// `Ingredient.CODEC` and the item registry's `byNameCodec` write vanilla items as their names and
+/// read those names back. A tag, air and a name that is not vanilla keep the refusal. This test
+/// needs the full pinned surface.
+#[test]
+fn vanilla_items_pass_the_ingredient_and_registry_codecs() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "vanilla-item-codecs";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name: &str, body: &str| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/ItemCodecs.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.Lifecycle;
+import java.util.List;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.crafting.Ingredient;
+public class ItemCodecs {{
+    private static void check(boolean ok, Object what) {{
+        if (!ok) throw new AssertionError(what);
+    }}
+    public void onInitialize() {{
+        var ops = JsonOps.INSTANCE;
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let run = launch(
+        "item_codecs",
+        r#"
+        JsonElement stone = new JsonPrimitive("minecraft:stone");
+        Ingredient one = Ingredient.of(Items.STONE);
+        var written = Ingredient.CODEC.encodeStart(ops, one);
+        check(written.getOrThrow().equals(stone), written);
+        check(written.lifecycle() == Lifecycle.experimental(), written.lifecycle());
+        var read = Ingredient.CODEC.parse(ops, stone);
+        check(read.getOrThrow().equals(one) && read.getOrThrow() != one, "read");
+        check(read.lifecycle() == Lifecycle.experimental(), read.lifecycle());
+        // A list of one is written as its element, a longer one as an array.
+        JsonArray single = new JsonArray();
+        single.add(stone);
+        var short_ = Ingredient.CODEC.parse(ops, single).getOrThrow();
+        check(Ingredient.CODEC.encodeStart(ops, short_).getOrThrow().equals(stone), "single");
+        JsonArray both = new JsonArray();
+        both.add(stone);
+        both.add("minecraft:diamond_pickaxe");
+        var two = Ingredient.CODEC.parse(ops, both).getOrThrow();
+        check(Ingredient.CODEC.encodeStart(ops, two).getOrThrow().equals(both), "two");
+        check(!two.equals(one), "equal");
+        var nested = Ingredient.CODEC.listOf().fieldOf("items").codec();
+        check(nested.encodeStart(ops, List.of(one, two)).getOrThrow().toString()
+                .equals("{\"items\":[\"minecraft:stone\",[\"minecraft:stone\",\"minecraft:diamond_pickaxe\"]]}"), "nested");
+        Codec<Item> items = BuiltInRegistries.ITEM.byNameCodec();
+        var item = items.parse(ops, new JsonPrimitive("stone"));
+        check(item.getOrThrow() == Items.STONE, "item");
+        check(item.lifecycle() == Lifecycle.stable(), item.lifecycle());
+        var malformed = items.parse(ops, new JsonPrimitive("a:b:c"));
+        check(malformed.isError() && malformed.error().get().message()
+                .equals("Not a valid resource location: a:b:c Non [a-z0-9/._-] character in path of location: a:b:c"), malformed);
+        "#,
+    );
+    assert_eq!(run["failed"], serde_json::json!([]), "{run}");
+    assert!(hotspot_counts(&run).is_empty(), "{run}");
+    for (name, body, member) in [
+        (
+            "ingredient_tag",
+            r##"Ingredient.CODEC.parse(ops, new JsonPrimitive("#minecraft:planks"));"##,
+            "HolderSetCodec#decode",
+        ),
+        (
+            "ingredient_air",
+            r#"Ingredient.CODEC.parse(ops, new JsonPrimitive("minecraft:air"));"#,
+            "HolderSetCodec#decode",
+        ),
+        (
+            "ingredient_unknown",
+            r#"Ingredient.CODEC.parse(ops, new JsonPrimitive("demo:gem"));"#,
+            "HolderSetCodec#decode",
+        ),
+        (
+            "ingredient_empty",
+            "Ingredient.CODEC.parse(ops, new JsonArray());",
+            "HolderSetCodec#decode",
+        ),
+        (
+            "item_unknown",
+            r#"BuiltInRegistries.ITEM.byNameCodec().parse(ops, new JsonPrimitive("demo:gem"));"#,
+            "#byNameCodec",
+        ),
+    ] {
+        let report = launch(name, body);
+        assert_eq!(
+            report["failed"].as_array().unwrap().len(),
+            1,
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert!(
+            counts.len() == 1 && counts[0].0.contains(member) && counts[0].1 == 1,
+            "{name}: {report}"
+        );
+    }
+}
+
 /// A static read still counts on every access. Three DFU defaults may wrap
 /// that exact reference, while observations, conversions and shim arguments
 /// keep the original #705 refusal. This test needs the full pinned surface.
