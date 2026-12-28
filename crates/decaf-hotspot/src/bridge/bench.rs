@@ -861,6 +861,7 @@ mod tests {
             | "the_dispenser_map_answers_only_the_vanilla_brush"
             | "identifier_registration_dispatches_once"
             | "resource_key_sessions"
+            | "verified_custom_property_factory_graph"
             | "w1220_item_value_records"
             | "cooking_fuel_records"
             | "w1220_entity_data_accessor_identity"
@@ -895,6 +896,7 @@ mod tests {
             } else if test == "verified_custom_property_factory_graph" {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/FactoryBlock.java"));
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/PoiStatesProbe.java"));
+                javac.arg(crate_dir.join("tests/fixtures/blockstate/PutReceiversProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/IntegerBoundsProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/BlockNumbersProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/items/ToolNumbersProbe.java"));
@@ -1857,6 +1859,147 @@ mod tests {
         Ok(())
     }
 
+    /// The read of `TYPE_BY_STATE` that only a put receives (`PutReceivers`): it counts itself when a
+    /// put cannot be kept now, and else its put counts it when that is not kept. Run after
+    /// `poi_map_writes`.
+    fn poi_map_receivers<'l>(env: &mut JNIEnv<'l>, block: &JObject<'l>) -> Result<(), String> {
+        const PROBE: &str = "fixture/blocks/PoiStatesProbe";
+        const BLOCK: &str = "Lnet/minecraft/world/level/block/Block;";
+        const READ: &str =
+            "net/minecraft/world/entity/ai/village/poi/PoiTypes#TYPE_BY_STATE:Ljava/util/Map;";
+        const WRITE: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes#TYPE_BY_STATE.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+        let count = |key: &str| {
+            with(|state| {
+                state
+                    .backend
+                    .host()
+                    .unknown_host_calls()
+                    .into_iter()
+                    .find(|(name, _)| name == key)
+                    .map_or(0, |(_, count)| count)
+            })
+        };
+        let flags = |exposed: bool, replaced: bool| {
+            with(|state| {
+                state.backend.poi_map_exposed = exposed;
+                state.backend.poi_map_replaced = replaced;
+            })
+        };
+        let mixins = |mixins| with(|state| state.backend.host().install_game_mixins(mixins));
+        let object = |env: &mut JNIEnv<'l>, name: &str| {
+            env.call_static_method(PROBE, name, "()Ljava/lang/Object;", &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+        };
+        // How many reads one read counts, and its value.
+        let read = |env: &mut JNIEnv<'l>| {
+            let before = count(READ);
+            let map = object(env, "receiver")?;
+            assert!(is_placeholder(env, &map));
+            Ok::<_, String>((count(READ) - before, map))
+        };
+        // Whether the put is kept, and how many reads it counts.
+        let put = |env: &mut JNIEnv<'l>, map: &JObject, at: i32, holder: &JObject| {
+            let before = count(READ);
+            let kept = env
+                .call_static_method(
+                    PROBE,
+                    "put",
+                    format!("(Ljava/lang/Object;{BLOCK}ILjava/lang/Object;)Ljava/lang/Object;"),
+                    &[
+                        JValue::Object(map),
+                        JValue::Object(block),
+                        JValue::Int(at),
+                        JValue::Object(holder),
+                    ],
+                )
+                .is_ok();
+            if !kept {
+                let _ = crate::java_error(env);
+            }
+            (kept, count(READ) - before)
+        };
+        let holder = object(env, "holder")?;
+        let none = JObject::null();
+
+        // Outside the entrypoints before the freeze the read may be what initializes the class.
+        flags(false, false);
+        with(|state| state.set_entity_type_phase(None));
+        assert_eq!(read(env)?.0, 1, "between entrypoints");
+        with(|state| state.open_entity_types_for_test());
+
+        let (counted, map) = read(env)?;
+        assert_eq!(counted, 0);
+        assert_eq!(put(env, &map, 14, &holder), (true, 0));
+        env.call_static_method(
+            PROBE,
+            "holds",
+            format!("({BLOCK}IILjava/lang/Object;)V"),
+            &[
+                JValue::Object(block),
+                JValue::Int(14),
+                JValue::Int(15),
+                JValue::Object(&holder),
+            ],
+        )
+        .map_err(|_| crate::java_error(env))?;
+        assert!(!with(|state| state.backend.poi_map_exposed));
+
+        // A write the game makes and the bridge does not: the read counts, once.
+        for (what, at, value) in [
+            ("null state", -1, &holder),
+            ("not a state", -2, &holder),
+            ("null holder", 14, &none),
+            ("placeholder", 14, &map),
+        ] {
+            flags(false, false);
+            let (counted, refused) = read(env)?;
+            assert_eq!(counted, 0, "{what}");
+            assert_eq!(put(env, &refused, at, value), (false, 1), "{what}");
+            assert_eq!(put(env, &refused, at, value), (false, 0), "{what}, again");
+        }
+
+        // What the arguments do in between.
+        flags(false, false);
+        let (counted, map) = read(env)?;
+        assert_eq!(counted, 0);
+        flags(true, true);
+        assert_eq!(put(env, &map, 14, &holder), (false, 1), "replaced since");
+        flags(false, false);
+        let (counted, map) = read(env)?;
+        assert_eq!(counted, 0);
+        mixins(horizon_native_java::GameMixins::Pending);
+        assert_eq!(put(env, &map, 14, &holder), (false, 1), "Mixins since");
+        mixins(horizon_native_java::GameMixins::Absent);
+        flags(false, false);
+        let (counted, map) = read(env)?;
+        assert_eq!(counted, 0);
+        flags(true, false);
+        let writes = count(WRITE);
+        assert_eq!(put(env, &map, 14, &holder), (true, 0), "unseen since");
+        assert_eq!(count(WRITE), writes + 1);
+
+        // Known at the read.
+        for (what, exposed, replaced, pending) in [
+            ("unseen", true, false, false),
+            ("replaced", false, true, false),
+            ("Mixins", false, false, true),
+        ] {
+            flags(exposed, replaced);
+            if pending {
+                mixins(horizon_native_java::GameMixins::Pending);
+            }
+            assert_eq!(read(env)?.0, 1, "{what}");
+            mixins(horizon_native_java::GameMixins::Absent);
+        }
+        flags(false, false);
+        with(|state| {
+            state.set_entity_type_phase(None);
+            state.install_delayed_freeze(false);
+        });
+        Ok(())
+    }
+
     /// `TYPE_BY_STATE.put` on the map a class tweaker's counted read hands out. It shares
     /// `registerBlockStates`' entries. States 10 and up have no entry yet.
     fn poi_map_writes<'l>(env: &mut JNIEnv<'l>, block: &JObject<'l>) -> Result<(), String> {
@@ -2207,6 +2350,10 @@ mod tests {
                 .call_static_method("decaf/rt/ShapeTurnsProbe", "verify", "()V", &[])
                 .map_err(|_| crate::java_error(env));
             assert!(turns.is_ok(), "constant shapes turned: {turns:?}");
+            let puts = env
+                .call_static_method("decaf/rt/PutReceiversProbe", "verify", "()V", &[])
+                .map_err(|_| crate::java_error(env));
+            assert!(puts.is_ok(), "map reads only a put receives: {puts:?}");
             let states = env
                 .call_static_method("decaf/rt/StateLiteralsProbe", "verify", "()V", &[])
                 .map_err(|_| crate::java_error(env));
@@ -2673,6 +2820,7 @@ mod tests {
             let block_object = large.as_ref().unwrap();
             poi_state_writes(env, block_object)?;
             poi_map_writes(env, block_object)?;
+            poi_map_receivers(env, block_object)?;
             poi_tags(env, block_object)?;
             with(|state| {
                 state

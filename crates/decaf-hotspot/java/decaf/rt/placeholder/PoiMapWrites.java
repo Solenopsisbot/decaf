@@ -13,7 +13,7 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /**
- * The counted read of {@code PoiTypes.TYPE_BY_STATE} by a mod whose access widener opens it
+ * The read of {@code PoiTypes.TYPE_BY_STATE} by a mod whose access widener opens it
  * (docs/hotspot/bridge.md). It is a placeholder like any other: the read is counted and the
  * contents are never claimed. Only {@code put(state, holder)} is answered, for a verified state of a
  * mod's block and a real holder.
@@ -28,12 +28,17 @@ import java.util.function.Function;
  * previous holder is known while the bridge has seen every write that could hold the state. After that
  * it is a counted placeholder, which refuses every use. Any other use of the map is refused,
  * and from then on the map may hold states the bridge did not see.
+ *
+ * <p>This object is not the game's map, and JDK code could tell: it has another class, and each read
+ * makes a new one. The count of the read is what says so. It is left out at the read only for a
+ * {@link #receiver}, which no code but {@link #put} ever gets, and is then made by a put that is not
+ * answered.
  */
 public final class PoiMapWrites implements Map<Object, Object>, Placeholder {
-    static final String OWNER = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
-    static final String FIELD = "TYPE_BY_STATE";
+    public static final String OWNER = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+    public static final String FIELD = "TYPE_BY_STATE";
     /** With the separator of a class tweaker's field key ({@code sandbox.Tweaks}). */
-    static final String DESC = ":Ljava/util/Map;";
+    public static final String DESC = ":Ljava/util/Map;";
     /** The count key of a kept write whose previous holder is not known. */
     static final String WRITE = "TYPE_BY_STATE.put";
     static final String PUT = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
@@ -43,11 +48,29 @@ public final class PoiMapWrites implements Map<Object, Object>, Placeholder {
     @SuppressWarnings("unused") private final String $decaf$call;
     /** The session that read the field. The bridge refuses a write from any other. */
     private final long session;
+    /** The read is not counted yet. Only the thread that read the field has such an object. */
+    private boolean uncounted;
 
-    private PoiMapWrites(String key, String call, long session) {
-        this.$decaf$key = key;
-        this.$decaf$call = call;
+    private PoiMapWrites(long session, boolean uncounted) {
+        this.$decaf$key = Placeholders.callKey(OWNER, FIELD, DESC);
+        this.$decaf$call = OWNER + "#" + FIELD + DESC;
         this.session = session;
+        this.uncounted = uncounted;
+    }
+
+    /**
+     * The answer of a read whose value is only the receiver of a put with a dropped result, or null
+     * when that read has to count where it is made. The caller has proved the first from the bytecode.
+     */
+    public static Object receiver(boolean guarded) {
+        long session = guarded ? Bridge.poiMapReceiver() : 0;
+        return session == 0 ? null : new PoiMapWrites(session, true);
+    }
+
+    private void countRead() {
+        if (!uncounted) return;
+        uncounted = false;
+        decaf.rt.sandbox.Boundary.countTrusted(OWNER, FIELD, DESC);
     }
 
     /** Whether a counted field site names this field. */
@@ -65,16 +88,29 @@ public final class PoiMapWrites implements Map<Object, Object>, Placeholder {
             Bridge.exposePoiMap(false);
             return counted;
         }
-        return new PoiMapWrites(Placeholders.callKey(OWNER, FIELD, DESC), OWNER + "#" + FIELD + DESC, session);
+        return new PoiMapWrites(session, false);
     }
 
     /** The refusal of a use. {@link Placeholders#used} tells the bridge the map is unseen from here. */
     private Refused use(String member) {
+        countRead();
         return Placeholders.used(this, "java/util/Map#" + member);
     }
 
     @Override
     public Object put(Object key, Object value) {
+        boolean answered = false;
+        try {
+            Object previous = write(key, value);
+            answered = true;
+            return previous;
+        } finally {
+            // The game would have made the write.
+            if (!answered) countRead();
+        }
+    }
+
+    private Object write(Object key, Object value) {
         // An unknown operand names its own producer. The game would have written it.
         for (Object operand : new Object[] {key, value}) {
             if (Placeholders.isPlaceholder(operand)) {

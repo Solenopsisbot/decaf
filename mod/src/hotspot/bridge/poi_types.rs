@@ -31,7 +31,8 @@
 //! (VillagersPlus), is the same write without that check, and is kept in the same entries
 //! (`decaf.rt.placeholder.PoiMapWrites`). It replaces the holder whatever the map held, so
 //! unseen states make only its answer unknown. Every other use of the map is refused and may have
-//! changed it.
+//! changed it. The read of the field is counted, except where the mod's bytecode shows that
+//! only such a put, with its result dropped, gets the value ([`State::poi_map_receiver`]).
 //!
 //! `PoiTypes.register` (Magnum Torch, through Puzzles Lib) and Fabric API's
 //! `PoiHelper.register(id, tickets, range, blocks...)` (Chef's Delight) are answered by running
@@ -174,6 +175,13 @@ pub(super) extern "system" fn expose_map<'l>(
 pub(super) extern "system" fn map_session<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jlong {
     worker_boundary(&mut env, 0, |_| {
         access_context(|state| Ok(state.session_id as jlong)).unwrap_or(0)
+    })
+}
+
+/// `Bridge.poiMapReceiver()`: [`State::poi_map_receiver`], or zero.
+pub(super) extern "system" fn map_receiver<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jlong {
+    worker_boundary(&mut env, 0, |_| {
+        try_with_context_model(|state| state.poi_map_receiver()).unwrap_or(0)
     })
 }
 
@@ -779,6 +787,31 @@ impl State {
             )?
             .l()?;
         Ok(Some(snapshot))
+    }
+
+    /// The session, when a read of `TYPE_BY_STATE` whose value only a `put` with a dropped result
+    /// receives (`PutReceivers`) needs no count of its own, or zero. Nothing but that put sees the
+    /// reference, so the read is exact when the game's has no effect and the put can be kept:
+    ///
+    /// * the entrypoints before the freeze run after the bootstrap, which initialized `PoiTypes`.
+    ///   Elsewhere the read itself may;
+    /// * no mod stored the field, no unread Mixin is on `PoiTypes` and nothing unseen is in the map;
+    /// * it is the dispatch thread. A put from another one races with the game's own `HashMap`.
+    ///
+    /// The put checks again, for its arguments run in between. One it does not keep counts the read.
+    fn poi_map_receiver(&mut self) -> jlong {
+        if self.backend.host_only
+            || self.backend.poi_map_exposed
+            || self.backend.poi_map_replaced
+            || !self.entity_types_open()
+            || off_dispatch_origin().is_some()
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self.backend.host().jvm_poi_writes_exact()
+        {
+            return 0;
+        }
+        self.session_id as jlong
     }
 
     /// A counted call made at a mod's own site never enters a route, so its effect on the map is
