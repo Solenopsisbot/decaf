@@ -1656,9 +1656,7 @@ pub(crate) fn worker_boundary<'l, T: Copy>(
         {
             return fallback;
         }
-        let out = body(env);
-        registration_order::observe(env);
-        out
+        registration_order::observed(env, body)
     })
 }
 
@@ -2906,7 +2904,8 @@ impl State {
     }
 
     /// Why a report's read of the resolved jar, facts cache or rewrite cache was refused
-    /// ([`Self::read_jar`], [`Self::verify_facts`], [`Self::poison_rewrite_cache`]), if one was.
+    /// ([`Self::read_jar`], [`Self::verify_facts`], [`Self::poison_rewrite_cache`]), or why the
+    /// report cannot tell which registrations have an order (`registration_order.rs`), if so.
     pub fn report_refused(&self) -> Option<&str> {
         self.report_refused.as_deref()
     }

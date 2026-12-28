@@ -61,6 +61,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::registry_contents::UnorderedIds;
 use crate::{
     MethodRef, NativeError, Value, expect_ref, identifier_parse, path_join, path_value, stable_hash,
 };
@@ -331,8 +332,12 @@ fn identifier_text(value: &Value) -> Option<String> {
 /// the ids in the bucket order of the `HashMap` vanilla registered them into.
 /// The ids only: the caller makes the set (`Host::factory_collection`, #156
 /// P14d2). `None` for any other call.
+///
+/// Two ids of one bucket are listed in registration order. When a loop with no fixed order
+/// registered both (`unordered`), the walk has no one answer and is refused.
 pub(crate) fn key_set(
     facts: &ServerFacts,
+    unordered: impl Fn(&str) -> Option<UnorderedIds>,
     text: &str,
     r: &MethodRef,
 ) -> Option<Result<Vec<Value>, NativeError>> {
@@ -351,6 +356,10 @@ pub(crate) fn key_set(
             })
             .map(|indices| (order, indices))
         })
+        .filter(|(order, indices)| {
+            unordered(id)
+                .is_none_or(|loops| loops.values().all(|ids| order_free(order, indices, ids)))
+        })
     else {
         return Some(refuse(r).map(|_| Vec::new()));
     };
@@ -358,6 +367,24 @@ pub(crate) fn key_set(
         .into_iter()
         .map(|index| identifier_parse(&order[index]))
         .collect()))
+}
+
+/// Whether the bucket walk `indices` of `order` stays the same when `ids` were registered in the
+/// opposite order: no two of them share a bucket.
+fn order_free(order: &[String], indices: &[usize], ids: &BTreeSet<String>) -> bool {
+    let places: Vec<usize> = (0..order.len())
+        .filter(|&at| ids.contains(&order[at]))
+        .collect();
+    let mut other = order.to_vec();
+    for (&at, &from) in places.iter().zip(places.iter().rev()) {
+        other[at].clone_from(&order[from]);
+    }
+    crate::hash_map_order::key_set_order(&other, |id| crate::hash_map_order::identifier_hash(id))
+        .is_some_and(|walk| {
+            walk.iter()
+                .map(|&at| &other[at])
+                .eq(indices.iter().map(|&at| &order[at]))
+        })
 }
 
 /// Preserve the firing's observations when a built-in is reached via either
@@ -375,7 +402,12 @@ pub(crate) fn built_in_query(
     match (r.name.as_str(), r.descriptor.as_str()) {
         ("size", "()I") => Some(answer(facts, &format!("{REGISTRY}{id}"), r, args)),
         ("keySet", "()Ljava/util/Set;") => {
-            let ids = key_set(facts, &format!("{REGISTRY}{id}"), r)?;
+            let ids = key_set(
+                facts,
+                |registry| crate::Host::unordered_ids(host, registry),
+                &format!("{REGISTRY}{id}"),
+                r,
+            )?;
             Some(ids.map(|ids| {
                 host.factory_unmodifiable("java/util/Collections", "unmodifiableSet", "set", ids)
             }))
@@ -1043,6 +1075,40 @@ mod tests {
         );
     }
 
+    /// The ids of one bucket are listed in the order they were registered in, and no other two are.
+    #[test]
+    fn a_registry_key_set_asks_for_the_order_of_two_ids_in_one_bucket() {
+        let ids = ["demo:copper", "demo:other", "demo:iron"].map(str::to_owned);
+        let mut facts = facts();
+        facts.registries.insert(
+            "minecraft:item".into(),
+            Arc::new(ids.iter().cloned().collect()),
+        );
+        facts
+            .registration_order
+            .insert("minecraft:item".into(), Arc::new(ids.to_vec()));
+        let read = |loops: &[(i32, &[&str])]| {
+            let loops: UnorderedIds = loops
+                .iter()
+                .map(|(of, ids)| (*of, ids.iter().map(|id| (*id).to_owned()).collect()))
+                .collect();
+            key_set(
+                &facts,
+                |registry| (registry == "minecraft:item").then(|| loops.clone()),
+                "game/registry/minecraft:item",
+                &call("net/minecraft/core/Registry", "keySet", "()Ljava/util/Set;"),
+            )
+            .expect("a key set")
+            .is_ok()
+        };
+        assert!(read(&[]));
+        assert!(!read(&[(1, &["demo:copper", "demo:iron"])]));
+        assert!(!read(&[(1, &["demo:copper", "demo:iron", "demo:other"])]));
+        // Different buckets, and two loops one after the other.
+        assert!(read(&[(1, &["demo:copper", "demo:other"])]));
+        assert!(read(&[(1, &["demo:copper"]), (2, &["demo:iron"])]));
+    }
+
     /// `keySet()` iterates as vanilla's `byLocation` `HashMap` does, rebuilt
     /// from the registration order (the expected order was printed by a
     /// `HashMap<Identifier, _>` on a JVM, 26.3 server jar); a registry the game
@@ -1087,16 +1153,26 @@ mod tests {
         .map(|id| identifier_parse(id))
         .collect();
         assert_eq!(
-            key_set(&facts, "game/registry/minecraft:item", &key_set_call)
-                .unwrap()
-                .unwrap(),
+            key_set(
+                &facts,
+                |_| None,
+                "game/registry/minecraft:item",
+                &key_set_call
+            )
+            .unwrap()
+            .unwrap(),
             expected
         );
         // `facts()` lists blocks with no registration order.
         assert!(
-            key_set(&facts, "game/registry/minecraft:block", &key_set_call)
-                .unwrap()
-                .is_err()
+            key_set(
+                &facts,
+                |_| None,
+                "game/registry/minecraft:block",
+                &key_set_call
+            )
+            .unwrap()
+            .is_err()
         );
     }
 

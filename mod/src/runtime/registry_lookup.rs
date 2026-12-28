@@ -444,6 +444,38 @@ mod tests {
         )
     }
 
+    /// A walk of a registry the jar built is in registration order, so it is answered only while
+    /// that order is known.
+    #[test]
+    fn a_walk_of_a_built_registry_asks_whether_its_order_is_known() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let registry = build(&mut host).unwrap();
+        for id in ["demo:b", "demo:a"] {
+            host.registrations.push(crate::runtime::RegistryEntry {
+                registry: CONDITIONS.into(),
+                id: id.into(),
+                value: crate::runtime::callback_marker::test_token(id),
+                declaration: None,
+            });
+        }
+        assert!(host.registry_order_known(CONDITIONS));
+        assert!(walk(&mut host, &registry).is_ok());
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        // Another registry's loop says nothing about this one.
+        host.registered_in_no_order("demo:other", 0, ["demo:a".into(), "demo:b".into()]);
+        assert!(walk(&mut host, &registry).is_ok());
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        host.registered_in_no_order(CONDITIONS, 1, ["demo:a".into(), "demo:b".into()]);
+        assert!(!host.registry_order_known(CONDITIONS));
+        assert!(matches!(
+            walk(&mut host, &registry),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        assert_eq!(host.unknown_host_call_count(), 1);
+    }
+
     /// Waystones 26.3.0.4 `RepurposedStructuresIntegration.<init>`: look the registry up in the
     /// root and register `waystones:config` into it.
     #[test]

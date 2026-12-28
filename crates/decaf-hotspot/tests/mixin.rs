@@ -5342,6 +5342,102 @@ public class OwnedMixin {
     assert_eq!(observed(&report), "owned=42", "{report}");
 }
 
+/// `HashOrder` reads the bytecode a frame runs. For a woven class that is Mixin's, not the jar's:
+/// the call after the loop has another index there, and an interpreted frame still shows the
+/// iterator of the loop it has left.
+#[test]
+fn a_loop_a_woven_class_has_left_is_not_taken_for_a_running_one() {
+    let work = work("woven-loop");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile_with(
+        &[
+            (
+                "look/Look.java",
+                r#"package look;
+import java.lang.invoke.MethodHandles.Lookup;
+public class Look {
+    public static String loops() {
+        try {
+            var trusted = Lookup.class.getDeclaredField("IMPL_LOOKUP");
+            trusted.setAccessible(true);
+            String loops = decaf.rt.sandbox.HashOrder.observe((Lookup) trusted.get(null));
+            return loops == null ? "none" : loops.split("\t")[2];
+        } catch (Throwable failed) {
+            return failed.toString();
+        }
+    }
+}"#,
+            ),
+            (
+                "own/Walker.java",
+                r#"package own;
+public class Walker {
+    static class Key {}
+    public static String walk() {
+        var keys = new java.util.HashSet<Key>();
+        for (int i = 0; i < 3; i++) keys.add(new Key());
+        String in = null;
+        for (Key key : keys) in = look.Look.loops();
+        return in + ", then " + look.Look.loops();
+    }
+}"#,
+            ),
+            (
+                "own/mixin/WalkerMixin.java",
+                r#"package own.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(own.Walker.class)
+public class WalkerMixin {
+    @Inject(method = "walk", at = @At("HEAD"))
+    private static void before(CallbackInfoReturnable<String> cir) { System.nanoTime(); }
+}"#,
+            ),
+            (
+                "own/Use.java",
+                r#"package own; public class Use { public static void run() {
+    throw new AssertionError("OBSERVED " + Walker.walk());
+} }"#,
+            ),
+        ],
+        std::slice::from_ref(&rt.classes),
+    );
+    fs::create_dir(rt.classes.join("look")).unwrap();
+    fs::write(rt.classes.join("look/Look.class"), rt.class("look/Look").1).unwrap();
+    for woven in [true, false] {
+        let mut metadata = json!({"schemaVersion":1,"id":"own","version":"1",
+            "entrypoints":{"main":["own.Use::run"]}});
+        if woven {
+            metadata["mixins"] = json!(["own.mixins.json"]);
+        }
+        let jar = rt.jar(
+            if woven { "woven.jar" } else { "plain.jar" },
+            metadata,
+            &[
+                "own/Walker",
+                "own/Walker$Key",
+                "own/Use",
+                "own/mixin/WalkerMixin",
+            ],
+            vec![(
+                "own.mixins.json",
+                br#"{"required":true,"package":"own.mixin","mixins":["WalkerMixin"]}"#.to_vec(),
+            )],
+        );
+        let opts = "-Xint --add-opens=java.base/java.lang.invoke=ALL-UNNAMED";
+        let report = rt.launch(&[&jar], "main", true, opts);
+        assert_eq!(report["mixin"]["woven_classes"].as_u64() > Some(0), woven);
+        assert_eq!(
+            observed(&report),
+            "identity hash of own.Walker$Key, then none",
+            "{report}"
+        );
+    }
+}
+
 /// A Fabric API class the shims lack is the game's, never an absent optional mod: the
 /// mixin stays with H5a and the mod class it also targets counts on load.
 #[test]
