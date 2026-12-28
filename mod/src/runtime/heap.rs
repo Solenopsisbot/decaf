@@ -3855,6 +3855,8 @@ mod tests {
             "game_mixin_hooks",
             "game_mixin_hooks_enforced",
             "deferred_file_epoch",
+            // The embedder's class index and counters (`skipped_code.rs`).
+            "skipped_code",
             "awaiting_selection",
             // Injection plans the bootstrap pass counted (`bootstrap_mixins.rs`): names only.
             "bootstrap_callbacks_left",

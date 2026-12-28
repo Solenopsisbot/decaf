@@ -192,10 +192,12 @@ mod hook_shapes;
 mod interface_mixins;
 mod io_epoch;
 mod io_text;
+mod skipped_code;
 pub use interface_mixins::MixinInterfacePlan;
 /// w1220 P5 stage 1.3: the opt-in first-mark ladder (`io_epoch::ladder`).
 pub use io_epoch::ladder as epoch_ladder;
 pub use io_epoch::{FILES_WRITE_LINE_SOURCES, JDK_DATA_CLASSES, OperandTier, option_allowed};
+pub use skipped_code::SkippedCode;
 mod bootstrap_constants;
 mod food_builder;
 mod host_array;
@@ -4260,6 +4262,11 @@ pub trait Host {
         self.session_config_file(path) || self.session_folder_of(path).is_some()
     }
 
+    /// What the embedder knows about the code this launch skipped.
+    fn skipped_code(&self) -> Option<&dyn SkippedCode> {
+        None
+    }
+
     /// Observe the counted call that first made the entire file namespace uncertain.
     /// Diagnostic only. Direct path marks need not have a corresponding call.
     fn observe_file_epoch(&mut self, _cause: &MethodRef, _tier: OperandTier) {}
@@ -5076,6 +5083,7 @@ pub struct StdHost {
     // Launch policy is immutable across plugin rollback. Only the file bytes roll back.
     session_config_files: BTreeSet<String>,
     session_folders: BTreeSet<String>,
+    skipped_code: Option<Arc<dyn SkippedCode>>,
     // Follows the files across plugin rollback, separate from mod-visible paths.
     io_epoch_cause: Option<Arc<(MethodRef, OperandTier)>>,
     // One exact game member and both count baselines, never part of a snapshot.
@@ -5766,6 +5774,7 @@ impl StdHost {
             io_epoch_cause: None,
             session_config_files: BTreeSet::new(),
             session_folders: BTreeSet::new(),
+            skipped_code: None,
             game_file_proof: None,
             io_file_bytes: Default::default(),
             io_dirs: Default::default(),
@@ -6155,7 +6164,9 @@ impl StdHost {
             if self.io_paths.contains_key(&format!("?unknown-file:{at}"))
                 || self.io_paths.contains_key(&format!("?unknown-path:{at}"))
             {
-                return true;
+                return at != "/"
+                    || self.io_paths.contains_key("?unknown-file:/")
+                    || !self.epoch_spares(trimmed);
             }
             at = match at.rfind('/') {
                 _ if at == "/" => return false,
@@ -20555,6 +20566,10 @@ impl Host for StdHost {
 
     fn session_folder_paths(&self) -> Option<&BTreeSet<String>> {
         (!self.session_folders.is_empty()).then_some(&self.session_folders)
+    }
+
+    fn skipped_code(&self) -> Option<&dyn SkippedCode> {
+        self.skipped_code.as_deref()
     }
 
     fn observe_file_epoch(&mut self, cause: &MethodRef, tier: OperandTier) {
@@ -40107,7 +40122,13 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                 return self.io_paths.contains_key("?unknown-file:/");
             }
             if self.io_paths.contains_key(&Self::io_unknown_path_key(at)) {
-                return true;
+                // The embedder may show that no skipped code reaches `path`.
+                return at != "/"
+                    || self.io_paths.contains_key("?unknown-file:/")
+                    || !self
+                        .host
+                        .skipped_code()
+                        .is_some_and(|skipped| skipped.spares(path));
             }
             // A file whose contents are unknown above `path` is a file the model cannot
             // place `path` under: counted as a whole.
@@ -40511,6 +40532,9 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     pub(crate) fn io_mark_path_unknown(&mut self, path: &str) {
         // w1220 P5: a root mark no counted call names is a ladder transition of its own
         // (`io_epoch::ladder`). `io_set_epoch` records its cause and inserts directly.
+        if path == "/" {
+            self.note_paths_changed(&[]);
+        }
         if path == "/" && !self.io_file_unknown("/") {
             io_epoch::ladder::note_direct();
         } else if io_epoch::ladder::causes_on() {

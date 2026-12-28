@@ -546,7 +546,16 @@ pub(crate) fn run<'vm>(
     }
     // Match `ticks`: the resolver verified the minecraft builtin. Seed the game-side
     // WorldVersion after interpreter bootstrap and before opening the bridge.
-    let host = host.with_game_version(real::MINECRAFT);
+    // What it knows about the code this launch skips (docs/hotspot/sandbox.md, "Paths the root
+    // mark spares").
+    let reach = std::sync::Arc::new(crate::path_reach::PathReach::new(
+        &fabric.as_ref().expect("fabric plan").paths,
+        entrypoints.iter().map(|(_, entry)| entry.class.clone()),
+        server,
+    ));
+    let host = host
+        .with_game_version(real::MINECRAFT)
+        .with_skipped_code(std::sync::Arc::clone(&reach) as _);
     // The bridge takes the jar by shared reference.
     let jar = std::sync::Arc::new(jar);
     let facts = facts?;
@@ -710,10 +719,14 @@ pub(crate) fn run<'vm>(
                 .as_ref()
                 .and_then(|plan| plan.entry_failures.get(&index))
             {
+                reach.entrypoint_starts(&entry.class);
+                reach.entrypoint_ends(false);
                 failures.push(format!("{kind} {}: {reason}", entry.class));
                 continue;
             }
             if let Some(adapter) = &entry.adapter {
+                reach.entrypoint_starts(&entry.class);
+                reach.entrypoint_ends(false);
                 failures.push(format!("{}: adapter {adapter} not supported", entry.class));
                 continue;
             }
@@ -722,6 +735,7 @@ pub(crate) fn run<'vm>(
                 bridge::try_with(|s| s.begin_client_entrypoints()).map_err(|e| format!("{e:?}"))?;
             }
             let cls = env.new_string(&entry.class).map_err(|e| e.to_string())?;
+            reach.entrypoint_starts(&entry.class);
             let outcome = fabric::invoke(
                 env,
                 &cls,
@@ -729,7 +743,9 @@ pub(crate) fn run<'vm>(
                 kind,
                 fabric.as_ref().unwrap().slots[index],
             );
-            match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
+            let outcome = outcome.and_then(|v| v.l().map_err(|e| e.to_string()));
+            reach.entrypoint_ends(matches!(&outcome, Ok(o) if o.is_null()));
+            match outcome {
                 Ok(o) if o.is_null() => {
                     returned[index] = true;
                     ran += 1;
@@ -810,6 +826,10 @@ pub(crate) fn run<'vm>(
             report["entrypoint_results"] = results.into();
             super::report_undrained_client_tasks(report, undrained);
         };
+        if reach.spared() {
+            bridge::try_with(|s| s.backend.host().count_spared_paths())
+                .map_err(|fail| format!("report session: {fail:?}"))?;
+        }
         // The block each registered `BlockItem` places, as the interpreter settles it. It reads
         // the items' classes: a jar that changed on disk refuses the report (`State::read_jar`).
         bridge::try_with(|s| {
@@ -932,6 +952,7 @@ pub(crate) fn run<'vm>(
             if args.fabric_config.epoch_ladder {
                 report["fabric_epoch_ladder"] =
                     epoch_ladder_json(horizon_native_java::epoch_ladder::take());
+                report["fabric_paths_asked"] = json!(reach.report());
                 let refusals = bridge::try_with(|s| s.entity_refusals.take())
                     .ok()
                     .flatten();

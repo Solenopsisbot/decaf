@@ -1316,7 +1316,9 @@ impl<H: Host> Runtime<'_, H> {
     // ambiguous direct write. A directory creation cannot replace an existing
     // file below that directory. Creating the exact declared name still matters.
     pub(crate) fn io_session_mutation(&self, r: &MethodRef) -> bool {
-        (self.host.session_config_paths().is_some() || self.host.session_folder_paths().is_some())
+        (self.host.session_config_paths().is_some()
+            || self.host.session_folder_paths().is_some()
+            || self.host.skipped_code().is_some())
             && (Self::io_changes_files(r)
                 || matches!(
                     (r.owner.as_str(), r.name.as_str()),
@@ -1342,6 +1344,9 @@ impl<H: Host> Runtime<'_, H> {
                     )
             )
         {
+            if let Some(skipped) = self.host.skipped_code() {
+                skipped.note_made(paths);
+            }
             for path in paths {
                 if self.host.session_config_file(path) {
                     self.io_mark_path_unknown(path);
@@ -1362,6 +1367,7 @@ impl<H: Host> Runtime<'_, H> {
     /// parent of a declared name further down, which would then be a file.
     /// A session folder is uncertain when the new name is in it, or can be the folder.
     pub(crate) fn io_taint_created_in(&mut self, directory: &str) {
+        self.note_paths_changed(&[directory.to_owned()]);
         let folders: Vec<String> = self
             .host
             .session_folder_paths()
@@ -1406,6 +1412,7 @@ impl<H: Host> Runtime<'_, H> {
 
     /// Session folders too: a change at, above or below one leaves all of it uncertain.
     pub(crate) fn io_taint_session_files(&mut self, paths: &[String]) {
+        self.note_paths_changed(paths);
         let files = self.host.session_config_paths().into_iter().flatten();
         let folders = self.host.session_folder_paths().into_iter().flatten();
         let affected: Vec<String> = files
@@ -1443,6 +1450,9 @@ impl<H: Host> Runtime<'_, H> {
         if !already {
             trace_epoch(cause, tier);
             self.host.observe_file_epoch(cause, tier);
+        }
+        if let Some(skipped) = self.host.skipped_code() {
+            skipped.note_skipped();
         }
         // Not `io_mark_path_unknown`, which records an untraced root mark as a direct one.
         self.io_insert_unknown_path("/");
