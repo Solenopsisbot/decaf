@@ -448,7 +448,34 @@ final class Policy {
             case "java/net/URL" -> switch (name) {
                 case "<init>" -> type.equals("(Ljava/lang/String;)V") ? Action.INIT : Action.REFUSE;
                 case "openStream" -> Action.MODEL;
+                // The connection over a selected mod jar (FabricSources.openJar); any other URL
+                // counts there. The Proxy overload is not modelled.
+                case "openConnection" -> type.equals("()Ljava/net/URLConnection;") ? Action.MODEL : Action.COUNT;
                 default -> urlLexical(name) ? Action.PASS : Action.COUNT;
+            };
+            // Only a connection FabricSources.openJar made answers (Boundary's GUARD).
+            case "java/net/JarURLConnection" -> switch (name + type) {
+                case "getManifest()Ljava/util/jar/Manifest;" -> Action.GUARD;
+                default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            };
+            // docs/hotspot/sandbox.md, "Ephemeral ports": `new ServerSocket(0)` binds a port the
+            // kernel picks, in this process, as the game's JVM would. The rewrite refuses any
+            // other port (Boundary.checkEphemeralPort). Nothing that accepts, connects or
+            // configures a socket runs.
+            case "java/net/ServerSocket" -> switch (name + type) {
+                case "<init>(I)V" -> Action.INIT;
+                case "getLocalPort()I", "isBound()Z", "isClosed()Z", "close()V" -> Action.GUARD;
+                default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            };
+            // docs/hotspot/sandbox.md, "Secure randomness": the JDK's default generator reads the
+            // same kernel source it reads in the game, and no draw can be predicted there either.
+            // Seeding (the seed can be written back to the device), named algorithms, providers
+            // and getInstanceStrong stay counted or refused.
+            case "java/security/SecureRandom" -> switch (name + type) {
+                case "<init>()V" -> Action.INIT;
+                case "nextBytes([B)V", "nextInt()I", "nextInt(I)I", "nextInt(II)I", "nextLong()J",
+                        "nextBoolean()Z", "nextFloat()F", "nextDouble()D" -> Action.PASS;
+                default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
             };
             case "java/net/Socket" -> name.equals("<init>") ?
                     (type.equals("()V") ? Action.PASS : Action.REFUSE) : Action.COUNT;

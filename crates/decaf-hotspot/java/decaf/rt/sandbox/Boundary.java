@@ -489,6 +489,19 @@ public final class Boundary {
         throw Bridge.refuse("java/net/URL#<init>(Ljava/lang/String;)V");
     }
 
+    public static void refuseSubclass(String key) {
+        throw Bridge.refuse(key);
+    }
+
+    /**
+     * The rewrite's check before {@code new ServerSocket(port)}. Port 0 asks the kernel for a free
+     * port, whoever else is running. Whether a named port is free depends on what the game and its
+     * host have bound by then, which this process does not reproduce.
+     */
+    public static void checkEphemeralPort(int port) {
+        if (port != 0) throw Bridge.refuse("java/net/ServerSocket#<init>(I)V");
+    }
+
     public static void checkInlineConstructor(String key) {
         if (InlineExecutor.inTask()) throw Bridge.refuse(key);
     }
@@ -2322,6 +2335,17 @@ public final class Boundary {
                         || !name.endsWith("Policy")) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+            } else if (owner.equals("java/net/ServerSocket")) {
+                // The rewrite makes only the JDK's own class, on an ephemeral port.
+                if (receiver.getClass() != java.net.ServerSocket.class) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+            } else if (owner.equals("java/net/JarURLConnection")) {
+                if (lookup.lookupClass().getClassLoader() instanceof ModClassLoader mod && mod.fabricSources() != null) {
+                    var opened = mod.fabricSources().readManifest((java.net.URLConnection) receiver);
+                    if (opened != null) return opened.manifest();
+                }
+                return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
             } else if (receiver instanceof Executor || receiver instanceof ThreadFactory ||
                     receiver instanceof java.net.http.HttpClient || receiver instanceof java.net.http.HttpClient.Builder) {
                 if (!Models.isLocalModel(receiver)) {

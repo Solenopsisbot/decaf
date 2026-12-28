@@ -214,6 +214,13 @@ final class Models {
             }
             return Boundary.counted(owner, name, desc, java.io.InputStream.class);
         }
+        if (owner.equals("java/net/URL") && name.equals("openConnection")) {
+            if (loader instanceof ModClassLoader mod && mod.fabricSources() != null) {
+                var connection = mod.fabricSources().openJar((URL) args[0]);
+                if (connection != null) return connection;
+            }
+            return Boundary.countedWithOperands(owner, name, desc, URLConnection.class, args);
+        }
         if (owner.equals("java/net/URI")) {
             String url = (String) Boundary.model(owner, name, desc, new String[] {args[0].toString()});
             return url == null ? null : url(URI.create(url), url);
@@ -691,7 +698,8 @@ final class Models {
 
     private static Object random(String name, String desc, Object[] args) {
         var random = (java.util.Random) args[0];
-        if (random instanceof java.security.SecureRandom || isUnseeded(random)) {
+        // A SecureRandom's draws are the JDK's own (Policy). Seeding one may write to the device.
+        if (random instanceof java.security.SecureRandom ? name.equals("setSeed") : isUnseeded(random)) {
             Class<?> result = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();
             return Boundary.counted("java/util/Random", name, desc, result);
         }
