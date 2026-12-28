@@ -4626,34 +4626,14 @@ const ITEM_SUPER_ONLY_SUBCLASSES: [(&str, &str, usize); 3] = [
 
 impl StdHost {
     /// Count, unanswered, one of the [`ITEM_SUPER_ONLY_SUBCLASSES`] constructors: for an
-    /// embedder that knows a selected game-target mixin names the class, so its 26.3 body may not
-    /// be the one that runs. `None` (nothing counted) for any other member, and for a constructor
-    /// the launch's own selection proves untouched ([`Self::super_only_item_constructor_kept`]).
+    /// embedder that knows a selected game-target mixin names the class, so its 26.3 body is not
+    /// the one that runs. `None` (nothing counted) for any other member.
     pub fn count_super_only_item_constructor(
         &mut self,
         r: &MethodRef,
     ) -> Option<Result<Value, NativeError>> {
-        (r.name == "<init>"
-            && super_only_item_properties(&r.owner, &r.descriptor).is_some()
-            && !self.super_only_item_constructor_kept(r))
-        .then(|| self.unknown_host_call(r))
-    }
-
-    /// Whether every selected Mixin on this item class leaves the constructor and `asItem` as
-    /// 26.3 has them: none has code in either, and none's field initializers, which run in every
-    /// constructor, store a vanilla field. Only a whole, read selection proves it: `Absent` does
-    /// not, since the caller asks because a Mixin does name the class.
-    fn super_only_item_constructor_kept(&self, r: &MethodRef) -> bool {
-        matches!(self.game_mixins(), GameMixins::Selected(_))
-            && [
-                ("<init>", r.descriptor.as_str()),
-                ("asItem", "()Lnet/minecraft/world/item/Item;"),
-            ]
-            .into_iter()
-            .all(|(name, descriptor)| {
-                self.game_method_exact(&r.owner, name, descriptor)
-                    && self.game_method_untouched(&r.owner, name, descriptor, &|_| false)
-            })
+        (r.name == "<init>" && super_only_item_properties(&r.owner, &r.descriptor).is_some())
+            .then(|| self.unknown_host_call(r))
     }
 }
 
