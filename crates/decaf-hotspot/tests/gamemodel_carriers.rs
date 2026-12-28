@@ -21026,7 +21026,11 @@ fn a_simple_recipe_codec_is_only_stored() {
                     "{make} new net.minecraft.world.item.crafting.RecipeSerializer<{RECIPE}>(map, null).codec().keys(JavaOps.INSTANCE);"
                 ),
                 Some("crafting/RecipeSerializer#codec()"),
-                &[(call, 1), (new, 1), ("crafting/RecipeSerializer#codec()", 1)][..],
+                &[
+                    (call, 1),
+                    (new, 1),
+                    ("crafting/RecipeSerializer#codec()", 1),
+                ][..],
             ),
             (
                 "recipe_keys",

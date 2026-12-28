@@ -3948,6 +3948,55 @@ impl StdHost {
         })
     }
 
+    /// Whether no selected game Mixin has code in `ConditionalEffect.codec(Codec)` or in the lambda
+    /// that lists its two fields (javap of 26.3). The rest is DFU's `RecordCodecBuilder.create`.
+    /// `Absent`: true; `Pending`: false.
+    pub fn conditional_effect_codec_exact(&self) -> bool {
+        const EFFECT: &str = "net/minecraft/world/item/enchantment/ConditionalEffect";
+        [
+            (
+                "codec",
+                "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+            ),
+            (
+                "lambda$codec$0",
+                "(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/kinds/App;",
+            ),
+        ]
+        .into_iter()
+        .all(|(name, descriptor)| self.game_method_unselected(EFFECT, name, descriptor))
+    }
+
+    /// [`Self::conditional_effect_codec_exact`] for `SingleItemRecipe.simpleMapCodec(Factory)`,
+    /// which ends in `RecordCodecBuilder.mapCodec`.
+    pub fn simple_recipe_codec_exact(&self) -> bool {
+        const RECIPE: &str = "net/minecraft/world/item/crafting/SingleItemRecipe";
+        [
+            (
+                "simpleMapCodec",
+                "(Lnet/minecraft/world/item/crafting/SingleItemRecipe$Factory;)Lcom/mojang/serialization/MapCodec;",
+            ),
+            (
+                "lambda$simpleMapCodec$0",
+                "(Lnet/minecraft/world/item/crafting/SingleItemRecipe$Factory;Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/kinds/App;",
+            ),
+        ]
+        .into_iter()
+        .all(|(name, descriptor)| self.game_method_unselected(RECIPE, name, descriptor))
+    }
+
+    /// Whether this is `new RecipeSerializer(codec, streamCodec)` on an object the JVM allocated: a
+    /// record constructor that stores its two arguments and reads neither (javap of 26.3), so it
+    /// counts with a counted codec as it does with a real one. A selected Mixin with code in it may
+    /// read them: then a counted argument is refused as before.
+    pub fn stores_recipe_codecs(&self, r: &MethodRef, receiver: Option<&Value>) -> bool {
+        r.owner == crate::runtime::recipe_serializer::OWNER
+            && r.name == "<init>"
+            && r.descriptor == crate::runtime::recipe_serializer::INIT_DESC
+            && receiver.and_then(crate::runtime::jar_object::object_class) == Some(r.owner.as_str())
+            && self.game_method_unselected(&r.owner, &r.name, &r.descriptor)
+    }
+
     /// Whether no selected game Mixin has code in `ExtraCodecs.nonEmptyHolderSet(Codec)` or in the
     /// two lambdas its result keeps (javap of 26.3). The rest is `Codec.validate`. `Absent`: true;
     /// `Pending`: false.
