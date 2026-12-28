@@ -1568,6 +1568,82 @@ fn entrypoints_added_to_the_loader_storage_run_in_their_stage() {
     );
 }
 
+/// Closing a stream over `FileDescriptor.out` or `.err` closes that descriptor for every other
+/// stream over it. The probe's answers are the running JDK's own, taken in a plain JVM first, and
+/// each descriptor's one close is counted.
+#[test]
+fn a_closed_console_descriptor_answers_as_the_jdk_does() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("console");
+    let loader = inputs.loader.to_str().unwrap();
+    let probe = work.0.join("ConsoleProbe.java");
+    let stream = "java/io/FileOutputStream#close()V";
+    let print = "java/io/PrintStream#close()V";
+    for (out, err, closes) in [
+        ("stream", "system", vec![(stream, 1), (print, 1)]),
+        ("pending", "wrapper", vec![(stream, 2)]),
+        ("system", "pending", vec![(stream, 1), (print, 1)]),
+    ] {
+        let source = include_str!("modmeta/ConsoleProbe.java")
+            .replace("@OUT@", out)
+            .replace("@ERR@", err);
+        fs::write(&probe, &source).unwrap();
+        let plain = work.0.join("plain");
+        javac(&["-cp", loader], std::slice::from_ref(&probe), &plain);
+        let log = work.0.join("log");
+        let ran = Command::new("java")
+            .arg("-cp")
+            .arg(format!("{}:{loader}", plain.display()))
+            .args(["probe.ConsoleProbe", out, err])
+            .arg(&log)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+        let expected = fs::read_to_string(&log).unwrap();
+        assert!(
+            expected.contains("one java.io.IOException: Stream Closed"),
+            "{expected}"
+        );
+        // Nothing written after the close reaches the descriptor.
+        assert_eq!(
+            String::from_utf8(ran.stdout).unwrap(),
+            "a file stream\na print stream\n"
+        );
+        fs::write(&probe, source.replace("@EXPECTED@", &expected)).unwrap();
+        let classes = work.0.join("classes");
+        javac(&["-cp", loader], std::slice::from_ref(&probe), &classes);
+        let meta = serde_json::json!({
+            "schemaVersion": 1, "id": "console", "version": "1",
+            "entrypoints": {"main": ["probe.ConsoleProbe"]},
+        });
+        let mut entries = vec![("fabric.mod.json".to_owned(), meta.to_string().into_bytes())];
+        for file in fs::read_dir(classes.join("probe")).unwrap() {
+            let file = file.unwrap();
+            let name = file.file_name().into_string().unwrap();
+            entries.push((format!("probe/{name}"), fs::read(file.path()).unwrap()));
+        }
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect();
+        let path = work.0.join("console.jar");
+        fs::write(&path, jar(&entries)).unwrap();
+        let report = launch(&inputs, "main", &[path]);
+        assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+        assert_eq!(
+            counted(&report),
+            closes
+                .into_iter()
+                .map(|(name, count)| (name.to_owned(), count))
+                .collect(),
+            "{report}"
+        );
+        assert_ne!(report["verdict"], "ran-clean", "{report}");
+    }
+}
+
 /// realpack-r6: a resolve-only launch (`DECAF_RESOLVE_ONLY`) writes its report to
 /// `--report-file`, as every other launch does, instead of to stdout past an empty file.
 #[test]
