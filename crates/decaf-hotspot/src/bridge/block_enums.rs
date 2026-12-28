@@ -15,6 +15,8 @@ const GET_MEMBER: &str =
     "(Lnet/minecraft/data/BlockFamily$Variant;)Lnet/minecraft/world/level/block/Block;";
 const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorType";
 const DYE: &str = "net/minecraft/world/item/DyeColor";
+const REPRESENTABLE: &str = "net/minecraft/util/StringRepresentable";
+const ENUM_CODEC: &str = "net/minecraft/util/StringRepresentable$EnumCodec";
 const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
 const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
 const PACK: &str = "net/minecraft/server/packs/PackType";
@@ -230,6 +232,46 @@ impl State {
                 };
                 self.encode_value(env, color, "Lnet/minecraft/world/level/material/MapColor;")?
             }
+            // `CODEC.byName(name)`, or the second argument for its null. The codec of an enum with
+            // no more than 16 constants walks `values()` for `getSerializedName().equals(name)`,
+            // so a null or unknown name gives the fallback.
+            (
+                RouteKind::Static,
+                DYE,
+                "byName",
+                "(Ljava/lang/String;Lnet/minecraft/world/item/DyeColor;)Lnet/minecraft/world/item/DyeColor;",
+                2,
+            ) if recv.is_null()
+                && [DYE, REPRESENTABLE, ENUM_CODEC]
+                    .iter()
+                    .all(|class| self.backend.host().game_class_exact(class)) =>
+            {
+                let args = args.expect("two arguments");
+                let name = env.get_object_array_element(args, 0)?;
+                let fallback = env.get_object_array_element(args, 1)?;
+                if !fallback.is_null() && self.block_enum_name(env, &fallback, DYE)?.is_none() {
+                    return Ok(None);
+                }
+                let known = if name.is_null() {
+                    None
+                } else {
+                    let name = string_value(env, &JString::from(name))?;
+                    StdHost::DYE_COMPONENTS
+                        .into_iter()
+                        .find(|(_, literal, _)| *literal == name)
+                };
+                match known {
+                    Some((constant, _, _)) => {
+                        let desc = format!("L{DYE};");
+                        if !self.routes.fact_static_field(DYE, constant, &desc) {
+                            return Ok(None);
+                        }
+                        self.require_initialized(DYE)?;
+                        env.get_static_field(DYE, constant, desc)?.l()?
+                    }
+                    None => fallback,
+                }
+            }
             // The body is `aload_0; getfield directory; areturn`. The constructor's 6..8 is the
             // only store of that final field, from the literal <clinit> passes third (`ldc
             // "assets"` at 7, `ldc "data"` at 22). A selected Mixin that may change any of that,
@@ -413,6 +455,7 @@ mod tests {
                 "plane_iterators_walk_the_live_directions" => 6,
                 "dye_ids_are_the_constructor_arguments" => 5,
                 "pack_directories_are_the_constructor_arguments" => 5,
+                "mixed_dye_names_and_set_type_builders_are_counted" => 6,
                 "sound_types_hash_by_identity_unless_mixed" => 7,
                 _ => 1,
             };
@@ -460,6 +503,71 @@ mod tests {
         let mut selection = Selection::default();
         selection.mark_incomplete(&[class.to_owned()].into());
         GameMixins::Selected(selection.into())
+    }
+
+    /// A selected Mixin that may change `DyeColor`, its codec, a set type or Fabric's builder
+    /// leaves `DyeColor.byName` and `BlockSetTypeBuilder.copyOf` counted.
+    #[test]
+    fn mixed_dye_names_and_set_type_builders_are_counted() {
+        const SET: &str = "net/minecraft/world/level/block/state/properties/BlockSetType";
+        const BUILDER: &str =
+            "net/fabricmc/fabric/api/object/builder/v1/block/type/BlockSetTypeBuilder";
+        on_pinned_shims("mixed_dye_names_and_set_type_builders_are_counted", |env| {
+            let index: usize = std::env::var("DECAF_BLOCK_ENUM_CHILD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let (mixed, names, builders) = [
+                (ARMOR, true, true),
+                (DYE, false, true),
+                (REPRESENTABLE, false, true),
+                (ENUM_CODEC, false, true),
+                (SET, true, false),
+                (BUILDER, true, false),
+            ][index];
+            let oak = env
+                .call_static_method(SET, "$decaf$get$OAK", format!("()L{SET};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            with(|s| s.backend.host().install_game_mixins(incomplete(mixed)));
+            let name = env.new_string("lime").unwrap();
+            let before = count();
+            let found = env
+                .call_static_method(
+                    DYE,
+                    "byName",
+                    format!("(Ljava/lang/String;L{DYE};)L{DYE};"),
+                    &[JValue::Object(&name), JValue::Object(&JObject::null())],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env));
+            if names {
+                let lime = dye(env, "LIME");
+                assert!(env.is_same_object(found?, lime).unwrap(), "{mixed}");
+                assert_eq!(count(), before, "{mixed}");
+            } else {
+                let error = found.unwrap_err();
+                assert!(error.contains("DyeColor#byName"), "{mixed}: {error}");
+                assert_eq!(count(), before + 1, "{mixed}");
+            }
+            let before = count();
+            let copy = env.call_static_method(
+                BUILDER,
+                "copyOf",
+                format!("(L{SET};)L{BUILDER};"),
+                &[JValue::Object(&oak)],
+            );
+            assert_eq!(count() - before, usize::from(!builders), "{mixed}");
+            if builders {
+                let copy = copy
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(!copy.is_null());
+            } else if copy.is_err() {
+                crate::java_error(env);
+            }
+            Ok(())
+        });
     }
 
     /// Every constant's three text getters on the pinned shims, then the Mixin

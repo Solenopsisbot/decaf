@@ -7328,13 +7328,25 @@ public class CodecFields {{
             .<Object>xmap(v -> { throw new AssertionError(); }, v -> { throw new AssertionError(); }).fieldOf("count");
         if (!count.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("count")))
             throw new AssertionError("count key");
+        // Wover maps an array codec over a list of these. DFU puts the list's name into the
+        // mapped codec at once, so the element's name is the dispatch codec's own text.
+        var effects = net.minecraft.world.item.consume_effects.ConsumeEffect.CODEC;
+        var array = effects.listOf().<Object>xmap(v -> { throw new AssertionError(); }, v -> { throw new AssertionError(); });
+        if (!array.toString().matches("ListCodec\\[KeyDispatchCodec\\[.+\\]\\]\\[xmapped\\]")
+                || !array.toString().equals(effects.listOf().xmap(v -> v, v -> v).toString()))
+            throw new AssertionError(array);
+        var foods = net.minecraft.world.food.FoodProperties.DIRECT_CODEC.optionalFieldOf("food");
+        if (!foods.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("food")))
+            throw new AssertionError("food key");
         "#,
         &facts,
     );
     assert_eq!(fields["failed"], serde_json::json!([]), "{fields}");
     let counts = hotspot_counts(&fields);
-    assert_eq!(counts.len(), 8, "{fields}");
+    assert_eq!(counts.len(), 10, "{fields}");
     for (member, expected) in [
+        ("ConsumeEffect#CODEC", 1),
+        ("FoodProperties#DIRECT_CODEC", 1),
         ("ContextIntProviders#DIRECT_CODEC", 1),
         ("com/mojang/serialization/Codec#xmap", 1),
         ("LootItemCondition#CODEC", 1),
@@ -10083,6 +10095,216 @@ public class Materials {
         &run_cp,
         "-Ddecaf.rewrite.cache=off",
         &jar,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(hotspot_counts(&report), [], "{report}");
+}
+
+/// A mod's set types and wood types, from Fabric API's builders and the game's constructors, are
+/// real records of what the mod gave: Better End and Wover copy a vanilla type under a new name.
+#[test]
+fn mod_made_wood_types_keep_what_the_mod_gave_them() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "wood-types";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name: &str, body: &str| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/Woods.java",
+            &format!(
+                r#"package probe;
+import net.fabricmc.fabric.api.object.builder.v1.block.type.*;
+import net.minecraft.resources.Identifier;
+import net.minecraft.sounds.*;
+import net.minecraft.world.level.block.SoundType;
+import net.minecraft.world.level.block.state.properties.*;
+public class Woods {{
+    private static void check(boolean ok, Object what) {{
+        if (!ok) throw new AssertionError(what);
+    }}
+    private static Identifier id(String path) {{
+        return Identifier.fromNamespaceAndPath("demo", path);
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let report = launch(
+        "wood_types",
+        r#"
+        var iron = BlockSetTypeBuilder.copyOf(BlockSetType.IRON);
+        var made = iron.register(id("ash"));
+        check(made.name().equals("demo:ash") && made != BlockSetType.IRON, made.name());
+        check(!made.canOpenByHand() && made.canOpenByHand() == BlockSetType.IRON.canOpenByHand(), "hand");
+        check(made.canOpenByWindCharge() == BlockSetType.IRON.canOpenByWindCharge(), "wind");
+        check(made.canButtonBeActivatedByArrows() == BlockSetType.IRON.canButtonBeActivatedByArrows(), "arrows");
+        check(made.pressurePlateSensitivity() == BlockSetType.IRON.pressurePlateSensitivity(), "plate");
+        check(made.soundType() == BlockSetType.IRON.soundType(), "sound");
+        check(made.doorClose() == SoundEvents.IRON_DOOR_CLOSE && made.doorOpen() == SoundEvents.IRON_DOOR_OPEN, "door");
+        check(made.buttonClickOn() == BlockSetType.IRON.buttonClickOn(), "button");
+        // A setter returns the builder, and a copy of the builder is its own.
+        var copy = BlockSetTypeBuilder.copyOf(iron);
+        check(iron.soundType(SoundType.CHERRY_WOOD) == iron && copy != iron, "builder");
+        check(iron.build(id("a")).soundType() == SoundType.CHERRY_WOOD, "set");
+        check(copy.build(id("b")).soundType() == BlockSetType.IRON.soundType(), "copied before");
+        check(made.soundType() == BlockSetType.IRON.soundType(), "built before");
+        check(copy.doorOpenSound(null).build(id("c")).doorOpen() == null, "null is kept");
+        // The builder's defaults are the short constructor's.
+        var plain = new BlockSetTypeBuilder().build(id("plain"));
+        var named = BlockSetType.register(new BlockSetType("demo:named"));
+        for (var type : new BlockSetType[] {plain, named}) {
+            check(type.canOpenByHand() && type.canOpenByWindCharge() && type.canButtonBeActivatedByArrows(), "all");
+            check(type.pressurePlateSensitivity() == BlockSetType.PressurePlateSensitivity.EVERYTHING, "every");
+            check(type.soundType() == SoundType.WOOD, "wood");
+            check(type.doorClose() == SoundEvents.WOODEN_DOOR_CLOSE, "doorClose");
+            check(type.trapdoorOpen() == SoundEvents.WOODEN_TRAPDOOR_OPEN, "trapdoorOpen");
+            check(type.pressurePlateClickOff() == SoundEvents.WOODEN_PRESSURE_PLATE_CLICK_OFF, "plateOff");
+            check(type.buttonClickOn() == SoundEvents.WOODEN_BUTTON_CLICK_ON, "buttonOn");
+        }
+        check(BlockSetType.register(made) == made, "register gives its argument");
+        var wood = WoodTypeBuilder.copyOf(WoodType.CRIMSON).fenceGateOpenSound(SoundEvents.IRON_DOOR_OPEN)
+            .register(id("ash"), made);
+        check(wood.name().equals("demo:ash") && wood.setType() == made, "wood");
+        check(wood.soundType() == WoodType.CRIMSON.soundType(), "wood sound");
+        check(wood.hangingSignSoundType() == WoodType.CRIMSON.hangingSignSoundType(), "sign");
+        check(wood.fenceGateClose() == WoodType.CRIMSON.fenceGateClose(), "gate");
+        check(wood.fenceGateOpen() == SoundEvents.IRON_DOOR_OPEN, "gate open");
+        var second = new WoodType("demo:second", named);
+        check(second.setType() == named && second.soundType() == SoundType.WOOD
+            && second.hangingSignSoundType() == SoundType.HANGING_SIGN
+            && second.fenceGateClose() == SoundEvents.FENCE_GATE_CLOSE, "second");
+        check(WoodTypeBuilder.copyOf(second).build(id("third"), null).setType() == null, "third");
+        "#,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(hotspot_counts(&report), [], "{report}");
+    for (name, body, member) in [
+        // What the types map holds is asked of the game.
+        (
+            "values",
+            "BlockSetTypeBuilder.copyOf(BlockSetType.OAK).register(id(\"ash\")); BlockSetType.values().count();",
+            "BlockSetType#values",
+        ),
+        // A sound the host does not know is no setter's argument.
+        (
+            "unknown_sound",
+            "var b = new BlockSetTypeBuilder(); b.doorOpenSound(SoundEvent.createFixedRangeEvent(null, 1f)); b.build(id(\"ash\")).name();",
+            "SoundEvent#createFixedRangeEvent",
+        ),
+        (
+            "unknown_flag",
+            "var b = new BlockSetTypeBuilder(); b.openableByHand(Runtime.getRuntime().maxMemory() == 0); b.build(id(\"ash\")).name();",
+            "BlockSetTypeBuilder#",
+        ),
+        (
+            "no_id",
+            "new WoodTypeBuilder().build(null, BlockSetType.OAK).name();",
+            "WoodTypeBuilder#build",
+        ),
+    ] {
+        let report = launch(name, body);
+        let failed = report["failed"].to_string();
+        assert!(failed.contains(member), "{name}: {report}");
+        assert!(
+            hotspot_counts(&report)
+                .iter()
+                .any(|(key, _)| key.contains(member)),
+            "{name}: {report}"
+        );
+    }
+}
+
+/// The `ColorCollection` constants of `Items` hold the items of the registry, one record each:
+/// Farmer's Delight, Better Nether and Traveler's Backpack read `Items.DYE` while they start.
+#[test]
+fn vanilla_item_colors_are_the_registry_items() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "item-colors";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name: &str, body: &str| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/Dyes.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.item.*;
+import net.minecraft.world.level.block.*;
+public class Dyes {{
+    private static void check(boolean ok, Object what) {{
+        if (!ok) throw new AssertionError(what);
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let report = launch(
+        "item_colors",
+        r#"
+        check(Items.DYE == Items.DYE && Items.DYE != Items.WOOL, "one record each");
+        check(Items.DYE.asList().size() == 16, "size");
+        check(Items.DYE.pick(DyeColor.LIGHT_BLUE) == Items.DYE.lightBlue(), "pick");
+        check(BuiltInRegistries.ITEM.getKey(Items.DYE.red()).toString().equals("minecraft:red_dye"), "red dye");
+        check(BuiltInRegistries.ITEM.getKey(Items.DYED_TERRACOTTA.white()).toString()
+            .equals("minecraft:white_terracotta"), "terracotta");
+        check(Items.WOOL.black() == Blocks.WOOL.black().asItem(), "the block's item");
+        check(DyeColor.byName("light_blue", null) == DyeColor.LIGHT_BLUE, "by name");
+        check(DyeColor.byName("LIGHT_BLUE", DyeColor.RED) == DyeColor.RED, "case matters");
+        check(DyeColor.byName("mauve", null) == null, "no fallback");
+        check(DyeColor.byName(null, DyeColor.LIME) == DyeColor.LIME, "null name");
+        "#,
     );
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
     assert_eq!(hotspot_counts(&report), [], "{report}");

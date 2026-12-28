@@ -19,7 +19,9 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.function.BiFunction;
@@ -219,6 +221,7 @@ public final class DfuCodecs {
             "net/minecraft/advancements/predicates/CollectionPredicate";
     private static final String MOB_EFFECT = "net/minecraft/world/effect/MobEffect";
     private static final String MOB_EFFECT_INSTANCE = "net/minecraft/world/effect/MobEffectInstance";
+    private static final String CONSUME_EFFECT = "net/minecraft/world/item/consume_effects/ConsumeEffect";
 
     private static final ClassDesc DFU_CODECS_DESC = ClassDesc.ofInternalName("decaf/rt/DfuCodecs");
     private static final ClassDesc FN_DESC = ClassDesc.of("java.util.function.Function");
@@ -350,7 +353,8 @@ public final class DfuCodecs {
         Object patchNameCodec;
         Supplier<String> notTag;
         Object blockStateNameCodec;
-        Object particleNameCodec;
+        /** By owner, the codec whose name a registry-dispatched {@code CODEC} field has. */
+        final Map<String, Object> dispatchNameCodecs = new HashMap<>();
         Object conditionNameCodec;
         Object processorNameCodec;
         String rgbName;
@@ -5177,14 +5181,16 @@ public final class DfuCodecs {
                 }
                 return state.conditionNameCodec.toString();
             }
-            case "net/minecraft/core/particles/ParticleTypes" -> {
-                if (state.particleNameCodec == null) {
-                    // 26.3 ParticleTypes.<clinit> 1466..1489.
+            case "net/minecraft/core/particles/ParticleTypes", CONSUME_EFFECT -> {
+                // 26.3 ParticleTypes.<clinit> 1466..1489 and ConsumeEffect.<clinit> 0..23.
+                Object named = state.dispatchNameCodecs.get(owner);
+                if (named == null) {
                     Object type = buildRegistryByNameLazyCodec(codec, result, parent, owner, "CODEC", desc);
-                    state.particleNameCodec = invokeUnwrapped(codec.getMethod("dispatch", Function.class, Function.class),
+                    named = invokeUnwrapped(codec.getMethod("dispatch", Function.class, Function.class),
                             type, unused, unused);
+                    state.dispatchNameCodecs.put(owner, named);
                 }
-                return state.particleNameCodec.toString();
+                return named.toString();
             }
             default -> { return null; }
         }

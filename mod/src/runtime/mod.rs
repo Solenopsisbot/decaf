@@ -75256,6 +75256,8 @@ mod vendored_game_rules_oracle_tsv;
 mod vendored_generated_nested_real_java25_txt;
 #[path = "graph_mixins_26_3.tsv.rs"]
 mod vendored_graph_mixins_26_3_tsv;
+#[path = "item_color_collections_26_3.tsv.rs"]
+mod vendored_item_color_collections_26_3_tsv;
 #[path = "jarjar_version_java25.txt.rs"]
 mod vendored_jarjar_version_java25_txt;
 #[path = "jdk_interface_methods_25.tsv.rs"]

@@ -69,6 +69,7 @@ mod transfer;
 mod vanilla_statics;
 mod vec3_values;
 mod voxel_shapes;
+mod wood_builders;
 mod worker_files;
 pub use attachment_targets::player_cloned;
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
@@ -7095,6 +7096,12 @@ impl State {
         // StructurePoolElement 0..25 stores byNameCodec().dispatch, a
         // MapCodecCodec. C2ME may put its SynchronizedCodec around that. Neither
         // class declares a registration default.
+        // ConsumeEffect 0..23 stores byNameCodec().dispatch and FoodProperties
+        // and Consumable 0..8 RecordCodecBuilder.create, all MapCodecCodecs.
+        // ItemUseAnimation 230..238 stores fromEnum's EnumCodec, ArmorType
+        // 106..114 and Rarity 82..90 fromValues' StringRepresentableCodec, the
+        // class it extends. BlockSetType and WoodType 10..31 store
+        // Codec.stringResolver, a Codec$2 from STRING.flatXmap.
         // A selected Mixin that could change the stored codec leaves the
         // read an ordinary counted placeholder.
         let biome = field.owner == "net/minecraft/world/level/biome/Biome"
@@ -7157,6 +7164,17 @@ impl State {
                         "CODEC"
                     )
                     | ("net/minecraft/world/timeline/Timeline", "CODEC")
+                    | (
+                        "net/minecraft/world/item/consume_effects/ConsumeEffect"
+                            | "net/minecraft/world/item/component/Consumable"
+                            | "net/minecraft/world/item/ItemUseAnimation"
+                            | "net/minecraft/world/item/Rarity"
+                            | "net/minecraft/world/item/equipment/ArmorType"
+                            | "net/minecraft/world/level/block/state/properties/BlockSetType"
+                            | "net/minecraft/world/level/block/state/properties/WoodType",
+                        "CODEC"
+                    )
+                    | ("net/minecraft/world/food/FoodProperties", "DIRECT_CODEC")
                     | (
                         "net/minecraft/world/attribute/EnvironmentAttributeMap",
                         "CODEC"
@@ -8174,6 +8192,11 @@ impl State {
         }
         if let Some(answer) =
             self.block_item_state_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
+            return Ok(answer);
+        }
+        if let Some(answer) =
+            self.wood_builder_answer(env, &route, receiver.as_ref(), recv, args)?
         {
             return Ok(answer);
         }
@@ -10083,6 +10106,7 @@ pub(crate) enum Produced<'l> {
     PossibleStates(Value, JObject<'l>),
     BlockRecord(block_records::Read),
     Equipment(equipment::Call<'l>),
+    WoodBuilder(wood_builders::Call<'l>),
     /// JVM-owned item values (`item_values.rs`), run with the state released.
     ItemValue(item_values::Call<'l>),
     /// A mod's own `Holder$Reference` (`holder_references.rs`), run with the state released.
@@ -11326,6 +11350,15 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::WoodBuilder(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::EntityTypeTest(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
@@ -12032,7 +12065,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: COLOR_COLLECTION,
         pin: PinPolicy::WhenHostStronglyReachable(
-            "only Items.DYED_BUNDLE, Items.DYED_SHULKER_BOX and the 18 captured Blocks ColorCollection statics (colors::static_root_key), never an instance created by a constructor, create, map or prefixWithColor",
+            "only the 20 captured Items and 18 captured Blocks ColorCollection statics (colors::static_root_key), never an instance created by a constructor, create, map or prefixWithColor",
         ),
         why: "Fabric fdcd7c055 only, final Record, no interfaces, routed Object methods, verified by Carriers.isColorCollectionShim",
     },
