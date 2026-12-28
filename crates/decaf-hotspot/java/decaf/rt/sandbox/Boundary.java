@@ -2199,6 +2199,8 @@ public final class Boundary {
                 }
             } else if (owner.equals(Watches.SERVICE) || owner.equals(Watches.KEY)) {
                 return Watches.guarded(receiver, owner, name, desc, args, result);
+            } else if (owner.equals(FileKinds.ATTRIBUTES)) {
+                return FileKinds.guarded(receiver, owner, name, desc, args, result);
             } else if (owner.equals("java/nio/file/DirectoryStream")) {
                 // realpack-r7: only a stream the JDK opened over a jar root (`JarRoots`). A
                 // mod's own `DirectoryStream` never gets here (its own method is selected), and

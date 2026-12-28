@@ -330,6 +330,9 @@ final class Models {
                 }
             }
         }
+        if (owner.equals("java/nio/file/Files") && FileKinds.answers(name, desc, args)) {
+            return FileKinds.read(owner, name, desc, args);
+        }
         if (owner.equals("java/nio/file/Files") && !Policy.nioModel(name)) {
             // Counted, exactly as the COUNT plan this member had before realpack-r7.
             Class<?> result = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();

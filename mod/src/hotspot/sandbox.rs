@@ -2178,6 +2178,32 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
             {
                 return host.unknown_operand_call(call).map(Answer::Value);
             }
+            // `FileKinds`: the interpreter's own call decides whether the path is there, throws or
+            // counts. Its snapshot lives in its own run, so what the path is comes from the rule
+            // the snapshot was made by. Null is a counted call.
+            if call.name == "readAttributes" {
+                let empty =
+                    HostRef::new(HostKind::UnknownArray, "[Ljava/nio/file/LinkOption;#empty");
+                let basic = HostRef::new(
+                    HostKind::Class,
+                    "java/nio/file/attribute/BasicFileAttributes",
+                );
+                let snapshot = runtime.invoke_static_site_with_args(
+                    &call.owner,
+                    &call.name,
+                    &call.descriptor,
+                    &[path, Value::Host(basic), Value::Host(empty)],
+                    host,
+                )?;
+                if matches!(&snapshot, Value::Host(h) if h.kind() == HostKind::UnknownValue) {
+                    return Ok(Answer::Value(Value::Ref(None)));
+                }
+                let folder = text
+                    .as_deref()
+                    .is_some_and(|text| host.io_is_directory(text));
+                let kind = if folder { "folder" } else { "file" };
+                return Ok(Answer::Value(Value::Ref(Some(kind.into()))));
+            }
             if let Some(value) = vfs_helper(host, call, &path, &args)? {
                 return file_answer(host, call, counted_path(call, text.as_deref(), value));
             }
@@ -2300,7 +2326,7 @@ fn file_effect(call: &MethodRef, write: bool) -> bridge::FileEffect {
             "exists" | "notExists" | "isDirectory" | "isRegularFile" | "isFile"
             | "isSymbolicLink" | "isReadable" | "isWritable" | "isExecutable" | "isHidden"
             | "canRead" | "canWrite" | "canExecute" | "isSameFile" | "getCanonicalPath"
-            | "getCanonicalFile" | "toURI" => FileEffect::Exists,
+            | "getCanonicalFile" | "toURI" | "readAttributes" => FileEffect::Exists,
             "list" | "listFiles" | "newDirectoryStream" => FileEffect::List,
             "walk" | "find" => FileEffect::Walk,
             _ => FileEffect::Read,

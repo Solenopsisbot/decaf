@@ -2178,6 +2178,32 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
             {
                 return host.unknown_operand_call(call).map(Answer::Value);
             }
+            // `FileKinds`: the interpreter's own call decides whether the path is there, throws or
+            // counts. Its snapshot lives in its own run, so what the path is comes from the rule
+            // the snapshot was made by. Null is a counted call.
+            if call.name == "readAttributes" {
+                let empty =
+                    HostRef::new(HostKind::UnknownArray, "[Ljava/nio/file/LinkOption;#empty");
+                let basic = HostRef::new(
+                    HostKind::Class,
+                    "java/nio/file/attribute/BasicFileAttributes",
+                );
+                let snapshot = runtime.invoke_static_site_with_args(
+                    &call.owner,
+                    &call.name,
+                    &call.descriptor,
+                    &[path, Value::Host(basic), Value::Host(empty)],
+                    host,
+                )?;
+                if matches!(&snapshot, Value::Host(h) if h.kind() == HostKind::UnknownValue) {
+                    return Ok(Answer::Value(Value::Ref(None)));
+                }
+                let folder = text
+                    .as_deref()
+                    .is_some_and(|text| host.io_is_directory(text));
+                let kind = if folder { "folder" } else { "file" };
+                return Ok(Answer::Value(Value::Ref(Some(kind.into()))));
+            }
             if let Some(value) = vfs_helper(host, call, &path, &args)? {
                 return file_answer(host, call, counted_path(call, text.as_deref(), value));
             }
@@ -2300,7 +2326,7 @@ fn file_effect(call: &MethodRef, write: bool) -> bridge::FileEffect {
             "exists" | "notExists" | "isDirectory" | "isRegularFile" | "isFile"
             | "isSymbolicLink" | "isReadable" | "isWritable" | "isExecutable" | "isHidden"
             | "canRead" | "canWrite" | "canExecute" | "isSameFile" | "getCanonicalPath"
-            | "getCanonicalFile" | "toURI" => FileEffect::Exists,
+            | "getCanonicalFile" | "toURI" | "readAttributes" => FileEffect::Exists,
             "list" | "listFiles" | "newDirectoryStream" => FileEffect::List,
             "walk" | "find" => FileEffect::Walk,
             _ => FileEffect::Read,
@@ -2871,6 +2897,8 @@ mod tests {
             ("channelClass", 1),
             // Review round 3: a counted `String`, `int` or `MethodHandle` has no placeholder.
             ("bulkReadRange", 1),
+            // A counted `FileTime` is a final class: no placeholder.
+            ("attributesCounted", 1),
             // Fileio round 11c: the retired reader's counted `read()` (an `int`).
             ("r11cReaderAfterWholeWrite", 1),
             ("bulkReadClosedRange", 1),
@@ -3692,16 +3720,16 @@ mod tests {
                 ],
                 None,
             ),
-            // Round 4: the reader half is its own probe (`r3BufferedReader`): the second stream
+            // Round 4: the reader half is its own probe (`r3BufferedReader`): the write
             // counted here sets the epoch, which made the reader half's calls count.
+            // Full-pack parity: the second stream used to be counted too. The first writer has
+            // passed nothing on by then (its text is still in the `BufferedWriter`), so the file
+            // is empty either way and the second one opens and closes it exactly (rule 4, idle
+            // writers). The text the first one brings later is the count.
             (
                 "r3Buffered",
                 "opened",
-                &[
-                    ("java/io/FileOutputStream#<init>(Ljava/io/File;)V", 1),
-                    ("java/io/FileOutputStream#close()V", 1),
-                    ("java/io/FileWriter#write([CII)V", 1),
-                ],
+                &[("java/io/FileWriter#write([CII)V", 1)],
                 None,
             ),
             // Round 11b: a whole-file write under a reader goes ahead and retires it (rule 4),
@@ -3968,6 +3996,35 @@ mod tests {
                 &[
                     ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
                     ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
+                ],
+                None,
+            ),
+            (
+                "attributes",
+                "false,true,false,false|true,false,false,false|false,true,false,false|java.nio.file.NoSuchFileException: config/fp-kind-none|false|true",
+                &[],
+                None,
+            ),
+            (
+                "attributesCounted",
+                "decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused",
+                &[
+                    (
+                        "java/nio/file/Files#readAttributes(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;",
+                        2,
+                    ),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/attribute/BasicFileAttributes#fileKey()Ljava/lang/Object;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/attribute/BasicFileAttributes#lastModifiedTime()Ljava/nio/file/attribute/FileTime;",
+                        1,
+                    ),
                 ],
                 None,
             ),

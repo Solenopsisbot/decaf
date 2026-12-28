@@ -175,6 +175,7 @@ public final class FileStreams {
         // (`sun.nio.ch.SimpleAsynchronousFileChannelImpl`) is not its superclass, so, as for
         // the channel streams below, counted rather than mapped.
         if (type == AsyncFiles.Channel.class || type == FileChannels.Channel.class || Watches.standIn(type)
+                || FileKinds.standIn(type)
                 || InlineExecutor.class.isAssignableFrom(type)) {
             return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
         }

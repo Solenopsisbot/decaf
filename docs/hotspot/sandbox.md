@@ -1115,6 +1115,14 @@ Central, pinned by SHA-256; their classes are byte-identical to Iceberg 1.4.3.1'
 skipping it. CI has no decaf-hotspot test job (its inputs live in agentbox storage), so these run
 in the gates, as `RUNES_JAR` and the modmeta tests do.
 
+### File attributes
+
+`Files.readAttributes(path, BasicFileAttributes.class)` answers a stand-in (`FileKinds`) on a default path,
+with no option or `NOFOLLOW_LINKS`. The interpreter's own model decides whether the path is there, throws
+`NoSuchFileException` or counts the call. `isDirectory`, `isRegularFile`, `isSymbolicLink` and `isOther` are
+exact: they are a snapshot, and the model holds no links. Size, times and `fileKey` stay counted, and so
+does any other attribute type. Night-config 3.8's `FileWatcher.addWatch` asks this of every file it watches.
+
 ### Watch services
 
 `Path.getFileSystem()` on a default path and `FileSystems.getDefault()` answer the JDK's own
@@ -1569,6 +1577,9 @@ absolute-address `*FromAddress` methods (refused). Guava's `cache` takes executo
 A name is only a library while the parent defines it. A mod that bundles its own copy of a non-parent-first package
 (night-config or Jackson on Fabric) runs that copy as rewritten mod code: `ModClassLoader` registers
 `definesItself` through `Rewrite.localClasses`. Only one mod loader per JVM is supported, which is all Decaf runs.
+A lambda of such a copy is the mod's as well. No loader finds its hidden class `<host>$$Lambda/0x...` by name, so
+the host is asked for. Night-config 3.8 saves atomically with a lambda called through an interface of its own
+whose method is `run()V`, a SELECT site because of `Thread.run`; the call used to be counted and the move left out.
 
 **The generator.** `fixtures/LibraryGen.java` builds `LibraryMembers` from the jars on JDK 25. It is a taint
 analysis over the libraries' bytecode:

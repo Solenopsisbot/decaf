@@ -843,7 +843,7 @@ public final class FileProbe {
 
     /**
      * Finding 6: the buffered reader and writer are streams the session holds. A second stream
-     * under `newBufferedWriter` is counted; lines read through `newBufferedReader` are the
+     * under `newBufferedWriter` ends what the first one may write uncounted; lines read through `newBufferedReader` are the
      * file's. (A whole-file write under `newBufferedReader` was counted too, until round 11b's
      * rule 4 let it retire the reader.)
      */
@@ -1616,6 +1616,40 @@ public final class FileProbe {
     /** Any other member of it stays counted. */
     public static String defaultFileSystemStores() {
         return opened(() -> Path.of("config").getFileSystem().getFileStores());
+    }
+
+    private static final Class<java.nio.file.attribute.BasicFileAttributes> BASIC =
+            java.nio.file.attribute.BasicFileAttributes.class;
+
+    private static String kind(Path path, java.nio.file.LinkOption... options) throws Exception {
+        var kind = Files.readAttributes(path, BASIC, options);
+        return kind.isDirectory() + "," + kind.isRegularFile() + "," + kind.isSymbolicLink() + "," + kind.isOther();
+    }
+
+    /**
+     * Full-pack parity (night-config 3.8's {@code FileWatcher.addWatch}). JDK 25, with "none" for
+     * "config/fp-kind-none": what the test expects, with that name.
+     */
+    public static String attributes() throws Exception {
+        Path file = Files.writeString(Path.of("config/fp-kind.txt"), "k");
+        Path dir = Files.createDirectories(Path.of("config/fp-kind"));
+        var before = Files.readAttributes(file, BASIC);
+        String out = kind(file) + "|" + kind(dir) + "|" + kind(file, java.nio.file.LinkOption.NOFOLLOW_LINKS) + "|";
+        try { kind(Path.of("config/fp-kind-none")); } catch (Exception e) { out += e; }
+        out += "|" + (Files.readAttributes(file, BASIC) == Files.readAttributes(file, BASIC));
+        Files.delete(file);
+        return out + "|" + before.isRegularFile();
+    }
+
+    /** What the model does not hold, another view, and a file a counted write may have changed. */
+    public static String attributesCounted() throws Exception {
+        Path file = Files.writeString(Path.of("config/fp-kind-c.txt"), "k");
+        var kind = Files.readAttributes(file, BASIC);
+        String out = opened(() -> kind.lastModifiedTime().toMillis()) + "|" + opened(() -> kind.fileKey().hashCode())
+                + "|" + opened(() -> Files.readAttributes(file,
+                        java.nio.file.attribute.PosixFileAttributes.class).isDirectory());
+        opened(() -> Files.writeString(file, "x", StandardCharsets.ISO_8859_1));
+        return out + "|" + opened(() -> Files.readAttributes(file, BASIC).isDirectory());
     }
 
     private static java.nio.file.WatchService watcher() throws Exception {

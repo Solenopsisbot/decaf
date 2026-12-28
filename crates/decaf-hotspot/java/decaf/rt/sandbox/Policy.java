@@ -438,6 +438,11 @@ final class Policy {
                 case "isValid", "pollEvents", "reset", "cancel", "watchable" -> Action.GUARD;
                 default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
             };
+            // What the file model knows of a path (`FileKinds`); any other receiver's is counted.
+            case "java/nio/file/attribute/BasicFileAttributes" -> switch (name) {
+                case "isDirectory", "isRegularFile", "isSymbolicLink", "isOther" -> Action.GUARD;
+                default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            };
             // The JDK's own default file system. Its members are gated below.
             case "java/nio/file/FileSystems" -> name.equals("getDefault") ? Action.PASS : Action.COUNT;
             // realpack-r7: on a jar root's file system (`JarRoots.ownsFileSystem`) its lexical
