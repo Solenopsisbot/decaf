@@ -287,7 +287,10 @@ public final class Carriers {
                     && type.getSuperclass() == Object.class && type.getInterfaces().length == 0
                     && options.getInterfaces().length == 0
                     && pinnedClass(cls, "29aa6ec00e642790c7c271e4b066f06a5327309077c2a78c2969250386f2e3b3")
-                    && pinnedClass(simple, "b4715cafeeccdd00316d9a74474504238039e01445e5152a3e2e1097c8392a79")
+                    // LaunchAccess may make the (Z)V constructor public: many mods ask for it. The
+                    // second pin differs from the first in that one access flag only.
+                    && (pinnedClass(simple, "b4715cafeeccdd00316d9a74474504238039e01445e5152a3e2e1097c8392a79")
+                        || pinnedClass(simple, "b32215c3f70d079e1975912583fb637873f0ff76fdb05464c717852acc929a6e"))
                     && pinnedClass(type, "d4b5c102e2fe938e70e9980620008f6ebcc36962e3a49a888d7d80881ba208dc")
                     && pinnedClass(options, "31582534174b2e2b9d64c148a06892aebdf9a7b81bd560432f7223526bdbb3e3");
         } catch (Throwable unavailable) {
