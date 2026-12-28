@@ -1598,6 +1598,31 @@ DECAF_BLOCK_CACHE_JARS=/path/to/pack/jars cargo test --locked -p horizon-native-
     --ignored real_shape_mixins_open_the_compared_calls
 ```
 
+### Item constructors
+
+The host answers `new Item(properties)`, `new BlockItem(block, properties)` and the constructors of
+`SpawnEggItem`, `ArrowItem` and `FoodOnAStickItem` by keeping the builder's record for the new item, which its
+registration then declares. All five end in `Item.<init>`, so a selected Mixin that may have code there counts every
+one of them, whether or not it names the subclass, and nothing is recorded (`item_constructors.rs`). The question
+covers an injector or a merged method, an instance or static initializer that may store a field of the game, and the
+four methods of `Item$Properties` and the `DataComponentInitializers.add` that `Item.<init>` hands the builder's
+settings through. Three Mixins are known by their class files (`item_fuel.rs`): Fabric API's and Architectury's
+leave the components alone, and Core Lib's drops the component initializer of its own `BaseItem` and
+`BaseBlockItem`. So with Core Lib in the pack the bridge tells the host the classes of a mod's own item before its
+constructor, and those of Core Lib's stay counted.
+
+When a Mixin names one of the three subclasses, its constructor stays counted unless the selection is whole and
+
+- no Mixin on the class may have code in the constructor, by the same question;
+- no Mixin gives the class a method the item would otherwise inherit, since the host answers `asItem`, `isEnabled`,
+  `toString` and others as `Item`'s. A merged method, an overwrite or an accessor whose name has no `$` counts, and
+  so do an added interface and a name that a Mixin on `Item` also adds. No inherited vanilla or Fabric API method
+  has a `$` in its name.
+
+A handler whose annotation is neither one of Mixin's or MixinExtras' nor known to be plain (`@Deprecated`,
+`@Nullable`, `@Environment`) may be an injector a mod registered itself (`InjectionInfo.register`). Every gate
+takes it for one that may go into any method (`mixin_handlers.rs`, `unknown_injector`).
+
 ### `Vec3` coordinates
 
 `new Vec3(x, y, z)` keeps its three numbers and a read of `x`, `y` or `z` gives them back

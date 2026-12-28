@@ -164,7 +164,8 @@ pub enum Point {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Role {
     /// An injector, by its annotation's simple name (`Inject`, `Redirect`,
-    /// `ModifyArg`, `WrapOperation`, ...).
+    /// `ModifyArg`, `WrapOperation`, ...). One this module does not know has its
+    /// annotation's whole internal name and an unresolved selector.
     Injector(String),
     Overwrite,
     /// A method merged into the target under its own name (`@Unique`,
@@ -849,6 +850,45 @@ fn injector_name(descriptor: &str) -> Option<&str> {
     }
 }
 
+/// Method annotations that are no injector and change nothing of how Mixin applies the method,
+/// besides Mixin's own (everything under [`MIXIN_PACKAGE`] that [`injector_name`] does not name).
+const PLAIN_ANNOTATIONS: &[&str] = &[
+    "Lcom/google/errorprone/annotations/CanIgnoreReturnValue;",
+    "Lcom/google/errorprone/annotations/Keep;",
+    "Lcom/llamalad7/mixinextras/expression/Definition;",
+    "Lcom/llamalad7/mixinextras/expression/Definitions;",
+    "Lcom/llamalad7/mixinextras/expression/Expression;",
+    "Lcom/llamalad7/mixinextras/expression/Expressions;",
+    "Ljava/lang/Deprecated;",
+    "Ljava/lang/SafeVarargs;",
+    "Ljavax/annotation/CheckForNull;",
+    "Ljavax/annotation/Nonnull;",
+    "Ljavax/annotation/Nullable;",
+    "Ljavax/annotation/ParametersAreNonnullByDefault;",
+    "Lnet/fabricmc/api/Environment;",
+    "Lorg/jspecify/annotations/NullMarked;",
+    "Lorg/jspecify/annotations/NullUnmarked;",
+];
+
+const MIXIN_PACKAGE: &str = "Lorg/spongepowered/asm/mixin/";
+
+/// The annotation, by internal name, that may make a method of a Mixin an injector no table here
+/// knows. A mod can register an injector of its own (sponge-mixin 0.17.5,
+/// `InjectionInfo.register`), and what its annotation selects is then its own affair, so every
+/// unknown one counts. Mixin looks for injectors among a method's runtime-visible annotations
+/// only (`InjectionInfo.getInjectorAnnotation`), which is what `visible` holds.
+fn unknown_injector(visible: &[Annotation]) -> Option<&str> {
+    visible
+        .iter()
+        .map(|a| a.descriptor.as_str())
+        .find(|d| !d.starts_with(MIXIN_PACKAGE) && !PLAIN_ANNOTATIONS.contains(d))
+        .map(|d| {
+            d.strip_prefix('L')
+                .and_then(|d| d.strip_suffix(';'))
+                .unwrap_or(d)
+        })
+}
+
 fn game(owner: &str) -> bool {
     owner.starts_with("net/minecraft/") || owner.starts_with("com/mojang/")
 }
@@ -919,7 +959,10 @@ const FIELD: &str = "java/lang/reflect/Field";
 
 /// Feed every policy constant of this module into the persistent selection cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"mixin_handlers-v1");
+    sink(b"mixin_handlers-v2");
+    for name in PLAIN_ANNOTATIONS {
+        sink(name.as_bytes());
+    }
     sink(&(MAX_CLOSURE as u64).to_be_bytes());
     sink(&(MAX_REFLECTIVE_CLOSURE as u64).to_be_bytes());
     for &(owner, name, desc) in HARMLESS_REFLECTION {
@@ -1155,6 +1198,12 @@ impl Walk<'_, '_> {
                 if tag.values.contains_key("slice") {
                     member.points.push(Point::Other("slice".into()));
                 }
+            } else if let Some(name) = unknown_injector(&method.annotations) {
+                // The whole name, which no consumer takes for one of Mixin's own.
+                member.role = Role::Injector(name.to_owned());
+                member
+                    .selectors
+                    .push(Selector::Unresolved(format!("@{name}")));
             } else if tagged(tags, OVERWRITE) {
                 member.role = Role::Overwrite;
                 member.selectors.push(own);
@@ -2065,6 +2114,69 @@ mod tests {
         offset: 47,
         invokes: &[("createGraph", 29), ("hook", 61)],
     };
+
+    /// A mod can register an injector of its own, and its annotation then decides where the method
+    /// goes. Mixin only looks at runtime-visible annotations, and the known plain ones say nothing.
+    #[test]
+    fn a_method_under_an_unknown_annotation_may_go_anywhere() {
+        let annotation = |path: &str, retention: &str| {
+            let (package, name) = path.rsplit_once('/').unwrap();
+            (
+                format!("{path}.java"),
+                format!(
+                    "package {}; import java.lang.annotation.*; \
+                     @Retention(RetentionPolicy.{retention}) \
+                     public @interface {name} {{ String[] method() default {{}}; }}",
+                    package.replace('/', ".")
+                ),
+            )
+        };
+        let sources = [
+            annotation("other/CustomInject", "RUNTIME"),
+            annotation("other/Inject", "RUNTIME"),
+            annotation("other/Contract", "CLASS"),
+            annotation("javax/annotation/Nullable", "RUNTIME"),
+            (
+                "demo/Custom.java".to_owned(),
+                "package demo; import org.spongepowered.asm.mixin.*; \
+                 import org.spongepowered.asm.mixin.injection.*; \
+                 @Mixin(net.minecraft.Target.class) abstract class Custom { \
+                 @other.CustomInject(method = \"<init>\") private void custom() {} \
+                 @other.Inject(method = \"has\") private void named() {} \
+                 @Shadow @other.CustomInject abstract boolean has(Object o); \
+                 @other.Contract private void contract() {} \
+                 @javax.annotation.Nullable @Deprecated private Object plain() { return null; } \
+                 @other.CustomInject @Inject(method = \"hook\", at = @At(\"HEAD\")) \
+                 private void known() {} }"
+                    .to_owned(),
+            ),
+        ];
+        let sources: Vec<_> = sources
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let Some(classes) = compile("unknown-injector", &sources) else {
+            return;
+        };
+        let s = summary(&classes, "demo/Custom");
+        for (name, annotation) in [
+            ("custom", "other/CustomInject"),
+            ("named", "other/Inject"),
+            ("has", "other/CustomInject"),
+        ] {
+            let member = member(&s, name);
+            assert_eq!(member.role, Role::Injector(annotation.into()), "{name}");
+            assert!(member.selectors.iter().all(|s| s.may_select("<init>")));
+            assert!(!member.selectors.is_empty(), "{name}");
+        }
+        for name in ["contract", "plain"] {
+            assert_eq!(member(&s, name).role, Role::Merged, "{name}");
+            assert!(!member(&s, name).selectors[0].may_select("<init>"));
+        }
+        let known = member(&s, "known");
+        assert_eq!(known.role, Role::Injector("Inject".into()));
+        assert!(known.selectors[0].may_select("hook") && !known.selectors[0].may_select("<init>"));
+    }
 
     #[test]
     fn handler_summary_reads_points_selectors_and_field_effects() {
