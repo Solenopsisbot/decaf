@@ -1351,7 +1351,10 @@ impl HostContext<'_, '_> {
             for name in &mixins {
                 let proofs = self.graph_proofs(target, name);
                 hooks.graph |= !proofs.plugin_harmless;
-                if (graph_class && proofs.proven) || self.wall_shape_cache(target, name) {
+                if (graph_class && proofs.proven)
+                    || self.wall_shape_cache(target, name)
+                    || self.read_on(target, name)
+                {
                     continue;
                 }
                 let review = Review::for_mixin(self, target, name);
@@ -3041,6 +3044,64 @@ mod tests {
             hooks.graph,
             ctx.mixed_sources()(WALL),
         )
+    }
+
+    /// A Mixin whose own bytes were read ([`HostContext::read_on`]) decides neither the default
+    /// nor the statics of its target, whatever its closure or its `@Mutable` would say. The same
+    /// Mixin unread, and one read on another class, are judged as any.
+    #[test]
+    fn a_read_mixin_keeps_the_default_and_the_statics_of_its_target() {
+        const GATE: &str = super::super::bases::FENCE_GATE;
+        let source = format!(
+            "{HEADER}@Mixin(net.minecraft.world.level.block.FenceBlock.class) abstract class Joins {{\n\
+               @Inject(method = \"connectsTo\", at = @At(\"HEAD\"))\n\
+               private void h(CallbackInfo ci) {{ Registry.touch(); }}\n\
+             }}\n\
+             class Registry {{ static {{ new Own(); }} static void touch() {{ }} }}\n\
+             class Own extends Block {{ Own() {{ registerDefaultState(null); }} }}\n\
+             @Mixin(net.minecraft.world.level.block.FenceGateBlock.class) interface Typed {{\n\
+               @Mutable @org.spongepowered.asm.mixin.gen.Accessor(\"type\") void setType(Object type);\n\
+             }}\n"
+        );
+        let mut sources = GAME.to_vec();
+        sources.extend_from_slice(MOD);
+        sources.extend_from_slice(ANSWER_STUBS);
+        sources.push((
+            "net/minecraft/world/level/block/FenceGateBlock.java",
+            "package net.minecraft.world.level.block; public class FenceGateBlock extends HorizontalDirectionalBlock { private final Object type = new Object(); }",
+        ));
+        sources.push(("demo/Reads.java", &source));
+        let Some(mut classes) = javac_release("21", "block-read-mixins", &sources) else {
+            return;
+        };
+        classes.retain(|name, _| name.starts_with("demo/") && !name.ends_with("$Gone"));
+        // Whether the default of a block of `target` may be another, and the class is mixed.
+        let judged = |target: &str, mixin: &str, read_on: Option<&str>| {
+            let hash = ClassFile::parse(&classes[mixin])
+                .map(|file| super::super::sha256::class_sha256(&file))
+                .unwrap()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let read = read_on.map(|class| [class.to_owned(), mixin.to_owned(), hash]);
+            super::super::exact_kinds::stand_in::with(read, || {
+                let mut session = selected_session(&classes, &[&mixin["demo/".len()..]]);
+                install_selection(&mut session, true);
+                let mut ctx = session.enter();
+                let listed = !ctx.runtime.host.pack_mixin_configs(target).is_empty();
+                let hooks = ctx.vanilla_block_hooks(target);
+                assert!(!hooks.graph, "{mixin}");
+                let mixed = ctx.mixed_sources()(target);
+                (listed, hooks.register, mixed)
+            })
+        };
+        let (joins, typed) = ("demo/Joins", "demo/Typed");
+        assert_eq!(judged(FENCE, joins, None), (false, true, false));
+        assert_eq!(judged(FENCE, joins, Some(GATE)), (false, true, false));
+        assert_eq!(judged(FENCE, joins, Some(FENCE)), (false, false, false));
+        assert_eq!(judged(GATE, typed, None), (true, false, true));
+        assert_eq!(judged(GATE, typed, Some(FENCE)), (true, false, true));
+        assert_eq!(judged(GATE, typed, Some(GATE)), (true, false, false));
     }
 
     /// The name of ModernFix's class proves nothing: other bytes are judged as any Mixin.

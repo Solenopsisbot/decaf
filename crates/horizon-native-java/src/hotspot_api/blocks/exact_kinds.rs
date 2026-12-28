@@ -313,6 +313,11 @@ impl HostContext<'_, '_> {
     /// So an object of exactly `FenceGateBlock` keeps every answer. None of the three has a field,
     /// an initializer or an interface, runs in a constructor or the class's `<clinit>`, or names a
     /// builder.
+    ///
+    /// Two general rules see more in them than there is, so `HostContext::judge_block_hooks` and
+    /// `HostContext::mixed_sources` ask here first. The initializer of the mod's registry class
+    /// builds blocks, which register their own defaults: none is the block the handler runs on.
+    /// The accessor's `@Mutable` is on an instance field, and no static of the class changes.
     pub(super) fn read_on(&self, target: &str, mixin: &str) -> bool {
         let is = |name: &str, hash: &str| {
             self.runtime
@@ -320,12 +325,15 @@ impl HostContext<'_, '_> {
                 .is_some_and(|file| file.name == name && initializers::pinned(file, hash))
         };
         let door = (bases::DOOR, doors::CULLING.0, doors::CULLING.1);
-        READ.iter().chain([&door]).any(|&(class, name, hash)| {
+        let read = READ.iter().chain([&door]).any(|&(class, name, hash)| {
             class == target
                 && name == mixin
                 && is(name, hash)
                 && (name != GATE_TYPE || is(GATE_TYPE_USER.0, GATE_TYPE_USER.1))
-        }) && !self.runtime.host.is_neoforge_game_classes()
+        });
+        #[cfg(test)]
+        let read = read || stand_in::is(target, mixin, &is);
+        read && !self.runtime.host.is_neoforge_game_classes()
             && self.runtime.host.mixin_unmapped(mixin)
     }
 
@@ -454,6 +462,33 @@ impl HostContext<'_, '_> {
             owner.class_proven = true;
         }
         true
+    }
+}
+
+/// A Mixin compiled by a test, treated as one of [`READ`] on this thread: the real ones are no
+/// part of the repository.
+#[cfg(test)]
+pub(super) mod stand_in {
+    use std::cell::RefCell;
+    thread_local! { static READ: RefCell<Option<[String; 3]>> = const { RefCell::new(None) }; }
+
+    pub(super) fn is(target: &str, mixin: &str, pinned: &dyn Fn(&str, &str) -> bool) -> bool {
+        READ.with_borrow(|read| {
+            read.as_ref().is_some_and(|[class, name, hash]| {
+                class == target && name == mixin && pinned(name, hash)
+            })
+        })
+    }
+
+    /// Run `f` with `[target, name, sha256]` read.
+    pub(in crate::hotspot_api::blocks) fn with<T>(
+        read: Option<[String; 3]>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        READ.set(read);
+        let answer = f();
+        READ.set(None);
+        answer
     }
 }
 

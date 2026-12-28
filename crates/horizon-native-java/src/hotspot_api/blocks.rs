@@ -978,9 +978,15 @@ impl HostContext<'_, '_> {
     /// ([`bases::keeps_property_values`]).
     pub(super) fn mixed_sources(&self) -> impl Fn(&str) -> bool + '_ {
         move |class| {
-            if !self.runtime.host.pack_mixin_configs(class).is_empty()
-                || !self.runtime.host.block_plugins_harmless(class)
-            {
+            // The launch's own selection labels its entries `mod:mixin`. Whatever else is
+            // selected on the class is judged below.
+            let read = |(label, _): &(String, bool)| {
+                label
+                    .rsplit_once(':')
+                    .is_some_and(|(_, mixin)| self.read_on(class, mixin))
+            };
+            let listed = self.runtime.host.pack_mixin_configs(class);
+            if !listed.iter().all(read) || !self.runtime.host.block_plugins_harmless(class) {
                 return true;
             }
             if class == PROPERTIES && self.property_values_mixed() {
