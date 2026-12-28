@@ -52,6 +52,47 @@ public final class Probe {
     return b.toString();
   }
 
+  /** `getConditionType`, exact on a host every mod of the launch registers on. */
+  public static String lookups() {
+    StringBuilder b = new StringBuilder();
+    MapCodec codec = unit();
+    b.append("absent=").append(ResourceConditions.getConditionType(id("x"))).append('\n');
+    ResourceConditionType x = ResourceConditionType.create(id("x"), codec);
+    b.append("only created=").append(ResourceConditions.getConditionType(id("x"))).append('\n');
+    ResourceConditions.register(x);
+    b.append("registered=").append(x.equals(ResourceConditions.getConditionType(id("x")))).append('\n');
+    b.append("another id=").append(ResourceConditions.getConditionType(id("y"))).append('\n');
+    ResourceConditionType again = ResourceConditionType.create(id("x"), codec);
+    b.append("again=").append(attempt(() -> ResourceConditions.register(again))).append('\n');
+    b.append("replaced=").append(again.equals(ResourceConditions.getConditionType(id("x")))).append('\n');
+    return b.toString();
+  }
+
+  /** A lookup after a type of the jar's own was registered, whose id only its method knows. */
+  public static Object lookupAfterOwnType() {
+    ResourceConditions.register(
+        new ResourceConditionType() {
+          @Override
+          public Identifier id() {
+            return Probe.id("own");
+          }
+
+          @Override
+          public MapCodec codec() {
+            return unit();
+          }
+        });
+    return ResourceConditions.getConditionType(id("own"));
+  }
+
+  public static Object lookup() {
+    return ResourceConditions.getConditionType(id("z"));
+  }
+
+  public static Object lookupDefault() {
+    return ResourceConditions.getConditionType(Identifier.fromNamespaceAndPath("fabric", "true"));
+  }
+
   // Counted in Decaf (a null may be a counted call's answer; a fabric: id depends on load
   // order; the identity hash). Their Java 25 answers are in java25_counted.txt.
   public static String nullId() {
@@ -82,6 +123,12 @@ public final class Probe {
       System.out.print(
           "nullId=" + nullId() + "\nnullCodec=" + nullCodec() + "\nregisterNull=" + registerNull()
               + "\nfabricDefault=" + fabricDefault() + "\n");
+    } else if (args.length > 0 && args[0].equals("lookups")) {
+      System.out.print(lookups());
+    } else if (args.length > 0 && args[0].equals("counted-lookups")) {
+      System.out.print(
+          "lookup=" + lookup() + "\ndefault=" + lookupDefault() + "\nown="
+              + (lookupAfterOwnType() != null) + "\n");
     } else {
       System.out.print(rows());
     }

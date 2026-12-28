@@ -26,6 +26,9 @@
 //! `user.home`, which the measurement harness varies between its cold and warm runs on purpose.
 //! `java.home` is recorded and not keyed either: the runtime version properties name the build.
 //!
+//! `run --kind fabric` and the full sequence `preLaunch,main,server` are both configured server
+//! launches ([`server_launch`]): the second also runs the `preLaunch` stage of the same launch.
+//!
 //! A configured launch that cannot be declared (not Linux, a `TMPDIR` the launch inherits, no
 //! real JVM, a stage probe) runs as before and says why in the report. `--fabric-undeclared`
 //! asks for that explicitly; `--fabric-tmpdir /tmp` asks for the declared launch and is an error
@@ -65,6 +68,13 @@ const NETTY_INPUTS: [&str; 4] = [
 /// The JVM options of this process's declared launch, as [`declare_options`] left them.
 static OPTIONS: OnceLock<Vec<String>> = OnceLock::new();
 
+/// The kinds that run a whole dedicated server launch: `fabric` (the `main` and `server` stages,
+/// as measured since H7) and the same launch with its `preLaunch` stage. Which stages run changes
+/// no declared input, so both have the same reference. Any other list of stages is a probe.
+pub(crate) fn server_launch(kind: &str) -> bool {
+    matches!(kind, "fabric" | "preLaunch,main,server")
+}
+
 /// Why a configured Fabric launch with these inputs cannot be declared, or `None`.
 pub(crate) fn ineligible(
     linux: bool,
@@ -76,7 +86,7 @@ pub(crate) fn ineligible(
 ) -> Option<&'static str> {
     if !linux {
         Some("not Linux")
-    } else if cmd != "run" || kind != "fabric" || !use_server_arguments {
+    } else if cmd != "run" || !server_launch(kind) || !use_server_arguments {
         Some("not a run --kind fabric server launch")
     } else if resolve_only {
         Some("DECAF_RESOLVE_ONLY: no JVM")
@@ -297,7 +307,33 @@ mod tests {
         assert_eq!(ineligible(true, "run", "fabric", true, false, false), None);
         assert!(ineligible(false, "run", "fabric", true, false, false).is_some());
         assert!(ineligible(true, "ticks", "fabric", true, false, false).is_some());
-        assert!(ineligible(true, "run", "preLaunch,main,server", true, false, false).is_some());
+        // The whole server sequence is the same launch as `fabric`, held to the same inputs.
+        let full = "preLaunch,main,server";
+        assert_eq!(ineligible(true, "run", full, true, false, false), None);
+        assert!(ineligible(true, "ticks", full, true, false, false).is_some());
+        assert!(ineligible(true, "run", full, false, false, false).is_some());
+        assert!(ineligible(true, "run", full, true, true, false).is_some());
+        assert_eq!(
+            ineligible(true, "run", full, true, false, true),
+            Some("TMPDIR is set")
+        );
+        // A list that leaves a stage out, repeats one or reorders them is a probe.
+        for probe in [
+            "preLaunch",
+            "main",
+            "server",
+            "main,server",
+            "preLaunch,main",
+            "preLaunch,server",
+            "main,preLaunch,server",
+            "preLaunch,main,server,server",
+            "preLaunch,main,client",
+        ] {
+            assert!(
+                ineligible(true, "run", probe, true, false, false).is_some(),
+                "{probe}"
+            );
+        }
         assert!(ineligible(true, "run", "fabric", false, false, false).is_some());
         assert!(ineligible(true, "run", "fabric", true, true, false).is_some());
         assert_eq!(

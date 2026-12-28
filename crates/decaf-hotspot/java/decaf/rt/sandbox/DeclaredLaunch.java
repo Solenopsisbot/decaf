@@ -7,8 +7,8 @@ package decaf.rt.sandbox;
  * records the answer in the report and the rewrite cache key, and calls it again before and after
  * opening (Mixin selection): any difference refuses the launch.
  *
- * <p>{@link #snapshot()} is evidence only: it runs no mod code and changes no property. The one
- * answer a mod gets from here is {@link #heap()}.
+ * <p>{@link #snapshot()} is evidence only: it runs no mod code and changes no property. The
+ * answers a mod gets from here are {@link #heap()} and {@link #encodings()}.
  */
 final class DeclaredLaunch {
     private DeclaredLaunch() {}
@@ -35,12 +35,30 @@ final class DeclaredLaunch {
         return now == declaredHeap ? now : -1;
     }
 
+    /**
+     * What {@code System.getProperty} answers for the console's encodings on a declared server, or
+     * none on any other launch, where they stay counted. The declared launch runs on Linux, records
+     * both with the locale's encoding, and refuses when one changes. JDK 25 on Linux gives each the
+     * locale's codeset when its descriptor is a terminal and {@code native.encoding}, the same
+     * codeset, when it is not. So where the reference launch writes cannot change the answer. A
+     * JVM option that sets one shows as a difference from {@code native.encoding}: counted.
+     */
+    static java.util.Map<String, String> encodings() {
+        if (declaredHeap == -1) return java.util.Map.of();
+        String locale = System.getProperty("native.encoding");
+        var out = new java.util.HashMap<String, String>();
+        for (String name : new String[] {"stdout.encoding", "stderr.encoding"}) {
+            if (locale != null && locale.equals(System.getProperty(name))) out.put(name, locale);
+        }
+        return out;
+    }
+
     /** The system properties a declared launch records, in report order. */
     private static final String[] PROPERTIES = {
         "java.vm.name", "java.vm.vendor", "java.vm.version",
         "java.runtime.version", "java.version", "java.specification.version", "java.home",
         "os.name", "os.arch", "os.version",
-        "file.encoding", "native.encoding", "sun.jnu.encoding",
+        "file.encoding", "native.encoding", "sun.jnu.encoding", "stdout.encoding", "stderr.encoding",
         "file.separator", "path.separator", "line.separator",
         "java.io.tmpdir", "io.netty.tmpdir", "io.netty.native.workdir",
         "user.dir", "user.home",

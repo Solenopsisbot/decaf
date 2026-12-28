@@ -569,6 +569,9 @@ pub struct Backend {
     /// The boxed call being answered is one `poi_types.rs` may answer whole, so whether it
     /// exposes the map is decided when it was not (`State::boxed_answer`).
     poi_register_open: bool,
+    /// The boxed call being answered is a block constructor under a `registerDefaultState`
+    /// handler, and whether its default writes count is not known yet (`State::boxed_answer`).
+    default_writes_open: Option<(Value, MethodRef, hotspot_api::blocks::BlockHooks)>,
     /// A mod stored `PoiTypes.TYPE_BY_STATE` itself, so a `put` may do anything. Never cleared.
     poi_map_replaced: bool,
     /// Something may have taken an id out of a registry (`registry_keys.rs`). Never cleared.
@@ -2543,6 +2546,7 @@ impl State {
             raw_component_builders: HashSet::new(),
             poi_map_exposed: false,
             poi_register_open: false,
+            default_writes_open: None,
             poi_map_replaced: false,
             registry_keys_exposed: false,
             brush_behavior_exposed: false,
@@ -2992,6 +2996,20 @@ impl State {
     pub(crate) fn install_registry_sync(&mut self, selected: bool) {
         self.registry_initialization = selected.then_some(false);
         self.install_delayed_freeze(selected);
+    }
+
+    /// The code Fabric runs before the game's bootstrap is over. `Plan::open` judged the registry
+    /// sync and the root registry's contents from the selection of that time. A config added since
+    /// can still apply to classes the bootstrap loads, so nothing read from the old selection holds.
+    pub(crate) fn keep_registry_sync_after_pre_launch(&mut self) {
+        let settled = self
+            .model_context()
+            .launch_mixin_selection()
+            .is_some_and(|selection| !selection.all_uncertain);
+        if !settled {
+            self.install_registry_sync(false);
+            self.install_root_walk(None);
+        }
     }
 
     /// Only that built-in registries still accept intrusive holders during main. The other
@@ -6236,7 +6254,11 @@ impl State {
                 return Ok(obj);
             }
             if crate::loader::exact::is_loader_singleton_kind(handle.kind())
-                && (self.loader_exact || handle.kind() != HostKind::FabricModContainer)
+                && (self.loader_exact
+                    || !matches!(
+                        handle.kind(),
+                        HostKind::FabricModContainer | HostKind::FabricLoaderInstance
+                    ))
             {
                 let exact = self
                     .loader_exact
@@ -7901,6 +7923,11 @@ impl State {
         args: Option<&JObjectArray>,
     ) -> Result<Produced<'l>, Fail> {
         let answer = self.boxed_route_answer(env, id, kind, recv, args);
+        // A failed call keeps its own failure: the count is made either way.
+        let answer = match self.settle_default_writes() {
+            Err(fail) if answer.is_ok() => Err(fail),
+            _ => answer,
+        };
         if std::mem::take(&mut self.backend.brush_register_open) {
             // Its item may be the brush.
             self.backend.brush_behavior_exposed = true;
@@ -8410,7 +8437,7 @@ impl State {
             && self.is_instance_of(env, recv, "net/minecraft/world/level/block/Block")?
         {
             Door::Host.refuse_placeholder_arguments(&args)?;
-            let hooks = self.constructor_hooks(env, recv, &route.member)?;
+            let hooks = self.constructor_hooks(env, recv, value, &route.member)?;
             if hooks.graph {
                 // Counted above. A plain Block's settings do not need the graph.
                 self.backend.model_context().retain_plain_block(
@@ -12382,6 +12409,11 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
         why: "Loader 0.20.1 and fdcd7c055 shim extend Object, inherit identity equals/hashCode and only Predicate.and/negate/or defaults. Shim toString and both test descriptors route to the host.",
     },
     ExactShimEntry {
+        class: "net/fabricmc/loader/impl/FabricLoaderImpl",
+        pin: PinPolicy::Always("pinned: the static final FabricLoaderImpl.INSTANCE"),
+        why: "final, Fabric Loader 0.20.1's one loader (loader/exact.rs); super=FabricLoader (legacy, abstract) -> Object, all shims; inherits Object toString/equals/hashCode, 0 defaults on api.FabricLoader",
+    },
+    ExactShimEntry {
         class: "net/fabricmc/loader/impl/ModContainerImpl",
         pin: PinPolicy::Always(
             "pinned: reachable from FabricLoaderImpl.mods / modMap for JVM lifetime",
@@ -14279,6 +14311,19 @@ extern "system" fn query_fabric_launch_arguments<'l>(
     )
 }
 
+/// `LoaderStorage.java` hands a mod the loader's `entryMap`.
+extern "system" fn expose_entrypoint_storage(mut env: JNIEnv, _c: JClass) {
+    native_call(
+        &mut env,
+        (),
+        |_| "net/fabricmc/loader/impl/entrypoint/EntrypointStorage#entryMap".into(),
+        |s, _| {
+            s.backend.host().expose_fabric_entrypoint_storage();
+            Ok(())
+        },
+    )
+}
+
 extern "system" fn carrier_get_class<'l>(
     mut env: JNIEnv<'l>,
     _c: JClass<'l>,
@@ -15147,6 +15192,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "serverOptionSession",
             "()J",
             server_option_session as *mut std::ffi::c_void,
+        ),
+        native(
+            "exposeEntrypointStorage",
+            "()V",
+            expose_entrypoint_storage as *mut std::ffi::c_void,
         ),
         native(
             "queryFabricLaunchArguments",

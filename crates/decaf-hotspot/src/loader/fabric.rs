@@ -530,6 +530,93 @@ impl Plan {
         crate::mixin::game::extend_categories(env);
         Ok(())
     }
+
+    /// Puts what mods added to stage `kind` after its declared entries, which start at `first`.
+    /// Returns where they are in `entries`.
+    pub(super) fn add_entries(
+        &mut self,
+        env: &mut JNIEnv,
+        kind: &str,
+        first: usize,
+        entries: &mut Vec<(String, Entrypoint)>,
+    ) -> Result<std::ops::Range<usize>, String> {
+        let rows = added(env, kind)?;
+        let declared = entries[first..]
+            .iter()
+            .take_while(|(stage, _)| stage == kind)
+            .count();
+        let end = first + declared;
+        let new = end..end + rows.len();
+        if rows.is_empty() {
+            return Ok(new);
+        }
+        self.slots
+            .splice(end..end, rows.iter().map(|(slot, _)| *slot));
+        self.entry_failures = std::mem::take(&mut self.entry_failures)
+            .into_iter()
+            .map(|(index, why)| (index + if index < end { 0 } else { rows.len() }, why))
+            .collect();
+        entries.splice(
+            end..end,
+            rows.into_iter().map(|(_, entry)| (kind.to_owned(), entry)),
+        );
+        Ok(new)
+    }
+}
+
+/// The server stages whose registries stay open the way the pinned registry sync leaves them:
+/// `main`, with or without `server` after it, and the whole launch with `preLaunch` before both.
+/// `preLaunch` runs before the game's bootstrap and never opens a registry window itself
+/// (`State::set_registry_initialization`). It can still add a Mixin config, which the launch
+/// answers with `State::keep_registry_sync_after_pre_launch`. Any other list is a probe.
+fn registry_sync_stages(stages: &[&str]) -> bool {
+    matches!(
+        stages,
+        ["main"] | ["main", "server"] | ["preLaunch", "main", "server"]
+    )
+}
+
+/// `Entrypoints.added`: what mods put in the loader's own entrypoint storage under `kind`
+/// (`LoaderStorage.java`), each with its slot. An error when they changed the storage in a way the
+/// launch does not follow.
+fn added(env: &mut JNIEnv, kind: &str) -> Result<Vec<(i32, Entrypoint)>, String> {
+    let key = env.new_string(kind).map_err(|e| e.to_string())?;
+    let rows = env
+        .call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "added",
+            "(Ljava/lang/String;)[Ljava/lang/String;",
+            &[JValue::Object(&key)],
+        )
+        .and_then(|v| v.l())
+        .map_err(|_| crate::java_error(env))?;
+    let rows = crate::mixin::string_array(env, &rows.into())?;
+    rows.chunks(4)
+        .map(|row| {
+            let [slot, class, method, _provider] = row else {
+                return Err("a short row of an added entrypoint".to_owned());
+            };
+            let entry = Entrypoint {
+                class: class.clone(),
+                method: (!method.is_empty()).then(|| method.clone()),
+                adapter: None,
+            };
+            Ok((slot.parse().map_err(|e| format!("{slot}: {e}"))?, entry))
+        })
+        .collect()
+}
+
+/// The failure of a stage no mod declares, if a mod added entries to it. The launch has no place
+/// for that stage, so they did not run.
+pub(super) fn added_to_undeclared(env: &mut JNIEnv, kind: &str) -> Option<String> {
+    match added(env, kind) {
+        Ok(rows) if rows.is_empty() => None,
+        Ok(rows) => Some(format!(
+            "{kind}: {} added entrypoints of a stage no mod declares did not run",
+            rows.len()
+        )),
+        Err(why) => Some(format!("{kind}: {why}")),
+    }
 }
 
 pub fn stages(kind: &str) -> (bool, Vec<&str>) {
@@ -1674,7 +1761,7 @@ fn resolve(
     let client_registry_sync = registry_sync
         .clone()
         .filter(|_| client && matches!(stages.as_slice(), ["main"] | ["main", "client"]));
-    if client || !matches!(stages.as_slice(), ["main"] | ["main", "server"]) {
+    if client || !registry_sync_stages(&stages) {
         registry_sync = None;
     }
     steps.mark("mixin_rows");
@@ -4624,6 +4711,25 @@ mod tests {
         let digest = selection_plan(&plan.paths, &plan.mixin_rows).unwrap();
         let report_order: Vec<String> = rows.iter().rev().flatten().cloned().collect();
         assert_ne!(selection_plan(&plan.paths, &report_order).unwrap(), digest);
+    }
+
+    #[test]
+    fn registry_sync_stays_open_for_whole_server_stage_lists_only() {
+        for kind in ["main", "main,server", "fabric", "preLaunch,main,server"] {
+            assert!(registry_sync_stages(&stages(kind).1), "{kind}");
+        }
+        for kind in [
+            "preLaunch",
+            "server",
+            "preLaunch,main",
+            "preLaunch,server",
+            "main,preLaunch,server",
+            "preLaunch,main,main,server",
+            "fabric-client",
+            "preLaunch,main,client",
+        ] {
+            assert!(!registry_sync_stages(&stages(kind).1), "{kind}");
+        }
     }
 
     #[test]

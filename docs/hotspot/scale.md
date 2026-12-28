@@ -1275,7 +1275,8 @@ same day: its verdicts and greedy sets are byte-identical to realpack-r4's files
   `mixinextras` is exact. So the loop over every mod's metadata that ferrite-core and vmp-fabric run answers for every
   mod.
 - The legacy `net.fabricmc.loader.FabricLoader.INSTANCE` is the loader `getInstance()` returns. `FabricLoaderImpl.INSTANCE`
-  stays counted: that class is final, and the loader crosses as a carrier, which can never be an instance of it.
+  stayed counted then: that class is final, and the loader crossed as a carrier, which can never be an instance of it.
+  With the production shims it now crosses as that class and the field is answered ([fabric.md](fabric.md)).
 - `getEntrypointContainers` is answered in the JVM: a new list of new containers on every call, whose `getEntrypoint()`
   builds the instance as `DefaultLanguageAdapter.create` does, one per entry and requested type.
 - `System.getLogger(String)` passes: on the 26.3 server it is the JDK's default `java.util.logging` logger (no

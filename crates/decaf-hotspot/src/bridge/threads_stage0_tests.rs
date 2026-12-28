@@ -231,6 +231,18 @@ public final class Stage0Probe {
         return foreignOutcome.get();
     }
 
+    /** 6c. {@code FileStreams}' stream over the process's own output writes the same console. */
+    public static void consoleFileStream() throws Exception {
+        var out = new decaf.rt.sandbox.FileStreams.Output(java.io.FileDescriptor.out);
+        var err = new decaf.rt.sandbox.FileStreams.Output(java.io.FileDescriptor.err);
+        new PrintStream(out, true, "UTF-8").println("printed \u00e9");
+        out.write("xbytesx".getBytes("UTF-8"), 1, 5);
+        out.write('!');
+        out.write(new byte[0]);
+        out.flush();
+        err.write("err".getBytes("UTF-8"));
+    }
+
     /**
      * 6b. High-contention 8-thread atomic counter hammer on ModClassLoader's updaters (1.6M bumps
      * each). Reverting the Atomic*FieldUpdaters to plain ++ reliably loses thousands of updates.
@@ -858,6 +870,13 @@ fn threads_stage0_concurrency_hardening() {
         assert_eq!(
             captured_stdout, "ok-from-dispatch\n",
             "refused foreign console write leaked into dispatch stdout: {captured_stdout:?}"
+        );
+
+        env.call_static_method("decaf/rt/Stage0Probe", "consoleFileStream", "()V", &[])
+            .map_err(|_| crate::java_error(env))?;
+        assert_eq!(
+            with(|s| s.host().take_stdout()),
+            "printed \u{e9}\nbytes!err"
         );
 
         // 6a. High-contention 8-thread ModClassLoader atomic counter hammer (1.6M bumps each).
