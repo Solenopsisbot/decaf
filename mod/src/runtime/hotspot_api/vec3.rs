@@ -130,11 +130,15 @@ impl StdHost {
         self.thread_counts() - self.unknown_host_calls.thread.inert
     }
 
-    /// The last `calls` counts had only text, numbers and the JDK's own plain data as operands.
-    /// Nothing is noted unless a mod thread made them.
-    pub fn note_thread_inert(&mut self, calls: usize) {
-        if self.unknown_host_calls.on_thread {
-            self.unknown_host_calls.thread.inert += calls;
+    /// The last count was `call`, with operands of `tier`. When a mod thread made it, note whether
+    /// it could change an object of a mod's: not when it runs no code of one (`io_epoch.rs` argues
+    /// that for each member it lists) and its operands are text, numbers and the JDK's plain data.
+    pub fn note_thread_inert(&mut self, call: &crate::runtime::MethodRef, tier: crate::runtime::OperandTier) {
+        if self.unknown_host_calls.on_thread
+            && tier != crate::runtime::OperandTier::Other
+            && !crate::runtime::io_epoch::counted_call_sets_epoch(call, tier)
+        {
+            self.unknown_host_calls.thread.inert += 1;
         }
     }
 
@@ -265,13 +269,22 @@ mod tests {
         assert!(!host.counted_call_gave_a_number());
         let _ = host.unknown_operand_call(&random);
         assert_eq!((host.thread_counts(), host.thread_writers()), (1, 1));
-        host.note_thread_inert(1);
+        // A string can name a class of the mod's, and an object can be its own.
+        let bundle = crate::runtime::MethodRef {
+            owner: "java/util/ResourceBundle".into(),
+            name: "getBundle".into(),
+            descriptor: "(Ljava/lang/String;)Ljava/util/ResourceBundle;".into(),
+        };
+        host.note_thread_inert(&bundle, crate::runtime::OperandTier::Pure);
+        host.note_thread_inert(&random, crate::runtime::OperandTier::Other);
+        assert_eq!((host.thread_counts(), host.thread_writers()), (1, 1));
+        host.note_thread_inert(&random, crate::runtime::OperandTier::Pure);
         assert_eq!((host.thread_counts(), host.thread_writers()), (1, 0));
         assert_eq!(host.last_thread_count(), RANDOM);
         // The number closes the known values, and only the thread is to blame.
         assert!(host.counted_call_gave_a_number() && !host.dispatch_call_gave_a_number());
         host.count_for_mod_thread(false);
-        host.note_thread_inert(1);
+        host.note_thread_inert(&random, crate::runtime::OperandTier::Pure);
         host.note_compared_number();
         let _ = host.unknown_operand_call(&random);
         assert!(!host.dispatch_call_gave_a_number());

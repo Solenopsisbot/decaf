@@ -1605,6 +1605,25 @@ These natives follow §7.3: under `STATE` they read the model and make JNI refer
 Java. The version name alone crosses, never the `WorldVersion` object: a mod that stores the
 object is refused as before.
 
+### 7.8 Answers a mod thread's call can take away
+
+A `Vec3`'s numbers (`bridge/vec3_values.rs`), a `putInt` into a mod's own tag (`own_tag_ints.rs`) and a
+file of `File.createTempFile` (`TempFiles.java`) stay known only while no call was counted or refused
+since. A mod thread's call counts too. When it comes, against another mod's constructor and read, is
+chance, so one launch keeps the answer and the next counts it.
+
+- A counted call that runs no mod code (`io_epoch::file_inert_tier` argues that for each member) on text,
+  numbers or the JDK's plain data cannot reach a `Vec3`. From a mod thread it forgets nothing. From the
+  dispatch thread it still does, at the same place in every launch.
+- After any other one the answer goes. That is not proven to be needed, since the thread may never have
+  seen the object, but nothing shows it: a mod can pass an object through a `volatile` or a plain field.
+- What was lost to a thread alone is in the report's `timing_dependent` (sandbox.md, "Random sources"),
+  with the call that took it. What the dispatch thread would have forgotten in every launch is not. Only
+  the first counted call is listed, not what follows from it.
+
+Two older effects of the same kind are not in that list: the file epoch a worker sets (E4), and the proof
+a builder's numbers need once any counted call has answered a number.
+
 ## 8. Measured counts in `settled-198` and `realpack-200` (M5)
 
 All measurements below were run on `origin/hotspot` (`2c8a424b8`) in an agentbox `standard-4`

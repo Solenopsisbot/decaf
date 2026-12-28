@@ -1,5 +1,7 @@
 package decaf.rt.logging;
 
+import decaf.rt.sandbox.NameLookups;
+
 /**
  * The game's logging, bound the way the real launcher binds it, with every appender silent
  * (docs/hotspot/sandbox.md, "Game logging").
@@ -100,11 +102,13 @@ public final class GameLogging {
         }
         if (!bindable()) return;
         try {
-            Class.forName("decaf.rt.logging.impl.Log4jBinding", true, GameLogging.class.getClassLoader())
-                    .getMethod("bind", String.class).invoke(null, config.name());
+            Class<?> binding = Class.forName("decaf.rt.logging.impl.Log4jBinding", true, GameLogging.class.getClassLoader());
+            NameLookups.asTheGame(() -> binding.getMethod("bind", String.class).invoke(null, config.name()));
         } catch (java.lang.reflect.InvocationTargetException e) {
             throw new IllegalStateException("binding the game's logging failed", e.getCause());
-        } catch (ReflectiveOperationException | LinkageError e) {
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception | LinkageError e) {
             // The parent serves the logging libraries (bindable) but the runtime was built
             // without decaf.rt.logging.impl: mods would get the fallback loggers.
             throw new IllegalStateException("the runtime has no decaf.rt.logging.impl.Log4jBinding", e);

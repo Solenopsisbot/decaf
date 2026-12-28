@@ -161,7 +161,30 @@ fn launch(inputs: &Inputs, kind: &str, jars: &[PathBuf]) -> Value {
 /// [`launch`] with `env` set too. Every launch runs in a UTF-8 locale, as a player's game does:
 /// the probe jar's name is not ASCII, and the JVM's file names follow the locale.
 fn launch_env(inputs: &Inputs, kind: &str, jars: &[PathBuf], env: &[(&str, &str)]) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+    let command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    launch_command(command, inputs, kind, jars, env)
+}
+
+/// [`launch`] in a process without a network. `None` where the kernel gives no user namespace.
+fn launch_alone(inputs: &Inputs, kind: &str, jars: &[PathBuf]) -> Option<Value> {
+    let unshared = |program: &str| {
+        let mut command = Command::new("unshare");
+        command.args(["-rn", program]);
+        command
+    };
+    let works = unshared("true").status().is_ok_and(|s| s.success());
+    let driver = env!("CARGO_BIN_EXE_decaf-hotspot");
+    works.then(|| launch_command(unshared(driver), inputs, kind, jars, &[]))
+}
+
+fn launch_command(
+    mut command: Command,
+    inputs: &Inputs,
+    kind: &str,
+    jars: &[PathBuf],
+    env: &[(&str, &str)],
+) -> Value {
+    let out = command
         .args(["run", "--kind", kind, "--facts"])
         .arg(&inputs.facts)
         .arg("--cp")
@@ -428,8 +451,10 @@ public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
 }
 
 /// docs/hotspot/sandbox.md, "Ephemeral ports" and "Secure randomness". Both answers differ on
-/// every launch of the game too, so the probe checks what holds on all of them. The server
-/// entrypoint holds the calls next to them that must stay counted or refused.
+/// every launch of the game too, so the probe checks what holds on all of them, and the report
+/// names each source and the entrypoint that drew from it. The server entrypoint holds the calls
+/// next to them that must stay counted or refused. With a network the port refuses: anyone who
+/// reaches the machine could connect to it.
 #[test]
 fn ephemeral_ports_and_secure_draws_are_the_jdks_own() {
     let Some(inputs) = inputs() else { return };
@@ -467,6 +492,7 @@ public class Probe implements net.fabricmc.api.ModInitializer {
             check(small >= 0 && small < 7);
             Random general = random;
             check(general.nextLong() != general.nextLong());
+            check(!java.util.UUID.randomUUID().equals(java.util.UUID.randomUUID()));
         } catch (java.io.IOException e) { throw new AssertionError(e); }
     }
 }"#,
@@ -530,13 +556,34 @@ public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
     }
     let probe = root.join("effects.jar");
     fs::write(&probe, jar(&entries)).unwrap();
-    let report = launch(&inputs, "main", std::slice::from_ref(&probe));
+    let probe = std::slice::from_ref(&probe);
+    let port = "java/net/ServerSocket#<init>(I)V";
+    if fs::read_to_string("/proc/net/fib_trie").is_ok_and(|t| !t.trim().is_empty()) {
+        let report = launch(&inputs, "main", probe);
+        let refused = &report["bridge_refusals"];
+        assert_eq!(refused, &serde_json::json!([port]), "{report}");
+        assert_eq!(report["random_sources"], serde_json::json!([]), "{report}");
+    }
+    let Some(report) = launch_alone(&inputs, "main", probe) else {
+        eprintln!("no user namespaces here: the answers without a network were not checked");
+        return;
+    };
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+    let by = "main probe.Probe";
+    assert_eq!(
+        report["random_sources"],
+        serde_json::json!([
+            {"source": port, "by": by, "uses": 2},
+            {"source": "java/security/SecureRandom#<init>()V", "by": by, "uses": 2},
+            {"source": "java/util/UUID#randomUUID()Ljava/util/UUID;", "by": by, "uses": 2},
+        ]),
+        "{report}"
+    );
 
     // The stage reports the first refusal even when the mod catches it.
-    let report = launch(&inputs, "server", std::slice::from_ref(&probe));
+    let report = launch_alone(&inputs, "server", probe).unwrap();
     let calls = counted(&report);
     for call in [
         "java/net/ServerSocket#accept()Ljava/net/Socket;",

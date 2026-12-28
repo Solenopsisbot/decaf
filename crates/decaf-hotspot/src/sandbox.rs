@@ -818,7 +818,7 @@ extern "system" fn lost_to_thread(mut env: JNIEnv<'_>, _: JClass<'_>, what: JStr
         if let Ok(what) = env.get_string(&what) {
             let what = String::from(what);
             let _ = bridge::try_with_context_model(|s| {
-                let event = s.thread_event();
+                let event = s.thread_event.clone();
                 bridge::launch_notes::lost_to_a_thread(&what, &event);
             });
         }
@@ -999,10 +999,10 @@ fn counted<'l>(
             let compared = s.host().compared_numbers();
             let preparation = before(s, env, &call);
             let answer = s.host().unknown_operand_call(&call);
-            if let FileEffect::Classify(OperandTier::Pure | OperandTier::JdkData) = effect
+            if let FileEffect::Classify(tier) = effect
                 && s.host().compared_numbers() == compared
             {
-                s.host().note_thread_inert(1);
+                s.host().note_thread_inert(&call, tier);
             }
             s.note_counted_poi_write(&call);
             bridge::attribute_member(s, &call);
@@ -1218,9 +1218,7 @@ extern "system" fn model<'l>(
                     let _paths = horizon_native_java::epoch_ladder::paths(|| {
                         access.iter().flat_map(|(paths, _)| paths.clone()).collect()
                     });
-                    if tier == OperandTier::JdkData {
-                        s.host().note_thread_inert(1);
-                    }
+                    s.host().note_thread_inert(&call, tier);
                     s.model_context().note_counted_call(&call, tier);
                 } else if call.owner == "java/util/UUID" && call.name == "randomUUID" {
                     bridge::launch_notes::random_source(

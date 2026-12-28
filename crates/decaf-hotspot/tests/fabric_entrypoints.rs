@@ -4,7 +4,7 @@
 use horizon_native_java::{MixinSide, MixinSkipReason, NativeJar, StdHost};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -6307,5 +6307,426 @@ public class Net {
         calls,
         ["java/net/InetAddress#getByName(Ljava/lang/String;)Ljava/net/InetAddress;"],
         "{report}"
+    );
+}
+
+/// `docs/hotspot/sandbox.md`, "Host names": every way a mod's host name or connection can take out
+/// of the process, one entrypoint each, in three places. With a network each is refused or
+/// counted. Without one, a name is looked up only where the C library can hand it to no daemon. A
+/// Unix socket crosses a network namespace, so the third place has one: `nscd`'s, with a listener
+/// that must hear nothing.
+#[test]
+fn no_host_name_leaves_the_process_uncounted() {
+    let work = work("host-names");
+    let rt = runtime(&work);
+    let source = write(
+        &work.0.join("Names.java"),
+        r#"import java.io.*;
+import java.net.*;
+import java.net.http.*;
+import java.nio.channels.*;
+import java.util.*;
+public class Names {
+    static final String TEXT = "http://name.invalid/x";
+    static void check(boolean value) { if (!value) throw new AssertionError(); }
+    /** The JDK's sum for a URL whose host has no address (URLStreamHandler.hashCode). */
+    static int sum(int port) { return "http".hashCode() + "name.invalid".hashCode() + "/x".hashCode() + port; }
+    static void looked(URL url, URL other) {
+        check(url.getDefaultPort() == 80 && url.getPort() == -1);
+        check(Objects.hash(url) == 31 + sum(80));
+        check(new HashSet<Object>(List.of(url)).contains(other) && Objects.equals(url, other));
+    }
+    public static void urlHash() throws Exception { looked(new URL(TEXT), new URL(TEXT)); }
+    public static void uriToUrlHash() throws Exception { looked(URI.create(TEXT).toURL(), URI.create(TEXT).toURL()); }
+    public static void urlEquals() throws Exception {
+        Object first = new URL(TEXT), second = new URL("http://other.invalid/x");
+        check(!first.equals(second));
+    }
+    public static void urlOnAModThread() throws Exception {
+        var thrown = new Throwable[1];
+        var thread = new Thread(() -> {
+            try { urlHash(); } catch (Throwable t) { thrown[0] = t; }
+        });
+        thread.start();
+        thread.join();
+        if (thrown[0] != null) throw new AssertionError(thrown[0]);
+    }
+    public static void namedConnection() throws Exception {
+        var connection = (HttpURLConnection) new URL(TEXT).openConnection();
+        try { connection.getResponseCode(); throw new AssertionError("answered"); }
+        catch (UnknownHostException expected) { check("name.invalid".equals(expected.getMessage())); }
+    }
+    public static void literalHash() throws Exception {
+        Object url = URI.create("http://192.0.2.1/x").toURL();
+        check(url.hashCode() == "http".hashCode() + 0xC0000201 + "/x".hashCode() + 80);
+    }
+    public static void urlContext() throws Exception { new URL(URI.create("http://192.0.2.1/").toURL(), TEXT); }
+    public static void urlParts() throws Exception { new URL("http", "name.invalid", "/x"); }
+    public static void urlHandler() throws Exception { new URL((URL) null, TEXT, null); }
+    public static void urlOf() throws Exception { URL.of(URI.create(TEXT), null).getHost(); }
+    public static void openStream() throws Exception { new URL(TEXT).openStream().read(); }
+    public static void getContent() throws Exception { new URL(TEXT).getContent().hashCode(); }
+    public static void proxied() throws Exception { new URL(TEXT).openConnection(Proxy.NO_PROXY).getInputStream(); }
+    public static void socketAddress() { new InetSocketAddress("name.invalid", 80); }
+    public static void unresolved() { InetSocketAddress.createUnresolved("name.invalid", 80).getPort(); }
+    public static void getByName() throws Exception { InetAddress.getByName("name.invalid").getAddress(); }
+    public static void getAllByName() throws Exception { check(InetAddress.getAllByName("name.invalid").length > 0); }
+    public static void ofLiteral() { InetAddress.ofLiteral("192.0.2.1").getHostName(); }
+    public static void getLocalHost() throws Exception { InetAddress.getLocalHost().getHostName(); }
+    public static void hostName() throws Exception { InetAddress.getByName("192.0.2.1").getHostName().length(); }
+    public static void canonicalName() throws Exception { InetAddress.getByName("192.0.2.1").getCanonicalHostName().length(); }
+    public static void reachable() throws Exception { check(InetAddress.getByName("192.0.2.1").isReachable(1)); }
+    public static void socketName() throws Exception { new Socket("name.invalid", 80); }
+    public static void socketLiteral() throws Exception { new Socket(InetAddress.getByName("192.0.2.1"), 80); }
+    public static void unixSocket() throws Exception {
+        SocketChannel.open(UnixDomainSocketAddress.of("/run/nscd/socket")).isConnected();
+    }
+    public static void inherited() throws Exception { System.inheritedChannel().isOpen(); }
+    public static void datagramChannel() throws Exception { DatagramChannel.open().isOpen(); }
+    public static void interfaces() throws Exception { NetworkInterface.getNetworkInterfaces().hasMoreElements(); }
+    public static void httpClient() throws Exception {
+        HttpClient.newBuilder().build().send(HttpRequest.newBuilder(URI.create(TEXT)).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode();
+    }
+    public static void permission() { new SocketPermission("name.invalid", "connect"); }
+    public static void classLoader() throws Exception { new URLClassLoader(new URL[] {URI.create(TEXT).toURL()}); }
+    public static void logHandler() throws Exception { new java.util.logging.SocketHandler("name.invalid", 80); }
+    public static void xml() throws Exception {
+        javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(TEXT);
+    }
+    public static void naming() throws Exception { new javax.naming.InitialContext().lookup("dns://name.invalid/"); }
+    public static void process() throws Exception { new ProcessBuilder("getent", "hosts", "name.invalid").start().waitFor(); }
+}"#,
+    );
+    let own = write(
+        &work.0.join("Own.java"),
+        r#"import java.net.*;
+import java.net.spi.*;
+import java.util.stream.Stream;
+public class Own extends InetAddressResolverProvider {
+    @Override public String name() { return "own"; }
+    @Override public InetAddressResolver get(Configuration configuration) { throw new AssertionError(); }
+}"#,
+    );
+    javac(
+        &["-nowarn", "-cp", rt.classes.to_str().unwrap()],
+        &[source, own],
+        &rt.fixture,
+    );
+    // The first six run without a network. The key: what the call is refused or counted as with one.
+    let hash = "the lookup of name.invalid may leave the process";
+    let routes = [
+        ("urlHash", "java/net/URL#<init>(Ljava/lang/String;)V"),
+        ("uriToUrlHash", hash),
+        ("urlEquals", "java/net/URL#<init>(Ljava/lang/String;)V"),
+        (
+            "urlOnAModThread",
+            "java/net/URL#<init>(Ljava/lang/String;)V",
+        ),
+        (
+            "namedConnection",
+            "java/net/URL#<init>(Ljava/lang/String;)V",
+        ),
+        ("literalHash", ""),
+        (
+            "urlContext",
+            "java/net/URL#<init>(Ljava/net/URL;Ljava/lang/String;)V",
+        ),
+        (
+            "urlParts",
+            "java/net/URL#<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+        ),
+        (
+            "urlHandler",
+            "java/net/URL#<init>(Ljava/net/URL;Ljava/lang/String;Ljava/net/URLStreamHandler;)V",
+        ),
+        ("urlOf", "java/net/URL#of("),
+        ("openStream", "java/net/URL#"),
+        ("getContent", "java/net/URL#"),
+        ("proxied", "java/net/URL#"),
+        (
+            "socketAddress",
+            "java/net/InetSocketAddress#<init>(Ljava/lang/String;I)V",
+        ),
+        ("unresolved", "java/net/InetSocketAddress#createUnresolved("),
+        ("getByName", "java/net/InetAddress#getByName("),
+        ("getAllByName", "java/net/InetAddress#getAllByName("),
+        ("ofLiteral", "java/net/InetAddress#ofLiteral("),
+        ("getLocalHost", "java/net/InetAddress#getLocalHost("),
+        ("hostName", "java/net/InetAddress#getHostName("),
+        (
+            "canonicalName",
+            "java/net/InetAddress#getCanonicalHostName(",
+        ),
+        ("reachable", "java/net/InetAddress#isReachable("),
+        ("socketName", "java/net/Socket#<init>(Ljava/lang/String;I)V"),
+        (
+            "socketLiteral",
+            "java/net/Socket#<init>(Ljava/net/InetAddress;I)V",
+        ),
+        ("unixSocket", "java/nio/channels/SocketChannel#open("),
+        ("inherited", "java/lang/System#inheritedChannel("),
+        ("datagramChannel", "java/nio/channels/DatagramChannel#open("),
+        (
+            "interfaces",
+            "java/net/NetworkInterface#getNetworkInterfaces(",
+        ),
+        ("httpClient", "java/net/http/HttpClient#send("),
+        ("permission", "java/net/SocketPermission#<init>("),
+        ("classLoader", "java/net/URLClassLoader#<init>("),
+        ("logHandler", "java/util/logging/SocketHandler#<init>("),
+        (
+            "xml",
+            "javax/xml/parsers/DocumentBuilderFactory#newInstance(",
+        ),
+        ("naming", "javax/naming/InitialContext#<init>("),
+        ("process", "java/lang/ProcessBuilder#start("),
+    ];
+    let build = |file: &str, extra: Vec<(&str, Vec<u8>)>| {
+        let path = work.0.join(file);
+        let meta = json!({"schemaVersion":1,"id":"names","version":"1",
+            "entrypoints":{"main":routes.map(|(name, _)| format!("Names::{name}")).to_vec()}});
+        let mut files = vec![("Names.class", class(&rt.fixture, "Names.class"))];
+        files.extend(extra);
+        fs::write(&path, jar(meta, files)).unwrap();
+        path
+    };
+    let root = build("names.jar", vec![]);
+    // Real Fabric would ask this mod's resolver, which Decaf does not run.
+    let resolver = build(
+        "resolver.jar",
+        vec![
+            ("Own.class", class(&rt.fixture, "Own.class")),
+            (
+                "META-INF/services/java.net.spi.InetAddressResolverProvider",
+                b"Own\n".to_vec(),
+            ),
+        ],
+    );
+    // Each route's outcome: the first `ran` returned, and every other names its own call.
+    let judge = |report: &Value, place: &str, ran: &[&str], instead: &[(&str, &str)]| {
+        let results = report["entrypoint_results"].as_array().unwrap();
+        let calls = report["unknown_host_calls"].to_string();
+        let mut failed = report["failed"].as_array().unwrap().iter();
+        for ((name, key), row) in routes.iter().zip(results) {
+            let returned = row["returned"] == true;
+            assert_eq!(returned, ran.contains(name), "{place}: {name}: {report}");
+            if returned {
+                continue;
+            }
+            let failure = failed.next().unwrap().as_str().unwrap();
+            assert!(failure.starts_with("main Names: "), "{place}: {failure}");
+            let key = instead
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or(*key, |(_, k)| k);
+            assert!(
+                failure.contains(key) || calls.contains(key),
+                "{place}: {name}: {failure}"
+            );
+        }
+        assert_eq!(results.len(), routes.len(), "{place}");
+    };
+    let driver = env!("CARGO_BIN_EXE_decaf-hotspot");
+    if fs::read_to_string("/proc/net/fib_trie").is_ok_and(|t| !t.trim().is_empty()) {
+        for (jar, place) in [(&root, "network"), (&resolver, "network and resolver")] {
+            let report = launch(&rt, &[jar], "main", false);
+            judge(&report, place, &["literalHash"], &[]);
+        }
+    }
+    let unshared = |program: &str| {
+        let mut command = Command::new("unshare");
+        command.args(["-rnm", program]);
+        command
+    };
+    if !unshared("true").status().is_ok_and(|s| s.success()) {
+        eprintln!("no user namespaces here: a process without a network was not checked");
+        return;
+    }
+    let named = ["urlHash", "uriToUrlHash", "urlEquals"];
+    let looked_up = named.map(|name| (name, hash));
+    let unasked = [
+        &looked_up[..],
+        &[
+            ("urlOnAModThread", hash),
+            (
+                "namedConnection",
+                "java/net/HttpURLConnection#getResponseCode()I",
+            ),
+        ],
+    ]
+    .concat();
+    // The machine's own daemons are out of reach under an empty `/run`. `$1` is mounted as nscd's.
+    let alone = "mount -t tmpfs none /run && mkdir /run/nscd && exec \"$@\"";
+    let daemon = "mount -t tmpfs none /run && mkdir /run/nscd && mount --bind \"$1\" /run/nscd \
+        && shift && exec \"$@\"";
+    let report = |script: &str, first: &[&Path], jar: &Path| {
+        let mut command = unshared("sh");
+        command.args(["-c", script, "sh"]).args(first).arg(driver);
+        launch_command(command, &rt, &[jar], "main", false, &[])
+    };
+    let ran = [
+        &named[..],
+        &["urlOnAModThread", "namedConnection", "literalHash"],
+    ]
+    .concat();
+    judge(&report(alone, &[], &root), "no network", &ran, &[]);
+    let place = "no network, a mod's resolver";
+    judge(
+        &report(alone, &[], &resolver),
+        place,
+        &["literalHash"],
+        &unasked,
+    );
+    let socket = work.0.join("nscd");
+    fs::create_dir(&socket).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(socket.join("socket")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // What each connection asked: `nscd` serves user names too, which the JVM's start asks for.
+    let heard = || -> Vec<String> {
+        std::iter::from_fn(|| listener.accept().ok())
+            .map(|(mut asked, _)| {
+                let mut bytes = Vec::new();
+                asked.read_to_end(&mut bytes).unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+            .collect()
+    };
+    let of_hosts = |asked: &[String]| {
+        asked
+            .iter()
+            .any(|a| a.contains("hosts") || a.contains("invalid"))
+    };
+    judge(
+        &report(daemon, &[&socket], &root),
+        "no network, nscd",
+        &["literalHash"],
+        &unasked,
+    );
+    let asked = heard();
+    assert!(
+        !of_hosts(&asked),
+        "a host name reached the daemon: {asked:?}"
+    );
+    // The listener does hear the C library.
+    let control = unshared("sh")
+        .args(["-c", daemon, "sh"])
+        .arg(&socket)
+        .args(["getent", "hosts", "name.invalid"])
+        .output()
+        .unwrap();
+    let asked = heard();
+    if !of_hosts(&asked) {
+        eprintln!("this C library asks nscd for no host: {control:?}");
+    }
+}
+
+/// `Offline.lookups` on small machines: which name services the C library asks there, and whether
+/// one can hand the name to a daemon. Every source but the known ones counts as such.
+#[test]
+fn a_name_service_is_known_or_taken_as_a_way_out() {
+    let work = work("name-services");
+    let rt = runtime(&work);
+    let source = write(
+        &work.0.join("Services.java"),
+        r#"package decaf.rt.sandbox;
+import java.nio.file.*;
+import java.util.*;
+public class Services {
+    static Path base;
+    static int count;
+    static final Map<String, String> NONE = Map.of();
+    static final String VARLINK = "\0/run/systemd/resolve/io.systemd.Resolve\0", BUS = "\0org.freedesktop.resolve1\0";
+    /** A machine: "path=text" for a file, "path/" for a directory. */
+    static Path machine(String hosts, String... entries) throws Exception {
+        Path root = Files.createDirectory(base.resolve("m" + count++));
+        if (hosts != null) entry(root, "etc/nsswitch.conf=passwd: files\n" + hosts + "\n");
+        for (String one : entries) entry(root, one);
+        return root;
+    }
+    static void entry(Path root, String one) throws Exception {
+        int cut = one.indexOf('=');
+        if (cut < 0) { Files.createDirectories(root.resolve(one)); return; }
+        Path file = root.resolve(one.substring(0, cut));
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, one.substring(cut + 1));
+    }
+    static void is(boolean expected, String hosts, String... entries) throws Exception {
+        is(expected, NONE, hosts, entries);
+    }
+    static void is(boolean expected, Map<String, String> environment, String hosts, String... entries) throws Exception {
+        if (Offline.lookups(machine(hosts, entries), environment) != expected) {
+            throw new AssertionError(!expected + ": " + hosts + " " + List.of(entries) + " " + environment);
+        }
+    }
+    public static void main(String[] args) throws Exception {
+        base = Files.createDirectory(Path.of(args[0]));
+        is(true, "hosts: files dns");
+        is(true, "hosts:\tfiles myhostname [NOTFOUND=return UNAVAIL=continue] dns # wins");
+        // No line, two lines and an empty one: what the C library asks then is not known here.
+        is(false, null);
+        is(false, "networks: files");
+        is(false, "hosts: files\nhosts: files");
+        is(false, "hosts:");
+        for (String unknown : "mdns mdns4 mdns_minimal mdns4_minimal mdns6 wins nis nisplus sss db ldap libvirt compat DNS".split(" ")) {
+            is(false, "hosts: files " + unknown + " dns");
+        }
+        // nscd is asked before any source.
+        is(false, "hosts: files", "run/nscd/socket=");
+        is(false, "hosts: files", "var/run/nscd/socket=");
+        is(true, "hosts: files", "run/nscd/");
+        // machined, only for a name it wrote a file for.
+        is(true, "hosts: mymachines files", "run/dbus/system_bus_socket=");
+        is(true, "hosts: mymachines files", "run/dbus/system_bus_socket=", "run/systemd/machines/");
+        is(false, "hosts: mymachines files", "run/systemd/machines/guest=");
+        // resolved: a varlink socket from systemd 247, the system bus before.
+        String hosts = "hosts: resolve [!UNAVAIL=return] files dns", bus = "run/dbus/system_bus_socket=";
+        String lib = "usr/lib/libnss_resolve.so.2=";
+        is(true, hosts);
+        is(true, hosts, lib + BUS);
+        is(false, hosts, "run/systemd/resolve/");
+        is(false, hosts, lib + VARLINK, "run/systemd/resolve/io.systemd.Resolve=");
+        is(true, hosts, bus, lib + VARLINK);
+        is(false, hosts, bus, lib + BUS);
+        is(false, hosts, "var/" + bus, lib + BUS);
+        is(false, hosts, bus, lib + BUS + VARLINK);
+        is(false, hosts, bus, lib);
+        is(false, hosts, bus);
+        is(false, Map.of("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/x"), hosts, lib + BUS);
+        // An old module anywhere the dynamic loader may look.
+        is(false, hosts, bus, lib + VARLINK, "usr/lib64/libnss_resolve.so.2=" + BUS);
+        is(false, hosts, bus, lib + VARLINK, "usr/lib/x86_64-linux-gnu/libnss_resolve.so.2=" + BUS);
+        is(false, hosts, bus, lib + VARLINK, "opt/libnss_resolve.so.2=" + BUS,
+                "etc/ld.so.cache=\0libnss_resolve.so.2\0/opt/libnss_resolve.so.2\0");
+        is(false, Map.of("LD_LIBRARY_PATH", "/none:/opt"), hosts, bus, lib + VARLINK, "opt/libnss_resolve.so.2=" + BUS);
+        // A place that cannot be read is not shown to be empty.
+        Path hidden = machine("hosts: files", "run/nscd/");
+        Files.setPosixFilePermissions(hidden.resolve("run/nscd"), Set.of());
+        if (!Files.isExecutable(hidden.resolve("run/nscd")) && Offline.lookups(hidden, NONE)) throw new AssertionError("hidden");
+        // Text of /proc/net: a second interface or any address is a network.
+        List<String> alone = List.of("Inter-|", " face |", "    lo: 0"), two = List.of("Inter-|", " face |", "    lo: 0", "  eth0: 0");
+        if (!Offline.only(alone, "", "") || Offline.only(two, "", "") || Offline.only(alone, "Main:", "")
+                || Offline.only(alone, "", "::1") || Offline.only(List.of("Inter-|", " face |", "  eth0: 0"), "", "")) {
+            throw new AssertionError("only");
+        }
+    }
+}"#,
+    );
+    javac(
+        &["-nowarn", "-cp", rt.classes.to_str().unwrap()],
+        &[source],
+        &rt.fixture,
+    );
+    let out = Command::new("java")
+        .arg("-cp")
+        .arg(std::env::join_paths([&rt.classes, &rt.fixture]).unwrap())
+        .arg("decaf.rt.sandbox.Services")
+        .arg(work.0.join("machines"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

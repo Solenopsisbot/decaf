@@ -4809,7 +4809,7 @@ struct ThreadCounts {
     calls: BTreeMap<String, usize>,
     total: usize,
     compared: usize,
-    /// How many took no operand that can reach an object of a mod ([`StdHost::note_thread_inert`]).
+    /// How many could not change an object of a mod ([`StdHost::note_thread_inert`]).
     inert: usize,
     last: String,
 }

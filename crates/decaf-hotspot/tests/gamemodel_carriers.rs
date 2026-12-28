@@ -18306,13 +18306,9 @@ fn dye_codec_is_a_distinct_pinned_enum_with_lazy_fields() {
     });
 }
 
-/// Naturalist's snail shell: `component(CUSTOM_DATA, SnailShellBlock.colorData(DyeColor.BROWN))`,
-/// whose tag holds the dye's id, in a launch where a counted call has answered a number.
-#[test]
-fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
-    // `DyeColor.getTextColor` is not modelled. Its refusal is caught in a method of its own, as a
-    // handler ends what `TagLiterals` follows in the method it is in.
-    const SHELL: &str = r#"
+// `DyeColor.getTextColor` is not modelled. Its refusal is caught in a method of its own, as a
+// handler ends what `TagLiterals` follows in the method it is in.
+const DYE_SHELL: &str = r#"
         class Shell {
             static int zero = 0;
             static void number() {
@@ -18323,6 +18319,11 @@ fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
             }
             static void done() {
                 net.minecraft.world.item.DyeColor.LIME.getFireworkColor();
+            }
+            static void threadNumber() {
+                Thread t = new Thread(() -> zero = (int) Math.random());
+                t.start();
+                try { t.join(); } catch (InterruptedException e) { throw new AssertionError(e); }
             }
             static net.minecraft.world.item.component.CustomData data(net.minecraft.world.item.DyeColor color) {
                 var tag = new net.minecraft.nbt.CompoundTag();
@@ -18345,8 +18346,12 @@ fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
                 return net.minecraft.world.item.component.CustomData.of(tag);
             }
         }
-        Shell.number();
     "#;
+
+/// Naturalist's snail shell: `component(CUSTOM_DATA, SnailShellBlock.colorData(DyeColor.BROWN))`,
+/// whose tag holds the dye's id, in a launch where a counted call has answered a number.
+#[test]
+fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
     registration_probe("dye-id-data", |launch, facts| {
         let count = |report: &Value, member: &str| -> usize {
             hotspot_counts(report)
@@ -18358,7 +18363,7 @@ fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
         let kept = launch(
             "dye_id_kept",
             &format!(
-                r#"{SHELL}
+                r#"{DYE_SHELL} Shell.number();
                 if (net.minecraft.world.item.DyeColor.BROWN.getId() != 12) throw new AssertionError("id");
                 if (Shell.brown().isEmpty()) throw new AssertionError("empty");
                 Shell.done();
@@ -18375,7 +18380,7 @@ fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
         for case in ["any", "chosen", "shifted"] {
             let report = launch(
                 &format!("dye_id_{case}"),
-                &format!("{SHELL} Shell.{case}();"),
+                &format!("{DYE_SHELL} Shell.number(); Shell.{case}();"),
                 facts,
             );
             assert_eq!(count(&report, "DyeColor#getId"), 0, "{case}: {report}");
@@ -18391,7 +18396,9 @@ fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
         fs::write(&altered, text).unwrap();
         let report = launch(
             "dye_id_unpinned",
-            &format!("{SHELL} Shell.data(net.minecraft.world.item.DyeColor.BROWN); Shell.done();"),
+            &format!(
+                "{DYE_SHELL} Shell.number(); Shell.data(net.minecraft.world.item.DyeColor.BROWN); Shell.done();"
+            ),
             &altered,
         );
         let failure = report["failed"][0].as_str().unwrap();
@@ -18404,6 +18411,36 @@ fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
             "DyeColor#getFireworkColor",
         ] {
             assert_eq!(count(&report, member), 0, "{member}: {report}");
+        }
+    });
+}
+
+/// A mod thread's made-up number may come before a mod's `putInt` or after it, so the report says
+/// when one was left to the host for that alone. A constant is kept either way.
+#[test]
+fn a_mod_threads_number_is_named_when_it_ends_a_tags_numbers() {
+    registration_probe("dye-id-thread", |launch, facts| {
+        for (case, left) in [("brown", 0), ("shifted", 1)] {
+            let report = launch(
+                &format!("dye_id_thread_{case}"),
+                &format!("{DYE_SHELL} Shell.threadNumber(); Shell.{case}();"),
+                facts,
+            );
+            let put_int = hotspot_counts(&report)
+                .iter()
+                .filter(|(name, _)| name.contains("CompoundTag#putInt"))
+                .count();
+            assert_eq!(put_int, left, "{case}: {report}");
+            let rows = report["timing_dependent"].as_array().unwrap();
+            assert_eq!(rows.len(), left, "{case}: {report}");
+            for row in rows {
+                let lost = "net/minecraft/nbt/CompoundTag#putInt(Ljava/lang/String;I)V";
+                assert_eq!(row["lost"], lost, "{case}: {report}");
+                assert!(
+                    row["because_of"].to_string().contains("Math#random"),
+                    "{report}"
+                );
+            }
         }
     });
 }

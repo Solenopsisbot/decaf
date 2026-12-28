@@ -74,13 +74,6 @@ impl State {
         if !self.backend.model_context().own_tag_ints_open() {
             return Ok(None);
         }
-        if self.own_tag_ints.thread {
-            let event = self.thread_event();
-            launch_notes::lost_to_a_thread(
-                "net/minecraft/nbt/CompoundTag#putInt(Ljava/lang/String;I)V of a number the code does not name",
-                &event,
-            );
-        }
         Ok(Some(if !self.own_tag_ints.counted {
             PUT_INT
         } else if self.dye_ids_open() {
@@ -88,6 +81,18 @@ impl State {
         } else {
             PUT_INT_LITERAL
         }))
+    }
+
+    /// A `putInt` with this `op` was not kept. One that needs a proof only because of a mod
+    /// thread's number is noted: the next launch may keep it.
+    pub(super) fn own_tag_int_left(&mut self, op: jint) -> Result<(), Fail> {
+        if matches!(op, PUT_INT_LITERAL | PUT_INT_PROVEN) && self.own_tag_ints.thread {
+            launch_notes::lost_to_a_thread(
+                "net/minecraft/nbt/CompoundTag#putInt(Ljava/lang/String;I)V",
+                &self.thread_event,
+            );
+        }
+        Ok(())
     }
 
     /// `None` leaves the call to the host, which counts it.

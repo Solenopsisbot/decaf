@@ -1923,6 +1923,13 @@ public class Main {
         Runtime.getRuntime().freeMemory();
         move(one, two, ATOMIC_MOVE);
     }
+    // The same call on a thread, which may come later or not at all in another launch.
+    public static void thread() throws Exception {
+        File one = make(), two = make();
+        Thread t = new Thread(() -> Runtime.getRuntime().freeMemory());
+        t.start(); t.join();
+        move(one, two, ATOMIC_MOVE);
+    }
     public static void other() throws Exception {
         move(make(), new File("/tmp/move-test1end"), ATOMIC_MOVE);
     }
@@ -1980,8 +1987,19 @@ public class Main {
     // Nothing is made on this machine.
     assert_eq!(temporary("move-test"), before);
 
-    for method in ["twice", "plain", "itself", "deleted", "counted", "other"] {
+    for method in [
+        "twice", "plain", "itself", "deleted", "counted", "thread", "other",
+    ] {
         let report = launch(method, "", &[]);
+        let chance = report["timing_dependent"].to_string();
+        assert_eq!(chance != "[]", method == "thread", "{method}: {chance}");
+        if method == "thread" {
+            let event = "java/lang/Runtime#freeMemory()J";
+            assert!(
+                chance.contains(CREATE) && chance.contains(event),
+                "{chance}"
+            );
+        }
         assert!(
             calls(&report).iter().any(|c| c == MOVE),
             "{method}: {report}"

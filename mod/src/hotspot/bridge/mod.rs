@@ -309,8 +309,10 @@ pub struct State {
     /// read this, so a stage guard sees a refusal the mod caught, while the verdict counts
     /// it once (`refusals` or the host's count). H2 (docs/hotspot/bridge.md, "Placeholders").
     pub raised: Vec<String>,
-    /// How many of [`Self::raised`] a mod thread raised, and the last of them.
-    thread_raised: (usize, String),
+    /// How many of [`Self::raised`] mod threads raised.
+    thread_raised: usize,
+    /// The last call a mod thread counted or had refused, and which thread.
+    pub(crate) thread_event: String,
     /// The mod command whose source is live now (`command_source.rs`).
     command: Option<command_source::Open>,
     constructor_counts: BTreeMap<String, usize>,
@@ -1924,8 +1926,8 @@ impl Refusal {
             session.host_mut().note_unwoven_interface(&self.text);
         }
         if let Some(thread) = launch_notes::mod_thread() {
-            state.thread_raised.0 += 1;
-            state.thread_raised.1 = format!("{thread}: {}", self.text);
+            state.thread_raised += 1;
+            state.thread_event = format!("{thread}: {}", self.text);
         }
         state.raised.push(self.text.clone());
         if !self.counted {
@@ -2222,10 +2224,14 @@ fn borrow_active_state<const CHARGE: bool, R>(
                     before = Some(b);
                     let thread = WORKER_BINDING.with(|slot| slot.borrow().is_some());
                     state.backend.host().count_for_mod_thread(thread);
+                    let events = (state.backend.host().thread_total(), state.thread_raised);
                     let rows = state.backend.host().registrations().len();
                     let answer = f(&mut *state);
                     if state.backend.session.is_some() {
                         registration_order::added(rows, state.backend.host().registrations().len());
+                    }
+                    if thread {
+                        state.note_thread_event(events);
                     }
                     let delta = if CHARGE {
                         state.unknown_count().saturating_sub(b) as u64
@@ -2639,7 +2645,8 @@ impl State {
             upcalls: Vec::new(),
             refusals: Vec::new(),
             raised: Vec::new(),
-            thread_raised: Default::default(),
+            thread_raised: 0,
+            thread_event: String::new(),
             command: None,
             constructor_counts: BTreeMap::new(),
             constructor_counts_total: 0,
@@ -2800,18 +2807,22 @@ impl State {
 
     /// The counted calls and raised refusals of mod threads.
     pub(crate) fn thread_skips(&mut self) -> usize {
-        self.backend.host().thread_counts() + self.thread_raised.0
+        self.backend.host().thread_counts() + self.thread_raised
     }
 
-    /// The last of [`Self::thread_skips`] in words, a refusal first.
-    pub(crate) fn thread_event(&mut self) -> String {
-        if self.thread_raised.1.is_empty() {
-            format!(
-                "a mod thread's counted {}",
-                self.backend.host().last_thread_count()
-            )
-        } else {
-            self.thread_raised.1.clone()
+    /// Name what a mod thread counted since `before` (its counts and refusals), unless a refusal
+    /// did already.
+    fn note_thread_event(&mut self, before: (usize, usize)) {
+        if self.backend.session.is_none() {
+            return;
+        }
+        let host = self.backend.host();
+        if host.thread_total() == before.0 || self.thread_raised != before.1 {
+            return;
+        }
+        let call = host.last_thread_count().to_owned();
+        if let Some(thread) = launch_notes::mod_thread() {
+            self.thread_event = format!("{thread}: counted {call}");
         }
     }
 
@@ -13420,10 +13431,11 @@ extern "system" fn call<'l>(
                 } else {
                     Some(op)
                 };
-                if let Some(op) = op
-                    && let Some(answer) = compound_tag(&mut env, op, &recv, &args)
-                {
-                    return answer;
+                if let Some(op) = op {
+                    if let Some(answer) = compound_tag(&mut env, op, &recv, &args) {
+                        return answer;
+                    }
+                    let _ = access(|s| s.own_tag_int_left(op));
                 }
             }
             // A `GsonHelper` read of the mod's own Gson tree, likewise.

@@ -46,13 +46,15 @@
 //! # Mod threads
 //!
 //! The same chance rules every other count or refusal of a mod thread: it falls between a
-//! constructor and its read, or it does not. A counted call whose operands are all text, numbers or
-//! the JDK's own plain data reaches no `Vec3`, so from a mod thread it forgets nothing. (From the
-//! dispatch thread it still does: that has one place in every launch.) The rest may have changed a
-//! `Vec3` a mod handed to that thread, and a refusal skipped code that may have. Nothing shows that
-//! they did not, so the entries go, and a number such a call gave ends the recording as any other.
-//! When a read then fails for this reason alone, the report's `timing_dependent` names the read
-//! and the thread's call (`launch_notes.rs`): the next launch may answer it.
+//! constructor and its read, or it does not. A counted call that runs no code of a mod's
+//! (`io_epoch.rs` lists such members, and why) on text, numbers or the JDK's own plain data
+//! reaches no `Vec3`, so from a mod thread it forgets nothing. (From the dispatch thread it still
+//! does: that has one place in every launch.) The rest may have changed a `Vec3` a mod handed to
+//! that thread, and a refusal skipped code that may have. Nothing shows that they did not, so the
+//! entries go, and a number such a call gave ends the recording as any other.
+//! When a read or a constructor is then counted for this reason alone, the report's
+//! `timing_dependent` names it and the thread's call (`launch_notes.rs`): the next launch may
+//! answer it. What follows from that count is not listed again.
 //!
 //! Two ways of asking make the JVM itself throw, with no count and no refusal: a plain `putfield`
 //! of the `final` field and a call of `fromVector3d` on `Vec3`, which has no such method.
@@ -83,7 +85,7 @@ pub(super) struct Coordinates {
     thread_number: bool,
     /// Every counted call of mod threads when `number` was last asked for.
     thread_counts: usize,
-    /// The entries that only a mod thread's call removed or kept out, and which call.
+    /// The entries that only a mod thread's call removed, and which call.
     lost: HashMap<i64, Arc<str>>,
     /// [`WRITES`] when the session opened. Another value closes the module.
     writes: u64,
@@ -225,13 +227,14 @@ impl State {
         let host = self.backend.host();
         let dispatch_compared = host.compared_on_dispatch();
         let writers = all - host.thread_total() - dispatch_compared;
-        let threads = (host.thread_writers(), self.thread_raised.0);
+        let threads = (host.thread_writers(), self.thread_raised);
         // A thread's call that writes nothing can still have answered a number.
         let thread_counts = host.thread_counts();
         let now = (writers, self.raised.len() - threads.1);
         let dispatch_moved = self.vec3.look(now);
-        let event = self.thread_event();
-        let threads_moved = self.vec3.look_at_threads(threads, || event.clone());
+        let threads_moved = self
+            .vec3
+            .look_at_threads(threads, || self.thread_event.clone());
         if dispatch_moved || threads_moved || self.vec3.thread_counts != thread_counts {
             self.vec3.thread_counts = thread_counts;
             let host = self.backend.host();
@@ -256,7 +259,7 @@ impl State {
                 };
                 if !recorded {
                     if self.vec3.thread_number && !self.vec3.closed() {
-                        self.vec3.lost.insert(id, event.into());
+                        self.note_lost_to_a_thread(&route.member, &self.thread_event);
                     }
                     return Ok(None);
                 }
@@ -266,9 +269,7 @@ impl State {
                 Some(coordinate) => Value::Float(coordinate),
                 None => {
                     if let Some(event) = self.vec3.lost.get(&id) {
-                        let r = &route.member;
-                        let what = format!("{}#{}{}", r.owner, r.name, r.descriptor);
-                        launch_notes::lost_to_a_thread(&what, event);
+                        self.note_lost_to_a_thread(&route.member, event);
                     }
                     return Ok(None);
                 }
@@ -277,6 +278,11 @@ impl State {
         };
         self.backend.host_calls += 1;
         Ok(Some(Produced::Value(answer, Arc::clone(&route.result))))
+    }
+
+    fn note_lost_to_a_thread(&self, r: &MethodRef, event: &str) {
+        let what = format!("{}#{}{}", r.owner, r.name, r.descriptor);
+        launch_notes::lost_to_a_thread(&what, event);
     }
 }
 
@@ -402,5 +408,25 @@ mod tests {
         known.writes = known.writes.wrapping_sub(1);
         assert!(!known.record_proven(5, [5.0; 3]));
         assert_eq!(known.read(5, 0), None);
+    }
+
+    /// What a mod thread did is told apart, and what the dispatch thread did is not chance.
+    #[test]
+    fn an_answer_lost_to_a_mod_thread_says_which_call() {
+        let mut known = Coordinates::default();
+        assert!(known.record(1, [1.0; 3]));
+        assert!(!known.look_at_threads((0, 0), || unreachable!()));
+        assert!(known.look_at_threads((1, 0), || "a call".into()));
+        assert_eq!(known.read(1, 0), None);
+        assert_eq!(known.lost.get(&1).map(|event| &**event), Some("a call"));
+        // A later object is known again, and the first keeps its reason.
+        assert!(known.record(2, [2.0; 3]) && known.look_at_threads((1, 1), || "a refusal".into()));
+        assert_eq!(known.lost.get(&2).map(|event| &**event), Some("a refusal"));
+        assert_eq!(known.lost.get(&1).map(|event| &**event), Some("a call"));
+        known.released(1);
+        assert!(!known.lost.contains_key(&1));
+        // The dispatch thread would have forgotten it in every launch.
+        assert!(known.look((1, 0)));
+        assert!(known.lost.is_empty());
     }
 }
