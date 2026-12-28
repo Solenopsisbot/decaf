@@ -696,6 +696,11 @@ pub(crate) fn run<'vm>(
                     failures.push(failure);
                     break;
                 }
+                if index != 0 {
+                    // Some `preLaunch` entrypoint was dispatched.
+                    bridge::try_with(|s| s.keep_registry_sync_after_pre_launch())
+                        .map_err(|e| format!("{e:?}"))?;
+                }
                 // Its failure does not stop the launch (`fabric::BootstrapTail`).
                 let failure =
                     run_bootstrap_tail(env, fabric.as_ref(), &mut pre_launch, &mut bootstrap_tail)?;

@@ -2986,6 +2986,20 @@ impl State {
         self.install_delayed_freeze(selected);
     }
 
+    /// The code Fabric runs before the game's bootstrap is over. `Plan::open` judged the registry
+    /// sync and the root registry's contents from the selection of that time. A config added since
+    /// can still apply to classes the bootstrap loads, so nothing read from the old selection holds.
+    pub(crate) fn keep_registry_sync_after_pre_launch(&mut self) {
+        let settled = self
+            .model_context()
+            .launch_mixin_selection()
+            .is_some_and(|selection| !selection.all_uncertain);
+        if !settled {
+            self.install_registry_sync(false);
+            self.install_root_walk(None);
+        }
+    }
+
     /// Only that built-in registries still accept intrusive holders during main. The other
     /// registry models need `install_registry_sync`.
     pub(crate) fn install_delayed_freeze(&mut self, selected: bool) {

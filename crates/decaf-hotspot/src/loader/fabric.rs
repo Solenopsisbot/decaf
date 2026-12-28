@@ -532,6 +532,18 @@ impl Plan {
     }
 }
 
+/// The server stages whose registries stay open the way the pinned registry sync leaves them:
+/// `main`, with or without `server` after it, and the whole launch with `preLaunch` before both.
+/// `preLaunch` runs before the game's bootstrap and never opens a registry window itself
+/// (`State::set_registry_initialization`). It can still add a Mixin config, which the launch
+/// answers with `State::keep_registry_sync_after_pre_launch`. Any other list is a probe.
+fn registry_sync_stages(stages: &[&str]) -> bool {
+    matches!(
+        stages,
+        ["main"] | ["main", "server"] | ["preLaunch", "main", "server"]
+    )
+}
+
 pub fn stages(kind: &str) -> (bool, Vec<&str>) {
     let (kind, client_role) = match kind {
         "fabric-client" => ("fabric", true),
@@ -1674,7 +1686,7 @@ fn resolve(
     let client_registry_sync = registry_sync
         .clone()
         .filter(|_| client && matches!(stages.as_slice(), ["main"] | ["main", "client"]));
-    if client || !matches!(stages.as_slice(), ["main"] | ["main", "server"]) {
+    if client || !registry_sync_stages(&stages) {
         registry_sync = None;
     }
     steps.mark("mixin_rows");
@@ -4624,6 +4636,25 @@ mod tests {
         let digest = selection_plan(&plan.paths, &plan.mixin_rows).unwrap();
         let report_order: Vec<String> = rows.iter().rev().flatten().cloned().collect();
         assert_ne!(selection_plan(&plan.paths, &report_order).unwrap(), digest);
+    }
+
+    #[test]
+    fn registry_sync_stays_open_for_whole_server_stage_lists_only() {
+        for kind in ["main", "main,server", "fabric", "preLaunch,main,server"] {
+            assert!(registry_sync_stages(&stages(kind).1), "{kind}");
+        }
+        for kind in [
+            "preLaunch",
+            "server",
+            "preLaunch,main",
+            "preLaunch,server",
+            "main,preLaunch,server",
+            "preLaunch,main,main,server",
+            "fabric-client",
+            "preLaunch,main,client",
+        ] {
+            assert!(!registry_sync_stages(&stages(kind).1), "{kind}");
+        }
     }
 
     #[test]

@@ -526,6 +526,12 @@ while Mixin selects, which leaves the file root unknown and the plugins' answers
 selection is then uncertain, and every model that needs to know which Mixins apply counts, among them
 `EntityType$Builder#build`.
 
+Fabric API's registry sync delays the registry freeze in this sequence as it does in `--kind fabric`,
+so `main` and `server` have the same registration windows. `preLaunch` has none: it runs before the
+game's bootstrap. If an early entrypoint adds a Mixin config, the selection read at open no longer
+holds, and the windows stay closed for the rest of the launch. A partial sequence such as
+`preLaunch,main` is a probe without registry sync.
+
 `--kind fabric` leaves the `preLaunch` stage out. An early entrypoint can change what later ones do,
 so a `--kind fabric` result can differ from the whole launch even where every entrypoint returns.
 
