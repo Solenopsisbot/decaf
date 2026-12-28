@@ -305,6 +305,7 @@ mod client_item_parts;
 pub use client_item_parts::{
     ClientItemOutcome, ItemModelHolder, TooltipComponentSize, TooltipImage,
 };
+mod inert_initializers;
 pub mod item_constructors;
 pub mod item_fuel;
 mod item_parts;
@@ -5150,9 +5151,9 @@ pub struct StdHost {
     /// Whether a counted call has handed the mod a real value whose content is not the reference
     /// launch's ([`Self::note_counted_value`]). Its name alone does not say so.
     counted_value_answered: bool,
-    /// The mod's item whose constructor runs next, and whether it is one of the items a known
-    /// Mixin on `Item.<init>` treats apart ([`Self::offer_item_classes`]).
-    item_under_construction: Option<(String, bool)>,
+    /// The mod's item whose constructor runs next, and what of its class a known Mixin on
+    /// `Item.<init>` treats apart ([`Self::offer_item_classes`]).
+    item_under_construction: Option<item_constructors::UnderConstruction>,
     /// Whether a counted member has handed out a `BlockBehaviour$Properties` that is not a
     /// builder's own chain (`BlockBehaviour.properties()`, a Mixin's accessor, a field read), or
     /// a builder's own field was accessed directly. It may be a block's live builder, which a jar
@@ -11195,7 +11196,7 @@ impl StdHost {
                 let Some(builder) = args.get(1).and_then(expect_ref) else {
                     return Ok(None);
                 };
-                if !self.item_constructor_kept(marker) {
+                if !self.item_constructor_kept(&r.owner, marker) {
                     return self.unknown_host_call(r).map(Some);
                 }
                 // `Item.<init>` throws "Item id not set" (`itemIdOrThrow`) without `setId`, after
@@ -11246,7 +11247,7 @@ impl StdHost {
                     .get(builder)
                     .is_none_or(|row| row.id().is_none())
                     || !has_builder_row_room(&self.item_property_builders, marker)
-                    || !self.item_constructor_kept(marker)
+                    || !self.item_constructor_kept(owner, marker)
                 {
                     return self.unknown_host_call(r).map(Some);
                 }
@@ -11275,7 +11276,7 @@ impl StdHost {
                 // (review13 BL4; these used to answer `void` with 0 counts).
                 // A builder with no row (untracked) is counted as well (review15 F1).
                 let is_block = r.owner == BLOCK_CLASS;
-                if !is_block && !self.item_constructor_kept(marker) {
+                if !is_block && !self.item_constructor_kept(ITEM_CLASS, marker) {
                     return self.unknown_host_call(r).map(Some);
                 }
                 let builders = if is_block {

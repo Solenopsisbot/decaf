@@ -164,8 +164,10 @@ pub enum Point {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Role {
     /// An injector, by its annotation's simple name (`Inject`, `Redirect`,
-    /// `ModifyArg`, `WrapOperation`, ...). One this module does not know has its
-    /// annotation's whole internal name and an unresolved selector.
+    /// `ModifyArg`, `WrapOperation`, ...). A method whose annotation this module
+    /// does not know has its own role and, right after it, a second summary with
+    /// this one: the annotation's whole internal name, an unresolved selector
+    /// and effects that say nothing was read ([`custom_injector`]).
     Injector(String),
     Overwrite,
     /// A method merged into the target under its own name (`@Unique`,
@@ -282,6 +284,14 @@ pub struct MemberSummary {
     pub points: Vec<Point>,
     pub cancellable: bool,
     pub effects: Effects,
+}
+
+impl MemberSummary {
+    /// Whether this stands for what an annotation nobody here knows may make of the member
+    /// ([`custom_injector`]).
+    pub(crate) fn of_unknown_injector(&self) -> bool {
+        matches!(&self.role, Role::Injector(name) if name.contains('/'))
+    }
 }
 
 /// One selected Mixin class. See the module contract.
@@ -876,17 +886,38 @@ const MIXIN_PACKAGE: &str = "Lorg/spongepowered/asm/mixin/";
 /// knows. A mod can register an injector of its own (sponge-mixin 0.17.5,
 /// `InjectionInfo.register`), and what its annotation selects is then its own affair, so every
 /// unknown one counts. Mixin looks for injectors among a method's runtime-visible annotations
-/// only (`InjectionInfo.getInjectorAnnotation`), which is what `visible` holds.
-fn unknown_injector(visible: &[Annotation]) -> Option<&str> {
-    visible
-        .iter()
-        .map(|a| a.descriptor.as_str())
+/// only (`InjectionInfo.getInjectorAnnotation`), and refuses a method with two of them, so the
+/// unknown one beside a known injector is no second injector.
+pub(crate) fn unknown_injector(method: &crate::Method) -> Option<&str> {
+    let visible = || method.annotations.iter().map(|a| a.descriptor.as_str());
+    if visible().any(|d| injector_name(d).is_some()) {
+        return None;
+    }
+    visible()
         .find(|d| !d.starts_with(MIXIN_PACKAGE) && !PLAIN_ANNOTATIONS.contains(d))
         .map(|d| {
             d.strip_prefix('L')
                 .and_then(|d| d.strip_suffix(';'))
                 .unwrap_or(d)
         })
+}
+
+/// `member` as the injector its unknown annotation `name` may make of it. Mixin takes a method
+/// for an injector before it looks for any other role, but only a registered annotation makes it
+/// one, so this stands beside the member's own role and not in its place. Nothing says where the
+/// injector goes or what code it puts there: it may select any method, at any point, and its
+/// effects are those of code that was not read.
+fn custom_injector(member: &MemberSummary, name: &str) -> MemberSummary {
+    let mut custom = member.clone();
+    // The whole name, which no consumer takes for one of Mixin's own.
+    custom.role = Role::Injector(name.to_owned());
+    custom.selectors = vec![Selector::Unresolved(format!("@{name}"))];
+    custom.points = vec![Point::Other(format!("@{name}"))];
+    custom.cancellable = true;
+    custom
+        .effects
+        .unread(true, format!("unknown injector @{name}"));
+    custom
 }
 
 fn game(owner: &str) -> bool {
@@ -959,7 +990,7 @@ const FIELD: &str = "java/lang/reflect/Field";
 
 /// Feed every policy constant of this module into the persistent selection cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"mixin_handlers-v2");
+    sink(b"mixin_handlers-v3");
     for name in PLAIN_ANNOTATIONS {
         sink(name.as_bytes());
     }
@@ -1198,12 +1229,6 @@ impl Walk<'_, '_> {
                 if tag.values.contains_key("slice") {
                     member.points.push(Point::Other("slice".into()));
                 }
-            } else if let Some(name) = unknown_injector(&method.annotations) {
-                // The whole name, which no consumer takes for one of Mixin's own.
-                member.role = Role::Injector(name.to_owned());
-                member
-                    .selectors
-                    .push(Selector::Unresolved(format!("@{name}")));
             } else if tagged(tags, OVERWRITE) {
                 member.role = Role::Overwrite;
                 member.selectors.push(own);
@@ -1269,7 +1294,9 @@ impl Walk<'_, '_> {
                 );
                 member.effects.absorb(&closure);
             }
+            let custom = unknown_injector(method).map(|name| custom_injector(&member, name));
             summary.members.push(member);
+            summary.members.extend(custom);
         }
         summary
     }
@@ -2132,8 +2159,11 @@ mod tests {
             )
         };
         let sources = [
+            annotation("org/spongepowered/asm/mixin/Overwrite", "CLASS"),
             annotation("other/CustomInject", "RUNTIME"),
             annotation("other/Inject", "RUNTIME"),
+            // The stub of `@Inject` is not visible at run time, as the real one is.
+            annotation("com/llamalad7/mixinextras/injector/Visible", "RUNTIME"),
             annotation("other/Contract", "CLASS"),
             annotation("javax/annotation/Nullable", "RUNTIME"),
             (
@@ -2144,9 +2174,17 @@ mod tests {
                  @other.CustomInject(method = \"<init>\") private void custom() {} \
                  @other.Inject(method = \"has\") private void named() {} \
                  @Shadow @other.CustomInject abstract boolean has(Object o); \
+                 @org.spongepowered.asm.mixin.gen.Accessor(\"value\") @Mutable \
+                 @other.CustomInject abstract Object getValue(); \
+                 @org.spongepowered.asm.mixin.gen.Invoker(\"hook\") \
+                 @other.CustomInject abstract void callHook(Object o); \
+                 @Overwrite @other.CustomInject public void hook(Object o) {} \
                  @other.Contract private void contract() {} \
                  @javax.annotation.Nullable @Deprecated private Object plain() { return null; } \
                  @other.CustomInject @Inject(method = \"hook\", at = @At(\"HEAD\")) \
+                 private void hidden() {} \
+                 @other.CustomInject \
+                 @com.llamalad7.mixinextras.injector.Visible(method = \"hook\") \
                  private void known() {} }"
                     .to_owned(),
             ),
@@ -2159,23 +2197,47 @@ mod tests {
             return;
         };
         let s = summary(&classes, "demo/Custom");
-        for (name, annotation) in [
-            ("custom", "other/CustomInject"),
-            ("named", "other/Inject"),
-            ("has", "other/CustomInject"),
+        // Each has its own role, and the unknown injector beside it.
+        for (name, annotation, role) in [
+            ("custom", "other/CustomInject", Role::Merged),
+            ("named", "other/Inject", Role::Merged),
+            ("has", "other/CustomInject", Role::Shadow),
+            ("getValue", "other/CustomInject", Role::Accessor),
+            ("callHook", "other/CustomInject", Role::Invoker),
+            ("hook", "other/CustomInject", Role::Overwrite),
         ] {
-            let member = member(&s, name);
-            assert_eq!(member.role, Role::Injector(annotation.into()), "{name}");
-            assert!(member.selectors.iter().all(|s| s.may_select("<init>")));
-            assert!(!member.selectors.is_empty(), "{name}");
+            let found: Vec<_> = s.members.iter().filter(|m| m.name == name).collect();
+            let [own, custom] = found[..] else {
+                panic!("{name}: {found:?}");
+            };
+            assert_eq!(own.role, role, "{name}");
+            assert!(!own.selectors.iter().any(|s| s.may_select("<init>")));
+            assert!(own.effects.complete() && !own.effects.cut, "{name}");
+            assert_eq!(custom.role, Role::Injector(annotation.into()), "{name}");
+            assert!(custom.selectors[0].may_select("<init>"), "{name}");
+            assert!(matches!(custom.points[..], [Point::Other(_)]) && custom.cancellable);
+            assert!(!custom.effects.complete() && custom.effects.reflective());
+            assert!(custom.effects.may_write("anything", "I"), "{name}");
         }
+        assert!(member(&s, "getValue").selectors[0].may_select("value"));
+        assert!(member(&s, "callHook").selectors[0].may_select("hook"));
+        assert_eq!(s.mutable, [("value".to_owned(), String::new())]);
         for name in ["contract", "plain"] {
             assert_eq!(member(&s, name).role, Role::Merged, "{name}");
+            assert_eq!(s.members.iter().filter(|m| m.name == name).count(), 1);
             assert!(!member(&s, name).selectors[0].may_select("<init>"));
         }
-        let known = member(&s, "known");
-        assert_eq!(known.role, Role::Injector("Inject".into()));
-        assert!(known.selectors[0].may_select("hook") && !known.selectors[0].may_select("<init>"));
+        // Mixin refuses a second visible injector, and does not see an invisible one.
+        for (name, role, count) in [("known", "Visible", 1), ("hidden", "Inject", 2)] {
+            let known = member(&s, name);
+            assert_eq!(known.role, Role::Injector(role.into()));
+            let [selector] = &known.selectors[..] else {
+                panic!("{name}: {:?}", known.selectors);
+            };
+            assert!(selector.may_select("hook") && !selector.may_select("<init>"));
+            let found = s.members.iter().filter(|m| m.name == name).count();
+            assert_eq!(found, count, "{name}");
+        }
     }
 
     #[test]
