@@ -23,6 +23,18 @@ const OUTSIDE: &[(&str, &str)] = &[
         "package org.spongepowered.asm.mixin; public @interface Mixin { Class<?>[] value(); }",
     ),
     (
+        "org/spongepowered/asm/mixin/Unique",
+        "package org.spongepowered.asm.mixin; public @interface Unique {}",
+    ),
+    (
+        "org/spongepowered/asm/mixin/Overwrite",
+        "package org.spongepowered.asm.mixin; public @interface Overwrite {}",
+    ),
+    (
+        "org/spongepowered/asm/mixin/injection/Inject",
+        "package org.spongepowered.asm.mixin.injection; public @interface Inject { String[] method(); }",
+    ),
+    (
         "org/slf4j/LoggerFactory",
         "package org.slf4j; public class LoggerFactory {
            public static Logger getLogger(String name) { return null; } }",
@@ -352,6 +364,85 @@ fn a_mixin_that_leads_to_the_name_refuses_the_proof() {
     let l = with_mixin("client", class);
     l.reach.entrypoint_starts("a.Main");
     assert_eq!(l.why(ALPHA), "known");
+}
+
+/// The Mixin's own methods run when something calls them. The target's code calls the others, and a
+/// method without an annotation takes the place of the target's method of its name.
+#[test]
+fn a_mixins_own_method_is_led_to_by_its_callers() {
+    for (body, into) in [
+        ("@Unique private void own() { Config.load(); }", None),
+        ("void alpha$own() { Config.load(); }", None),
+        (
+            "@Unique private void own() { Config.load(); } void alpha$own() { own(); }",
+            None,
+        ),
+        (
+            "@Unique private void own() { Config.load(); }
+             @Inject(method = \"tick\") private void alpha$own() { own(); }",
+            Some("tick"),
+        ),
+        (
+            "@Unique private Runnable own() { return () -> Config.load(); }
+             @Overwrite public void tick() { own(); }",
+            Some("tick()V"),
+        ),
+        (
+            "@Unique private void own() { Config.load(); } private void secret() { own(); }",
+            Some("secret()V"),
+        ),
+        ("void $values() { Config.load(); }", Some("$values()V")),
+        ("static { Config.load(); }", Some("<clinit>()V")),
+    ] {
+        let l = with_mixin(
+            "mixins",
+            &format!(
+                "package a; import org.spongepowered.asm.mixin.*;
+                import org.spongepowered.asm.mixin.injection.Inject;
+                @Mixin(net.minecraft.Game.class) public class Woven {{ {body} }}"
+            ),
+        );
+        l.reach.entrypoint_starts("a.Main");
+        let why = l.why(ALPHA);
+        match into {
+            None => assert_eq!(why, "known", "{body}"),
+            Some(into) => assert!(
+                why.ends_with(&format!("into [\"net/minecraft/Game\"] {into}")),
+                "{body}: {why}"
+            ),
+        }
+    }
+}
+
+/// Another class can call the Mixin's own method through an interface the Mixin adds.
+#[test]
+fn a_mixins_own_method_may_be_called_through_an_interface() {
+    let duck = (
+        "a/Duck",
+        "package a; public interface Duck { void alpha$own(); }",
+    );
+    let woven = (
+        "a/Woven",
+        "package a; @org.spongepowered.asm.mixin.Mixin(net.minecraft.Game.class)
+        public class Woven implements Duck { public void alpha$own() { Config.load(); } }",
+    );
+    let other = (
+        "a/Other",
+        "package a; @org.spongepowered.asm.mixin.Mixin(net.minecraft.Game.class)
+        public class Other { void tick() { ((Duck) (Object) this).alpha$own(); } }",
+    );
+    for (mixins, known) in [("\"Woven\"", true), ("\"Woven\",\"Other\"", false)] {
+        let config = format!(r#"{{"package":"a","mixins":[{mixins}]}}"#);
+        let l = launch(
+            &[Jar {
+                classes: &[MAIN, CONFIG_CLASS, duck, woven, other],
+                files: &[MAIN_METADATA, ("alpha.mixins.json", &config)],
+            }],
+            &["a.Main"],
+        );
+        l.reach.entrypoint_starts("a.Main");
+        assert_eq!(l.why(ALPHA) == "known", known, "{mixins}: {}", l.why(ALPHA));
+    }
 }
 
 #[test]

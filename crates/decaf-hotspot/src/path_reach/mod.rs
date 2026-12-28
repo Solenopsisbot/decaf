@@ -141,11 +141,20 @@ impl PathReach {
         if state.made.iter().any(made) {
             return Err("a counted call may have made it".into());
         }
+        // The entrypoint that runs has to be one that leads there, so what is skipped since it
+        // started decides without a search.
+        let current = state.current.as_deref().unwrap_or(PLUGIN).to_owned();
+        let since = match current.as_str() {
+            PLUGIN => 0,
+            current => state.started.get(current).copied().unwrap_or(0),
+        };
+        if since != state.skipped {
+            return Err(format!("code was skipped after {current} started"));
+        }
         // Nothing gets below a folder without naming it.
         let name = names.split('/').next().unwrap_or(names);
         let roots = self.roots(state, name)?;
-        let current = state.current.as_deref().unwrap_or(PLUGIN);
-        if !roots.contains(current) {
+        if !roots.contains(&current) {
             return Err(format!("{current} is not known to lead to {name}"));
         }
         let started = roots.iter().filter_map(|root| match root.as_str() {
@@ -683,6 +692,13 @@ enum Value {
 
 type Found<T> = Result<T, String>;
 
+/// Where the target of a Mixin takes a method of it.
+enum Woven {
+    Own,
+    /// Into these methods of the targets, as the Mixin selects them.
+    Into(Vec<String>),
+}
+
 impl<'a> Search<'a> {
     fn new(reach: &'a PathReach, index: &'a Index) -> Self {
         Self {
@@ -894,7 +910,7 @@ impl<'a> Search<'a> {
             self.methods(rows, &mut found, &|r| r.calls.contains(&member))?;
             self.made_by_name(class, &mut found)?;
             self.launched(class, &mut found)?;
-        } else if self.called_from_outside(node)? {
+        } else if !self.in_mixin(class) && self.called_from_outside(node)? {
             let once = INITIALIZERS.contains(&key.as_str());
             let mut made = BTreeSet::new();
             for class in self.index.subtypes(class) {
@@ -921,6 +937,31 @@ impl<'a> Search<'a> {
             }
         }
         Ok(found)
+    }
+
+    fn in_mixin(&self, class: &str) -> bool {
+        self.index.row(class).is_some_and(|row| row.mixin.is_some())
+    }
+
+    /// Where a Mixin's method goes. Mixin puts one without an annotation in the place of a target's
+    /// method of its name and type. Only a method that cannot meet one is called like any other: a
+    /// `@Unique` one, a lambda body, and a name with a `$` in it, which no method of the game has.
+    fn woven(&mut self, node: &Node) -> Found<Woven> {
+        if node.1 == ANNOTATIONS {
+            return Ok(Woven::Into(Vec::new()));
+        }
+        let row = self.index.by_name[&node.0];
+        let parsed = self.parsed(row as u32)?;
+        let method = parsed.class.methods.iter().find(|m| m.key == node.1);
+        let Some(method) = method.filter(|_| !node.1.starts_with('<')) else {
+            return Ok(Woven::Into(vec![node.1.clone()]));
+        };
+        let name = node.1.split('(').next().unwrap_or_default();
+        Ok(match &method.woven {
+            Some(methods) => Woven::Into(methods.clone()),
+            None if method.unique || name.find('$').is_some_and(|at| at > 0) => Woven::Own,
+            None => Woven::Into(vec![node.1.clone()]),
+        })
     }
 
     /// The types in the launch a member of `class` can be named through.
@@ -963,7 +1004,11 @@ impl<'a> Search<'a> {
                 if !metadata.applies(class, targets, self.reach.server) {
                     continue;
                 }
-                return Err(format!("may be skipped: {}", way(&seen, &node)));
+                if let Woven::Into(methods) = self.woven(&node)? {
+                    let into = methods.join(" ");
+                    let way = way(&seen, &node);
+                    return Err(format!("may be skipped: {way} into {targets:?} {into}"));
+                }
             }
             if self.reach.entries.contains(class) {
                 roots.insert(class.to_owned());
