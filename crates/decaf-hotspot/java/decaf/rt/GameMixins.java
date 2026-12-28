@@ -319,6 +319,23 @@ public final class GameMixins {
         return null;
     }
 
+    /**
+     * The block class {@code exact} with every class and interface above it (internal names), as
+     * their 26.3 files say. Null when one of them can't be read, or when {@code injected} names one:
+     * the classes to which a class tweak adds the interface the caller asks about
+     * ({@link ModClassLoader#missingInjection}), or null for none.
+     */
+    static String[] blockTypes(String exact, String injected) {
+        Set<String> types = inherited.computeIfAbsent(exact, GameMixins::inherited);
+        if (!types.contains(BLOCK) || types.contains(UNREAD)) return null;
+        if (injected != null) {
+            for (String type : types) {
+                if (injected.contains(";" + type.replace('/', '.') + ";")) return null;
+            }
+        }
+        return types.toArray(String[]::new);
+    }
+
     // A class that doesn't extend Block is no block's. An interface may be some block's, and
     // so may a class whose bytes can't be read.
     private static boolean mayBeBlock(String target) {

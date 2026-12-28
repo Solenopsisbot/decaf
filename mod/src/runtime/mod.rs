@@ -91,6 +91,7 @@ pub mod client_frame;
 mod client_reload;
 pub mod client_surface;
 mod client_values;
+mod closed_registry;
 mod collection_base;
 mod collection_callback;
 mod collection_store;
@@ -448,6 +449,7 @@ mod tree_map;
 mod type_switch;
 mod value_class;
 mod vanilla_block_items;
+mod vanilla_block_order;
 mod vanilla_block_shapes;
 mod vanilla_block_state_definers;
 mod vanilla_block_state_properties;
@@ -37043,18 +37045,30 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         }
         self.calls += 1;
         self.host.unknown_operand_call(r)?;
-        // A caller can discard the counted fluent result and still use the
-        // original receiver. Its old codec can no longer answer a later build.
+        // 26.3's two setters are one field store and `return this` (javap), whatever the codec is.
+        // So the codec is counted and forgotten, and the call answers its receiver, unless a Mixin
+        // may be in it. Only a bridge site's receiver is known to be the real builder.
+        // The old codec can no longer answer a later build.
+        let mut fluent = false;
         if ContentBuilderEvent::is_codec_setter(r)
             && let Some(Value::Host(handle)) = receiver
             && handle.kind() == HostKind::JarObject
             && handle.class() == Some(r.owner.as_str())
         {
+            let present = args
+                .first()
+                .and_then(unknown_value_call)
+                .is_some_and(|source| ContentBuilderEvent::present_codec(&source));
             self.host
                 .note_content_builder(ContentBuilderEvent::CountedCodec {
                     builder: handle.key().to_owned(),
                     network: r.name == "networkSynchronized",
+                    present,
                 });
+            fluent = prepared_site
+                && !self.classes.contains_key(&r.owner)
+                && !self.linked.contains_key(&r.owner)
+                && !self.mixed_for_proof(&r.owner);
         }
         if matches!(
             r.owner.as_str(),
@@ -37075,7 +37089,9 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         if self.io_refuses_counted_primitive(r, receiver) {
             return Err(NativeError::UnknownValueUsed { call: r.clone() });
         }
-        if return_desc(&r.descriptor) != "V" {
+        if fluent && let Some(receiver) = receiver {
+            stack.push(receiver.clone());
+        } else if return_desc(&r.descriptor) != "V" {
             stack.push(if return_desc(&r.descriptor).starts_with(['L', '[']) {
                 reachable_taint::with_builder_alias(unknown_value(r), alias)
             } else {
@@ -75303,6 +75319,8 @@ mod vendored_sound_types_26_3_tsv;
 mod vendored_tag_keys_26_3_tsv;
 #[path = "vanilla_block_items_java25.tsv.rs"]
 mod vendored_vanilla_block_items_java25_tsv;
+#[path = "vanilla_block_order_26_3.tsv.rs"]
+mod vendored_vanilla_block_order_26_3_tsv;
 #[path = "vanilla_can_fit_inside_container_items_java25.txt.rs"]
 mod vendored_vanilla_can_fit_inside_container_items_java25_txt;
 #[path = "vanilla_entity_data_subclass.txt.rs"]

@@ -5276,7 +5276,13 @@ mod tests {
 
         // `AirBlock`, `Block` itself and a deeper chain.
         let mut session = launch(&|_| ());
-        for id in [AIR, "minecraft:stone", "minecraft:oak_fence"] {
+        for id in [
+            AIR,
+            "minecraft:stone",
+            "minecraft:oak_fence",
+            // No constant of `Blocks` holds it. Its class is in `vanilla_block_order.rs`.
+            "minecraft:white_wool",
+        ] {
             assert_eq!(ask(&mut session, id, ROOF), EXACT, "{id}");
         }
         // An added interface is still found, and a cast is still counted.
@@ -5293,7 +5299,6 @@ mod tests {
             assert_eq!(ctx.host().unknown_host_call_count() - before, 1);
         }
         for (id, wanted, why) in [
-            ("minecraft:white_wool", ROOF, "a block of no known class"),
             (AIR, "demo/Layers", "an interface no Mixin is known to add"),
             (AIR, "demo/Probe", "a Mixin class"),
             (AIR, "demo/Missing", "a class no jar holds"),
@@ -5350,6 +5355,53 @@ mod tests {
         for (edit, expected, why) in cases {
             assert_eq!(ask(&mut launch(edit), AIR, ROOF), expected, "{why}");
         }
+        let wool = ask(
+            &mut launch(&incomplete(
+                "net/minecraft/world/level/block/ColorCollection",
+            )),
+            "minecraft:white_wool",
+            ROOF,
+        );
+        assert_eq!(wool, COUNTED, "unseen Mixins on what makes the wools");
+
+        // An interface of a jar is not among the types of vanilla's own files. The caller read
+        // those, and knows that no Mixin and no class tweak adds it.
+        let lacks = |session: &mut HostSession, id: &str, wanted: &str, types: &[&str]| {
+            let block = Value::Host(HostRef::new(
+                HostKind::GameRegistryObject,
+                format!("game/block/{id}"),
+            ));
+            let types: Vec<_> = types.iter().map(|&name| name.to_owned()).collect();
+            let mut ctx = session.enter();
+            let before = ctx.host().unknown_host_call_count();
+            let answer = ctx.carrier_lacks_interface(&block, wanted, &types).unwrap();
+            assert_eq!(ctx.host().unknown_host_call_count(), before);
+            answer
+        };
+        const LAYERS: &str = "demo/Layers";
+        const LIKE: &str = "net/minecraft/world/level/ItemLike";
+        let air = [AIR_CLASS, BLOCK_CLASS, BEHAVIOUR, LIKE, "java/lang/Object"];
+        assert!(lacks(&mut launch(&|_| ()), AIR, LAYERS, &air));
+        for (wanted, types, why) in [
+            (LAYERS, &air[1..], "the types of another class"),
+            (LAYERS, &[AIR_CLASS, LAYERS], "one of the types"),
+            (LAYERS, &[AIR_CLASS, ROOF], "a type a jar supplies"),
+            (ROOF, &air, "a class"),
+            ("demo/Probe", &air, "a Mixin class"),
+            ("demo/Missing", &air, "a class no jar holds"),
+        ] {
+            assert!(!lacks(&mut launch(&|_| ()), AIR, wanted, types), "{why}");
+        }
+        for (edit, why) in [
+            (edited, "a plugin may edit Block"),
+            (&incomplete(LIKE), "unseen Mixins on an interface"),
+            (&incomplete(BLOCKS), "unseen Mixins on Blocks"),
+        ] {
+            assert!(!lacks(&mut launch(edit), AIR, LAYERS, &air), "{why}");
+        }
+        let mut session = launch(&|_| ());
+        session.host_mut().note_late_selection();
+        assert!(!lacks(&mut session, AIR, LAYERS, &air), "a late config");
 
         // The launch itself: not handed over, changed since, or NeoForge's classes.
         for mixins in [GameMixins::Pending, GameMixins::Absent] {

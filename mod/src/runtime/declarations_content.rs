@@ -55,7 +55,12 @@ pub enum ContentBuilderEvent {
     NetworkCodec { builder: String, codec: Value },
     /// A counted setter has no known input. Invalidate just that slot,
     /// even when the caller ignores the result and reuses the receiver.
-    CountedCodec { builder: String, network: bool },
+    /// `present`: the argument is known not to be null (`present_codec`).
+    CountedCodec {
+        builder: String,
+        network: bool,
+        present: bool,
+    },
     /// An attachment type was registered under `id`, with the flags of
     /// `builder` (if one was used) and `preset` on top.
     RegisterAttachment {
@@ -115,6 +120,8 @@ struct ComponentCodecs {
     network: Option<Value>,
     persistent_unknown: bool,
     network_unknown: bool,
+    /// The unknown persistent codec is not null.
+    persistent_present: bool,
 }
 
 impl ContentBuilders {
@@ -187,6 +194,7 @@ impl ContentBuilders {
                 }
                 if let Some(codecs) = self.inputs_mut(builder) {
                     codecs.persistent_unknown = false;
+                    codecs.persistent_present = false;
                     codecs.persistent = (!matches!(codec, Value::Ref(None))).then_some(codec);
                 }
                 None
@@ -203,7 +211,11 @@ impl ContentBuilders {
                 }
                 None
             }
-            ContentBuilderEvent::CountedCodec { builder, network } => {
+            ContentBuilderEvent::CountedCodec {
+                builder,
+                network,
+                present,
+            } => {
                 // Preserve uncertainty even on the first setter. Snapshots made
                 // before this call and the other input are still authoritative.
                 if let Some(flags) = self.builders.get_mut(&builder) {
@@ -221,6 +233,7 @@ impl ContentBuilders {
                     } else {
                         inputs.persistent = None;
                         inputs.persistent_unknown = true;
+                        inputs.persistent_present = present;
                     }
                 }
                 None
@@ -267,7 +280,7 @@ impl ContentBuilders {
         let Some(inputs) = self.builder_codecs.get(builder) else {
             return (self.builder_codecs.len() < MAX_CONTENT_BUILDERS).then_some(false);
         };
-        if inputs.network.is_some() || inputs.persistent.is_some() {
+        if inputs.network.is_some() || inputs.persistent.is_some() || inputs.persistent_present {
             Some(true)
         } else if inputs.network_unknown || inputs.persistent_unknown {
             None
@@ -365,6 +378,24 @@ const ATTACHMENT_TYPE: &str = "net/fabricmc/fabric/api/attachment/v1/AttachmentT
 
 impl ContentBuilderEvent {
     /// Exact setter slots shared by the interpreter and the bridge's JVM roots.
+    /// Whether the counted call `source` answers a codec that is not null, whatever it was called
+    /// on. DFU 10.0.21 (`javap`): each of these ends in `new`: `listOf` in a `ListCodec`, the
+    /// mappings in `Codec.of`'s `Codec$2`, `MapCodec.codec` in a `MapCodecCodec`. No codec class of
+    /// the game overrides one, and an override of a mod's is mod code, which is run and not counted.
+    pub(crate) fn present_codec(source: &MethodRef) -> bool {
+        source
+            .descriptor
+            .ends_with(")Lcom/mojang/serialization/Codec;")
+            && match source.owner.as_str() {
+                "com/mojang/serialization/Codec" => matches!(
+                    source.name.as_str(),
+                    "listOf" | "xmap" | "comapFlatMap" | "flatComapMap" | "flatXmap"
+                ),
+                "com/mojang/serialization/MapCodec" => source.name == "codec",
+                _ => false,
+            }
+    }
+
     pub fn is_codec_setter(r: &MethodRef) -> bool {
         matches!(
             (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),

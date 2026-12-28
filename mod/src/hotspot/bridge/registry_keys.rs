@@ -188,7 +188,7 @@ impl State {
     }
 
     /// Whether every Mixin that may be on [`OWNERS`] is one that leaves the answer alone.
-    fn registry_keys_unedited(&mut self, env: &mut JNIEnv) -> Result<bool, Fail> {
+    pub(super) fn registry_keys_unedited(&mut self, env: &mut JNIEnv) -> Result<bool, Fail> {
         let member = MethodRef {
             owner: MAPPED_REGISTRY.into(),
             name: "keySet".into(),
