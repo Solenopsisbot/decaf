@@ -319,6 +319,7 @@ fn a_counted_change_ends_the_proof_for_the_paths_it_can_reach() {
             }],
             &["a.Main"],
         );
+        l.reach.note_changed(&[]);
         l.reach.entrypoint_starts("a.Main");
         l
     };

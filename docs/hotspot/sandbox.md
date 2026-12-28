@@ -687,7 +687,8 @@ It reads every class of the launch, nested jars included. The proof is about the
   only while nothing has been skipped since the first of those entrypoints started.
 
 Local marks win: a counted call that names a path or a folder above it still makes it unknown, and
-so does a counted `mkdirs`. A counted file call whose paths are not known ends the proof for every path.
+so does a counted `mkdirs`. A counted file call whose paths are not known is skipped code like any other:
+the code that could name the file has started when it is this one.
 
 **What the proof leaves out.** A name made only from data has no constant to find: a mod id read from
 metadata, a class or registry name, a folder listing, a file's contents, an exception's message. So has a recursive delete of

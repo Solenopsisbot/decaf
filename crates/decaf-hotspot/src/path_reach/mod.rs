@@ -80,7 +80,7 @@ struct State {
     started: HashMap<String, u64>,
     /// The entrypoint class that runs, [`PLUGIN`] before the first one and empty between two.
     current: Option<String>,
-    /// Paths a counted call changed in a way nobody knows. An empty text is every path.
+    /// Paths a counted call changed in a way nobody knows.
     changed: BTreeSet<String>,
     /// Directories a counted call may have made, with those above them.
     made: BTreeSet<String>,
@@ -132,8 +132,7 @@ impl PathReach {
         let names = path.strip_prefix(CONFIG).filter(|rest| !rest.is_empty());
         let names = names.ok_or("not below config")?;
         if state.changed.iter().any(|changed| {
-            changed.is_empty()
-                || std::path::Path::new(path).starts_with(changed)
+            std::path::Path::new(path).starts_with(changed)
                 || std::path::Path::new(changed).starts_with(path)
         }) {
             return Err("a counted call may have changed it".into());
@@ -207,9 +206,8 @@ impl horizon_native_java::SkippedCode for PathReach {
 
     fn note_changed(&self, paths: &[String]) {
         let mut state = self.lock();
-        if paths.is_empty() {
-            state.changed.insert(String::new());
-        }
+        // Nobody knows which path. Whoever could name a file asked about has started, if it is one.
+        state.skipped += u64::from(paths.is_empty());
         state.changed.extend(paths.iter().cloned());
     }
 
