@@ -2163,7 +2163,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
             );
             assert_eq!(
                 report_row(&java)["unknown_host_call_count"],
-                2,
+                1,
                 "reading an unrepresentable component in tooltip must be counted"
             );
 
@@ -2197,7 +2197,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
                 report_row(&java)["unknown_host_call_count"]
                     .as_u64()
                     .unwrap()
-                    > 2,
+                    > 1,
                 "malformed tooltip_display must be counted"
             );
 
@@ -2218,7 +2218,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
 /// keeps no more entries and starts from no more root texts than the first one did (plus a
 /// little slack for counters), and no recipe row outside a closed scope is added. Each frame's
 /// line equals case A of `item_tooltip_passes_real_stack_components_and_tooltip_display`, and
-/// nothing counts but the probe item's declaration (round 18, F5).
+/// nothing counts.
 #[test]
 fn item_tooltip_every_frame_roots_nothing_and_collections_stay_bounded() {
     /// Entries or root texts a collection may exceed the first one by: counters and freed

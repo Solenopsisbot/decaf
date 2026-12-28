@@ -554,9 +554,9 @@ mod tests {
         )));
     }
 
-    /// Registers `demo:worn`, an item whose builder set `durability(32)`, through a static
+    /// Registers `demo:worn`, an item whose builder set `enchantable(32)`, through a static
     /// `Registry.register` route on a host built by `host`. The registration is modelled and
-    /// its declaration recorded; the declaration cannot carry `minecraft:max_damage`, the
+    /// its declaration recorded; the declaration cannot carry `minecraft:enchantable`, the
     /// registration's only count. `proven`: the item is proven no `BlockItem` for the call, as
     /// [`State::prove_registered_items`] proves it on the boxed path. Answers the counts and
     /// the file epoch's cause, if any. The selected Mixins are settled to none
@@ -623,7 +623,7 @@ mod tests {
                 vec![key.clone()],
             ),
             (
-                "durability",
+                "enchantable",
                 "(I)Lnet/minecraft/world/item/Item$Properties;",
                 vec![Value::Int(32)],
             ),
@@ -1166,7 +1166,7 @@ mod tests {
         assert!(
             counts[0]
                 .0
-                .contains("the declaration cannot carry minecraft:max_damage"),
+                .contains("the declaration cannot carry minecraft:enchantable"),
             "{counts:?}"
         );
         assert_eq!(cause, None);
@@ -1186,7 +1186,7 @@ mod tests {
         assert!(
             counts[0]
                 .0
-                .contains("the declaration cannot carry minecraft:max_damage"),
+                .contains("the declaration cannot carry minecraft:enchantable"),
             "{counts:?}"
         );
         assert_eq!(cause, None);
