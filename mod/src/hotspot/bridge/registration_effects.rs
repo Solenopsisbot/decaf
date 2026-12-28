@@ -152,6 +152,7 @@ impl Backend {
             self.registry_write_ends(receiver.or_else(|| args.first()));
         }
         if self.host().unknown_host_call_count() != counted_before {
+            self.note_counted_operands(&route.member, args);
             self.host().note_counted_registry_operands(
                 &route.member,
                 receiver,

@@ -17,7 +17,14 @@
 //! - [`Backend::registry_write_begins`] runs where every routed call enters, and for a call counted
 //!   at the mod's own site. [`Backend::registry_write_ends`] runs after the dispatch and knows which
 //!   registry was meant. A write that never ends, or ends without a row, closes the answers for the
-//!   session, unless its registry is surely another one.
+//!   session, unless its registry is surely another one that nobody listens to.
+//! - A mod's code that the game would have run and this launch did not, or not to its end, may have
+//!   registered a block. So each of these closes the answers too: an entrypoint that failed (as
+//!   Barteringstation's does, whose block the next mod's walk then lacks), any refusal on any
+//!   thread, and what [`StdHost::block_registry_unseen`] lists (listeners that ran, counted calls
+//!   that were given code).
+//! - A registration from a mod's own thread. Its place, and whether a walk sees it, is the
+//!   scheduler's choice. A walk asked from such a thread is not answered either.
 //! - Fabric's `addAlias` makes a lookup of one id answer another entry, so it ends the lookups. No
 //!   alias changes a walk.
 //!
@@ -31,6 +38,8 @@
 //! (`registration_order.rs`). `entrySet` has the order of identity hashes, which no two launches of
 //! the game share. It is answered with this JVM's own, and once a mod walks it no order is known
 //! any more: the report names the walk, and what the entrypoint registers after it is unordered.
+//!
+//! [`Writes::close`] keeps the first reason, and the report has it (`block_registry_unknown`).
 //!
 //! What stays different: the iterator's and the entries' classes are Decaf's, not Guava's.
 use super::*;
@@ -50,6 +59,11 @@ const OWNERS: [&str; 5] = [
 
 /// Changes with every write that begins or ends, in any session of this process.
 static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Make every view that is held ask again.
+pub(super) fn changed() {
+    WRITES.fetch_add(1, Ordering::AcqRel);
+}
 
 /// Whether `member` may put an entry into a registry.
 pub(super) fn writes_registry(member: &MethodRef) -> bool {
@@ -106,8 +120,8 @@ pub(super) fn candidate(route: &Route) -> bool {
 pub(super) struct Writes {
     /// How many rows the host had when the write that has not ended began.
     open: Option<usize>,
-    /// Some write to the block registry may have left no row. Never cleared.
-    unseen: bool,
+    /// Why the block registry may hold a block that has no row. Never cleared.
+    closed: Option<Arc<str>>,
     /// Some registry may have an alias. Never cleared.
     aliased: bool,
 }
@@ -130,16 +144,25 @@ impl Writes {
 
     /// A write was given up before the host saw it.
     pub(super) fn lost(&mut self) {
-        self.unseen = true;
+        self.close("a registration was given up at a static initializer");
     }
 
-    /// The open write, if any, is over, with `rows` rows and perhaps on `registry`.
-    fn settle(&mut self, rows: usize, registry: Option<&Value>) {
+    /// From here on a block may be registered that has no row.
+    pub(super) fn close(&mut self, why: &str) {
+        if self.closed.is_none() {
+            self.closed = Some(why.into());
+            changed();
+        }
+    }
+
+    /// The open write, if any, is over, with `rows` rows. `spares` says that it surely left the
+    /// block registry alone.
+    fn settle(&mut self, rows: usize, spares: bool) {
         if let Some(before) = self.open.take()
             && rows <= before
-            && !registry.is_some_and(StdHost::is_other_registry)
+            && !spares
         {
-            self.unseen = true;
+            self.close("a registration left no row");
         }
     }
 }
@@ -155,29 +178,39 @@ impl Backend {
     /// before its dispatch, where the game would have gone on.
     pub(super) fn registry_write_begins(&mut self) {
         let rows = self.registry_rows();
-        self.registry_writes.settle(rows, None);
+        self.registry_writes.settle(rows, false);
         self.registry_writes.open = Some(rows);
-        WRITES.fetch_add(1, Ordering::AcqRel);
+        if off_dispatch_origin().is_some() {
+            self.registry_writes
+                .close("a mod's own thread registers something");
+        }
+        changed();
     }
 
     /// The host answered, counted or refused the write to `registry`.
     pub(super) fn registry_write_ends(&mut self, registry: Option<&Value>) {
         let rows = self.registry_rows();
-        self.registry_writes.settle(rows, registry);
-        WRITES.fetch_add(1, Ordering::AcqRel);
+        let spares = registry.is_some_and(|registry| self.host().write_spares_blocks(registry));
+        self.registry_writes.settle(rows, spares);
+        changed();
     }
 
-    /// Whether every write to the block registry so far has a row.
-    fn registry_writes_seen(&mut self) -> bool {
-        let rows = self.registry_rows();
-        self.registry_writes.settle(rows, None);
-        !self.registry_writes.unseen
+    /// The host counted `member` with these operands. The host itself knows only the descriptor.
+    pub(super) fn note_counted_operands(&mut self, member: &MethodRef, args: &[Value]) {
+        if args
+            .iter()
+            .any(|arg| matches!(arg, Value::Host(arg) if arg.kind() == HostKind::Callback))
+        {
+            self.host().note_unseen_registrar(member, true);
+        }
     }
 }
 
 /// `Bridge.registryWrites()`.
 pub(super) extern "system" fn writes<'l>(_env: JNIEnv<'l>, _class: JClass<'l>) -> jlong {
-    WRITES.load(Ordering::Acquire) as jlong
+    WRITES
+        .load(Ordering::Acquire)
+        .wrapping_add(StdHost::unseen_registrars()) as jlong
 }
 
 /// `Bridge.registryViewCurrent(session, rows)`.
@@ -195,7 +228,7 @@ pub(super) extern "system" fn view_current<'l>(
             Ok(jboolean::from(
                 state.session_id == session as u64
                     && !state.backend.registry_keys_exposed
-                    && state.backend.registry_writes_seen()
+                    && state.block_registry_unknown().is_none()
                     && usize::try_from(rows)
                         .is_ok_and(|rows| state.backend.host().block_registry_rows() == rows),
             ))
@@ -260,6 +293,50 @@ const LOOKED_UP: &[(&str, &str, &str)] = &[
 ];
 
 impl State {
+    /// Why the block registry may hold a block the host has no row for. Once there is a reason it
+    /// stays.
+    pub(crate) fn block_registry_unknown(&mut self) -> Option<Arc<str>> {
+        let rows = self.backend.registry_rows();
+        self.backend.registry_writes.settle(rows, false);
+        if self.backend.registry_writes.closed.is_none() {
+            let refused = self
+                .ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .refused;
+            let why = if refused {
+                Some("a call was refused".to_owned())
+            } else {
+                self.backend.host().block_registry_unseen()
+            };
+            if let Some(why) = why {
+                self.backend.registry_writes.close(&why);
+            }
+        }
+        self.backend.registry_writes.closed.clone()
+    }
+
+    /// Take back what closed the answers, for a test that goes on after a refusal it asked for.
+    #[cfg(test)]
+    pub(super) fn trust_block_registry(&mut self) {
+        self.backend.registry_writes.closed = None;
+        self.ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refused = false;
+    }
+
+    /// `failures` are the failures of the launch so far. The game would have run what each of them
+    /// left out, or the rest of it, so it may hold blocks that this launch does not.
+    pub(crate) fn note_launch_failures(&mut self, failures: &[String]) {
+        if let Some(first) = failures.first() {
+            let first = first.lines().next().unwrap_or_default();
+            self.backend
+                .registry_writes
+                .close(&format!("after a failure: {first}"));
+        }
+    }
+
     /// The answer to `route` on the block registry, when all it holds is known. `None` leaves the
     /// call to the host, which counts what it cannot answer.
     pub(super) fn registry_view<'l>(
@@ -282,7 +359,8 @@ impl State {
             || !self.entity_types_open()
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
-            || !self.backend.registry_writes_seen()
+            || off_dispatch_origin().is_some()
+            || self.block_registry_unknown().is_some()
         {
             return Ok(None);
         }

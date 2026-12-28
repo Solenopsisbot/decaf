@@ -17,7 +17,14 @@
 //! - [`Backend::registry_write_begins`] runs where every routed call enters, and for a call counted
 //!   at the mod's own site. [`Backend::registry_write_ends`] runs after the dispatch and knows which
 //!   registry was meant. A write that never ends, or ends without a row, closes the answers for the
-//!   session, unless its registry is surely another one.
+//!   session, unless its registry is surely another one that nobody listens to.
+//! - A mod's code that the game would have run and this launch did not, or not to its end, may have
+//!   registered a block. So each of these closes the answers too: an entrypoint that failed (as
+//!   Barteringstation's does, whose block the next mod's walk then lacks), any refusal on any
+//!   thread, and what [`StdHost::block_registry_unseen`] lists (listeners that ran, counted calls
+//!   that were given code).
+//! - A registration from a mod's own thread. Its place, and whether a walk sees it, is the
+//!   scheduler's choice. A walk asked from such a thread is not answered either.
 //! - Fabric's `addAlias` makes a lookup of one id answer another entry, so it ends the lookups. No
 //!   alias changes a walk.
 //!
@@ -31,6 +38,8 @@
 //! (`registration_order.rs`). `entrySet` has the order of identity hashes, which no two launches of
 //! the game share. It is answered with this JVM's own, and once a mod walks it no order is known
 //! any more: the report names the walk, and what the entrypoint registers after it is unordered.
+//!
+//! [`Writes::close`] keeps the first reason, and the report has it (`block_registry_unknown`).
 //!
 //! What stays different: the iterator's and the entries' classes are Decaf's, not Guava's.
 use super::*;
@@ -50,6 +59,11 @@ const OWNERS: [&str; 5] = [
 
 /// Changes with every write that begins or ends, in any session of this process.
 static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Make every view that is held ask again.
+pub(super) fn changed() {
+    WRITES.fetch_add(1, Ordering::AcqRel);
+}
 
 /// Whether `member` may put an entry into a registry.
 pub(super) fn writes_registry(member: &MethodRef) -> bool {
@@ -106,8 +120,8 @@ pub(super) fn candidate(route: &Route) -> bool {
 pub(super) struct Writes {
     /// How many rows the host had when the write that has not ended began.
     open: Option<usize>,
-    /// Some write to the block registry may have left no row. Never cleared.
-    unseen: bool,
+    /// Why the block registry may hold a block that has no row. Never cleared.
+    closed: Option<Arc<str>>,
     /// Some registry may have an alias. Never cleared.
     aliased: bool,
 }
@@ -130,16 +144,25 @@ impl Writes {
 
     /// A write was given up before the host saw it.
     pub(super) fn lost(&mut self) {
-        self.unseen = true;
+        self.close("a registration was given up at a static initializer");
     }
 
-    /// The open write, if any, is over, with `rows` rows and perhaps on `registry`.
-    fn settle(&mut self, rows: usize, registry: Option<&Value>) {
+    /// From here on a block may be registered that has no row.
+    pub(super) fn close(&mut self, why: &str) {
+        if self.closed.is_none() {
+            self.closed = Some(why.into());
+            changed();
+        }
+    }
+
+    /// The open write, if any, is over, with `rows` rows. `spares` says that it surely left the
+    /// block registry alone.
+    fn settle(&mut self, rows: usize, spares: bool) {
         if let Some(before) = self.open.take()
             && rows <= before
-            && !registry.is_some_and(StdHost::is_other_registry)
+            && !spares
         {
-            self.unseen = true;
+            self.close("a registration left no row");
         }
     }
 }
@@ -155,29 +178,39 @@ impl Backend {
     /// before its dispatch, where the game would have gone on.
     pub(super) fn registry_write_begins(&mut self) {
         let rows = self.registry_rows();
-        self.registry_writes.settle(rows, None);
+        self.registry_writes.settle(rows, false);
         self.registry_writes.open = Some(rows);
-        WRITES.fetch_add(1, Ordering::AcqRel);
+        if off_dispatch_origin().is_some() {
+            self.registry_writes
+                .close("a mod's own thread registers something");
+        }
+        changed();
     }
 
     /// The host answered, counted or refused the write to `registry`.
     pub(super) fn registry_write_ends(&mut self, registry: Option<&Value>) {
         let rows = self.registry_rows();
-        self.registry_writes.settle(rows, registry);
-        WRITES.fetch_add(1, Ordering::AcqRel);
+        let spares = registry.is_some_and(|registry| self.host().write_spares_blocks(registry));
+        self.registry_writes.settle(rows, spares);
+        changed();
     }
 
-    /// Whether every write to the block registry so far has a row.
-    fn registry_writes_seen(&mut self) -> bool {
-        let rows = self.registry_rows();
-        self.registry_writes.settle(rows, None);
-        !self.registry_writes.unseen
+    /// The host counted `member` with these operands. The host itself knows only the descriptor.
+    pub(super) fn note_counted_operands(&mut self, member: &MethodRef, args: &[Value]) {
+        if args
+            .iter()
+            .any(|arg| matches!(arg, Value::Host(arg) if arg.kind() == HostKind::Callback))
+        {
+            self.host().note_unseen_registrar(member, true);
+        }
     }
 }
 
 /// `Bridge.registryWrites()`.
 pub(super) extern "system" fn writes<'l>(_env: JNIEnv<'l>, _class: JClass<'l>) -> jlong {
-    WRITES.load(Ordering::Acquire) as jlong
+    WRITES
+        .load(Ordering::Acquire)
+        .wrapping_add(StdHost::unseen_registrars()) as jlong
 }
 
 /// `Bridge.registryViewCurrent(session, rows)`.
@@ -195,7 +228,7 @@ pub(super) extern "system" fn view_current<'l>(
             Ok(jboolean::from(
                 state.session_id == session as u64
                     && !state.backend.registry_keys_exposed
-                    && state.backend.registry_writes_seen()
+                    && state.block_registry_unknown().is_none()
                     && usize::try_from(rows)
                         .is_ok_and(|rows| state.backend.host().block_registry_rows() == rows),
             ))
@@ -260,6 +293,50 @@ const LOOKED_UP: &[(&str, &str, &str)] = &[
 ];
 
 impl State {
+    /// Why the block registry may hold a block the host has no row for. Once there is a reason it
+    /// stays.
+    pub(crate) fn block_registry_unknown(&mut self) -> Option<Arc<str>> {
+        let rows = self.backend.registry_rows();
+        self.backend.registry_writes.settle(rows, false);
+        if self.backend.registry_writes.closed.is_none() {
+            let refused = self
+                .ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .refused;
+            let why = if refused {
+                Some("a call was refused".to_owned())
+            } else {
+                self.backend.host().block_registry_unseen()
+            };
+            if let Some(why) = why {
+                self.backend.registry_writes.close(&why);
+            }
+        }
+        self.backend.registry_writes.closed.clone()
+    }
+
+    /// Take back what closed the answers, for a test that goes on after a refusal it asked for.
+    #[cfg(test)]
+    pub(super) fn trust_block_registry(&mut self) {
+        self.backend.registry_writes.closed = None;
+        self.ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refused = false;
+    }
+
+    /// `failures` are the failures of the launch so far. The game would have run what each of them
+    /// left out, or the rest of it, so it may hold blocks that this launch does not.
+    pub(crate) fn note_launch_failures(&mut self, failures: &[String]) {
+        if let Some(first) = failures.first() {
+            let first = first.lines().next().unwrap_or_default();
+            self.backend
+                .registry_writes
+                .close(&format!("after a failure: {first}"));
+        }
+    }
+
     /// The answer to `route` on the block registry, when all it holds is known. `None` leaves the
     /// call to the host, which counts what it cannot answer.
     pub(super) fn registry_view<'l>(
@@ -282,7 +359,8 @@ impl State {
             || !self.entity_types_open()
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
-            || !self.backend.registry_writes_seen()
+            || off_dispatch_origin().is_some()
+            || self.block_registry_unknown().is_some()
         {
             return Ok(None);
         }
@@ -428,17 +506,17 @@ mod tests {
         register(&mut state, &blocks, "demo:lamp", object(1));
         assert!(WRITES.load(Ordering::Acquire) >= before + 2);
         assert_eq!(state.backend.host().block_registry_rows(), 1);
-        assert!(state.backend.registry_writes_seen());
+        assert!(state.block_registry_unknown().is_none());
         // Null is counted and leaves no row. The game's block registry is not concerned.
         register(&mut state, &items, "demo:none", Value::Ref(None));
         register(&mut state, &object(9), "demo:own", object(2));
         assert_eq!(state.backend.host().block_registry_rows(), 1);
-        assert!(state.backend.registry_writes_seen());
+        assert!(state.block_registry_unknown().is_none());
         register(&mut state, &blocks, "demo:none", Value::Ref(None));
-        assert!(!state.backend.registry_writes_seen());
+        assert!(state.block_registry_unknown().is_some());
         // For good.
         register(&mut state, &blocks, "demo:bench", object(3));
-        assert!(!state.backend.registry_writes_seen());
+        assert!(state.block_registry_unknown().is_some());
     }
 
     #[test]
@@ -452,7 +530,7 @@ mod tests {
             if next {
                 register(&mut state, &blocks, "demo:lamp", object(1));
             }
-            assert!(!state.backend.registry_writes_seen(), "{next}");
+            assert!(state.block_registry_unknown().is_some(), "{next}");
         }
         // Counted at the mod's own site.
         let mut state = registering();
@@ -461,7 +539,7 @@ mod tests {
             "register",
             "()V",
         ));
-        assert!(!state.backend.registry_writes_seen());
+        assert!(state.block_registry_unknown().is_some());
     }
 
     /// An initializer that has to run first sends the whole call round again.
@@ -474,13 +552,151 @@ mod tests {
         state.backend.note_hooked_route_entry(&route);
         assert!(state.backend.registry_writes.taken_back(open));
         register(&mut state, &blocks, "demo:lamp", object(1));
-        assert!(state.backend.registry_writes_seen());
+        assert!(state.block_registry_unknown().is_none());
 
         // An earlier write that never ended is still one.
         state.backend.note_hooked_route_entry(&route);
         let open = state.backend.registry_writes.open();
         assert!(!state.backend.registry_writes.taken_back(open));
-        assert!(!state.backend.registry_writes_seen());
+        assert!(state.block_registry_unknown().is_some());
+    }
+
+    fn unknown(state: &mut State) -> Option<String> {
+        state.block_registry_unknown().map(|why| why.to_string())
+    }
+
+    const CALLBACK: &str = "net/fabricmc/fabric/api/event/registry/RegistryEntryAddedCallback";
+
+    /// Hand a mod the entry-added event of `registry`.
+    fn listen(state: &mut State, registry: &Value) {
+        use horizon_native_java::Host as _;
+        let event = member(
+            CALLBACK,
+            "event",
+            "(Lnet/minecraft/core/Registry;)Lnet/fabricmc/fabric/api/event/Event;",
+        );
+        state
+            .backend
+            .host()
+            .invoke(&event, std::slice::from_ref(registry))
+            .unwrap();
+    }
+
+    /// The game runs a listener inside the registration it hears of, so its own come next, not at
+    /// the place Decaf would give them.
+    #[test]
+    fn a_registration_a_mod_listens_to_may_bring_blocks() {
+        for (heard, other) in [("BLOCK", "ITEM"), ("ITEM", "BLOCK")] {
+            let mut state = registering();
+            let (heard, other) = (registry(&mut state, heard), registry(&mut state, other));
+            register(&mut state, &heard, "demo:before", object(1));
+            listen(&mut state, &heard);
+            // The listener is there, and nothing has run it.
+            assert_eq!(unknown(&mut state), None);
+            register(&mut state, &other, "demo:not_heard", object(2));
+            assert_eq!(unknown(&mut state), None);
+            let held = WRITES.load(Ordering::Acquire);
+            register(&mut state, &heard, "demo:heard", object(3));
+            assert!(WRITES.load(Ordering::Acquire) > held, "held views ask");
+            let why = unknown(&mut state).unwrap();
+            assert!(why.contains("demo:heard"), "{why}");
+        }
+        // A write that leaves no row is of no matter in another registry, until one hears of it.
+        for heard in [false, true] {
+            let mut state = registering();
+            let items = registry(&mut state, "ITEM");
+            if heard {
+                listen(&mut state, &items);
+            }
+            register(&mut state, &items, "demo:none", Value::Ref(None));
+            assert_eq!(unknown(&mut state).is_some(), heard);
+        }
+        // `allEntries` runs its listener at once.
+        use horizon_native_java::Host as _;
+        let mut state = registering();
+        let all = member(CALLBACK, "allEntries", "(Lnet/minecraft/core/Registry;)V");
+        state.backend.host().unknown_operand_call(&all).unwrap();
+        assert!(unknown(&mut state).unwrap().contains("allEntries"));
+    }
+
+    #[test]
+    fn a_counted_call_that_may_run_a_mods_code_closes_the_answers() {
+        use horizon_native_java::Host as _;
+        const RUNS: &str = "net/minecraft/util/Util";
+        let supplier = "(Ljava/util/function/Supplier;)Ljava/lang/Object;";
+        for (owner, name, descriptor, closes) in [
+            (RUNS, "make", supplier, true),
+            (RUNS, "run", "(Ljava/lang/Runnable;)V", true),
+            (RUNS, "getMillis", "()J", false),
+            // The result carries code, no operand does.
+            (RUNS, "maker", "()Ljava/util/function/Supplier;", false),
+            // It only stores it.
+            (
+                "net/minecraft/world/entity/ai/sensing/SensorType",
+                "<init>",
+                "(Ljava/util/function/Supplier;)V",
+                false,
+            ),
+        ] {
+            let mut state = registering();
+            let call = member(owner, name, descriptor);
+            let before = StdHost::unseen_registrars();
+            state.backend.host().unknown_operand_call(&call).unwrap();
+            assert_eq!(unknown(&mut state).is_some(), closes, "{owner}#{name}");
+            if closes {
+                assert!(StdHost::unseen_registrars() > before, "held views ask");
+            }
+        }
+        // A type of the game shows nothing in the descriptor. The operand does.
+        let game = member(RUNS, "with", "(Lnet/minecraft/util/Maker;)V");
+        for (kind, closes) in [(HostKind::Callback, true), (HostKind::JarObject, false)] {
+            let mut state = registering();
+            let operand = Value::Host(HostRef::new(kind, "demo/Mod#1"));
+            state.backend.note_counted_operands(&game, &[operand]);
+            assert_eq!(unknown(&mut state).is_some(), closes);
+        }
+    }
+
+    #[test]
+    fn a_failure_or_a_refusal_closes_the_answers() {
+        let mut state = registering();
+        state.note_launch_failures(&[]);
+        assert_eq!(unknown(&mut state), None);
+        let held = WRITES.load(Ordering::Acquire);
+        state.note_launch_failures(&["main demo.Mod: thrown\n\tat demo".into()]);
+        assert!(WRITES.load(Ordering::Acquire) > held, "held views ask");
+        // The first reason stays.
+        state.note_launch_failures(&["main demo.Other: thrown".into()]);
+        assert_eq!(
+            unknown(&mut state).unwrap(),
+            "after a failure: main demo.Mod: thrown"
+        );
+
+        let mut state = registering();
+        let held = WRITES.load(Ordering::Acquire);
+        state.counted_refusal("asked for".into());
+        assert!(WRITES.load(Ordering::Acquire) > held, "held views ask");
+        assert_eq!(unknown(&mut state).unwrap(), "a call was refused");
+    }
+
+    #[test]
+    fn a_registration_from_a_mods_thread_has_no_place() {
+        let mut state = registering();
+        let blocks = registry(&mut state, "BLOCK");
+        register(&mut state, &blocks, "demo:lamp", object(1));
+        assert_eq!(unknown(&mut state), None);
+        TASK_WINDOW_STACK.with(|stack| {
+            stack.borrow_mut().push(TaskFrame {
+                session_id: state.session_id,
+                task_id: 1,
+                mod_ids: vec!["demo".into()],
+                stage: "main".into(),
+                thread_name: "worker".into(),
+            });
+        });
+        register(&mut state, &blocks, "demo:bench", object(2));
+        TASK_WINDOW_STACK.with(|stack| stack.borrow_mut().pop());
+        assert!(unknown(&mut state).unwrap().contains("own thread"));
     }
 
     #[test]
@@ -518,7 +734,7 @@ mod tests {
             let mut state = registering();
             state.note_counted_poi_write(&call);
             assert_eq!(state.backend.registry_writes.aliased, alias);
-            assert!(state.backend.registry_writes_seen());
+            assert!(state.block_registry_unknown().is_none());
         }
         for (kind, owner, name, desc, expected) in [
             (

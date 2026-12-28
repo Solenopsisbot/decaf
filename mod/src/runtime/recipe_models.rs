@@ -2241,66 +2241,165 @@ fn custom_data_instance_call(
     }
 }
 
+/// What a member of `ItemStack.EMPTY` runs besides itself in 26.3, on `ItemStack` unless an owner is
+/// named. Each also runs [`EMPTY_CORE`].
+fn empty_stack_runs(name: &str) -> &'static [(&'static str, &'static str, &'static str)] {
+    const HOLDER_TESTS: &[(&str, &str, &str)] = &[
+        (DATA_COMPONENT_HOLDER, "has", TYPE_TEST),
+        (DATA_COMPONENT_HOLDER, "get", TYPE_GET),
+        (DATA_COMPONENT_HOLDER, "getOrDefault", TYPE_GET_OR),
+        (DATA_COMPONENT_MAP, "has", TYPE_TEST),
+        (DATA_COMPONENT_MAP, "getOrDefault", TYPE_GET_OR),
+        (ITEM_INSTANCE, "getMaxStackSize", "()I"),
+        (ITEM_STACK, "isDamageableItem", "()Z"),
+        (ITEM_STACK, "getDamageValue", "()I"),
+        (ITEM_STACK, "getMaxDamage", "()I"),
+    ];
+    match name {
+        "is" => &[
+            (TYPED_INSTANCE, "is", "(Lnet/minecraft/tags/TagKey;)Z"),
+            (TYPED_INSTANCE, "is", "(Lnet/minecraft/core/Holder;)Z"),
+            (TYPED_INSTANCE, "is", "(Ljava/lang/Object;)Z"),
+        ],
+        "get" | "getOrDefault" | "has" | "getMaxStackSize" | "getDamageValue" | "getMaxDamage"
+        | "isDamageableItem" | "isDamaged" | "isStackable" => HOLDER_TESTS,
+        "split" => &[(
+            ITEM_STACK,
+            "copyWithCount",
+            "(I)Lnet/minecraft/world/item/ItemStack;",
+        )],
+        _ => &[],
+    }
+}
+
+const TYPED_INSTANCE: &str = "net/minecraft/core/TypedInstance";
+const DATA_COMPONENT_MAP: &str = "net/minecraft/core/component/DataComponentMap";
+const TYPE_TEST: &str = "(Lnet/minecraft/core/component/DataComponentType;)Z";
+const TYPE_GET: &str = "(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;";
+const TYPE_GET_OR: &str =
+    "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;";
+
+/// The members of `ItemStack` through which every other one sees that a stack is empty.
+const EMPTY_CORE: &[(&str, &str)] = &[
+    ("isEmpty", "()Z"),
+    ("getCount", "()I"),
+    ("count", "()I"),
+    ("setCount", "(I)V"),
+    ("grow", "(I)V"),
+    ("typeHolder", "()Lnet/minecraft/core/Holder;"),
+    (
+        "getComponents",
+        "()Lnet/minecraft/core/component/DataComponentMap;",
+    ),
+];
+
+/// Whether no selected Mixin may change what `r` does on `ItemStack.EMPTY`.
+pub(crate) fn empty_stack_member_exact(host: &StdHost, r: &MethodRef) -> bool {
+    host.game_method_exact(ITEM_STACK, &r.name, &r.descriptor)
+        && EMPTY_CORE
+            .iter()
+            .all(|(name, descriptor)| host.game_method_exact(ITEM_STACK, name, descriptor))
+        && empty_stack_runs(&r.name)
+            .iter()
+            .all(|(owner, name, descriptor)| host.game_method_exact(owner, name, descriptor))
+}
+
+/// Whether an item's holder surely has no tags yet, so that asking for one throws. The game binds
+/// them when it loads data, long after the registries are frozen.
+fn item_tags_unbound(host: &StdHost) -> bool {
+    const REFERENCE: &str = "net/minecraft/core/Holder$Reference";
+    host.root_registry_open == Some(true)
+        && !host.is_neoforge_game_classes()
+        && [
+            (TYPED_INSTANCE, "is", "(Lnet/minecraft/tags/TagKey;)Z"),
+            (ITEM_STACK, "is", "(Lnet/minecraft/tags/TagKey;)Z"),
+            (REFERENCE, "is", "(Lnet/minecraft/tags/TagKey;)Z"),
+            (REFERENCE, "boundTags", "()Ljava/util/Set;"),
+        ]
+        .iter()
+        .all(|(owner, name, descriptor)| host.game_method_exact(owner, name, descriptor))
+}
+
+/// `Holder$Reference.boundTags()` of a holder whose tags nobody bound.
+fn tags_not_bound() -> NativeError {
+    NativeError::UncaughtException {
+        class: "java/lang/IllegalStateException".into(),
+        message: Some("Tags not bound".into()),
+        frame: None,
+    }
+}
+
+/// `ItemStack.EMPTY`, whose `isEmpty()` starts with `this == EMPTY`, whatever else it holds.
+///
+/// So its count, item and components always read as empty: `getComponents()` answers
+/// `DataComponentMap.EMPTY` and never the stack's own map. That map exists all the same, and `set`,
+/// `remove` and `applyComponents` write it. Only those members show it again, in what they return.
+/// This model keeps no such map, so all three are counted, also the first of them.
 fn stack_instance_call_empty(
     host: &mut StdHost,
     r: &MethodRef,
     args: &[Value],
 ) -> Option<Result<Value, NativeError>> {
-    match (r.name.as_str(), r.descriptor.as_str()) {
-        ("isEmpty", "()Z") => Some(Ok(Value::Int(1))),
-        ("getCount" | "count", "()I") => Some(Ok(Value::Int(0))),
-        ("setCount" | "grow" | "shrink" | "limitSize", "(I)V") => Some(Ok(Value::Void)),
+    let answer = match (r.name.as_str(), r.descriptor.as_str()) {
+        ("isEmpty", "()Z") => Value::Int(1),
+        ("getCount" | "count", "()I") => Value::Int(0),
+        // They write a count that no member reads.
+        ("setCount" | "grow" | "shrink" | "limitSize", "(I)V") => Value::Void,
         // MC 26.3: ItemInstance.getMaxStackSize() = getOrDefault(MAX_STACK_SIZE, 1); EMPTY has empty map -> 1.
-        ("getMaxStackSize", "()I") => Some(Ok(Value::Int(1))),
+        ("getMaxStackSize", "()I") => Value::Int(1),
         ("getItem", "()Lnet/minecraft/world/item/Item;") => {
-            Some(Ok(crate::runtime::host_creative_tab::air_item_value()))
+            crate::runtime::host_creative_tab::air_item_value()
         }
         ("typeHolder" | "getItemHolder", "()Lnet/minecraft/core/Holder;") => {
-            Some(Ok(item_holder_for_id(host, "minecraft:air")))
+            item_holder_for_id(host, "minecraft:air")
         }
-        ("is", "(Lnet/minecraft/world/item/Item;)Z") => {
+        ("is", "(Lnet/minecraft/world/item/Item;)Z" | "(Ljava/lang/Object;)Z") => {
             let air = crate::runtime::host_creative_tab::air_item_value();
             let same = same_item_value(host, &air, Some("minecraft:air"), args.first()?)?;
-            Some(Ok(Value::Int(i32::from(same))))
+            Value::Int(i32::from(same))
         }
         ("is", "(Lnet/minecraft/core/Holder;)Z") => {
             let arg = args.first()?;
             let air_holder = item_holder_for_id(host, "minecraft:air");
             let same = holder_same_identity(&air_holder, arg)?;
-            Some(Ok(Value::Int(i32::from(same))))
+            Value::Int(i32::from(same))
         }
-        ("is", "(Lnet/minecraft/tags/TagKey;)Z") => Some(Ok(Value::Int(0))),
+        // A data pack may put air into a tag.
+        ("is", "(Lnet/minecraft/tags/TagKey;)Z") => {
+            if item_tags_unbound(host) {
+                return Some(Err(tags_not_bound()));
+            }
+            let (registry, id) = tag_key_parts(args.first()?)?;
+            let tagged = registry == "minecraft:item"
+                && match resolve_item_tag_checked(host, &id) {
+                    Ok(members) => members.is_some_and(|set| set.contains("minecraft:air")),
+                    Err(error) => return Some(Err(error)),
+                };
+            Value::Int(i32::from(tagged))
+        }
         ("getComponentsPatch", "()Lnet/minecraft/core/component/DataComponentPatch;") => {
-            Some(Ok(empty_patch()))
+            empty_patch()
         }
-        (
-            "get" | "remove",
-            "(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;",
-        ) => Some(Ok(Value::Ref(None))),
-        (
-            "getOrDefault",
-            "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;",
-        ) => Some(Ok(args.get(1)?.clone())),
-        ("getDamageValue" | "getMaxDamage", "()I") => Some(Ok(Value::Int(0))),
-        ("isDamageableItem" | "isDamaged", "()Z") => Some(Ok(Value::Int(0))),
-        (
-            "set",
-            "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;",
-        ) => Some(Ok(Value::Ref(None))),
-        ("has", "(Lnet/minecraft/core/component/DataComponentType;)Z") => Some(Ok(Value::Int(0))),
-        ("applyComponents", "(Lnet/minecraft/core/component/DataComponentPatch;)V") => {
-            Some(Ok(Value::Void))
-        }
+        ("get", TYPE_GET) => Value::Ref(None),
+        ("getOrDefault", TYPE_GET_OR) => args.get(1)?.clone(),
+        ("getDamageValue" | "getMaxDamage", "()I") => Value::Int(0),
+        ("isDamageableItem" | "isDamaged", "()Z") => Value::Int(0),
+        ("has", TYPE_TEST) => Value::Int(0),
         ("copy", "()Lnet/minecraft/world/item/ItemStack;")
         | ("copyWithCount", "(I)Lnet/minecraft/world/item/ItemStack;")
         | ("split", "(I)Lnet/minecraft/world/item/ItemStack;")
         | ("copyAndClear", "()Lnet/minecraft/world/item/ItemStack;") => {
-            Some(Ok(crate::runtime::menu_models::empty_stack()))
+            crate::runtime::menu_models::empty_stack()
         }
         // `getMaxStackSize()` is 1, so `isStackable()` is false.
-        ("isStackable", "()Z") => Some(Ok(Value::Int(0))),
-        _ => None,
-    }
+        ("isStackable", "()Z") => Value::Int(0),
+        _ => return Some(host.unknown_host_call(r)),
+    };
+    Some(if empty_stack_member_exact(host, r) {
+        Ok(answer)
+    } else {
+        host.unknown_host_call(r)
+    })
 }
 
 fn live_stack_instance_call(
@@ -2495,6 +2594,9 @@ fn live_stack_instance_call(
             Some(Ok(Value::Int(i32::from(same))))
         }
         ("is", "(Lnet/minecraft/tags/TagKey;)Z") => {
+            if item_tags_unbound(host) {
+                return Some(Err(tags_not_bound()));
+            }
             if live.is_empty() {
                 return Some(Ok(Value::Int(0)));
             }
@@ -4486,6 +4588,193 @@ mod tests {
         // Count > 16 for ender_pearl returns ItemStack.EMPTY
         let overflow = template_apply(&mut host, tpl_handle.key(), 17, &base).unwrap();
         assert!(is_empty_stack_handle(&overflow));
+    }
+
+    /// Every public member of 26.3's `ItemStack` and its interfaces, with `S` for a static one.
+    /// Names only, from the class files.
+    const STACK_MEMBERS: &str = crate::runtime::vendored_item_stack_members_26_3_tsv::VENDORED_DATA;
+
+    fn stack_members(kind: &str) -> Vec<MethodRef> {
+        let rows: Vec<_> = STACK_MEMBERS
+            .lines()
+            .map(|line| line.split('\t').collect::<Vec<_>>())
+            .collect();
+        assert_eq!(rows.len(), 121);
+        rows.iter()
+            .filter(|row| row[0] == kind)
+            .map(|row| MethodRef {
+                owner: ITEM_STACK.into(),
+                name: row[2].into(),
+                descriptor: row[3].into(),
+            })
+            .collect()
+    }
+
+    fn empty_asks(host: &mut StdHost, r: &MethodRef, args: &[Value]) -> (String, bool) {
+        let before = host.unknown_host_call_count();
+        let empty = crate::runtime::menu_models::empty_stack();
+        let answer = match host.invoke_instance(r, &empty, args) {
+            Ok(value) => format!("{value:?}"),
+            Err(NativeError::UncaughtException { class, message, .. }) => {
+                format!("{class}: {}", message.unwrap_or_default())
+            }
+            Err(error) => panic!("{}: {error}", r.name),
+        };
+        (answer, host.unknown_host_call_count() > before)
+    }
+
+    /// `ItemStack.EMPTY` answers exactly the members listed here. All others are counted, so no
+    /// change of the components it hides is ever taken for none.
+    #[test]
+    fn each_member_of_the_empty_stack_is_exact_or_counted() {
+        let air = crate::runtime::host_creative_tab::air_item_value();
+        let int = |n| format!("{:?}", Value::Int(n));
+        let (void, null) = (
+            format!("{:?}", Value::Void),
+            format!("{:?}", Value::Ref(None)),
+        );
+        let empty = format!("{:?}", crate::runtime::menu_models::empty_stack());
+        let probe = StdHost::new();
+        let holder = format!("{:?}", item_holder_for_id(&probe, "minecraft:air"));
+        let exact: BTreeMap<&str, String> = BTreeMap::from([
+            ("isEmpty()Z", int(1)),
+            ("getCount()I", int(0)),
+            ("count()I", int(0)),
+            ("setCount(I)V", void.clone()),
+            ("grow(I)V", void.clone()),
+            ("shrink(I)V", void.clone()),
+            ("limitSize(I)V", void.clone()),
+            ("getMaxStackSize()I", int(1)),
+            ("isStackable()Z", int(0)),
+            ("getDamageValue()I", int(0)),
+            ("getMaxDamage()I", int(0)),
+            ("isDamageableItem()Z", int(0)),
+            ("isDamaged()Z", int(0)),
+            (
+                "getItem()Lnet/minecraft/world/item/Item;",
+                format!("{air:?}"),
+            ),
+            ("typeHolder()Lnet/minecraft/core/Holder;", holder),
+            (
+                "getComponentsPatch()Lnet/minecraft/core/component/DataComponentPatch;",
+                format!("{:?}", empty_patch()),
+            ),
+            ("is(Ljava/lang/Object;)Z", int(0)),
+            ("is(Lnet/minecraft/core/Holder;)Z", int(0)),
+            (
+                "get(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;",
+                null.clone(),
+            ),
+            (
+                "getOrDefault(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;",
+                null,
+            ),
+            (
+                "has(Lnet/minecraft/core/component/DataComponentType;)Z",
+                int(0),
+            ),
+            ("copy()Lnet/minecraft/world/item/ItemStack;", empty.clone()),
+            (
+                "copyWithCount(I)Lnet/minecraft/world/item/ItemStack;",
+                empty.clone(),
+            ),
+            (
+                "split(I)Lnet/minecraft/world/item/ItemStack;",
+                empty.clone(),
+            ),
+            ("copyAndClear()Lnet/minecraft/world/item/ItemStack;", empty),
+        ]);
+        let members = stack_members("I");
+        let mut seen = 0;
+        for r in &members {
+            let member = format!("{}{}", r.name, r.descriptor);
+            let args: Vec<Value> = crate::runtime::jdk_string_builder::parameters(&r.descriptor)
+                .into_iter()
+                .map(|ty| match ty {
+                    "I" => Value::Int(3),
+                    ty if ty.starts_with(['L', '[']) => Value::Ref(None),
+                    ty => Value::default_for(&format!("(){ty}")),
+                })
+                .collect();
+            if member == "is(Lnet/minecraft/tags/TagKey;)Z" {
+                continue;
+            }
+            let (answer, counted) = empty_asks(&mut StdHost::new(), r, &args);
+            match exact.get(member.as_str()) {
+                Some(expected) => {
+                    assert_eq!((&answer, counted), (expected, false), "{member}");
+                    seen += 1;
+                    // A selection that is not read yet may hold a Mixin on any of them.
+                    let mut pending = StdHost::new();
+                    pending.install_game_mixins(crate::runtime::GameMixins::Pending);
+                    assert!(empty_asks(&mut pending, r, &args).1, "{member}");
+                }
+                None => assert!(counted, "{member} answered {answer}"),
+            }
+        }
+        assert_eq!(seen, exact.len());
+
+        // What it is.
+        let ask = |descriptor: &str, arg: Value| {
+            let r = MethodRef {
+                owner: ITEM_STACK.into(),
+                name: "is".into(),
+                descriptor: descriptor.into(),
+            };
+            empty_asks(&mut StdHost::new(), &r, &[arg])
+        };
+        let holder = item_holder_for_id(&probe, "minecraft:air");
+        assert_eq!(ask("(Ljava/lang/Object;)Z", air), (int(1), false));
+        assert_eq!(
+            ask("(Lnet/minecraft/core/Holder;)Z", holder),
+            (int(1), false)
+        );
+    }
+
+    /// A holder has no tags until the game loads data. Then a data pack says what they hold.
+    #[test]
+    fn a_tag_of_an_item_throws_before_the_tags_are_bound() {
+        let r = MethodRef {
+            owner: ITEM_STACK.into(),
+            name: "is".into(),
+            descriptor: "(Lnet/minecraft/tags/TagKey;)Z".into(),
+        };
+        let tag = crate::runtime::host_ids::tag_key(
+            &crate::runtime::host_ids::registry_key_of("minecraft:item"),
+            &crate::runtime::host_ids::identifier_of_text("minecraft:planks"),
+            Some("minecraft:planks".into()),
+        );
+        let thrown = "java/lang/IllegalStateException: Tags not bound";
+        for (open, answer) in [
+            (true, thrown.to_owned()),
+            (false, format!("{:?}", Value::Int(0))),
+        ] {
+            let mut host = StdHost::new();
+            host.set_root_registry_open(open);
+            let args = std::slice::from_ref(&tag);
+            assert_eq!(empty_asks(&mut host, &r, args), (answer, false), "{open}");
+            // A live stack asks the same of its own item.
+            let planks = host.recipes.alloc_stack(LiveStack::from_item_id(
+                "minecraft:oak_planks".into(),
+                1,
+                ComponentPatch::default(),
+            ));
+            match host.invoke_instance(&r, &planks, args) {
+                Ok(value) => assert_eq!((value, open), (Value::Int(1), false)),
+                Err(NativeError::UncaughtException { class, .. }) => {
+                    assert_eq!(
+                        (class.as_str(), open),
+                        ("java/lang/IllegalStateException", true)
+                    );
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        // A Mixin may bind them earlier.
+        let mut host = StdHost::new();
+        host.set_root_registry_open(true);
+        host.install_game_mixins(crate::runtime::GameMixins::Pending);
+        assert!(empty_asks(&mut host, &r, &[tag]).1);
     }
 
     /// Round 13 B3: `host_object_equals` and `runtime_object_equals` must return `None` (counted)

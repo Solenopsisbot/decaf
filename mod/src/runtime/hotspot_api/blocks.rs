@@ -820,38 +820,62 @@ impl HostContext<'_, '_> {
         }
     }
 
-    /// Whether the vanilla block `value` is proven not to implement `wanted`, an interface of the
-    /// launch's jars (`block instanceof FlammableBlock`).
+    /// Whether the vanilla block `value` is an instance of `wanted`, when that is known.
     ///
-    /// `types` is the block's class with every class and interface above it in 26.3, read by the
-    /// caller, who also knows that no Mixin and no class tweak adds `wanted` to one of them. What is
-    /// left is that each is the game's own file. Those name only the game's and the JDK's types, so
-    /// a jar's interface is not among them. A Mixin class proves nothing, being no loaded type.
-    pub(crate) fn vanilla_block_lacks_interface(
+    /// The block's class and every type above it are known from 26.3's class files
+    /// (`vanilla_block_types.rs`). The answer needs each of them to be the game's own file in this
+    /// launch. A Mixin or a class tweak can still add an interface. The caller knows that no
+    /// selected Mixin adds `wanted` to one of the types. `injected` names the classes to which a
+    /// tweak does (`;a.b.C;`).
+    ///
+    /// The game's files name only the game's and the JDK's types, so a jar's own type is not among
+    /// them. A type that is not there has to exist, or the test would throw. `in_game` says that
+    /// for a type of the game. A Mixin class is no loaded type, and proves nothing.
+    pub(crate) fn vanilla_block_instance(
         &self,
         value: &Value,
         wanted: &str,
-        types: &[String],
-    ) -> bool {
+        injected: Option<&str>,
+        in_game: bool,
+    ) -> Option<bool> {
         use crate::runtime::host_ref::ClassHierarchy as _;
         const MIXIN: &str = "Lorg/spongepowered/asm/mixin/Mixin;";
         let host = &*self.runtime.host;
-        let exact = named_vanilla_block(value).and_then(|(id, _)| host.vanilla_block_class(id));
-        let Some(file) = self.runtime.class(wanted) else {
-            return false;
-        };
-        exact.is_some_and(|exact| types.iter().any(|name| name == exact))
-            && matches!(host.game_mixins(), crate::runtime::GameMixins::Selected(_))
-            && !host.is_neoforge_game_classes()
-            && self.runtime.is_interface(wanted) == Some(true)
-            && !file.annotations.iter().any(|a| a.descriptor == MIXIN)
-            && types.iter().all(|name| {
-                name != wanted
-                    && self.runtime.class(name).is_none()
-                    && !host.linked_classes.contains_key(name.as_str())
+        let (id, _) = named_vanilla_block(value)?;
+        let types = crate::runtime::vanilla_block_types::above(host.vanilla_block_class(id)?)?;
+        if !matches!(host.game_mixins(), crate::runtime::GameMixins::Selected(_))
+            || host.is_neoforge_game_classes()
+            || injected.is_some_and(|injected| {
+                types
+                    .iter()
+                    .any(|name| injected.contains(&format!(";{};", name.replace('/', "."))))
+            })
+            || !types.iter().all(|name| {
+                self.runtime.class(name).is_none()
+                    && !host.linked_classes.contains_key(*name)
+                    // `None` while some Mixin of the launch on it may be unseen.
                     && host.possible_mixins(name).is_some()
                     && host.target_unedited(name)
             })
+        {
+            return None;
+        }
+        if types.contains(wanted) {
+            return Some(true);
+        }
+        let exists = match self.runtime.class(wanted) {
+            // An unknown kind of type is one the runtime could not read.
+            Some(file) => {
+                self.runtime.is_interface(wanted).is_some()
+                    && !file.annotations.iter().any(|a| a.descriptor == MIXIN)
+            }
+            None => {
+                in_game
+                    || crate::runtime::vanilla_block_types::known(wanted)
+                    || crate::runtime::jdk_closure::class(wanted).is_some()
+            }
+        };
+        exists.then_some(false)
     }
 }
 

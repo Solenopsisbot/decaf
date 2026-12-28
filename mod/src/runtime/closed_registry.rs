@@ -7,7 +7,23 @@
 //!
 //! The rows say nothing about a write the host counted or never saw. The bridge knows of those and
 //! asks only when there is none (`decaf-hotspot`'s `registry_views.rs`), as it does for the phase
-//! and for the Mixins on the registry's own classes. This module checks the rest:
+//! and for the Mixins on the registry's own classes.
+//!
+//! Nor do they show what a mod's code registers when the game runs it where Decaf does not.
+//! [`StdHost::block_registry_unseen`] names the first call where that may have happened:
+//!
+//! - a registration into any registry whose entry-added event escaped before it. Fabric runs the
+//!   listeners inside it, and Decaf runs none.
+//! - `RegistryEntryAddedCallback.allEntries`, which runs its listener on every present entry.
+//! - a counted call that was handed code of a mod, unless its body in 26.3 is known only to store
+//!   it ([`STORES`]). A type of the JDK shows that in the descriptor. For the others the bridge
+//!   says when an operand was a lambda.
+//!
+//! What it does not see: a counted constructor or method that calls a method a mod's subclass
+//! overrides, and a skipped Mixin handler on some other class of the game, if one of these
+//! registers a block.
+//!
+//! This module checks the rest:
 //!
 //! - every row is one that 26.3's `MappedRegistry.register` accepts. It throws for an id or an
 //!   object it already has, and for null. A row like that is of a call that failed or was handled
@@ -16,11 +32,52 @@
 //!   Every Mixin that may be on `Blocks` has to be one of [`BLOCKS_PINS`], whose files were read,
 //!   and the classes that make the blocks no constant holds have to have none.
 use crate::runtime::helper_mixins::{Pin, pinned};
-use crate::runtime::{GameMixins, Host as _, RegistryEntry, StdHost, Value, host_ids, host_registry};
+use crate::runtime::{
+    GameMixins, Host as _, MethodRef, RegistryEntry, StdHost, Value, host_ids, host_registry,
+};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const BLOCK: &str = "minecraft:block";
 const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
+
+/// Changes with every call that ends what [`StdHost::block_registry_unseen`] answers, in any host of
+/// this process, so that a view held since can ask again.
+static UNSEEN: AtomicU64 = AtomicU64::new(0);
+
+/// The members that keep the code they are given for later. Read in 26.3, DataFixerUpper 10.0.21 and
+/// Fabric API: each writes it to a field, or hands it to a constructor or lambda that does.
+const STORES: &[(&str, &str)] = &[
+    ("com/mojang/serialization/Codec", "flatXmap"),
+    ("com/mojang/serialization/Codec", "xmap"),
+    ("net/fabricmc/fabric/api/event/Event", "register"),
+    (
+        "net/minecraft/commands/synchronization/SingletonArgumentInfo",
+        "contextFree",
+    ),
+    ("net/minecraft/network/codec/StreamCodec", "composite"),
+    ("net/minecraft/world/entity/ai/sensing/SensorType", "<init>"),
+    (
+        "net/minecraft/world/entity/npc/villager/VillagerProfession",
+        "<init>",
+    ),
+];
+
+/// Whether a parameter of `r` is an interface of the JDK that carries code.
+fn takes_code(r: &MethodRef) -> bool {
+    let Some((parameters, _)) = r.descriptor.split_once(')') else {
+        return false;
+    };
+    [
+        "Ljava/util/function/",
+        "Ljava/lang/Runnable;",
+        "Ljava/util/concurrent/Callable;",
+    ]
+    .iter()
+    .any(|ty| parameters.contains(ty))
+        || r.owner == "net/fabricmc/fabric/api/event/registry/RegistryEntryAddedCallback"
+            && r.name == "allEntries"
+}
 
 /// The Mixins on `Blocks` that register nothing and leave every block's place and class alone.
 pub(crate) const BLOCKS_PINS: &[Pin] = &[
@@ -60,6 +117,47 @@ const BLOCK_MAKERS: [&str; 8] = [
 ];
 
 impl StdHost {
+    /// The host counted `r`. `code` says that an operand is known to be code of a mod.
+    pub fn note_unseen_registrar(&mut self, r: &MethodRef, code: bool) {
+        if self.unseen_registrar.is_none()
+            && (code || takes_code(r))
+            && !STORES.contains(&(r.owner.as_str(), r.name.as_str()))
+        {
+            self.unseen_registrar = Some(format!("{}#{}{}", r.owner, r.name, r.descriptor));
+            UNSEEN.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Changes with every such call, in any host of this process.
+    pub fn unseen_registrars() -> u64 {
+        UNSEEN.load(Ordering::Acquire)
+    }
+
+    /// The first call inside which the game may have run code of a mod that Decaf did not run
+    /// there, so that a block may be registered that has no row. `None` when there is none.
+    pub fn block_registry_unseen(&self) -> Option<String> {
+        self.unseen_registrar
+            .as_ref()
+            .map(|call| format!("{call} may run a mod's code"))
+            .or_else(|| {
+                self.listened_registration().map(|row| {
+                    format!(
+                        "a mod's listener may run in the registration of {} in {}",
+                        row.id, row.registry
+                    )
+                })
+            })
+    }
+
+    /// Whether a write to `registry` that has no row surely left the block registry alone: the
+    /// registry is another one, and no listener of a mod may have run in the write.
+    pub fn write_spares_blocks(&self, registry: &Value) -> bool {
+        Self::is_other_registry(registry)
+            && !self.registry_add_hooks_exposed(
+                host_registry::registry_id(registry).unwrap_or_default(),
+            )
+    }
+
     /// Whether `Blocks.<clinit>` makes and registers exactly vanilla's blocks in this launch.
     /// False without a settled selection.
     pub(crate) fn vanilla_blocks_kept(&self) -> bool {

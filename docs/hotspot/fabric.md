@@ -545,6 +545,17 @@ failed calls. It stays false throughout the early stage. The top-level
 `after_failed_prelaunch` is true when the verdict includes any such
 hypothetical results. Bootstrap failures leave the results list empty.
 
+A row also has `jar_left_unfinished_by` when an earlier entrypoint threw while code of this
+entrypoint's jar was on the stack: the indexes of those entrypoints in the same list. That code did
+not run to its end. It may have set a flag before the work that failed, or be a static initializer
+that the JVM never runs again, and then this entrypoint can return without doing what it does in the
+game. The driver sees only the throwable's frames. It does not say that the result depends on them,
+and a row without the field can still depend on an earlier failure in another way (what the failed
+entrypoint did not register, say).
+
+`block_registry_unknown` says why the block registry may hold a block that the report has no row for,
+or null. From then on every walk of it is counted (`bridge/registry_views.rs`).
+
 The synthetic `ticks` harness also recorded 119 successful entrypoints and
 110 failures. In three runs of 200 ticks each, 3,799 of 3,800 callbacks
 succeeded each time. The first server tick had one failed callback and five

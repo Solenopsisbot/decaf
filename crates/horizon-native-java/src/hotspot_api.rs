@@ -2452,16 +2452,18 @@ impl HostContext<'_, '_> {
         })
     }
 
-    /// Whether the host carrier `value` is a vanilla block that surely does not implement `wanted`,
-    /// an interface of the launch's jars. `types` is every type the block's class has in 26.3. False
-    /// proves nothing.
-    pub fn carrier_lacks_interface(
+    /// Whether the host carrier `value` is an instance of `wanted`, if it is a vanilla block and
+    /// that is known. Counts nothing. `injected` names the classes to which a class tweak adds
+    /// `wanted`, and `in_game` says that it is a type of this launch's game. The caller has ruled
+    /// out that a Mixin adds it.
+    pub fn carrier_block_instance(
         &mut self,
         value: &Value,
         wanted: &str,
-        types: &[String],
-    ) -> Result<bool, NativeError> {
-        self.guarded(|cx| Ok(cx.vanilla_block_lacks_interface(value, wanted, types)))
+        injected: Option<&str>,
+        in_game: bool,
+    ) -> Result<Option<bool>, NativeError> {
+        self.guarded(|cx| Ok(cx.vanilla_block_instance(value, wanted, injected, in_game)))
     }
 
     /// Check `(target) value` for a host carrier whose JVM class is not the model's exact

@@ -4067,6 +4067,7 @@ mod tests {
             }
             /// Every view. A walk of the entries is noted, and the test goes on without it.
             fn walk(env: &mut JNIEnv, lamps: &[&JObject]) -> Result<(), String> {
+                with(|state| state.trust_block_registry());
                 let array = env
                     .new_object_array(lamps.len() as i32, "java/lang/Object", JObject::null())
                     .unwrap();
@@ -4148,6 +4149,8 @@ mod tests {
                     let view = made(env, "view", what).unwrap();
                     assert!(total() > before, "{why}: {what}");
                     assert!(using(env, &view).is_err(), "{why}: {what}");
+                    // That refusal alone ends the answers.
+                    with(|state| state.trust_block_registry());
                 }
                 let before = total();
                 let entries = made(env, "view", "entrySet").unwrap();
@@ -4166,6 +4169,9 @@ mod tests {
                     let view = made(env, "view", what).unwrap();
                     assert!(total() > before, "{why}: {what}");
                     assert!(using(env, &view).is_err(), "{why}: {what}");
+                    if why != "a refusal" {
+                        with(|state| state.trust_block_registry());
+                    }
                 }
                 let before = total();
                 assert!(named(env, "absent", "V", "demo:none").is_err(), "{why}");
@@ -4196,6 +4202,16 @@ mod tests {
             let before = total();
             assert!(named(env, "absent", "V", "demo:none").is_err());
             assert!(total() > before);
+            walk(env, &[&first, &second])?;
+
+            // The mod that was refused, or failed, may have had a block to register. A view that is
+            // held by then is over too.
+            let held = views.map(|what| made(env, "view", what).unwrap());
+            with(|state| state.note_launch_failures(&["main demo.Mod: thrown".into()]));
+            for (view, what) in held.iter().zip(views) {
+                assert!(using(env, view).is_err(), "{what}");
+            }
+            counted(env, "a refusal");
             walk(env, &[&first, &second])?;
 
             // The game throws for a second id of one block, so what it holds is not known.

@@ -67,16 +67,21 @@ impl StdHost {
     pub(crate) fn expose_registry_hooks(&mut self, registry: &Value) {
         if host_registry::is_root_registry(registry) {
             self.root_add_hooks_exposed = true;
+            self.registry_add_hooks
+                .entry(ROOT.to_owned())
+                .or_insert(self.registrations.len());
             return;
         }
         // w1220 P5: by id, for every non-root registry, simple or built in. Two registries
         // that share an id share the entry: more registrations are treated as listened to,
         // never fewer. A registry with no readable id exposes the hooks of every registry.
-        self.registry_add_hooks.insert(
-            host_registry::registry_id(registry)
-                .unwrap_or(ANY_REGISTRY_HOOKS)
-                .to_owned(),
-        );
+        self.registry_add_hooks
+            .entry(
+                host_registry::registry_id(registry)
+                    .unwrap_or(ANY_REGISTRY_HOOKS)
+                    .to_owned(),
+            )
+            .or_insert(self.registrations.len());
         if let Some(row) = self
             .simple_registries
             .iter_mut()
@@ -93,8 +98,20 @@ impl StdHost {
     /// The root registry's event is tracked apart ([`Self::expose_registry_hooks`]).
     pub fn registry_add_hooks_exposed(&self, registry: &str) -> bool {
         (registry == ROOT && self.root_add_hooks_exposed)
-            || self.registry_add_hooks.contains(registry)
-            || self.registry_add_hooks.contains(ANY_REGISTRY_HOOKS)
+            || self.registry_add_hooks.contains_key(registry)
+            || self.registry_add_hooks.contains_key(ANY_REGISTRY_HOOKS)
+    }
+
+    /// The first registration a mod's entry-added listener may have run in: any into a registry
+    /// after its event escaped. The escape alone runs nothing.
+    pub(crate) fn listened_registration(&self) -> Option<&RegistryEntry> {
+        self.registrations.iter().enumerate().find_map(|(at, row)| {
+            [row.registry.as_str(), ANY_REGISTRY_HOOKS]
+                .iter()
+                .filter_map(|registry| self.registry_add_hooks.get(*registry))
+                .any(|since| *since <= at)
+                .then_some(row)
+        })
     }
 
     /// Say whether the root registry takes entries now. Fabric's registry sync moves the freeze
@@ -473,6 +490,9 @@ pub(crate) fn instance_call(
             host.jar_registries.insert(id);
             // The root's listeners and any Mixin of the registration path ran in there.
             host.unaccounted_root_build = true;
+            if host.registry_add_hooks_exposed(ROOT) {
+                host.note_unseen_registrar(r, true);
+            }
             if stand_in && let Err(error) = host.unknown_host_call(r) {
                 return Some(Err(error));
             }

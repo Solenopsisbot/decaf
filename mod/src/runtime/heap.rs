@@ -3846,6 +3846,8 @@ mod tests {
             "unaccounted_root_build",
             // w1220 P5: registry ids whose entry-added event escaped, and a counter.
             "registry_add_hooks",
+            // The name of a member.
+            "unseen_registrar",
             "declaration_omissions",
             "registration_effects_enforced",
             "last_registration_counts",

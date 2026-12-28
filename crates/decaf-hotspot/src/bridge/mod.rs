@@ -408,6 +408,8 @@ pub struct SessionLedger {
     // Unlike the per-task windows, a registry observation must survive
     // destructive reads, task completion and off-thread refusals.
     registry_window: Option<Arc<AtomicBool>>,
+    /// Some call was refused, on any thread. Never cleared (`registry_views.rs`).
+    refused: bool,
     /// Per-execution-context counted-call totals read by `Counted.total()` (B8).
     pub context_counted: HashMap<ExecContextId, u64>,
     /// Attributed off-thread refusals raised during the active session.
@@ -435,6 +437,9 @@ impl SessionLedger {
     }
 
     fn close_registry_window(&mut self) {
+        if !std::mem::replace(&mut self.refused, true) {
+            registry_views::changed();
+        }
         if let Some(valid) = self.registry_window.take() {
             valid.store(false, Ordering::Release);
         }
@@ -466,6 +471,7 @@ impl SessionLedger {
             teardown_targets: None,
             context_refusals: HashMap::new(),
             registry_window: None,
+            refused: false,
             context_counted: HashMap::new(),
             off_thread_refusals: Vec::new(),
             off_thread_counts: BTreeMap::new(),
@@ -14265,21 +14271,6 @@ extern "system" fn note_enum_read<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>) {
     )
 }
 
-/// The strings of a Java array, or `None` for null.
-fn string_elements(env: &mut JNIEnv, array: &JObjectArray) -> Result<Option<Vec<String>>, Fail> {
-    if array.is_null() {
-        return Ok(None);
-    }
-    let length = env.get_array_length(array)?;
-    let mut strings = Vec::with_capacity(length as usize);
-    for index in 0..length {
-        let text = JString::from(env.get_object_array_element(array, index)?);
-        strings.push(string_value(env, &text)?);
-        env.delete_local_ref(text)?;
-    }
-    Ok(Some(strings))
-}
-
 extern "system" fn carrier_instance_of<'l>(
     mut env: JNIEnv<'l>,
     _c: JClass<'l>,
@@ -14322,23 +14313,24 @@ extern "system" fn carrier_instance_of<'l>(
                     return Err(Fail::Refuse(row));
                 }
                 if known.is_some() {
-                    let types = env
-                        .call_static_method(
-                            "decaf/rt/GameMixins",
-                            "blockTypes",
-                            "(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;",
-                            &[JValue::Object(&exact), JValue::Object(&injected)],
-                        )?
-                        .l()?;
-                    let types = string_elements(env, &JObjectArray::from(types))?;
-                    if let Some(types) = types
-                        && s.backend
-                            .session()
-                            .enter()
-                            .carrier_lacks_interface(&value, &wanted, &types)
-                            .map_err(native_fail)?
-                    {
-                        return Ok(0);
+                    let injected: Option<String> = if injected.is_null() {
+                        None
+                    } else {
+                        Some(env.get_string(&injected)?.into())
+                    };
+                    let in_game = s.pinned_fabric_surface()
+                        && crate::loader::builtin_roots::server_class(&wanted)
+                        // The client's jar lacks some of the dedicated server's classes.
+                        && (s.backend.host().is_dedicated_server()
+                            || !wanted.starts_with("net/minecraft/server/"));
+                    let instance = s
+                        .backend
+                        .session()
+                        .enter()
+                        .carrier_block_instance(&value, &wanted, injected.as_deref(), in_game)
+                        .map_err(native_fail)?;
+                    if let Some(instance) = instance {
+                        return Ok(jboolean::from(instance));
                     }
                 }
             }
