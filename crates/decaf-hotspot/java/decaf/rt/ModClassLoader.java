@@ -3,6 +3,7 @@ package decaf.rt;
 import static java.lang.constant.ConstantDescs.*;
 
 import decaf.rt.sandbox.ClassInputs;
+import decaf.rt.placeholder.PoiMapWrites;
 import decaf.rt.sandbox.InitializerCaller;
 import decaf.rt.sandbox.Tweaks;
 import decaf.rt.sandbox.TweakSites;
@@ -32,6 +33,8 @@ import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.classfile.attribute.StackMapFrameInfo;
+import java.lang.classfile.constantpool.FieldRefEntry;
+import java.lang.classfile.constantpool.MemberRefEntry;
 import java.lang.classfile.instruction.DiscontinuedInstruction;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
@@ -909,6 +912,7 @@ public class ModClassLoader extends URLClassLoader {
                 ? rewriteClassFile.withOptions(ClassFile.StackMapsOption.GENERATE_STACK_MAPS)
                 : rewriteClassFile;
         var libraries = localLibraryPlans(cm, methods, bytes);
+        boolean poiMap = libraries.isEmpty() && !localImplementation(cls) && namesPoiMap(cm);
         Rewrite.Pass sandboxPass = sandbox.forClass(cm);
         byte[] out;
         try {
@@ -927,6 +931,7 @@ public class ModClassLoader extends URLClassLoader {
                         boolean wrapCallback = pluginCallback(mm);
                         var pair = pairRegistration(cm, mm);
                         int tagMapping = tagMappingSite(cls, mm);
+                        var poiPuts = poiMap ? poiPuts(cls, mm) : Set.<Integer>of();
                         boolean callerScan = InitializerCaller.matches(cm, mm, e ->
                                 needsCustomRewrite(e) || tweakPlan(cls, e) != null
                                 || e instanceof InvokeInstruction i && fullFields != null
@@ -952,6 +957,10 @@ public class ModClassLoader extends URLClassLoader {
                                         }
                                         if (callerScan && siteOffset == 3 && coe instanceof InvokeInstruction) {
                                             InitializerCaller.guard(cob);
+                                        }
+                                        if (coe instanceof FieldInstruction && poiPuts.contains(siteOffset)) {
+                                            cob.invokestatic(TWEAKS, "poiMapReceiver", MethodTypeDesc.of(CD_Map));
+                                            return;
                                         }
                                         if (siteOffset == tagMapping && coe instanceof InvokeInstruction call) {
                                             emitCodecMapping(cob, call, null, "tagMapping");
@@ -1636,7 +1645,7 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     /** Next bytecode offset after {@code ins} at {@code pos}, matching Decaf's interpreter. */
-    private static int advanceOffset(int pos, Instruction ins) {
+    static int advanceOffset(int pos, Instruction ins) {
         if (ins instanceof TableSwitchInstruction ts) {
             int pad = (4 - ((pos + 1) % 4)) % 4;
             return pos + 1 + pad + 12 + 4 * (ts.highValue() - ts.lowValue() + 1);
@@ -1747,6 +1756,35 @@ public class ModClassLoader extends URLClassLoader {
                     || !fn.typeSymbol().descriptorString().equals("()Ljava/util/function/Function;")) return -1;
         }
         return code.codeLength() - map.sizeInBytes() - put.sizeInBytes() - 1;
+    }
+
+    private static final ClassDesc TWEAKS = ClassDesc.of("decaf.rt.sandbox.Tweaks");
+
+    private static boolean poiMap(MemberRefEntry ref) {
+        return PoiMapWrites.field(ref.owner().asInternalName(), ref.name().stringValue(), ":" + ref.type().stringValue());
+    }
+
+    private static boolean namesPoiMap(ClassModel model) {
+        for (var entry : model.constantPool()) {
+            if (entry instanceof FieldRefEntry ref && poiMap(ref)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * The reads of {@code PoiTypes.TYPE_BY_STATE}, opened by a class tweaker, whose value only a
+     * {@code Map.put} with a dropped result receives ({@link PutReceivers}). No other code can look at
+     * that value, so {@link decaf.rt.sandbox.Tweaks#poiMapReceiver} need not count it here. Every
+     * other read keeps its counted site. The put itself has to reach the JVM as the mod wrote it.
+     */
+    private Set<Integer> poiPuts(String caller, MethodModel method) {
+        return PutReceivers.reads(method, read -> {
+            if (!poiMap(read.field())) return false;
+            var plan = tweakPlan(caller, read);
+            return plan != null && plan.kind() == TweakSites.Kind.COUNT && plan.key().equals("class tweaker field "
+                    + read.owner().asInternalName() + "#" + read.name().stringValue() + ":" + read.type().stringValue());
+        }, put -> !sandbox.needs(put) && !needsCustomRewrite(put) && tweakPlan(caller, put) == null
+                && (fullFields == null || fullFields.routedOwner(put) == null));
     }
 
     private static final String FLOAT_PROVIDERS = "net/minecraft/util/valueproviders/FloatProviders";

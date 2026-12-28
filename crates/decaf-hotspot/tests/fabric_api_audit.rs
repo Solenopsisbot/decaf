@@ -8292,6 +8292,291 @@ public class Poi {
     }
 }
 
+/// A read of `TYPE_BY_STATE` counts, except where the mod's bytecode gives the value to one kept
+/// `put` and to nothing else. The value is not the game's `HashMap`, and JDK code that gets it from
+/// any other read can tell.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn poi_map_reads_count_wherever_more_than_a_kept_put_sees_the_map() {
+    const POI: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+    // Each method, and how many reads it makes.
+    const SEEN: [(&str, u64); 19] = [
+        ("identitySet", 2),
+        ("identityMap", 2),
+        ("compareAndSet", 2),
+        ("isInstance", 1),
+        ("optional", 1),
+        ("cast", 1),
+        ("array", 1),
+        ("checkedList", 1),
+        ("getClassOf", 1),
+        ("identityHash", 2),
+        ("weak", 2),
+        ("callback", 1),
+        ("local", 1),
+        ("used", 1),
+        ("through", 1),
+        ("chosen", 1),
+        // These puts are proved, and not kept.
+        ("nullHolder", 1),
+        ("nested", 2),
+        // The refused put left the map unseen.
+        ("after", 1),
+    ];
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    // javac needs the field public, as Loom's widened jar has it.
+    let stub = w.path().join("stub");
+    javac(
+        &i.cp,
+        &[write(
+            &w.path().join("stub-src/PoiTypes.java"),
+            r#"package net.minecraft.world.entity.ai.village.poi;
+public class PoiTypes {
+    public static java.util.Map<Object, Object> TYPE_BY_STATE;
+}"#,
+        )],
+        &stub,
+    );
+    let classes = w.path().join("classes");
+    javac(
+        &format!("{}:{}", stub.display(), i.cp),
+        &[
+            write(
+                &w.path().join("src/fx/mixin/PoiMixin.java"),
+                r#"package fx.mixin;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(value = PoiTypes.class, remap = false)
+public abstract class PoiMixin {
+    @Inject(method = "<clinit>", at = @At("RETURN"))
+    private static void fx$filled(CallbackInfo ci) {}
+}"#,
+            ),
+            write(
+                &w.path().join("src/fx/Poi.java"),
+                r#"package fx;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.ToIntFunction;
+import java.util.stream.Stream;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.entity.ai.village.poi.PoiType;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.StateDefinition;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+public class Poi {
+    static final class Stone extends Block {
+        Stone(BlockBehaviour.Properties properties) { super(properties); }
+        @Override protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(BlockStateProperties.LIT);
+        }
+    }
+    static final class Held extends Holder.Reference<PoiType> {
+        Held() { super(Type.STAND_ALONE, null, null, null); }
+    }
+    static final Object HELD = new Held();
+    static Object kept;
+    static List<BlockState> stone(String name) {
+        var key = ResourceKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("poiseen", name));
+        return new Stone(BlockBehaviour.Properties.of().setId(key)).getStateDefinition().getPossibleStates();
+    }
+    static Object thrown() { throw new IllegalStateException("argument"); }
+
+    // Five proved reads and four writes: the last put's argument throws.
+    public static void puts() {
+        stone("first").forEach(state -> PoiTypes.TYPE_BY_STATE.put(state, HELD));
+        for (BlockState state : stone("second")) PoiTypes.TYPE_BY_STATE.put(state, new Held());
+        try {
+            PoiTypes.TYPE_BY_STATE.put("never", thrown());
+        } catch (IllegalStateException expected) {
+        }
+    }
+
+    public static void identitySet() {
+        var set = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+        set.add(PoiTypes.TYPE_BY_STATE);
+        set.add(PoiTypes.TYPE_BY_STATE);
+        kept = set.size();
+    }
+    public static void identityMap() {
+        var map = new IdentityHashMap<Object, Object>();
+        map.put(PoiTypes.TYPE_BY_STATE, "");
+        kept = map.containsKey(PoiTypes.TYPE_BY_STATE);
+    }
+    public static void compareAndSet() {
+        var reference = new AtomicReference<Object>(PoiTypes.TYPE_BY_STATE);
+        kept = reference.compareAndSet(PoiTypes.TYPE_BY_STATE, null);
+    }
+    public static void isInstance() {
+        Predicate<Object> hash = HashMap.class::isInstance;
+        kept = hash.test(PoiTypes.TYPE_BY_STATE);
+    }
+    public static void optional() {
+        kept = Optional.<Object>of(PoiTypes.TYPE_BY_STATE).filter(HashMap.class::isInstance).isPresent();
+    }
+    public static void cast() {
+        Function<Object, Object> hash = HashMap.class::cast;
+        kept = hash.apply(PoiTypes.TYPE_BY_STATE);
+    }
+    public static void array() {
+        kept = Stream.of(PoiTypes.TYPE_BY_STATE).toArray(HashMap[]::new);
+    }
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static void checkedList() {
+        List list = Collections.checkedList(new ArrayList<HashMap>(), HashMap.class);
+        list.add(PoiTypes.TYPE_BY_STATE);
+    }
+    public static void getClassOf() {
+        Function<Object, Object> type = Object::getClass;
+        kept = type.apply(PoiTypes.TYPE_BY_STATE);
+    }
+    public static void identityHash() {
+        ToIntFunction<Object> hash = System::identityHashCode;
+        kept = hash.applyAsInt(PoiTypes.TYPE_BY_STATE) == hash.applyAsInt(PoiTypes.TYPE_BY_STATE);
+    }
+    public static void weak() {
+        var reference = new WeakReference<Object>(PoiTypes.TYPE_BY_STATE);
+        kept = reference.refersTo(PoiTypes.TYPE_BY_STATE);
+    }
+    // Never run, so nothing else would count it.
+    public static void callback() {
+        Map<Object, Object> map = PoiTypes.TYPE_BY_STATE;
+        kept = (Runnable) () -> map.put("never", HELD);
+    }
+    public static void local() {
+        var map = PoiTypes.TYPE_BY_STATE;
+        map.put(stone("third").getFirst(), HELD);
+    }
+    public static void used() {
+        if (PoiTypes.TYPE_BY_STATE.put(stone("fourth").getFirst(), HELD) != null) throw new AssertionError();
+    }
+    public static void through() {
+        Objects.requireNonNull(PoiTypes.TYPE_BY_STATE).put(stone("fifth").getFirst(), HELD);
+    }
+    public static void chosen() {
+        (kept == HELD ? new HashMap<Object, Object>() : PoiTypes.TYPE_BY_STATE).put(stone("sixth").getFirst(), HELD);
+    }
+
+    public static void nullHolder() { PoiTypes.TYPE_BY_STATE.put(stone("seventh").getFirst(), null); }
+    public static void nested() { PoiTypes.TYPE_BY_STATE.put(stone("eighth").getFirst(), PoiTypes.TYPE_BY_STATE); }
+    public static void after() { PoiTypes.TYPE_BY_STATE.put(stone("ninth").getFirst(), HELD); }
+}"#,
+            ),
+        ],
+        &classes,
+    );
+    // The jar with these entrypoints, and with the Mixin if asked.
+    let jar = |name: &str, entrypoints: &[&str], mixin: bool| {
+        let named: Vec<String> = entrypoints
+            .iter()
+            .map(|method| format!("fx.Poi::{method}"))
+            .collect();
+        let mut metadata = json!({"schemaVersion":1, "id":"poiseen", "version":"1",
+            "accessWidener":"poi.accesswidener", "entrypoints":{"main":named}});
+        let config = json!({"required":true, "package":"fx.mixin", "compatibilityLevel":"JAVA_21",
+            "mixins":["PoiMixin"]});
+        if mixin {
+            metadata["mixins"] = json!(["poiseen.mixins.json"]);
+        }
+        let mut files = vec![
+            ("fabric.mod.json".to_owned(), metadata.to_string().into_bytes()),
+            (
+                "poi.accesswidener".to_owned(),
+                format!("accessWidener v2 official\naccessible field {POI} TYPE_BY_STATE Ljava/util/Map;\n")
+                    .into_bytes(),
+            ),
+        ];
+        let mut names = vec!["Poi", "Poi$Stone", "Poi$Held"];
+        if mixin {
+            files.push((
+                "poiseen.mixins.json".to_owned(),
+                config.to_string().into_bytes(),
+            ));
+            names.push("mixin/PoiMixin");
+        }
+        for name in names {
+            let name = format!("fx/{name}.class");
+            let bytes = fs::read(classes.join(&name)).unwrap();
+            files.push((name, bytes));
+        }
+        let path = w.path().join(name);
+        fs::write(&path, zip(files)).unwrap();
+        path
+    };
+    let count = |r: &Value, call: &str| {
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[0] == call)
+            .map_or(0, |row| row[1].as_u64().unwrap())
+    };
+    let read = format!("{POI}#TYPE_BY_STATE:Ljava/util/Map;");
+    let states = "decaf/PoiTypes#<states not delivered>()V";
+
+    let puts = jar("puts.jar", &["puts"], false);
+    for r in [
+        server_report(&i, w.path(), &[&puts]),
+        client_report(&i, w.path(), &[&puts]),
+    ] {
+        assert_eq!(r["failed"], json!([]), "{r}");
+        assert_eq!((count(&r, &read), count(&r, states)), (0, 4), "{r}");
+    }
+    // Without the guards nothing refuses a placeholder, so the read says it. It answers null.
+    let r = client_report_with_options(
+        &i,
+        w.path(),
+        &[&puts],
+        Some("-Ddecaf.placeholders.unguarded=true"),
+    );
+    assert_eq!((count(&r, &read), count(&r, states)), (1, 0), "{r}");
+    // An unread Mixin on `PoiTypes`: the first put is not kept.
+    let mixed = jar("mixed.jar", &["puts"], true);
+    let r = server_report(&i, w.path(), &[&mixed]);
+    assert_eq!((count(&r, &read), count(&r, states)), (1, 0), "{r}");
+
+    // Every one alone, so that none hides another.
+    let mut wrong = Vec::new();
+    for (method, reads) in SEEN {
+        if method == "after" {
+            continue;
+        }
+        let seen = jar("seen.jar", &["puts", method], false);
+        let r = server_report(&i, w.path(), &[&seen]);
+        let found = count(&r, &read);
+        if found != reads {
+            wrong.push(format!("{method}: {found}, not {reads}: {}", r["failed"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let all: Vec<&str> = std::iter::once("puts")
+        .chain(SEEN.map(|(method, _)| method))
+        .collect();
+    let r = server_report(&i, w.path(), &[&jar("all.jar", &all, false)]);
+    let total: u64 = SEEN.iter().map(|(_, reads)| reads).sum();
+    assert_eq!(count(&r, &read), total, "{}", r["failed"]);
+}
+
 /// `PoiTypes.register` (Magnum Torch, through Puzzles Lib) and Fabric API's `PoiHelper.register`
 /// (Chef's Delight) on a mod's own blocks. The map's puts hand back what the calls left there.
 #[test]

@@ -15288,6 +15288,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             poi_types::map_session as *mut std::ffi::c_void,
         ),
         native(
+            "poiMapReceiver",
+            "()J",
+            poi_types::map_receiver as *mut std::ffi::c_void,
+        ),
+        native(
             "recordPoiPut",
             "(JLjava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;)I",
             poi_types::record_put as *mut std::ffi::c_void,
