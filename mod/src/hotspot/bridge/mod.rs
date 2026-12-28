@@ -69,6 +69,7 @@ mod transfer;
 mod vanilla_statics;
 mod vec3_values;
 mod voxel_shapes;
+mod worker_answers;
 mod worker_files;
 pub use attachment_targets::player_cloned;
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
@@ -233,6 +234,10 @@ pub struct State {
     /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
     /// Released automatically when `State` drops at session end.
     session_pins: BTreeMap<i64, GlobalRef>,
+    /// Dispatch made the loader's object before any mod code ran (`worker_answers.rs`).
+    worker_loader_ready: bool,
+    /// The mods whose objects dispatch made then, by `WorkerAnswers`' row.
+    worker_mods: Vec<crate::runtime::FabricModRow>,
     /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
     /// `ItemAttributeModifiers.Display.Default` instance of the session.
     item_values: item_values::Session,
@@ -1719,6 +1724,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
         route.store(id.unwrap_or(NO_ROUTE), Ordering::Release);
     }
     KEY_CALL_MISSED.store(false, Ordering::Release);
+    worker_answers::install(&state);
     registration_effects::FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
     SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     let session_id = state.session_id;
@@ -2586,6 +2592,8 @@ impl State {
             schema_flag: Default::default(),
             server_class: None,
             session_pins: BTreeMap::new(),
+            worker_loader_ready: false,
+            worker_mods: vec![],
             item_values: item_values::Session::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
@@ -2988,6 +2996,20 @@ impl State {
     pub(crate) fn install_registry_sync(&mut self, selected: bool) {
         self.registry_initialization = selected.then_some(false);
         self.install_delayed_freeze(selected);
+    }
+
+    /// The code Fabric runs before the game's bootstrap is over. `Plan::open` judged the registry
+    /// sync and the root registry's contents from the selection of that time. A config added since
+    /// can still apply to classes the bootstrap loads, so nothing read from the old selection holds.
+    pub(crate) fn keep_registry_sync_after_pre_launch(&mut self) {
+        let settled = self
+            .model_context()
+            .launch_mixin_selection()
+            .is_some_and(|selection| !selection.all_uncertain);
+        if !settled {
+            self.install_registry_sync(false);
+            self.install_root_walk(None);
+        }
     }
 
     /// Only that built-in registries still accept intrusive holders during main. The other
@@ -6232,7 +6254,11 @@ impl State {
                 return Ok(obj);
             }
             if crate::hotspot::loader::exact::is_loader_singleton_kind(handle.kind())
-                && (self.loader_exact || handle.kind() != HostKind::FabricModContainer)
+                && (self.loader_exact
+                    || !matches!(
+                        handle.kind(),
+                        HostKind::FabricModContainer | HostKind::FabricLoaderInstance
+                    ))
             {
                 let exact = self
                     .loader_exact
@@ -12383,6 +12409,11 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
         why: "Loader 0.20.1 and fdcd7c055 shim extend Object, inherit identity equals/hashCode and only Predicate.and/negate/or defaults. Shim toString and both test descriptors route to the host.",
     },
     ExactShimEntry {
+        class: "net/fabricmc/loader/impl/FabricLoaderImpl",
+        pin: PinPolicy::Always("pinned: the static final FabricLoaderImpl.INSTANCE"),
+        why: "final, Fabric Loader 0.20.1's one loader (loader/exact.rs); super=FabricLoader (legacy, abstract) -> Object, all shims; inherits Object toString/equals/hashCode, 0 defaults on api.FabricLoader",
+    },
+    ExactShimEntry {
         class: "net/fabricmc/loader/impl/ModContainerImpl",
         pin: PinPolicy::Always(
             "pinned: reachable from FabricLoaderImpl.mods / modMap for JVM lifetime",
@@ -13350,6 +13381,9 @@ extern "system" fn call<'l>(
             Some(Fast::SendSuccess) | None => {}
         }
     }
+    if let Some(answer) = worker_answers::answer(&mut env, id, &recv, &args) {
+        return answer;
+    }
     let entered = Cell::new(false);
     let answer = native_object(
         &mut env,
@@ -14277,6 +14311,19 @@ extern "system" fn query_fabric_launch_arguments<'l>(
     )
 }
 
+/// `LoaderStorage.java` hands a mod the loader's `entryMap`.
+extern "system" fn expose_entrypoint_storage(mut env: JNIEnv, _c: JClass) {
+    native_call(
+        &mut env,
+        (),
+        |_| "net/fabricmc/loader/impl/entrypoint/EntrypointStorage#entryMap".into(),
+        |s, _| {
+            s.backend.host().expose_fabric_entrypoint_storage();
+            Ok(())
+        },
+    )
+}
+
 extern "system" fn carrier_get_class<'l>(
     mut env: JNIEnv<'l>,
     _c: JClass<'l>,
@@ -15147,6 +15194,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             server_option_session as *mut std::ffi::c_void,
         ),
         native(
+            "exposeEntrypointStorage",
+            "()V",
+            expose_entrypoint_storage as *mut std::ffi::c_void,
+        ),
+        native(
             "queryFabricLaunchArguments",
             "(Ljava/lang/Object;)Z",
             query_fabric_launch_arguments as *mut std::ffi::c_void,
@@ -15318,6 +15370,34 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
     methods.extend(lanes::natives());
     env.register_native_methods(class, &methods)
         .map_err(|e| format!("RegisterNatives: {e}"))?;
+    if let Ok(answers) = env.find_class("decaf/rt/WorkerAnswers") {
+        let answer_methods = [
+            native(
+                "readyLoader",
+                "()V",
+                worker_answers::ready_loader as *mut std::ffi::c_void,
+            ),
+            native(
+                "modLoaded",
+                "(Ljava/lang/Object;Ljava/lang/String;)I",
+                worker_answers::mod_loaded as *mut std::ffi::c_void,
+            ),
+            native(
+                "modContainer",
+                "(Ljava/lang/Object;Ljava/lang/String;)I",
+                worker_answers::mod_container as *mut std::ffi::c_void,
+            ),
+            native(
+                "pinnedVersion",
+                "()Z",
+                worker_answers::pinned_version as *mut std::ffi::c_void,
+            ),
+        ];
+        env.register_native_methods(&answers, &answer_methods)
+            .map_err(|e| format!("RegisterNatives WorkerAnswers: {e}"))?;
+    } else {
+        let _ = env.exception_clear();
+    }
     if let Ok(carriers) = env.find_class("decaf/rt/Carriers") {
         let carrier_methods = [
             native(
