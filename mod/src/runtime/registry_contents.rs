@@ -21,6 +21,37 @@
 //! `docs/in-game-survey.md` records.
 
 use crate::runtime::StdHost;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The ids one registry got from loops whose order Java does not fix (a walk of a `HashSet` keyed by
+/// identity hash, or of a salted `Set.of`), by loop. The ids of one loop have no known order among
+/// each other.
+pub type UnorderedIds = BTreeMap<i32, BTreeSet<String>>;
+
+impl StdHost {
+    /// The launcher found that `ids` were registered into `registry` in different steps of the loop
+    /// numbered `of`, whose order Java does not fix.
+    pub fn registered_in_no_order(
+        &mut self,
+        registry: &str,
+        of: i32,
+        ids: impl IntoIterator<Item = String>,
+    ) {
+        self.unordered_registrations
+            .entry(registry.to_owned())
+            .or_default()
+            .entry(of)
+            .or_default()
+            .extend(ids);
+    }
+
+    /// Whether every entry the jar registered into `registry` so far has a known place among the
+    /// others. While this is false, a walk of the registry, a numeric id or `byId` has no one answer
+    /// and is counted.
+    pub fn registry_order_known(&self, registry: &str) -> bool {
+        !self.unordered_registrations.contains_key(registry)
+    }
+}
 
 /// The values registered into registry `id`, in registration order.
 pub(crate) fn values(host: &StdHost, id: &str) -> Vec<crate::runtime::Value> {

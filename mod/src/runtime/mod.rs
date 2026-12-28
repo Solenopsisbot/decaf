@@ -4530,6 +4530,11 @@ pub trait Host {
         None
     }
 
+    /// The ids `registry` got from loops with no fixed order (`registry_contents.rs`).
+    fn unordered_ids(&self, _registry: &str) -> Option<registry_contents::UnorderedIds> {
+        None
+    }
+
     /// Whether an earlier leaky block-shape extraction may have left a live
     /// `HostKind::ShapeProbe` in persistent state, keeping the structural probe
     /// allow-list armed across later invocations until GC finds no probes left.
@@ -5245,6 +5250,9 @@ pub struct StdHost {
     /// (`FabricRegistryBuilder.buildAndRegister`), by id: the only ones whose
     /// every entry the host saw registered (`registry_contents.rs`).
     jar_registries: BTreeSet<String>,
+    /// The registrations made in a loop whose order Java does not fix, by registry and loop
+    /// (`registry_contents.rs`).
+    unordered_registrations: BTreeMap<String, registry_contents::UnorderedIds>,
     /// Verified root additions made by class initialization mixins.
     root_additions: Vec<String>,
     /// Root entries of a reviewed selection whose class initialization callback did not run here.
@@ -5820,6 +5828,7 @@ impl StdHost {
             deferred_bus_registered: BTreeSet::new(),
             deferred_bus_unknown: BTreeSet::new(),
             jar_registries: BTreeSet::new(),
+            unordered_registrations: BTreeMap::new(),
             root_additions: Vec::new(),
             unrun_root_entries: Vec::new(),
             simple_registries: Vec::new(),
@@ -12825,6 +12834,10 @@ impl Host for StdHost {
         self.level_resources.get(marker).cloned()
     }
 
+    fn unordered_ids(&self, registry: &str) -> Option<registry_contents::UnorderedIds> {
+        self.unordered_registrations.get(registry).cloned()
+    }
+
     fn service_providers(&self, service: &str) -> Vec<String> {
         self.merged_service_providers(service)
     }
@@ -19665,6 +19678,9 @@ impl Host for StdHost {
                 }
                 if !self.jar_registry_walk_exact(&id) && !self.simple_registry_complete(receiver) {
                     self.unknown_host_call(r)?;
+                } else if !self.registry_order_known(&id) {
+                    // Its entries are known and their order is not: there is no walk to hand out.
+                    return self.unknown_host_call(r);
                 }
                 let values = registry_contents::values(self, &id);
                 let marker = format!("iterator/{}", self.next_iterator);

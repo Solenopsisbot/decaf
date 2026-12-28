@@ -2829,8 +2829,13 @@ impl StdHost {
         if facade_server::owns(text) {
             // A registry's `keySet()`: a set of its own (#156 P14d2).
             let ids = match self.game_event.as_deref() {
-                Some(firing) => facade_server::key_set(&firing.facade.server, text, r),
-                None => facade_server::key_set(&ServerFacts::default(), text, r),
+                Some(firing) => facade_server::key_set(
+                    &firing.facade.server,
+                    |registry| crate::Host::unordered_ids(self, registry),
+                    text,
+                    r,
+                ),
+                None => facade_server::key_set(&ServerFacts::default(), |_| None, text, r),
             };
             if let Some(ids) = ids {
                 return Some(ids.map(|ids| {
