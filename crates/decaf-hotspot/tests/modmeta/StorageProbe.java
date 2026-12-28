@@ -84,6 +84,49 @@ public final class StorageProbe {
                 .add(entry(DefaultLanguageAdapter.INSTANCE, Added.class));
     }
 
+    /** Keys no metadata has: null, and an empty one. */
+    public static void nullKey() throws Exception {
+        var map = map();
+        var loader = FabricLoader.getInstance();
+        check(loader.getEntrypoints(null, ModInitializer.class).isEmpty()
+                && loader.getEntrypointContainers(null, ModInitializer.class).isEmpty(), "no null key");
+        loader.invokeEntrypoints(null, ModInitializer.class, made -> check(false, "invoked"));
+        for (String key : new String[] {null, ""}) {
+            Added.made = null;
+            map.put(key, new ArrayList<>(List.of(entry(DefaultLanguageAdapter.INSTANCE, Added.class))));
+            var containers = loader.getEntrypointContainers(key, ModInitializer.class);
+            check(containers.size() == 1 && Added.made == null, "containers of " + key);
+            var container = containers.get(0);
+            check(container.getProvider() == owner && container.getDefinition().equals("probe.StorageProbe$Added"),
+                    "container of " + key);
+            var seen = new ArrayList<Object>();
+            loader.invokeEntrypoints(key, ModInitializer.class, seen::add);
+            check(seen.size() == 1 && seen.get(0) == Added.made && Added.made != null, "invoked " + key);
+            check(container.getEntrypoint() == Added.made
+                    && loader.getEntrypoints(key, ModInitializer.class).equals(seen), "one instance of " + key);
+            var failure = new IllegalStateException("handler");
+            try {
+                loader.invokeEntrypoints(key, ModInitializer.class, made -> {
+                    throw failure;
+                });
+                throw new AssertionError("no failure of " + key);
+            } catch (RuntimeException gathered) {
+                check(gathered.getCause() == failure && gathered.getMessage().equals("Could not execute entrypoint "
+                        + "stage '" + key + "' due to errors, provided by 'b_other' at 'probe.StorageProbe$Added'!"),
+                        gathered.toString());
+            }
+        }
+    }
+
+    /** One entry under two keys, neither of them in the metadata. */
+    public static void sharedKeys() throws Exception {
+        Object entry = entry(DefaultLanguageAdapter.INSTANCE, Added.class);
+        for (String key : new String[] {"", null}) {
+            map().put(key, new ArrayList<>(List.of(entry)));
+            FabricLoader.getInstance().getEntrypointContainers(key, ModInitializer.class);
+        }
+    }
+
     public static void removed() throws Exception {
         map().get("main").clear();
     }

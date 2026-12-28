@@ -5162,6 +5162,9 @@ pub struct StdHost {
     /// sets it too (round 19, review18 L1), though one reaches a number only through a branch
     /// (an implicit flow, which the proof does not follow).
     counted_numeric_answered: bool,
+    /// Whether a counted call has handed the mod a real value whose content is not the reference
+    /// launch's ([`Self::note_counted_value`]). Its name alone does not say so.
+    counted_value_answered: bool,
     /// Whether a counted member has handed out a `BlockBehaviour$Properties` that is not a
     /// builder's own chain (`BlockBehaviour.properties()`, a Mixin's accessor, a field read), or
     /// a builder's own field was accessed directly. It may be a block's live builder, which a jar
@@ -5793,6 +5796,7 @@ impl StdHost {
             block_property_builders: BTreeMap::new(),
             food_inputs: Default::default(),
             counted_numeric_answered: false,
+            counted_value_answered: false,
             block_properties_exposed: false,
             clean_primitive_args: None,
             tool_inputs: None,

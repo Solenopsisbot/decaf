@@ -80,9 +80,19 @@ impl StdHost {
     /// Whether a counted call gave the mod a number: the neutral `0`, which nothing marks as made
     /// up, so a number the mod computes later may rest on it. A `boolean` is not one (a branch on
     /// it chooses between the mod's own numbers), nor is how much a `java.io` or `java.nio` call
-    /// moved, nor a field of `Vec3`, whose counted read never returns.
+    /// moved, nor a field of `Vec3`, whose counted read never returns. A value the mod can take a
+    /// number from is one ([`Self::note_counted_value`]).
     pub fn counted_call_gave_a_number(&self) -> bool {
-        self.unknown_host_calls.keys().any(|key| gave_a_number(key))
+        self.counted_value_answered || self.unknown_host_calls.keys().any(|key| gave_a_number(key))
+    }
+
+    /// The call counted next answers a value the mod can use, not a placeholder, and the reference
+    /// launch's differs: a temporary file's random name. Every number the mod computes later may
+    /// rest on it (a length, a hash, a comparison, a parsed digit), so this is what a counted number
+    /// is to every model that records one.
+    pub fn note_counted_value(&mut self) {
+        self.counted_value_answered = true;
+        self.counted_numeric_answered = true;
     }
 }
 

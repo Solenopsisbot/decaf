@@ -13,8 +13,9 @@ import java.util.Set;
  *
  * <p>JDK 25 names the file {@code prefix}, an unsigned random {@code long}, {@code suffix}, and makes
  * it with {@code O_EXCL}. The name is random on the real launch too, so the call stays counted and
- * answers a name drawn the same way. No file is made on the host. The game folder and the declared
- * files are elsewhere, so the count leaves the file model alone.
+ * answers a name drawn the same way. The mod can read that name, so a number computed after it is
+ * treated as one computed after a counted number ({@link Boundary#countValue}). No file is made on the
+ * host. The game folder and the declared files are elsewhere, so the count leaves the file model alone.
  *
  * <p>That the files exist, are empty, and are two different entries of one directory does not depend
  * on their names. While nothing else was counted or refused since, renaming one onto the other is
@@ -48,12 +49,14 @@ final class TempFiles {
     static synchronized Object answer(String name, String desc, Object[] args) {
         if (name.equals("deleteOnExit")) return null;
         look();
-        Boundary.countInert("java/io/File", name, desc);
+        long before = Boundary.countValue("java/io/File", name, desc);
+        // Another thread's call since `look` may have removed the earlier files.
+        if (before < 0 || before != skips) FRESH.clear();
+        // The count above is the creation itself.
+        skips = before + 1;
         String random = Long.toUnsignedString(java.util.concurrent.ThreadLocalRandom.current().nextLong());
         File made = new File("/tmp", args[0] + random + (args[1] == null ? ".tmp" : args[1]));
         if (FRESH.size() < LIMIT) FRESH.add(made.getPath());
-        // The count above is the creation itself.
-        skips = Boundary.sessionSkips();
         return made;
     }
 

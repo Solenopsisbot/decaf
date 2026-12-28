@@ -718,13 +718,17 @@ rename. `TempFiles` answers this in the launch's temporary directory.
   the dispatch thread, a prefix of 3 to 32 and a suffix of up to 32 letters, digits, `-`, `_` and `.`
   (or a `null` suffix, `.tmp`), and `java.io.tmpdir` at a writable, real `/tmp` that no mod may have
   changed. `/tmp` is outside the game folder, so the new file changes nothing the file model holds.
+  The mod can read the name, and nothing marks what it computes from it: a length, a hash, a
+  comparison, a digit of the path or URI. So handing it out does to the session what a counted number
+  does (`StdHost::note_counted_value`): no model takes a later number as known without a proof.
 - **`deleteOnExit()`** on such a file does nothing before the JVM exits, and is not counted.
 - **`Files.move` with `ATOMIC_MOVE`**, alone or with `REPLACE_EXISTING`, from one such file onto
   another is one `rename` in one directory, which succeeds whatever the names are. It returns the
   target and is not counted. The source is gone afterwards.
 
 The files are forgotten as soon as the session counts or refuses any call on any thread, because
-that call may have removed them. Anything else that names such a path is counted, as every path
+that call may have removed them. A creation compares the session's total from right before its own
+count, read in the same step. Anything else that names such a path is counted, as every path
 outside the game folder is. So is `createTempFile` with a directory, and `Files.createTempFile`.
 
 ### Config plugins and the file model
@@ -1162,8 +1166,15 @@ call before the interpreter sees it.
   - A constructor taking a `FileDescriptor` is refused, except `new FileOutputStream(FileDescriptor.out)`
     and `.err` (by identity). That stream writes to the host console, as `System.out` does for mod
     code. Its array checks throw the JDK's exceptions without a message, and `flush` does nothing.
-    `close`, `getChannel`, `getFD` and a null array passed to `write(byte[])` stay counted. Any other
+    `getChannel`, `getFD` and a null array passed to `write(byte[])` stay counted. Any other
     descriptor, `FileDescriptor.in` and null included, is refused.
+  - Closing such a stream, a stream around it, or `System.out` or `System.err` itself closes the
+    JDK's one descriptor object. From then on, as on JDK 25, a write through any file stream over it
+    throws `IOException: Stream Closed` after the array checks, and one through a print stream is lost
+    and sets its trouble flag. Closing it again does nothing. The host's console stays open for the
+    game's own log, which real Java would lose too, so the first close of a descriptor is counted.
+    `a_closed_console_descriptor_answers_as_the_jdk_does` (`tests/fabric_modmeta.rs`) compares every
+    answer with the same class run by the JDK.
   - `getFD` is final on the JDK class, so the stand-in cannot answer it: counted, and so are
     `wait`/`notify` on the stream.
   - `getChannel` and `transferTo` are counted by the interpreter. `getChannel`'s `FileChannel`
