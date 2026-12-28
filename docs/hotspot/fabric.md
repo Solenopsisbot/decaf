@@ -351,7 +351,9 @@ launch pins, records, keys and rechecks what a declared server does, and also:
   Decaf creates does not.
 
 Only the [three Netty members](sandbox.md#runtime-memory-and-background-threads-c2me-fabric) gain
-exact answers. `Runtime.maxMemory()` stays counted, and the set of game members the selected Mixins
+exact answers, on the whole dispatch thread. A config plugin already gets them on an undeclared
+command-line client, under the conditions listed there. That launch does not record or key the four
+options above, so its report does not say which ones its queue's class rests on. `Runtime.maxMemory()` stays counted, and the set of game members the selected Mixins
 hook stays unknown, so every hooked-answer rule still applies. A failed check stops the launch. It
 never continues undeclared.
 
@@ -521,7 +523,7 @@ set. Decaf checks the class fingerprint and weave, but does not inspect
 that private flag.
 
 The full sequence is [declared](#the-declared-launch-default) like `--kind fabric`, so run it with
-`TMPDIR` unset. An undeclared launch counts Netty's platform checks. C2ME's config plugin makes them
+`TMPDIR` unset. An undeclared server launch counts Netty's platform checks. C2ME's config plugin makes them
 while Mixin selects, which leaves the file root unknown and the plugins' answers counted. The
 selection is then uncertain, and every model that needs to know which Mixins apply counts, among them
 `EntityType$Builder#build`.
@@ -1421,7 +1423,7 @@ An explicitly `accessible` constructor can open on a direct subclass of `Object`
 
 A member class whose instances are only identities can open together with its private no-argument constructor, as Puzzles Lib does with `SessionSearchTrees$Key`. The class and the constructor each need an exact `accessible` row. The shim must be a package-private static member of an eligible top-level class, extend `Object`, and declare nothing but that routed constructor and the marker constructor. The class, its constructor and both inner-class entries become public. The constructor keeps its route, so a construction that no model answers still counts, and each object keeps its own identity. A static method that takes such a class does not open with it: `SessionSearchTrees.register` and `getTooltipLines` stay with `TweakSites`.
 
-A package-private, non-final static member class that extends a game class also opens by its exact `accessible class` row, as Better Nether does with `DripParticle$DripHangParticle` for particles of its own. ShimGen must have made it, its enclosing class and every superclass of both. The class and both inner-class entries become public, which is all the row changes on Fabric, so the JVM defines the mod's subclass. A constructor with its own exact row becomes public and keeps its route, so a construction still counts. Every other member stays with `TweakSites`.
+A package-private, non-final static member class that extends a game class also opens by its exact `accessible class` row, as Better Nether does with `DripParticle$DripHangParticle` for particles of its own. ShimGen must have made it, its enclosing class and every superclass of both. The class and both inner-class entries become public, which is all the row changes on Fabric, so the JVM defines the mod's subclass. A constructor with its own exact row becomes public and keeps its route, so a construction still counts. On Fabric that row alone would open the class too (`AccessWidenerImpl` calls `makeClassAccessible` for every accessible member row). Decaf opens these classes only by their own row, so a mod with the constructor's row alone is refused, which is a gap and not Fabric's answer. Every other member stays with `TweakSites`.
 
 One private static method without such a callback can also become public: `PoiTypes.getBlockStates(Block)`, by an exact `accessible` row, as VillagersPlus has. The bridge models it ([bridge.md](bridge.md)), but a site that `TweakSites` counts never enters the bridge's route. Every call the model declines is still counted there. Its overloads and other methods, and the field `TYPE_BY_STATE`, stay with `TweakSites`. That field's counted read hands out a placeholder that keeps some puts ([bridge.md](bridge.md)).
 

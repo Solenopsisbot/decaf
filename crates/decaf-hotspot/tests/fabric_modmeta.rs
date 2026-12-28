@@ -1593,7 +1593,10 @@ fn a_closed_console_descriptor_answers_as_the_jdk_does() {
         let plain = work.0.join("plain");
         javac(&["-cp", loader], std::slice::from_ref(&probe), &plain);
         let log = work.0.join("log");
-        let ran = Command::new("java")
+        // The driver's own JDK (`vm.rs`), which need not be the one on PATH.
+        let home = std::env::var_os("DECAF_JAVA_HOME").or_else(|| std::env::var_os("JAVA_HOME"));
+        let java = home.map_or("java".into(), |home| Path::new(&home).join("bin/java"));
+        let ran = Command::new(java)
             .arg("-cp")
             .arg(format!("{}:{loader}", plain.display()))
             .args(["probe.ConsoleProbe", out, err])

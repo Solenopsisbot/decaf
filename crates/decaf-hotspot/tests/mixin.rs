@@ -2165,7 +2165,9 @@ public class Main {{
                 .getClass().getName()); } }"#,
     )
     .unwrap();
-    let java = Command::new("java")
+    // The driver's own JDK (`vm.rs`), which need not be the one on PATH.
+    let home = std::env::var_os("DECAF_JAVA_HOME").or_else(|| std::env::var_os("JAVA_HOME"));
+    let java = Command::new(home.map_or("java".into(), |home| Path::new(&home).join("bin/java")))
         .arg("-Djava.io.tmpdir=/tmp")
         .env("TMPDIR", &work.0)
         .env_remove("JDK_JAVA_OPTIONS")
@@ -2288,6 +2290,30 @@ public class Main {{
         let boot = &late["fabric_boot"];
         assert_eq!(boot["after_open"]["root_unknown"], false, "{late}");
         assert_eq!(boot["after_entrypoints"]["root_unknown"], true, "{late}");
+    }
+    // An embedder never calls `standaloneClient`. Without that call the options are another
+    // process's: the queue keeps its mark, and `isWindows` is counted without one.
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt/sandbox/NettyTemp.java");
+    let source = fs::read_to_string(source).unwrap();
+    let call = "        standaloneClient = true;\n";
+    assert_eq!(source.matches(call).count(), 1);
+    let source = write(
+        &rt.work.join("embedded/NettyTemp.java"),
+        &source.replace(call, ""),
+    );
+    javac(
+        &["-cp", rt.classes.to_str().unwrap()],
+        &[source],
+        &rt.classes,
+    );
+    for (on_load, member, marked) in [(made, queue, true), (direct, "isWindows()Z", false)] {
+        let report = launch(on_load, "", "", true, true);
+        assert!(
+            report["unknown_host_calls"].to_string().contains(member),
+            "{report}"
+        );
+        let after = &report["fabric_boot"]["after_open"];
+        assert_eq!(after["root_unknown"], marked, "{report}");
     }
 }
 
