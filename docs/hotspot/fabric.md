@@ -222,9 +222,11 @@ env -u TMPDIR unshare -rn "$BIN" run --kind fabric \
   --facts "$FACTS" --cp "$CP" --report-file configured.json "${JARS[@]}"
 ```
 
-A launch is eligible on Linux, for `run --kind fabric` with the standalone server arguments, with a
-real JVM (no `DECAF_RESOLVE_ONLY`) and `TMPDIR` unset (an empty value counts as set). Stage
-probes, `ticks`, `--facts-json` and embedded launches are never declared, and a client only
+A launch is eligible on Linux, for `run --kind fabric` or the full server sequence
+`run --kind preLaunch,main,server` with the standalone server arguments, with a
+real JVM (no `DECAF_RESOLVE_ONLY`) and `TMPDIR` unset (an empty value counts as set). Both kinds are
+the same server launch, and the second runs its `preLaunch` stage too, so they have one reference. Any
+other list of stages is a probe. Stage probes, `ticks`, `--facts-json` and embedded launches are never declared, and a client only
 [when asked](#declaring-a-client-experiment). An eligible launch:
 
 - starts HotSpot with `-Djava.io.tmpdir=/tmp` first among its options, and with
@@ -517,6 +519,15 @@ the parent loader and requires an active weaver. Both rely on
 The subsequent call returns immediately because `initialized` is already
 set. Decaf checks the class fingerprint and weave, but does not inspect
 that private flag.
+
+The full sequence is [declared](#the-declared-launch-default) like `--kind fabric`, so run it with
+`TMPDIR` unset. An undeclared launch counts Netty's platform checks. C2ME's config plugin makes them
+while Mixin selects, which leaves the file root unknown and the plugins' answers counted. The
+selection is then uncertain, and every model that needs to know which Mixins apply counts, among them
+`EntityType$Builder#build`.
+
+`--kind fabric` leaves the `preLaunch` stage out. An early entrypoint can change what later ones do,
+so a `--kind fabric` result can differ from the whole launch even where every entrypoint returns.
 
 Each early call has the same refusal checks as a game hook. Knot gathers
 all early failures, then aborts before the game hooks if any failed. Decaf
