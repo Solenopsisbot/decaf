@@ -9,7 +9,7 @@ or its nested jars. It uses the same `StdHost` count table and virtual filesyste
 
 | Surface | Interpreter | HotSpot |
 |---|---|---|
-| URLs, connections and DNS | `host_url.rs` models `URI.toURL` and basic URL observations. Opening a URL is counted. DNS and socket operations fall back to unknown calls. | `URI.toURL` uses the host's URL model and a handler with no network access. Connection operations and DNS count, including calls naming an inherited `URLConnection` member through a mod subclass. The no-arg `Socket` constructor can create an unbound object. Constructors that can connect or bind are refused. |
+| URLs, connections and DNS | `host_url.rs` models `URI.toURL` and basic URL observations. Opening a URL is counted. DNS and socket operations fall back to unknown calls. | `URI.toURL` uses the host's URL model and a handler with no network access. Connection operations and DNS count, including calls naming an inherited `URLConnection` member through a mod subclass. The no-arg `Socket` constructor can create an unbound object. `new ServerSocket(0)` binds a real port (see "Ephemeral ports"). Other constructors that can connect or bind are refused. A `jar:` connection over a selected mod archive answers its manifest (fabric.md). |
 | HTTP | `http_client.rs` models request and client builders and client options. Requests and transfers such as `send` and `sendAsync` are separate. Transfer calls and unmodelled body factories count. | Request builders run on the JDK. The client builder makes an inert client with the modeled defaults and options. Transfers count without starting a selector thread. |
 | Files | `invoke_io`, `host_path.rs`, `file_attributes.rs`, `files_copy.rs`, `files_move.rs` and `open_options.rs` model a persistent virtual filesystem. Relative paths use `/horizon/game`, and the config directory is `/horizon/game/config`. An outside path never names a real host file. Some outside observations count, such as reading an unseeded absolute path outside `/horizon`. | The interpreter answers whole-file text, line and byte reads, whole-file writes, common UTF-8 buffered readers and writers, directory listing, basic stats, creation and deletion, absolute and real paths, and common `File` methods. Byte and option arrays for writers are built in the interpreter so its open-option validation and VFS bounds apply. The bridge materializes loader config paths as Java `Path` values. `FileOutputStream`, `FileInputStream`, `FileWriter`, `FileReader`, `Files.newOutputStream` and `Files.newInputStream` are answered by the session's own stream model (see "File streams"). Unsupported file operations count or are refused before a provider is called. |
 | Resources and console | `StdHost` exposes explicitly seeded resources and byte streams. The host captures console writes in memory. | Resource lookups source their names and bytes from `StdHost`. Resource URLs use an inert handler. Direct reads of `System.out` and `System.err` reach the host console sink. |
@@ -18,7 +18,7 @@ or its nested jars. It uses the same `StdHost` count table and virtual filesyste
 | Environment and properties | `System.getenv` exposes the seeded environment, with an immutable map for the no-arg call. Properties come from the host or the live modeled `Properties` object. | Both environment accessors and property lookups use a per-launch overlay seeded from `StdHost` (see "System properties"). Mod-owned writes via `System.setProperty`, `System.clearProperty`, `System.setProperties(null)` (when untainted), and the live `System.getProperties()` object are visible to `System.getProperty`, `Boolean.getBoolean`, `Integer.getInteger`, and `Long.getLong` within the same launch without touching Decaf's own `java.lang.System.props`. Writes to reserved JDK/library/game/Decaf keys and non-null `System.setProperties(custom)` stay counted and taint affected reads. |
 | Threads, executors, timers and futures | `parked_threads.rs` counts `Thread.start` without running the thread. `executors.rs` runs modeled tasks and one-shot scheduled work inline. A latch that would block, periodic jobs and `CompletableFuture` async operations count. An unmodelled `Timer` allocation can survive as an object with no worker. | Tagged platform threads, supervised pools and supported future callbacks run on the JDK under [thread supervision](threads.md). Untimed blocking observations import completed work. Timed waits count and polling before observation counts. Named daemon timers use the supervised JDK worker. Each periodic submission counts. |
 | Sleep and time | `Thread.sleep` counts. `System.currentTimeMillis` returns the seeded value, which defaults to 0. `nanoTime` is elapsed real monotonic time from the host's own origin. `Instant.now` counts. | The JDK performs sleep and monitor waits. The two `System` clocks and `Instant.now()` use the running JVM. See “JVM clocks”. |
-| Randomness | `random_source.rs` models explicitly seeded `Random` draws and models the default seed with a seed uniquifier and monotonic time. Unsupported draws and secure-random factories count. | Explicitly seeded LCG draws use the JDK implementation. No-arg `Random` is initialized without ambient entropy and its unmodeled draws count. Unsupported draws and secure-random factories count. Secure-random constructors are refused. |
+| Randomness | `random_source.rs` models explicitly seeded `Random` draws and models the default seed with a seed uniquifier and monotonic time. Unsupported draws and secure-random factories count. | Explicitly seeded LCG draws use the JDK implementation. No-arg `Random` is initialized without ambient entropy and its unmodeled draws count. Unsupported draws and secure-random factories count. `new SecureRandom()` and its draws use the JDK (see "Secure randomness"). Other secure-random constructors are refused. |
 | Reflection and method handles | `host_reflect.rs`, `reflect_override.rs`, `jdk_reflect_proxy.rs` and `method_handles.rs` model local member resolution and access. Reflective `Runtime.exec` counts at `Method.invoke`. A direct handle lookup for it throws `NoSuchMethodException`. Shim internals and `Unsafe` are outside the interpreter's class universe. | Reflective execution, construction, field access and lookup are guarded. Reflection on `Runtime.exec` has the interpreter outcome above. A handle lookup (`findVirtual`, `findStatic`, `findConstructor`, the field getters and setters, `findSpecial`, `bind`, `unreflect*`) for a JDK member that does not pass is refused, naming the member. Since realpack-r10 that includes `findVirtual` and `findStatic`, which used to throw the interpreter's `NoSuchMethodException`. Real Java returns the handle for a member that exists, so a mod that caught the exception ran on a wrong answer. A lookup of a member absent from a passing class still runs the JDK's own lookup and throws its `NoSuchMethodException`. In a class that does not pass, an absent member is refused, not answered. Reflection on a guarded JDK method counts at `Method.invoke`. The guards refuse access to shim and runtime internals and privileged reflection across the mod loader boundary. Local access checks remain on HotSpot. |
 | Class definition and instrumentation | The interpreter runs classes from its class table. `Lookup.defineClass` counts and answers null. It does not expose a live JVM instrumentation service. | Lookup class definition counts. Loader class definition, instrumentation entry points, unsupported bootstraps, and raw dynamic constants and method-handle constants are refused. |
 | Native libraries | `native_library.rs` ends the invocation with a named `NativeLibrary` error for `System.load`, `System.loadLibrary` and their `Runtime` counterparts. | The load is refused and logged before JNI loading. Mod classes declaring native methods are refused before definition. |
@@ -53,6 +53,28 @@ the original Java implementation for these reads, with no bridge count or inject
 These answers can vary between launches. The interpreter keeps its seeded milliseconds
 and independent elapsed-time origin. Changing the default zone, sleeping and scheduling
 work retain their own policies.
+
+## Ephemeral ports
+
+`new ServerSocket(0)` runs on the JDK. It asks the kernel for a free port, in this process, as the
+game's JVM would, and the port really is bound until the socket is closed. The number differs on every
+launch of the game too. `getLocalPort()`, `isBound()`, `isClosed()` and `close()` run on that socket.
+
+- Any other port refuses. Whether it is free depends on what the game and its host have bound.
+- A mod subclass refuses, as does `new ServerSocket(0)` inside one.
+- `accept`, options, channels, addresses and every other member count. Nothing accepts or connects for a
+  mod. A peer that finds the port waits in the kernel's backlog.
+- A library's own use stays gated, since its constructor call isn't rewritten (`LibraryGen`).
+
+## Secure randomness
+
+`new SecureRandom()`, `nextBytes`, `nextInt`, `nextLong`, `nextBoolean`, `nextFloat` and `nextDouble` run
+on the JDK, also through a `Random` reference. The generator reads the kernel source the game's JVM would
+read, and no draw can be predicted there, so there is no other value to compare with. A report that prints
+such a value differs between launches, as it does on real Fabric.
+
+`setSeed` counts: the JDK may write the seed back to the device. A supplied seed, a named algorithm, a
+provider, `getInstanceStrong`, `getAlgorithm` and mod subclasses stay counted or refused.
 
 ## Package policy
 
@@ -139,14 +161,14 @@ of inline execution. The guard does not simulate a separate worker.
 | `java.lang.Thread`, `ThreadGroup`, `Object` monitors and `java.lang.ref.Cleaner` | Starting workers, waiting or interrupting, and scheduling cleanup. A thread object can be constructed without starting it. |
 | `java.util.concurrent` and `java.util.stream` async entry points | Executors, fork/join, futures, parallel maps, arrays and streams can submit work or create workers. Registered executors run supervised tasks. Parallel streams evaluate serially. Unsupported submissions count. |
 | `java.util.Timer` and `TimerTask` | Only an exact `Timer(String, true)` may start a worker. Supervision binds the private JDK 25 thread before any submission. Same-origin periodic schedules with a long delay and period use the original task. Other constructors and schedules are refused. |
-| Ambient random, time and charset entry points | Unseeded generators, secure entropy, UUIDs and clock factories outside “JVM clocks” can read machine state. Locale and timezone defaults pass as described in “Locale and timezone”. |
+| Ambient random, time and charset entry points | Unseeded generators, secure entropy outside "Secure randomness", UUIDs and clock factories outside “JVM clocks” can read machine state. Locale and timezone defaults pass as described in “Locale and timezone”. |
 | `ClassLoader`, class definition, `java.lang.instrument`, `java.lang.foreign`, `Unsafe` and JVM internals | Bytecode and native loading, privileged runtime access, and access to non-Java memory. |
 | `java.lang.reflect` and `java.lang.invoke` privileged operations | Reflective execution, accessible members and handle lookups can reach gated APIs or shims. Pure metadata stays on the JDK. |
 | `java.util.ServiceLoader` and `ResourceBundle` resolution | Discovery can load host providers or bundle classes. A mod-owned service discovers its local providers through the supplied mod jars. |
 | File-backed `java.io`, `Scanner`, `Formatter`, ZIP and JAR APIs | File constructors, serialization, archive access and implicit ZIP entry timestamps can reach the host. |
 | `java.nio.file` | Files, directory providers and real paths can reach the host filesystem. |
 | `java.nio.channels` | Channels can open files or sockets, map memory, and perform asynchronous I/O. |
-| `java.net` and `javax.net` | Socket, URL and DNS transports can access the network. |
+| `java.net` and `javax.net` | Socket, URL and DNS transports can access the network. Only an ephemeral port may be bound. |
 | `java.net.http` | Requests can open connections and start selector threads. |
 | `java.util.logging` | The manager can load configuration and its handlers can open files or sockets. See "Logging". |
 | `java.util.prefs` | Reads and writes persistent user or system preferences. |

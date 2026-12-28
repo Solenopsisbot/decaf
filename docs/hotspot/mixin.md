@@ -1404,7 +1404,9 @@ does not exempt vanilla constructor counts or answer vanilla default reads.
 #### The version Mixin that changes no answer
 
 Decaf folds two adjacent reads on 26.3: `DetectedVersion.BUILT_IN.name()` and, on the seeded current
-version, `SharedConstants.getCurrentVersion().dataVersion().version()`. Any Mixin on
+version, `SharedConstants.getCurrentVersion().dataVersion().version()`. Both sides get them: the
+26.3 client and server jars hold the same version classes and `version.json`. The second is not answered
+during `preLaunch`, where the game has not detected its version yet. Any Mixin on
 `SharedConstants` that runs code Decaf cannot bound turns both back into counted calls, because its
 `<clinit>` could call `setVersion`.
 

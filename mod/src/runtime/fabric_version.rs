@@ -44,6 +44,10 @@ pub(crate) const PREDICATE: &str = "net/fabricmc/loader/api/metadata/version/Ver
 pub(crate) const ANY_PREDICATE: &str =
     "net/fabricmc/loader/impl/util/version/VersionPredicateParser$AnyVersionPredicate";
 const JDK_PREDICATE: &str = "java/util/function/Predicate";
+pub(crate) const SINGLE_PREDICATE: &str =
+    "net/fabricmc/loader/impl/util/version/VersionPredicateParser$SingleVersionPredicate";
+const PREDICATE_TERM: &str =
+    "net/fabricmc/loader/api/metadata/version/VersionPredicate$PredicateTerm";
 
 /// Loader 0.20.1 VersionPredicateParser.parse(String), offsets 0..78 and 550..562.
 /// Only the zero-term case has a single, stateless, canonical runtime object.
@@ -89,6 +93,80 @@ fn predicate_call(r: &MethodRef, args: &[Value]) -> Call {
         _ => Call::Counted,
     }
 }
+
+/// Loader 0.20.1 `VersionPredicateParser.parse(String)` of exactly one term, an operator (or
+/// none: equality) and a version of the [`parse_semantic`] subset: each call makes a new
+/// `SingleVersionPredicate` (offsets 526-583). Several terms, a wildcard, a `StringVersion`
+/// and every text the parser throws on return `None`.
+pub(crate) fn parse_single(args: &[Value], next: &mut usize) -> Option<Value> {
+    let [Value::Ref(Some(text))] = args else {
+        return None;
+    };
+    let mut terms = text
+        .split(' ')
+        .map(|part| part.trim_matches(|c: char| c <= ' '))
+        .filter(|part| !matches!(*part, "" | "*"));
+    let (Some(term), None) = (terms.next(), terms.next()) else {
+        return None;
+    };
+    let version = [">=", "<=", ">", "<", "=", "~", "^"]
+        .iter()
+        .find_map(|operator| term.strip_prefix(operator))
+        .unwrap_or(term);
+    parse_semantic(version)?;
+    let number = *next;
+    *next = number.checked_add(1)?;
+    Some(Value::Host(HostRef::of_values(
+        HostKind::FabricSingleVersionPredicate,
+        &[Value::Long(number as i64), Value::Ref(Some(term.into()))],
+    )))
+}
+
+/// `SingleVersionPredicate.test` on a version Decaf holds. A null version throws there, and a
+/// `StringVersion` compares otherwise: both counted, as is every other member.
+fn single_predicate_call(r: &MethodRef, handle: &HostRef, args: &[Value]) -> Call {
+    let test = matches!(
+        (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),
+        (
+            PREDICATE | JDK_PREDICATE | SINGLE_PREDICATE,
+            "test",
+            "(Ljava/lang/Object;)Z"
+        ) | (
+            SINGLE_PREDICATE,
+            "test",
+            "(Lnet/fabricmc/loader/api/Version;)Z"
+        )
+    );
+    if test
+        && let [Value::Long(_), Value::Ref(Some(term))] = handle.held()
+        && let [Value::Host(version)] = args
+        && version.kind() == HostKind::FabricVersion
+        && let [_, Value::Ref(Some(text))] = version.held()
+        && parse_semantic(text).is_some()
+        && let Some(matches) = crate::runtime::nested_jars::fabric_predicate_matches(term, Some(text))
+    {
+        return Call::Answer(Ok(Value::Int(matches.into())));
+    }
+    if r.name == "getClass" {
+        return Call::Other;
+    }
+    Call::Counted
+}
+
+/// `equals`, `hashCode` and `toString` read the operator and the version: counted.
+pub(crate) const SINGLE_PREDICATE_METHODS: crate::runtime::host_ref::Methods = crate::runtime::host_ref::Methods {
+    to_string: |_, _| Ok(None),
+    hash_code: |_, _| Ok(None),
+    equals: |_, _, _| Ok(None),
+    instance_of: |_, wanted, _| {
+        Some(matches!(
+            wanted,
+            SINGLE_PREDICATE | PREDICATE | PREDICATE_TERM | JDK_PREDICATE | "java/lang/Object"
+        ))
+    },
+    crosses_jars: |_, _| true,
+    ..crate::runtime::host_fabric_runtime::OBJECT_METHODS
+};
 
 struct Parsed<'a> {
     components: Vec<i32>,
@@ -435,6 +513,9 @@ pub(crate) fn instance_call(r: &MethodRef, receiver: &Value, args: &[Value]) -> 
             Call::Counted
         };
     }
+    if handle.kind() == HostKind::FabricSingleVersionPredicate {
+        return single_predicate_call(r, handle, args);
+    }
     if handle.kind() == HostKind::FabricStringVersion {
         return string_version_call(r, handle, args);
     }
@@ -681,6 +762,86 @@ mod tests {
             ),
             Call::Counted
         ));
+    }
+
+    /// Every term and version of the fixture, against the real loader's answers. Several terms,
+    /// wildcards, non-semantic versions and texts the parser refuses are no predicate here.
+    #[test]
+    fn single_term_predicates_match_fabric_loader_oracle() {
+        let fixture = crate::runtime::vendored_fabric_version_predicate_java25_txt::VENDORED_DATA;
+        let mut lines = fixture.lines().filter(|line| !line.starts_with('#'));
+        let versions: Vec<&str> = lines.next().unwrap().split(' ').skip(1).collect();
+        let method = |owner: &str, argument: &str| MethodRef {
+            owner: owner.into(),
+            name: "test".into(),
+            descriptor: format!("(L{argument};)Z"),
+        };
+        let mut next = 3;
+        let mut terms = 0;
+        for line in lines {
+            let (term, expected) = line.split_once(' ').unwrap();
+            assert_eq!(expected.len(), versions.len());
+            let text = Value::Ref(Some(format!(" {term} *")));
+            let predicate = parse_single(std::slice::from_ref(&text), &mut next).unwrap();
+            assert_ne!(predicate, parse_single(&[text], &mut next).unwrap());
+            for (version, expected) in versions.iter().zip(expected.bytes()) {
+                for (owner, argument) in [
+                    (JDK_PREDICATE, "java/lang/Object"),
+                    (SINGLE_PREDICATE, VERSION),
+                ] {
+                    let answer = instance_call(
+                        &method(owner, argument),
+                        &predicate,
+                        &[version_value(version).unwrap()],
+                    );
+                    assert!(
+                        matches!(answer, Call::Answer(Ok(Value::Int(n))) if n == i32::from(expected - b'0')),
+                        "{term} {version}"
+                    );
+                }
+            }
+            terms += 1;
+        }
+        assert_eq!((terms, next), (64, 3 + 128));
+        for text in [
+            "",
+            "*",
+            ">=",
+            ">= 1",
+            ">=1 <2",
+            "1.x",
+            ">=1.x",
+            ">abc",
+            "abc",
+            ">=01",
+            ">=1.0-",
+            "\u{a0}>=1",
+            ">=1\t<2",
+        ] {
+            assert_eq!(
+                parse_single(&[Value::Ref(Some(text.into()))], &mut next),
+                None,
+                "{text:?}"
+            );
+        }
+        assert_eq!(parse_single(&[Value::Ref(None)], &mut next), None);
+        let one = parse_single(&[Value::Ref(Some(">=1".into()))], &mut next).unwrap();
+        let test = method(JDK_PREDICATE, "java/lang/Object");
+        for argument in [
+            Value::Ref(None),
+            Value::Ref(Some("2".into())),
+            mod_string_version("m", "4.2.2a").unwrap(),
+        ] {
+            assert!(matches!(
+                instance_call(&test, &one, &[argument]),
+                Call::Counted
+            ));
+        }
+        for name in ["toString", "hashCode", "equals", "getInterval", "getTerms"] {
+            let mut other = test.clone();
+            other.name = name.into();
+            assert!(matches!(instance_call(&other, &one, &[]), Call::Counted));
+        }
     }
 
     // Verified against Fabric Loader 0.20.1 (`fabric-loader-0.20.1.jar`, SHA-256

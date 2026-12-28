@@ -55,6 +55,17 @@ public final class SourceRoutes {
             String title = new java.util.jar.Manifest(stream).getMainAttributes().getValue("Implementation-Title");
             check(owner.getSimpleName().equals(title));
         }
+        // The JDK's own connection, over the class entry and over the jar root.
+        for (URL url : new URL[] {java.net.URI.create(text).toURL(), relative, java.net.URI.create(prefix + "!/").toURL()}) {
+            var connection = (java.net.JarURLConnection) url.openConnection();
+            var first = connection.getManifest();
+            check(owner.getSimpleName().equals(first.getMainAttributes().getValue("Implementation-Title")));
+            check(first.getMainAttributes().getValue("Absent") == null);
+            // Each call answers a copy the caller may change.
+            first.getMainAttributes().putValue("Implementation-Title", "changed");
+            check(owner.getSimpleName().equals(connection.getManifest().getMainAttributes()
+                    .getValue("Implementation-Title")));
+        }
         return location.toString() + "|" + text;
     }
 

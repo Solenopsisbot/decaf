@@ -379,7 +379,8 @@ public final class Tweaks {
      * so its owner is not compared: the host finds the builder itself.
      *
      * <p>A read of {@code PoiTypes.TYPE_BY_STATE} is counted like any other, and its placeholder also
-     * takes the writes the bridge can keep ({@link PoiMapWrites}).
+     * takes the writes the bridge can keep ({@link PoiMapWrites}). A read that is proved to go into such
+     * a write and nowhere else has {@link #poiMapReceiver} in place of this site.
      */
     public static CallSite counted(MethodHandles.Lookup caller, String ignored, MethodType type,
             String owner, String name, String desc, int instance) {
@@ -398,6 +399,18 @@ public final class Tweaks {
         // is inaccessible. A null receiver throws before any count. Static arguments may be null.
         if (instance != 0) answer = MethodHandles.filterArguments(answer, 0, REQUIRE_RECEIVER);
         return new ConstantCallSite(answer);
+    }
+
+    /**
+     * A read of {@code PoiTypes.TYPE_BY_STATE} whose value is only the receiver of a {@code Map.put} with
+     * a dropped result: {@code ModClassLoader} emits this where it proved that. It is counted
+     * when that put is not answered ({@link PoiMapWrites#receiver}), or here, as any other read is,
+     * when the bridge cannot keep a put now.
+     */
+    public static Map<?, ?> poiMapReceiver() {
+        Object map = PoiMapWrites.receiver(Rewrite.GUARDED);
+        return (Map<?, ?>) (map != null ? map
+                : answer(PoiMapWrites.OWNER, PoiMapWrites.FIELD, PoiMapWrites.DESC, Map.class));
     }
 
     private static Object answer(String owner, String name, String desc, Class<?> result) {
