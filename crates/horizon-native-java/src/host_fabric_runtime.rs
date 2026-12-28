@@ -104,14 +104,17 @@ pub(crate) fn loader() -> Value {
 
 /// `INSTANCE` of the legacy `net.fabricmc.loader.FabricLoader`: the loader [`loader`] answers
 /// (its `<clinit>` stores `FabricLoaderImpl.InitHelper.get()`, as `FabricLoaderImpl`'s does,
-/// Fabric Loader 0.20.1 bytecode). `None` for any other field, `FabricLoaderImpl.INSTANCE`
-/// included: that class is final, so the loader's carrier (a subclass of the abstract legacy
-/// class) is never an instance of it, and the field stays counted.
-pub(crate) fn loader_static_field(r: &MethodRef) -> Option<Value> {
-    (r.owner == "net/fabricmc/loader/FabricLoader"
-        && r.name == "INSTANCE"
-        && r.descriptor == "Lnet/fabricmc/loader/FabricLoader;")
-        .then(loader)
+/// Fabric Loader 0.20.1 bytecode). `FabricLoaderImpl.INSTANCE` is the same object, but only
+/// where the loader crosses as that final class (`exact`, `StdHost::set_exact_fabric_mods`): any
+/// other carrier is a subclass of the abstract legacy class and never an instance of it, so the
+/// field stays counted. `None` for any other field.
+pub(crate) fn loader_static_field(r: &MethodRef, exact: bool) -> Option<Value> {
+    let legacy = r.owner == "net/fabricmc/loader/FabricLoader"
+        && r.descriptor == "Lnet/fabricmc/loader/FabricLoader;";
+    let implementation = exact
+        && r.owner == "net/fabricmc/loader/impl/FabricLoaderImpl"
+        && r.descriptor == "Lnet/fabricmc/loader/impl/FabricLoaderImpl;";
+    (r.name == "INSTANCE" && (legacy || implementation)).then(loader)
 }
 
 /// `FabricLoader.getMappingResolver()`.
@@ -433,8 +436,8 @@ mod tests {
 
     /// realpack-r5: the legacy `net.fabricmc.loader.FabricLoader.INSTANCE` is the one loader
     /// `getInstance()` answers, read through the host's `get_static` with nothing counted.
-    /// `FabricLoaderImpl.INSTANCE` is not answered here (no carrier of the loader can be an
-    /// instance of that final class), nor is a field of another name or type.
+    /// `FabricLoaderImpl.INSTANCE` is answered only where the loader crosses as that final class,
+    /// and a field of another name or type never.
     #[test]
     fn legacy_instance_fields_are_the_loader() {
         use crate::Host;
@@ -470,15 +473,29 @@ mod tests {
                 "OTHER",
                 "Lnet/fabricmc/loader/FabricLoader;",
             ),
-            // Final in the loader: no carrier of the loader handle is one (stays counted).
             field(
                 "net/fabricmc/loader/impl/FabricLoaderImpl",
                 "INSTANCE",
-                "Lnet/fabricmc/loader/impl/FabricLoaderImpl;",
+                "Lnet/fabricmc/loader/FabricLoader;",
             ),
         ] {
-            assert_eq!(loader_static_field(&r), None, "{r:?}");
+            for exact in [false, true] {
+                assert_eq!(loader_static_field(&r, exact), None, "{r:?}");
+            }
         }
+        // Final in the loader: only the exact surface's loader object is one.
+        let implementation = field(
+            "net/fabricmc/loader/impl/FabricLoaderImpl",
+            "INSTANCE",
+            "Lnet/fabricmc/loader/impl/FabricLoaderImpl;",
+        );
+        assert_eq!(loader_static_field(&implementation, false), None);
+        host.set_exact_fabric_mods(std::collections::BTreeMap::new());
+        let Ok(Value::Host(answer)) = host.get_static(&implementation) else {
+            panic!("INSTANCE")
+        };
+        assert_eq!(answer.same_object(&instance), Some(true));
+        assert_eq!(host.unknown_host_call_count(), 0);
     }
 
     /// Class names and mod ids (jar text) with every separator a layer uses

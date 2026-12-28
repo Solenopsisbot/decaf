@@ -9,6 +9,7 @@ import decaf.rt.mixin.Weaving;
 import java.io.IOException;
 import java.net.URL;
 import java.lang.classfile.*;
+import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
@@ -733,6 +734,7 @@ final class FabricClassLoader extends ModClassLoader {
     }
 
     private static final ClassDesc ENTRYPOINTS = ClassDesc.of("decaf.rt.fabric.Entrypoints");
+    private static final ClassDesc LOADER_STORAGE = ClassDesc.of("decaf.rt.fabric.LoaderStorage");
     private static final MethodTypeDesc GET_ENTRYPOINTS_DESC =
             MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
     private static final MethodTypeDesc INVOKE_ENTRYPOINTS_DESC =
@@ -747,12 +749,19 @@ final class FabricClassLoader extends ModClassLoader {
         String owner = call.owner().asInternalName();
         return call.opcode() == Opcode.INVOKEINTERFACE
                 ? owner.equals("net/fabricmc/loader/api/FabricLoader")
-                : call.opcode() == Opcode.INVOKEVIRTUAL && owner.equals("net/fabricmc/loader/FabricLoader");
+                : call.opcode() == Opcode.INVOKEVIRTUAL && loaderClass(owner);
     }
+
+    /** The legacy loader class and the implementation, whose {@code INSTANCE}s are one object. */
+    private static boolean loaderClass(String owner) {
+        return owner.equals("net/fabricmc/loader/FabricLoader")
+                || owner.equals("net/fabricmc/loader/impl/FabricLoaderImpl");
+    }
+
     /**
-     * Both spellings a mod can compile: the API interface's ({@code INVOKEINTERFACE}) and the
-     * deprecated {@code net.fabricmc.loader.FabricLoader} class's ({@code INVOKEVIRTUAL}, realpack-r6
-     * NB4; its {@code INSTANCE} is the same loader). {@code Entrypoints} answers only this launch's
+     * Every spelling a mod can compile: the API interface's ({@code INVOKEINTERFACE}), and the
+     * deprecated {@code net.fabricmc.loader.FabricLoader} class's or the implementation's
+     * ({@code INVOKEVIRTUAL}, realpack-r6 NB4). {@code Entrypoints} answers only this launch's
      * loader and dispatches any other receiver to its own method.
      */
     private static boolean entrypointQuery(InvokeInstruction call, String name) {
@@ -763,7 +772,16 @@ final class FabricClassLoader extends ModClassLoader {
         String owner = call.owner().asInternalName();
         return call.opcode() == Opcode.INVOKEINTERFACE
                 ? owner.equals("net/fabricmc/loader/api/FabricLoader")
-                : call.opcode() == Opcode.INVOKEVIRTUAL && owner.equals("net/fabricmc/loader/FabricLoader");
+                : call.opcode() == Opcode.INVOKEVIRTUAL && loaderClass(owner);
+    }
+
+    /** {@code DefaultLanguageAdapter.INSTANCE}, answered by {@link LoaderStorage}. */
+    private boolean languageAdapterRead(CodeElement element) {
+        return element instanceof FieldInstruction field && field.opcode() == Opcode.GETSTATIC
+                && isShim(field.owner().asInternalName())
+                && field.name().equalsString("INSTANCE")
+                && field.owner().asInternalName().equals("net/fabricmc/loader/impl/util/DefaultLanguageAdapter")
+                && field.type().equalsString("Lnet/fabricmc/loader/impl/util/DefaultLanguageAdapter;");
     }
 
     boolean canModelOptions() {
@@ -798,7 +816,7 @@ final class FabricClassLoader extends ModClassLoader {
         return call.opcode() == Opcode.INVOKEINTERFACE && call.isInterface()
                 && owner.equals("net/fabricmc/loader/api/FabricLoader")
                 || call.opcode() == Opcode.INVOKEVIRTUAL && !call.isInterface()
-                && owner.equals("net/fabricmc/loader/FabricLoader") && isShim(owner);
+                && loaderClass(owner) && isShim(owner);
     }
 
     private static final ClassDesc MOD_CONTAINER = ClassDesc.of("net.fabricmc.loader.api.ModContainer");
@@ -884,6 +902,7 @@ final class FabricClassLoader extends ModClassLoader {
     protected boolean needsCustomRewrite(CodeElement element) {
         if (kuma && ClientKeyAccessor.relevant(element)) return true;
         if (voicePacks && VoicePacks.relevant(element)) return true;
+        if (languageAdapterRead(element)) return true;
         if (!(element instanceof InvokeInstruction call)) return false;
         return (!accessors.isEmpty() && ClientMapAccessor.proxyCall(call))
                 || (!invokers.isEmpty() && StaticInvoker.proxyCall(call))
@@ -944,6 +963,15 @@ final class FabricClassLoader extends ModClassLoader {
                 }
                 return;
             }
+        }
+        if (languageAdapterRead(element)) {
+            // Null where the driver does not run what a mod adds: then the read is the host's.
+            var answered = code.newLabel();
+            code.invokestatic(LOADER_STORAGE, "languageAdapter", MethodTypeDesc.ofDescriptor("()Ljava/lang/Object;"))
+                    .dup().ifnonnull(answered).pop();
+            super.rewrite(code, element, source, siteOffset, sandboxPass);
+            code.labelBinding(answered).checkcast(((FieldInstruction) element).typeSymbol());
+            return;
         }
         super.rewrite(code, element, source, siteOffset, sandboxPass);
     }

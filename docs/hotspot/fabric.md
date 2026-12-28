@@ -863,7 +863,7 @@ Since realpack-r6 both queries are rewritten in both spellings a mod can compile
 
 **Adapters at setup (realpack-r6).** Fabric Loader 0.20.1's `setupMods` stores every entrypoint of every selected mod before Mixin starts, and `EntrypointStorage.add` throws `Could not find adapter '<name>' (mod <id>!)` for a name that is neither its own `default` nor a key of a selected mod's `languageAdapters`. A declaration without `adapter` is `default`; an explicit `"adapter": ""` is the name `""`, which no mod can declare usefully. `loader::fabric` makes the same check after resolution and refuses the launch at the `setup` stage with that message. Decaf still never instantiates the adapter classes themselves (`setupLanguageAdapters`), so a declared adapter whose class would fail to load is not caught here. MixinSquared's adjuster and canceller loop (Do a Barrel Roll) is the use this was built for.
 
-**The legacy `FabricLoader.INSTANCE` (realpack-r5).** `net.fabricmc.loader.FabricLoader.INSTANCE` is the loader `FabricLoader.getInstance()` returns: on 0.20.1 its static initializer stores `FabricLoaderImpl.InitHelper.get()`, as `FabricLoaderImpl`'s does, and `getInstance()` reads `FabricLoaderImpl.INSTANCE`. The host answers the legacy field with the one loader handle, so a call through it (SuperMartijn642's Core Lib config plugin calls `isDevelopmentEnvironment()` on it) gets the API's answer. The loader carrier subclasses the abstract legacy class and cannot inhabit the final `FabricLoaderImpl` class. In Fabric classes with class file version 52 or newer, when `GETSTATIC FabricLoaderImpl.INSTANCE` immediately feeds `INVOKEVIRTUAL isDevelopmentEnvironment()` or `getEnvironmentType()` on that class, the rewriter emits the same query through `FabricLoader.getInstance()`. A label, store or any other intervening element leaves the implementation field read counted.
+**The legacy `FabricLoader.INSTANCE` (realpack-r5).** `net.fabricmc.loader.FabricLoader.INSTANCE` is the loader `FabricLoader.getInstance()` returns: on 0.20.1 its static initializer stores `FabricLoaderImpl.InitHelper.get()`, as `FabricLoaderImpl`'s does, and `getInstance()` reads `FabricLoaderImpl.INSTANCE`. The host answers the legacy field with the one loader handle, so a call through it (SuperMartijn642's Core Lib config plugin calls `isDevelopmentEnvironment()` on it) gets the API's answer. On the exact loader surface (["ModContainer metadata"](#modcontainer-metadata)) the loader crosses as a bare `FabricLoaderImpl`, and `FabricLoaderImpl.INSTANCE` is answered with it too. A call on that class of a method the interface declares is the interface's call (`bridge/routes.rs`), and its other methods count. Without that surface the loader is a carrier that subclasses the abstract legacy class and cannot inhabit the final `FabricLoaderImpl` class. There, in Fabric classes with class file version 52 or newer, when `GETSTATIC FabricLoaderImpl.INSTANCE` immediately feeds `INVOKEVIRTUAL isDevelopmentEnvironment()` or `getEnvironmentType()` on that class, the rewriter emits the same query through `FabricLoader.getInstance()`. A label, store or any other intervening element leaves the implementation field read counted there.
 
 **WorldVersion pack formats.** On the pinned Fabric 26.3 surface, a `WorldVersion.packVersion(type)` call followed immediately by `PackFormat.major()` or `minor()` can return the requested integer. The Sunrise 26.3 SDK's generated `sunrise-core/src/version.rs` gives `CLIENT_RESOURCES` as 97.1 and `SERVER_DATA` as 121.0. This requires a current or freshly detected host version matching the 26.3 seed and the exact enum constant. A mod implementation still runs its own method. A label, store, duplication or other intervening element keeps the ordinary call path. The host counts unmodelled pack references, including comparisons, because these values do not establish the record's identity.
 
@@ -973,6 +973,32 @@ Lambda expressions stay refused, because only method references were compared wi
 
 `glitchcore_registers_static_method_references_under_their_event` (`tests/fabric_entrypoints.rs`) needs `DECAF_GLITCHCORE_JAR`, and fails without it under `DECAF_REQUIRE_GLITCHCORE=1`. It takes its expected classes from the plain JDK. It uses its own events and listeners, so it doesn't show that Biomes O' Plenty or Serene Seasons reach their registrations.
 
+### The loader's entrypoint storage
+
+A mod can add an entrypoint by reflection while `preLaunch` runs. SuperMartijn642's Core Lib does it so
+that its registrations run after every other mod's `main`. It reads `FabricLoaderImpl.entrypointStorage`
+and that object's `entryMap`, builds a `EntrypointStorage$NewEntry(mod, DefaultLanguageAdapter.INSTANCE,
+class)`, and appends it to the lists of `main` and `client`. `LoaderStorage.java` answers those three
+reflective members, `setAccessible` on them, and the adapter's `INSTANCE`:
+
+- The map is a real `HashMap` of real `ArrayList`s, filled as `FabricLoaderImpl.setupMods` fills it: per
+  mod in loader order, one entry per declaration. Its iteration order is the `HashMap`'s. Two keys of one
+  mod in one bucket would follow the order of that mod's own metadata map, which the rows do not keep, so
+  they refuse.
+- The storage, the entries and the adapter are bare shim objects. Any other member of them counts or
+  refuses.
+- From then on every query (`getEntrypoints`, `getEntrypointContainers`, `invokeEntrypoints`) reads the
+  map. A query the class loader does not rewrite, such as a bound method reference, asks the host, which
+  counts it because it no longer knows the rows.
+- The driver reads a stage's list when the stage starts, as `invokeEntrypoints` copies it, and runs what
+  was added after the declared entries through `DefaultLanguageAdapter`'s steps. `entrypoint_results`
+  lists such a slot with `"added": true`.
+- Only entries built this way and appended are followed. A list that lost, reordered or gained anything
+  else fails its stage, and the launch stops there. An entry added to a stage no mod declares is
+  reported as not run.
+
+Only `run` dispatches added entries, so only `run` answers these members. An embedded server refuses them.
+
 ### ModContainer metadata
 
 A mod that asks its container for its metadata or origin (`ModContainer#getMetadata`, `#getOrigin`) gets the object Fabric Loader 0.20.1 builds, or the call is counted. On HotSpot every call on a container dispatches through the shim `ModContainerImpl`, so a call names that class as its owner. Before `hotspot-modmeta` (2026-12-09) no host arm matched it, and every such call was a counted placeholder (real-pack row 4 in [scale.md](scale.md)).
@@ -990,6 +1016,7 @@ The answers live in an allow-list, `horizon-native-java/src/fabric_exact.rs`, wh
 
 | Class | `final` | Declares | Why the bare shim object is the real one |
 |---|:---:|---|---|
+| `FabricLoaderImpl` | yes | — | the one `INSTANCE`, which `getInstance()` gives; `equals`/`hashCode`/`toString` are `Object`'s, and the interface has no default method |
 | `ModContainerImpl` | no | `toString` | every container is `new ModContainerImpl(candidate)`; `toString` is the host's |
 | `V1ModMetadata` | yes | — | one per schema-1 document, kept by its container; `equals`/`hashCode` are `Object`'s on real Fabric too |
 | `BuiltinMetadataWrapper` | no | — | `createBuiltin`'s wrapper for `java` and `minecraft` |

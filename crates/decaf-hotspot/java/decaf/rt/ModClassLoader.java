@@ -1089,9 +1089,9 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     /**
-     * Fabric Loader 0.20.1's API getInstance() reads FabricLoaderImpl.INSTANCE. The host
-     * carrier implements the API but cannot inhabit that final implementation class. Use
-     * the API only when the very next element consumes the singleton in an environment
+     * Fabric Loader 0.20.1's API getInstance() reads FabricLoaderImpl.INSTANCE. Without
+     * the exact loader surface the host's carrier implements the API but cannot inhabit that
+     * final implementation class. Use the API only when the very next element consumes the singleton in an environment
      * query. Likewise the host can store UUIDUtil.CODEC, CompoundTag.CODEC, BlockState.CODEC,
      * ItemContainerContents.CODEC and both CustomData codecs directly on its own component builder, with no
      * intermediate Java object.

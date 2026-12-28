@@ -1155,25 +1155,35 @@ public class Cases {
         java.util.function.Function<EntrypointContainer<Runnable>, Runnable> get = EntrypointContainer::getEntrypoint;
         kept = get.apply(FabricLoader.getInstance().getEntrypointContainers("ep_ok", Runnable.class).get(0));
     }
-    // realpack-r6: `FabricLoaderImpl.INSTANCE` is counted, so this loader is a placeholder, and
-    // a rewritten query on it is a use the boundary refuses (it is not this launch's loader).
-    public static void placeholderLoader() {
-        FabricLoader loader = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
-        kept = loader.getEntrypoints("ep_ok", Runnable.class);
+    // `FabricLoaderImpl.INSTANCE` is the one loader object, of exactly that class.
+    public static void implementationLoader() {
+        var impl = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
+        FabricLoader loader = impl;
+        if (loader != FabricLoader.getInstance() || loader != net.fabricmc.loader.FabricLoader.INSTANCE
+                || loader.getClass() != net.fabricmc.loader.impl.FabricLoaderImpl.class
+                || !loader.equals(impl) || loader.hashCode() != System.identityHashCode(impl)) {
+            throw new AssertionError("loader identity");
+        }
+        if (!(loader.getEntrypoints("ep_ok", Runnable.class).get(0) instanceof Ok)
+                || loader.getEntrypoints("ep_ok", Runnable.class).get(0)
+                        != impl.getEntrypoints("ep_ok", Runnable.class).get(0)) {
+            throw new AssertionError("entrypoints");
+        }
     }
-    // A stored implementation reference cannot be substituted by the API carrier.
     public static void storedEnvironment() {
         var impl = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
-        kept = impl.isDevelopmentEnvironment();
+        if (impl.isDevelopmentEnvironment()) throw new AssertionError("development");
     }
     // The invocation is a branch target, even though the field immediately precedes it.
     public static void joinedEnvironment() {
-        kept = (kept != null ? null : net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE)
-                .isDevelopmentEnvironment();
+        if ((kept != null ? null : net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE)
+                .isDevelopmentEnvironment()) throw new AssertionError("development");
     }
-    public static void placeholderContainers() {
-        FabricLoader loader = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
-        kept = loader.getEntrypointContainers("ep_ok", Runnable.class);
+    public static void implementationContainers() {
+        var containers = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE
+                .getEntrypointContainers("ep_ok", Runnable.class);
+        if (containers.size() != 1 || !containers.get(0).getDefinition().equals("probe.Ok")
+                || !(containers.get(0).getEntrypoint() instanceof Ok)) throw new AssertionError("containers");
     }
     // A bound method reference (libjf `FabricEntrypointStorage.convert`, shulkerboxtooltip
     // `PluginManagerImpl`): real Fabric links it and returns the instance.
@@ -1258,22 +1268,6 @@ public class Cases {
         ("hiddenByQuery", "IllegalAccessException"),
         ("kotlin", "language adapter kotlin"),
         ("nullType", "no requested type"),
-        (
-            "placeholderLoader",
-            "api/FabricLoader#getEntrypoints(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;: unknown value",
-        ),
-        (
-            "storedEnvironment",
-            "impl/FabricLoaderImpl#isDevelopmentEnvironment()Z: unknown value",
-        ),
-        (
-            "joinedEnvironment",
-            "impl/FabricLoaderImpl#isDevelopmentEnvironment()Z: unknown value",
-        ),
-        (
-            "placeholderContainers",
-            "api/FabricLoader#getEntrypointContainers(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;: unknown value",
-        ),
     ];
     let mut entrypoints = serde_json::json!({
         "server": ["probe.Hidden", "probe.PrivateConstructor", "probe.Throwing"],
@@ -1282,6 +1276,10 @@ public class Cases {
         "case_methodReference": ["probe.Cases::methodReference"],
         "case_boundReference": ["probe.Cases::boundReference"],
         "case_control": ["probe.Cases::control"],
+        "case_implementationLoader": ["probe.Cases::implementationLoader"],
+        "case_storedEnvironment": ["probe.Cases::storedEnvironment"],
+        "case_joinedEnvironment": ["probe.Cases::joinedEnvironment"],
+        "case_implementationContainers": ["probe.Cases::implementationContainers"],
     });
     for (case, _) in cases {
         entrypoints[format!("case_{case}")] = serde_json::json!([format!("probe.Cases::{case}")]);
@@ -1344,6 +1342,18 @@ public class Cases {
         assert_eq!(report["verdict"], "refused", "{case}: {report}");
         assert!(report.to_string().contains(why), "{case}: {report}");
     }
+    // These four were counted reads of `FabricLoaderImpl.INSTANCE` while the loader crossed as a
+    // carrier, which is no instance of that final class. It crosses as the class itself now.
+    for case in [
+        "implementationLoader",
+        "storedEnvironment",
+        "joinedEnvironment",
+        "implementationContainers",
+    ] {
+        let report = launch(&inputs, &format!("case_{case}"), &jars);
+        assert_eq!(report["verdict"], "ran-clean", "{case}: {report}");
+        assert_eq!(counted(&report), BTreeMap::new(), "{case}: {report}");
+    }
     // NB3: a stage instance the lifecycle already built is still refused to a query when
     // `create` could not have built it (the access check comes before the cached instance).
     let meta = serde_json::json!({
@@ -1363,6 +1373,192 @@ public class Cases {
     let report = launch(&inputs, "case_methodReference", &jars);
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+}
+
+/// A mod can add entrypoints to the loader's own storage by reflection while `preLaunch` runs
+/// (`LoaderStorage.java`). The map is the one the real loader builds, an added entry runs last in
+/// its stage and every query sees it. Anything else done to the storage stops its stage.
+#[test]
+fn entrypoints_added_to_the_loader_storage_run_in_their_stage() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("storage");
+    let loader = inputs.loader.to_str().unwrap();
+    let src = work.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    // The keys below in the order the slots have them, put in the real storage by its own method.
+    let keys = ["main", "preLaunch", "server", "client", "zeta"];
+    fs::write(
+        src.join("Real.java"),
+        include_str!("modmeta/StorageReal.java"),
+    )
+    .unwrap();
+    let real = work.0.join("real");
+    javac(&["-cp", loader], &[src.join("Real.java")], &real);
+    let out = Command::new("java")
+        .arg("-cp")
+        .arg(format!("{}:{loader}", real.display()))
+        .arg("Real")
+        .args(keys)
+        .current_dir(&work.0)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let shape = String::from_utf8(out.stdout).unwrap();
+    let source = include_str!("modmeta/StorageProbe.java").replace("@SHAPE@", shape.trim());
+    fs::write(src.join("StorageProbe.java"), source).unwrap();
+    let classes = work.0.join("classes");
+    javac(&["-cp", loader], &[src.join("StorageProbe.java")], &classes);
+    let files: Vec<_> = fs::read_dir(classes.join("probe"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let run = |early: &str, kind: &str, entrypoints: Value| {
+        let mut entrypoints = entrypoints;
+        entrypoints["preLaunch"] = serde_json::json!([format!("probe.StorageProbe::{early}")]);
+        let base = serde_json::json!({
+            "schemaVersion": 1, "id": "a_base", "version": "1", "entrypoints": entrypoints,
+        });
+        let other = serde_json::json!({
+            "schemaVersion": 1, "id": "b_other", "version": "1",
+            "entrypoints": {"client": ["probe.Absent"], "zeta": ["probe.StorageProbe$Second"]},
+        });
+        let mut entries = vec![("fabric.mod.json".to_owned(), base.to_string().into_bytes())];
+        for file in &files {
+            let name = file.file_name().unwrap().to_str().unwrap();
+            entries.push((format!("probe/{name}"), fs::read(file).unwrap()));
+        }
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect();
+        let paths = [work.0.join("base.jar"), work.0.join("other.jar")];
+        fs::write(&paths[0], jar(&entries)).unwrap();
+        fs::write(
+            &paths[1],
+            jar(&[("fabric.mod.json", other.to_string().into_bytes())]),
+        )
+        .unwrap();
+        launch(&inputs, kind, &paths)
+    };
+    let all = "preLaunch,main,server";
+    let first = "probe.StorageProbe$First";
+    let last = "probe.StorageProbe$Last";
+    let whole = serde_json::json!({"main": [first], "server": [last]});
+    let results = |report: &Value| -> Vec<(String, String, bool)> {
+        report["entrypoint_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["stage"].as_str().unwrap().to_owned(),
+                    row["class"].as_str().unwrap().to_owned(),
+                    row["returned"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let row = |stage: &str, class: &str, returned| (stage.to_owned(), class.to_owned(), returned);
+
+    let report = run("add", all, whole.clone());
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+    assert_eq!(
+        results(&report),
+        [
+            row("preLaunch", "probe.StorageProbe", true),
+            row("main", first, true),
+            row("main", "probe.StorageProbe$Added", true),
+            row("server", last, true),
+        ],
+        "{report}"
+    );
+    let added: Vec<_> = report["entrypoint_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["added"] == true)
+        .collect();
+    assert_eq!(added, [false, false, true, false]);
+
+    // Reading the storage changes nothing.
+    let report = run("read", all, serde_json::json!({"main": [first]}));
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(results(&report).len(), 2, "{report}");
+
+    // What the launch does not follow stops the stage that would read it.
+    for (case, why) in [
+        ("removed", "main: "),
+        ("foreign", "an object of the mod's own"),
+        ("shared", "in the storage twice"),
+    ] {
+        let report = run(case, all, whole.clone());
+        assert!(
+            report["failed"].to_string().contains(why),
+            "{case}: {report}"
+        );
+        assert_ne!(report["verdict"], "ran-clean", "{case}: {report}");
+        // The shared entry is found when `server` starts, after `main` ran.
+        assert!(
+            results(&report)
+                .iter()
+                .all(|(stage, _, returned)| stage == "preLaunch"
+                    || !returned
+                    || (case == "shared" && stage == "main")),
+            "{case}: {report}"
+        );
+    }
+    // An entry of a stage no mod declares does not run, and the launch says so.
+    let report = run("add", all, serde_json::json!({"server": [last]}));
+    assert!(
+        report["failed"]
+            .to_string()
+            .contains("NullPointerException"),
+        "{report}"
+    );
+    let report = run("create", all, serde_json::json!({"main": [first]}));
+    assert!(
+        report["failed"]
+            .to_string()
+            .contains("server: 1 added entrypoints of a stage no mod declares did not run"),
+        "{report}"
+    );
+    // Refused in the mod's own call: other members, other adapters, and an order nobody knows.
+    for (case, why) in [
+        ("otherField", "java/lang/reflect/Field#setAccessible(Z)V"),
+        ("otherAdapter", "NewEntry with another language adapter"),
+        ("instanceMap", "java/lang/reflect/Field#setAccessible(Z)V"),
+    ] {
+        let report = run(case, all, whole.clone());
+        assert!(
+            report["failed"].to_string().contains(why),
+            "{case}: {report}"
+        );
+        assert_ne!(report["verdict"], "ran-clean", "{case}: {report}");
+    }
+    let report = run(
+        "read",
+        all,
+        serde_json::json!({"main": [first], "Aa": ["probe.Absent"], "BB": ["probe.Absent"]}),
+    );
+    assert!(
+        report["failed"]
+            .to_string()
+            .contains("the order of the keys"),
+        "{report}"
+    );
+    // A query the class loader does not rewrite asks the host, which no longer knows the rows.
+    let report = run("reference", all, serde_json::json!({"main": [first]}));
+    assert_eq!(
+        counted(&report).keys().collect::<Vec<_>>(),
+        [
+            "net/fabricmc/loader/api/FabricLoader#getEntrypointContainers(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;"
+        ],
+        "{report}"
+    );
 }
 
 /// realpack-r6: a resolve-only launch (`DECAF_RESOLVE_ONLY`) writes its report to

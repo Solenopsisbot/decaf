@@ -3910,6 +3910,7 @@ mod tests {
             "fabric_aliases",
             "fabric_origins",
             "fabric_exact",
+            "fabric_entrypoint_storage_exposed",
             // realpack-r7: the serial of the last exact `findPath`/`getPath` answer.
             "fabric_exact_paths",
             // Exact built-in mod versions (`minecraft`, `java`), plain strings with no heap keys.

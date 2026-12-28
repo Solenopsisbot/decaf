@@ -5044,6 +5044,9 @@ pub struct StdHost {
     /// The HotSpot launcher's exact Fabric Loader 0.20.1 containers (`fabric_exact.rs`). `None`
     /// on the interpreter, whose answers stay those of `fabric_mods.rs` and `mod_origin.rs`.
     fabric_exact: Option<BTreeMap<String, FabricExactMod>>,
+    /// Mod code holds `EntrypointStorage.entryMap`, so the declared entrypoints may not be the
+    /// loader's any more ([`StdHost::expose_fabric_entrypoint_storage`]).
+    fabric_entrypoint_storage_exposed: bool,
     /// Exact builtin versions handed over by HotSpot's `RealResolver` (`java` -> `"25"`,
     /// `minecraft` -> `"26.3"`), used for `BuiltinMetadataWrapper` and `getRawGameVersion()`.
     fabric_exact_builtins: BTreeMap<String, String>,
@@ -5750,6 +5753,7 @@ impl StdHost {
             loaded_nested_hashes: BTreeSet::new(),
             fabric_origins: BTreeMap::new(),
             fabric_exact: None,
+            fabric_entrypoint_storage_exposed: false,
             fabric_exact_builtins: BTreeMap::new(),
             fabric_exact_children: BTreeMap::new(),
             fabric_exact_containing: BTreeMap::new(),
@@ -11980,6 +11984,10 @@ impl Host for StdHost {
     }
 
     fn fabric_entrypoints(&self, kind: &str) -> Vec<(String, String)> {
+        if self.fabric_entrypoint_storage_exposed {
+            // Mod code may have changed the rows: the caller counts, as for unknown ones.
+            return Vec::new();
+        }
         let mut rows = self
             .fabric_entrypoint_containers
             .iter()
@@ -13098,8 +13106,10 @@ impl Host for StdHost {
         // The legacy `net.fabricmc.loader.FabricLoader.INSTANCE` (realpack-r5): Fabric Loader
         // 0.20.1's `<clinit>` stores `FabricLoaderImpl.InitHelper.get()`, the one loader
         // `FabricLoader.getInstance()` returns, so both are the same object.
-        // `FabricLoaderImpl.INSTANCE` stays counted (see `loader_static_field`).
-        if let Some(value) = host_fabric_runtime::loader_static_field(r) {
+        // `FabricLoaderImpl.INSTANCE` is that object too, on the exact loader surface.
+        if let Some(value) =
+            host_fabric_runtime::loader_static_field(r, self.fabric_exact.is_some())
+        {
             return Ok(value);
         }
         if r.owner == "net/minecraft/world/inventory/ContainerLevelAccess"
@@ -19840,6 +19850,12 @@ impl Host for StdHost {
                     optional_wrap(Value::Ref(Some(name.to_owned())))
                 }))
             }
+            (
+                "net/fabricmc/loader/api/FabricLoader",
+                "getEntrypoints" | "getEntrypointContainers",
+                "(Ljava/lang/String;)Ljava/util/List;"
+                | "(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;",
+            ) if self.fabric_entrypoint_storage_exposed => self.unknown_host_call(r),
             (
                 "net/fabricmc/loader/api/FabricLoader",
                 "getEntrypoints" | "getEntrypointContainers",

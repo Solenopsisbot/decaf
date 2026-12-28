@@ -27,6 +27,8 @@ public final class Entrypoints {
     private record Declaration(String kind, String className, String method, String adapter, String provider,
             String definition) {}
     private static Declaration[] declarations;
+    /** How many of {@link #declarations} the mods' metadata declares. {@link LoaderStorage} adds the rest. */
+    private static int declared;
     private static boolean auditNeedsWeaver;
     private static Object[] instances;
     /**
@@ -52,6 +54,7 @@ public final class Entrypoints {
         containerFactory = null;
         containerClass = null;
         realLoader = null;
+        LoaderStorage.reset();
         auditNeedsWeaver = false;
         decaf.rt.sandbox.JarRoots.reset();
         decaf.rt.sandbox.SystemProperties.reset();
@@ -140,6 +143,7 @@ public final class Entrypoints {
             throw new IllegalArgumentException("play profile requires a production Fabric client");
         }
         declarations = new Declaration[rows.length / 6];
+        declared = declarations.length;
         instances = new Object[declarations.length];
         @SuppressWarnings("unchecked")
         Map<Class<?>, Object>[] maps = new Map[declarations.length];
@@ -326,13 +330,84 @@ public final class Entrypoints {
         return t;
     }
 
-    /** The declarations of {@code kind}, in storage order (none for a null kind). */
+    /** The entries of {@code kind}, in storage order (none for a null kind). */
     private static List<Integer> slotsOf(String kind) {
+        var live = LoaderStorage.slots(kind);
+        return live != null ? live : declaredSlots(kind);
+    }
+
+    /** The mods' own declarations of {@code kind}, in storage order. */
+    static List<Integer> declaredSlots(String kind) {
         var slots = new ArrayList<Integer>();
-        for (int i = 0; i < declarations.length; i++) {
+        for (int i = 0; i < declared; i++) {
             if (declarations[i].kind.equals(kind)) slots.add(i);
         }
         return slots;
+    }
+
+    static int declaredCount() {
+        return declared;
+    }
+
+    static String kind(int slot) {
+        return declarations[slot].kind;
+    }
+
+    static String providerId(int slot) {
+        return declarations[slot].provider;
+    }
+
+    /** Whether {@code loader} is this launch's {@code FabricLoaderImpl.INSTANCE}. */
+    static boolean launchLoader(Object loader) throws Throwable {
+        return loader != null && real(loader, "getEntrypoints");
+    }
+
+    /**
+     * {@link LoaderStorage}: an entry a mod built for Fabric's own adapter. It has no key until it
+     * is in the storage ({@link #adopt}).
+     */
+    static int declare(String className, String method, String provider, String definition) {
+        int slot = declarations.length;
+        var rows = java.util.Arrays.copyOf(declarations, slot + 1);
+        rows[slot] = new Declaration("", className, method, "default", provider, definition);
+        instances = java.util.Arrays.copyOf(instances, slot + 1);
+        typed = java.util.Arrays.copyOf(typed, slot + 1);
+        declarations = rows;
+        return slot;
+    }
+
+    /** The entry of {@code slot} is under {@code kind}. False if it is under another key too. */
+    static boolean adopt(int slot, String kind) {
+        var row = declarations[slot];
+        if (row.kind.isEmpty() && slot >= declared && kind != null && !kind.isEmpty()) {
+            declarations[slot] = new Declaration(kind, row.className, row.method, row.adapter, row.provider, row.definition);
+            return true;
+        }
+        return row.kind.equals(kind);
+    }
+
+    /**
+     * What a mod added to {@code kind} through the loader's storage, for the driver to run after
+     * the declared entries: slot, class, method (empty for a class) and provider of each. Asked at
+     * the start of the stage, when {@code FabricLoaderImpl.invokeEntrypoints} copies the list.
+     */
+    public static String[] added(String kind) {
+        var rows = new ArrayList<String>();
+        for (int slot : slotsOf(kind)) {
+            if (slot < declared) continue;
+            var row = declarations[slot];
+            Collections.addAll(rows, Integer.toString(slot), row.className, row.method, row.provider);
+        }
+        return rows.toArray(new String[0]);
+    }
+
+    /** {@code container.getMetadata().getId()}. */
+    static String modId(Object container) throws Throwable {
+        Method getMetadata = Class.forName("net.fabricmc.loader.api.ModContainer", false, Driver.loader)
+                .getMethod("getMetadata");
+        Method getId = Class.forName("net.fabricmc.loader.api.metadata.ModMetadata", false, Driver.loader)
+                .getMethod("getId");
+        return (String) call(getId, call(getMetadata, container));
     }
 
     /**
@@ -389,8 +464,11 @@ public final class Entrypoints {
      */
     private static final Map<Object, Container> containers = Collections.synchronizedMap(new WeakHashMap<>());
 
-    /** One container's answers: the host container it pairs with, its declaration and its type. */
-    private record Container(Object host, int slot, Class<?> type) {}
+    /**
+     * One container's answers: the host container it pairs with or, without one, its provider; its
+     * declaration and its type.
+     */
+    private record Container(Object host, Object provider, int slot, Class<?> type) {}
 
     /** Builds a bare {@code EntrypointContainerImpl} shim object, or null: see {@link #containerFactory}. */
     private static volatile MethodHandle containerFactory;
@@ -470,6 +548,7 @@ public final class Entrypoints {
         if (factory == null) return (List<?>) call(query, loader, kind, type);
         // `entryMap.get(null)` is null: no JSON key is.
         if (kind == null) return Collections.emptyList();
+        if (LoaderStorage.slots(kind) != null) return storedContainers(loader, kind, type, factory);
         // The host's containers cross once per key and type: they are never canonical, so a
         // second crossing of an equal handle would alias one host object onto two (the bridge
         // refuses that). Their facts are fixed; this call's list and containers stay new.
@@ -508,7 +587,33 @@ public final class Entrypoints {
                         + declarations[slot].provider);
             }
             Object made = (Object) factory.invokeExact((decaf.rt.Marker) null);
-            containers.put(made, new Container(container, slot, type));
+            containers.put(made, new Container(container, null, slot, type));
+            result.add(made);
+        }
+        return result;
+    }
+
+    /**
+     * {@link #getEntrypointContainers} once a mod holds the loader's map ({@link LoaderStorage}).
+     * The host does not know what was added, so the providers come from the entries themselves:
+     * an added one keeps the container it was built with, and a declared one has its mod's.
+     */
+    private static List<?> storedContainers(Object loader, String kind, Class<?> type, MethodHandle factory)
+            throws Throwable {
+        var slots = slotsOf(kind);
+        if (slots.isEmpty()) return Collections.emptyList();
+        Method getModContainer = Class.forName(FABRIC_LOADER, false, Driver.loader)
+                .getMethod("getModContainer", String.class);
+        var result = new ArrayList<Object>(slots.size());
+        for (int slot : slots) {
+            Object provider = LoaderStorage.provider(slot);
+            if (provider == null) {
+                provider = ((java.util.Optional<?>) call(getModContainer, loader, declarations[slot].provider))
+                        .orElseThrow(() -> Bridge.refuse("getEntrypointContainers(" + kind + "): no container of "
+                                + declarations[slot].provider));
+            }
+            Object made = (Object) factory.invokeExact((decaf.rt.Marker) null);
+            containers.put(made, new Container(null, provider, slot, type));
             result.add(made);
         }
         return result;
@@ -525,7 +630,9 @@ public final class Entrypoints {
             throw decaf.rt.Placeholders.used(loader,
                     "net/fabricmc/loader/api/FabricLoader#getLaunchArguments(Z)[Ljava/lang/String;");
         }
-        if (loader instanceof decaf.rt.HostCarrier && decaf.rt.Bridge.queryFabricLaunchArguments(loader)) {
+        // The loader is a carrier or, on the exact surface, a bare shim. A mod's own loader is neither.
+        if ((loader instanceof decaf.rt.HostCarrier || hostShim(loader.getClass()))
+                && decaf.rt.Bridge.queryFabricLaunchArguments(loader)) {
             return new String[0];
         }
         return (String[]) call(Class.forName(FABRIC_LOADER, false, Driver.loader)
@@ -593,7 +700,7 @@ public final class Entrypoints {
     public static Object containerGetProvider(Object receiver) throws Throwable {
         Container own = own(receiver);
         if (own == null) return virtual("getProvider", receiver);
-        return virtual("getProvider", own.host);
+        return own.host == null ? own.provider : virtual("getProvider", own.host);
     }
 
     /** {@link #containerGetEntrypoint}'s sibling for {@code getDefinition()}: exact JSON value for own containers. */
@@ -1185,7 +1292,7 @@ public final class Entrypoints {
                 var declaration = declarations[slot];
                 String stage = declaration.kind;
                 String iface = stageInterface(stage);
-                if ("preLaunch".equals(stage) || (iface != null && declaration.method.isEmpty()
+                if ("preLaunch".equals(stage) || slot >= declared || (iface != null && declaration.method.isEmpty()
                         && "kotlin".equals(adapterName(declaration.adapter)))) {
                     Class<?> type = Class.forName(iface, false, Entrypoints.class.getClassLoader());
                     Object receiver = entrypoint(slot, type);

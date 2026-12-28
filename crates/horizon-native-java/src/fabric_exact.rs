@@ -892,6 +892,13 @@ impl StdHost {
         self.fabric_exact_containing.clear();
     }
 
+    /// Mod code was handed the map in which Fabric Loader keeps its entrypoints, and can change it
+    /// at any time. HotSpot's own entrypoint queries read that map (`LoaderStorage.java`). A query
+    /// that reaches this host by another way is counted from here on.
+    pub fn expose_fabric_entrypoint_storage(&mut self) {
+        self.fabric_entrypoint_storage_exposed = true;
+    }
+
     /// Install only the child id lists returned by the real resolver for this selection.
     /// A missing row never means a childless container.
     pub fn set_exact_fabric_children(&mut self, children: BTreeMap<String, Vec<String>>) {
