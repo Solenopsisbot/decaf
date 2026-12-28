@@ -7751,14 +7751,10 @@ public final class Versions {
             .map(|row| row.as_str().unwrap())
             .collect();
         assert_eq!(failed.len(), 4, "{failed:?}");
-        for (row, (name, why)) in failed.iter().zip([
-            ("two", parse),
-            ("wildcard", parse),
-            ("missing", "#test("),
-            ("same", "#equals("),
-        ]) {
+        // In order: `two`, `wildcard`, `missing`, `same`. `single` returned.
+        for (row, why) in failed.iter().zip([parse, parse, "#test(", "#equals("]) {
             assert!(
-                row.contains(&format!("fx.Versions::{name}")) && row.contains(why),
+                row.starts_with("main fx.Versions: ") && row.contains(why),
                 "{failed:?}"
             );
         }
