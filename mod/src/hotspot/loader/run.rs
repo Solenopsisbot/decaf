@@ -502,7 +502,7 @@ pub(crate) fn run<'vm>(
     // freed pages back.
     crate::runtime::release_unused_pool_text();
     crate::hotspot::scale::trim_malloc();
-    let entrypoints = std::mem::take(&mut fabric.as_mut().expect("fabric plan").entries);
+    let mut entrypoints = std::mem::take(&mut fabric.as_mut().expect("fabric plan").entries);
     let seed_ms = ms(t);
     // H9/scale-2: `DECAF_RESOLVE_ONLY=1` stops here, with the resolved jar, host and plan still
     // alive, so a heap profiler run on the process sees what resolve leaves resident. No JVM
@@ -689,17 +689,49 @@ pub(crate) fn run<'vm>(
         let mut launch_main = None;
         // Then the end of the game's bootstrap, before the first `main` entrypoint.
         let mut bootstrap_tail = None;
-        for (index, (kind, entry)) in entrypoints.iter().enumerate().filter(|_| booted) {
+        // What a mod adds to the loader's own storage runs in its stage, after the declared entries.
+        if fabric.is_some() {
+            env.call_static_method("decaf/rt/fabric/LoaderStorage", "enable", "()V", &[])
+                .map_err(|_| java_error(env))?;
+        }
+        let mut stage = None;
+        let mut added = Vec::new();
+        let mut next = 0;
+        while booted && next < entrypoints.len() {
+            let index = next;
+            next += 1;
+            let (kind, entry) = &entrypoints[index].clone();
             if fabric.is_some() && kind != "preLaunch" && launch_main.is_none() {
                 let failure = run_launch_main(env, &mut pre_launch, &mut launch_main)?;
                 if let Some(failure) = failure {
                     failures.push(failure);
                     break;
                 }
+                if index != 0 {
+                    // Some `preLaunch` entrypoint was dispatched.
+                    bridge::try_with(|s| s.keep_registry_sync_after_pre_launch())
+                        .map_err(|e| format!("{e:?}"))?;
+                }
                 // Its failure does not stop the launch (`fabric::BootstrapTail`).
                 let failure =
                     run_bootstrap_tail(env, fabric.as_ref(), &mut pre_launch, &mut bootstrap_tail)?;
                 failures.extend(failure);
+            }
+            if let Some(plan) = fabric.as_mut()
+                && stage.replace(kind.clone()).as_ref() != Some(kind)
+            {
+                // Fabric copies a stage's list when the stage starts.
+                match plan.add_entries(env, kind, index, &mut entrypoints) {
+                    Ok(new) => {
+                        returned.splice(new.start..new.start, new.clone().map(|_| false));
+                        added.extend(new);
+                    }
+                    Err(why) => {
+                        // What this stage would run is not known, nor then anything after it.
+                        failures.push(format!("{kind}: {why}"));
+                        break;
+                    }
+                }
             }
             enter_pre_launch(env, &mut pre_launch, kind == "preLaunch")?;
             if args.fabric_config.epoch_ladder {
@@ -742,6 +774,14 @@ pub(crate) fn run<'vm>(
                     failures.push(format!("{kind} {}: {text}", entry.class));
                 }
                 Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
+            }
+        }
+        if booted && fabric.is_some() {
+            for kind in fabric::stages(&args.kind).1 {
+                // A stage no mod declares has no place in the loop above.
+                if entrypoints.iter().all(|(stage, _)| stage != kind) {
+                    failures.extend(fabric::added_to_undeclared(env, kind));
+                }
             }
         }
         if booted && fabric.is_some() && launch_main.is_none() {
@@ -794,16 +834,21 @@ pub(crate) fn run<'vm>(
         let mut failed_prelaunch = false;
         let mut after_failed_prelaunch = false;
         let mut results = Vec::with_capacity(returned.len());
-        for ((stage, entry), returned) in entrypoints.iter().zip(returned) {
+        for (index, ((stage, entry), returned)) in entrypoints.iter().zip(returned).enumerate() {
             if stage == "preLaunch" {
                 failed_prelaunch |= !returned;
             } else {
                 after_failed_prelaunch |= failed_prelaunch;
             }
-            results.push(json!({
+            let mut result = json!({
                 "stage": stage, "class": entry.class, "returned": returned,
                 "after_failed_prelaunch": after_failed_prelaunch,
-            }));
+            });
+            if added.contains(&index) {
+                // In no mod's metadata: a mod put it in the loader's storage.
+                result["added"] = true.into();
+            }
+            results.push(result);
         }
         let add_results = |report: &mut serde_json::Value| {
             report["after_failed_prelaunch"] = after_failed_prelaunch.into();

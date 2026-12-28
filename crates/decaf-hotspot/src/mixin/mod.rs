@@ -413,7 +413,7 @@ pub(crate) fn strings(env: &mut JNIEnv, method: &str) -> Result<Vec<String>, Str
 }
 
 /// The elements of a Java `String[]`; a null element is an error.
-fn string_array(env: &mut JNIEnv, array: &JObjectArray) -> Result<Vec<String>, String> {
+pub(crate) fn string_array(env: &mut JNIEnv, array: &JObjectArray) -> Result<Vec<String>, String> {
     let length = env.get_array_length(array).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(length as usize);
     for i in 0..length {

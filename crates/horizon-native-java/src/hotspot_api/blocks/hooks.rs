@@ -1238,21 +1238,47 @@ impl HostContext<'_, '_> {
         ctor: &MethodRef,
         bases: &[String],
     ) -> Result<BlockHooks, NativeError> {
+        let hooks = self.constructor_hooks(ctor, bases)?;
+        self.count_default_writes(ctor, &hooks)?;
+        Ok(hooks)
+    }
+
+    /// [`Self::block_hooks`] without the counts of the constructor's own `registerDefaultState`
+    /// calls. The caller owes them ([`Self::count_default_writes`]) unless the block it then
+    /// made keeps the default its constructors registered
+    /// ([`StdHost::constructor_default_kept`]).
+    pub fn constructor_hooks(
+        &mut self,
+        ctor: &MethodRef,
+        bases: &[String],
+    ) -> Result<BlockHooks, NativeError> {
         let chain = self.judged_chain(ctor, bases);
         let hooks = self.settled_block_hooks(chain);
         // Every constructor counts, whether or not its verdict was known.
         if hooks.graph {
             self.record_unknown_host_call(ctor)?;
-        } else {
-            for _ in 0..hooks.intercepted_calls(ctor) {
-                self.record_unknown_host_call(&MethodRef {
-                    owner: BLOCK_CLASS.into(),
-                    name: "registerDefaultState".into(),
-                    descriptor: format!("({STATE_DESC})V"),
-                })?;
-            }
         }
         Ok(hooks)
+    }
+
+    /// Count each `registerDefaultState` call `ctor`'s chain makes under a selected handler.
+    /// A graph hook already counted the whole constructor.
+    pub fn count_default_writes(
+        &mut self,
+        ctor: &MethodRef,
+        hooks: &BlockHooks,
+    ) -> Result<(), NativeError> {
+        if hooks.graph {
+            return Ok(());
+        }
+        for _ in 0..hooks.intercepted_calls(ctor) {
+            self.record_unknown_host_call(&MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "registerDefaultState".into(),
+                descriptor: format!("({STATE_DESC})V"),
+            })?;
+        }
+        Ok(())
     }
 
     /// The kept verdict for `chain`, or the one proved now. Counts nothing.
@@ -2771,6 +2797,50 @@ mod tests {
                 bytes[i + 1] = b'J';
                 assert_eq!(graph_count(&mut session(&changed)), 1, "{class}");
             }
+        }
+    }
+
+    /// A constructor's default writes are counted apart from its verdict, once for each call its
+    /// chain makes. A changed graph counts the constructor itself, and nothing more.
+    #[test]
+    fn verified_block_default_writes_count_apart_from_the_verdict() {
+        for (body, graph) in [
+            (
+                "@Inject(method = \"registerDefaultState\", at = @At(\"RETURN\"))\n\
+                 private void h(BlockState s, CallbackInfo ci) { Counter.bump(); }",
+                false,
+            ),
+            (
+                "@Inject(method = \"<init>\", at = @At(\"RETURN\"))\n\
+                 private void h(CallbackInfo ci) throws Exception { Helper.poke(this); }",
+                true,
+            ),
+        ] {
+            let Some(mut session) = probe_session("Block", body) else {
+                return;
+            };
+            let mut ctx = session.enter();
+            let ctor = MethodRef {
+                owner: FENCE.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            let bases = [BLOCK_CLASS.to_owned(), BEHAVIOUR.to_owned()];
+            let hooks = ctx.constructor_hooks(&ctor, &bases).unwrap();
+            assert_eq!(hooks.graph, graph, "{body}");
+            assert_eq!(
+                ctx.host().unknown_host_call_count(),
+                usize::from(graph),
+                "{body}"
+            );
+            ctx.count_default_writes(&ctor, &hooks).unwrap();
+            let owed = if graph {
+                1
+            } else {
+                hooks.intercepted_calls(&ctor)
+            };
+            assert!(graph || owed > 1);
+            assert_eq!(ctx.host().unknown_host_call_count(), owed, "{body}");
         }
     }
 

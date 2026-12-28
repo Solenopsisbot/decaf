@@ -349,6 +349,11 @@ public final class SystemProperties {
      */
     public static void setFabricLoadLate(String value) {
         Map<String, String> defaults = stockFabricServer ? STOCK_FIXED : Map.of();
+        var declared = stockFabricServer ? DeclaredLaunch.encodings() : Map.<String, String>of();
+        if (!declared.isEmpty()) {
+            declared.putAll(defaults);
+            defaults = Map.copyOf(declared);
+        }
         if (value == null || neoforgeLaunch) {
             launchFixed = defaults;
             return;

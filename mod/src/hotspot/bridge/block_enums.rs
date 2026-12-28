@@ -71,6 +71,15 @@ pub(super) fn adds_family(member: &MethodRef) -> bool {
 }
 
 impl State {
+    /// The `DyeColor` constant the live `obj` is, by its identity.
+    pub(super) fn dye_name(
+        &mut self,
+        env: &mut JNIEnv,
+        obj: &JObject,
+    ) -> Result<Option<String>, Fail> {
+        self.block_enum_name(env, obj, DYE)
+    }
+
     fn block_enum_name(
         &mut self,
         env: &mut JNIEnv,

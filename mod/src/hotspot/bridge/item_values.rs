@@ -777,6 +777,26 @@ impl State {
         Ok(known)
     }
 
+    /// After a counted number, a food, consumable or status effect records its numbers and
+    /// booleans only when the mod's own call instruction pushes them as constants
+    /// (`decaf.rt.ToolNumbers`). For the call dispatched next only: the caller clears it.
+    pub(super) fn prove_food_numbers(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        raw: Option<&JObjectArray>,
+    ) -> Result<(), Fail> {
+        if let Some(raw) = raw.filter(|array| !array.is_null())
+            && route.food_declaration
+            && self.backend.host().wants_food_number_proof(&route.member)
+            && self.pinned_fabric_surface()
+            && self.tool_numbers_known(env, &route.member, raw)?
+        {
+            self.backend.host().prove_block_numbers(&route.member);
+        }
+        Ok(())
+    }
+
     /// Give the host the fields of a mod's own `ToolMaterial` for the tool helper of
     /// `Item.Properties` it is dispatched next. The caller clears them after that call. Anything
     /// else, a material with a number that may be a counted call's 0 included, offers nothing.

@@ -1689,7 +1689,8 @@ public final class Boundary {
                         boolean publicObject = member instanceof Method method
                                 && method.getDeclaringClass() == Object.class
                                 && Modifier.isPublic(method.getModifiers());
-                        if (!publicObject && !realMixinAccessibleMember(member) && !publicKeyConstructor(member)) {
+                        if (!publicObject && !realMixinAccessibleMember(member) && !publicKeyConstructor(member)
+                                && !decaf.rt.fabric.LoaderStorage.answers(member)) {
                             requireLocal(member.getDeclaringClass());
                         }
                     }
@@ -1709,6 +1710,17 @@ public final class Boundary {
                         Object[] supplied = args[2] instanceof Object[] a ? a.clone() : null;
                         args[2] = supplied;
                         GameMixins.observe(member.getName(), cls, supplied != null && supplied.length == 1 ? supplied[0] : null);
+                    }
+                    if ((name.equals("get") || name.equals("newInstance"))
+                            && decaf.rt.fabric.LoaderStorage.answers(member)) {
+                        // The driver runs what is added to the storage on the dispatch thread.
+                        if (!ModThreads.onDispatch()) throw Bridge.refuse(memberKey(member));
+                        if (member instanceof Constructor<?> entry) {
+                            return decaf.rt.fabric.LoaderStorage.construct(entry, (Object[]) args[1]);
+                        }
+                        // The shim's own field holds nothing. The read is for the JDK's checks.
+                        Object ignored = (Object) originalArray.invokeExact(args);
+                        return decaf.rt.fabric.LoaderStorage.read((Field) member, target);
                     }
                     var decision = reflectionRule(member).decision(target);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));

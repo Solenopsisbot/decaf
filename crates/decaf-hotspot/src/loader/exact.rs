@@ -43,6 +43,8 @@ pub struct ExactShim {
     pub why: &'static str,
 }
 
+/// `FabricLoaderImpl`.
+pub const LOADER_IMPL: &str = "net/fabricmc/loader/impl/FabricLoaderImpl";
 /// `ModContainerImpl`.
 pub const CONTAINER_IMPL: &str = "net/fabricmc/loader/impl/ModContainerImpl";
 /// `V1ModMetadata`.
@@ -71,6 +73,15 @@ pub const CUSTOM_VALUE_NULL: &str = "net/fabricmc/loader/impl/metadata/CustomVal
 
 /// The loader classes a host handle may cross as, exactly (module docs).
 pub const LOADER_EXACT_SHIMS: &[ExactShim] = &[
+    ExactShim {
+        class: LOADER_IMPL,
+        is_final: true,
+        overrides: &[],
+        why: "FabricLoaderImpl.INSTANCE is the one loader object, which FabricLoader.getInstance() \
+              and the legacy FabricLoader.INSTANCE also give. The class and its abstract \
+              superclass override none of equals, hashCode and toString, and the FabricLoader \
+              interface has no default method.",
+    },
     ExactShim {
         class: CONTAINER_IMPL,
         is_final: false,
@@ -163,13 +174,14 @@ pub fn loader_exact_shims_present(facts: &Facts) -> bool {
     })
 }
 
-/// The host kinds that stand for one of the loader's own per-run objects: they cross only as
-/// their exact class (a container always as `ModContainerImpl`), never as a `$$Impl` carrier,
-/// and their Java object is kept for the session, as Fabric keeps them for the JVM's lifetime.
+/// The host kinds that stand for one of the loader's own per-run objects: with the gate on they
+/// cross only as their exact class, never as a `$$Impl` carrier, and their Java object is kept for
+/// the session, as Fabric keeps them for the JVM's lifetime.
 pub fn is_loader_singleton_kind(kind: HostKind) -> bool {
     matches!(
         kind,
-        HostKind::FabricModContainer
+        HostKind::FabricLoaderInstance
+            | HostKind::FabricModContainer
             | HostKind::FabricExactMetadata
             | HostKind::FabricExactOrigin
             | HostKind::FabricExactCustomValue
@@ -177,7 +189,8 @@ pub fn is_loader_singleton_kind(kind: HostKind) -> bool {
 }
 
 /// The class a loader handle crosses as with the gate on, or `None` (the bridge then counts
-/// it). A container is a `ModContainerImpl` whatever its handle's class rule says.
+/// it). The loader is a `FabricLoaderImpl` and a container a `ModContainerImpl`, whatever the
+/// handle's class rule says.
 pub fn loader_exact_class(
     facts: &Facts,
     kind: HostKind,
@@ -185,6 +198,7 @@ pub fn loader_exact_class(
 ) -> Option<&'static str> {
     // Each kind crosses only as a class of its own: an origin handle never as a metadata class.
     let class = match (kind, class) {
+        (HostKind::FabricLoaderInstance, _) => LOADER_IMPL,
         (HostKind::FabricModContainer, _) => CONTAINER_IMPL,
         (HostKind::FabricExactMetadata, Some(c @ (V1_MOD_METADATA | BUILTIN_METADATA_WRAPPER)))
         | (HostKind::FabricExactOrigin, Some(c @ MOD_ORIGIN_IMPL))
@@ -279,6 +293,14 @@ mod tests {
         assert_eq!(
             loader_exact_class(&full, HostKind::FabricModContainer, None),
             Some(CONTAINER_IMPL)
+        );
+        assert_eq!(
+            loader_exact_class(&full, HostKind::FabricLoaderInstance, None),
+            Some(LOADER_IMPL)
+        );
+        assert_eq!(
+            loader_exact_class(&Facts::default(), HostKind::FabricLoaderInstance, None),
+            None
         );
         for class in [V1_MOD_METADATA, BUILTIN_METADATA_WRAPPER] {
             assert_eq!(

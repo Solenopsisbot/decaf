@@ -6260,6 +6260,7 @@ mod tests {
         let kept = [
             inject(MINECRAFT_CLASS, "TaskTick", "runTick"),
             inject(queue, "TaskCrash", "delayCrash"),
+            inject(MINECRAFT_CLASS, "TaskGetter", "getUser"),
             redirect("TaskOther", "La/B;c()V"),
             on(
                 MINECRAFT_CLASS,
@@ -6306,6 +6307,12 @@ mod tests {
             ))));
             assert!(!host.client_submit_exact(), "{path} before the entrypoints");
             host.begin_client_entrypoints();
+            // Only a Mixin on the getter itself may run code in it.
+            assert_eq!(
+                host.client_method_kept("getUser"),
+                !path.contains("TaskGetter"),
+                "{path}"
+            );
             host.client_submit_exact()
         };
         for (target, (path, _)) in &kept {

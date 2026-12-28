@@ -743,9 +743,14 @@ final class Policy {
         // FileStreams' modelled streams (Rewrite swaps the class), except the one over a
         // FileDescriptor, which names a host file. A member on one runs only on a modelled
         // stream (Boundary's GUARD), whose overrides answer from the interpreter's model;
-        // anything else counts, as before. getFD is final, so no stream can answer it.
+        // anything else counts, as before. getFD is final, so no stream can answer it. An output
+        // stream over the process's own standard output or error is the exception: FileStreams
+        // gives it the host console, and refuses any other descriptor.
         if (FileStreams.modelledClass(owner) != null) {
-            if (name.equals("<init>")) return type.startsWith("(Ljava/io/FileDescriptor;") ? Action.REFUSE : Action.MODEL;
+            if (name.equals("<init>")) {
+                return type.startsWith("(Ljava/io/FileDescriptor;") && !owner.equals("java/io/FileOutputStream")
+                        ? Action.REFUSE : Action.MODEL;
+            }
             return switch (name) {
                 case "getFD", "wait", "notify", "notifyAll" -> Action.COUNT;
                 // Final on Object: a plain call, whose answer the rewrite maps to the JDK
