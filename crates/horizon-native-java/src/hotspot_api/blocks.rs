@@ -1173,17 +1173,22 @@ impl HostContext<'_, '_> {
         if ctor.owner == bases::BED {
             bases::fields(self.runtime.host, mixed, bases::base(bases::BED)?)?;
         }
-        // A mod may construct DoorBlock, SlabBlock, StairBlock, WallBlock, RotatedPillarBlock
-        // or Block itself. Such a receiver has no mod classes to walk, but the base's own
+        // A mod may construct DoorBlock, SlabBlock, StairBlock, WallBlock, RotatedPillarBlock,
+        // FenceBlock or Block itself. Such a receiver has no mod classes to walk, but the base's own
         // definition is what an inheriting subclass gets: a door's five proven properties
-        // (retain_door needs them), a slab's two, a stair's four, a wall's six, a pillar's
-        // axis and none for Block, whose
+        // (retain_door needs them), a slab's two, a stair's four, a wall's six, a fence's
+        // five, a pillar's axis and none for Block, whose
         // createBlockStateDefinition is empty (0) and whose constructor
         // registers any(), its only state (50..61). Keep other direct game
         // constructors outside the declaration path.
         let direct = match ctor.owner.as_str() {
             BLOCK_CLASS | bases::SLAB | bases::STAIR | bases::WALL | bases::ROTATED_PILLAR => {
                 self.loads_game_block_graph()
+            }
+            FENCE => {
+                self.loads_game_block_graph()
+                    && !self.runtime.host.linked_classes.contains_key(FENCE)
+                    && self.runtime.linked.get(FENCE).is_none()
             }
             bases::DOOR => true,
             _ => false,
@@ -1197,7 +1202,7 @@ impl HostContext<'_, '_> {
             // were proved unable to replace it ([`BlockHooks`]).
             bases::fields(self.runtime.host, mixed, base)?
         } else if ctor.owner == FENCE {
-            if classes.is_empty() || selected.is_some() {
+            if classes.is_empty() && !direct || selected.is_some() {
                 return None;
             }
             inherited_fence(self.runtime.host, mixed)?
@@ -3730,12 +3735,35 @@ mod tests {
             defaults.push(state);
         }
         assert_ne!(defaults[0], defaults[1]);
+        // Better Archeology's rotten fence is a `new FenceBlock(properties)`: the game's own five
+        // properties, and a default of its constructor's (all false).
+        let plan = declare(&mut ctx, FENCE, "07", true).unwrap();
+        assert_eq!(plan.fields().len(), FENCE_FIELDS.len());
+        let host = &mut ctx.runtime.host;
+        assert!(plan.finish(host, &FENCE_FIELDS.map(property)));
+        let owner = format!("{FENCE}#07");
+        let block = Value::Host(host.jvm_block_owners[&owner].block.clone());
+        let state = host.jvm_block_call(&get, &block, &[]).unwrap().unwrap();
+        let Value::Host(handle) = &state else {
+            panic!("typed state")
+        };
+        assert_eq!(host.jvm_block_graph(handle).unwrap().2.len(), 32);
+        assert!(
+            FENCE_FIELDS
+                .iter()
+                .all(
+                    |field| host.block_default_states[&owner][&field.to_ascii_lowercase()]
+                        == "false"
+                )
+        );
         assert_eq!(ctx.host().unknown_host_call_count(), 0);
         // Block.<init> throws without an id, "Block#7" is no JVM object, and
         // a crop has a property nobody read here.
         for (class, serial, id) in [
             (BLOCK_CLASS, "09", false),
             (BLOCK_CLASS, "7", true),
+            (FENCE, "09", false),
+            (FENCE, "7", true),
             (CROP, "09", true),
         ] {
             assert!(
@@ -3747,7 +3775,10 @@ mod tests {
         // NeoForge patches Block, and a jar may bring another class.
         let mut neoforge = StdHost::new();
         neoforge.neoforge_game_classes = Some(true);
-        assert!(declare(&mut session(neoforge).enter(), BLOCK_CLASS, "07", true).is_none());
+        let mut neoforge = session(neoforge);
+        for class in [BLOCK_CLASS, FENCE] {
+            assert!(declare(&mut neoforge.enter(), class, "07", true).is_none());
+        }
         let sources = [
             (
                 "net/minecraft/world/level/block/Block.java",
@@ -3757,17 +3788,27 @@ mod tests {
                 "net/minecraft/world/level/block/state/BlockState.java",
                 "package net.minecraft.world.level.block.state; public class BlockState {}",
             ),
+            (
+                "net/minecraft/world/level/block/FenceBlock.java",
+                "package net.minecraft.world.level.block; public class FenceBlock extends Block {}",
+            ),
         ];
         let Some(classes) = crate::mixin_handlers::testing::javac("direct-block", &sources) else {
             return;
         };
-        for class in [BLOCK_CLASS, STATE] {
+        for (class, made) in [
+            (BLOCK_CLASS, BLOCK_CLASS),
+            (STATE, BLOCK_CLASS),
+            (BLOCK_CLASS, FENCE),
+            (STATE, FENCE),
+            (FENCE, FENCE),
+        ] {
             let mut host = StdHost::new();
             host.link_classes("fixture", [ClassFile::parse(&classes[class]).unwrap()])
                 .unwrap();
             assert!(
-                declare(&mut session(host).enter(), BLOCK_CLASS, "07", true).is_none(),
-                "{class}"
+                declare(&mut session(host).enter(), made, "07", true).is_none(),
+                "{class} {made}"
             );
         }
     }
