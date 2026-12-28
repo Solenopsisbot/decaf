@@ -279,6 +279,12 @@ pub struct SelectedMixin {
     /// It targets `Item` and its file, from the mods' own jars, is one of
     /// `item_fuel::CONSTRUCTOR_READ`. Only [`StdHost::item_constructor_read`] reads it.
     pub(crate) item_constructor_read: bool,
+    /// It targets `Item`, and its file and those of all it runs in the constructor, from the mods'
+    /// own jars, are one of `item_constructors::PINS`. Only [`StdHost::item_constructor_pinned`]
+    /// reads it.
+    pub(crate) item_constructor_pinned: bool,
+    /// Whether its field and static initializers do nothing the game could see.
+    pub(crate) initializers: crate::inert_initializers::Initializers,
     /// Writes of CODEC in the handler refer only to fields declared by unrelated
     /// mod classes. Does not discharge a truncated walk or any other check.
     separate_biome_codecs: bool,
@@ -682,6 +688,11 @@ impl Selection {
                 item_constructor_read: targets.contains(crate::ITEM_CLASS)
                     && lookup(mixin)
                         .is_some_and(|file| crate::item_fuel::constructor_file_read(mixin, file)),
+                item_constructor_pinned: targets.contains(crate::ITEM_CLASS)
+                    && crate::item_constructors::pinned(mixin, lookup),
+                initializers: lookup(mixin)
+                    .map(|file| crate::inert_initializers::Initializers::of(file, lookup))
+                    .unwrap_or_default(),
                 main_argument_unread: lookup(mixin)
                     .filter(|_| targets.contains(CLIENT_MAIN))
                     .map(argument_unread)
@@ -909,7 +920,9 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v28");
+        sink(b"game-mixin-selection-v29");
+        crate::inert_initializers::feed_cache_schema(&mut sink);
+        crate::item_constructors::feed_cache_schema(&mut sink);
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
             sink(name.as_bytes());
             sink(handler.as_bytes());
@@ -1737,7 +1750,7 @@ pub(crate) fn plain_inject(member: &MemberSummary, kind: &str) -> bool {
 
 /// An injector that replaces a call, one of its arguments or its result, at whole literal
 /// targets that do not name `kept`. Every other instruction of the target method still runs.
-fn replaces_other_calls(member: &MemberSummary, kind: &str, kept: Option<&str>) -> bool {
+pub(crate) fn replaces_other_calls(member: &MemberSummary, kind: &str, kept: Option<&str>) -> bool {
     matches!(
         kind,
         "Redirect" | "WrapOperation" | "ModifyArg" | "ModifyArgs" | "ModifyExpressionValue"
@@ -2675,7 +2688,12 @@ fn recolors_builders(m: &SelectedMixin) -> Option<String> {
 
 /// Whether `member` may have code in, or in place of, `owner.name(descriptor)`
 /// ([`StdHost::game_method_unselected`]).
-fn may_run_in(member: &MemberSummary, owner: &str, name: &str, descriptor: &str) -> bool {
+pub(crate) fn may_run_in(
+    member: &MemberSummary,
+    owner: &str,
+    name: &str,
+    descriptor: &str,
+) -> bool {
     let named = |n: &str, d: Option<&str>| n == name && d.is_none_or(|d| d == descriptor);
     match member.role {
         Role::Shadow
@@ -3145,7 +3163,7 @@ impl StdHost {
                         !e.writes
                             .iter()
                             .any(|f| f.name == name && f.descriptor == descriptor)
-                            && !(e.cut && (world || names))
+                            && !(e.cut && (world || names || member.of_unknown_injector()))
                             && !(member.role == Role::Accessor
                                 && member.descriptor.ends_with(")V")
                                 && member.selectors.iter().any(|sel| sel.may_select(name)))
@@ -4363,6 +4381,42 @@ impl StdHost {
         })
     }
 
+    /// Whether every method the vanilla item class `owner` inherits still answers as it does in
+    /// 26.3, by the same rule as [`Self::game_method_untouched`]. A Mixin overrides one by merging
+    /// a method of its name (an accessor's own name included), or by an interface with a default
+    /// the superclasses do not implement (`FeatureElement.isEnabled`). No method of `Item`, of
+    /// what it extends or of the interfaces Fabric API gives it has a `$` in its name, lambdas
+    /// aside, so a merged name with one overrides nothing, unless a Mixin on `Item` adds it there.
+    pub(crate) fn game_item_overrides_nothing(&self, owner: &str) -> bool {
+        let on_item = |name: &str| match &*self.game_mixins {
+            GameMixins::Selected(selection) => selection
+                .on(crate::ITEM_CLASS)
+                .iter()
+                .any(|m| m.summary.members.iter().any(|member| member.name == name)),
+            _ => false,
+        };
+        self.game_member_untouched(owner, "<inherited methods>", &|m| {
+            if let Some(added) = m.summary.interfaces.first() {
+                return Some(format!("it adds {added}"));
+            }
+            m.summary
+                .members
+                .iter()
+                .find(|member| {
+                    let merged = match member.role {
+                        Role::Merged | Role::Overwrite | Role::Accessor | Role::Invoker => true,
+                        Role::Injector(_)
+                        | Role::Shadow
+                        | Role::Initializer
+                        | Role::StaticInitializer => false,
+                    };
+                    let lambda = member.name.starts_with("lambda$");
+                    merged && !lambda && (!member.name.contains('$') || on_item(&member.name))
+                })
+                .map(|member| format!("{:?} {}", member.role, member.name))
+        })
+    }
+
     /// [`Self::game_final_field_kept`] by the same rule as [`Self::game_method_untouched`]: no
     /// Mixin on `owner` takes `final` off the field or has a setter for it.
     pub(crate) fn game_field_untouched(&self, owner: &str, name: &str, descriptor: &str) -> bool {
@@ -4444,7 +4498,7 @@ impl StdHost {
     }
 
     /// Whether `touches` finds nothing in any Mixin on `owner` or in the super-Mixins it extends.
-    fn game_member_untouched(
+    pub(crate) fn game_member_untouched(
         &self,
         owner: &str,
         member: &str,
@@ -4721,6 +4775,15 @@ impl StdHost {
                 .any(|m| m.item_constructor_read && m.summary.mixin == mixin),
             _ => false,
         }
+    }
+
+    /// Whether `mixin` is selected for `Item`, and its file and those of all it runs in the
+    /// constructor are one of `item_constructors::PINS`.
+    pub(crate) fn item_constructor_pinned(&self, mixin: &str) -> bool {
+        matches!(&*self.game_mixins, GameMixins::Selected(selection) if selection
+            .on(crate::ITEM_CLASS)
+            .iter()
+            .any(|m| m.item_constructor_pinned && m.summary.mixin == mixin))
     }
 
     /// [`Self::game_method_exact`] for a method of a `Properties` builder and every method of the
@@ -5847,6 +5910,8 @@ mod tests {
                 locked_pool_codec: false,
                 ingredient_codec: false,
                 item_constructor_read: false,
+                item_constructor_pinned: false,
+                initializers: Default::default(),
                 separate_biome_codecs: false,
             };
             let mut host = StdHost::new();
@@ -6011,6 +6076,8 @@ mod tests {
                 locked_pool_codec: false,
                 ingredient_codec: false,
                 item_constructor_read: false,
+                item_constructor_pinned: false,
+                initializers: Default::default(),
                 separate_biome_codecs: false,
             };
             let selection = Selection {
@@ -6227,6 +6294,8 @@ mod tests {
                 locked_pool_codec: false,
                 ingredient_codec: false,
                 item_constructor_read: false,
+                item_constructor_pinned: false,
+                initializers: Default::default(),
                 separate_biome_codecs: false,
             };
             let selection = Selection {
@@ -6683,6 +6752,181 @@ mod tests {
         // An unread Mixin, and a selection not read yet, may do anything.
         assert!(!decided("OwnField", false, true));
         assert!(!decided("OwnField", true, false));
+    }
+
+    /// An annotation nothing here knows may make an injector of a method, and adds nothing else.
+    /// Each member below makes its gate refuse without one, by a role that is not an injector's,
+    /// and must do so with one. A helper that only the annotation can make an injector of is
+    /// refused with it alone.
+    #[test]
+    fn an_unknown_annotation_leaves_a_members_own_role_to_every_gate() {
+        const HOLDER: &str = "net/minecraft/world/level/block/state/StateHolder";
+        const TYPE: &str = "net/minecraft/world/entity/EntityType";
+        const ITEM: &str = "net/minecraft/world/item/Item";
+        const EGG: &str = "net/minecraft/world/item/SpawnEggItem";
+        const WINDOW: &str = "Lcom/mojang/blaze3d/platform/Window;";
+        const TEXT: &str = "Ljava/lang/String;";
+        type Gate = fn(&StdHost) -> bool;
+        let final_kept: Gate = |host| host.game_final_field_kept(ITEM, "descriptionId", TEXT);
+        let untouched: Gate = |host| host.game_field_untouched(ITEM, "descriptionId", TEXT);
+        let static_kept: Gate = |host| host.game_static_final_kept(ITEM, "CODEC", "Lx/Codec;");
+        let to_string: Gate =
+            |host| host.game_method_untouched(ITEM, "toString", "()Ljava/lang/String;", &|_| false);
+        let inherited: Gate = |host| host.game_item_overrides_nothing(EGG);
+        let left: Gate = |host| host.game_initializers_leave(ITEM, "descriptionId", TEXT);
+        let products: Gate = StdHost::entity_products_distinct;
+        let window: Gate = |host| host.client_field_unstored("window", WINDOW);
+        let arrays: Gate = |host| match host.game_mixins() {
+            GameMixins::Selected(selection) => selection.array_accessors().is_empty(),
+            _ => panic!("no selection"),
+        };
+        let set = "@Accessor(\"descriptionId\") abstract void demo$set(String id);";
+        let open = "@Mutable @Accessor(\"descriptionId\") abstract void demo$set(String id);";
+        // Whether the member is refused without the annotation, and with it.
+        let cases: [(&str, Gate, &str, bool, bool); 18] = [
+            (ITEM, final_kept, set, true, true),
+            (ITEM, final_kept, open, true, true),
+            (ITEM, untouched, set, true, true),
+            (ITEM, untouched, open, true, true),
+            (
+                ITEM,
+                static_kept,
+                "@Mutable @Accessor(\"CODEC\") static void demo$set(Object codec) {}",
+                true,
+                true,
+            ),
+            (
+                ITEM,
+                to_string,
+                "@Overwrite public String toString() { return null; }",
+                true,
+                true,
+            ),
+            (
+                EGG,
+                inherited,
+                "@Overwrite public String toString() { return null; }",
+                true,
+                true,
+            ),
+            (
+                EGG,
+                inherited,
+                "@Accessor(\"requiredFeatures\") abstract Object requiredFeatures();",
+                true,
+                true,
+            ),
+            (
+                TYPE,
+                products,
+                "@Overwrite public boolean equals(Object other) { return true; }",
+                true,
+                true,
+            ),
+            (
+                TYPE,
+                products,
+                "public int hashCode() { return 1; }",
+                true,
+                true,
+            ),
+            (
+                MINECRAFT_CLASS,
+                window,
+                "@Accessor(\"window\") abstract void demo$set(com.mojang.blaze3d.platform.Window window);",
+                true,
+                true,
+            ),
+            (
+                HOLDER,
+                arrays,
+                "@Accessor(\"propertyKeys\") abstract net.minecraft.world.level.block.state.properties.Property[] demo$keys();",
+                true,
+                true,
+            ),
+            (
+                ITEM,
+                to_string,
+                "private void demo$helper() {}",
+                false,
+                true,
+            ),
+            (
+                ITEM,
+                static_kept,
+                "private void demo$helper() {}",
+                false,
+                true,
+            ),
+            (
+                MINECRAFT_CLASS,
+                window,
+                "private void demo$helper() {}",
+                false,
+                true,
+            ),
+            // No injector takes `final` off, stores before the constructor's own code or gives the
+            // class a method.
+            (
+                ITEM,
+                final_kept,
+                "private void demo$helper() {}",
+                false,
+                false,
+            ),
+            (ITEM, left, "private void demo$helper() {}", false, false),
+            (
+                EGG,
+                inherited,
+                "private void demo$helper() {}",
+                false,
+                false,
+            ),
+        ];
+        let mut sources = vec![
+            (
+                "other/Tag.java".to_owned(),
+                "package other; import java.lang.annotation.*; \
+                 @Retention(RetentionPolicy.RUNTIME) public @interface Tag {}"
+                    .to_owned(),
+            ),
+            (
+                "com/mojang/blaze3d/platform/Window.java".to_owned(),
+                "package com.mojang.blaze3d.platform; public class Window {}".to_owned(),
+            ),
+            (
+                "net/minecraft/world/level/block/state/properties/Property.java".to_owned(),
+                "package net.minecraft.world.level.block.state.properties; public class Property {}"
+                    .to_owned(),
+            ),
+        ];
+        for (at, (target, _, member, _, _)) in cases.iter().enumerate() {
+            for (kind, tag) in [("Plain", ""), ("Tagged", "@other.Tag ")] {
+                sources.push(mixin(
+                    &format!("{kind}{at}"),
+                    &target.replace('/', "."),
+                    &format!("public abstract class {kind}{at} {{ {tag}{member} }}"),
+                ));
+            }
+        }
+        let Some(classes) = classes(&sources) else {
+            return;
+        };
+        let mut wrong = Vec::new();
+        for (at, (target, gate, member, plain, tagged)) in cases.into_iter().enumerate() {
+            for (kind, refused) in [("Plain", plain), ("Tagged", tagged)] {
+                let name = format!("demo/{kind}{at}");
+                let mut host = host(&classes, &[(&name, target)]);
+                host.set_launch_mixin_decisions(
+                    crate::LaunchMixinDecisions::parse(&[format!("{name}\t0\t{target}")]).unwrap(),
+                );
+                host.begin_client_entrypoints();
+                if gate(&host) == refused {
+                    wrong.push(format!("{at} {kind} {target}: {member}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// An option's constructor and value stand under the accessors real packs select (C2ME's
@@ -11794,6 +12038,11 @@ mod tests {
                 assert_eq!(before.locked_pool_codec, after.locked_pool_codec);
                 assert_eq!(before.ingredient_codec, after.ingredient_codec);
                 assert_eq!(before.item_constructor_read, after.item_constructor_read);
+                assert_eq!(
+                    before.item_constructor_pinned,
+                    after.item_constructor_pinned
+                );
+                assert_eq!(before.initializers, after.initializers);
                 assert_eq!(before.separate_biome_codecs, after.separate_biome_codecs);
                 assert_eq!(before.summary.members.len(), after.summary.members.len());
                 for (a, b) in before.summary.members.iter().zip(&after.summary.members) {
@@ -12195,6 +12444,13 @@ mod codec {
             self.bool(m.locked_pool_codec);
             self.bool(m.ingredient_codec);
             self.bool(m.item_constructor_read);
+            self.bool(m.item_constructor_pinned);
+            for stores in [&m.initializers.instance, &m.initializers.class] {
+                self.bool(stores.is_some());
+                if let Some(stores) = stores {
+                    self.pairs(stores);
+                }
+            }
             self.bool(m.separate_biome_codecs);
             let s = &*m.summary;
             self.string(&s.mixin);
@@ -12651,6 +12907,18 @@ mod codec {
             let locked_pool_codec = self.bool()?;
             let ingredient_codec = self.bool()?;
             let item_constructor_read = self.bool()?;
+            let item_constructor_pinned = self.bool()?;
+            let mut stores = || {
+                Some(if self.bool()? {
+                    Some(self.pairs()?)
+                } else {
+                    None
+                })
+            };
+            let initializers = crate::inert_initializers::Initializers {
+                instance: stores()?,
+                class: stores()?,
+            };
             let separate_biome_codecs = self.bool()?;
             let mixin = self.string()?;
             let targets_len = self.len()?;
@@ -12780,6 +13048,8 @@ mod codec {
                 locked_pool_codec,
                 ingredient_codec,
                 item_constructor_read,
+                item_constructor_pinned,
+                initializers,
                 separate_biome_codecs,
                 summary: Arc::new(MixinSummary {
                     mixin,

@@ -3984,6 +3984,9 @@ mod tests {
             // argument mask, and (frame id, pc) pairs.
             "counted_numeric_answered",
             "counted_value_answered",
+            // The key of the item a constructor is about to run on (`item_constructors.rs`), which
+            // that call holds, and a flag.
+            "item_under_construction",
             "clean_primitive_args",
             // The next tool helper's material fields (`tool_inputs.rs`), cleared when it returns.
             "tool_inputs",

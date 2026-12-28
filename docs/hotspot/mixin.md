@@ -1600,6 +1600,45 @@ DECAF_BLOCK_CACHE_JARS=/path/to/pack/jars cargo test --locked -p horizon-native-
     --ignored real_shape_mixins_open_the_compared_calls
 ```
 
+### Item constructors
+
+The host answers `new Item(properties)`, `new BlockItem(block, properties)` and the constructors of
+`SpawnEggItem`, `ArrowItem` and `FoodOnAStickItem` by keeping the builder's record for the new item, which its
+registration then declares. All five end in `Item.<init>`. `item_constructors.rs` lists every game class whose code
+or statics that constructor uses (`ITEMS`, `ROWS`). Each selected Mixin on one of them is taken to reach the
+constructor, which is then counted with nothing recorded, unless each part of the Mixin is shown not to:
+
+- no injector, overwrite or merged method selects one of the listed methods, nor has an accessor or invoker the name
+  and descriptor of one, since Mixin merges those like methods. The list has `Item.<init>`, the subclass's own
+  constructor, `hashCode`, and all they call: the builder's, the registry's, `Holder.Reference`'s, `Component`'s and
+  `DataComponentInitializers`';
+- no injector is in the `<clinit>` of the item's own class. In another class's, it is a plain `@Inject` or replaces a
+  call that makes none of the statics the constructor reads, and nothing opens or sets those statics;
+- the Mixin's field initializers, where the constructor makes the class, and its static ones do nothing the game could
+  see (`inert_initializers.rs`). Mixin copies both into the target, calls included. Each instruction on each path must
+  be known: constants, fresh JDK collections, boxes, clocks, loggers, and stores in fields the Mixin itself adds. Any
+  other call counts the constructor, and so does any call given `this`. An interface the Mixin adds may have no
+  `<clinit>`.
+
+Code a mod runs elsewhere is outside the rule, whichever class it is in: it is no part of the constructor.
+
+Five Mixins on `Item` do run in the constructor and were read (`PINS`). Each is known by the SHA-256 of its own file
+and of every mod class its code there calls, in the mods' own jars. Fabric's item API and Architectury note settings
+of their own. Fabric's transfer API makes the item's blank variant, which calls the item's `hashCode`, so an item class
+with its own is counted. AdventureZ asks Loader whether another mod is present. Core Lib drops the component
+initializer of its own `BaseItem` and `BaseBlockItem`. For Core Lib's and the transfer API's the bridge tells the host the
+classes of a mod's own item, and whether it has its own `hashCode`, before the constructor.
+
+When a Mixin names one of the three subclasses, its constructor also stays counted unless no Mixin gives the class a
+method the item would otherwise inherit, since the host answers `asItem`, `isEnabled`, `toString` and others as
+`Item`'s. A merged method, an overwrite or an accessor whose name has no `$` counts, and so do an added interface and
+a name that a Mixin on `Item` also adds. No inherited vanilla or Fabric API method has a `$` in its name.
+
+A method whose annotation is neither one of Mixin's or MixinExtras' nor known to be plain (`@Deprecated`,
+`@Nullable`, `@Environment`) may be an injector a mod registered itself (`InjectionInfo.register`). It keeps its own
+role for every gate, a setter or an overwrite for one, and has beside it a second summary: an injector that may go
+into any method and whose code was not read (`mixin_handlers.rs`, `custom_injector`).
+
 ### `Vec3` coordinates
 
 `new Vec3(x, y, z)` keeps its three numbers and a read of `x`, `y` or `z` gives them back
