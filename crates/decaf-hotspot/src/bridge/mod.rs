@@ -9468,6 +9468,7 @@ impl Backend {
                 | HostKind::FileToIdConverter
                 | HostKind::DataComponentPatch
                 | HostKind::FabricBooleanRuleBuilder
+                | HostKind::FabricSingleVersionPredicate
                 | HostKind::Component)
                 || h.class() == Some("net/fabricmc/fabric/api/attachment/v1/AttachmentType")
                 || h.is_vanilla_entity_type()
@@ -11848,6 +11849,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::FileToIdConverter
             | HostKind::DataComponentPatch
             | HostKind::FabricAnyVersionPredicate
+            | HostKind::FabricSingleVersionPredicate
             | HostKind::CommandRequirement
             | HostKind::CommandSource
             | HostKind::BlockStateProperty
@@ -12032,6 +12034,11 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
             "pinned: reachable from V1ModMetadata.version / BuiltinModMetadata.version in FabricLoaderImpl for JVM lifetime (fresh Version.parse results are excluded by should_session_pin)",
         ),
         why: "super=util/version/SemanticVersionImpl, ifaces=[SemanticVersion]; toString/equals/hashCode are shim bridge stubs in 70d9b323f/fabric",
+    },
+    ExactShimEntry {
+        class: SINGLE_VERSION_PREDICATE,
+        pin: PinPolicy::ValueObject("a new object per VersionPredicate.parse, no static owner"),
+        why: "Loader 0.20.1 and fdcd7c055 shim extend Object, implement VersionPredicate and PredicateTerm and inherit only Predicate.and/negate/or defaults. Shim toString/equals/hashCode and both test descriptors route to the host.",
     },
     ExactShimEntry {
         class: "net/minecraft/network/chat/MutableComponent",
@@ -12230,6 +12237,9 @@ fn is_identity_hashed_registry_object(handle: &HostRef) -> bool {
 
 const ANY_VERSION_PREDICATE: &str =
     "net/fabricmc/loader/impl/util/version/VersionPredicateParser$AnyVersionPredicate";
+
+const SINGLE_VERSION_PREDICATE: &str =
+    "net/fabricmc/loader/impl/util/version/VersionPredicateParser$SingleVersionPredicate";
 
 const INTERACTION_SUCCESS: &str = "net/minecraft/world/InteractionResult$Success";
 const INTERACTION_FAIL: &str = "net/minecraft/world/InteractionResult$Fail";
@@ -13023,6 +13033,14 @@ pub(crate) const REAL_INHERITED_DEFAULTS: &[(&str, &[&str])] = &[
     ),
     (
         ANY_VERSION_PREDICATE,
+        &[
+            "java/util/function/Predicate#and(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
+            "java/util/function/Predicate#negate()Ljava/util/function/Predicate;",
+            "java/util/function/Predicate#or(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
+        ],
+    ),
+    (
+        SINGLE_VERSION_PREDICATE,
         &[
             "java/util/function/Predicate#and(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
             "java/util/function/Predicate#negate()Ljava/util/function/Predicate;",
@@ -15689,6 +15707,7 @@ mod lock_tests {
             HostKind::ResourceKey,
             HostKind::FabricVersion,
             HostKind::FabricAnyVersionPredicate,
+            HostKind::FabricSingleVersionPredicate,
             HostKind::NeoForgeModInfo,
             HostKind::RegistryHolder,
             HostKind::RegistryBuilder,
@@ -15705,11 +15724,13 @@ mod lock_tests {
             super::exact_shim_entry(super::ANY_VERSION_PREDICATE).map(|entry| entry.pin),
             Some(super::PinPolicy::Always(_))
         ));
-        for other in ["Single", "Multi"] {
-            assert!(!super::is_verified_exact_shim(&format!(
-                "net/fabricmc/loader/impl/util/version/VersionPredicateParser${other}VersionPredicate"
-            )));
-        }
+        assert!(matches!(
+            super::exact_shim_entry(super::SINGLE_VERSION_PREDICATE).map(|entry| entry.pin),
+            Some(super::PinPolicy::ValueObject(_))
+        ));
+        assert!(!super::is_verified_exact_shim(
+            "net/fabricmc/loader/impl/util/version/VersionPredicateParser$MultiVersionPredicate"
+        ));
         // Explicit verified exact-shim allow-list admits only audited classes.
         for verified in [
             "net/neoforged/fml/loading/FMLLoader",

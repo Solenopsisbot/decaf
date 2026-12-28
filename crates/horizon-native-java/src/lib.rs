@@ -13579,6 +13579,18 @@ impl Host for StdHost {
         {
             return fabric_version::parse_client(args, next_object).map(Ok);
         }
+        // Loader's own code, the same on both sides. `*` is answered with the other statics.
+        if receiver.is_none()
+            && r.owner == fabric_version::PREDICATE
+            && r.name == "parse"
+            && r.descriptor
+                == "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/version/VersionPredicate;"
+            && self.real_fabric_selection
+            && self.fabric_exact_mode()
+            && let Some(predicate) = fabric_version::parse_single(args, next_object)
+        {
+            return Some(Ok(predicate));
+        }
         let mut numbers = jar_object::Numbers::new(next_object);
         let answer =
             if let Some(answer) = self.select_property_call(r, receiver, args, &mut numbers) {

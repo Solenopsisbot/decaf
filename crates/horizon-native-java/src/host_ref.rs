@@ -890,6 +890,8 @@ pub enum HostKind {
     NeoForgePermissionType,
     /// Fabric Loader's single AnyVersionPredicate.INSTANCE, keyed by the empty string.
     FabricAnyVersionPredicate,
+    /// Fabric Loader's `SingleVersionPredicate`: an allocation number and the term's text.
+    FabricSingleVersionPredicate,
     /// A public static final category, keyed by field name.
     GameRuleCategory,
     /// A Fabric BooleanRuleBuilder allocation. The serial belongs to its host.
@@ -3567,6 +3569,14 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Fixed(crate::fabric_version::ANY_PREDICATE),
         canonical: canonical_when_empty,
         methods: &crate::fabric_version::PREDICATE_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricSingleVersionPredicate,
+        tag: "f1ver",
+        class: ClassRule::Fixed(crate::fabric_version::SINGLE_PREDICATE),
+        // Each parse makes a new object, with its own allocation number.
+        canonical: always_canonical,
+        methods: &crate::fabric_version::SINGLE_PREDICATE_METHODS,
     },
     KindInfo {
         kind: HostKind::GameRuleCategory,

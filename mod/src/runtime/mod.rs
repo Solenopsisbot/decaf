@@ -13582,6 +13582,18 @@ impl Host for StdHost {
         {
             return fabric_version::parse_client(args, next_object).map(Ok);
         }
+        // Loader's own code, the same on both sides. `*` is answered with the other statics.
+        if receiver.is_none()
+            && r.owner == fabric_version::PREDICATE
+            && r.name == "parse"
+            && r.descriptor
+                == "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/version/VersionPredicate;"
+            && self.real_fabric_selection
+            && self.fabric_exact_mode()
+            && let Some(predicate) = fabric_version::parse_single(args, next_object)
+        {
+            return Some(Ok(predicate));
+        }
         let mut numbers = jar_object::Numbers::new(next_object);
         let answer =
             if let Some(answer) = self.select_property_call(r, receiver, args, &mut numbers) {
@@ -75232,6 +75244,8 @@ mod vendored_clinit_inputs_26_3_tsv;
 mod vendored_clinit_methods_26_3_tsv;
 #[path = "fabric_server_bootstrap_classes_26_3.txt.rs"]
 mod vendored_fabric_server_bootstrap_classes_26_3_txt;
+#[path = "fabric_version_predicate_java25.txt.rs"]
+mod vendored_fabric_version_predicate_java25_txt;
 #[path = "game_rules_dedicated_oracle.tsv.rs"]
 mod vendored_game_rules_dedicated_oracle_tsv;
 #[path = "game_rules_oracle.tsv.rs"]

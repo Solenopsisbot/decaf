@@ -7690,6 +7690,83 @@ public final class Types {
     }
 }
 
+/// `VersionPredicate.parse` of one semantic term tests an installed mod's version as Loader does,
+/// on both sides. Two terms, a wildcard and any read of the predicate itself stay counted, and a
+/// null version (Loader throws) gives no answer.
+#[test]
+#[ignore = "requires real Fabric API, runtime and release shims"]
+fn a_single_term_version_predicate_tests_an_installed_version() {
+    let i = inputs();
+    let parse = "net/fabricmc/loader/api/metadata/version/VersionPredicate#parse(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/version/VersionPredicate;";
+    for server in [false, true] {
+        let w = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "singlepredicate",
+            None,
+            Some((
+                "fx/Versions.java",
+                r#"package fx;
+import java.util.function.Predicate;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.Version;
+import net.fabricmc.loader.api.metadata.version.VersionPredicate;
+public final class Versions {
+    private static void check(boolean value) { if (!value) throw new AssertionError(); }
+    private static Version loader() {
+        return FabricLoader.getInstance().getModContainer("fabricloader").orElseThrow().getMetadata().getVersion();
+    }
+    public static void single() throws Exception {
+        Version v = loader();
+        check(v.getFriendlyString().equals("0.20.1"));
+        for (String text : new String[]{">=0.20.1", ">=0.7.0", "<0.21", "0.20.1", "~0.20.0", " ^0.1 "})
+            check(VersionPredicate.parse(text).test(v));
+        for (String text : new String[]{">0.20.1", "<=0.20.0", "=0.20", ">=1", "~0.19.9"})
+            check(!VersionPredicate.parse(text).test(v));
+        VersionPredicate p = VersionPredicate.parse(">=0.7.0");
+        check(p != VersionPredicate.parse(">=0.7.0") && p instanceof VersionPredicate.PredicateTerm);
+        Predicate<Version> old = p.negate();
+        check(!old.test(v) && p.and(x -> true).test(v));
+    }
+    public static void two() throws Exception { VersionPredicate.parse(">=0.7.0 <1").test(loader()); }
+    public static void wildcard() throws Exception { VersionPredicate.parse("0.x").test(loader()); }
+    public static void missing() throws Exception { VersionPredicate.parse(">=1").test(null); }
+    public static void same() throws Exception {
+        if (VersionPredicate.parse(">=1").equals(VersionPredicate.parse(">=1"))) System.out.println("equal");
+    }
+}"#,
+            )),
+            json!({"main":["fx.Versions::single","fx.Versions::two","fx.Versions::wildcard","fx.Versions::missing","fx.Versions::same"]}),
+        );
+        let r = if server {
+            server_report(&i, w.path(), &[&jar])
+        } else {
+            client_report(&i, w.path(), &[&jar])
+        };
+        let failed: Vec<&str> = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row.as_str().unwrap())
+            .collect();
+        assert_eq!(failed.len(), 4, "{failed:?}");
+        for (row, (name, why)) in failed.iter().zip([
+            ("two", parse),
+            ("wildcard", parse),
+            ("missing", "#test("),
+            ("same", "#equals("),
+        ]) {
+            assert!(
+                row.contains(&format!("fx.Versions::{name}")) && row.contains(why),
+                "{failed:?}"
+            );
+        }
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        assert!(calls.contains(&json!([parse, 2])), "{calls:?}");
+    }
+}
+
 const POI_STATES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes#registerBlockStates(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";
 
 fn poi_calls(r: &Value) -> u64 {

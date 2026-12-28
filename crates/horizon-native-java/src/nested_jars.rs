@@ -1380,7 +1380,7 @@ fn semantic_string(components: &[i64], prerelease: Option<&str>) -> String {
     value
 }
 
-fn fabric_predicate_matches(range: &str, version: Option<&str>) -> Option<bool> {
+pub(crate) fn fabric_predicate_matches(range: &str, version: Option<&str>) -> Option<bool> {
     // `VersionParser.parse` throws "Version must be a non-empty string!" for
     // an empty version, so there is no answer to give.
     let version = version.filter(|version| !version.is_empty())?;
