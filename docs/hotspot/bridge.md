@@ -523,8 +523,14 @@ The bridge checks selected mixins on the constructor owner, JVM bases,
 state definition, builder and state classes before publishing a graph.
 A hook on construction or a modeled state operation, or an unresolved
 selector, counts the constructor and prevents publication. A hook on
-`registerDefaultState` alone counts the implicit and explicit writes and
+`registerDefaultState` alone counts the explicit writes and
 counts every default read unless the initial field is proved unchanged.
+The writes inside the constructor count too, once it has ended, unless its
+definition was published, the handler is proved below to leave that block
+alone, and the state the vanilla constructor registers is known. Then the
+stored default is the game's, reads answer it, and nothing is unknown
+(`StdHost::constructor_default_kept`). A constructor that fails, publishes
+nothing or runs under any other handler counts as before.
 Before any explicit write, Block and HorizontalDirectionalBlock retain
 the initial state if the sole RETURN handler exits on a property absent
 from the complete graph. This requires an exact hasProperty branch and

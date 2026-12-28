@@ -366,6 +366,7 @@ impl State {
         &mut self,
         env: &mut JNIEnv,
         recv: &JObject,
+        receiver: &Value,
         ctor: &MethodRef,
     ) -> Result<BlockHooks, Fail> {
         let mut bases = Vec::new();
@@ -391,10 +392,38 @@ impl State {
         let hooks = self
             .backend
             .model_context()
-            .block_hooks(ctor, &bases)
+            .constructor_hooks(ctor, &bases)
             .map_err(native_fail)?;
-        self.backend.host_calls += hooks.intercepted_calls(ctor) as u64;
+        let intercepted = hooks.intercepted_calls(ctor);
+        self.backend.host_calls += intercepted as u64;
+        if !hooks.graph && intercepted != 0 {
+            self.backend.default_writes_open =
+                Some((receiver.clone(), ctor.clone(), hooks.clone()));
+        }
         Ok(hooks)
+    }
+
+    /// The end of a boxed call, however it ended: count the `registerDefaultState` calls of the
+    /// block constructor it ran, unless the selected handler is proved to leave this block alone
+    /// and the state its constructors registered is known. Then the default is answered as the
+    /// game keeps it, and nothing is unknown.
+    pub(super) fn settle_default_writes(&mut self) -> Result<(), Fail> {
+        let Some((receiver, ctor, hooks)) = self.backend.default_writes_open.take() else {
+            return Ok(());
+        };
+        if self.backend.host().constructor_default_kept(&receiver) {
+            // The handler still ran in the game: the file epoch hears of it as before.
+            self.backend.note_hooked_members(&[(
+                BLOCK,
+                "registerDefaultState",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)V",
+            )]);
+            return Ok(());
+        }
+        self.backend
+            .model_context()
+            .count_default_writes(&ctor, &hooks)
+            .map_err(native_fail)
     }
 
     fn count_block_call(&mut self, member: &MethodRef) -> Result<(), Fail> {

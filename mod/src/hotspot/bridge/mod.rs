@@ -564,6 +564,9 @@ pub struct Backend {
     /// The boxed call being answered is one `poi_types.rs` may answer whole, so whether it
     /// exposes the map is decided when it was not (`State::boxed_answer`).
     poi_register_open: bool,
+    /// The boxed call being answered is a block constructor under a `registerDefaultState`
+    /// handler, and whether its default writes count is not known yet (`State::boxed_answer`).
+    default_writes_open: Option<(Value, MethodRef, hotspot_api::blocks::BlockHooks)>,
     /// A mod stored `PoiTypes.TYPE_BY_STATE` itself, so a `put` may do anything. Never cleared.
     poi_map_replaced: bool,
     /// Something may have taken an id out of a registry (`registry_keys.rs`). Never cleared.
@@ -2537,6 +2540,7 @@ impl State {
             raw_component_builders: HashSet::new(),
             poi_map_exposed: false,
             poi_register_open: false,
+            default_writes_open: None,
             poi_map_replaced: false,
             registry_keys_exposed: false,
             brush_behavior_exposed: false,
@@ -7893,6 +7897,11 @@ impl State {
         args: Option<&JObjectArray>,
     ) -> Result<Produced<'l>, Fail> {
         let answer = self.boxed_route_answer(env, id, kind, recv, args);
+        // A failed call keeps its own failure: the count is made either way.
+        let answer = match self.settle_default_writes() {
+            Err(fail) if answer.is_ok() => Err(fail),
+            _ => answer,
+        };
         if std::mem::take(&mut self.backend.brush_register_open) {
             // Its item may be the brush.
             self.backend.brush_behavior_exposed = true;
@@ -8402,7 +8411,7 @@ impl State {
             && self.is_instance_of(env, recv, "net/minecraft/world/level/block/Block")?
         {
             Door::Host.refuse_placeholder_arguments(&args)?;
-            let hooks = self.constructor_hooks(env, recv, &route.member)?;
+            let hooks = self.constructor_hooks(env, recv, value, &route.member)?;
             if hooks.graph {
                 // Counted above. A plain Block's settings do not need the graph.
                 self.backend.model_context().retain_plain_block(
