@@ -976,7 +976,7 @@ impl StdHost {
         let Some(row) = self.registrations.last() else {
             return;
         };
-        if !crate::runtime::vanilla_registries::is_built_in(&row.registry) {
+        if !self.keeps_its_entries(&row.registry) {
             return;
         }
         let key = if let Some(id) = host_ids::identifier_key(argument) {
@@ -1001,7 +1001,7 @@ impl StdHost {
         let Some((registry, id)) = host_ids::resource_key_parts(key) else {
             return false;
         };
-        if !crate::runtime::vanilla_registries::is_built_in(&registry)
+        if !self.keeps_its_entries(&registry)
             || host_ids::identifier_key(location) != Some(&id)
             || !self
                 .registrations
@@ -1464,21 +1464,37 @@ impl StdHost {
         .then_some(&row.value)
     }
 
-    /// Whether the row just written by `Registry.register` holds this very `object` in the
-    /// built-in `registry`. An equal key with another origin is not that allocation.
+    /// Whether `registry` holds its entries for the whole run: a static registry of the game, or
+    /// one a mod put in the root (`registerSimple`, `FabricRegistryBuilder#buildAndRegister`).
+    /// The host cannot say how long any other registry lives.
+    fn keeps_its_entries(&self, registry: &str) -> bool {
+        crate::runtime::vanilla_registries::is_built_in(registry)
+            || self.jar_registries.contains(registry)
+            || self.simple_registry(registry).is_some()
+            || (self.neoforge_game_classes == Some(true)
+                && crate::runtime::neoforge_registries::is_built_in(registry))
+    }
+
+    /// Whether the row just written by `Registry.register`, `registerForHolder` or
+    /// `MappedRegistry#register` holds this very `object` in `registry`, which holds it for the
+    /// run. An equal key with another origin is not that allocation. A `String` has no origin
+    /// here: an equal one stands for it, as it does in every lookup.
     pub fn is_current_registration(&self, registry: &Value, object: &Value) -> bool {
-        let (Some(registry), Value::Host(object), Some(row)) = (
+        let (Some(registry), Some(row)) = (
             crate::runtime::host_registry::registry_id(registry),
-            object,
             self.registrations().last(),
         ) else {
             return false;
         };
-        crate::runtime::vanilla_registries::is_built_in(registry)
-            && registry == row.registry
-            && object.kind() == HostKind::JarObject
-            && matches!(&row.value, Value::Host(recorded)
-                if recorded == object && recorded.origin() == object.origin())
+        registry == row.registry
+            && self.keeps_its_entries(registry)
+            && match (&row.value, object) {
+                (Value::Host(recorded), Value::Host(object)) => {
+                    recorded == object && recorded.origin() == object.origin()
+                }
+                (Value::Ref(Some(recorded)), Value::Ref(Some(object))) => recorded == object,
+                _ => false,
+            }
     }
 }
 
@@ -2694,6 +2710,27 @@ mod tests {
         host.record_observed_registry("probe:custom", "probe:tile".into(), first.clone());
         assert!(!host.is_current_registration(&custom, &first));
         assert!(!host.is_current_registration(&blocks, &first));
+        // One a mod put in the root lives for the run, and so do its entries.
+        host.jar_registries.insert("probe:custom".into());
+        assert!(host.is_current_registration(&custom, &first));
+        assert!(!host.is_current_registration(&custom, &object("probe/Tile#01")));
+        // Many registries hold functional interfaces: the entry is a lambda.
+        let lambda = |key: &str| Value::Host(HostRef::new(HostKind::Callback, key));
+        let supplier = lambda("@probe:one");
+        let answer = host
+            .invoke(
+                &register,
+                &[
+                    custom.clone(),
+                    host_ids::identifier("probe", "lambda"),
+                    supplier.clone(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(answer, supplier);
+        assert!(host.is_current_registration(&custom, &supplier));
+        assert!(!host.is_current_registration(&custom, &lambda("@probe:one")));
+        assert!(!host.is_current_registration(&custom, &first));
     }
 
     #[test]
