@@ -1452,8 +1452,9 @@ a daemon. `Offline.lookups` reads what glibc reads, and takes everything it does
 | `mdns*`, `wins`, `nis`, `sss`, `libvirt`, `ldap`, `db` and any other | never |
 | no `hosts` line, or two | never |
 
-A file that does not read, or a path that cannot be checked, is a way out too. A module put in by
-`LD_PRELOAD` is not looked for.
+A file that does not read, or a path that cannot be checked, is a way out too. The files are read again
+at each lookup. Not looked for: a module put in by `LD_PRELOAD`, and an `nsswitch.conf` that someone
+changed after a glibc older than 2.33, which reads it once, had read it.
 
 **The routes.** `no_host_name_leaves_the_process_uncounted` (`tests/fabric_entrypoints.rs`) runs each of
 these with a network, without one, and with a listener in place of `nscd`:
