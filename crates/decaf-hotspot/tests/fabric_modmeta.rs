@@ -1489,6 +1489,12 @@ fn entrypoints_added_to_the_loader_storage_run_in_their_stage() {
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(results(&report).len(), 2, "{report}");
 
+    // A null or empty key is a key like any other to every query.
+    let report = run("nullKey", all, serde_json::json!({"main": [first]}));
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+
     // What the launch does not follow stops the stage that would read it.
     for (case, why) in [
         ("removed", "main: "),
@@ -1531,6 +1537,7 @@ fn entrypoints_added_to_the_loader_storage_run_in_their_stage() {
         ("otherField", "java/lang/reflect/Field#setAccessible(Z)V"),
         ("otherAdapter", "NewEntry with another language adapter"),
         ("instanceMap", "java/lang/reflect/Field#setAccessible(Z)V"),
+        ("sharedKeys", "in the storage twice"),
     ] {
         let report = run(case, all, whole.clone());
         assert!(
