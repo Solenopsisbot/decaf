@@ -10,18 +10,18 @@
 //! reads the dye), a counted read's placeholder, a color a copy may have brought, and every color
 //! on a NeoForge surface, where the block class may override `IBlockExtension.getMapColor`.
 //! So does a color the launch's Mixins may change on its way from the builder to the state
-//! ([`StdHost::map_color_state_kept`]), and one whose builder field was written directly.
+//! ([`StdHost::block_setting_kept`]), and one whose builder field was written directly.
 //!
-//! The registration keeps its [`OMISSION`] count in every case: the runtime only records the
-//! color. An embedder that declares it to a game reports what it declared beside that count.
+//! Such a registration is counted under [`OMISSION`]. A color the declaration states is not: the
+//! content file and the mod's block declaration both carry it, and Sunrise draws the block with it
+//! on maps (`block_gameplay.rs`). An embedder that has to withhold one reports that itself.
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use crate::runtime::builder_settings::{facet, uncarried};
+use crate::runtime::block_gameplay::Setting;
+use crate::runtime::builder_settings::uncarried;
 use crate::runtime::{
-    BLOCK_CLASS, BLOCK_PROPERTIES_CLASS, BLOCK_PROPERTIES_DESC, Host, HostKind, MethodRef,
-    RegistryDeclaration, RegistryEntry, StdHost, Value, bootstrap_constants, builder_row_mut,
-    expect_ref,
+    BLOCK_PROPERTIES_DESC, HostKind, MethodRef, RegistryDeclaration, RegistryEntry, StdHost, Value,
+    bootstrap_constants,
 };
 
 /// The [`RegistryDeclaration::Block`] property holding the id.
@@ -31,10 +31,10 @@ pub(crate) const PROPERTY: &str = "map_color";
 pub const OMISSION: &str = uncarried::BLOCK_KEYS[0].1;
 
 /// The last id `BlockProperties.map_color` takes, 26.3's `GLOW_LICHEN`.
-const LAST_ID: u8 = 61;
+pub(crate) const LAST_ID: u8 = 61;
 
 /// The id `setter` gives every state, when its argument proves one.
-fn constant(setter: &MethodRef, args: &[Value]) -> Option<u8> {
+pub(crate) fn constant(setter: &MethodRef, args: &[Value]) -> Option<u8> {
     let [Value::Host(handle)] = args else {
         return None;
     };
@@ -53,131 +53,26 @@ fn constant(setter: &MethodRef, args: &[Value]) -> Option<u8> {
     u8::try_from(id).ok().filter(|id| *id <= LAST_ID)
 }
 
-impl StdHost {
-    /// Note what the builder method `setter` left as the map color of the tracked block builder
-    /// `marker`: a `mapColor` call replaces an earlier color, with an unknown one unless
-    /// [`constant`] proves it. Any other method changes nothing here.
-    pub(crate) fn note_block_map_color(
-        &mut self,
-        marker: &str,
-        setter: &MethodRef,
-        args: &[Value],
-    ) {
-        if setter.owner != BLOCK_PROPERTIES_CLASS || setter.name != "mapColor" {
-            return;
-        }
-        let color = constant(setter, args).filter(|_| !self.is_neoforge_game_classes());
-        // A call that changes nothing leaves the record shared.
-        if self
-            .block_property_builders
-            .get(marker)
-            .is_some_and(|row| row.map_color() != color)
-            && let Some(row) = builder_row_mut(&mut self.block_property_builders, marker)
-        {
-            row.set_map_color(color);
-        }
-    }
-}
-
-const BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
-const STATE_BASE: &str = "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
-const STATE: &str = "net/minecraft/world/level/block/state/BlockState";
-const STATE_HOLDER: &str = "net/minecraft/world/level/block/state/StateHolder";
-const BLOCK_CTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
-const STATE_CTOR: &str = "(Lnet/minecraft/world/level/block/Block;[Lnet/minecraft/world/level/block/state/properties/Property;[Ljava/lang/Comparable;)V";
-const HOLDER_CTOR: &str = "(Ljava/lang/Object;[Lnet/minecraft/world/level/block/state/properties/Property;[Ljava/lang/Comparable;)V";
-const GET_MAP_COLOR: &str = "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/MapColor;";
-const COLOR_FUNCTION: &str = "Ljava/util/function/Function;";
-
-/// Whether `field` is `Properties.mapColor`, with HotSpot's `:` before the descriptor or without.
-/// The owner is not compared: a subclass or a Mixin names the field through its own class.
-pub(crate) fn is_function_field(field: &MethodRef) -> bool {
-    let descriptor = field.descriptor.as_str();
-    field.name == "mapColor" && descriptor.strip_prefix(':').unwrap_or(descriptor) == COLOR_FUNCTION
-}
+pub(crate) const BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
+pub(crate) const STATE_BASE: &str =
+    "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
+pub(crate) const STATE: &str = "net/minecraft/world/level/block/state/BlockState";
+pub(crate) const STATE_HOLDER: &str = "net/minecraft/world/level/block/state/StateHolder";
+pub(crate) const BLOCK_CTOR: &str =
+    "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
+pub(crate) const STATE_CTOR: &str = "(Lnet/minecraft/world/level/block/Block;[Lnet/minecraft/world/level/block/state/properties/Property;[Ljava/lang/Comparable;)V";
+pub(crate) const HOLDER_CTOR: &str = "(Ljava/lang/Object;[Lnet/minecraft/world/level/block/state/properties/Property;[Ljava/lang/Comparable;)V";
+pub(crate) const GET_MAP_COLOR: &str = "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/MapColor;";
 
 impl StdHost {
-    /// Whether every state of a block has the color its builder's record holds, as far as the
-    /// launch's Mixins go.
-    ///
-    /// MC 26.3 (javap): `BlockBehaviour.<init>` stores the builder in `properties` (110).
-    /// `BlockStateBase.<init>` reads it back (18), applies its `mapColor` once and stores the
-    /// answer (89..107), and `getMapColor` returns that field. So no selected Mixin may have code
-    /// in or in place of a constructor of these classes or the getter, nor open one of the three
-    /// fields for a later store. Another handler on these classes, or a field initializer of a
-    /// Mixin's own, changes nothing here.
-    ///
-    /// `false` while the selection is pending, incomplete or changed since it was read. What
-    /// reflection in a handler's unfollowed code does stays unproven (`game_mixin_gate.rs`, R1).
-    pub(crate) fn map_color_state_kept(&self) -> bool {
-        let none = |_: &str| false;
-        !self.is_neoforge_game_classes()
-            && [
-                (STATE_BASE, "<init>", STATE_CTOR),
-                (STATE, "<init>", STATE_CTOR),
-                (STATE_HOLDER, "<init>", HOLDER_CTOR),
-                (STATE_BASE, "getMapColor", GET_MAP_COLOR),
-                // A method merged into a subclass overrides the base's; one merged into the
-                // superclass is refused as well.
-                (STATE, "getMapColor", GET_MAP_COLOR),
-                (STATE_HOLDER, "getMapColor", GET_MAP_COLOR),
-                (BLOCK_CLASS, "<init>", BLOCK_CTOR),
-                (BEHAVIOUR, "<init>", BLOCK_CTOR),
-            ]
-            .iter()
-            .all(|(owner, name, descriptor)| {
-                self.game_method_untouched(owner, name, descriptor, &none)
-            })
-            && [
-                (
-                    STATE_BASE,
-                    "mapColor",
-                    "Lnet/minecraft/world/level/material/MapColor;",
-                ),
-                (BEHAVIOUR, "properties", BLOCK_PROPERTIES_DESC),
-                (BLOCK_PROPERTIES_CLASS, "mapColor", COLOR_FUNCTION),
-            ]
-            .iter()
-            .all(|(owner, name, descriptor)| self.game_field_untouched(owner, name, descriptor))
-    }
-
     /// The map colors an embedder may declare, by block id. A selection that changed after the
     /// registrations leaves none proven.
     pub fn declared_map_colors(&self) -> BTreeMap<String, u8> {
         let colors = declared(self.registrations());
-        if colors.is_empty() || self.map_color_state_kept() {
+        if colors.is_empty() || self.block_setting_kept(Setting::MapColor) {
             colors
         } else {
             BTreeMap::new()
-        }
-    }
-
-    /// Forget the color of the builder `receiver` when `field` is its color function: the host
-    /// does not read what was written. A later proven `mapColor` makes it known again. A block
-    /// already built keeps the color its constructor copied.
-    pub(crate) fn forget_written_map_color(&mut self, receiver: &Value, field: &MethodRef) {
-        if is_function_field(field)
-            && let Some(marker) = expect_ref(receiver)
-            && self
-                .block_property_builders
-                .get(marker)
-                .is_some_and(|row| row.map_color().is_some())
-            && let Some(row) = builder_row_mut(&mut self.block_property_builders, marker)
-        {
-            row.mark_unknown(facet::MAP_COLOR);
-        }
-    }
-
-    /// [`Self::forget_written_map_color`] for a write whose builder is not known. The records do
-    /// not tell a builder from a block that is not registered yet, so both lose their color.
-    pub(crate) fn forget_every_written_map_color(&mut self, field: &MethodRef) {
-        if !is_function_field(field) {
-            return;
-        }
-        for row in self.block_property_builders.values_mut() {
-            if row.map_color().is_some() {
-                Arc::make_mut(row).mark_unknown(facet::MAP_COLOR);
-            }
         }
     }
 }
@@ -204,19 +99,23 @@ fn declared(entries: &[RegistryEntry]) -> BTreeMap<String, u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::runtime::hotspot_api::{Access, HostContext, HostSession, Routes};
     use crate::runtime::mixin_handlers::testing::javac;
-    use crate::runtime::{ClassFile, GameMixins, HostRef, NativeJar, Selection, host_ids, identifier_value};
+    use crate::runtime::{
+        BLOCK_CLASS, BLOCK_PROPERTIES_CLASS, ClassFile, GameMixins, Host, HostRef, NativeJar,
+        Selection, expect_ref, host_ids, identifier_value,
+    };
     use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     const MAP_COLOR: &str = "Lnet/minecraft/world/level/material/MapColor;";
     const FUNCTION: &str = "Ljava/util/function/Function;";
     const DYE: &str = "Lnet/minecraft/world/item/DyeColor;";
     const BLOCK: &str = "Lnet/minecraft/world/level/block/state/BlockBehaviour;";
 
-    fn properties(name: &str, params: &str) -> MethodRef {
+    pub(crate) fn properties(name: &str, params: &str) -> MethodRef {
         MethodRef {
             owner: BLOCK_PROPERTIES_CLASS.into(),
             name: name.into(),
@@ -224,21 +123,38 @@ mod tests {
         }
     }
 
-    fn color(name: &str) -> Value {
+    pub(crate) fn color(name: &str) -> Value {
         Value::Host(HostRef::new(HostKind::MapColor, name))
     }
 
-    fn builder(host: &mut StdHost) -> Value {
+    pub(crate) fn builder(host: &mut StdHost) -> Value {
         host.invoke(&properties("of", ""), &[]).unwrap()
     }
 
-    fn set(host: &mut StdHost, builder: &Value, name: &str, params: &str, args: &[Value]) {
+    pub(crate) fn set(
+        host: &mut StdHost,
+        builder: &Value,
+        name: &str,
+        params: &str,
+        args: &[Value],
+    ) {
         host.invoke_instance(&properties(name, params), builder, args)
             .unwrap();
     }
 
-    /// Builds `demo:<id>` from `builder`.
+    /// Builds `demo:<id>` from `builder`, an object of a class the host has not read.
     fn block(host: &mut StdHost, builder: &Value, id: &str, serial: usize) -> Value {
+        block_of(host, builder, "demo/Block", id, serial)
+    }
+
+    /// Builds `demo:<id>` from `builder`, an object of `class`.
+    pub(crate) fn block_of(
+        host: &mut StdHost,
+        builder: &Value,
+        class: &str,
+        id: &str,
+        serial: usize,
+    ) -> Value {
         let key = host_ids::resource_key_named("minecraft:block", &format!("demo:{id}"));
         set(
             host,
@@ -249,7 +165,7 @@ mod tests {
         );
         let block = Value::Host(HostRef::new(
             HostKind::JarObject,
-            format!("demo/Block#{serial}"),
+            format!("{class}#{serial}"),
         ));
         let constructor = MethodRef {
             owner: BLOCK_CLASS.into(),
@@ -261,7 +177,7 @@ mod tests {
         block
     }
 
-    fn register(host: &mut StdHost, id: &str, block: &Value) {
+    pub(crate) fn register(host: &mut StdHost, id: &str, block: &Value) {
         let registry = host
             .get_static(&MethodRef {
                 owner: "net/minecraft/core/registries/BuiltInRegistries".into(),
@@ -298,8 +214,9 @@ mod tests {
         assert!(OMISSION.ends_with("the requested map color"));
     }
 
-    /// The constructor's snapshot decides, the last `mapColor` before it wins, and the
-    /// registration is counted exactly as it was before the color was recorded.
+    /// The constructor's snapshot decides and the last `mapColor` before it wins. A block that was
+    /// given no color has `MapColor.NONE`, which its template does not. None of them is counted:
+    /// the declaration states each color.
     #[test]
     fn a_registered_block_declares_the_color_it_was_built_with() {
         let mut host = StdHost::new();
@@ -315,13 +232,15 @@ mod tests {
         for (id, block) in [("wood", &wood), ("none", &none), ("plain", &plain)] {
             register(&mut host, id, block);
         }
-        // `plain` never named a color: nothing is declared for it, and nothing counted.
         assert_eq!(
             declared(host.registrations()),
-            BTreeMap::from([("demo:none".to_owned(), 0), ("demo:wood".to_owned(), 13)])
+            BTreeMap::from([
+                ("demo:none".to_owned(), 0),
+                ("demo:plain".to_owned(), 0),
+                ("demo:wood".to_owned(), 13)
+            ])
         );
-        assert_eq!(omissions(&host), 2);
-        assert_eq!(host.unknown_host_call_count(), 2);
+        assert_eq!(host.unknown_host_call_count(), 0);
     }
 
     /// A function or dye after a constant replaces it with a color this module does not know.
@@ -377,7 +296,7 @@ mod tests {
                 declared(host.registrations()),
                 expected.into_iter().collect::<BTreeMap<_, _>>()
             );
-            assert_eq!(omissions(&host), 1);
+            assert_eq!(omissions(&host), usize::from(!again));
         }
     }
 
@@ -410,7 +329,7 @@ mod tests {
         let builder = builder(&mut host);
         set(&mut host, &builder, "mapColor", MAP_COLOR, &[color("WOOD")]);
         let row = &host.block_property_builders[crate::runtime::expect_ref(&builder).unwrap()];
-        assert_eq!(row.map_color(), None);
+        assert_eq!(row.gameplay.map_color, None);
         assert_eq!(row.uncarried(), uncarried::OPAQUE_MAP_COLOR);
     }
 
@@ -448,8 +367,8 @@ mod tests {
         block(host, &builder, "guarded", 1)
     }
 
-    /// Register [`wood_block`] and answer whether its color is declared. The block is typed and
-    /// its color request counted once, alone, whatever the answer.
+    /// Register [`wood_block`] and answer whether its color is declared. The block is typed, and
+    /// its color request is counted once exactly when the declaration does not state it.
     fn declares_wood(host: &mut StdHost, block: &Value) -> bool {
         register(host, "guarded", block);
         let Some(RegistryDeclaration::Block { properties, .. }) =
@@ -460,13 +379,15 @@ mod tests {
         let recorded = properties.get(PROPERTY).map(String::as_str);
         assert!(matches!(recorded, None | Some("13")), "{recorded:?}");
         let recorded = recorded.is_some();
-        assert_eq!(omissions(host), 1);
-        assert_eq!(host.unknown_host_call_count(), 1);
+        assert_eq!(omissions(host), usize::from(!recorded));
         assert_eq!(!host.declared_map_colors().is_empty(), recorded);
         recorded
     }
 
-    fn selection(classes: &BTreeMap<String, ClassFile>, rows: &[(&str, &str)]) -> Selection {
+    pub(crate) fn selection(
+        classes: &BTreeMap<String, ClassFile>,
+        rows: &[(&str, &str)],
+    ) -> Selection {
         let rows: BTreeMap<String, BTreeSet<String>> = rows
             .iter()
             .map(|(mixin, target)| (format!("demo/{mixin}"), [(*target).to_owned()].into()))
@@ -474,8 +395,8 @@ mod tests {
         Selection::build(&rows, vec![], &|name| classes.get(name))
     }
 
-    /// Each Mixin that may come between the builder's color and the state's withholds it. The
-    /// registration stays typed and counted as without the Mixin.
+    /// Each Mixin that may come between the builder's color and the state's withholds it, and the
+    /// registration then counts it.
     #[test]
     fn a_mixin_on_the_state_copy_withholds_the_color() {
         const REDIRECT: &str = "@Redirect(method = \"<init>\", at = @At(value = \"INVOKE\", target = \"Ljava/util/function/Function;apply(Ljava/lang/Object;)Ljava/lang/Object;\")) \
@@ -669,8 +590,8 @@ mod tests {
             assert_eq!(host.declared_map_colors().is_empty(), before);
             host.note_late_selection();
             assert!(host.declared_map_colors().is_empty());
-            assert_eq!(omissions(&host), 1);
-            assert_eq!(host.unknown_host_call_count(), 2);
+            // Counted for the color only when it was not recorded; the selection counts itself.
+            assert_eq!(omissions(&host), usize::from(before));
         }
     }
 
@@ -696,7 +617,9 @@ mod tests {
             }
             let built = block(&mut host, &written, "built", 1);
             let row = |host: &StdHost, value: &Value| {
-                host.block_property_builders[expect_ref(value).unwrap()].map_color()
+                host.block_property_builders[expect_ref(value).unwrap()]
+                    .gameplay
+                    .map_color
             };
             for other in [
                 MethodRef {

@@ -141,6 +141,7 @@ impl HostContext<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_gameplay::beside_defaults;
     use crate::{GameMixins, host_ids, host_registry};
 
     const BLOCK: &str = "minecraft:block";
@@ -270,27 +271,8 @@ mod tests {
         }
     }
 
-    fn rows(values: &[(&str, &str)]) -> BTreeMap<String, String> {
-        values
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect()
-    }
-
     fn counts(host: &StdHost) -> BTreeMap<String, usize> {
         host.unknown_host_calls().into_iter().collect()
-    }
-
-    fn omitted(settings: &[&str]) -> BTreeMap<String, usize> {
-        settings
-            .iter()
-            .map(|setting| {
-                let bit = uncarried::block_setting(setting);
-                assert_ne!(bit, 0, "{setting}");
-                let (_, key) = uncarried::BLOCK_KEYS[bit.trailing_zeros() as usize];
-                (key.to_owned(), 1)
-            })
-            .collect()
     }
 
     /// Stoneworks' 14: `new RotatedPillarBlock(ofFullCopy(base).setId(key))`, each with the
@@ -298,26 +280,23 @@ mod tests {
     #[test]
     fn stoneworks_pillars_declare_a_pillar_with_their_bases_settings() {
         assert_eq!(crate::vanilla_blocks::block_class(TEMPLATE), Some(CLASS));
-        for (source, hardness, resistance, sounds) in [
-            ("stone", "1.5", "6", false),
-            ("andesite", "1.5", "6", false),
-            ("granite", "1.5", "6", false),
-            ("diorite", "1.5", "6", false),
-            ("deepslate", "3", "6", true),
-            ("calcite", "0.75", "0.75", true),
-            ("tuff", "1.5", "6", true),
-            ("blackstone", "1.5", "6", false),
-            ("nether_bricks", "2", "6", true),
-            ("end_stone", "3", "9", false),
-            ("prismarine", "1.5", "6", false),
-            ("dark_prismarine", "1.5", "6", false),
-            ("sandstone", "0.8", "0.8", false),
-            ("red_sandstone", "0.8", "0.8", false),
+        let stone = "minecraft:stone";
+        for (source, hardness, resistance, color, sounds) in [
+            ("stone", "1.5", "6", "11", stone),
+            ("andesite", "1.5", "6", "11", stone),
+            ("granite", "1.5", "6", "10", stone),
+            ("diorite", "1.5", "6", "14", stone),
+            ("deepslate", "3", "6", "59", "minecraft:deepslate"),
+            ("calcite", "0.75", "0.75", "36", "minecraft:calcite"),
+            ("tuff", "1.5", "6", "43", "minecraft:tuff"),
+            ("blackstone", "1.5", "6", "29", stone),
+            ("nether_bricks", "2", "6", "35", "minecraft:nether_bricks"),
+            ("end_stone", "3", "9", "2", stone),
+            ("prismarine", "1.5", "6", "23", stone),
+            ("dark_prismarine", "1.5", "6", "31", stone),
+            ("sandstone", "0.8", "0.8", "2", stone),
+            ("red_sandstone", "0.8", "0.8", "15", stone),
         ] {
-            let mut lost = vec!["mapColor", "instrument"];
-            if sounds {
-                lost.push("sound");
-            }
             for holder in [true, false] {
                 let mut session = session();
                 let mut ctx = session.enter();
@@ -335,22 +314,27 @@ mod tests {
                 };
                 assert_eq!(
                     properties(declared),
-                    rows(&[
+                    beside_defaults([
                         ("default_state:axis", "y"),
                         ("explosion_resistance", resistance),
                         ("friction", "0.6"),
                         ("hardness", hardness),
+                        ("instrument", "BASEDRUM"),
+                        ("map_color", color),
                         ("occludes", "true"),
                         ("requires_tool", "true"),
+                        ("sounds", sounds),
                     ]),
                     "{source}"
                 );
-                assert_eq!(counts(host), omitted(&lost), "{source}");
+                // Every setting of the base is stated, so none is left to count.
+                assert_eq!(counts(host), BTreeMap::new(), "{source}");
             }
         }
     }
 
-    /// The template lends its own value for a setting left out, and its color and instrument.
+    /// The template would lend its own value for a setting left out, its color and instrument too:
+    /// each is stated as `of()` has it.
     #[test]
     fn an_empty_builder_declares_the_builders_defaults() {
         let mut session = session();
@@ -359,7 +343,7 @@ mod tests {
         assert!(construct(&mut ctx, BlockHooks::default(), &builder));
         assert_eq!(
             properties(for_holder(ctx.runtime.host)),
-            rows(&[
+            beside_defaults([
                 ("default_state:axis", "y"),
                 ("explosion_resistance", "0"),
                 ("friction", "0.6"),
@@ -368,7 +352,7 @@ mod tests {
                 ("requires_tool", "false"),
             ])
         );
-        assert_eq!(counts(ctx.host()), omitted(&["mapColor", "instrument"]));
+        assert_eq!(counts(ctx.host()), BTreeMap::new());
     }
 
     /// Kiwi's and SnowRealMagic's handlers on `registerDefaultState`: the default is unknown, and

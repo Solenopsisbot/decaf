@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
+use crate::runtime::block_gameplay::Gameplay;
 use crate::runtime::{RegistryDeclaration, RegistryEntry, block_item_links::BLOCK_PROPERTY};
 
 /// `content::Rarity`, by its file spelling.
@@ -64,6 +65,8 @@ pub struct Block {
     pub state_properties: BTreeMap<String, StateProperty>,
     pub default_state: BTreeMap<String, String>,
     pub occludes: Option<bool>,
+    /// Its map color, sounds and the other settings the game asks a state for.
+    pub gameplay: Gameplay,
     /// Block-local outline shape table (`sunrise-mod-package` `BlockShapes`), resolved by running
     /// the block's own `getShape` across every state.
     pub shapes: Option<BlockShapes>,
@@ -234,6 +237,7 @@ impl ContentDeclaration {
                 if let Some(value) = block.occludes {
                     properties.insert("occludes".into(), json!(value));
                 }
+                block.gameplay.write_json(&mut properties);
                 let state_properties = block
                     .state_properties
                     .iter()
@@ -353,6 +357,7 @@ fn typed_registrations(entries: &[RegistryEntry]) -> Vec<ContentDeclaration> {
                 occludes: properties
                     .get("occludes")
                     .and_then(|value| value.parse().ok()),
+                gameplay: Gameplay::from_properties(properties),
                 shapes: properties
                     .get("shapes")
                     .and_then(|value| serde_json::from_str::<Value>(value).ok())
@@ -486,8 +491,9 @@ mod tests {
         assert_eq!(block["item"], true);
         assert_eq!(block["properties"]["hardness"], 3.0);
         assert_eq!(block["properties"]["requires_tool"], true);
-        // `light` has no content key; the declaration does not invent one.
-        assert!(block["properties"].get("light").is_none());
+        // `light` is a content key since `block_gameplay.rs`; no other setting is invented.
+        assert_eq!(block["properties"]["light"], 7);
+        assert!(block["properties"].get("sounds").is_none());
         let item = declarations[1].file_json();
         assert_eq!(item["template"], "minecraft:stick");
         assert_eq!(item["max_stack_size"], 16);

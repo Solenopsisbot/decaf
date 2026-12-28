@@ -237,6 +237,7 @@ impl HostContext<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::block_gameplay::beside_defaults;
     use crate::runtime::block_item_links::{BLOCK_PROPERTY, UNDECLARED_BLOCK};
     use crate::runtime::content::ContentDeclaration;
     use crate::runtime::{GameMixins, RegistryEntry, host_ids, host_registry};
@@ -376,11 +377,6 @@ mod tests {
         keys
     }
 
-    fn expected(rows: [(&str, &str); 11]) -> BTreeMap<String, String> {
-        rows.map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .into()
-    }
-
     #[test]
     fn the_template_is_a_wall_block_with_the_pinned_states() {
         assert_eq!(
@@ -422,10 +418,10 @@ mod tests {
     /// properties is.
     #[test]
     fn a_wall_with_known_settings_declares_the_wall_template() {
-        for (source, hardness, resistance, sounds) in [
-            ("stone", "1.5", "6", false),
-            ("sandstone", "0.8", "0.8", false),
-            ("deepslate", "3", "6", true),
+        for (source, hardness, resistance, color, sounds) in [
+            ("stone", "1.5", "6", "11", "minecraft:stone"),
+            ("sandstone", "0.8", "0.8", "2", "minecraft:stone"),
+            ("deepslate", "3", "6", "59", "minecraft:deepslate"),
         ] {
             for road in ["registerForHolder", "register"] {
                 let mut session = session(StdHost::new());
@@ -446,7 +442,7 @@ mod tests {
                 assert_eq!(template, STONE_BRICK_WALL);
                 assert_eq!(
                     properties,
-                    expected([
+                    beside_defaults([
                         ("default_state:east", "none"),
                         ("default_state:north", "none"),
                         ("default_state:south", "none"),
@@ -456,14 +452,16 @@ mod tests {
                         ("explosion_resistance", resistance),
                         ("friction", "0.6"),
                         ("hardness", hardness),
+                        ("instrument", "BASEDRUM"),
+                        ("map_color", color),
                         ("occludes", "true"),
                         ("requires_tool", "true"),
+                        ("sounds", sounds),
                     ]),
                     "{source}"
                 );
-                let mut effects = LENT.to_vec();
-                effects.extend(sounds.then_some("sound"));
-                assert_eq!(counts(host), declared(&effects), "{source} {road}");
+                // The color and the instrument it would lend are stated, the solid flag is not.
+                assert_eq!(counts(host), declared(&["forceSolidOn"]), "{source} {road}");
             }
         }
     }
@@ -486,7 +484,7 @@ mod tests {
         };
         assert_eq!(
             properties,
-            expected([
+            beside_defaults([
                 ("default_state:east", "none"),
                 ("default_state:north", "none"),
                 ("default_state:south", "none"),
@@ -500,7 +498,7 @@ mod tests {
                 ("requires_tool", "false"),
             ])
         );
-        assert_eq!(counts(host), declared(&LENT));
+        assert_eq!(counts(host), declared(&["forceSolidOn"]));
     }
 
     #[test]

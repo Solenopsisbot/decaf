@@ -65,6 +65,7 @@ mod block_code;
 pub use block_code::UndeliveredBlockCode;
 mod block_entity_types;
 mod block_families;
+pub mod block_gameplay;
 mod block_item_id;
 mod block_item_links;
 pub mod block_map_color;
@@ -9826,17 +9827,18 @@ impl StdHost {
         if registry == "minecraft:item" {
             self.count_unencoded_lore(value, declaration.as_ref());
             self.count_uncarried_item_components(value, declaration.as_ref());
-        } else if let Some(RegistryDeclaration::Block { .. }) = declaration.as_ref()
-            && let Some(uncarried) = expect_ref(value)
+        } else if let Some(RegistryDeclaration::Block { properties, .. }) = declaration.as_ref()
+            && let Some(row) = expect_ref(value)
                 .and_then(|marker| self.block_property_builders.get(marker))
-                .map(|row| row.uncarried())
+                .cloned()
         {
             // The native SDK inherits omitted values from the template. Count
             // each affected setting once per inferred declaration, separately
             // from the original field reads. An explicit adapter or a refused
             // inference has no inferred block here.
-            for (index, &(_, key)) in uncarried::BLOCK_KEYS.iter().enumerate() {
-                if uncarried & (1 << index) != 0 {
+            for (index, &(setter, key)) in uncarried::BLOCK_KEYS.iter().enumerate() {
+                let requested = row.uncarried() & (1 << index) != 0;
+                if self.omits_block_setting(value, &row, properties, setter, requested) {
                     self.count_declaration_omission(key);
                 }
             }
@@ -9935,12 +9937,7 @@ impl StdHost {
                 self.block_property_builders.get(marker).map(|builder| {
                     let mut properties = block_declaration_properties(builder);
                     self.declare_door_defaults(marker, builder, &mut properties);
-                    // The registration counts the requested color either way.
-                    if properties.contains_key(block_map_color::PROPERTY)
-                        && !self.map_color_state_kept()
-                    {
-                        properties.remove(block_map_color::PROPERTY);
-                    }
+                    self.declare_block_settings(value, builder, &mut properties);
                     // An intercepted write has already counted. Keep the verified
                     // domains, but never publish any() as an unknown default.
                     let default_known = self.block_default_known(marker);
@@ -11117,7 +11114,7 @@ impl StdHost {
                     (effect, omitted)
                 };
                 self.apply_builder_effect(item, marker, effect, uncarried, r)?;
-                self.note_block_map_color(marker, r, &args);
+                self.note_block_setting(marker, r, &args);
                 self.note_item_fuel(marker, r, &args);
                 // `useItemDescriptionPrefix()` puts 26.3's default description id back (round 19,
                 // review18 L3): an earlier `overrideDescription` / `useBlockDescriptionPrefix`
@@ -15455,7 +15452,10 @@ impl Host for StdHost {
                                         Some(builder_settings::CopiedFrom::Jar(block.origin()));
                                 }
                             }
-                            (None, None) => row.mark_unknown(copied),
+                            (None, None) => {
+                                row.mark_unknown(copied);
+                                row.gameplay = block_gameplay::Recorded::UNKNOWN;
+                            }
                         }
                         row.mark_uncarried(omissions);
                     }
@@ -22017,9 +22017,6 @@ fn block_declaration_properties(builder: &BuilderSettings) -> BTreeMap<String, S
     }
     if builder.contains_key("noOcclusion") {
         properties.insert("occludes".to_owned(), "false".to_owned());
-    }
-    if let Some(color) = builder.map_color() {
-        properties.insert(block_map_color::PROPERTY.to_owned(), color.to_string());
     }
     properties
 }
@@ -35772,15 +35769,17 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     }
 
     /// Both accessor and bytecode writes supersede any cached field value. A write of a block
-    /// builder's map color function is stored as before (`false`): the host only forgets the
-    /// color it recorded.
+    /// builder's setting is stored as before (`false`): the host only forgets the value it
+    /// recorded.
     fn count_builder_field_write(
         &mut self,
         receiver: &Value,
         r: &MethodRef,
         value: &Value,
     ) -> Result<bool, NativeError> {
-        if entity_builder::written_facet(r).is_none() && !block_map_color::is_function_field(r) {
+        if entity_builder::written_facet(r).is_none()
+            && block_gameplay::Setting::of_field(r).is_none()
+        {
             return Ok(false);
         }
         let present = (!is_unknown_value(value)).then_some(!matches!(value, Value::Ref(None)));
@@ -36918,7 +36917,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         };
         host.record(r, Some(receiver), args);
         host.apply_builder_effect(false, marker, SetterEffect::none(), setting, r)?;
-        host.note_block_map_color(marker, r, args);
+        host.note_block_setting(marker, r, args);
         // A prior putfield must not answer a stale value after this write.
         // Fall through to the host's counted getfield for this member only.
         self.fields.remove(&key);
@@ -73553,12 +73552,14 @@ mandatory = true
             ],
         );
         // `noCollision` wrote `hasCollision` and `canOcclude`; `speedFactor` and `randomTicks`
-        // (copied, not written) are read by nothing the declaration carries.
+        // (copied, not written) are read by nothing the declaration carries. The template lends
+        // its own color, sounds, push reaction, light, instrument, lava and replaceable flags to
+        // a copy that knows none of its source's, so each is a count (`block_gameplay.rs`).
         assert_eq!(host.block_has_collision_by_marker(&legacy), Some(false));
         assert!(r17_declaration(&host, "minecraft:block", "legacy").is_some());
         assert_eq!(
             host.unknown_host_call_count(),
-            1,
+            8,
             "{:?}",
             host.unknown_host_calls()
         );
@@ -73577,7 +73578,7 @@ mandatory = true
         assert_eq!(r17_declaration(&host, "minecraft:block", "mystery"), None);
         assert_eq!(
             host.unknown_host_call_count(),
-            2,
+            9,
             "{:?}",
             host.unknown_host_calls()
         );
@@ -73601,20 +73602,22 @@ mandatory = true
             host.block_properties(&plain),
             Some(BTreeMap::from([("explosionResistance".into(), "0".into())]))
         );
-        // The declaration carries resistance but cannot carry the requested sound.
-        assert_eq!(host.unknown_host_call_count(), 3);
+        // The declaration carries resistance. The sound is a text the host never made, so it
+        // proves no `SoundType` and stays a count beside the copy's.
+        assert_eq!(host.unknown_host_call_count(), 10);
         let omitted = "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested sounds";
-        assert!(host.unknown_host_calls().contains(&(omitted.to_owned(), 1)));
+        assert!(host.unknown_host_calls().contains(&(omitted.to_owned(), 2)));
     }
 
     /// Macaw's Doors builds 39 doors from `ofFullCopy(Blocks.PALE_OAK_DOOR)` or `POPLAR_DOOR`.
     #[test]
     fn a_copy_of_a_captured_vanilla_door_declares_its_values() {
-        for (id, strength, burns) in [
-            ("pale_oak_door", "3", true),
-            ("poplar_door", "3", true),
-            ("crimson_door", "3", false),
-            ("iron_door", "5", false),
+        let sounds = "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested sounds";
+        for (id, strength, color, instrument, burns) in [
+            ("pale_oak_door", "3", "14", "BASS", "true"),
+            ("poplar_door", "3", "22", "BASS", "true"),
+            ("crimson_door", "3", "53", "BASS", "false"),
+            ("iron_door", "5", "6", "HARP", "false"),
         ] {
             let door = crate::runtime::game_object::server_value(format!("game/block/minecraft:{id}"));
             let mut host = StdHost::new();
@@ -73629,53 +73632,30 @@ mandatory = true
                 ("explosion_resistance", strength),
                 ("friction", "0.6"),
                 ("occludes", "false"),
+                ("map_color", color),
+                ("push_reaction", "POPPED"),
+                ("light", "0"),
+                ("instrument", instrument),
+                ("ignited_by_lava", burns),
+                ("replaceable", "false"),
             ] {
                 assert_eq!(properties[property], value, "{id} {property}");
             }
             assert!(!properties.contains_key("requires_tool"), "{id}");
-            let mut omitted = vec!["map color", "sounds", "push reaction"];
-            if id != "iron_door" {
-                omitted.push("instrument");
-            }
-            if burns {
-                omitted.push("ignitedByLava");
-            }
-            let expected: BTreeMap<_, _> = omitted
-                .into_iter()
-                .map(|setting| {
-                    (
-                        format!(
-                            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested {setting}"
-                        ),
-                        1,
-                    )
-                })
-                .collect();
-            assert_eq!(
-                host.unknown_host_calls()
-                    .into_iter()
-                    .collect::<BTreeMap<_, _>>(),
-                expected,
-                "{id}"
-            );
+            // Every setting the builder copies is stated but the sounds: no class file of the
+            // block was read, so it may answer its own.
+            assert!(!properties.contains_key("sounds"), "{id}");
+            assert_eq!(host.unknown_host_calls(), [(sounds.to_owned(), 1)], "{id}");
         }
     }
 
     /// The first four blocks of the 198 pack that had no declaration for a copy alone:
     /// `advancednetherite` registers `new Block(ofFullCopy(Blocks.NETHERITE_BLOCK).setId(key))`
-    /// four times. The copied map color and sound are still counted, once each.
+    /// four times. The copied map color is stated with the rest.
     #[test]
     fn a_copy_of_a_captured_vanilla_block_declares_its_values() {
         let netherite =
             crate::runtime::game_object::server_value("game/block/minecraft:netherite_block".to_owned());
-        let omitted = |setting: &str| {
-            (
-                format!(
-                    "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested {setting}"
-                ),
-                1,
-            )
-        };
         let declared = |host: &StdHost, id: &str| match r17_declaration(host, "minecraft:block", id)
         {
             Some(RegistryDeclaration::Block {
@@ -73688,14 +73668,20 @@ mandatory = true
         let values = |hardness: &str, resistance: &str| {
             (
                 INFERRED_BLOCK_TEMPLATE.to_owned(),
-                BTreeMap::from([
-                    ("explosion_resistance".to_owned(), resistance.to_owned()),
-                    ("friction".to_owned(), "0.6".to_owned()),
-                    ("hardness".to_owned(), hardness.to_owned()),
-                    ("requires_tool".to_owned(), "true".to_owned()),
-                ]),
+                block_gameplay::beside_defaults([
+                    ("explosion_resistance", resistance),
+                    ("friction", "0.6"),
+                    ("hardness", hardness),
+                    ("map_color", "29"),
+                    ("requires_tool", "true"),
+                ])
+                .into_iter()
+                .filter(|(name, _)| name != "sounds")
+                .collect(),
             )
         };
+        // No class file of the block was read, so it may answer sounds of its own.
+        let sounds = "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested sounds";
         for factory in ["ofFullCopy", "ofLegacyCopy"] {
             let mut host = StdHost::new();
             let copy = (factory, Some(&netherite));
@@ -73707,10 +73693,8 @@ mandatory = true
                 "{factory}"
             );
             assert_eq!(
-                host.unknown_host_calls()
-                    .into_iter()
-                    .collect::<BTreeMap<_, _>>(),
-                BTreeMap::from([omitted("map color"), omitted("sounds")]),
+                host.unknown_host_calls(),
+                [(sounds.to_owned(), 1)],
                 "{factory}"
             );
             // The last write wins, as on any builder.
@@ -75257,6 +75241,8 @@ mod vendored_resolvable_statics_26_3_tsv;
 mod vendored_resource_keys_26_3_tsv;
 #[path = "review579_nested_real_java25.txt.rs"]
 mod vendored_review579_nested_real_java25_txt;
+#[path = "sound_blocks_26_3.tsv.rs"]
+mod vendored_sound_blocks_26_3_tsv;
 #[path = "sound_types_26_3.tsv.rs"]
 mod vendored_sound_types_26_3_tsv;
 #[path = "tag_keys_26_3.tsv.rs"]

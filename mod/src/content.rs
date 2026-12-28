@@ -728,11 +728,15 @@ pub(crate) fn declare_blocks(
     let mut declared = BTreeSet::new();
     let mut count = 0;
     for jar in &mut state.jars {
-        let colors = jar.host.declared_map_colors();
         for declaration in runtime::content::declarations(jar.host.registrations()) {
-            let runtime::content::ContentDeclaration::Block(declaration) = declaration else {
+            let runtime::content::ContentDeclaration::Block(mut declaration) = declaration else {
                 continue;
             };
+            if declaration.gameplay.map_color.is_some() {
+                jar.row.map_colors.proven();
+            }
+            // A Mixin selection that changed since the registrations proves none of these.
+            declaration.gameplay = jar.host.declarable_gameplay(&declaration.gameplay);
             let id = declaration.id.clone();
             if !usable_id(&id) {
                 log::warn!(
@@ -760,8 +764,7 @@ pub(crate) fn declare_blocks(
                 continue;
             }
             let mut block = block_entry(&declaration, &id);
-            let color = colors.get(&id).copied();
-            block.properties.map_color = color;
+            let color = block.properties.map_color;
             block.block_item = declared_link(
                 &jar.row.id,
                 &id,
@@ -1089,6 +1092,7 @@ fn block_entry(declaration: &runtime::content::Block, id: &str) -> mod_api::Bloc
     block.properties.friction = declaration.friction;
     block.properties.requires_tool = declaration.requires_tool;
     block.properties.occludes = declaration.occludes;
+    gameplay_entry(&declaration.gameplay, &mut block.properties);
     if let Some(shapes) = &declaration.shapes {
         block.shapes = Some(mod_api::BlockShapes {
             properties: shapes.properties.clone(),
@@ -1122,6 +1126,36 @@ fn block_entry(declaration: &runtime::content::Block, id: &str) -> mod_api::Bloc
         .collect();
     block.default_state = declaration.default_state.clone();
     block
+}
+
+/// The settings the game asks a block's states for, by the names the runtime gives 26.3's
+/// constants. Each of them is one of the vocabulary's.
+fn gameplay_entry(
+    gameplay: &runtime::block_gameplay::Gameplay,
+    properties: &mut mod_api::BlockProperties,
+) {
+    properties.map_color = gameplay.map_color;
+    properties.sounds = gameplay.sounds.clone();
+    properties.light = gameplay.light;
+    properties.ignited_by_lava = gameplay.ignited_by_lava;
+    properties.replaceable = gameplay.replaceable;
+    properties.push_reaction = gameplay.push_reaction.as_deref().and_then(push_reaction);
+    properties.instrument = gameplay.instrument.as_deref().and_then(|name| {
+        mod_api::NoteInstrument::ALL
+            .into_iter()
+            .find(|instrument| instrument.name().eq_ignore_ascii_case(name))
+    });
+}
+
+fn push_reaction(name: &str) -> Option<mod_api::PushReaction> {
+    Some(match name {
+        "PUSH_PULL" => mod_api::PushReaction::PushPull,
+        "PUSH" => mod_api::PushReaction::Push,
+        "POPPED" => mod_api::PushReaction::Popped,
+        "IMMOVEABLE" => mod_api::PushReaction::Immoveable,
+        "IGNORE_ENTITY" => mod_api::PushReaction::IgnoreEntity,
+        _ => return None,
+    })
 }
 
 /// One item declaration as the content vocabulary's item, with the template's model when no
@@ -1936,10 +1970,35 @@ public final class Main {
             state_properties: BTreeMap::new(),
             default_state: BTreeMap::new(),
             occludes: None,
+            gameplay: runtime::block_gameplay::Gameplay {
+                map_color: Some(5),
+                sounds: Some("minecraft:oak_planks".into()),
+                push_reaction: Some("POPPED".into()),
+                light: Some(7),
+                instrument: Some("COW_BELL".into()),
+                ignited_by_lava: Some(true),
+                replaceable: Some(false),
+            },
             shapes: None,
             collision_shapes: None,
         };
         let block = block_entry(&declaration, &declaration.id);
+        assert_eq!(block.properties.map_color, Some(5));
+        assert_eq!(
+            block.properties.sounds.as_deref(),
+            Some("minecraft:oak_planks")
+        );
+        assert_eq!(
+            block.properties.push_reaction,
+            Some(mod_api::PushReaction::Popped)
+        );
+        assert_eq!(block.properties.light, Some(7));
+        assert_eq!(
+            block.properties.instrument,
+            Some(mod_api::NoteInstrument::CowBell)
+        );
+        assert_eq!(block.properties.ignited_by_lava, Some(true));
+        assert_eq!(block.properties.replaceable, Some(false));
         assert!(!block.item);
         assert!(
             block.components.is_empty(),
@@ -1973,6 +2032,7 @@ public final class Main {
             )]),
             default_state: BTreeMap::from([("facing".to_owned(), "north".to_owned())]),
             occludes: None,
+            gameplay: Default::default(),
             shapes: Some(runtime::content::BlockShapes {
                 properties: vec!["facing".to_owned()],
                 values: BTreeMap::from([

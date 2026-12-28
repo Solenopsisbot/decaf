@@ -713,7 +713,7 @@ fn r18_builder_models_through_a_jar_body() {
             .iter()
             .find(|(call, _)| call == description)
             .map(|(_, count)| *count),
-        Some(1),
+        None,
         "{calls:?}"
     );
     assert!(declaration("desc_item").is_some());

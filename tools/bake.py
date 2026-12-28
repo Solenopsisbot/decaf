@@ -403,6 +403,14 @@ HORIZON_BLOCK_PROPERTIES = set(
     random_ticks render_shape push_reaction occludes destroy_overlay
     """.split()
 )
+# The settings the runtime states on a block for Sunrise that the official game refuses as unknown
+# fields, or whose rule is not established (`push_reaction`).
+HORIZON_UNESTABLISHED_SETTINGS = ("instrument", "ignited_by_lava", "replaceable", "push_reaction")
+HORIZON_SETTINGS_REASON = (
+    "block settings left out of the declaration: instrument, ignited_by_lava, replaceable, "
+    "push_reaction, or sounds the bake cannot check (the block is written and keeps the "
+    "template's)"
+)
 HORIZON_PROPERTY_BOOLEANS = {"requires_tool", "occludes"}
 HORIZON_PROPERTY_RANGES = {"light": 15, "map_color": 61}
 HORIZON_ITEM_KEYS = set(
@@ -1709,6 +1717,24 @@ def _counted_blocks(
     return set(written), states, count
 
 
+def _without_unestablished_settings(file: object, vanilla: Vanilla | None) -> tuple[object, bool]:
+    """`file` without the block settings the runtime states for Sunrise and the bake cannot state
+    for the official game, and whether it had one. The block then keeps the template's: it is
+    written as it was before the runtime stated them, and the report names it."""
+    properties = file.get("properties") if isinstance(file, dict) else None
+    if not isinstance(properties, dict):
+        return file, False
+    drop = {key for key in HORIZON_UNESTABLISHED_SETTINGS if key in properties}
+    if vanilla is not None and "sounds" in properties:
+        sounds = properties["sounds"]
+        if isinstance(sounds, str) and sounds not in vanilla.blocks:
+            drop.add("sounds")
+    if not drop:
+        return file, False
+    kept = {key: value for key, value in properties.items() if key not in drop}
+    return {**file, "properties": kept}, True
+
+
 def _horizon_declarations(
     candidates: list[tuple[str, str, str, str, object]],
     bake: JarBake,
@@ -1737,6 +1763,10 @@ def _horizon_declarations(
             # rather than being left out whole.
             file = {key: value for key, value in file.items() if key != "components"}
             bake.skip("item components (not established, left out)", declaration_id)
+        if kind == "block":
+            file, left_out = _without_unestablished_settings(file, vanilla)
+            if left_out:
+                bake.skip(HORIZON_SETTINGS_REASON, declaration_id)
         problem = _horizon_declaration_problem(kind, file, vanilla)
         data = None
         if problem is None:

@@ -276,6 +276,7 @@ pub(crate) fn declare_blocks(
     state.ensure_loaded(context, registration_game_version(context));
     let owned = owned_namespaces(context);
     let mut declared = BTreeSet::new();
+    let mut settings_left_out = 0;
     let mut count = 0;
     for jar in &mut state.jars {
         for declaration in runtime::content::declarations(jar.host.registrations()) {
@@ -304,10 +305,20 @@ pub(crate) fn declare_blocks(
                 );
                 continue;
             }
+            if declaration.gameplay != Default::default() {
+                settings_left_out += 1;
+            }
             event.blocks.push(block_entry(&declaration, &id));
             jar.row.content_blocks += 1;
             count += 1;
         }
+    }
+    if settings_left_out > 0 {
+        // The runtime no longer counts a setting its declaration states, and this mod states none.
+        log::warn!(
+            "{LOG}: content: {settings_left_out} block(s) keep the template's map color, sounds, \
+             light, push reaction, instrument, lava ignition and replaceability, not the jar's"
+        );
     }
     log::info!(
         "{LOG}: content: {count} block declaration(s) from {} jar(s)",

@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::Value;
+use crate::block_gameplay::Recorded;
 
 /// Settings kept per builder. Builders in the wild set a handful; past this a new setting is
 /// dropped rather than growing host state, and the call that set it is counted.
@@ -62,15 +63,13 @@ pub(crate) mod facet {
     pub(crate) const JUMP_FACTOR: u32 = 1 << 22;
     pub(crate) const RANDOM_TICKS: u32 = 1 << 23;
     pub(crate) const REQUIRES_TOOL: u32 = 1 << 24;
-    /// The constant color `BuilderSettings::map_color` holds (`block_map_color.rs`).
-    pub(crate) const MAP_COLOR: u32 = 1 << 25;
     pub(crate) const ALL: u32 = u32::MAX;
 
     /// The fields MC 26.3 `ofLegacyCopy` copies from its source block that a reader reads
     /// (javap `putfield`: `destroyTime`, `explosionResistance`, `hasCollision`,
     /// `isRandomlyTicking`, `friction`, `speedFactor`, `canOcclude`,
-    /// `requiresCorrectToolForDrops`; the rest, `soundType`, `mapColor`, `lightEmission`, …,
-    /// nothing here reads).
+    /// `requiresCorrectToolForDrops`; `soundType`, `mapColor`, `lightEmission` and the other
+    /// settings of `block_gameplay.rs` are kept in `BuilderSettings::gameplay`).
     pub(crate) const LEGACY_COPY: u32 = COLLISION
         | OCCLUSION
         | DESTROY_TIME
@@ -362,8 +361,9 @@ pub(crate) struct BuilderSettings {
     unknown: u32,
     /// The [`uncarried`] kinds the builder set: what an inferred declaration would drop.
     uncarried: u32,
-    /// The `MapColor` id every state of the block has, when the last `mapColor` proved one.
-    map_color: Option<u8>,
+    /// What each state of the block has of the settings a declaration states whatever its
+    /// template (`block_gameplay.rs`): `of()`'s values until a call changes one.
+    pub(crate) gameplay: Recorded,
     /// The `ContextIntProviders` id the last `cookingFuel` proved (`item_fuel.rs`).
     cooking_fuel: Option<&'static str>,
     /// One-based serial of the original block factory builder, preserved by
@@ -400,24 +400,14 @@ impl BuilderSettings {
     /// Mark `facets` unknown: written with values the host does not know.
     pub(crate) fn mark_unknown(&mut self, facets: u32) {
         self.unknown |= facets;
+        if facets == facet::ALL {
+            self.gameplay = Recorded::UNKNOWN;
+        }
     }
 
     /// Every [`facet`] whose value the host does not know.
     pub(crate) fn unknown_bits(&self) -> u32 {
         self.unknown
-    }
-
-    /// The proven constant map color, unless a later call may have written another.
-    pub(crate) fn map_color(&self) -> Option<u8> {
-        self.map_color.filter(|_| !self.unknown(facet::MAP_COLOR))
-    }
-
-    /// Store what the last `mapColor` proved. A proven color is known again.
-    pub(crate) fn set_map_color(&mut self, color: Option<u8>) {
-        self.map_color = color;
-        if color.is_some() {
-            self.unknown &= !facet::MAP_COLOR;
-        }
     }
 
     /// The proven cooking fuel. A record an unmodelled setter left unknown declares nothing, so
@@ -470,6 +460,8 @@ impl BuilderSettings {
     /// put them on this new builder. Only for a `source` that knows every one of them
     /// (`StdHost::plain_copy_source`). A setting this record has no room for leaves them unknown.
     pub(crate) fn copy_known(&mut self, source: &Self, copied: u32) {
+        // Both factories copy all of these fields (`ofLegacyCopy` 50..210).
+        self.gameplay = source.gameplay;
         let mut whole = true;
         for (setting, text) in &source.entries {
             if facet::of_setting(setting) & copied != 0 {

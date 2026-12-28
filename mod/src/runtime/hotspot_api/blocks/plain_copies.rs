@@ -45,8 +45,7 @@ impl StdHost {
                 .get(marker)
                 .is_none_or(BTreeMap::is_empty)
             && built.id().is_some()
-            // A copy never carries the color. It is an omission either way.
-            && !built.unknown(!facet::MAP_COLOR)
+            && built.unknown_bits() == 0
             && built
                 .iter()
                 .all(|(setting, _)| facet::of_setting(setting) != 0)
@@ -63,6 +62,7 @@ impl StdHost {
 mod tests {
     use super::*;
     use crate::runtime::GameMixins;
+    use crate::runtime::block_gameplay::beside_defaults;
 
     const BLOCK: &str = "minecraft:block";
     const COPIED: &str = "Lnet/minecraft/world/level/block/state/BlockBehaviour;";
@@ -229,7 +229,7 @@ mod tests {
     /// Stoneworks: a plain block copied from stone, and a block copied from that one. The second
     /// declares stone's values, and its own registration counts what was copied but not carried.
     #[test]
-    fn a_chain_of_copies_keeps_its_values_and_its_omissions() {
+    fn a_chain_of_copies_keeps_its_values() {
         let stone = crate::runtime::game_object::server_value("game/block/minecraft:stone".into());
         let mut host = StdHost::new();
         let first = copy(&mut host, "ofFullCopy", &stone);
@@ -244,19 +244,17 @@ mod tests {
         else {
             panic!("no declaration")
         };
-        let expected = [
+        let expected = beside_defaults([
             ("explosion_resistance", "6"),
             ("friction", "0.6"),
             ("hardness", "1.5"),
+            ("instrument", "BASEDRUM"),
+            ("map_color", "11"),
             ("requires_tool", "true"),
-        ]
-        .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        assert_eq!(properties, BTreeMap::from(expected));
-        let omitted = ["mapColor", "instrument"].map(|setting| {
-            let index = uncarried::block_setting(setting).trailing_zeros() as usize;
-            (uncarried::BLOCK_KEYS[index].1.to_owned(), 1)
-        });
-        assert_eq!(counts(&host), BTreeMap::from(omitted));
+        ]);
+        assert_eq!(properties, expected);
+        // Stone's color and instrument went through both copies and are stated.
+        assert_eq!(counts(&host), BTreeMap::new());
     }
 
     /// The definition the real plan commits for `new Block(..)` is one the proof accepts.

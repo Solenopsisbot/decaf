@@ -252,6 +252,7 @@ impl HostContext<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_gameplay::beside_defaults;
     use crate::block_item_links::{BLOCK_PROPERTY, UNDECLARED_BLOCK};
     use crate::content::ContentDeclaration;
     use crate::{GameMixins, RegistryEntry, host_ids, host_registry};
@@ -413,8 +414,7 @@ mod tests {
     /// Every setting the template would lend is written, and none of its properties is.
     fn assert_declared(
         declared: Option<RegistryDeclaration>,
-        hardness: &str,
-        resistance: &str,
+        [hardness, resistance, color, sounds]: [&str; 4],
         case: &str,
     ) {
         let Some(RegistryDeclaration::Block {
@@ -426,7 +426,7 @@ mod tests {
             panic!("{case}: no declaration")
         };
         assert_eq!(template, STONE_STAIRS, "{case}");
-        let expected = [
+        let expected = beside_defaults([
             ("default_state:facing", "north"),
             ("default_state:half", "bottom"),
             ("default_state:shape", "straight"),
@@ -434,11 +434,13 @@ mod tests {
             ("explosion_resistance", resistance),
             ("friction", "0.6"),
             ("hardness", hardness),
+            ("instrument", "BASEDRUM"),
+            ("map_color", color),
             ("occludes", "true"),
             ("requires_tool", "true"),
-        ]
-        .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        assert_eq!(properties, BTreeMap::from(expected), "{case}");
+            ("sounds", sounds),
+        ]);
+        assert_eq!(properties, expected, "{case}");
     }
 
     #[test]
@@ -464,11 +466,11 @@ mod tests {
     /// then `registerForHolder`. The base is a vanilla block or Stoneworks' own copy of one.
     #[test]
     fn a_stair_copied_from_its_base_declares_the_stair_template() {
-        for (source, hardness, resistance, sounds) in [
-            ("stone", "1.5", "6", false),
-            ("sandstone", "0.8", "0.8", false),
-            ("netherrack", "0.4", "0.4", true),
-            ("deepslate", "3", "6", true),
+        for (source, settings) in [
+            ("stone", ["1.5", "6", "11", "minecraft:stone"]),
+            ("sandstone", ["0.8", "0.8", "2", "minecraft:stone"]),
+            ("netherrack", ["0.4", "0.4", "35", "minecraft:netherrack"]),
+            ("deepslate", ["3", "6", "59", "minecraft:deepslate"]),
         ] {
             for own in [false, true] {
                 for road in ["registerForHolder", "register"] {
@@ -494,10 +496,9 @@ mod tests {
                         .map(|info| info.values.len())
                         .product();
                     assert_eq!(states, 80);
-                    assert_declared(register(host, road, STAIR), hardness, resistance, &case);
-                    let mut effects = LENT.to_vec();
-                    effects.extend(sounds.then_some("sound"));
-                    assert_eq!(counts(host), omitted(&effects), "{case}");
+                    assert_declared(register(host, road, STAIR), settings, &case);
+                    // The color and the instrument it would lend are stated, the predicate is not.
+                    assert_eq!(counts(host), omitted(&["isViewBlocking"]), "{case}");
                 }
             }
         }
@@ -527,7 +528,7 @@ mod tests {
             let declared = register(host, "registerForHolder", STAIR);
             if kept {
                 let hardness = if setter == "destroyTime" { "9" } else { "1.5" };
-                assert_declared(declared, hardness, "6", &case);
+                assert_declared(declared, [hardness, "6", "11", "minecraft:stone"], &case);
             } else {
                 assert_eq!(declared, None, "{case}");
                 assert_eq!(counts(host), once(&[UNPROVEN]), "{case}");

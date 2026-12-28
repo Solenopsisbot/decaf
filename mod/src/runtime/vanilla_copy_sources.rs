@@ -35,6 +35,7 @@
 //! ([`StdHost::game_block_properties_exact`]), and until a counted member hands out a block's live
 //! builder ([`StdHost::block_properties_exposed`]). A handler on another game class that changes
 //! the builder through an accessor is not seen, as for every `game_static_exact` answer.
+use crate::runtime::block_gameplay::Recorded;
 use crate::runtime::builder_settings::{BuilderSettings, CopiedFrom, uncarried};
 use crate::runtime::hotspot_api::blocks::doors;
 use crate::runtime::{
@@ -50,8 +51,11 @@ pub(crate) struct CopySource {
     id: &'static str,
     /// The settings a builder records for its fields, as `block_setter_effect` spells them.
     settings: &'static [(&'static str, &'static str)],
-    /// Settings that differ from `of()` and that no declaration carries.
-    omitted: &'static [&'static str],
+    /// Settings `Blocks` gives it that `settings` does not record, in the builder's own names.
+    given: &'static [&'static str],
+    /// What its states have of them (the 26.3 game booted offline, `getMapColor` and the rest of
+    /// each state of the block).
+    gameplay: Recorded,
     /// The builder methods `Blocks` runs for it, with their parameters.
     built_with: &'static [(&'static str, &'static str)],
     /// Its class and that class's constructor descriptor, when it is not a plain `Block`.
@@ -67,7 +71,12 @@ const NETHERITE: CopySource = CopySource {
         ("friction", "0.6"),
         ("requiresCorrectToolForDrops", "true"),
     ],
-    omitted: &["mapColor", "sound"],
+    given: &["mapColor", "sound"],
+    gameplay: Recorded {
+        map_color: Some(29),
+        sound: Some("minecraft:netherite_block"),
+        ..Recorded::OF
+    },
     built_with: NETHERITE_WITH,
     class: None,
 };
@@ -76,13 +85,27 @@ const fn door(
     field: &'static str,
     id: &'static str,
     settings: &'static [(&'static str, &'static str)],
-    omitted: &'static [&'static str],
+    given: &'static [&'static str],
+    map_color: u8,
 ) -> CopySource {
     CopySource {
         field,
         id,
         settings,
-        omitted,
+        given,
+        gameplay: Recorded {
+            map_color: Some(map_color),
+            // The set type's sound, which the constructor wrote to the builder.
+            sound: Some(id),
+            push_reaction: Some("POPPED"),
+            instrument: Some(if given.len() > METAL.len() {
+                "BASS"
+            } else {
+                "HARP"
+            }),
+            ignited_by_lava: Some(given.len() == BURNS.len()),
+            ..Recorded::OF
+        },
         built_with: DOOR_WITH,
         class: Some((doors::CLASS, doors::CTOR)),
     }
@@ -126,14 +149,25 @@ const fn mineral(
     field: &'static str,
     id: &'static str,
     settings: &'static [(&'static str, &'static str)],
-    omitted: &'static [&'static str],
+    map_color: u8,
+    given: &'static [&'static str],
     class: Option<(&'static str, &'static str)>,
 ) -> CopySource {
     CopySource {
         field,
         id,
         settings,
-        omitted,
+        given,
+        gameplay: Recorded {
+            map_color: Some(map_color),
+            sound: Some(if given.len() == SOUNDED.len() {
+                id
+            } else {
+                "minecraft:stone"
+            }),
+            instrument: Some("BASEDRUM"),
+            ..Recorded::OF
+        },
         built_with: MINERAL_WITH,
         class,
     }
@@ -153,24 +187,25 @@ const NETHERRACK_CLASS: (&str, &str) = (
 
 const SOURCES: &[CopySource] = &[
     NETHERITE,
-    door("OAK_DOOR", "minecraft:oak_door", WOOD, BURNS),
-    door("SPRUCE_DOOR", "minecraft:spruce_door", WOOD, BURNS),
-    door("BIRCH_DOOR", "minecraft:birch_door", WOOD, BURNS),
-    door("JUNGLE_DOOR", "minecraft:jungle_door", WOOD, BURNS),
-    door("ACACIA_DOOR", "minecraft:acacia_door", WOOD, BURNS),
-    door("CHERRY_DOOR", "minecraft:cherry_door", WOOD, BURNS),
-    door("DARK_OAK_DOOR", "minecraft:dark_oak_door", WOOD, BURNS),
-    door("PALE_OAK_DOOR", "minecraft:pale_oak_door", WOOD, BURNS),
-    door("MANGROVE_DOOR", "minecraft:mangrove_door", WOOD, BURNS),
-    door("POPLAR_DOOR", "minecraft:poplar_door", WOOD, BURNS),
-    door("BAMBOO_DOOR", "minecraft:bamboo_door", WOOD, BURNS),
-    door("CRIMSON_DOOR", "minecraft:crimson_door", WOOD, NETHER),
-    door("WARPED_DOOR", "minecraft:warped_door", WOOD, NETHER),
-    door("IRON_DOOR", "minecraft:iron_door", IRON, METAL),
+    door("OAK_DOOR", "minecraft:oak_door", WOOD, BURNS, 13),
+    door("SPRUCE_DOOR", "minecraft:spruce_door", WOOD, BURNS, 34),
+    door("BIRCH_DOOR", "minecraft:birch_door", WOOD, BURNS, 2),
+    door("JUNGLE_DOOR", "minecraft:jungle_door", WOOD, BURNS, 10),
+    door("ACACIA_DOOR", "minecraft:acacia_door", WOOD, BURNS, 15),
+    door("CHERRY_DOOR", "minecraft:cherry_door", WOOD, BURNS, 36),
+    door("DARK_OAK_DOOR", "minecraft:dark_oak_door", WOOD, BURNS, 26),
+    door("PALE_OAK_DOOR", "minecraft:pale_oak_door", WOOD, BURNS, 14),
+    door("MANGROVE_DOOR", "minecraft:mangrove_door", WOOD, BURNS, 28),
+    door("POPLAR_DOOR", "minecraft:poplar_door", WOOD, BURNS, 22),
+    door("BAMBOO_DOOR", "minecraft:bamboo_door", WOOD, BURNS, 18),
+    door("CRIMSON_DOOR", "minecraft:crimson_door", WOOD, NETHER, 53),
+    door("WARPED_DOOR", "minecraft:warped_door", WOOD, NETHER, 56),
+    door("IRON_DOOR", "minecraft:iron_door", IRON, METAL, 6),
     mineral(
         "STONE",
         "minecraft:stone",
         mineral!("1.5", "6"),
+        11,
         SILENT,
         None,
     ),
@@ -178,6 +213,7 @@ const SOURCES: &[CopySource] = &[
         "GRANITE",
         "minecraft:granite",
         mineral!("1.5", "6"),
+        10,
         SILENT,
         None,
     ),
@@ -185,6 +221,7 @@ const SOURCES: &[CopySource] = &[
         "DIORITE",
         "minecraft:diorite",
         mineral!("1.5", "6"),
+        14,
         SILENT,
         None,
     ),
@@ -192,6 +229,7 @@ const SOURCES: &[CopySource] = &[
         "ANDESITE",
         "minecraft:andesite",
         mineral!("1.5", "6"),
+        11,
         SILENT,
         None,
     ),
@@ -199,6 +237,7 @@ const SOURCES: &[CopySource] = &[
         "SANDSTONE",
         "minecraft:sandstone",
         mineral!("0.8", "0.8"),
+        2,
         SILENT,
         None,
     ),
@@ -206,6 +245,7 @@ const SOURCES: &[CopySource] = &[
         "NETHERRACK",
         "minecraft:netherrack",
         mineral!("0.4", "0.4"),
+        35,
         SOUNDED,
         Some(NETHERRACK_CLASS),
     ),
@@ -213,6 +253,7 @@ const SOURCES: &[CopySource] = &[
         "BASALT",
         "minecraft:basalt",
         mineral!("1.25", "4.2"),
+        29,
         SOUNDED,
         Some(PILLAR),
     ),
@@ -220,6 +261,7 @@ const SOURCES: &[CopySource] = &[
         "NETHER_BRICKS",
         "minecraft:nether_bricks",
         mineral!("2", "6"),
+        35,
         SOUNDED,
         None,
     ),
@@ -227,6 +269,7 @@ const SOURCES: &[CopySource] = &[
         "END_STONE",
         "minecraft:end_stone",
         mineral!("3", "9"),
+        2,
         SILENT,
         None,
     ),
@@ -234,6 +277,7 @@ const SOURCES: &[CopySource] = &[
         "QUARTZ_BLOCK",
         "minecraft:quartz_block",
         mineral!("0.8", "0.8"),
+        14,
         SILENT,
         None,
     ),
@@ -241,6 +285,7 @@ const SOURCES: &[CopySource] = &[
         "PRISMARINE",
         "minecraft:prismarine",
         mineral!("1.5", "6"),
+        23,
         SILENT,
         None,
     ),
@@ -248,6 +293,7 @@ const SOURCES: &[CopySource] = &[
         "DARK_PRISMARINE",
         "minecraft:dark_prismarine",
         mineral!("1.5", "6"),
+        31,
         SILENT,
         None,
     ),
@@ -255,6 +301,7 @@ const SOURCES: &[CopySource] = &[
         "RED_SANDSTONE",
         "minecraft:red_sandstone",
         mineral!("0.8", "0.8"),
+        15,
         SILENT,
         None,
     ),
@@ -262,6 +309,7 @@ const SOURCES: &[CopySource] = &[
         "PURPUR_BLOCK",
         "minecraft:purpur_block",
         mineral!("1.5", "6"),
+        16,
         SILENT,
         None,
     ),
@@ -269,6 +317,7 @@ const SOURCES: &[CopySource] = &[
         "BLACKSTONE",
         "minecraft:blackstone",
         mineral!("1.5", "6"),
+        29,
         SILENT,
         None,
     ),
@@ -276,6 +325,7 @@ const SOURCES: &[CopySource] = &[
         "TUFF",
         "minecraft:tuff",
         mineral!("1.5", "6"),
+        43,
         SOUNDED,
         None,
     ),
@@ -283,6 +333,7 @@ const SOURCES: &[CopySource] = &[
         "CALCITE",
         "minecraft:calcite",
         mineral!("0.75", "0.75"),
+        36,
         SOUNDED,
         None,
     ),
@@ -290,6 +341,7 @@ const SOURCES: &[CopySource] = &[
         "DEEPSLATE",
         "minecraft:deepslate",
         mineral!("3", "6"),
+        59,
         SOUNDED,
         Some(PILLAR),
     ),
@@ -351,8 +403,8 @@ const FIELDS: [(&str, &str); 9] = [
 ];
 
 impl CopySource {
-    /// Record the copy on its new builder: the settings the source holds, and the omissions a
-    /// declaration made from it is counted for. `copied`: the facets left unknown should the
+    /// Record the copy on its new builder: the settings the source holds, and those a declaration
+    /// that cannot state them is counted for. `copied`: the facets left unknown should the
     /// builder not hold every setting.
     pub(crate) fn write(&self, row: &mut BuilderSettings, copied: u32) {
         let mut whole = true;
@@ -362,7 +414,8 @@ impl CopySource {
         if !whole {
             row.mark_unknown(copied);
         }
-        for setting in self.omitted {
+        row.gameplay = self.gameplay;
+        for setting in self.given {
             row.mark_uncarried(uncarried::block_setting(setting));
         }
         row.copied_from = Some(self.copied_from());

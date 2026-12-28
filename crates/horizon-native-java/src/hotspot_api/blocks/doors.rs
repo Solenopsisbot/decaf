@@ -190,6 +190,7 @@ impl HostContext<'_, '_> {
         }
         // The set type's sound replaced the builder's, and it is the template's.
         row.clear_uncarried(uncarried::OPAQUE_SOUND_TYPE);
+        row.gameplay.sound = Some(template);
         // The template lends these whether or not this builder set the same.
         for setting in ["mapColor", "pushReaction"].iter().chain(lends) {
             row.mark_uncarried(uncarried::block_setting(setting));
@@ -199,6 +200,7 @@ impl HostContext<'_, '_> {
         // The constructor wrote that sound to the live builder: a later block or copy has it.
         if let Some(live) = builder_row_mut(&mut host.block_property_builders, builder) {
             live.mark_uncarried(uncarried::OPAQUE_SOUND_TYPE);
+            live.gameplay.sound = Some(template);
         }
         true
     }
@@ -208,6 +210,7 @@ impl HostContext<'_, '_> {
 mod tests {
     use super::*;
     use crate::GameMixins;
+    use crate::block_gameplay::beside_defaults;
 
     const BUILDER: &str = "block/properties/3";
     const PLAIN: &str = "net/minecraft/world/level/block/DoorBlock#07";
@@ -395,7 +398,7 @@ mod tests {
 
     #[test]
     fn a_plain_door_declares_its_set_types_door() {
-        for (set_type, id, lends) in TEMPLATES {
+        for (set_type, id, _) in TEMPLATES {
             assert_eq!(crate::vanilla_blocks::block_class(id), Some(CLASS));
             let mut session = session(StdHost::new());
             let mut ctx = session.enter();
@@ -414,7 +417,8 @@ mod tests {
             assert_eq!(template, id);
             assert_eq!(
                 properties,
-                [
+                // The template's own color, push reaction, instrument and lava flag never show.
+                beside_defaults([
                     ("default_state:facing", "north"),
                     ("default_state:half", "lower"),
                     ("default_state:hinge", "left"),
@@ -425,18 +429,12 @@ mod tests {
                     ("hardness", "3"),
                     ("occludes", "false"),
                     ("requires_tool", "false"),
-                ]
-                .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                .into()
+                    // `DoorBlock.<init>` gives the builder its set type's.
+                    ("sounds", id),
+                ])
             );
             assert_eq!(row(ctx.host(), BUILDER), uncarried::OPAQUE_SOUND_TYPE);
-            let mut expected = vec!["mapColor", "pushReaction"];
-            expected.extend(lends);
-            assert_eq!(
-                register(ctx.runtime.host, PLAIN),
-                omitted(&expected),
-                "{id}"
-            );
+            assert_eq!(register(ctx.runtime.host, PLAIN), omitted(&[]), "{id}");
         }
     }
 

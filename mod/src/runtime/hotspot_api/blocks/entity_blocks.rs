@@ -171,6 +171,7 @@ impl HostContext<'_, '_> {
 mod tests {
     use super::*;
     use crate::runtime::GameMixins;
+    use crate::runtime::block_gameplay::beside_defaults;
     use crate::runtime::block_item_links::{BLOCK_PROPERTY, ENTITY_BLOCK};
 
     const BUILDER: &str = "block/properties/3";
@@ -330,7 +331,7 @@ mod tests {
                 declaration(ctx.host(), key),
                 Some(RegistryDeclaration::Block {
                     template: INFERRED_BLOCK_TEMPLATE.to_owned(),
-                    properties: [
+                    properties: beside_defaults([
                         ("default_state:waterlogged", "false"),
                         ("explosion_resistance", "2.5"),
                         ("friction", "0.6"),
@@ -338,9 +339,7 @@ mod tests {
                         ("occludes", "true"),
                         ("requires_tool", "false"),
                         ("state_property:waterlogged", "boolean|true,false"),
-                    ]
-                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                    .into(),
+                    ]),
                     item: false,
                 })
             );

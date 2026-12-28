@@ -2480,7 +2480,7 @@ mod tests {
                 let row = std::sync::Arc::make_mut(row.unwrap());
                 row.set_id(Some(Value::Ref(Some("demo:metal".into()))));
                 assert!(row.insert("destroyTime".into(), "5.0".into()));
-                row.set_map_color(Some(13));
+                row.gameplay.map_color = Some(13);
 
                 let before = ctx.host().unknown_host_call_count();
                 let hooks = ctx.block_hooks(&ctor, &[BEHAVIOUR.to_owned()]).unwrap();

@@ -5108,16 +5108,18 @@ mod tests {
             );
         }
         // GRASS, COLOR_BLUE, SoundType.GRASS and POPPED are captured 26.3 constants (w1220-p1):
-        // exact values, not counted reads. The omission charges below are unchanged.
+        // exact values, not counted reads. The declaration states the color and the push reaction
+        // (`block_gameplay.rs`); no class file of `demo/Block` was read, so it may have sounds of
+        // its own and the requested ones stay a count.
         assert_eq!(ctx.host().unknown_host_call_count(), 0);
         let host = &mut *ctx.runtime.host;
         let opaque = build(host, &builder, "opaque", 2);
         // The first block retains its earlier row when the builder changes.
         assert!(register(host, "known", &known));
-        check(host, [1, 0, 0]);
+        check(host, [0, 0, 0]);
         assert!(register(host, "opaque", &opaque));
-        check(host, [2, 1, 1]);
-        assert_eq!(host.unknown_host_call_count(), 4);
+        check(host, [0, 1, 0]);
+        assert_eq!(host.unknown_host_call_count(), 1);
 
         // An explicit adapter and an unknown required facet both leave no
         // inferred declaration. The unknown facet keeps its own count.
@@ -5125,15 +5127,15 @@ mod tests {
             .insert("minecraft:block/demo:explicit".into());
         let explicit = build(host, &builder, "explicit", 3);
         assert!(!register(host, "explicit", &explicit));
-        check(host, [2, 1, 1]);
-        assert_eq!(host.unknown_host_call_count(), 4);
+        check(host, [0, 1, 0]);
+        assert_eq!(host.unknown_host_call_count(), 1);
         let params = "Lnet/minecraft/world/level/block/state/BlockBehaviour;";
         for (serial, factory, source) in [(4, "ofFullCopy", &opaque), (6, "ofLegacyCopy", &known)] {
             let copy = host
                 .invoke(
                     &block_properties_method(factory, params),
-                    // Both copies have all three omissions, including one
-                    // from a block built before the opaque stores.
+                    // Neither source is proven to have kept its settings, so both copies
+                    // know none of them.
                     std::slice::from_ref(source),
                 )
                 .unwrap();
@@ -5142,8 +5144,8 @@ mod tests {
             let block = build(host, &copy, &id, serial);
             assert!(!register(host, &id, &block));
             assert_eq!(host.unknown_host_call_count(), before + 1);
-            // Restore just the facets needed for inference. Rewriting the
-            // color still cannot add it to the declaration's vocabulary.
+            // Restore just the facets needed for inference, and the color. The other six
+            // settings a declaration states are still not known, and are counted each.
             for (name, args, values) in [
                 ("noCollision", "", vec![]),
                 ("strength", "F", vec![Value::Float(1.0)]),
@@ -5157,9 +5159,9 @@ mod tests {
             let id = format!("restored_{serial}");
             let restored = build(host, &copy, &id, serial + 1);
             assert!(register(host, &id, &restored));
-            assert_eq!(host.unknown_host_call_count(), before + 4);
+            assert_eq!(host.unknown_host_call_count(), before + 7);
         }
-        check(host, [4, 3, 3]);
+        check(host, [0, 3, 2]);
         let dyed = host
             .invoke(&block_properties_method("of", ""), &[])
             .unwrap();
@@ -5172,12 +5174,13 @@ mod tests {
         assert_eq!(host.invoke_instance(&method, &dyed, &[dye]).unwrap(), dyed);
         assert_eq!(host.unknown_host_call_count(), before + 1);
         let block = build(host, &dyed, "dyed", 9);
-        check(host, [4, 3, 3]);
+        check(host, [0, 3, 2]);
         assert!(register(host, "dyed", &block));
-        check(host, [5, 3, 3]);
+        check(host, [1, 3, 2]);
         // Exercise real inferred registrations, including repeated
-        // stores and an opaque callback that must never be invoked.
-        for (serial, (name, param, arg)) in [
+        // stores and an opaque callback that must never be invoked. A
+        // constant is stated and not counted, as is a flag.
+        for (serial, (name, param, arg, omitted)) in [
             (
                 "mapColor",
                 color_desc.as_str(),
@@ -5187,16 +5190,19 @@ mod tests {
                     &color_desc,
                 ))
                 .unwrap(),
+                0,
             ),
             (
                 "mapColor",
                 "Ljava/util/function/Function;",
                 Value::Host(HostRef::new(HostKind::Callback, "demo/function")),
+                1,
             ),
             (
                 "lightLevel",
                 "Ljava/util/function/ToIntFunction;",
                 Value::Host(HostRef::new(HostKind::Callback, "demo/light")),
+                1,
             ),
             (
                 "instrument",
@@ -5205,6 +5211,7 @@ mod tests {
                     HostKind::JarObject,
                     "net/minecraft/world/level/block/state/properties/NoteBlockInstrument#01",
                 )),
+                1,
             ),
             (
                 "offsetType",
@@ -5213,6 +5220,7 @@ mod tests {
                     HostKind::JarObject,
                     "net/minecraft/world/level/block/state/BlockBehaviour$OffsetType#01",
                 )),
+                1,
             ),
             (
                 "pushReaction",
@@ -5221,10 +5229,11 @@ mod tests {
                     HostKind::JarObject,
                     "net/minecraft/world/level/material/PushReaction#01",
                 )),
+                1,
             ),
-            ("noLootTable", "", Value::Void),
-            ("replaceable", "", Value::Void),
-            ("ignitedByLava", "", Value::Void),
+            ("noLootTable", "", Value::Void, 1),
+            ("replaceable", "", Value::Void, 0),
+            ("ignitedByLava", "", Value::Void, 0),
         ]
         .into_iter()
         .enumerate()
@@ -5254,8 +5263,8 @@ mod tests {
             let before = host.unknown_host_calls.get(key).copied().unwrap_or(0);
             assert!(register(host, &id, &block));
             assert_eq!(
-                host.unknown_host_calls.get(key).copied(),
-                Some(before + 1),
+                host.unknown_host_calls.get(key).copied().unwrap_or(0),
+                before + omitted,
                 "{name} {param}"
             );
         }

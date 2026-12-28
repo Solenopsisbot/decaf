@@ -101,6 +101,7 @@ impl StdHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_gameplay::beside_defaults;
     use crate::block_item_links::{BLOCK_PROPERTY, UNDECLARED_BLOCK};
     use crate::{
         BLOCK_PROPERTIES_CLASS, BLOCK_PROPERTIES_DESC, Host, HostKind, HostRef, MethodRef,
@@ -206,15 +207,10 @@ mod tests {
     /// `register`'s, and so is every count.
     #[test]
     fn a_plain_block_registered_for_its_holder_is_declared_as_register_declares_it() {
-        for (source, hardness, resistance, omitted) in [
-            ("stone", "1.5", "6", &["map color", "instrument"][..]),
-            ("sandstone", "0.8", "0.8", &["map color", "instrument"]),
-            (
-                "basalt",
-                "1.25",
-                "4.2",
-                &["map color", "sounds", "instrument"],
-            ),
+        for (source, hardness, resistance, color, sounds) in [
+            ("stone", "1.5", "6", "11", "minecraft:stone"),
+            ("sandstone", "0.8", "0.8", "2", "minecraft:stone"),
+            ("basalt", "1.25", "4.2", "29", "minecraft:basalt"),
         ] {
             let source = vanilla(source);
             let mut host = StdHost::new();
@@ -224,26 +220,19 @@ mod tests {
             let Some(RegistryDeclaration::Block { properties, .. }) = &declared else {
                 panic!("{source:?}: {declared:?}");
             };
-            let expected = [
+            let expected = beside_defaults([
                 ("explosion_resistance", resistance),
                 ("friction", "0.6"),
                 ("hardness", hardness),
+                ("instrument", "BASEDRUM"),
+                ("map_color", color),
                 ("requires_tool", "true"),
-            ]
-            .map(|(name, value)| (name.to_owned(), value.to_owned()));
-            assert_eq!(*properties, BTreeMap::from(expected), "{source:?}");
-            assert_eq!(
-                counts(&host),
-                omitted
-                    .iter()
-                    .map(|setting| (
-                        format!("net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested {setting}"),
-                        1
-                    ))
-                    .collect::<BTreeMap<_, _>>(),
-                "{source:?}"
-            );
-            assert_eq!(host.declaration_omission_count(), omitted.len() as u64);
+                ("sounds", sounds),
+            ]);
+            assert_eq!(*properties, expected, "{source:?}");
+            // Every setting the copy has is stated, so nothing is left to count.
+            assert_eq!(counts(&host), BTreeMap::new(), "{source:?}");
+            assert_eq!(host.declaration_omission_count(), 0);
 
             let mut direct = StdHost::new();
             let block = build(&mut direct, BLOCK_CLASS, "plain", Some(&source), &[]);
