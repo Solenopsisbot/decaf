@@ -677,8 +677,10 @@ It reads every class of the launch, nested jars included. The proof is about the
   cannot be followed counts as naming.
 - **Leading there.** Every caller of a naming method is followed back: calls through supertypes,
   method handles, static initialisation, class constants, class names in strings, service files
-  and custom entrypoint stages. What code outside the launch may call through a supertype is led
-  to by whatever creates an object of the class.
+  and entrypoint stages. What code outside the launch may call through a supertype is led
+  to by whatever creates an object of the class. A method that asks Fabric for a stage leads to the
+  classes of that stage: to their objects only when it asks for a type they have. A stage name that
+  is not a constant stands for every stage.
 - **Refused.** The way back meets a method of a Mixin the target's own code runs, an entrypoint
   class whose stage this launch does not run, a class only metadata or a library's service file
   names, or a class that does not parse. A Mixin that cannot apply on this side does not count, and
