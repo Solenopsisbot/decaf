@@ -2,6 +2,7 @@ package decaf.rt.sandbox;
 
 import decaf.rt.Bridge;
 import decaf.rt.Driver;
+import decaf.rt.logging.GameLogging;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -17,7 +18,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
-import java.util.concurrent.Callable;
 import java.util.stream.Stream;
 
 /**
@@ -37,8 +37,6 @@ public final class NameLookups extends InetAddressResolverProvider {
     private static final String PROBE = "decaf.invalid";
 
     private static volatile boolean installed;
-    /** The thread in {@link #asTheGame}. */
-    private static volatile Thread game;
 
     /** For the JDK's {@code ServiceLoader} only. */
     public NameLookups() {}
@@ -64,19 +62,6 @@ public final class NameLookups extends InetAddressResolverProvider {
 
     static boolean installed() {
         return installed;
-    }
-
-    /**
-     * Run what the game itself runs before any mod is loaded. Log4j looks this machine's own name up
-     * when it starts, with a network or without. No mod code exists yet, so none can be in it.
-     */
-    public static <T> T asTheGame(Callable<T> start) throws Exception {
-        game = Thread.currentThread();
-        try {
-            return start.call();
-        } finally {
-            game = null;
-        }
     }
 
     /** Whether the launch gave the JDK a hosts file, which is then all it reads. No provider is asked. */
@@ -118,12 +103,12 @@ public final class NameLookups extends InetAddressResolverProvider {
                 installed = true;
                 throw new UnknownHostException(host);
             }
-            if (game != Thread.currentThread()) check(host);
+            if (!GameLogging.binding()) check(host);
             return jdk.lookupByName(host, policy);
         }
 
         @Override public String lookupByAddress(byte[] address) throws UnknownHostException {
-            if (game != Thread.currentThread()) check(InetAddress.getByAddress(address).getHostAddress());
+            if (!GameLogging.binding()) check(InetAddress.getByAddress(address).getHostAddress());
             return jdk.lookupByAddress(address);
         }
     }
