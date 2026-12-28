@@ -21366,6 +21366,13 @@ fn the_empty_bees_record_is_the_same_across_repeated_reads() {
 /// a launch that has to rewrite its classes takes more than one that finds them cached.
 fn loop_registrations(name: &str, draws: usize, body: &str) -> Value {
     let s = surface();
+    let report = hotspot(s, &loop_jar(s, name, draws, body));
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(report["report_refused"], Value::Null, "{report}");
+    report
+}
+
+fn loop_jar(s: &Surface, name: &str, draws: usize, body: &str) -> PathBuf {
     let body = format!(
         r#"class Kind {{ final String id; Kind(String id) {{ this.id = id; }} }}
         Consumer<String> register = id -> {{
@@ -21376,9 +21383,34 @@ fn loop_registrations(name: &str, draws: usize, body: &str) -> Value {
         for (int i = 0; i < {draws}; i++) System.identityHashCode(new Object());
         {body}"#
     );
-    let report = hotspot(s, &mod_jar(s, &format!("{name}_{draws}"), "1.0.0", &body));
-    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
-    report
+    mod_jar(s, &format!("{name}_{draws}"), "1.0.0", &body)
+}
+
+const LOOP_IDS: [&str; 10] = ["m", "c", "k", "a", "z", "f", "q", "b", "x", "e"];
+
+/// Each run of the report as its first row, its count, the rows of each step and its reason. What
+/// happened is checked to be an order of the same rows.
+fn unordered(report: &Value) -> Vec<(u64, u64, Vec<u64>, &str)> {
+    let runs = report["registration_order_unknown"].as_array().unwrap();
+    let happened = report["registration_order_happened"].as_array().unwrap();
+    assert_eq!(runs.len(), happened.len(), "{runs:?}");
+    let numbers = |value: &Value| -> Vec<u64> {
+        let rows = value.as_array().unwrap().iter();
+        rows.map(|row| row.as_u64().unwrap()).collect()
+    };
+    let read = runs.iter().zip(happened).map(|(run, happened)| {
+        let (first, count) = (
+            run["first"].as_u64().unwrap(),
+            run["count"].as_u64().unwrap(),
+        );
+        assert_eq!(happened["first"], run["first"]);
+        let mut order = numbers(&happened["order"]);
+        order.sort_unstable();
+        assert_eq!(order, (first..first + count).collect::<Vec<_>>());
+        let reason = run["reason"].as_str().unwrap();
+        (first, count, numbers(&run["steps"]), reason)
+    });
+    read.collect()
 }
 
 fn registered(report: &Value) -> Vec<&str> {
@@ -21443,7 +21475,8 @@ fn registrations_in_salted_order_have_no_one_place() {
         let runs = &report["registration_order_unknown"];
         assert_eq!(
             *runs,
-            serde_json::json!([{"first": 0, "count": 6, "reason": "java.util.Map.of: salted per JVM"}])
+            serde_json::json!([{"first": 0, "count": 6, "steps": [1, 1, 1, 1, 1, 1],
+                "reason": "java.util.Map.of: salted per JVM"}])
         );
     }
 }
@@ -21471,6 +21504,270 @@ fn registrations_in_a_fixed_order_keep_it() {
     }
 }
 
+/// A bucket array is the same object while keys are added below the resize limit, so what one loop
+/// over it was found to be says nothing about the next.
+#[test]
+fn registrations_over_a_table_that_grew_have_no_one_place() {
+    let body = r#"
+        Map<Object, String> things = new HashMap<>();
+        things.put(new Kind("only"), "only");
+        for (String id : things.values()) register.accept(id);
+        for (String id : ids) things.put(new Kind(id), id);
+        things.forEach((kind, id) -> register.accept("again_" + id));
+        Set<Object> words = new HashSet<>(Arrays.asList("p", "o"));
+        for (Object word : words) register.accept("word_" + word);
+        for (String id : ids) words.add(new Kind(id));
+        for (Object word : words) register.accept("mixed_" + (word instanceof Kind kind ? kind.id : word));"#;
+    let mut again: Vec<_> = LOOP_IDS
+        .iter()
+        .map(|id| format!("demo:again_{id}"))
+        .collect();
+    again.push("demo:again_only".into());
+    again.sort_unstable();
+    let mut mixed: Vec<_> = (LOOP_IDS.iter().chain(&["p", "o"]))
+        .map(|id| format!("demo:mixed_{id}"))
+        .collect();
+    mixed.sort_unstable();
+    let mut expected = vec!["demo:only".to_owned()];
+    expected.extend(again);
+    // 'p' is 112 and 'o' is 111: buckets 0 and 15.
+    expected.extend(["demo:word_p".to_owned(), "demo:word_o".to_owned()]);
+    expected.extend(mixed);
+    for draws in [0, 3] {
+        let report = loop_registrations("grown_loop", draws, body);
+        assert_eq!(registered(&report), expected);
+        let why = "identity hash of probe.Mod$1Kind";
+        assert_eq!(
+            unordered(&report),
+            [(1, 11, vec![1; 11], why), (14, 12, vec![1; 12], why)]
+        );
+    }
+}
+
+/// Three loops over one set are three runs: every row of a loop comes before the next loop's, and
+/// what one step registers has the mod's own order.
+#[test]
+fn registrations_of_several_loops_over_one_set_do_not_mix() {
+    let body = r#"
+        Set<Kind> kinds = new HashSet<>();
+        for (String id : ids) kinds.add(new Kind(id));
+        for (Kind kind : kinds) register.accept("z_" + kind.id);
+        for (Kind kind : kinds) register.accept("n_" + kind.id);
+        for (Kind kind : kinds) { register.accept("y_" + kind.id); register.accept("b_" + kind.id); }
+        kinds.forEach(kind -> {
+            for (String part : List.of("top", "side")) register.accept(part + "_" + kind.id);
+        });"#;
+    let mut ids = LOOP_IDS;
+    ids.sort_unstable();
+    let mut expected = Vec::new();
+    expected.extend(ids.map(|id| format!("demo:z_{id}")));
+    expected.extend(ids.map(|id| format!("demo:n_{id}")));
+    for (one, two) in [("b", "y"), ("side", "top")] {
+        // `y` and `top` are registered first.
+        expected.extend(
+            ids.iter()
+                .flat_map(|id| [format!("demo:{two}_{id}"), format!("demo:{one}_{id}")]),
+        );
+    }
+    for draws in [0, 3] {
+        let report = loop_registrations("three_loops", draws, body);
+        assert_eq!(registered(&report), expected);
+        let why = "identity hash of probe.Mod$1Kind";
+        assert_eq!(
+            unordered(&report),
+            [
+                (0, 10, vec![1; 10], why),
+                (10, 10, vec![1; 10], why),
+                (20, 20, vec![2; 10], why),
+                (40, 20, vec![2; 10], why),
+            ]
+        );
+    }
+}
+
+/// A loop with no fixed order in a step of another.
+#[test]
+fn registrations_of_a_loop_in_a_step_are_listed_inside_it() {
+    let body = r#"
+        Set<Kind> kinds = new HashSet<>();
+        for (String id : List.of("b", "a")) kinds.add(new Kind(id));
+        for (Kind kind : kinds) {
+            register.accept(kind.id + "_z");
+            for (String part : Set.of("k", "j", "i")) register.accept(kind.id + "_" + part);
+            register.accept(kind.id + "_c");
+        }"#;
+    let report = loop_registrations("nested_loops", 0, body);
+    let expected = [
+        "a_z", "a_i", "a_j", "a_k", "a_c", "b_z", "b_i", "b_j", "b_k", "b_c",
+    ];
+    assert_eq!(registered(&report), expected.map(|id| format!("demo:{id}")));
+    assert_eq!(
+        unordered(&report),
+        [(0, 10, vec![5, 5], "identity hash of probe.Mod$1Kind")]
+    );
+    let salted = "java.util.Set.of: salted per JVM";
+    assert_eq!(
+        report["registration_order_unknown"][0]["inside"],
+        serde_json::json!([
+            {"first": 1, "count": 3, "steps": [1, 1, 1], "reason": salted},
+            {"first": 6, "count": 3, "steps": [1, 1, 1], "reason": salted},
+        ])
+    );
+}
+
+/// An enum constant and a class object hash by identity. An `IdentityHashMap` does so for any key,
+/// strings included.
+#[test]
+fn registrations_from_enum_keys_and_an_identity_map_have_no_one_place() {
+    let body = r#"
+        enum Tone { HIGH, LOW, MID }
+        Map<Tone, String> tones = new HashMap<>();
+        for (Tone tone : Tone.values()) tones.put(tone, tone.name().toLowerCase(Locale.ROOT));
+        for (Map.Entry<Tone, String> tone : tones.entrySet()) register.accept(tone.getValue());
+        Map<String, String> same = new IdentityHashMap<>();
+        for (String id : ids) same.put(id, id);
+        for (String id : same.keySet()) register.accept("same_" + id);
+        Set<String> collected = Arrays.stream(ids).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        collected.stream().map(id -> "set_" + id).forEach(register);"#;
+    let mut ids = LOOP_IDS;
+    ids.sort_unstable();
+    let mut expected: Vec<_> = ["high", "low", "mid"].map(|id| format!("demo:{id}")).into();
+    expected.extend(ids.map(|id| format!("demo:same_{id}")));
+    expected.extend(ids.map(|id| format!("demo:set_{id}")));
+    let report = loop_registrations("enum_loop", 0, body);
+    assert_eq!(registered(&report), expected);
+    let runs = unordered(&report);
+    let counts: Vec<_> = runs.iter().map(|run| (run.0, run.1)).collect();
+    assert_eq!(counts, [(0, 3), (3, 10), (13, 10)]);
+    assert!(runs[0].3.contains("Tone"), "{runs:?}");
+    assert!(runs[1].3.contains("identity map"), "{runs:?}");
+    assert!(runs[2].3.contains("salted per JVM"), "{runs:?}");
+}
+
+/// `Identifier.hashCode()` is that of its two strings, an `EnumMap` is in declaration order, and a
+/// sort of distinct keys leaves nothing of the order before it.
+#[test]
+fn registrations_from_identifiers_enum_maps_and_sorts_keep_their_order() {
+    let body = r#"
+        Set<Identifier> keys = new HashSet<>();
+        for (String id : ids) keys.add(Identifier.fromNamespaceAndPath("demo", "key_" + id));
+        for (Identifier key : keys) Registry.register(BuiltInRegistries.CUSTOM_STAT, key, key);
+        enum Tone { MID, LOW, HIGH }
+        Map<Tone, String> tones = new EnumMap<>(Tone.class);
+        tones.putAll(Map.of(Tone.HIGH, "high", Tone.LOW, "low", Tone.MID, "mid"));
+        tones.forEach((tone, id) -> register.accept(id));
+        Set.of(ids).stream().sorted().forEach(id -> register.accept("sorted_" + id));
+        List.of(new Kind("r"), new Kind("d")).forEach(kind -> register.accept(kind.id));"#;
+    let reports: Vec<_> = [0, 5]
+        .map(|draws| loop_registrations("value_loop", draws, body))
+        .into();
+    for report in &reports {
+        assert_eq!(report["registration_order_unknown"], serde_json::json!([]));
+        assert_eq!(report["registration_order_happened"], serde_json::json!([]));
+        let mut ids = LOOP_IDS;
+        ids.sort_unstable();
+        let mut rest: Vec<_> = ["mid", "low", "high"].map(|id| format!("demo:{id}")).into();
+        rest.extend(ids.map(|id| format!("demo:sorted_{id}")));
+        rest.extend(["demo:r".into(), "demo:d".into()]);
+        let rows = registered(report);
+        assert_eq!(rows[10..], rest);
+        assert_eq!(rows, registered(&reports[0]));
+    }
+}
+
+/// A walk of a registry the mod built is in registration order. It is answered while that order is
+/// known, and counted once a loop with no fixed order registered two of its entries.
+#[test]
+fn a_walk_of_a_registry_registered_in_no_fixed_order_is_counted() {
+    registration_probe("registry-walk", |launch, facts| {
+        let walk = |name: &str, body: &str| {
+            let body = format!(
+                r#"
+        class Kind {{ final String id; Kind(String id) {{ this.id = id; }} }}
+        var key = net.minecraft.resources.ResourceKey.<Object>createRegistryKey(
+            net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "things"));
+        net.minecraft.core.Registry<Object> things =
+            net.fabricmc.fabric.api.event.registry.FabricRegistryBuilder.create(key).buildAndRegister();
+        java.util.function.Consumer<String> thing = id -> net.minecraft.core.Registry.register(things,
+            net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", id), "=" + id);
+        java.util.Set<Kind> kinds = new java.util.HashSet<>();
+        for (String id : List.of("m", "c", "k", "a", "z", "b")) kinds.add(new Kind(id));
+        {body}
+        String walked = "";
+        for (Object value : things) walked += value;
+        throw new AssertionError("walked " + walked);"#
+            );
+            let report = launch(name, &body, facts);
+            let failed = report["failed"][0].as_str().unwrap().to_owned();
+            let counted = hotspot_counts(&report)
+                .into_iter()
+                .find(|(call, _)| call.contains("#iterator"));
+            (failed, counted.map(|(_, times)| times))
+        };
+        // The loop over the set registers one row here.
+        let (failed, counted) = walk(
+            "known_walk",
+            r#"for (String id : List.of("two", "one")) thing.accept(id);
+            for (Kind kind : kinds) if (kind.id.equals("k")) thing.accept(kind.id);"#,
+        );
+        assert!(failed.contains("walked =two=one=k"), "{failed}");
+        assert_eq!(counted, None);
+        let (failed, counted) = walk(
+            "unknown_walk",
+            r#"for (Kind kind : kinds) if (kind.id.compareTo("c") <= 0) thing.accept(kind.id);"#,
+        );
+        assert!(!failed.contains("walked"), "{failed}");
+        assert_eq!(counted, Some(1), "{failed}");
+    });
+}
+
+/// When the detector fails, no row says whether its order is known. That is the driver's failure:
+/// the report is refused, and the rows stay as they were registered.
+#[test]
+fn a_registering_loop_that_was_not_read_refuses_the_report() {
+    let s = surface();
+    let source = write_file(
+        &s.dir
+            .join("no-hash-order-src/decaf/rt/sandbox/HashOrder.java"),
+        r#"package decaf.rt.sandbox;
+public final class HashOrder {
+    public static String observe(java.lang.invoke.MethodHandles.Lookup trusted) {
+        throw new IllegalStateException("a frame was not read");
+    }
+}"#,
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-d"])
+        .arg(s.dir.join("no-hash-order"))
+        .arg(&source));
+    let body = "for (String id : ids) register.accept(id);";
+    let output = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .current_dir(&s.dir)
+        .args(["run", "--kind", "main", "--facts"])
+        .arg(&s.facts)
+        .env("DECAF_SPIKE_FACTS", "1")
+        .args(["--cp", "no-hash-order:runtime:shims:libs"])
+        .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off")
+        .arg(loop_jar(s, "unread_loop", 0, body))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: Value = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap();
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert_eq!(
+        report["report_refused"],
+        "registration order: the loops around 1 registrations were not read: \
+         java.lang.IllegalStateException: a frame was not read"
+    );
+    assert_eq!(registered(&report), LOOP_IDS.map(|id| format!("demo:{id}")));
+    assert_eq!(report["registration_order_unknown"], serde_json::json!([]));
+}
+
 /// `decaf.rt.sandbox.HashOrder` itself, interpreted and compiled: a compiled frame drops the locals
 /// it no longer needs, and an interpreted one keeps the iterator of a loop it has left.
 #[test]
@@ -21485,8 +21782,21 @@ fn hash_order_reads_live_loops_in_every_tier() {
         .arg(&classes)
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/HashOrderProbe.java")));
     let cp = std::env::join_paths([&runtime, &classes]).unwrap();
-    for mode in [&["-Xint"][..], &["-Xcomp", "-XX:TieredStopAtLevel=1"], &[]] {
-        run(Command::new("java")
+    // C2 keeps the fields of an iterator in registers and shows its slot as null. That is an error,
+    // where the loop would be missed.
+    let hiding = [
+        "-XX:TieredStopAtLevel=4",
+        "-XX:CompileCommand=quiet",
+        "-XX:CompileCommand=dontinline,HashOrderProbe::slow",
+    ];
+    for mode in [
+        &["-Xint"][..],
+        &["-Xcomp", "-XX:TieredStopAtLevel=1"],
+        &["-Xcomp", "-XX:TieredStopAtLevel=4"],
+        &["-XX:TieredStopAtLevel=4"],
+        &hiding,
+    ] {
+        let output = Command::new("java")
             .args(mode)
             .args([
                 "--add-opens",
@@ -21494,6 +21804,17 @@ fn hash_order_reads_live_loops_in_every_tier() {
                 "-cp",
             ])
             .arg(&cp)
-            .arg("HashOrderProbe"));
+            .arg("HashOrderProbe")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.ends_with("ok\n"),
+            "{mode:?}: {text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if mode == hiding {
+            assert!(text.contains("hidden"), "{text}");
+        }
     }
 }

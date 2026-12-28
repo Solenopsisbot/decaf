@@ -909,8 +909,8 @@ pub(crate) fn run<'vm>(
                 Some(_) => "refused",
                 None => horizon_native_java::verdict::verdict(ran, failures.len(), counted),
             };
-            let (registrations, unordered) = bridge::registration_order::report(s);
-            json!({
+            let (registrations, unordered, happened) = bridge::registration_order::report(s);
+            let mut report = json!({
                 "status": "ok",
                 "runtime": "hotspot",
                 "kind": args.kind,
@@ -970,7 +970,10 @@ pub(crate) fn run<'vm>(
                     "start": rss_start.0, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,
                     "after_open": rss_after_open.0, "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
                 },
-            })
+            });
+            // This launch's own order of the rows with no one order. Two launches may differ in it.
+            report["registration_order_happened"] = happened.into();
+            report
         }).map_err(|fail| format!("report session: {fail:?}"))?;
         add_results(&mut report);
         if let Some(plan) = &fabric {

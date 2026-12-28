@@ -1,5 +1,6 @@
 import decaf.rt.sandbox.HashOrder;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.*;
@@ -32,11 +33,40 @@ public class HashOrderProbe {
         return List.copyOf(found);
     }
 
+    /** One loop of {@code count} steps, each registering once. */
     static void open(String what, int count, String reason, Runnable body) {
+        steps(what, reason, "0".repeat(count), IntStream.range(0, count).toArray(), body);
+    }
+
+    /**
+     * What {@code body} registers, by the outermost loop each was made in: {@code loops} numbers
+     * the loops as they are met, '-' for none, and {@code steps} the steps of each.
+     */
+    static void steps(String what, String reason, String loops, int[] steps, Runnable body) {
         var got = run(body);
-        if (got.size() != count || got.stream().distinct().count() != 1 || !got.getFirst().contains(reason)) {
+        var ids = new ArrayList<String>();
+        var seen = new StringBuilder();
+        var at = new ArrayList<Integer>();
+        for (String one : got) {
+            if (one.equals("null")) {
+                seen.append('-');
+                at.add(0);
+                continue;
+            }
+            String[] outer = one.split("\n")[0].split("\t");
+            if (!ids.contains(outer[0])) ids.add(outer[0]);
+            seen.append(ids.indexOf(outer[0]));
+            at.add(Integer.parseInt(outer[1]));
+            if (!outer[2].contains(reason)) throw new AssertionError(what + ": " + got);
+        }
+        if (!seen.toString().equals(loops) || !at.equals(IntStream.of(steps).boxed().toList())) {
             throw new AssertionError(what + ": " + got);
         }
+    }
+
+    /** Every loop of the {@code i}th registration, as {@code loop:step}, outermost first. */
+    static List<String> nest(List<String> got, int i) {
+        return got.get(i).lines().map(line -> line.split("\t")).map(p -> p[0] + ":" + p[1]).toList();
     }
 
     static void fixed(String what, Runnable body) {
@@ -54,6 +84,40 @@ public class HashOrderProbe {
     static void firstThenOne(Collection<?> values) {
         for (Object value : values) { value.hashCode(); break; }
         register("after");
+    }
+
+    static int ticks;
+
+    static void sometimes(Object value) {
+        if (ticks++ % 10_000 == 0) register(value);
+    }
+
+    static int mode;
+    static Object last;
+
+    static void tick(Object value) { if (mode != 0) slow(value); }
+
+    /** Runs hot in both modes, so asking does not throw the compiled loop away. */
+    static void slow(Object value) {
+        last = value;
+        if (mode == 2) register(value);
+    }
+
+    static void hot(Set<Kind> kinds) { for (Kind kind : kinds) tick(kind); }
+
+    static void hidden(Set<Kind> kinds) {
+        for (int i = 0; i < 300_000; i++) {
+            mode = i & 1;
+            hot(kinds);
+        }
+        mode = 2;
+        try {
+            open("a hot loop", 3, "identity hash", () -> hot(kinds));
+        } catch (AssertionError refused) {
+            if (!(refused.getCause() instanceof IllegalStateException why)
+                    || !why.getMessage().contains("hides the iterator")) throw refused;
+            System.out.println("hidden");
+        }
     }
 
     static <T> Set<T> set(Supplier<T> make) {
@@ -102,10 +166,134 @@ public class HashOrderProbe {
         open("Set.of stream", 3, "salted", () -> Set.of("a", "b", "c").stream().forEach(HashOrderProbe::register));
 
         // The outer loop places what an inner one registers.
-        String outer = run(() -> each(kinds)).getFirst();
-        var nested = run(() -> { for (Kind kind : kinds) for (String name : List.of("x", "y")) register(name); });
-        if (!nested.equals(Collections.nCopies(6, outer))) throw new AssertionError("nested: " + nested);
-        if (run(() -> each(salted.keySet())).getFirst().equals(outer)) throw new AssertionError("one number for two");
+        steps("an ordered loop inside", "identity hash", "000000", new int[] {0, 0, 1, 1, 2, 2},
+                () -> { for (Kind kind : kinds) for (String name : List.of("x", "y")) register(name); });
+        steps("each step in turn", "identity hash", "000111", new int[] {0, 1, 2, 0, 1, 2},
+                () -> { for (String name : List.of("x", "y")) for (Kind kind : kinds) register(kind); });
+        steps("the same, by forEach", "identity hash", "000111", new int[] {0, 1, 2, 0, 1, 2},
+                () -> { for (String name : List.of("x", "y")) own.forEach((k, v) -> register(k)); });
+        // Every step of the outer loop is one loop of the inner kind, though nothing else changes.
+        for (Runnable both : List.<Runnable>of(
+                () -> { for (Kind kind : kinds) for (String name : salted.keySet()) register(name); },
+                () -> { for (Kind kind : kinds) salted.forEach((k, v) -> register(k)); },
+                () -> own.forEach((k, v) -> own.forEach((x, y) -> register(x))),
+                () -> own.forEach((k, v) -> kinds.stream().forEach(HashOrderProbe::register)),
+                () -> kinds.stream().flatMap(k -> kinds.stream()).forEach(HashOrderProbe::register))) {
+            var got = run(both);
+            var outer = new HashSet<String>();
+            var inner = new HashSet<String>();
+            for (int i = 0; i < 9; i++) {
+                var at = nest(got, i);
+                outer.add(at.get(0));
+                inner.add(at.get(1));
+                if (at.size() != 2 || !at.get(0).endsWith(":" + i / 3) || !at.get(1).endsWith(":" + i % 3)) {
+                    throw new AssertionError("two unordered loops: " + got);
+                }
+            }
+            if (got.size() != 9 || outer.size() != 3 || inner.size() != 9) throw new AssertionError(got);
+        }
+
+        // Three loops over one set are three. What one step registers has an order.
+        steps("three loops", "identity hash", "000111222222", new int[] {0, 1, 2, 0, 1, 2, 0, 0, 1, 1, 2, 2}, () -> {
+            each(kinds);
+            each(kinds);
+            for (Kind kind : kinds) { register(kind); register(kind); }
+        });
+        steps("three by forEach", "identity hash", "000111222222", new int[] {0, 1, 2, 0, 1, 2, 0, 0, 1, 1, 2, 2}, () -> {
+            own.forEach((k, v) -> register(k));
+            own.forEach((k, v) -> register(k));
+            own.forEach((k, v) -> { register(k); register(k); });
+        });
+        steps("one call site again", "identity hash", "000111", new int[] {0, 1, 2, 0, 1, 2}, () -> {
+            for (int i = 0; i < 2; i++) own.forEach((k, v) -> register(k));
+        });
+        // The first call registers for the first key only, the second for the last: no index goes back.
+        steps("one call site, other keys", "identity hash", "01", new int[] {0, 0}, () -> {
+            int[] n = new int[2];
+            for (String name : List.of("x", "y")) own.forEach((k, v) -> {
+                if (n[name.equals("x") ? 0 : 1]++ == (name.equals("x") ? 0 : 2)) register(k);
+            });
+        });
+        // The iterator of the ended loop is still in its slot, inside the loop around it.
+        steps("after a loop, in a loop", "identity hash", "000000-", new int[] {0, 0, 1, 1, 2, 2, 0}, () -> {
+            for (String name : List.of("x")) {
+                for (Kind kind : kinds) { register(kind); register(kind); }
+                register(name);
+            }
+        });
+        steps("removing in a step", "identity hash", "000000", new int[] {0, 0, 1, 1, 2, 2}, () -> {
+            var copy = new HashSet<>(kinds);
+            for (var it = copy.iterator(); it.hasNext();) { register(it.next()); it.remove(); register("x"); }
+        });
+
+        // Keys put in the same buckets between two loops.
+        var growing = new HashMap<Kind, String>();
+        growing.put(new Kind(), "x");
+        fixed("one key", () -> each(growing.keySet()));
+        for (Kind kind : kinds) growing.put(kind, "x");
+        open("then more", 4, "identity hash", () -> each(growing.keySet()));
+        var mixed = new HashMap<Object, String>(Map.of("a", "x", "b", "x"));
+        fixed("String keys only", () -> each(mixed.keySet()));
+        mixed.put(new Kind(), "x");
+        open("then another kind", 3, "identity hash", () -> each(mixed.keySet()));
+        mixed.keySet().removeIf(Kind.class::isInstance);
+        fixed("and gone", () -> each(mixed.keySet()));
+        var counted = new ConcurrentHashMap<Object, String>(Map.of("a", "x", "b", "x"));
+        fixed("concurrent String keys", () -> each(counted.keySet()));
+        counted.put(new Kind(), "x");
+        open("concurrent, grown", 3, "identity hash", () -> each(counted.keySet()));
+
+        // The reason names no key of this launch's order.
+        var kindsAndTones = new HashSet<Object>(List.of(Tone.values()));
+        kindsAndTones.addAll(kinds);
+        open("two classes", 6, "identity hash of HashOrderProbe$Kind", () -> each(kindsAndTones));
+
+        open("identity forEach", 3, "identity map", () -> new IdentityHashMap<>(own).forEach((k, v) -> register(k)));
+        open("identity stream", 3, "identity map", () -> new IdentityHashMap<>(own).keySet().stream().forEach(HashOrderProbe::register));
+        open("weak forEach", 3, "identity hash", () -> new WeakHashMap<>(own).forEach((k, v) -> register(k)));
+        open("weak stream", 3, "identity hash", () -> new WeakHashMap<>(own).keySet().stream().forEach(HashOrderProbe::register));
+        open("Hashtable", 3, "identity hash", () -> each(new Hashtable<>(own).keySet()));
+        open("Hashtable.forEach", 3, "identity hash", () -> new Hashtable<>(own).forEach((k, v) -> register(k)));
+        open("its keys()", 3, "identity hash", () -> {
+            for (var keys = new Hashtable<>(own).keys(); keys.hasMoreElements();) register(keys.nextElement());
+        });
+        fixed("Hashtable of String", () -> each(new Hashtable<>(Map.of("a", 1, "b", 2)).keySet()));
+        open("a stream's iterator", 3, "identity hash", () -> {
+            for (var it = kinds.stream().map(k -> k).iterator(); it.hasNext();) register(it.next());
+        });
+        fixed("a sorted stream's iterator", () -> {
+            for (var it = Set.of("a", "b", "c").stream().sorted().iterator(); it.hasNext();) register(it.next());
+        });
+        open("method types", 2, "hashCode written by java.lang.invoke.MethodType", () -> each(new HashSet<>(List.of(
+                MethodType.methodType(Kind.class), MethodType.methodType(Tone.class)))));
+        class Names extends ArrayList<Kind> { Names(Kind kind) { add(kind); } }
+        open("a mod's list as a key", 2, "hashCode written by java.util.A",
+                () -> each(new HashSet<>(List.of(new Names(new Kind()), new Names(new Kind())))));
+        fixed("values of the JDK", () -> each(new HashSet<>(List.of(1, 2L, 'c', UUID.nameUUIDFromBytes(new byte[1]),
+                java.time.Duration.ofDays(1), java.nio.file.Path.of("a"), Optional.of("x")))));
+
+        // Not seen: the order was made before the loop. Said in the class comment.
+        fixed("a list filled from one", () -> each(new ArrayList<>(kinds)));
+        fixed("a linked map filled from one", () -> {
+            var linked = new LinkedHashMap<Kind, String>();
+            for (Kind kind : kinds) linked.put(kind, "x");
+            linked.forEach((k, v) -> register(k));
+        });
+
+        // Compiled while it runs, one loop stays one.
+        var many = new HashMap<Kind, String>();
+        for (int i = 0; i < 100_000; i++) many.put(new Kind(), "x");
+        for (Runnable one : List.<Runnable>of(() -> many.forEach((k, v) -> sometimes(k)),
+                () -> { for (Kind kind : many.keySet()) sometimes(kind); },
+                () -> many.keySet().stream().forEach(HashOrderProbe::sometimes))) {
+            ticks = 0;
+            var got = run(one);
+            var loops = got.stream().map(line -> line.split("\t")[0]).distinct().toList();
+            var steps = got.stream().map(line -> line.split("\t")[1]).distinct().toList();
+            if (got.size() != 10 || loops.size() != 1 || steps.size() != 10) throw new AssertionError("compiled: " + got);
+        }
+        // A loop C2 has taken apart shows no iterator: an error, not an answer.
+        hidden(kinds);
 
         fixed("no loop", () -> register("x"));
         fixed("a list", () -> each(List.of(new Kind(), new Kind())));
