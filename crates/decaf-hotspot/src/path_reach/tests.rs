@@ -202,6 +202,42 @@ fn a_mods_own_file_is_known_until_code_is_skipped_after_its_entrypoint_started()
     assert!(!l.reach.spares(ALPHA));
 }
 
+/// The dispatch thread goes on while a mod thread asks: which of them is first decides nothing.
+#[test]
+fn a_mod_thread_relies_on_the_proof_only_before_the_first_entrypoint() {
+    let l = launch(
+        &[Jar {
+            classes: &[MAIN, CONFIG_CLASS],
+            files: &[MAIN_METADATA, NO_MIXINS],
+        }],
+        &["a.Main"],
+    );
+    l.reach.entrypoint_starts("a.Main");
+    assert!(l.reach.spares_for(ALPHA, false));
+    assert!(!l.reach.spares_for(ALPHA, true));
+    l.reach.entrypoint_ends(true);
+    assert!(!l.reach.spares_for(ALPHA, true), "between two of them");
+    let asked = l.reach.report();
+    assert_eq!(asked[ALPHA], "known", "the other thread's row stays");
+    assert!(asked[&format!("{ALPHA} (mod thread)")].contains("mod thread asks"));
+
+    let plugin = (
+        "a/Plugin",
+        "package a; public class Plugin { public Plugin() { Config.load(); } }",
+    );
+    let config = r#"{"package":"a","mixins":[],"plugin":"a.Plugin"}"#;
+    let plugin = launch(
+        &[Jar {
+            classes: &[MAIN, CONFIG_CLASS, plugin],
+            files: &[MAIN_METADATA, ("alpha.mixins.json", config)],
+        }],
+        &["a.Main"],
+    );
+    assert!(plugin.reach.spares_for(ALPHA, true), "Mixin's selection");
+    plugin.reach.note_skipped();
+    assert!(!plugin.reach.spares_for(ALPHA, true));
+}
+
 #[test]
 fn a_refused_call_is_skipped_code() {
     let l = launch(

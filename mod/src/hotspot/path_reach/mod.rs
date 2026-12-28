@@ -126,6 +126,33 @@ impl PathReach {
         self.lock().asked.clone()
     }
 
+    /// [`crate::runtime::SkippedCode::spares`] for the dispatch thread, or for a mod thread.
+    fn spares_for(&self, path: &str, mod_thread: bool) -> bool {
+        let mut state = self.lock();
+        // "Nothing skipped so far" is a statement about the entrypoint the dispatch thread runs. A
+        // mod thread asks at a moment nobody fixes, for a mod that may be another one.
+        let answer = if mod_thread && state.current.is_some() {
+            Err("a mod thread asks while entrypoints run".into())
+        } else {
+            self.known(&mut state, path)
+        };
+        let spared = answer.is_ok();
+        state.spared |= spared;
+        let text = answer.err().unwrap_or_else(|| "known".into());
+        // Which thread asked first is not fixed either, so each has its own row.
+        let row = if mod_thread {
+            format!("{path} (mod thread)")
+        } else {
+            path.to_owned()
+        };
+        // The first refusal says more than a later one.
+        let row = state.asked.entry(row).or_default();
+        if row.is_empty() || row == "known" {
+            *row = text;
+        }
+        spared
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -194,17 +221,7 @@ impl std::fmt::Debug for PathReach {
 
 impl crate::runtime::SkippedCode for PathReach {
     fn spares(&self, path: &str) -> bool {
-        let mut state = self.lock();
-        let answer = self.known(&mut state, path);
-        let spared = answer.is_ok();
-        state.spared |= spared;
-        let text = answer.err().unwrap_or_else(|| "known".into());
-        // The first refusal says more than a later one.
-        let row = state.asked.entry(path.to_owned()).or_default();
-        if row.is_empty() || row == "known" {
-            *row = text;
-        }
-        spared
+        self.spares_for(path, crate::hotspot::bridge::off_dispatch())
     }
 
     fn note_skipped(&self) {

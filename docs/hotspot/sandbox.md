@@ -720,7 +720,9 @@ It reads every class of the launch, nested jars included. The proof is about the
   led to by its callers. The search also has bounds, on the work too: about three seconds a name.
 - **When.** The entrypoint or config plugin that runs must be one the way back found, and nothing
   may have been skipped since the first of those started. From then on a field or an object may
-  hold the file's path, and skipped code that uses it names nothing.
+  hold the file's path, and skipped code that uses it names nothing. A mod thread is not that
+  entrypoint, and it asks at a moment nobody fixes: while entrypoints run, its paths are not spared.
+  In Mixin's selection they are.
 
 Local marks win: a counted call that names a path or a folder above it still makes it unknown, and
 so does a counted `mkdirs`. A counted file call whose paths are not known is skipped code like any

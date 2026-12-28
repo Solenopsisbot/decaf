@@ -1277,6 +1277,11 @@ fn off_dispatch_origin() -> Option<(u64, Vec<String>, String, String)> {
     })
 }
 
+/// Whether a mod thread, or a task of one, runs here.
+pub(crate) fn off_dispatch() -> bool {
+    off_dispatch_origin().is_some()
+}
+
 fn record_context_counted(ledger: &std::sync::Mutex<SessionLedger>, session_id: u64, delta: u64) {
     let exec_ctx = current_exec_context();
     if exec_ctx == ExecContextId::Thread(0) {

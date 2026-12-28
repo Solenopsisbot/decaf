@@ -2081,6 +2081,7 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
             ledger_for_session(first_sid).is_none(),
             "clean ledger retained"
         );
+        assert!(!super::off_dispatch());
         let worker = std::thread::spawn(move || {
             assert!(super::bind_worker(
                 sid,
@@ -2089,6 +2090,7 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
                 "main".into(),
                 "first".into()
             ));
+            assert!(super::off_dispatch());
             assert!(!super::bind_worker(
                 sid,
                 102,
