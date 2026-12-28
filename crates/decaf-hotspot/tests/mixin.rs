@@ -290,6 +290,21 @@ impl Runtime {
         opts: &str,
         args: &[&str],
     ) -> (Value, String, String) {
+        self.run_output_with(cwd, jars, stage, parent, opts, args, &[])
+    }
+
+    /// [`Self::run_output`] with these variables added to the driver's environment.
+    #[allow(clippy::too_many_arguments)]
+    fn run_output_with(
+        &self,
+        cwd: &Path,
+        jars: &[&Path],
+        stage: &str,
+        parent: &[&Path],
+        opts: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Value, String, String) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
         if let Some(dir) = &self.selection_cache {
             cmd.env("DECAF_CACHE_DIR", dir)
@@ -304,6 +319,7 @@ impl Runtime {
             .arg("--facts")
             .arg(&self.facts)
             .env("DECAF_SPIKE_FACTS", "1")
+            .envs(env.iter().copied())
             .args(args)
             .args(jars)
             .output()
@@ -1676,10 +1692,11 @@ public class Main {
     }
 }
 
-/// A client's config plugin asks Netty for the OS and the VM while Mixin selects, as C2ME's does.
-/// With the pinned client the real answers count but leave the files known, whatever `TMPDIR`
-/// says. The queue C2ME asks for next,
-/// another thread, an entrypoint, a changed temporary directory and a
+/// A client's config plugin asks Netty for the OS, the VM and a queue while Mixin selects, as
+/// C2ME's does. With the pinned client the real members answer, uncounted, whatever `TMPDIR`
+/// says: the reference is real Fabric in a JVM with this one's options and environment. Another
+/// member, another thread, an entrypoint, a changed temporary directory, options only the `java`
+/// command reads and a
 /// launch whose loader has no version file keep the ordinary mark. The loader gets that file only
 /// beside IMBlocker 7.3.4, so `reader` stands in for it: the three metadata values that check
 /// reads and no code. The real plugin's version lookup would mark the files itself.
@@ -1706,7 +1723,6 @@ fn a_client_plugin_asking_for_windows_keeps_the_files_known() {
     );
     let mut parent = vec![rt.classes.as_path(), shims.as_path()];
     parent.extend(libs.iter().map(PathBuf::as_path));
-    let windows = "io/netty/util/internal/PlatformDependent#isWindows()Z";
     let reader = rt.jar(
         "reader.jar",
         json!({"schemaVersion":1,"id":"imblocker","version":"7.3.4",
@@ -1717,7 +1733,7 @@ fn a_client_plugin_asking_for_windows_keeps_the_files_known() {
             br#"{"required":true,"package":"reader.mixin"}"#.to_vec(),
         )],
     );
-    let launch = |on_load: &str, main: &str, opts: &str, version: bool, reads: bool| {
+    let launch_in = |on_load: &str, main: &str, opts: &str, version, reads, env: &[_]| {
         let on_load = format!(
             "try {{ {on_load} }} catch (Exception e) {{ throw new IllegalStateException(e); }}"
         );
@@ -1761,28 +1777,70 @@ public class Main {{
         // spelled out because an inherited JAVA_TOOL_OPTIONS can name another directory. The last
         // -D wins, so `opts` can still change it.
         let opts = format!("-Djava.io.tmpdir=/tmp {opts}");
-        rt.run_output(&rt.work, &jars, "fabric-client", &parent, &opts, &args)
+        rt.run_output_with(&rt.work, &jars, "fabric-client", &parent, &opts, &args, env)
             .0
+    };
+    let launch = |on_load: &str, main: &str, opts: &str, version: bool, reads: bool| {
+        launch_in(on_load, main, opts, version, reads, &[])
     };
     let ask = r#"java.nio.file.Path p = java.nio.file.Path.of("config", "probe.txt");
         java.nio.file.Files.writeString(p, "known");
         boolean windows = io.netty.util.internal.PlatformDependent.isWindows();
         Main.seen = windows + " " + java.nio.file.Files.readString(p);"#;
-    let counted = |report: &Value| report["unknown_host_calls"].to_string().contains(windows);
-
     for opts in ["", "-Dio.netty.native.workdir=missing"] {
         let report = launch(ask, "", opts, true, true);
         assert_eq!(observed(&report), "false known", "{report}");
         let calls = &report["unknown_host_calls"];
-        assert_eq!(calls, &json!([[windows, 1]]), "{report}");
+        assert_eq!(calls, &json!([]), "{report}");
         let boot = &report["fabric_boot"];
         assert_eq!(boot["after_open"]["root_unknown"], false, "{report}");
         assert_eq!(boot["after_entrypoints"]["root_unknown"], false, "{report}");
         assert!(report.get("fabric_declared_launch").is_none(), "{report}");
     }
 
+    // The queue is the class a plain JVM with these options and this environment makes.
+    let queue = "newMpscQueue()Ljava/util/Queue;";
+    let ask_queue = r#"java.util.Queue<Object> q =
+            io.netty.util.internal.PlatformDependent.newMpscQueue();
+        q.add("first"); q.add("second");
+        Main.seen = q.getClass().getName() + " " + q.poll() + " " + q.poll() + " " + q.poll();"#;
+    let plain = work.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(
+        plain.join("Ask.java"),
+        r#"public class Ask { public static void main(String[] a) {
+            System.out.print(io.netty.util.internal.PlatformDependent.newMpscQueue()
+                .getClass().getName()); } }"#,
+    )
+    .unwrap();
+    let java = Command::new("java")
+        .arg("-Djava.io.tmpdir=/tmp")
+        .env("TMPDIR", &work)
+        .env_remove("JDK_JAVA_OPTIONS")
+        .arg("-cp")
+        .arg(std::env::join_paths(&libs).unwrap())
+        .arg(plain.join("Ask.java"))
+        .output()
+        .unwrap();
+    assert!(java.status.success(), "{java:?}");
+    let class = String::from_utf8(java.stdout).unwrap();
+    let report = launch(ask_queue, "", "", true, true);
+    assert_eq!(
+        observed(&report),
+        format!("{class} first second null"),
+        "{report}"
+    );
+    let after = &report["fabric_boot"]["after_open"];
+    assert_eq!(after["root_unknown"], false, "{report}");
+    assert!(
+        report["mixin"]["plugin_decisions"]["counted"]
+            .get("demo.Plug")
+            .is_none(),
+        "{report}"
+    );
+
     // The VM question alone, and after the OS one. It agrees with the property it reads. The JVM
-    // counts each question once. The interpreter's own copy of `onLoad` counts `isJ9Jvm` once more
+    // counts neither. The interpreter's own copy of `onLoad` counts `isJ9Jvm` once
     // (docs/hotspot/mixin.md, "Plugin `onLoad` before the first mod class"): it models `isWindows`
     // but not this member. The plugin's window holds the JVM's counts alone.
     let j9 = "io/netty/util/internal/PlatformDependent#isJ9Jvm()Z";
@@ -1790,34 +1848,27 @@ public class Main {{
         String vm = System.getProperty("java.vm.name");
         Main.seen = j9 + " " + (vm.regionMatches(true, 0, "ibm j9", 0, 6)
             || vm.regionMatches(true, 0, "eclipse openj9", 0, 14));"#;
-    for (first, asked, expected) in [
-        ("", 1, json!([[j9, 2]])),
-        (
-            "io.netty.util.internal.PlatformDependent.isWindows();",
-            2,
-            json!([[j9, 2], [windows, 1]]),
-        ),
-    ] {
+    for first in ["", "io.netty.util.internal.PlatformDependent.isWindows();"] {
         let report = launch(&format!("{first} {ask_j9}"), "", "", true, true);
         assert_eq!(observed(&report), "false false", "{report}");
-        assert_eq!(report["unknown_host_calls"], expected, "{report}");
-        assert_eq!(counted(&report), asked == 2, "{report}");
-        assert_eq!(report["unknown_host_call_count"], asked + 1, "{report}");
+        assert_eq!(report["unknown_host_calls"], json!([[j9, 1]]), "{report}");
+        assert_eq!(report["unknown_host_call_count"], 1, "{report}");
         let in_jvm = &report["mixin"]["plugin_decisions"]["counted"];
-        assert_eq!(in_jvm, &json!({"demo.Plug": asked}), "{report}");
+        assert!(in_jvm.get("demo.Plug").is_none(), "{report}");
         let after = &report["fabric_boot"]["after_open"];
         assert_eq!(after["root_unknown"], false, "{report}");
     }
 
     let direct = "io.netty.util.internal.PlatformDependent.isWindows();";
     let worker = format!("Thread t = new Thread(() -> {{ {direct} }}); t.start(); t.join();");
-    let next = format!("{direct} io.netty.util.internal.PlatformDependent.newMpscQueue();");
+    let sized = "io.netty.util.internal.PlatformDependent.newMpscQueue(4096);";
+    let made = "io.netty.util.internal.PlatformDependent.newMpscQueue();";
+    let queue_worker = format!("Thread t = new Thread(() -> {{ {made} }}); t.start(); t.join();");
     let vm = "io.netty.util.internal.PlatformDependent.isJ9Jvm();";
     let vm_worker = format!("Thread t = new Thread(() -> {{ {vm} }}); t.start(); t.join();");
     let vm_name = format!(
         r#"try {{ System.setProperty("java.vm.name", "Eclipse OpenJ9"); }} catch (Error refused) {{}} {vm}"#
     );
-    let queue = "newMpscQueue()Ljava/util/Queue;";
     let tmp = "-Djava.io.tmpdir=/tmp/../tmp";
     for (on_load, opts, version, reads, member) in [
         (direct, "", false, true, "isWindows()Z"),
@@ -1832,7 +1883,12 @@ public class Main {{
         (direct, tmp, true, true, "isWindows()Z"),
         (direct, "-Dos.name=Other", true, true, "isWindows()Z"),
         (worker.as_str(), "", true, true, "isWindows()Z"),
-        (next.as_str(), "", true, true, queue),
+        (sized, "", true, true, "newMpscQueue(I)Ljava/util/Queue;"),
+        (made, "", false, true, queue),
+        (made, "", true, false, queue),
+        (made, tmp, true, true, queue),
+        (made, "-Dio.netty.tmpdir=config", true, true, queue),
+        (queue_worker.as_str(), "", true, true, queue),
         (vm, "", false, true, "isJ9Jvm()Z"),
         (vm, "", true, false, "isJ9Jvm()Z"),
         (vm, "-Dio.netty.tmpdir=config", true, true, "isJ9Jvm()Z"),
@@ -1852,6 +1908,15 @@ public class Main {{
             "{on_load} {opts}: {report}"
         );
     }
+    // The `java` command alone reads this one, so the real launch would have options this JVM lacks.
+    let command = [("JDK_JAVA_OPTIONS", "-Dio.netty.noUnsafe=true")];
+    let report = launch_in(made, "", "", true, true, &command);
+    let after = &report["fabric_boot"]["after_open"];
+    assert_eq!(
+        after["cause"]["member"],
+        format!("io/netty/util/internal/PlatformDependent#{queue}"),
+        "{report}"
+    );
     // The write marks the files first, so only the count shows that the answer was not given.
     let written = launch(&vm_name, "", "", true, true);
     assert!(
@@ -1860,7 +1925,7 @@ public class Main {{
     );
     let after = &written["fabric_boot"]["after_open"];
     assert_eq!(after["root_unknown"], true, "{written}");
-    for member in ["isWindows", "isJ9Jvm"] {
+    for member in ["isWindows", "isJ9Jvm", "newMpscQueue"] {
         let late = launch(
             "",
             &format!("PlatformDependent.{member}();"),
