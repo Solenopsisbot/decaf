@@ -3756,6 +3756,28 @@ impl StdHost {
             }
     }
 
+    /// Whether `field`, a `static final` its class's `<clinit>` only copies from another class,
+    /// still holds that object under the Mixins on the class: [`Self::game_static_final_kept`],
+    /// so only the class's initializer could store it, and none of the Mixins has fields or a
+    /// static initializer of its own. How far another handler's code goes does not matter: it
+    /// cannot store the field. This needs the settled selection, which names every Mixin, and no
+    /// config plugin that edits the class.
+    pub(crate) fn game_copied_static_kept(&self, field: &MethodRef) -> bool {
+        let GameMixins::Selected(selection) = &*self.game_mixins else {
+            return false;
+        };
+        self.block_statics_kept(&field.owner)
+            && self.game_static_final_kept(&field.owner, &field.name, &field.descriptor)
+            && selection.on(&field.owner).iter().all(|m| {
+                m.summary.added_fields.is_empty()
+                    && !m
+                        .summary
+                        .members
+                        .iter()
+                        .any(|member| matches!(member.role, Role::StaticInitializer))
+            })
+    }
+
     /// Whether no selected game Mixin on `owner` has code in, or in place of,
     /// `owner.name(descriptor)`. Narrower than [`Self::game_method_exact`]: a Mixin's constructor
     /// and field initializers do not matter, so the caller must ask
@@ -9317,6 +9339,72 @@ mod tests {
         let mut cancel = host(&classes, &[("demo/HiveClinit", hive)]);
         assert!(!cancel.pack_mixin_configs(hive).is_empty());
         assert_eq!(get(&mut cancel, hive, "HONEY_LEVEL", integer).1, 1);
+    }
+
+    /// A static that `<clinit>` copies from `BlockStateProperties` stays under a hook whose code
+    /// the class-wide rule refuses (Subtle Effects' in `BeehiveBlock.useItemOn` is too long to be
+    /// read to its end): no such code can store a `static final`. It does not stay under a Mixin
+    /// that takes `final` off, nor where the class that is read inherits the field.
+    #[test]
+    fn a_copied_block_property_stays_under_code_that_cannot_store_it() {
+        const HIVE: &str = "net/minecraft/world/level/block/BeehiveBlock";
+        const BED: &str = "net/minecraft/world/level/block/BedBlock";
+        const BASE: &str = "net/minecraft/world/level/block/AbstractBedBlock";
+        const PROPERTIES: &str = "net/minecraft/world/level/block/state/properties";
+        let stub = |name: &str| {
+            (
+                format!("{PROPERTIES}/{name}.java"),
+                format!(
+                    "package {}; public class {name} {{}}\n",
+                    PROPERTIES.replace('/', ".")
+                ),
+            )
+        };
+        // Reads a static of the target and stores into an array.
+        let reads = |name: &str, target: &str, field: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Shadow @Final public static Object {field}; @Inject(method = \"useItemOn\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {{ Object[] seen = new Object[1]; seen[0] = {field}; }} }}"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            stub("IntegerProperty"),
+            reads("HiveReads", HIVE, "FACING"),
+            reads("BedReads", BASE, "FACING"),
+            mixin(
+                "HiveMutable",
+                &HIVE.replace('/', "."),
+                &format!(
+                    "public class HiveMutable {{ @Shadow @Mutable @Final public static {}.IntegerProperty HONEY_LEVEL; }}",
+                    PROPERTIES.replace('/', ".")
+                ),
+            ),
+        ]) else {
+            return;
+        };
+        let integer = format!("L{PROPERTIES}/IntegerProperty;");
+        let enumeration = format!("L{PROPERTIES}/EnumProperty;");
+        let honey = get(&mut StdHost::new(), HIVE, "HONEY_LEVEL", &integer);
+        let mut kept = host(&classes, &[("demo/HiveReads", HIVE)]);
+        assert!(!kept.pack_mixin_configs(HIVE).is_empty());
+        assert_eq!(get(&mut kept, HIVE, "HONEY_LEVEL", &integer), honey);
+        assert_eq!(honey.1, 0);
+
+        let mut mutable = host(&classes, &[("demo/HiveMutable", HIVE)]);
+        assert_eq!(get(&mut mutable, HIVE, "HONEY_LEVEL", &integer).1, 1);
+
+        assert_eq!(get(&mut StdHost::new(), BED, "PART", &enumeration).1, 0);
+        let mut bed = host(&classes, &[("demo/BedReads", BASE)]);
+        assert_eq!(get(&mut bed, BED, "PART", &enumeration).1, 1);
+
+        // A pack whose selection is not read names no Mixin, so nothing says what it stores.
+        let mut unread = StdHost::new().with_pack_mixin_targets(
+            [(HIVE.to_owned(), vec![("demo.mixins.json".to_owned(), true)])].into(),
+        );
+        assert_eq!(get(&mut unread, HIVE, "HONEY_LEVEL", &integer).1, 1);
     }
 
     /// `Direction` has a pinned reach ([`PINNED_REACH`]) and [`keeps_with_own_fields`]:
