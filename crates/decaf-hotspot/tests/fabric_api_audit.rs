@@ -7515,9 +7515,9 @@ fn entity_probe_transitive_hooks_count() {
 /// The adjacent reads need neither the identity of BUILT_IN nor that of a DataVersion.
 #[test]
 #[ignore = "requires real Fabric API, runtime and release shims"]
-fn client_immediate_version_queries_keep_the_fallback_distinct() {
+fn immediate_version_queries_keep_the_fallback_distinct_on_either_side() {
     let i = inputs();
-    for unresolved in [false, true] {
+    for (server, unresolved) in [(false, false), (false, true), (true, false), (true, true)] {
         let w = tempfile::tempdir().unwrap();
         let jar = fixture_mod(
             w.path(),
@@ -7554,7 +7554,11 @@ public final class Versions {
             )),
             json!({"main":["fx.Versions::builtin","fx.Versions::data","fx.Versions::escaped","fx.Versions::fresh","fx.Versions::nullReceiver"]}),
         );
-        let r = client_report(&i, w.path(), &[&jar]);
+        let r = if server {
+            server_report(&i, w.path(), &[&jar])
+        } else {
+            client_report(&i, w.path(), &[&jar])
+        };
         let failed = r["failed"].as_array().unwrap();
         let builtin = "net/minecraft/DetectedVersion#BUILT_INLnet/minecraft/WorldVersion;";
         let data = "net/minecraft/WorldVersion#dataVersion()Lnet/minecraft/world/level/storage/DataVersion;";
@@ -7579,6 +7583,187 @@ public final class Versions {
                 r["unknown_host_calls"]
             );
         }
+    }
+}
+
+/// The game detects its version after `preLaunch`, where `getCurrentVersion` still throws.
+#[test]
+#[ignore = "requires real Fabric API, runtime and release shims"]
+fn the_data_version_is_not_answered_before_the_game_detects_it() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "earlyversion",
+        None,
+        Some((
+            "fx/Early.java",
+            r#"package fx;
+import net.minecraft.SharedConstants;
+public final class Early {
+    public static void data() {
+        if (SharedConstants.getCurrentVersion().dataVersion().version() != 5023) throw new AssertionError();
+    }
+}"#,
+        )),
+        json!({"preLaunch":["fx.Early::data"],"main":["fx.Early::data"]}),
+    );
+    let r = client_stage_report(&i, w.path(), &[&jar], None, "preLaunch,main,server");
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed[0].as_str().unwrap().starts_with("preLaunch "),
+        "{failed:?}"
+    );
+    let data =
+        "net/minecraft/WorldVersion#dataVersion()Lnet/minecraft/world/level/storage/DataVersion;";
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([data, 1])),
+        "{}",
+        r["unknown_host_calls"]
+    );
+}
+
+/// `References`' constants are single objects that name their type. One the mod makes itself
+/// isn't answered. The expected texts are the real 26.3 server class's.
+#[test]
+#[ignore = "requires real Fabric API, runtime and release shims"]
+fn data_fixer_type_references_answer_their_names_on_either_side() {
+    let i = inputs();
+    let made = "net/minecraft/util/datafix/fixes/References#reference(Ljava/lang/String;)Lcom/mojang/datafixers/DSL$TypeReference;";
+    for server in [false, true] {
+        let w = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "typereferences",
+            None,
+            Some((
+                "fx/Types.java",
+                r#"package fx;
+import com.mojang.datafixers.DSL.TypeReference;
+import net.minecraft.util.datafix.fixes.References;
+public final class Types {
+    private static void check(boolean value) { if (!value) throw new AssertionError(); }
+    private static void is(TypeReference type, String name) {
+        check(type.typeName().equals(name) && type.toString().equals("@" + name));
+        check(String.valueOf(type).equals("@" + name) && ("" + type).equals("@" + name));
+        check(type.equals(type) && !type.equals(name) && type.hashCode() == type.hashCode());
+    }
+    public static void constants() {
+        is(References.LEVEL, "level");
+        is(References.BLOCK_ENTITY, "block_entity");
+        is(References.SAVED_DATA_MAP_INDEX, "saved_data/idcounts");
+        is(References.WORLD_GEN_SETTINGS, "world_gen_settings");
+        TypeReference first = References.ITEM_STACK;
+        check(first == References.ITEM_STACK && first != References.ITEM_NAME);
+        check(!first.equals(References.ITEM_NAME));
+        var types = new java.util.HashMap<TypeReference, String>();
+        types.put(References.CHUNK, "chunk");
+        check(types.get(References.CHUNK).equals("chunk") && types.get(References.POI_CHUNK) == null);
+    }
+    public static void own() {
+        References.reference("fx:own").typeName();
+    }
+}"#,
+            )),
+            json!({"main":["fx.Types::constants","fx.Types::own"]}),
+        );
+        let r = if server {
+            server_report(&i, w.path(), &[&jar])
+        } else {
+            client_report(&i, w.path(), &[&jar])
+        };
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].as_str().unwrap().contains(made), "{failed:?}");
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        assert!(calls.contains(&json!([made, 1])), "{calls:?}");
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|row| row[0].as_str().unwrap().contains("fixes/References"))
+                .count(),
+            1,
+            "{calls:?}"
+        );
+    }
+}
+
+/// `VersionPredicate.parse` of one semantic term tests an installed mod's version as Loader does,
+/// on both sides. Two terms, a wildcard and any read of the predicate itself stay counted, and a
+/// null version (Loader throws) gives no answer.
+#[test]
+#[ignore = "requires real Fabric API, runtime and release shims"]
+fn a_single_term_version_predicate_tests_an_installed_version() {
+    let i = inputs();
+    let parse = "net/fabricmc/loader/api/metadata/version/VersionPredicate#parse(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/version/VersionPredicate;";
+    for server in [false, true] {
+        let w = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "singlepredicate",
+            None,
+            Some((
+                "fx/Versions.java",
+                r#"package fx;
+import java.util.function.Predicate;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.Version;
+import net.fabricmc.loader.api.metadata.version.VersionPredicate;
+public final class Versions {
+    private static void check(boolean value) { if (!value) throw new AssertionError(); }
+    private static Version loader() {
+        return FabricLoader.getInstance().getModContainer("fabricloader").orElseThrow().getMetadata().getVersion();
+    }
+    public static void single() throws Exception {
+        Version v = loader();
+        check(v.getFriendlyString().equals("0.20.1"));
+        for (String text : new String[]{">=0.20.1", ">=0.7.0", "<0.21", "0.20.1", "~0.20.0", " ^0.1 "})
+            check(VersionPredicate.parse(text).test(v));
+        for (String text : new String[]{">0.20.1", "<=0.20.0", "=0.20", ">=1", "~0.19.9"})
+            check(!VersionPredicate.parse(text).test(v));
+        VersionPredicate p = VersionPredicate.parse(">=0.7.0");
+        check(p != VersionPredicate.parse(">=0.7.0") && p instanceof VersionPredicate.PredicateTerm);
+        Predicate<Version> old = p.negate();
+        check(!old.test(v) && p.and(x -> true).test(v));
+    }
+    public static void two() throws Exception { VersionPredicate.parse(">=0.7.0 <1").test(loader()); }
+    public static void wildcard() throws Exception { VersionPredicate.parse("0.x").test(loader()); }
+    public static void missing() throws Exception { VersionPredicate.parse(">=1").test(null); }
+    public static void same() throws Exception {
+        if (VersionPredicate.parse(">=1").equals(VersionPredicate.parse(">=1"))) System.out.println("equal");
+    }
+}"#,
+            )),
+            json!({"main":["fx.Versions::single","fx.Versions::two","fx.Versions::wildcard","fx.Versions::missing","fx.Versions::same"]}),
+        );
+        let r = if server {
+            server_report(&i, w.path(), &[&jar])
+        } else {
+            client_report(&i, w.path(), &[&jar])
+        };
+        let failed: Vec<&str> = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row.as_str().unwrap())
+            .collect();
+        assert_eq!(failed.len(), 4, "{failed:?}");
+        // In order: `two`, `wildcard`, `missing`, `same`. `single` returned.
+        for (row, why) in failed.iter().zip([parse, parse, "#test(", "#equals("]) {
+            assert!(
+                row.starts_with("main fx.Versions: ") && row.contains(why),
+                "{failed:?}"
+            );
+        }
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        assert!(calls.contains(&json!([parse, 2])), "{calls:?}");
     }
 }
 

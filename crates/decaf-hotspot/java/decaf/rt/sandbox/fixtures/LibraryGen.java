@@ -554,6 +554,11 @@ public final class LibraryGen {
             if (action == Policy.Action.MODEL && name.equals("<init>")) action = Policy.Action.REFUSE;
             // Only a rewritten URL constructor checks the calling loader's exact manifest table.
             if (action == Policy.Action.INIT && declared.equals("java/net/URL")) action = Policy.Action.REFUSE;
+            // Admitted for a mod's own site only: its rewrite checks the port and refuses a
+            // subclass, and its receiver is one a mod site made. A library's use stays a sink.
+            if (declared.equals("java/net/ServerSocket") || declared.equals("java/security/SecureRandom")) {
+                action = name.equals("<init>") ? Policy.Action.REFUSE : Policy.Action.COUNT;
+            }
             // Realpack-r20 (Policy.serviceClassExact): a `Class` member's GUARD only counts it on
             // the Mixin service's class, at a mod's own site. A library's reflection runs
             // unrewritten, as it did when these were PASS, so it is no sink here (the route

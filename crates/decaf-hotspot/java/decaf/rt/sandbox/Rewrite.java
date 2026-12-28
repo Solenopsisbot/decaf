@@ -1329,6 +1329,17 @@ public final class Rewrite {
             code.invokespecial(type, "<init>", ctor);
             return;
         }
+        if (site.owner.equals("java/net/ServerSocket")) {
+            refuseSuper(code, site);
+            code.dup().invokestatic(BOUNDARY, "checkEphemeralPort", MethodTypeDesc.of(CD_void, CD_int));
+            code.invokespecial(type, "<init>", ctor);
+            return;
+        }
+        if (site.owner.equals("java/security/SecureRandom")) {
+            refuseSuper(code, site);
+            code.invokespecial(type, "<init>", ctor);
+            return;
+        }
         if (site.owner.equals("java/util/Timer")) {
             // A Timer starts its worker inside <init>. Check the daemon
             // argument before the JDK sees it, including constructor refs.
@@ -1389,6 +1400,17 @@ public final class Rewrite {
         code.lconst_0();
         code.invokespecial(type, "<init>", MethodTypeDesc.of(CD_void, CD_long));
         code.invokestatic(BOUNDARY, "unseeded", MethodTypeDesc.of(CD_void, type));
+    }
+
+    /**
+     * Refuses an INIT constructor admitted for the JDK class alone when it may be the
+     * {@code super(...)} call of a direct subclass, which GatedGen does not count as buildable:
+     * the overrides and inherited members of a subclass were not read. {@code new} of the JDK
+     * class inside such a subclass is refused with it. The operands may stay under the throw.
+     */
+    private static void refuseSuper(CodeBuilder code, Site site) {
+        if (!site.owner.equals(SUPERCLASS.get())) return;
+        code.ldc(site.key()).invokestatic(BOUNDARY, "refuseSubclass", MethodTypeDesc.of(CD_void, CD_String));
     }
 
     private static void refuse(CodeBuilder code, String key) {

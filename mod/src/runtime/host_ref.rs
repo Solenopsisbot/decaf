@@ -861,6 +861,8 @@ pub enum HostKind {
     ItemStack,
     /// Vanilla `FeatureFlag` singletons (`FeatureFlags.*`).
     FeatureFlag,
+    /// The `DSL.TypeReference` constants of `References` (`data_fix_references.rs`): key the field.
+    DataFixReference,
     /// Vanilla `FeatureFlagSet` values (`FeatureFlags.VANILLA_SET`, `FeatureFlagSet.of(...)`).
     FeatureFlagSet,
     /// Opaque `BlockGetter` / `BlockPos` / `CollisionContext` probes passed into
@@ -888,6 +890,8 @@ pub enum HostKind {
     NeoForgePermissionType,
     /// Fabric Loader's single AnyVersionPredicate.INSTANCE, keyed by the empty string.
     FabricAnyVersionPredicate,
+    /// Fabric Loader's `SingleVersionPredicate`: an allocation number and the term's text.
+    FabricSingleVersionPredicate,
     /// A public static final category, keyed by field name.
     GameRuleCategory,
     /// A Fabric BooleanRuleBuilder allocation. The serial belongs to its host.
@@ -3479,6 +3483,13 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::runtime::host_creative_tab::FEATURE_FLAG_METHODS,
     },
     KindInfo {
+        kind: HostKind::DataFixReference,
+        tag: "dfrf",
+        class: ClassRule::Fixed(crate::runtime::data_fix_references::REFERENCE),
+        canonical: always_canonical,
+        methods: &crate::runtime::data_fix_references::METHODS,
+    },
+    KindInfo {
         kind: HostKind::FeatureFlagSet,
         tag: "ffset",
         class: ClassRule::Fixed("net/minecraft/world/flag/FeatureFlagSet"),
@@ -3558,6 +3569,14 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Fixed(crate::runtime::fabric_version::ANY_PREDICATE),
         canonical: canonical_when_empty,
         methods: &crate::runtime::fabric_version::PREDICATE_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricSingleVersionPredicate,
+        tag: "f1ver",
+        class: ClassRule::Fixed(crate::runtime::fabric_version::SINGLE_PREDICATE),
+        // Each parse makes a new object, with its own allocation number.
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_version::SINGLE_PREDICATE_METHODS,
     },
     KindInfo {
         kind: HostKind::GameRuleCategory,

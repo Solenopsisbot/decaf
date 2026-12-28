@@ -2,9 +2,11 @@ package decaf.rt;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.JarURLConnection;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.net.URLConnection;
 import java.nio.file.Path;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
@@ -12,8 +14,10 @@ import java.security.cert.Certificate;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.jar.Attributes;
 import java.util.jar.JarFile;
+import java.util.jar.Manifest;
 
 /** The selected Fabric jars of one loader. Never publish a resolver or extraction path. */
 public final class FabricSources {
@@ -64,6 +68,58 @@ public final class FabricSources {
         } catch (IOException | SecurityException failure) {
             // Even the message of an IOException can contain the private path.
             throw Bridge.refuse("unavailable Fabric jar manifest");
+        }
+    }
+
+    /** The private twin of each connection {@link #openJar} made. Identity keys: no URLConnection overrides equals. */
+    private final Map<URLConnection, URL> connections = java.util.Collections.synchronizedMap(new WeakHashMap<>());
+
+    /**
+     * {@code url.openConnection()} for an entry (or the root) of a selected jar, else null. It is
+     * the JDK's own connection to the presented URL, which reads nothing until it connects. The
+     * presented path is not on this host, so nothing may connect it: the policy counts every
+     * member but {@code getManifest}, which {@link #readManifest} answers from the selected jar.
+     */
+    public URLConnection openJar(URL url) {
+        if (!url.getProtocol().equals("jar") || url.getRef() != null) return null;
+        String file = url.getFile();
+        int end = file.indexOf("!/");
+        if (end < 0) return null;
+        URL manifest = manifests.get("jar:" + file.substring(0, end) + "!/META-INF/MANIFEST.MF");
+        if (manifest == null) return null;
+        try {
+            String selected = manifest.getFile();
+            // Compose first: a spec that is no URI makes no connection.
+            URL real = URI.create("jar:" + selected.substring(0, selected.indexOf("!/")) + file.substring(end)).toURL();
+            URLConnection connection = URI.create("jar:" + file).toURL().openConnection();
+            if (!(connection instanceof JarURLConnection)) return null;
+            connections.put(connection, real);
+            return connection;
+        } catch (IOException | IllegalArgumentException unavailable) {
+            return null;
+        }
+    }
+
+    /** A manifest read to the end. {@code manifest} is null for a jar without one, as the JDK answers. */
+    public record Opened(Manifest manifest) {}
+
+    /**
+     * {@code JarURLConnection.getManifest()} on a connection {@link #openJar} made, or null when it
+     * cannot be answered. The JDK's own connection to the selected jar reads it: it checks that
+     * the entry exists, and builds the fresh copy a caller may change. A missing entry throws in
+     * the game with the presented path in its message, so it is left to be counted.
+     */
+    public Opened readManifest(URLConnection connection) {
+        URL real = connections.get(connection);
+        if (real == null) return null;
+        try {
+            JarURLConnection selected = (JarURLConnection) real.openConnection();
+            selected.setUseCaches(false);
+            try (JarFile jar = selected.getJarFile()) {
+                return new Opened(jar.getManifest());
+            }
+        } catch (IOException | SecurityException unavailable) {
+            return null;
         }
     }
 

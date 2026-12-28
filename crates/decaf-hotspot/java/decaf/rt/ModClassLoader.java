@@ -1031,8 +1031,8 @@ public class ModClassLoader extends URLClassLoader {
     private static final String CUSTOM_DATA = "net/minecraft/world/item/component/CustomData";
     private static final String CONTAINER_CONTENTS = "net/minecraft/world/item/component/ItemContainerContents";
     private static final String DATA_BUILDER = "net/minecraft/core/component/DataComponentType$Builder";
-    /** The pinned Fabric 26.3 client loader opts in. */
-    protected boolean clientVersionSurface() {
+    /** The pinned Fabric 26.3 loader opts in, on either side. */
+    protected boolean versionSurface() {
         return false;
     }
 
@@ -1293,7 +1293,7 @@ public class ModClassLoader extends URLClassLoader {
                         && i.name().equalsString("runAsync") && !needsCustomRewrite(i)
                         && tweakPlan(caller, i) == null) {
                     pendingRun = i;
-                } else if (loaderQueries && clientVersionSurface() && element instanceof InvokeInstruction call
+                } else if (loaderQueries && versionSurface() && element instanceof InvokeInstruction call
                         && call.opcode() == Opcode.INVOKEINTERFACE && call.isInterface()
                         && call.owner().asInternalName().equals(WORLD_VERSION)
                         && call.name().equalsString("dataVersion") && call.type().equalsString("()L" + DATA_VERSION + ";")
@@ -1311,7 +1311,7 @@ public class ModClassLoader extends URLClassLoader {
                         && ((loaderQueries && f.name().equalsString("INSTANCE") && f.owner().asInternalName().equals(LOADER_IMPL)
                                 && f.type().equalsString("L" + LOADER_IMPL + ";")
                                 && isShim(LOADER_IMPL) && isShim(LOADER_API))
-                            || (loaderQueries && clientVersionSurface() && f.name().equalsString("BUILT_IN")
+                            || (loaderQueries && versionSurface() && f.name().equalsString("BUILT_IN")
                                 && f.owner().asInternalName().equals(DETECTED_VERSION)
                                 && f.type().equalsString("L" + WORLD_VERSION + ";")
                                 && isShim(DETECTED_VERSION) && isShim(WORLD_VERSION) && !needsCustomRewrite(f))
