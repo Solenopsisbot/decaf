@@ -1222,6 +1222,24 @@ impl StdHost {
         }
     }
 
+    /// Whether the `registerDefaultState` calls of `receiver`'s constructors did what the game's
+    /// do, under any selected handler: its definition was committed, the one handler returns at
+    /// once for a block without its property ([`BlockDeclaration::finish`]), and the state the
+    /// constructors registered last is known. Asked right after the constructor, before mod code
+    /// can write another default.
+    pub fn constructor_default_kept(&self, receiver: &Value) -> bool {
+        let Value::Host(handle) = receiver else {
+            return false;
+        };
+        java_block(handle)
+            .and_then(|key| self.jvm_block_owners.get(key))
+            .is_some_and(|entry| {
+                entry.block.origin() == handle.origin()
+                    && !entry.register_hook
+                    && entry.known_initial
+            })
+    }
+
     /// Integer bounds coming from arbitrary JVM calculations have no
     /// provenance once a counted primitive was returned.
     pub fn can_capture_property_bounds(&self) -> bool {
@@ -2304,6 +2322,62 @@ mod tests {
             panic!("missing declaration")
         };
         assert_eq!(properties["default_state:lit"], "false");
+    }
+
+    /// The constructor's own writes are the game's only for a committed owner the handler leaves
+    /// alone and whose registered state is known.
+    #[test]
+    fn verified_block_constructor_default_is_kept_only_when_proved() {
+        let owner = "demo/Panel#01";
+        for (what, hook, guard, field, base, kept) in [
+            ("no handler", false, None, "LIT", BLOCK_CLASS, true),
+            (
+                "no-op guard",
+                true,
+                Some("layers"),
+                "LIT",
+                BLOCK_CLASS,
+                true,
+            ),
+            ("live handler", true, None, "LIT", BLOCK_CLASS, false),
+            (
+                "its property",
+                true,
+                Some("layers"),
+                "LAYERS",
+                BLOCK_CLASS,
+                false,
+            ),
+            (
+                "unknown base",
+                true,
+                Some("layers"),
+                "LIT",
+                "demo/Base",
+                false,
+            ),
+        ] {
+            let mut host = StdHost::new();
+            let mut declaration = plan(owner, &[field]);
+            declaration.vanilla_base = base.to_owned();
+            declaration.register_hook = hook;
+            declaration.conditional_property = guard.map(str::to_string);
+            declaration.finish(&mut host, &[property(field)]);
+            let Some(entry) = host.jvm_block_owners.get(owner) else {
+                assert!(!kept, "{what}");
+                continue;
+            };
+            let block = Value::Host(entry.block.clone());
+            assert_eq!(host.constructor_default_kept(&block), kept, "{what}");
+        }
+        // A block no declaration was committed for, and a value that is not a block.
+        let mut host = StdHost::new();
+        let mut declaration = plan(owner, &["LIT"]);
+        declaration.vanilla_base = BLOCK_CLASS.to_owned();
+        assert!(declaration.finish(&mut host, &[property("LIT")]));
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        assert!(!StdHost::new().constructor_default_kept(&block));
+        assert!(!host.constructor_default_kept(&Value::Void));
     }
 
     #[test]

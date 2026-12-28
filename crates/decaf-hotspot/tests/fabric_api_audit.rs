@@ -7852,6 +7852,119 @@ public class Poi {
     }
 }
 
+/// A selected handler in `Block.registerDefaultState`, of the shape Snow! Real Magic! has: it returns
+/// for a state without its own property. The constructor's write is the game's for a block without
+/// that property, so nothing counts. It counts for a block that has it, and for every block when the
+/// handler has no such guard.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn a_guarded_default_state_handler_counts_only_the_blocks_it_may_change() {
+    let i = inputs();
+    for (guard, wanted) in [("if (state.hasProperty(Layers.LAYERS)) ", 1), ("", 3)] {
+        let w = tempfile::tempdir().unwrap();
+        let classes = w.path().join("classes");
+        javac(
+            &i.cp,
+            &[
+                write(
+                    &w.path().join("src/fx/Layers.java"),
+                    r#"package fx;
+import net.minecraft.world.level.block.state.properties.IntegerProperty;
+public interface Layers {
+    IntegerProperty LAYERS = IntegerProperty.create("layers", 0, 8);
+}"#,
+                ),
+                write(
+                    &w.path().join("src/fx/mixin/BlockMixin.java"),
+                    &r#"package fx.mixin;
+import fx.Layers;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(value = Block.class, remap = false)
+public abstract class BlockMixin {
+    @Shadow private BlockState defaultBlockState;
+    @Inject(method = "registerDefaultState", at = @At("RETURN"))
+    private void fx$layers(BlockState state, CallbackInfo ci) {
+        GUARD{ this.defaultBlockState = (BlockState) state.setValue(Layers.LAYERS, 0); }
+    }
+}"#
+                    .replace("GUARD", guard),
+                ),
+                write(
+                    &w.path().join("src/fx/Blocks.java"),
+                    r#"package fx;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.StateDefinition;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+public class Blocks {
+    static BlockBehaviour.Properties named(String name) {
+        return BlockBehaviour.Properties.of().setId(
+            ResourceKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("defaults", name)));
+    }
+    static final class Lamp extends Block {
+        Lamp(String name) { super(named(name)); }
+        @Override protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(BlockStateProperties.LIT);
+        }
+    }
+    static final class Pile extends Block {
+        Pile(String name) { super(named(name)); }
+        @Override protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(Layers.LAYERS);
+        }
+    }
+    public static void lamps() { new Lamp("first"); new Lamp("second"); }
+    public static void pile() { new Pile("pile"); }
+}"#,
+                ),
+            ],
+            &classes,
+        );
+        let metadata = json!({"schemaVersion":1, "id":"defaults", "version":"1",
+            "mixins":["defaults.mixins.json"],
+            "entrypoints":{"main":["fx.Blocks::lamps", "fx.Blocks::pile"]}});
+        let config = json!({"required":true, "package":"fx.mixin", "compatibilityLevel":"JAVA_21",
+            "mixins":["BlockMixin"]});
+        let mut files = vec![
+            (
+                "fabric.mod.json".to_owned(),
+                metadata.to_string().into_bytes(),
+            ),
+            (
+                "defaults.mixins.json".to_owned(),
+                config.to_string().into_bytes(),
+            ),
+        ];
+        for path in walk(&classes) {
+            let name = path.strip_prefix(&classes).unwrap().to_str().unwrap();
+            files.push((name.to_owned(), fs::read(&path).unwrap()));
+        }
+        let jar = w.path().join("defaults.jar");
+        fs::write(&jar, zip(files)).unwrap();
+        let r = server_report(&i, w.path(), &[&jar]);
+        let counted = r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row[0]
+                    == "net/minecraft/world/level/block/Block#registerDefaultState(Lnet/minecraft/world/level/block/state/BlockState;)V"
+            })
+            .map_or(0, |row| row[1].as_u64().unwrap());
+        assert_eq!(counted, wanted, "{guard:?}: {r}");
+    }
+}
+
 /// A mod whose access widener opens `TYPE_BY_STATE` and puts its own states there, as
 /// VillagersPlus does. Every other use of the map, and of an unknown previous holder, refuses.
 #[test]
