@@ -683,7 +683,7 @@ It reads every class of the launch, nested jars included. The proof is about the
   class whose stage this launch does not run, a class only metadata or a library's service file
   names, or a class that does not parse. A Mixin that cannot apply on this side does not count, and
   neither does a Mixin's own method: a `@Unique` one, a lambda body, or a name with a `$` in it is
-  led to by its callers. The search also has bounds.
+  led to by its callers. The search also has bounds, on the work too: about three seconds a name.
 - **When.** The entrypoint or config plugin that runs must be one the way back found, and nothing
   may have been skipped since the first of those started. From then on a field or an object may
   hold the file's path, and skipped code that uses it names nothing.

@@ -40,6 +40,8 @@ const PRIVATE: u16 = 2;
 /// Bounds of one path's search. Past them it is not proved.
 const METHODS: usize = 20_000;
 const VALUES: usize = 4_000;
+/// Classes looked through, each as often as it is.
+const LOOKS: usize = 800_000;
 /// The stages Fabric Loader itself runs.
 const LOADER_STAGES: [&str; 4] = ["preLaunch", "main", "client", "server"];
 
@@ -679,6 +681,7 @@ struct Search<'a> {
     parsed: HashMap<u32, Arc<Parsed>>,
     zips: HashMap<usize, ZipArchive<BufReader<File>>>,
     stage_callers: Option<BTreeSet<Node>>,
+    looks: usize,
 }
 
 /// A followed value: where it enters which method.
@@ -707,10 +710,15 @@ impl<'a> Search<'a> {
             parsed: HashMap::new(),
             zips: HashMap::new(),
             stage_callers: None,
+            looks: 0,
         }
     }
 
     fn parsed(&mut self, row: u32) -> Found<Arc<Parsed>> {
+        self.looks += 1;
+        if self.looks > LOOKS {
+            return Err("too much code to look through".into());
+        }
         if let Some(parsed) = self.parsed.get(&row) {
             return Ok(Arc::clone(parsed));
         }
