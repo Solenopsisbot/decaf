@@ -745,7 +745,8 @@ impl StdHost {
             return None;
         }
         // Diagnostic input only, excluded from item_declaration_properties.
-        // The existing FOOD omission still counts at registration.
+        // The registration counts the FOOD omission unless the declaration states the
+        // components (`item_food.rs`).
         let mut supplied = match (inputs.nutrition, inputs.modifier) {
             (Some(_), Some(_)) if inputs.uncertain => "nutrition=?,saturationModifier=?".to_owned(),
             (Some(n), Some(m)) => format!("nutrition={n},saturationModifier=0x{m:08x}"),
@@ -795,8 +796,8 @@ impl StdHost {
 
     // 26.3 Item.Properties.component only passes both operands to
     // Initializer.add, which captures them for a later run. The build or the
-    // static read that produced the value was counted, and the FOOD omission
-    // counts again at registration.
+    // static read that produced the value was counted, and the registration counts the FOOD
+    // omission unless the declaration states the components (`item_food.rs`).
     fn store_consumable(
         &mut self,
         r: &MethodRef,

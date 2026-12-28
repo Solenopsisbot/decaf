@@ -405,10 +405,22 @@ HORIZON_BLOCK_PROPERTIES = set(
 )
 # The settings the runtime states on a block for Sunrise that the official game refuses as unknown
 # fields, or whose rule is not established (`push_reaction`).
-HORIZON_UNESTABLISHED_SETTINGS = ("instrument", "ignited_by_lava", "replaceable", "push_reaction")
+HORIZON_UNESTABLISHED_SETTINGS = (
+    "instrument", "ignited_by_lava", "replaceable", "push_reaction", "spawn_rule"
+)
+# The vanilla block the runtime names in place of `minecraft:stone` for a plain block whose mod
+# gave it fire odds (`fire_twins.rs`): the same block but for its settings, which the declaration
+# states. The bake has checked `minecraft:stone` only, so the block goes with that and never burns.
+HORIZON_BURNING_STONE = {
+    "minecraft:oak_planks", "minecraft:white_wool", "minecraft:bookshelf", "minecraft:coal_block"
+}
+HORIZON_FIRE_REASON = (
+    "fire odds left out of the declaration: the template that has them is one the bake cannot "
+    "check (the block is written as minecraft:stone and never burns)"
+)
 HORIZON_SETTINGS_REASON = (
     "block settings left out of the declaration: instrument, ignited_by_lava, replaceable, "
-    "push_reaction, or sounds the bake cannot check (the block is written and keeps the "
+    "push_reaction, spawn_rule, or sounds the bake cannot check (the block is written and keeps the "
     "template's)"
 )
 HORIZON_PROPERTY_BOOLEANS = {"requires_tool", "occludes"}
@@ -1737,6 +1749,22 @@ def _without_unestablished_settings(file: object, vanilla: Vanilla | None) -> tu
     return {**file, "properties": kept}, True
 
 
+def _burning_stone(file: dict) -> bool:
+    """Whether the runtime gave this block a burning template and the settings that make it
+    `minecraft:stone` again. A jar's own metadata may name such a template for its art; that block
+    is not restated."""
+    template = file.get("template")
+    properties = file.get("properties")
+    return (
+        isinstance(template, str)
+        and template in HORIZON_BURNING_STONE
+        and file.get("item") is False
+        and isinstance(properties, dict)
+        and {"hardness", "explosion_resistance", "friction", "requires_tool", "occludes"}
+        <= set(properties)
+    )
+
+
 def _horizon_declarations(
     candidates: list[tuple[str, str, str, str, object]],
     bake: JarBake,
@@ -1769,6 +1797,9 @@ def _horizon_declarations(
             file, left_out = _without_unestablished_settings(file, vanilla)
             if left_out:
                 bake.skip(HORIZON_SETTINGS_REASON, declaration_id)
+            if isinstance(file, dict) and _burning_stone(file):
+                file = {**file, "template": "minecraft:stone"}
+                bake.skip(HORIZON_FIRE_REASON, declaration_id)
         problem = _horizon_declaration_problem(kind, file, vanilla)
         data = None
         if problem is None:

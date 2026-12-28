@@ -5167,7 +5167,9 @@ mod tests {
             let id = format!("restored_{serial}");
             let restored = build(host, &copy, &id, serial + 1);
             assert!(register(host, &id, &restored));
-            assert_eq!(host.unknown_host_call_count(), before + 7);
+            // So are its missing collision and everything else the copy read.
+            let copied = uncarried::copied(factory).count_ones() as usize;
+            assert_eq!(host.unknown_host_call_count(), before + 8 + copied);
         }
         check(host, [0, 3, 2]);
         let dyed = host

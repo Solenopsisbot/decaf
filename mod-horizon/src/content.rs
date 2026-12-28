@@ -305,7 +305,10 @@ pub(crate) fn declare_blocks(
                 );
                 continue;
             }
-            if declaration.gameplay != Default::default() {
+            if declaration.gameplay != Default::default()
+                || declaration.default_spawn_rule
+                || declaration.gate_sounds.is_some()
+            {
                 settings_left_out += 1;
             }
             event.blocks.push(block_entry(&declaration, &id));
@@ -317,7 +320,8 @@ pub(crate) fn declare_blocks(
         // The runtime no longer counts a setting its declaration states, and this mod states none.
         log::warn!(
             "{LOG}: content: {settings_left_out} block(s) keep the template's map color, sounds, \
-             light, push reaction, instrument, lava ignition and replaceability, not the jar's"
+             light, push reaction, instrument, lava ignition, replaceability, spawn rule and gate \
+             sounds, not the jar's"
         );
     }
     log::info!(
@@ -389,6 +393,12 @@ pub(crate) fn declare_items(
             {
                 log::warn!(
                     "{LOG}: {}: item {id} is declared without its fire resistance",
+                    jar.row.id
+                );
+            }
+            if declaration.components.contains_key("minecraft:max_damage") {
+                log::warn!(
+                    "{LOG}: {}: item {id} is declared without its durability; it never wears out",
                     jar.row.id
                 );
             }
@@ -816,6 +826,9 @@ mod tests {
             state_properties: BTreeMap::new(),
             default_state: BTreeMap::new(),
             occludes: None,
+            gameplay: Default::default(),
+            default_spawn_rule: false,
+            gate_sounds: None,
             shapes: None,
             collision_shapes: None,
         };
@@ -853,6 +866,9 @@ mod tests {
             )]),
             default_state: BTreeMap::from([("facing".to_owned(), "north".to_owned())]),
             occludes: None,
+            gameplay: Default::default(),
+            default_spawn_rule: false,
+            gate_sounds: None,
             shapes: Some(runtime::content::BlockShapes {
                 properties: vec!["facing".to_owned()],
                 values: BTreeMap::from([

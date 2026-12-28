@@ -271,6 +271,40 @@ pub(crate) mod uncarried {
             .map_or(0, |index| 1 << index)
     }
 
+    /// The settings `factory` reads from its source block, beside those `Recorded` and the
+    /// [`super::facet`]s hold (26.3 `ofLegacyCopy` 7..210, `ofFullCopy` 8..71).
+    pub(crate) fn copied(factory: &str) -> u32 {
+        const LEGACY: &[&str] = &[
+            "offsetType",
+            "bounceRestitution",
+            "dynamicShape",
+            "liquid",
+            "forceSolidOn",
+            "forceSolidOff",
+            "air",
+            "noTerrainParticles",
+            "emissiveRendering",
+            "requiredFeatures",
+        ];
+        const FULL: &[&str] = &[
+            "isRedstoneConductor",
+            "isValidSpawn",
+            "postProcess",
+            "isSuffocating",
+            "isViewBlocking",
+            "overrideLootTable",
+            "overrideDescription",
+        ];
+        let read = match factory {
+            "ofLegacyCopy" => [LEGACY, &[]],
+            "ofFullCopy" => [LEGACY, FULL],
+            _ => [&[][..], &[]],
+        };
+        read.into_iter()
+            .flatten()
+            .fold(0, |bits, setting| bits | block_setting(setting))
+    }
+
     /// Every item kind with the unknown-call key its declaration is counted under.
     pub(crate) const KEYS: [(u32, &str); 11] = [
         (

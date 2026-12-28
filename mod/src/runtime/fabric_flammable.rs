@@ -43,10 +43,11 @@
 //! neither. Their result is an `Entry` object, which the host does not build.
 //!
 //! The entries change the game only when fire spreads, through Fabric's `FireBlockMixin` hooks
-//! on `FireBlock`. Sunrise runs fire, and neither engine binds that hook. So the in-game start
-//! counts each entry the host holds as a binding it does not make, at the same point as every
-//! other unbound binding (`engine_hotspot::withhold`). A mod's own write is exact; only the
-//! effect on the world is counted.
+//! on `FireBlock`. Sunrise runs fire, and neither engine binds that hook. A declared block takes
+//! known odds from the vanilla block it copies, where one has them (`fire_twins.rs`). The in-game
+//! start counts each other entry the host holds as a binding it does not make, at the same point
+//! as every other unbound binding (`engine_hotspot::withhold`), and a launch without a game does
+//! before its report. A mod's own write is exact; only the effect on the world is counted.
 //!
 //! **Writes after that count** (integration 1220a, review P2-1). Since P0+P7 the embedded
 //! session outlives the start: the engine runs listener windows on the same host for the
@@ -130,6 +131,12 @@ impl State {
 }
 
 impl crate::runtime::StdHost {
+    /// Hold `odds` for `block`, as a mod's `add` does.
+    #[cfg(test)]
+    pub(crate) fn hold_flammable(&mut self, block: Value, odds: Option<(i32, i32)>) {
+        self.fabric_flammable.entries.push((block, odds));
+    }
+
     /// Whether `FlammableBlockRegistry.getDefaultInstance()` may run as the real impl: an exact
     /// launch whose selected `fabric-content-registries-v0` is [`MODULE_VERSION`].
     pub(crate) fn fabric_flammable_exact(&self) -> bool {
@@ -148,19 +155,23 @@ impl crate::runtime::StdHost {
     }
 
     /// The engine's count of the entries fire spread will not read: [`NOT_APPLIED`] once for
-    /// each entry held now, and, from now on, once for each write the host answers
-    /// ([`Self::fabric_flammable_write`]). The in-game start calls this once, after the
+    /// each entry held now that no declaration delivers (`fire_twins.rs`), and, from now on, once
+    /// for each write the host answers ([`Self::fabric_flammable_write`]). The in-game start calls this once, after the
     /// entrypoints (`engine_hotspot::withhold`); the session's listener windows come after it.
     ///
     /// The count of the entries already held is P2's own, unchanged (it was a loop in
     /// `withhold`): the mod's write was answered exactly, but the game diverges later. On real
     /// Fabric, `FireBlockMixin` makes every `FireBlock` consult this registry
     /// (`FireBlockHooks.fabric_getVanillaEntry` and the impl's `get`) each time fire ticks and
-    /// spreads or burns a block, for the whole game. Sunrise runs fire without that hook, so
-    /// every held entry is a world behaviour real Fabric has and this game does not. A write
-    /// after the seal is the same divergence, which `withhold` could not see.
+    /// spreads or burns a block, for the whole game. Sunrise runs fire without that hook, so an
+    /// entry its declaration does not deliver is a world behaviour real Fabric has and this game
+    /// does not. A write after the seal is the same divergence, which `withhold` could not see.
+    /// A second seal counts nothing: the writes since the first are counted already.
     pub fn seal_fabric_flammable(&mut self) {
-        for _ in 0..self.fabric_flammable.entries.len() {
+        if self.fabric_flammable.sealed {
+            return;
+        }
+        for _ in 0..self.undelivered_fire_odds() {
             self.note_unknown_game_hook(NOT_APPLIED);
         }
         self.fabric_flammable.sealed = true;

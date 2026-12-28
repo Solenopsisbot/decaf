@@ -69,6 +69,9 @@ pub mod block_gameplay;
 mod block_item_id;
 mod block_item_links;
 pub mod block_map_color;
+mod block_names;
+mod block_tags;
+mod built_ids;
 mod block_use;
 pub use block_use::{
     BlockHitData, BlockUseContext, BlockUseOutcome, BlockUsePlayerData, BlockUseSide,
@@ -166,6 +169,7 @@ mod field_get_set;
 mod file_attributes;
 mod files_copy;
 mod files_move;
+mod fire_twins;
 mod frame_bound;
 mod game_block_classes;
 mod game_codec_fields;
@@ -497,6 +501,7 @@ use weaver::{
 };
 
 use array_data::ArrayData;
+pub use block_tags::ModBlockTags;
 pub use boxed::Boxed;
 pub use class_precedence::RunLoader;
 pub use declarations_content::{ATTACHMENT_REGISTRY, ContentBuilderEvent, ContentBuilderKind};
@@ -5542,6 +5547,8 @@ pub struct StdHost {
     fabric_block_api: fabric_block_api::State,
     /// `Blocks.FIRE`'s Fabric flammable-block entries (`fabric_flammable.rs`).
     fabric_flammable: fabric_flammable::State,
+    /// The blocks the launch's mods list in the tags the engine asks no tag for (`block_tags.rs`).
+    mod_block_tags: ModBlockTags,
     /// Fabric resource condition types and their registry (`fabric_resource_conditions.rs`).
     fabric_resource_conditions: fabric_resource_conditions::State,
     creative_tab: host_creative_tab::State,
@@ -5950,6 +5957,7 @@ impl StdHost {
             tool_material: tool_material::State::default(),
             fabric_block_api: fabric_block_api::State::default(),
             fabric_flammable: fabric_flammable::State::default(),
+            mod_block_tags: ModBlockTags::default(),
             fabric_resource_conditions: fabric_resource_conditions::State::default(),
             creative_tab: host_creative_tab::State::default(),
             fabric_biome_modifications: fabric_biome_modifications::State::default(),
@@ -9861,6 +9869,24 @@ impl StdHost {
             if let Some(omission) = self.declared_kind_omission(value) {
                 self.count_declaration_omission(omission);
             }
+            if let Some(row) = expect_ref(value)
+                .and_then(|marker| self.block_property_builders.get(marker))
+                .cloned()
+            {
+                if !holder_blocks::plain_behaviour(&row) {
+                    self.count_declaration_omission(holder_blocks::BEHAVIOUR);
+                }
+                for omission in self.named_kind_omissions(id, value, &row) {
+                    self.count_declaration_omission(omission);
+                }
+            }
+        }
+        if matches!(
+            declaration,
+            Some(RegistryDeclaration::Item { .. } | RegistryDeclaration::Block { .. })
+        ) && let Some(omission) = self.built_under_another_id(registry, id, value)
+        {
+            self.count_declaration_omission(omission);
         }
         declaration
     }
@@ -9937,7 +9963,6 @@ impl StdHost {
                     }
                     tool_inputs::declare(builder, &mut properties);
                     self.declare_item_durability(value, builder, &mut properties);
-                    // The registration counts the component either way.
                     self.declare_item_fuel(value, &mut properties);
                     self.declare_item_description(value, &mut properties);
                     self.declare_item_resistance(value, &mut properties);
@@ -9952,7 +9977,8 @@ impl StdHost {
             "minecraft:block" => {
                 self.block_property_builders.get(marker).map(|builder| {
                     let mut properties = block_declaration_properties(builder);
-                    self.declare_door_defaults(marker, builder, &mut properties);
+                    hotspot_api::blocks::doors::declare_builder_defaults(builder, &mut properties);
+                    hotspot_api::blocks::exact_kinds::declare_gate_sounds(builder, &mut properties);
                     self.declare_block_settings(value, builder, &mut properties);
                     // An intercepted write has already counted. Keep the verified
                     // domains, but never publish any() as an unknown default.
@@ -15531,6 +15557,9 @@ impl Host for StdHost {
                             (None, None) => {
                                 row.mark_unknown(copied);
                                 row.gameplay = block_gameplay::Recorded::UNKNOWN;
+                                // The other settings the factory reads from the source: each may
+                                // be one the source was given.
+                                row.mark_uncarried(uncarried::copied(&r.name));
                             }
                         }
                         row.mark_uncarried(omissions);
@@ -22089,11 +22118,9 @@ fn block_declaration_properties(builder: &BuilderSettings) -> BTreeMap<String, S
     if let Some(resistance) = builder.get("explosionResistance") {
         properties.insert("explosion_resistance".to_owned(), resistance.clone());
     }
-    // A zero friction is ice, so the template's friction is left alone; a
-    // fractional friction now arrives exactly (`friction(0.6F)` records `0.6`)
-    // and is kept.
+    // The engine takes any finite number; another keeps the template's, and is counted.
     if let Some(friction) = builder.get("friction")
-        && friction.parse::<f64>().is_ok_and(|friction| friction > 0.0)
+        && friction.parse::<f32>().is_ok_and(f32::is_finite)
     {
         properties.insert("friction".to_owned(), friction.clone());
     }
@@ -73644,15 +73671,17 @@ mandatory = true
                 ("requiresCorrectToolForDrops", "", vec![]),
             ],
         );
-        // `noCollision` wrote `hasCollision` and `canOcclude`; `speedFactor` and `randomTicks`
-        // (copied, not written) are read by nothing the declaration carries. The template lends
+        // `noCollision` wrote `hasCollision` and `canOcclude`: the template collides, and the
+        // copied `speedFactor` and `randomTicks` are not known, one count for all of them. Each
+        // other setting the copy read is one. The template lends
         // its own color, sounds, push reaction, light, instrument, lava and replaceable flags to
         // a copy that knows none of its source's, so each is a count (`block_gameplay.rs`).
         assert_eq!(host.block_has_collision_by_marker(&legacy), Some(false));
         assert!(r17_declaration(&host, "minecraft:block", "legacy").is_some());
+        let copied = 9 + uncarried::copied("ofLegacyCopy").count_ones() as usize;
         assert_eq!(
             host.unknown_host_call_count(),
-            8,
+            copied,
             "{:?}",
             host.unknown_host_calls()
         );
@@ -73671,7 +73700,7 @@ mandatory = true
         assert_eq!(r17_declaration(&host, "minecraft:block", "mystery"), None);
         assert_eq!(
             host.unknown_host_call_count(),
-            9,
+            copied + 1,
             "{:?}",
             host.unknown_host_calls()
         );
@@ -73697,7 +73726,7 @@ mandatory = true
         );
         // The declaration carries resistance. The sound is a text the host never made, so it
         // proves no `SoundType` and stays a count beside the copy's.
-        assert_eq!(host.unknown_host_call_count(), 10);
+        assert_eq!(host.unknown_host_call_count(), copied + 2);
         let omitted = "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested sounds";
         assert!(host.unknown_host_calls().contains(&(omitted.to_owned(), 2)));
     }
@@ -73714,9 +73743,11 @@ mandatory = true
         ] {
             let door = crate::runtime::game_object::server_value(format!("game/block/minecraft:{id}"));
             let mut host = StdHost::new();
-            r17_block(&mut host, 1, id, ("ofFullCopy", Some(&door)), &[]);
+            // Not `_door`: this is a plain block, and the engine goes by the id.
+            let copy = id.replace("_door", "_copy");
+            r17_block(&mut host, 1, &copy, ("ofFullCopy", Some(&door)), &[]);
             let Some(RegistryDeclaration::Block { properties, .. }) =
-                r17_declaration(&host, "minecraft:block", id)
+                r17_declaration(&host, "minecraft:block", &copy)
             else {
                 panic!("{id}: no declaration")
             };
@@ -73734,7 +73765,7 @@ mandatory = true
             ] {
                 assert_eq!(properties[property], value, "{id} {property}");
             }
-            assert!(!properties.contains_key("requires_tool"), "{id}");
+            assert_eq!(properties["requires_tool"], "false", "{id}");
             // Every setting the builder copies is stated but the sounds: no class file of the
             // block was read, so it may answer its own.
             assert!(!properties.contains_key("sounds"), "{id}");

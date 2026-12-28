@@ -35,11 +35,13 @@ pub(crate) use hook_memo::HookMemo;
 pub use hooks::{BlockHooks, block_state_answer};
 
 /// Note `setting` of a template no declaration takes back: counted whether or not `row`'s builder
-/// set the same. One it did set is what the block has. `calculateSolid` reads `forceSolidOn` first
-/// (0..26), so that flag set on both sides makes each state of both solid.
+/// set the same. One it is known to have set is what the block has. `calculateSolid` reads
+/// `forceSolidOn` first (0..26), so that flag set on both sides makes each state of both solid.
+/// The builder's own record says so ([`crate::runtime::block_gameplay::Recorded::forced_solid`]): the bit
+/// alone may have come with a copy of a block that was only lent the flag.
 fn lend(row: &mut crate::runtime::builder_settings::BuilderSettings, setting: &str) {
     let bit = uncarried::block_setting(setting);
-    if setting == "forceSolidOn" && row.uncarried() & bit != 0 {
+    if setting == "forceSolidOn" && row.gameplay.forced_solid {
         row.clear_uncarried(bit);
     } else {
         row.mark_uncarried(bit);
@@ -757,6 +759,8 @@ impl StdHost {
     pub(crate) fn template_block_built(&self, owner: &str, marker: &str) -> bool {
         let settings = |row: &BuilderSettings| {
             row.get("__template")
+                // Mobs open every declared door as a wooden one (`block_names.rs`).
+                .filter(|id| *id != doors::SHUT)
                 .is_some_and(|id| exact_kinds::template_class(id) == Some(owner))
                 && crate::runtime::holder_blocks::plain_behaviour(row)
         };

@@ -3870,6 +3870,8 @@ mod tests {
             "next_random_source",
             // Counts of entrypoint declarations the runner reached (`lib.rs`).
             "entrypoint_declarations_run",
+            // The tag lists of the launch jars: ids and tag names (`block_tags.rs`).
+            "mod_block_tags",
             // The optional registry trace retains only names, counts and statuses, no Java handles.
             "registry_attempts",
             // A Rust login token with no Java references (`game_object.rs`).
@@ -4475,7 +4477,11 @@ mod tests {
             );
             let copy = host.invoke(&method, &[text("demo/Block#0")]).unwrap();
             let row = &host.block_property_builders[crate::expect_ref(&copy).unwrap()];
-            assert_eq!(row.uncarried(), uncarried::OPAQUE_SOUND_TYPE);
+            // A text is no block the host reads: what the copy took of it is not known.
+            assert_eq!(
+                row.uncarried(),
+                uncarried::OPAQUE_SOUND_TYPE | uncarried::copied(name)
+            );
             assert!(row.block_factory.unwrap().get() > 3);
         }
         assert_eq!(host.unknown_host_call_count(), 0);

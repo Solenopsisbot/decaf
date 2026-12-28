@@ -1062,6 +1062,7 @@ class HorizonTargetTests(unittest.TestCase):
             "ignited_by_lava": True,
             "replaceable": True,
             "push_reaction": "destroy",
+            "spawn_rule": "default",
             "sounds": "minecraft:copper_block",
         }
         blocks = [
@@ -1084,6 +1085,30 @@ class HorizonTargetTests(unittest.TestCase):
             kept = json.loads(archive.read("data/ruby_mod/horizon/block/kept.json"))
             self.assertEqual(kept["properties"], {"sounds": "minecraft:stone"})
         self.assertNotIn("data/ruby_mod/horizon/block/bogus.json", self.names())
+
+    def test_a_block_the_runtime_made_burn_is_written_as_stone(self):
+        # `fire_twins.rs`: the runtime's template has the fire odds; the bake checked only stone.
+        # The same template without the settings it must restate is a jar's own, left out whole.
+        settings = {
+            "hardness": 2.0, "explosion_resistance": 3.0, "friction": 0.6,
+            "requires_tool": False, "occludes": True,
+        }
+        planks = "minecraft:oak_planks"
+        self.declare(blocks=[
+            {"id": "ruby_mod:burns",
+             "file": block(template=planks, item=False, properties=settings)},
+            {"id": "ruby_mod:native", "file": block(template=planks, item=False)},
+        ])
+        make_jar(self.mods / "ruby_mod.jar", ruby_jar())
+        report = self.bake()
+        counts = {entry["reason"]: entry["count"] for entry in report["jars"][0]["skipped"]}
+        self.assertEqual(counts[BAKE_MODULE.HORIZON_FIRE_REASON], 1)
+        self.assertIn("data/ruby_mod/horizon/block/burns.json", self.names())
+        self.assertNotIn("data/ruby_mod/horizon/block/native.json", self.names())
+        with zipfile.ZipFile(self.game / "horizon-mods" / "ruby_mod.hmod") as archive:
+            written = json.loads(archive.read("data/ruby_mod/horizon/block/burns.json"))
+        self.assertEqual(written["template"], "minecraft:stone")
+        self.assertEqual(written["properties"], settings)
 
     def test_every_block_the_official_game_refuses_or_stops_on_is_left_out(self):
         enum = {"type": "enum", "values": ["x", "y"]}

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 
 use crate::block_gameplay::Gameplay;
+use crate::hotspot_api::blocks::{doors::SPAWN_RULE, exact_kinds::GATE_SOUNDS};
 use crate::{RegistryDeclaration, RegistryEntry, block_item_links::BLOCK_PROPERTY};
 
 /// `content::Rarity`, by its file spelling.
@@ -67,6 +68,11 @@ pub struct Block {
     pub occludes: Option<bool>,
     /// Its map color, sounds and the other settings the game asks a state for.
     pub gameplay: Gameplay,
+    /// Whether mobs spawn on it by `BlockBehaviour$Properties`' own rule: a sturdy top and a
+    /// light below 14. Otherwise by the template's.
+    pub default_spawn_rule: bool,
+    /// A fence gate's sounds of opening and closing (`WoodType`), of a gate template alone.
+    pub gate_sounds: Option<[String; 2]>,
     /// Block-local outline shape table (`sunrise-mod-package` `BlockShapes`), resolved by running
     /// the block's own `getShape` across every state.
     pub shapes: Option<BlockShapes>,
@@ -238,6 +244,10 @@ impl ContentDeclaration {
                     properties.insert("occludes".into(), json!(value));
                 }
                 block.gameplay.write_json(&mut properties);
+                if block.default_spawn_rule {
+                    let (key, rule) = SPAWN_RULE;
+                    properties.insert(key.into(), json!(rule));
+                }
                 let state_properties = block
                     .state_properties
                     .iter()
@@ -263,6 +273,11 @@ impl ContentDeclaration {
                 });
                 if let Some(item) = &block.block_item {
                     file["block_item"] = json!(item);
+                }
+                if let Some(sounds) = &block.gate_sounds {
+                    for (key, sound) in GATE_SOUNDS.into_iter().zip(sounds) {
+                        file[key] = json!(sound);
+                    }
                 }
                 if let Some(shapes) = &block.shapes {
                     file["shapes"] = shapes.to_json();
@@ -358,6 +373,14 @@ fn typed_registrations(entries: &[RegistryEntry]) -> Vec<ContentDeclaration> {
                     .get("occludes")
                     .and_then(|value| value.parse().ok()),
                 gameplay: Gameplay::from_properties(properties),
+                default_spawn_rule: properties
+                    .get(SPAWN_RULE.0)
+                    .is_some_and(|rule| rule == SPAWN_RULE.1),
+                gate_sounds: GATE_SOUNDS
+                    .iter()
+                    .map(|key| properties.get(*key).cloned())
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(|sounds| sounds.try_into().ok()),
                 shapes: properties
                     .get("shapes")
                     .and_then(|value| serde_json::from_str::<Value>(value).ok())

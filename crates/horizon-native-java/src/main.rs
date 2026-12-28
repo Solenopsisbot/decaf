@@ -1,7 +1,6 @@
 use horizon_native_java::{
     ClassFile, Entrypoint, MethodRef, MixinInjectionPlan, NativeJar, StdHost,
-    content::declarations, mixin_plans_in_weave_order, weave_class_with_extras,
-    weave_classes_with_extras,
+    mixin_plans_in_weave_order, weave_class_with_extras, weave_classes_with_extras,
 };
 use std::{
     collections::BTreeMap,
@@ -781,7 +780,7 @@ fn execution_json(
 ) -> serde_json::Value {
     // The typed blocks and items as the fork's content declarations, for the offline bake
     // (`tools/bake.py`): the file value plus the id the package's path comes from.
-    let typed = declarations(host.registrations());
+    let typed = host.content_declarations();
     let content = |block: bool| -> Vec<serde_json::Value> {
         typed
             .iter()
@@ -1124,6 +1123,8 @@ fn main() -> ExitCode {
         jar.link_block_items(&mut host);
         // The items' default components of the jar's own types, once those are registered.
         jar.declare_jar_component_defaults(&mut host);
+        // What fire does to a mod's block: counted where the declaration cannot carry it.
+        host.seal_fabric_flammable();
         checkpoint("content_defaults", &host, &failures);
     }
     if parity_facts {

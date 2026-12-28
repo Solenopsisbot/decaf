@@ -204,6 +204,8 @@ pub(crate) struct Recorded {
     pub(crate) instrument: Option<&'static str>,
     pub(crate) ignited_by_lava: Option<bool>,
     pub(crate) replaceable: Option<bool>,
+    /// Whether `forceSolidOn()` is known to have been called on it, or on a block it copies.
+    pub(crate) forced_solid: bool,
 }
 
 impl Default for Recorded {
@@ -225,6 +227,7 @@ impl Recorded {
         instrument: Some("HARP"),
         ignited_by_lava: Some(false),
         replaceable: Some(false),
+        forced_solid: false,
     };
 
     pub(crate) const UNKNOWN: Self = Self {
@@ -235,6 +238,7 @@ impl Recorded {
         instrument: None,
         ignited_by_lava: None,
         replaceable: None,
+        forced_solid: false,
     };
 
     /// The value of `setting` as a declaration's property.
@@ -320,6 +324,17 @@ impl StdHost {
     /// no value: a block class may answer each of them there (`IBlockExtension`).
     pub(crate) fn note_block_setting(&mut self, marker: &str, setter: &MethodRef, args: &[Value]) {
         if setter.owner != BLOCK_PROPERTIES_CLASS {
+            return;
+        }
+        if setter.name == "forceSolidOn" && args.is_empty() {
+            if self
+                .block_property_builders
+                .get(marker)
+                .is_some_and(|row| !row.gameplay.forced_solid)
+                && let Some(row) = builder_row_mut(&mut self.block_property_builders, marker)
+            {
+                row.gameplay.forced_solid = true;
+            }
             return;
         }
         let Some((setting, mut value)) = written(setter, args) else {
@@ -690,7 +705,8 @@ impl Gameplay {
     }
 }
 
-/// A declaration's properties: `rows`, and the value `of()` gives each [`Setting`] not among them.
+/// A declaration's properties: `rows`, and the value `of()` gives each [`Setting`], the occlusion
+/// and the spawn rule not among them.
 #[cfg(test)]
 pub(crate) fn beside_defaults<'a>(
     rows: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -702,6 +718,9 @@ pub(crate) fn beside_defaults<'a>(
             (setting.property().to_owned(), value)
         })
         .collect();
+    let (rule, default) = crate::runtime::hotspot_api::blocks::doors::SPAWN_RULE;
+    properties.insert(rule.to_owned(), default.to_owned());
+    properties.insert("occludes".to_owned(), "true".to_owned());
     properties.extend(
         rows.into_iter()
             .map(|(name, value)| (name.to_owned(), value.to_owned())),
@@ -1047,6 +1066,8 @@ mod tests {
             .into_iter()
             .filter(|setting| *setting != Setting::IgnitedByLava)
             .map(|setting| key(setting).to_owned())
+            // The template collides; this block does not.
+            .chain([crate::runtime::holder_blocks::BEHAVIOUR.to_owned()])
             .collect();
         expected.sort();
         assert_eq!(counted, expected);
@@ -1158,11 +1179,16 @@ mod tests {
                 let (stated, counted) = stated(&host);
                 match expected {
                     Some(expected) => {
-                        assert_eq!((stated, counted), (values(expected), vec![]), "{source}");
+                        // The template collides; this block does not.
+                        let behaviour = crate::runtime::holder_blocks::BEHAVIOUR.to_owned();
+                        let all = (values(expected), vec![behaviour]);
+                        assert_eq!((stated, counted), all, "{source}");
                     }
                     None => {
                         assert!(stated.is_empty(), "{source}: {stated:?}");
-                        assert_eq!(counted.len(), Setting::ALL.len(), "{source}");
+                        // Beside those and the collision, each other setting the copy reads.
+                        let copied = uncarried::copied(factory).count_ones() as usize;
+                        assert_eq!(counted.len(), Setting::ALL.len() + 1 + copied, "{source}");
                     }
                 }
             }

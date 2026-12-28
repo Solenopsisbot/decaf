@@ -266,7 +266,10 @@ mod tests {
         )
         .unwrap();
         let mut row = BuilderSettings::default();
-        row.set_id(Some(Value::Ref(Some("demo:post".into()))));
+        row.set_id(Some(crate::runtime::host_ids::resource_key_named(
+            "minecraft:block",
+            "demo:post",
+        )));
         // `strength(2.5F)`.
         for setting in ["destroyTime", "explosionResistance"] {
             assert!(row.insert(setting.into(), "2.5".to_owned()));

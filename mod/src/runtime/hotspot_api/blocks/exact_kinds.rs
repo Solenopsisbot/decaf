@@ -12,7 +12,14 @@
 //!
 //! Only an object of exactly the class takes the template. A subclass brings its own methods.
 //!
-//! **Solidity.** `oak_fence` is built with `forceSolidOn`, and no declaration can take that back.
+//! **What the template lends.** Sunrise copies more than the block's settings from it: the fire odds
+//! of `FireBlock.bootStrap`'s table, which holds `oak_fence` and every overworld gate at (5, 20). A
+//! mod's fence of any wood is in no such table, so it never burns unless the mod registers it
+//! (`fire_twins.rs`). `crimson_fence` and `crimson_fence_gate` are the same classes with the same
+//! shapes and no odds. A gate's two sounds are its wood's, and are declared where the template's
+//! differ.
+//!
+//! **Solidity.** `crimson_fence` is built with `forceSolidOn`, and no declaration can take that back.
 //! It changes nothing: `calculateSolid` answers true anyway for a collision shape at least one
 //! block high (126..144), and every state of a fence has its post, which is one and a half
 //! (`FenceBlock.<init>` 9). An open gate has no collision shape at all, so there the template's
@@ -26,6 +33,10 @@ use super::*;
 use crate::runtime::holder_blocks::plain_behaviour;
 
 const TEMPLATE: &str = "__template";
+pub(crate) const FENCE_CLASS: &str = FENCE;
+pub(crate) const BARS_CLASS: &str = BARS;
+pub(crate) const PANE_CLASS: &str = PANE;
+pub(crate) const GATE_CLASS: &str = GATE;
 const CARPET: &str = bases::CARPET;
 const BARS: &str = bases::IRON_BARS;
 const PANE: &str = bases::STAINED_PANE;
@@ -79,32 +90,46 @@ const DYES: [&str; 16] = [
     "BLACK",
 ];
 
-const BURNING_GATE: &[&str] = &["mapColor", "forceSolidOn", "instrument", "ignitedByLava"];
-/// Each `WoodType` constant, its gate and what the gate's builder has beyond `of()` and the
-/// settings every declaration writes out (`Blocks.<clinit>`). The gate's sound is the type's.
-const GATES: [(&str, &str, &[&str]); 13] = [
-    ("OAK", "minecraft:oak_fence_gate", BURNING_GATE),
-    ("SPRUCE", "minecraft:spruce_fence_gate", BURNING_GATE),
-    ("BIRCH", "minecraft:birch_fence_gate", BURNING_GATE),
-    ("JUNGLE", "minecraft:jungle_fence_gate", BURNING_GATE),
-    ("ACACIA", "minecraft:acacia_fence_gate", BURNING_GATE),
-    ("CHERRY", "minecraft:cherry_fence_gate", BURNING_GATE),
-    ("DARK_OAK", "minecraft:dark_oak_fence_gate", BURNING_GATE),
-    ("PALE_OAK", "minecraft:pale_oak_fence_gate", BURNING_GATE),
-    ("MANGROVE", "minecraft:mangrove_fence_gate", BURNING_GATE),
-    ("POPLAR", "minecraft:poplar_fence_gate", BURNING_GATE),
-    ("BAMBOO", "minecraft:bamboo_fence_gate", BURNING_GATE),
-    (
-        "CRIMSON",
-        "minecraft:crimson_fence_gate",
-        &["mapColor", "forceSolidOn", "instrument"],
-    ),
-    (
-        "WARPED",
-        "minecraft:warped_fence_gate",
-        &["mapColor", "forceSolidOn", "instrument"],
-    ),
+/// What the builder of either gate template has beyond `of()` and the settings every declaration
+/// writes out (`Blocks.<clinit>`). The gate's sound is the type's.
+const GATE_LENDS: &[&str] = &["mapColor", "forceSolidOn", "instrument"];
+/// `WoodType.<clinit>`'s two sounds: opening, closing.
+const WOODEN: [&str; 2] = [
+    "minecraft:block.fence_gate.open",
+    "minecraft:block.fence_gate.close",
 ];
+const CHERRY: [&str; 2] = [
+    "minecraft:block.cherry_wood_fence_gate.open",
+    "minecraft:block.cherry_wood_fence_gate.close",
+];
+const BAMBOO: [&str; 2] = [
+    "minecraft:block.bamboo_wood_fence_gate.open",
+    "minecraft:block.bamboo_wood_fence_gate.close",
+];
+const NETHER: [&str; 2] = [
+    "minecraft:block.nether_wood_fence_gate.open",
+    "minecraft:block.nether_wood_fence_gate.close",
+];
+const CRIMSON_GATE: &str = "minecraft:crimson_fence_gate";
+/// Each `WoodType` constant, the vanilla gate that has its `soundType`, and its sounds of opening
+/// and closing.
+const GATES: [(&str, &str, [&str; 2]); 13] = [
+    ("OAK", "minecraft:oak_fence_gate", WOODEN),
+    ("SPRUCE", "minecraft:spruce_fence_gate", WOODEN),
+    ("BIRCH", "minecraft:birch_fence_gate", WOODEN),
+    ("JUNGLE", "minecraft:jungle_fence_gate", WOODEN),
+    ("ACACIA", "minecraft:acacia_fence_gate", WOODEN),
+    ("CHERRY", "minecraft:cherry_fence_gate", CHERRY),
+    ("DARK_OAK", "minecraft:dark_oak_fence_gate", WOODEN),
+    ("PALE_OAK", "minecraft:pale_oak_fence_gate", WOODEN),
+    ("MANGROVE", "minecraft:mangrove_fence_gate", WOODEN),
+    ("POPLAR", "minecraft:poplar_fence_gate", WOODEN),
+    ("BAMBOO", "minecraft:bamboo_fence_gate", BAMBOO),
+    ("CRIMSON", CRIMSON_GATE, NETHER),
+    ("WARPED", "minecraft:warped_fence_gate", NETHER),
+];
+/// On the block's own record: the `WoodType` constant a gate was built with.
+const WOOD: &str = "__wood";
 
 /// The block was kept, and its states or default were changed since.
 pub(crate) const UNPROVEN: &str = "net/minecraft/core/Registry#register minecraft:block: the states of the vanilla carpet, fence, gate or pane are not known to be the template's";
@@ -173,12 +198,12 @@ fn template(class: &str, constant: Option<&str>) -> Option<(String, &'static [&'
             )
         }
         FENCE => (
-            "minecraft:oak_fence".to_owned(),
-            &["mapColor", "instrument", "sound", "ignitedByLava"],
+            "minecraft:crimson_fence".to_owned(),
+            &["mapColor", "instrument", "sound"],
         ),
         GATE => {
-            let &(_, id, lends) = GATES.iter().find(|(name, ..)| Some(*name) == constant)?;
-            (id.to_owned(), lends)
+            GATES.iter().find(|(name, ..)| Some(*name) == constant)?;
+            (CRIMSON_GATE.to_owned(), GATE_LENDS)
         }
         _ => return None,
     })
@@ -293,6 +318,27 @@ impl StdHost {
         (!kept).then_some(CONNECTIONS)
     }
 }
+
+/// The sounds of opening and closing a gate [`HostContext::retain_exact_kind`] kept, where they
+/// are not the template's: its wood's (`FenceGateBlock.type`).
+pub(crate) fn declare_gate_sounds(
+    builder: &BuilderSettings,
+    properties: &mut BTreeMap<String, String>,
+) {
+    let wood = builder.get(WOOD);
+    if let Some((_, _, sounds)) = GATES
+        .iter()
+        .find(|(name, ..)| wood.is_some_and(|wood| wood == name))
+        && *sounds != NETHER
+    {
+        for (key, sound) in GATE_SOUNDS.into_iter().zip(sounds) {
+            properties.insert(key.to_owned(), (*sound).to_owned());
+        }
+    }
+}
+
+/// The declaration's keys for [`declare_gate_sounds`], as a content file spells them.
+pub(crate) const GATE_SOUNDS: [&str; 2] = ["open_sound", "close_sound"];
 
 impl HostContext<'_, '_> {
     /// Whether `mixin` on `target` is one of [`READ`] or [`doors::CULLING`], by content.
@@ -435,7 +481,10 @@ impl HostContext<'_, '_> {
             return false;
         }
         let row = std::sync::Arc::make_mut(&mut settings);
-        if !row.insert(TEMPLATE.into(), id) {
+        if !row.insert(TEMPLATE.into(), id)
+            || class == GATE
+                && constant.is_none_or(|wood| !row.insert(WOOD.into(), wood.to_owned()))
+        {
             return false;
         }
         if class == FENCE {
@@ -527,11 +576,11 @@ mod tests {
             "minecraft:light_blue_stained_glass_pane",
             JOINS,
         ),
-        (FENCE, None, "minecraft:oak_fence", JOINS),
+        (FENCE, None, "minecraft:crimson_fence", JOINS),
         (
             GATE,
             Some("CHERRY"),
-            "minecraft:cherry_fence_gate",
+            "minecraft:crimson_fence_gate",
             &["open", "powered", "in_wall"],
         ),
     ];
@@ -673,6 +722,16 @@ mod tests {
         keys.iter().map(|key| ((*key).to_owned(), 1)).collect()
     }
 
+    /// What the registration counts of any block of `class`: the engine goes by its id
+    /// (`block_names.rs`). A gate listed in the tag has none.
+    fn by_name(class: &str) -> &'static [&'static str] {
+        match class {
+            FENCE => &[crate::runtime::block_names::FENCE],
+            BARS | PANE => &[crate::runtime::block_names::PANE],
+            _ => &[],
+        }
+    }
+
     /// Whether the constructor of `class` is among `counts`, under whichever text the host gives.
     fn constructor_counted(counts: &BTreeMap<String, usize>, class: &str) -> bool {
         counts
@@ -696,7 +755,7 @@ mod tests {
             assert_eq!(template_class(&id), Some(PANE), "{dye}");
         }
         for (wood, id, _) in GATES {
-            assert_eq!(template(GATE, Some(wood)).unwrap().0, id);
+            assert_eq!(template(GATE, Some(wood)).unwrap().0, CRIMSON_GATE);
             assert_eq!(template_class(id), Some(GATE), "{wood}");
         }
         for unknown in [None, Some("MAPLE"), Some("light_blue")] {
@@ -712,6 +771,7 @@ mod tests {
                 let mut session = session(StdHost::new());
                 let mut ctx = session.enter();
                 let builder = builder(ctx.runtime.host, &[]);
+                ctx.runtime.host.list_in_tags("demo:kind");
                 let hooks = BlockHooks::default();
                 assert!(
                     construct(&mut ctx, hooks, (class, constant), &builder),
@@ -738,7 +798,12 @@ mod tests {
                     ("requires_tool", "true"),
                 ];
                 // A gate has its wood's sound, whatever the builder said.
-                rows.push(("sounds", if class == GATE { id } else { "minecraft:stone" }));
+                if class == GATE {
+                    rows.push(("sounds", "minecraft:cherry_fence_gate"));
+                    rows.extend(GATE_SOUNDS.into_iter().zip(CHERRY));
+                } else {
+                    rows.push(("sounds", "minecraft:stone"));
+                }
                 let defaults: Vec<_> = defaults
                     .iter()
                     .map(|name| format!("default_state:{name}"))
@@ -753,7 +818,7 @@ mod tests {
                 let left_out: &[&str] = if class == GATE {
                     &[omitted("forceSolidOn")]
                 } else {
-                    &[]
+                    by_name(class)
                 };
                 assert_eq!(counts(host), once(left_out), "{class} {road}");
             }
@@ -772,6 +837,7 @@ mod tests {
             let mut session = session(StdHost::new());
             let mut ctx = session.enter();
             let builder = builder(ctx.runtime.host, SOLID);
+            ctx.runtime.host.list_in_tags("demo:kind");
             assert!(construct(
                 &mut ctx,
                 BlockHooks::default(),
@@ -783,7 +849,7 @@ mod tests {
                 register(host, "register", &marker(class)),
                 Some(RegistryDeclaration::Block { template, .. }) if template == id
             ));
-            assert_eq!(counts(host), BTreeMap::new(), "{class}");
+            assert_eq!(counts(host), once(by_name(class)), "{class}");
             let copy = host
                 .invoke(
                     &member(

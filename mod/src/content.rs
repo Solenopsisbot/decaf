@@ -728,7 +728,7 @@ pub(crate) fn declare_blocks(
     let mut declared = BTreeSet::new();
     let mut count = 0;
     for jar in &mut state.jars {
-        for declaration in runtime::content::declarations(jar.host.registrations()) {
+        for declaration in jar.host.content_declarations() {
             let runtime::content::ContentDeclaration::Block(mut declaration) = declaration else {
                 continue;
             };
@@ -1119,6 +1119,13 @@ fn block_entry(declaration: &runtime::content::Block, id: &str) -> mod_api::Bloc
     block.properties.requires_tool = declaration.requires_tool;
     block.properties.occludes = declaration.occludes;
     gameplay_entry(&declaration.gameplay, &mut block.properties);
+    if declaration.default_spawn_rule {
+        block.properties.spawn_rule = Some(mod_api::SpawnRule::Default);
+    }
+    if let Some([open, close]) = &declaration.gate_sounds {
+        block.open_sound = Some(mod_api::GateSound::All(open.clone()));
+        block.close_sound = Some(mod_api::GateSound::All(close.clone()));
+    }
     if let Some(shapes) = &declaration.shapes {
         block.shapes = Some(mod_api::BlockShapes {
             properties: shapes.properties.clone(),
@@ -2005,6 +2012,8 @@ public final class Main {
                 ignited_by_lava: Some(true),
                 replaceable: Some(false),
             },
+            default_spawn_rule: true,
+            gate_sounds: Some(["demo:open".into(), "demo:close".into()]),
             shapes: None,
             collision_shapes: None,
         };
@@ -2025,6 +2034,17 @@ public final class Main {
         );
         assert_eq!(block.properties.ignited_by_lava, Some(true));
         assert_eq!(block.properties.replaceable, Some(false));
+        assert_eq!(
+            block.properties.spawn_rule,
+            Some(mod_api::SpawnRule::Default)
+        );
+        assert_eq!(
+            [&block.open_sound, &block.close_sound],
+            [
+                &Some(mod_api::GateSound::All("demo:open".into())),
+                &Some(mod_api::GateSound::All("demo:close".into())),
+            ]
+        );
         assert!(!block.item);
         assert!(
             block.components.is_empty(),
@@ -2059,6 +2079,8 @@ public final class Main {
             default_state: BTreeMap::from([("facing".to_owned(), "north".to_owned())]),
             occludes: None,
             gameplay: Default::default(),
+            default_spawn_rule: false,
+            gate_sounds: None,
             shapes: Some(runtime::content::BlockShapes {
                 properties: vec!["facing".to_owned()],
                 values: BTreeMap::from([

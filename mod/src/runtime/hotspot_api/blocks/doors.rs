@@ -23,6 +23,12 @@ pub(crate) const CTOR: &str = bases::DOOR_CTOR;
 const SET_TYPE: &str = "net/minecraft/world/level/block/state/properties/BlockSetType";
 const TEMPLATE: &str = "__template";
 
+/// The door of `BlockSetType.IRON`, the one set type here no hand opens. `DoorBlock.isWoodenDoor`
+/// asks the set type's `canOpenByHand`. The engine answers it for every id that ends in `_door`
+/// but `minecraft:iron_door`: villagers and zombies open a mod's iron door. Its constructor stays
+/// counted.
+pub(super) const SHUT: &str = "minecraft:iron_door";
+
 const BURNS: &[&str] = &["instrument", "ignitedByLava"];
 /// Each `BlockSetType` constant a vanilla `DoorBlock` of 26.3 is built with, that door, and what
 /// its builder has beyond every door's map color and `PushReaction.POPPED` (`Blocks.<clinit>`).
@@ -40,7 +46,7 @@ const TEMPLATES: [(&str, &str, &[&str]); 14] = [
     ("BAMBOO", "minecraft:bamboo_door", BURNS),
     ("CRIMSON", "minecraft:crimson_door", &["instrument"]),
     ("WARPED", "minecraft:warped_door", &["instrument"]),
-    ("IRON", "minecraft:iron_door", &[]),
+    ("IRON", SHUT, &[]),
 ];
 
 /// The properties every door template has: name, `BlockStateProperties` field, values.
@@ -66,6 +72,10 @@ const DEFAULTS: [(&str, &str, &str); 5] = [
     ("noOcclusion", "occludes", "true"),
 ];
 
+/// `isValidSpawn` as `new BlockBehaviour$Properties()` has it: a sturdy top and a light below 14.
+/// The engine keeps the template's answer, taken at the template's light, unless told.
+pub(crate) const SPAWN_RULE: (&str, &str) = ("spawn_rule", "default");
+
 /// Whether `property` is already on the template `builder`'s block was given.
 pub(crate) fn on_template(builder: &BuilderSettings, property: &str) -> bool {
     builder
@@ -77,9 +87,10 @@ pub(crate) fn on_template(builder: &BuilderSettings, property: &str) -> bool {
 /// Whether a door of the builder `row` has the methods of a vanilla one. `unmixed`: no Mixin is on
 /// the class. `read`: none but [`CULLING`].
 ///
-/// That Mixin has one method of its own interface, which answers that no face may be left out
-/// because it touches a door. A face against a block that does not occlude is never left out
-/// anyway, so it says nothing new of a `noOcclusion` door. Any other door would hide a face.
+/// That Mixin has one method of its own interface, which answers "draw it". More Culling asks it
+/// of the block a face touches, before it asks whether that block occludes: the face of a
+/// neighbour that touches a door is drawn. The face against a `noOcclusion` door is drawn without
+/// it too, as such a block hides none. Any other door's would be hidden.
 fn methods_kept(unmixed: bool, read: bool, row: &BuilderSettings) -> bool {
     unmixed || read && row.contains_key("noOcclusion") && !row.unknown(facet::OCCLUSION)
 }
@@ -105,29 +116,22 @@ impl StdHost {
                 ),
             })
     }
+}
 
-    /// Spell out, on the declaration of a door, slab, stair, wall, pillar, one of
-    /// `exact_kinds.rs`'s or a block with a block entity (`entity_blocks.rs`), each setting its builder never wrote: a template lends its own
-    /// for one left out.
-    pub(crate) fn declare_door_defaults(
-        &self,
-        marker: &str,
-        builder: &BuilderSettings,
-        properties: &mut BTreeMap<String, String>,
-    ) {
-        if self.jvm_block_owners.get(marker).is_none_or(|owner| {
-            !matches!(
-                owner.vanilla_base.as_str(),
-                CLASS | pillars::CLASS | slabs::CLASS | stairs::CLASS | walls::CLASS | ENTITY_BASE
-            ) && !exact_kinds::handles(&owner.vanilla_base)
-        }) {
-            return;
+/// Spell out, on the declaration of any block, each setting its builder never wrote: a template
+/// lends its own for one left out. `minecraft:stone` is harder than `of()`, needs a pickaxe, and
+/// mobs spawn on it at any light a declaration gives the block.
+pub(crate) fn declare_builder_defaults(
+    builder: &BuilderSettings,
+    properties: &mut BTreeMap<String, String>,
+) {
+    for (setting, property, value) in DEFAULTS {
+        if !builder.contains_key(setting) {
+            properties.insert(property.to_owned(), value.to_owned());
         }
-        for (setting, property, value) in DEFAULTS {
-            if !builder.contains_key(setting) {
-                properties.insert(property.to_owned(), value.to_owned());
-            }
-        }
+    }
+    if builder.uncarried() & uncarried::block_setting("isValidSpawn") == 0 {
+        properties.insert(SPAWN_RULE.0.to_owned(), SPAWN_RULE.1.to_owned());
     }
 }
 
@@ -309,7 +313,10 @@ mod tests {
         };
         assert!(plan.finish(host, &values));
         let mut row = BuilderSettings::default();
-        row.set_id(Some(Value::Ref(Some("demo:door".into()))));
+        row.set_id(Some(crate::runtime::host_ids::resource_key_named(
+            "minecraft:block",
+            "demo:plain_door",
+        )));
         for (setting, text) in settings {
             assert!(row.insert((*setting).into(), (*text).to_owned()));
         }
@@ -348,7 +355,7 @@ mod tests {
                 "register",
                 "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
             ),
-            &[registry, identifier_value("demo", "door"), object(marker)],
+            &[registry, identifier_value("demo", "plain_door"), object(marker)],
         )
         .unwrap();
         assert!(host.registrations()[0].declaration.is_some());
@@ -380,7 +387,10 @@ mod tests {
         let mut session = session(StdHost::new());
         let mut ctx = session.enter();
         let mut row = BuilderSettings::default();
-        row.set_id(Some(Value::Ref(Some("demo:door".into()))));
+        row.set_id(Some(crate::runtime::host_ids::resource_key_named(
+            "minecraft:block",
+            "demo:plain_door",
+        )));
         ctx.runtime
             .host
             .block_property_builders
@@ -436,6 +446,7 @@ mod tests {
                 ("noOcclusion", "true"),
             ];
             prepare(ctx.runtime.host, PLAIN, &[], &settings);
+            ctx.runtime.host.list_in_tags("demo:plain_door");
             assert!(retain(&mut ctx, PLAIN, set_type));
             // Once only, and nothing of it is counted before the registration.
             assert!(!retain(&mut ctx, PLAIN, set_type));

@@ -417,6 +417,7 @@ impl CopySource {
         row.gameplay = self.gameplay;
         for setting in self.given {
             row.mark_uncarried(uncarried::block_setting(setting));
+            row.gameplay.forced_solid |= *setting == "forceSolidOn";
         }
         row.copied_from = Some(self.copied_from());
     }

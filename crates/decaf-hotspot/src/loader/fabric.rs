@@ -3,7 +3,7 @@
 use horizon_native_java::{
     BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactJar, FabricExactMod, FabricExactOrigin,
     FabricJarKind, Host, LinkedClassTable, MethodRef, MixinInjectionPlan, MixinSide,
-    MixinSkipReason, NativeJar, StdHost, dependencies, is_platform_class,
+    MixinSkipReason, ModBlockTags, NativeJar, StdHost, dependencies, is_platform_class,
     run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
@@ -1835,6 +1835,8 @@ fn resolve(
     let unknown = presented_unknown_paths(&launched);
     host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
     config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
+    // The game's mobs know a mod's door and gate by a tag; the real ones by the block's class.
+    host.set_mod_block_tags(ModBlockTags::of(&providers));
     // The default language of the same game, unless a mod's jar may change what it was read from.
     if client_game_names && let Some(input) = &config.client_version {
         match input.language().beside(&providers) {

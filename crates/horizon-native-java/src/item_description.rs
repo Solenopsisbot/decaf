@@ -8,13 +8,15 @@
 //! `finalizeInitializer`, which sets `ITEM_NAME` after every component the builder set. So the
 //! description id decides the component whatever `component(ITEM_NAME, ..)` was given, and the
 //! component is all of the description id: `Item.getName(ItemStack)` reads it from the stack, and
-//! only the classes of [`READS_ITS_ID`] read the item's own string again.
+//! of vanilla's only the classes of [`READS_ITS_ID`] do otherwise. A mod's class may declare its
+//! own `getName`: such an item's name is not known.
 //!
 //! A new item's own `item.<namespace>.<path>` is the declaration's default and is not stated.
 //!
 //! Counted as before: a text the host does not hold as a string (or `null`), an item whose key is
-//! not known, an item of one of those classes, a NeoForge surface, and an item whose name the launch's Mixins may change on its way
-//! ([`StdHost::item_component_kept`]).
+//! not known, an item of one of those classes, one whose own classes declare `getName` or have a
+//! Mixin, a NeoForge surface, and an item whose name the launch's Mixins may change on its way
+//! ([`StdHost::item_component_kept`]) or where a stack is asked for it.
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::builder_settings::uncarried;
@@ -30,6 +32,7 @@ pub const COMPONENT: &str = "minecraft:item_name";
 /// The [`RegistryDeclaration::Item`] property holding the component's JSON.
 pub(crate) const PROPERTY: &str = "component:minecraft:item_name";
 
+const ITEM_STACK: &str = "net/minecraft/world/item/ItemStack";
 const DEPENDANT: &str = "net/minecraft/resources/DependantName";
 const DEPENDANT_DESC: &str = "Lnet/minecraft/resources/DependantName;";
 const TEXT: &str = "net/minecraft/network/chat/Component";
@@ -37,9 +40,13 @@ const RESOURCE_KEY: &str = "net/minecraft/resources/ResourceKey";
 const RETURNS_SELF: &str = "()Lnet/minecraft/world/item/Item$Properties;";
 const OVERRIDE: &str = "(Ljava/lang/String;)Lnet/minecraft/world/item/Item$Properties;";
 
-/// The vanilla items that read `Item.descriptionId` after the constructor, each to make another
-/// name from it, and the vanilla classes that extend them (26.3, every `getfield` of it).
-const READS_ITS_ID: [&str; 9] = [
+/// The vanilla items whose name is not, or not only, the component: each class of 26.3 that
+/// declares `getName(ItemStack)` or reads `Item.descriptionId` after the constructor, and the
+/// vanilla classes that extend one (every item class of the game jar was read for both).
+/// `Item.getDescriptionId` is final.
+const READS_ITS_ID: [&str; 11] = [
+    "net/minecraft/world/item/AirItem",
+    "net/minecraft/world/item/CompassItem",
     "net/minecraft/world/item/DebugStickItem",
     "net/minecraft/world/item/DiscFragmentItem",
     "net/minecraft/world/item/LingeringPotionItem",
@@ -64,8 +71,26 @@ pub(crate) enum Description {
     Fixed(Box<str>),
 }
 
-/// Every method between the setter and the name, beside those that take the components on.
+/// The method of `Item` a stack's name comes from.
+const GET_NAME: (&str, &str) = (
+    "getName",
+    "(Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/network/chat/Component;",
+);
+
+/// Every method between the setter and the name a stack shows, beside those that take the
+/// components on.
 const METHODS: &[(&str, &str, &str)] = &[
+    (ITEM_CLASS, GET_NAME.0, GET_NAME.1),
+    (
+        ITEM_STACK,
+        "getItemName",
+        "()Lnet/minecraft/network/chat/Component;",
+    ),
+    (
+        ITEM_STACK,
+        "getHoverName",
+        "()Lnet/minecraft/network/chat/Component;",
+    ),
     (
         ITEM_PROPERTIES_CLASS,
         "useBlockDescriptionPrefix",
@@ -203,8 +228,9 @@ impl StdHost {
         }
     }
 
-    /// Whether the name component is all that `item`'s class makes of its description id: its first
-    /// vanilla class is none of [`READS_ITS_ID`]. `false` for a class that was not read.
+    /// Whether the name component is all that `item`'s class makes of its description id: no
+    /// class of the mods declares `getName(ItemStack)` or has a Mixin, and the first vanilla
+    /// class is none of [`READS_ITS_ID`]. `false` for a class that was not read.
     fn only_names_itself(&self, item: &Value) -> bool {
         let Some(mut class) = jar_object::value_marker_class(item) else {
             return false;
@@ -213,9 +239,15 @@ impl StdHost {
             if class.starts_with("net/minecraft/") {
                 return !READS_ITS_ID.contains(&class);
             }
+            if !self.mod_class_unmixed(class) {
+                return false;
+            }
             let Some(file) = self.linked_classes.get(class) else {
                 return false;
             };
+            if file.method(GET_NAME.0, GET_NAME.1).is_some() {
+                return false;
+            }
             class = &file.super_name;
         }
         false
@@ -347,11 +379,15 @@ mod tests {
         let shared = builder(&mut host, "deep/lamp", 1);
         block_prefix(&mut host, &shared);
         let block = item(&mut host, &shared, BLOCK_ITEM, 1);
+        let key = |id: &str| host_ids::resource_key_named("minecraft:item", &format!("demo:{id}"));
+        let key_type = "Lnet/minecraft/resources/ResourceKey;";
         // The constructor read the builder: a later setter is another item's.
         fixed(&mut host, &shared, "text.demo.lamp");
+        set(&mut host, &shared, "setId", key_type, &[key("other")]);
         let other = item(&mut host, &shared, ITEM_CLASS, 2);
         // The last setter decides, and the item prefix is what a declaration has by itself.
         set(&mut host, &shared, "useItemDescriptionPrefix", "", &[]);
+        set(&mut host, &shared, "setId", key_type, &[key("own")]);
         let own = item(&mut host, &shared, ITEM_CLASS, 3);
         for (id, item, name) in [
             ("deep/lamp", &block, Some("block.demo.deep.lamp")),
@@ -432,6 +468,108 @@ mod tests {
             assert_eq!(stated(&host), (None, 1), "{class}");
             assert!(host.declared_item_names().is_empty());
             assert_eq!(host.stated_item_names(), 0);
+        }
+    }
+
+    /// The two forms of a mod's own `getName`: one that takes a stack replaces the component,
+    /// for the class and those that extend it. Any other is not the game's method.
+    #[test]
+    fn a_mods_own_get_name_is_not_the_component() {
+        let Some(classes) = javac(
+            "item-own-name",
+            &[
+                (
+                    "net/minecraft/network/chat/Component.java",
+                    "package net.minecraft.network.chat; public interface Component {}",
+                ),
+                (
+                    "net/minecraft/world/item/ItemStack.java",
+                    "package net.minecraft.world.item; public class ItemStack {}",
+                ),
+                (
+                    "net/minecraft/world/item/BlockItem.java",
+                    "package net.minecraft.world.item; import net.minecraft.network.chat.Component; \
+                     public class BlockItem { \
+                     public Component getName(ItemStack stack) { return null; } }",
+                ),
+                (
+                    "demo/Painted.java",
+                    "package demo; import net.minecraft.network.chat.Component; \
+                     public class Painted extends net.minecraft.world.item.BlockItem { \
+                     public Component getName(net.minecraft.world.item.ItemStack stack) { \
+                     return null; } }",
+                ),
+                (
+                    "demo/Painted2.java",
+                    "package demo; public class Painted2 extends Painted {}",
+                ),
+                (
+                    "demo/Labelled.java",
+                    "package demo; public class Labelled extends net.minecraft.world.item.BlockItem \
+                     { public String getName(String text) { return text; } }",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        for (class, kept) in [
+            ("demo/Painted", false),
+            ("demo/Painted2", false),
+            ("demo/Labelled", true),
+        ] {
+            let mut host = StdHost::new();
+            let own = classes
+                .iter()
+                .filter(|(name, _)| name.starts_with("demo/"))
+                .map(|(_, bytes)| ClassFile::parse(bytes).unwrap());
+            host.link_classes("fixture", own).unwrap();
+            let builder = builder(&mut host, "own", 1);
+            block_prefix(&mut host, &builder);
+            let item = item(&mut host, &builder, class, 1);
+            register(&mut host, "own", &item);
+            let name = kept.then(|| "block.demo.own".to_owned());
+            assert_eq!(stated(&host), (name, usize::from(!kept)), "{class}");
+        }
+    }
+
+    /// A Mixin of the pack on the mod's class may give it a `getName` its file does not show.
+    #[test]
+    fn a_mixin_on_the_mods_class_withholds_the_name() {
+        let Some(classes) = javac(
+            "item-mixed-class",
+            &[
+                (
+                    "net/minecraft/world/item/BlockItem.java",
+                    "package net.minecraft.world.item; public class BlockItem {}",
+                ),
+                (
+                    "demo/Lamp.java",
+                    "package demo; public class Lamp extends net.minecraft.world.item.BlockItem {}",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        for (target, kept) in [("demo/Lamp", false), ("demo/Shade", true)] {
+            let edit = ("other/LampMixin", target);
+            let mut host = StdHost::new();
+            host.set_launch_mixin_decisions(
+                LaunchMixinDecisions::parse(&[row("early", edit)]).unwrap(),
+            );
+            let own = classes
+                .iter()
+                .filter(|(name, _)| name.starts_with("demo/"))
+                .map(|(_, bytes)| ClassFile::parse(bytes).unwrap());
+            host.link_classes("fixture", own).unwrap();
+            let builder = builder(&mut host, "own", 1);
+            block_prefix(&mut host, &builder);
+            let item = item(&mut host, &builder, "demo/Lamp", 1);
+            host.install_game_mixins(GameMixins::Selected(
+                selection(&BTreeMap::new(), &[edit]).into(),
+            ));
+            register(&mut host, "own", &item);
+            let name = kept.then(|| "block.demo.own".to_owned());
+            assert_eq!(stated(&host), (name, usize::from(!kept)), "{target}");
         }
     }
 
@@ -591,6 +729,10 @@ mod tests {
             (TEXT, inject("translatable"), false),
             (ITEM_CLASS, inject("<init>"), false),
             (ITEM_CLASS, inject("getUseDuration"), true),
+            (ITEM_CLASS, inject("getName"), false),
+            (ITEM_STACK, inject("getItemName"), false),
+            (ITEM_STACK, inject("getHoverName"), false),
+            (ITEM_STACK, inject("getMaxStackSize"), true),
         ];
         for (target, body, kept) in cases {
             let Some(mixins) = one_mixin("demo/Guard", target, &body, None) else {

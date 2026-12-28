@@ -859,6 +859,8 @@ pub(crate) fn run<'vm>(
         // the items' classes: a jar that changed on disk refuses the report (`State::read_jar`).
         bridge::try_with(|s| {
             let _ = s.read_jar(|s| jar.link_block_items(s.backend.host()));
+            // What fire does to a mod's block: counted where the declaration cannot carry it.
+            s.backend.host().seal_fabric_flammable();
         })
         .map_err(|fail| format!("report session: {fail:?}"))?;
         if args.facts_json {
