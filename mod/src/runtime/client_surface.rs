@@ -144,6 +144,25 @@ pub(crate) const NULL_AT_ENTRYPOINTS: &[(&str, &str)] = &[
     ("hitResult", "Lnet/minecraft/world/phys/HitResult;"),
     ("crosshairPickEntity", "Lnet/minecraft/world/entity/Entity;"),
 ];
+/// 26.3 methods that are `aload_0; getfield; areturn` of a field the constructor stores before
+/// bci 555, with an object this host does not have. In an entrypoint the call is counted and its
+/// unknown value handed over: it runs no code but the read, so nothing is dropped by going on.
+pub(crate) const SET_GETTERS: &[(&str, &str)] = &[
+    (
+        "getResourcePackRepository",
+        "()Lnet/minecraft/server/packs/repository/PackRepository;",
+    ),
+    (
+        "getVanillaPackResources",
+        "()Lnet/minecraft/server/packs/VanillaPackResources;",
+    ),
+    (
+        "getDownloadedPackSource",
+        "()Lnet/minecraft/client/resources/server/DownloadedPackSource;",
+    ),
+    ("getUser", "()Lnet/minecraft/client/User;"),
+    ("getFixerUpper", "()Lcom/mojang/datafixers/DataFixer;"),
+];
 /// 26.3 methods that are `aload_0; getfield; areturn` of a field the constructor stores after
 /// bci 555: the method, its return, the field and its descriptor. Each answers `null` in an
 /// entrypoint. The getters of earlier fields (`getUser`, `getDeltaTracker`...) are not here.
@@ -3161,6 +3180,16 @@ impl StdHost {
                 {
                     return Some(Ok(Value::Ref(None)));
                 }
+                // The read has no effect to drop, and the field is set, so only its value is unknown.
+                // Without a marker for that value, `null` would stand for it.
+                if self.client.phase == ClientPhase::Entrypoints
+                    && self.emit_unknown_value_markers
+                    && args.is_empty()
+                    && SET_GETTERS.contains(&(r.name.as_str(), r.descriptor.as_str()))
+                    && self.client_method_kept(&r.name)
+                {
+                    return Some(self.unknown_host_call(r));
+                }
                 if let Some(future) = self.submit_client_task(r, args) {
                     return Some(Ok(future));
                 }
@@ -5508,6 +5537,54 @@ mod tests {
         assert!(!server.client_instance_exact());
         assert!(server.client_static(&player).is_none());
         assert!(server.client_static(&directory).is_none());
+    }
+
+    /// A getter of a field stored before the entrypoints is counted and hands its unknown value
+    /// over. No other call does, and neither does a host with no marker for such a value.
+    #[test]
+    fn a_getter_of_a_stored_client_field_counts_its_unknown_value() {
+        let receiver = marker(MINECRAFT);
+        let mut host = StdHost::new();
+        host.emit_unknown_value_markers = true;
+        for (name, descriptor) in SET_GETTERS {
+            let r = method(MINECRAFT_CLASS, name, descriptor);
+            // Before a launch states its phase, the call falls through as it did.
+            assert!(host.client_call(&r, &receiver, &[]).is_none(), "{name}");
+        }
+        host.begin_client_entrypoints();
+        for (name, descriptor) in SET_GETTERS {
+            let r = method(MINECRAFT_CLASS, name, descriptor);
+            let before = host.unknown_host_call_count();
+            let answer = host.client_call(&r, &receiver, &[]).unwrap().unwrap();
+            assert_eq!(answer, crate::runtime::unknown_value(&r), "{name}");
+            assert_eq!(host.unknown_host_call_count(), before + 1, "{name}");
+            host.emit_unknown_value_markers = false;
+            assert!(matches!(
+                host.client_call(&r, &receiver, &[]),
+                Some(Err(NativeError::UnknownHostCall(_)))
+            ));
+            host.emit_unknown_value_markers = true;
+        }
+        let execute = method(MINECRAFT_CLASS, "execute", "(Ljava/lang/Runnable;)V");
+        let paused = method(MINECRAFT_CLASS, "isPaused", "()Z");
+        // Another return type is another method.
+        let renamed = method(MINECRAFT_CLASS, "getUser", "()Ljava/lang/Object;");
+        for (r, args) in [
+            (&execute, &[Value::Ref(None)][..]),
+            (&paused, &[]),
+            (&renamed, &[]),
+        ] {
+            assert!(matches!(
+                host.client_call(r, &receiver, args),
+                Some(Err(NativeError::UnknownHostCall(_)))
+            ));
+        }
+        host.finish_client_entrypoints();
+        let (name, descriptor) = SET_GETTERS[0];
+        assert!(matches!(
+            host.client_call(&method(MINECRAFT_CLASS, name, descriptor), &receiver, &[]),
+            Some(Err(NativeError::UnknownHostCall(_)))
+        ));
     }
 
     /// `submit` in an entrypoint queues, and the queue drains in order with what its own tasks
