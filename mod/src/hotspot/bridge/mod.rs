@@ -43,6 +43,7 @@ mod handles;
 mod holder_references;
 mod item_values;
 mod lanes;
+pub mod launch_notes;
 pub(crate) mod mining_speed;
 mod mob_categories;
 mod own_tag_ints;
@@ -308,6 +309,8 @@ pub struct State {
     /// read this, so a stage guard sees a refusal the mod caught, while the verdict counts
     /// it once (`refusals` or the host's count). H2 (docs/hotspot/bridge.md, "Placeholders").
     pub raised: Vec<String>,
+    /// How many of [`Self::raised`] a mod thread raised, and the last of them.
+    thread_raised: (usize, String),
     /// The mod command whose source is live now (`command_source.rs`).
     command: Option<command_source::Open>,
     constructor_counts: BTreeMap<String, usize>,
@@ -424,6 +427,8 @@ pub struct SessionLedger {
     pub outside_context_refusals: usize,
     /// Reentrant bridge refusals (`Fail::Reentrant`) for this session.
     pub reentrant_refusals: usize,
+    /// What the report says beside the counts (`launch_notes.rs`).
+    notes: launch_notes::Notes,
 }
 
 impl SessionLedger {
@@ -474,6 +479,7 @@ impl SessionLedger {
             teardown_diagnostics: Vec::new(),
             outside_context_refusals: 0,
             reentrant_refusals: 0,
+            notes: Default::default(),
         }
     }
 }
@@ -1917,6 +1923,10 @@ impl Refusal {
         {
             session.host_mut().note_unwoven_interface(&self.text);
         }
+        if let Some(thread) = launch_notes::mod_thread() {
+            state.thread_raised.0 += 1;
+            state.thread_raised.1 = format!("{thread}: {}", self.text);
+        }
         state.raised.push(self.text.clone());
         if !self.counted {
             state.refusals.push(self.text);
@@ -2210,6 +2220,8 @@ fn borrow_active_state<const CHARGE: bool, R>(
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let b = state.unknown_count();
                     before = Some(b);
+                    let thread = WORKER_BINDING.with(|slot| slot.borrow().is_some());
+                    state.backend.host().count_for_mod_thread(thread);
                     let rows = state.backend.host().registrations().len();
                     let answer = f(&mut *state);
                     if state.backend.session.is_some() {
@@ -2627,6 +2639,7 @@ impl State {
             upcalls: Vec::new(),
             refusals: Vec::new(),
             raised: Vec::new(),
+            thread_raised: Default::default(),
             command: None,
             constructor_counts: BTreeMap::new(),
             constructor_counts_total: 0,
@@ -2783,6 +2796,23 @@ impl State {
         self.backend.host().unknown_host_call_count()
             + self.constructor_counts_total
             + self.poison_counts_total
+    }
+
+    /// The counted calls and raised refusals of mod threads.
+    pub(crate) fn thread_skips(&mut self) -> usize {
+        self.backend.host().thread_counts() + self.thread_raised.0
+    }
+
+    /// The last of [`Self::thread_skips`] in words, a refusal first.
+    pub(crate) fn thread_event(&mut self) -> String {
+        if self.thread_raised.1.is_empty() {
+            format!(
+                "a mod thread's counted {}",
+                self.backend.host().last_thread_count()
+            )
+        } else {
+            self.thread_raised.1.clone()
+        }
     }
 
     /// Non-panicking [`Self::unknown_count`], returning `None` if the model session (or its

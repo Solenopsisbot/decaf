@@ -93,12 +93,65 @@ impl StdHost {
     /// does, and is part of none.
     pub fn note_compared_number(&mut self) {
         self.unknown_host_calls.compared += 1;
+        if self.unknown_host_calls.on_thread {
+            self.unknown_host_calls.thread.compared += 1;
+        }
     }
 
     /// How many calls [`Self::note_compared_number`] announced. Such a call has no operand, so it
     /// cannot write an object of the mod's either.
     pub fn compared_numbers(&self) -> usize {
         self.unknown_host_calls.compared
+    }
+
+    /// Whether the calls counted from now on are a mod thread's. The embedder says it each time a
+    /// thread takes the session.
+    pub fn count_for_mod_thread(&mut self, thread: bool) {
+        self.unknown_host_calls.on_thread = thread;
+    }
+
+    /// How many calls mod threads counted.
+    pub fn thread_total(&self) -> usize {
+        self.unknown_host_calls.thread.total
+    }
+
+    /// [`Self::compared_numbers`] without those of mod threads.
+    pub fn compared_on_dispatch(&self) -> usize {
+        self.unknown_host_calls.compared - self.unknown_host_calls.thread.compared
+    }
+
+    /// How many calls mod threads counted, those of [`Self::note_compared_number`] left out.
+    pub fn thread_counts(&self) -> usize {
+        self.unknown_host_calls.thread.total - self.unknown_host_calls.thread.compared
+    }
+
+    /// [`Self::thread_counts`] without the calls that could not write an object of a mod's.
+    pub fn thread_writers(&self) -> usize {
+        self.thread_counts() - self.unknown_host_calls.thread.inert
+    }
+
+    /// The last `calls` counts had only text, numbers and the JDK's own plain data as operands.
+    /// Nothing is noted unless a mod thread made them.
+    pub fn note_thread_inert(&mut self, calls: usize) {
+        if self.unknown_host_calls.on_thread {
+            self.unknown_host_calls.thread.inert += calls;
+        }
+    }
+
+    /// The call a mod thread counted last.
+    pub fn last_thread_count(&self) -> &str {
+        &self.unknown_host_calls.thread.last
+    }
+
+    /// [`Self::counted_call_gave_a_number`] for the calls of the dispatch thread alone.
+    pub fn dispatch_call_gave_a_number(&self) -> bool {
+        let counts = &self.unknown_host_calls;
+        counts.iter().any(|(key, count)| {
+            let count = count - counts.thread.calls.get(key).copied().unwrap_or(0);
+            count > 0
+                && gave_a_number(key)
+                && !(key == RANDOM && count <= self.compared_on_dispatch())
+        })
     }
 }
 
@@ -195,5 +248,35 @@ mod tests {
             hex,
             "ca9533dc260b7ca54fc1043cabb7acfb59f3d8e1414916306c17e84b8e7effb5"
         );
+    }
+
+    #[test]
+    fn what_a_mod_thread_counts_is_told_apart() {
+        let mut host = StdHost::default();
+        let random = crate::MethodRef {
+            owner: "java/lang/Math".into(),
+            name: "random".into(),
+            descriptor: "()D".into(),
+        };
+        host.count_for_mod_thread(true);
+        host.note_compared_number();
+        let _ = host.unknown_operand_call(&random);
+        assert_eq!((host.thread_counts(), host.thread_writers()), (0, 0));
+        assert!(!host.counted_call_gave_a_number());
+        let _ = host.unknown_operand_call(&random);
+        assert_eq!((host.thread_counts(), host.thread_writers()), (1, 1));
+        host.note_thread_inert(1);
+        assert_eq!((host.thread_counts(), host.thread_writers()), (1, 0));
+        assert_eq!(host.last_thread_count(), RANDOM);
+        // The number closes the known values, and only the thread is to blame.
+        assert!(host.counted_call_gave_a_number() && !host.dispatch_call_gave_a_number());
+        host.count_for_mod_thread(false);
+        host.note_thread_inert(1);
+        host.note_compared_number();
+        let _ = host.unknown_operand_call(&random);
+        assert!(!host.dispatch_call_gave_a_number());
+        let _ = host.unknown_operand_call(&random);
+        assert!(host.dispatch_call_gave_a_number());
+        assert_eq!((host.thread_counts(), host.thread_writers()), (1, 0));
     }
 }

@@ -729,16 +729,22 @@ final class Models {
         };
     }
 
-    private static final class ResourceUrl extends URLStreamHandler {
+    private static final class ResourceUrl extends Offline.Handler {
         private final String marker;
 
         ResourceUrl(String marker) { this.marker = marker; }
 
-        @Override protected URLConnection openConnection(URL url) {
-            throw Bridge.refuse("java/net/URL#openConnection()Ljava/net/URLConnection;");
-        }
         @Override protected String toExternalForm(URL url) { return marker; }
-        @Override protected synchronized java.net.InetAddress getHostAddress(URL url) { return null; }
+        // The JDK's own handlers' ports. A URL without one compares equal to a URL that spells it.
+        @Override protected int getDefaultPort() {
+            int end = marker.indexOf(':');
+            return switch (end < 0 ? "" : marker.substring(0, end).toLowerCase(java.util.Locale.ROOT)) {
+                case "http" -> 80;
+                case "https" -> 443;
+                case "ftp" -> 21;
+                default -> -1;
+            };
+        }
     }
 
     private static final class ResourceStream extends ByteArrayInputStream {

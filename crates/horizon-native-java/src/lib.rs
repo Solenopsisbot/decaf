@@ -4791,8 +4791,24 @@ pub struct CountedCalls {
     /// How many of these answered a number that the calling method only compared
     /// ([`StdHost::note_compared_number`]). It is here so that a rewind takes it back too.
     compared: usize,
+    /// Set while a mod thread is the one that counts ([`StdHost::count_for_mod_thread`]).
+    on_thread: bool,
+    /// What mod threads counted.
+    thread: ThreadCounts,
     /// Set only while an embedder asks for names ([`StdHost::start_counted_trace`]).
     trace: Option<CountedTrace>,
+}
+
+/// The part of [`CountedCalls`] that mod threads counted: when, against the dispatch thread, is
+/// chance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ThreadCounts {
+    calls: BTreeMap<String, usize>,
+    total: usize,
+    compared: usize,
+    /// How many took no operand that can reach an object of a mod ([`StdHost::note_thread_inert`]).
+    inert: usize,
+    last: String,
 }
 
 impl CountedCalls {
@@ -4801,6 +4817,11 @@ impl CountedCalls {
         let key: String = key.into();
         if let Some(trace) = &mut self.trace {
             trace.note(&key);
+        }
+        if self.on_thread {
+            *self.thread.calls.entry(key.clone()).or_default() += 1;
+            self.thread.total += 1;
+            self.thread.last.clone_from(&key);
         }
         *self.calls.entry(key).or_default() += 1;
         self.total += 1;
