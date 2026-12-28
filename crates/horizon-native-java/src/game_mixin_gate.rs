@@ -3271,6 +3271,7 @@ impl StdHost {
     pub fn game_ingredient_codec_kept(&self) -> bool {
         const CODEC: &str = "Lcom/mojang/serialization/Codec;";
         const HOLDER_SET_CODEC: &str = "net/minecraft/core/registries/codec/HolderSetCodec";
+        const REGISTRY: &str = "net/minecraft/core/Registry";
         let selection = match &*self.game_mixins {
             GameMixins::Absent => return true,
             GameMixins::Pending => return false,
@@ -3290,7 +3291,24 @@ impl StdHost {
             })
             && selection.complete(HOLDER_SET_CODEC)
             && selection.on(HOLDER_SET_CODEC).is_empty()
-            && self.game_static_exact(crate::ITEM_CLASS, "CODEC", CODEC)
+            // `Item.CODEC`, which `Item.<clinit>` stores once, and what it is made of: the item
+            // registry's `holderByNameCodec`, and the lambda that refuses air.
+            && self.game_static_final_kept(crate::ITEM_CLASS, "CODEC", CODEC)
+            && [
+                (
+                    crate::ITEM_CLASS,
+                    "lambda$static$0",
+                    "(Lnet/minecraft/core/Holder;)Lcom/mojang/serialization/DataResult;",
+                ),
+                (REGISTRY, "holderByNameCodec", "()Lcom/mojang/serialization/Codec;"),
+                (
+                    REGISTRY,
+                    "referenceHolderWithLifecycle",
+                    "()Lcom/mojang/serialization/Codec;",
+                ),
+            ]
+            .into_iter()
+            .all(|(owner, name, descriptor)| self.game_method_unselected(owner, name, descriptor))
             && self.game_method_exact(
                 "net/minecraft/util/ExtraCodecs",
                 "compactListCodec",
@@ -4261,6 +4279,106 @@ impl StdHost {
             eprintln!("decaf: game mixin gate: {key} counted under {why}");
         }
         false
+    }
+
+    /// Whether every selected Mixin leaves `Block.asItem()` of a vanilla block what 26.3 makes it
+    /// (javap): `Item.byBlock(this)`, a look-up in `Item.BY_BLOCK`, kept in the block's private
+    /// field `item`. The rows are the ones `Items.<clinit>` puts with `BlockItem.registerBlocks`.
+    /// So no Mixin may have code in one of these methods or in `Items`, store the field, or name
+    /// the map, and none may give a block class its own `asItem`. A handler that is given a
+    /// `ServerLevel` may name the map: no level exists before the last entrypoint has returned.
+    /// What a mod's own code puts in the map is not asked here (`vanilla_block_item.rs`).
+    /// `Absent`: true; `Pending`: false.
+    pub(crate) fn vanilla_block_items_kept(&self) -> bool {
+        const ITEM: &str = crate::ITEM_CLASS;
+        const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
+        const REGISTER: &str = "(Ljava/util/Map;Lnet/minecraft/world/item/Item;)V";
+        const AS_ITEM: &str = "()Lnet/minecraft/world/item/Item;";
+        const BLOCK_CLASSES: &str = "net/minecraft/world/level/block/";
+        let selection = match &*self.game_mixins {
+            GameMixins::Absent => return true,
+            GameMixins::Pending => return false,
+            GameMixins::Selected(selection) => selection,
+        };
+        let none = |_: &str| false;
+        let names_map = |m: &SelectedMixin| {
+            m.summary
+                .members
+                .iter()
+                .find(|member| {
+                    member.role == Role::Accessor
+                        && member.selectors.iter().any(|s| s.may_select("BY_BLOCK"))
+                        && m.summary.targets.iter().any(|target| target == ITEM)
+                        || (!matches!(member.role, Role::Injector(_))
+                            || !member
+                                .descriptor
+                                .contains("Lnet/minecraft/server/level/ServerLevel;"))
+                            && member.effects.reads.iter().any(|f| f.name == "BY_BLOCK")
+                })
+                .map(|member| format!("{} reads the map", member.name))
+        };
+        [
+            (
+                ITEM,
+                "byBlock",
+                "(Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/world/item/Item;",
+            ),
+            (BLOCK_ITEM, "registerBlocks", REGISTER),
+            (
+                BLOCK_ITEM,
+                "getBlock",
+                "()Lnet/minecraft/world/level/block/Block;",
+            ),
+            (
+                "net/minecraft/world/item/StandingAndWallBlockItem",
+                "registerBlocks",
+                REGISTER,
+            ),
+        ]
+        .into_iter()
+        .all(|(owner, name, descriptor)| {
+            self.game_method_untouched(owner, name, descriptor, &none)
+        }) && self.game_static_final_kept(ITEM, "BY_BLOCK", "Ljava/util/Map;")
+            && self.game_member_untouched("net/minecraft/world/item/Items", "<clinit>()V", &|_| {
+                Some("a Mixin on it".to_owned())
+            })
+            && self.game_member_untouched(crate::BLOCK_CLASS, "item", &|m| {
+                m.summary
+                    .members
+                    .iter()
+                    .find(|member| {
+                        member.effects.may_write("item", "Lnet/minecraft/world/item/Item;")
+                            || member.role == Role::Accessor
+                                && member.descriptor.ends_with(")V")
+                                && member.selectors.iter().any(|s| s.may_select("item"))
+                    })
+                    .map(|member| format!("{} may store it", member.name))
+            })
+            && selection
+                .by_target
+                .keys()
+                .filter(|target| target.starts_with(BLOCK_CLASSES))
+                .all(|target| self.game_method_untouched(target, "asItem", AS_ITEM, &none))
+            && selection
+                .by_target
+                .values()
+                .flatten()
+                .all(|m| match names_map(m) {
+                    Some(why) => {
+                        let mixin = &m.summary.mixin;
+                        let first = selection
+                            .refused
+                            .lock()
+                            .is_ok_and(|mut refused| refused.insert(format!("BY_BLOCK {mixin}")));
+                        if first {
+                            eprintln!(
+                                "decaf: game mixin gate: {ITEM}.BY_BLOCK counted under {mixin}: {why}"
+                            );
+                        }
+                        false
+                    }
+                    None => true,
+                })
     }
 
     /// Whether the launch gives real Mixin exactly the class file `digest` (SHA-256) for `mixin`.
@@ -7426,6 +7544,27 @@ mod tests {
                     on(HOLDER_SET_CODEC)
                 ),
             ),
+            (
+                "demo/ItemHover.java".into(),
+                format!(
+                    "package demo; {} ItemHover {{ @Inject(method = \"appendHoverText\", at = @At(\"HEAD\"), cancellable = true) private void hook(CallbackInfo ci) {{ ci.cancel(); }} }}",
+                    on(crate::ITEM_CLASS)
+                ),
+            ),
+            (
+                "demo/ItemStore.java".into(),
+                format!(
+                    "package demo; {} ItemStore {{ {store}",
+                    on(crate::ITEM_CLASS)
+                ),
+            ),
+            (
+                "demo/ItemAir.java".into(),
+                format!(
+                    "package demo; {} ItemAir {{ @Inject(method = \"lambda$static$0\", at = @At(\"HEAD\"), cancellable = true) private static void hook(CallbackInfo ci) {{ ci.cancel(); }} }}",
+                    on(crate::ITEM_CLASS)
+                ),
+            ),
         ]) else {
             return;
         };
@@ -7460,13 +7599,112 @@ mod tests {
         assert!(kept(&[("demo/IngredientRead", INGREDIENT_CLASS)], false));
         assert!(!kept(&alone, false));
         assert!(kept(&alone, true));
+        // `Item.CODEC` inside: a Mixin elsewhere on `Item` leaves it alone.
+        assert!(kept(&[("demo/ItemHover", crate::ITEM_CLASS)], false));
+        assert!(kept(
+            &[alone[0], ("demo/ItemHover", crate::ITEM_CLASS)],
+            true
+        ));
         for beside in [
             ("demo/IngredientStore", INGREDIENT_CLASS),
             ("demo/InsideStore", HOLDER_SET_CODEC),
+            ("demo/ItemStore", crate::ITEM_CLASS),
+            ("demo/ItemAir", crate::ITEM_CLASS),
         ] {
             assert!(!kept(&[beside], false), "{beside:?}");
             assert!(!kept(&[alone[0], beside], true), "{beside:?}");
         }
+    }
+
+    /// Which Mixins leave `Block.asItem()` of a vanilla block the row `Items.<clinit>` wrote.
+    #[test]
+    fn vanilla_block_items_survive_mixins_off_the_rows() {
+        const BLOCK_ITEM: &str = "net.minecraft.world.item.BlockItem";
+        const ITEM: &str = "net.minecraft.world.item.Item";
+        const BLOCK: &str = "net.minecraft.world.level.block.Block";
+        const LEVEL: &str = "net.minecraft.server.level.ServerLevel";
+        let map = "@Shadow @Final public static java.util.Map BY_BLOCK;";
+        let head = |method: &str| {
+            format!(
+                "public class NAME {{ @Inject(method = \"{method}\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {{}} }}"
+            )
+        };
+        let rows: Vec<(&str, &str, String, bool)> = vec![
+            ("RowsHover", ITEM, head("appendHoverText"), true),
+            ("RowsPlace", BLOCK_ITEM, head("place"), true),
+            ("RowsDrop", BLOCK, head("popResource"), true),
+            (
+                "RowsLevelRead",
+                ITEM,
+                format!(
+                    "public class NAME {{ {map} @Inject(method = \"use\", at = @At(\"HEAD\")) private void hook({LEVEL} level, CallbackInfo ci) {{ BY_BLOCK.clear(); }} }}"
+                ),
+                true,
+            ),
+            (
+                "RowsRead",
+                ITEM,
+                format!(
+                    "public class NAME {{ {map} @Inject(method = \"use\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {{ BY_BLOCK.clear(); }} }}"
+                ),
+                false,
+            ),
+            (
+                "RowsAccessor",
+                ITEM,
+                "public interface NAME { @Accessor(\"BY_BLOCK\") static java.util.Map demo$map() { throw new AssertionError(); } }".into(),
+                false,
+            ),
+            ("RowsByBlock", ITEM, head("byBlock").replace("private void", "private static void"), false),
+            ("RowsRegister", BLOCK_ITEM, head("registerBlocks"), false),
+            ("RowsAsItem", BLOCK, head("asItem"), false),
+            (
+                "RowsMelon",
+                "net.minecraft.world.level.block.MelonBlock",
+                format!("public class NAME {{ public {ITEM} asItem() {{ return null; }} }}"),
+                false,
+            ),
+            (
+                "RowsField",
+                BLOCK,
+                format!(
+                    "public class NAME {{ @Shadow private {ITEM} item; @Inject(method = \"popResource\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {{ item = null; }} }}"
+                ),
+                false,
+            ),
+            (
+                "RowsItems",
+                "net.minecraft.world.item.Items",
+                head("<clinit>").replace("private void", "private static void"),
+                false,
+            ),
+        ];
+        let mut sources = vec![(
+            "net/minecraft/server/level/ServerLevel.java".to_owned(),
+            "package net.minecraft.server.level; public class ServerLevel {}".to_owned(),
+        )];
+        sources.push((
+            "net/minecraft/world/item/Item.java".to_owned(),
+            "package net.minecraft.world.item; public class Item {}".to_owned(),
+        ));
+        sources.extend(
+            rows.iter()
+                .map(|(name, target, body, _)| mixin(name, target, &body.replace("NAME", name))),
+        );
+        let Some(classes) = classes(&sources) else {
+            return;
+        };
+        for (name, target, _, kept) in rows {
+            let selected = [(format!("demo/{name}"), [target.replace('.', "/")].into())].into();
+            let selection = Selection::build(&selected, Vec::new(), &|name| classes.get(name));
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            assert_eq!(host.vanilla_block_items_kept(), kept, "{name}");
+        }
+        let mut host = StdHost::new();
+        assert!(host.vanilla_block_items_kept());
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.vanilla_block_items_kept());
     }
 
     /// Without pinned bytes `StructurePoolElement.CODEC` gets the class-level rule alone.

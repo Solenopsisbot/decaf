@@ -9773,6 +9773,143 @@ public class Manipulators {{
     assert_eq!(hotspot_counts(&report), [(field, 1)], "{report}");
 }
 
+/// `Block.asItem()` of a vanilla block is the row vanilla gave it, until a mod may have written
+/// another: it built a `BlockItem` for the block, has the map, or registered an item whose class
+/// writes rows of its own.
+#[test]
+fn a_vanilla_block_answers_its_item_until_a_mod_may_have_replaced_it() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "vanilla-as-item";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let as_item = "net/minecraft/world/level/block/Block#asItem";
+    for (name, body, refused) in [
+        (
+            "as_item_rows",
+            r#"
+            same(Blocks.MELON.asItem(), Items.MELON);
+            same(Blocks.STONE.asItem(), Blocks.STONE.asItem());
+            // A wall block shares the item of the standing one, and a block with no row has air.
+            same(Blocks.WALL_TORCH.asItem(), Items.TORCH);
+            same(Blocks.WATER.asItem(), Items.AIR);
+            // An item for a block of the mod's own leaves vanilla's rows.
+            Block block = own();
+            Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath("probe", "own"), block);
+            register("own", new BlockItem(block, item("own")));
+            same(Blocks.MELON.asItem(), Items.MELON);
+            "#,
+            None,
+        ),
+        (
+            "as_item_replaced",
+            r#"
+            new BlockItem(Blocks.MELON, item("melon"));
+            same(Blocks.STONE.asItem(), Items.STONE);
+            saved = Blocks.MELON.asItem().getDescriptionId();
+            "#,
+            Some(as_item),
+        ),
+        (
+            "as_item_wall_replaced",
+            r#"
+            new StandingAndWallBlockItem(own(), Blocks.WALL_TORCH, Direction.DOWN, item("lamp"));
+            same(Blocks.TORCH.asItem(), Items.TORCH);
+            saved = Blocks.WALL_TORCH.asItem().getDescriptionId();
+            "#,
+            Some(as_item),
+        ),
+        (
+            "as_item_map_read",
+            r#"
+            saved = Item.BY_BLOCK;
+            saved = Blocks.MELON.asItem().getDescriptionId();
+            "#,
+            Some(as_item),
+        ),
+        (
+            "as_item_own_rows",
+            r#"
+            register("seeds", new BlockItem(own(), item("seeds")) {
+                @Override public void registerBlocks(java.util.Map<Block, Item> map, Item item) {
+                    map.put(Blocks.MELON, item);
+                }
+            });
+            saved = Blocks.MELON.asItem().getDescriptionId();
+            "#,
+            Some(as_item),
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/AsItem.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.core.Direction;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.*;
+import net.minecraft.resources.*;
+import net.minecraft.world.item.*;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+public class AsItem {{
+    static Object saved;
+    private static void same(Object got, Object want) {{
+        if (got != want) throw new AssertionError(got + " is not " + want);
+    }}
+    private static Block own() {{
+        var key = ResourceKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("probe", "own"));
+        return new Block(BlockBehaviour.Properties.of().setId(key));
+    }}
+    private static Item.Properties item(String name) {{
+        return new Item.Properties().setId(ResourceKey.create(Registries.ITEM,
+            Identifier.fromNamespaceAndPath("probe", name)));
+    }}
+    private static void register(String name, Item item) {{
+        Registry.register(BuiltInRegistries.ITEM, Identifier.fromNamespaceAndPath("probe", name), item);
+    }}
+    public void onInitialize() {{ {body} }}
+}}"#
+            ),
+        );
+        let report = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failures = report["failed"].as_array().unwrap();
+        let Some(call) = refused else {
+            assert!(failures.is_empty(), "{name}: {report}");
+            assert_eq!(hotspot_counts(&report), [], "{name}: {report}");
+            continue;
+        };
+        assert_eq!(failures.len(), 1, "{name}: {report}");
+        assert!(
+            failures[0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("unknown native host call {call}")),
+            "{name}: {report}"
+        );
+    }
+}
+
 /// Wover's marker blocks put their own item in `Item.BY_BLOCK`. The map is a counted read, and
 /// only a mod's own row can be written to it.
 #[test]

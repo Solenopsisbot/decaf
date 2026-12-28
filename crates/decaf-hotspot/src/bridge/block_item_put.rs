@@ -8,9 +8,17 @@
 //! override: the item's `getBlock`, which names the key, and what `HashMap.put` calls on the block.
 
 use super::*;
+use horizon_native_java::vanilla_block_item::is_vanilla_block_item_class;
 
 const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
 const GET_BLOCK: [(&str, &str); 1] = [("getBlock", "()Lnet/minecraft/world/level/block/Block;")];
+const ROW_METHODS: [(&str, &str); 2] = [
+    (
+        "registerBlocks",
+        "(Ljava/util/Map;Lnet/minecraft/world/item/Item;)V",
+    ),
+    GET_BLOCK[0],
+];
 const KEY_METHODS: [(&str, &str); 2] = [("hashCode", "()I"), ("equals", "(Ljava/lang/Object;)Z")];
 
 /// Whether `object`'s class has its own version of one of `base`'s `methods`. HotSpot gives an
@@ -49,7 +57,52 @@ fn class_chain(env: &mut JNIEnv, object: &JObject) -> Result<Vec<String>, Fail> 
     Ok(names)
 }
 
+/// Whether registering `object` may write rows of `Item.BY_BLOCK` under other blocks than the ones
+/// its constructor was given: it is a `BlockItem` whose class has a mod's own `registerBlocks`,
+/// which Fabric's `BlockItemTracker` calls (Farmer's Delight's tomato seeds), or `getBlock`.
+fn writes_own_rows(env: &mut JNIEnv, object: &JObject) -> Result<bool, Fail> {
+    let mut class = env.get_object_class(object)?;
+    let mut own = false;
+    loop {
+        let name = JString::from(
+            env.call_method(&class, "getName", "()Ljava/lang/String;", &[])?
+                .l()?,
+        );
+        let vanilla = is_vanilla_block_item_class(&string_value(env, &name)?.replace('.', "/"));
+        env.delete_local_ref(name)?;
+        if vanilla {
+            let answer = own && overrides(env, object, &class, &ROW_METHODS)?;
+            env.delete_local_ref(class)?;
+            return Ok(answer);
+        }
+        own = true;
+        let parent = env.get_superclass(&class)?;
+        env.delete_local_ref(class)?;
+        match parent {
+            Some(parent) => class = parent,
+            None => return Ok(false),
+        }
+    }
+}
+
 impl State {
+    /// Before the answer of a registration with the operands `args` goes back to the mod: the host
+    /// gives up vanilla's rows when one of them may have written others ([`writes_own_rows`]).
+    pub(super) fn doubt_rows_of(&mut self, env: &mut JNIEnv, args: &[Value]) -> Result<(), Fail> {
+        for arg in args.iter().filter(|arg| java_allocated(arg)) {
+            let Some(id) = self.handles.id(arg) else {
+                self.backend.host().doubt_vanilla_block_items();
+                continue;
+            };
+            let object = self.object_for(env, id)?;
+            if object.is_null() || writes_own_rows(env, &object)? {
+                self.backend.host().doubt_vanilla_block_items();
+            }
+            env.delete_local_ref(object)?;
+        }
+        Ok(())
+    }
+
     /// Make the write if this call is the supported one. `false` changed nothing: the call's own
     /// route then refuses the unknown map.
     pub(super) fn block_item_put(

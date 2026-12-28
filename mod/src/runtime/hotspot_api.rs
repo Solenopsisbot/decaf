@@ -1931,7 +1931,8 @@ impl<'host> HostContext<'_, 'host> {
 }
 
 impl HostSession {
-    pub fn new(jar: NativeJar, host: StdHost, routes: Arc<Routes>) -> Self {
+    pub fn new(jar: NativeJar, mut host: StdHost, routes: Arc<Routes>) -> Self {
+        host.watch_vanilla_block_items();
         let backing = Box::new(Backing {
             jar,
             host,

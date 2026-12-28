@@ -1,0 +1,190 @@
+//! `Block.asItem()` of a vanilla block that a mod calls itself (Naturalist's
+//! `Blocks.MELON.asItem()`).
+//!
+//! MC 26.3 (javap): the method looks its block up in `Item.BY_BLOCK` on the first call and keeps
+//! the item. `Items.<clinit>` filled the map before the first entrypoint
+//! (`vanilla_block_items.rs`, read from the real game), and `getOrDefault` answers `Items.AIR` for
+//! a block with no row. So the answer is that table's row for as long as nothing replaces it:
+//! - no selected Mixin changes the methods, the map or the field
+//!   ([`StdHost::vanilla_block_items_kept`]);
+//! - no `BlockItem` was built for the vanilla block. Registering one makes it the block's item
+//!   (Fabric's `BlockItemTracker` calls `registerBlocks`), unless the game had asked before, which
+//!   nothing here knows. So the block counts from the constructor on, registered or not;
+//! - no mod read the map itself, and none registered a `BlockItem` whose class has its own
+//!   `registerBlocks` or `getBlock`: either could write any row.
+
+use super::*;
+
+const BLOCK: &str = "Lnet/minecraft/world/level/block/Block;";
+const AS_ITEM: &str = "()Lnet/minecraft/world/item/Item;";
+/// `BlockItem` and every class of 26.3 that extends it.
+const BLOCK_ITEMS: [&str; 10] = [
+    "net/minecraft/world/item/BannerItem",
+    "net/minecraft/world/item/BlockItem",
+    "net/minecraft/world/item/DoubleHighBlockItem",
+    "net/minecraft/world/item/GameMasterBlockItem",
+    "net/minecraft/world/item/HangingSignItem",
+    "net/minecraft/world/item/PlaceOnWaterBlockItem",
+    "net/minecraft/world/item/PlayerHeadItem",
+    "net/minecraft/world/item/ScaffoldingBlockItem",
+    "net/minecraft/world/item/SolidBucketItem",
+    "net/minecraft/world/item/StandingAndWallBlockItem",
+];
+
+/// What a mod may have done to vanilla's rows of `Item.BY_BLOCK`. Block ids and a flag: no Java
+/// object.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VanillaRows {
+    /// The driver reports every registered item that may write rows itself
+    /// ([`StdHost::doubt_vanilla_block_items`]). The interpreter does not, so it has no answer.
+    watched: bool,
+    /// The vanilla blocks a mod built a `BlockItem` for.
+    replaced: BTreeSet<String>,
+    /// A mod's own code may have written any row.
+    written: bool,
+    /// A mod has the map itself.
+    read: bool,
+}
+
+/// The id of the vanilla block `value` stands for.
+fn vanilla_block(value: &Value) -> Option<&str> {
+    game_object::handle_key(value)?
+        .strip_prefix("game/block/")
+        .filter(|id| vanilla_blocks::is_vanilla_id(id))
+}
+
+/// Whether `class` is `BlockItem` or a class of 26.3 that extends it.
+pub fn is_vanilla_block_item_class(class: &str) -> bool {
+    BLOCK_ITEMS.contains(&class)
+}
+
+impl StdHost {
+    /// Note the blocks a vanilla `BlockItem` constructor was given: each may lose its row.
+    pub(crate) fn note_block_item_blocks(&mut self, init: &MethodRef, args: &[Value]) {
+        if !is_vanilla_block_item_class(&init.owner) {
+            return;
+        }
+        // Every one of these constructors takes its blocks first.
+        let blocks = init.descriptor.matches(BLOCK).count();
+        for index in 0..blocks {
+            match args.get(index) {
+                Some(value) if vanilla_block(value).is_some() => {
+                    let id = vanilla_block(value).unwrap_or_default().to_owned();
+                    self.vanilla_rows.replaced.insert(id);
+                }
+                // A block the mod made is no vanilla block's key.
+                Some(value) if jar_object::object_key(value).is_some() => {}
+                _ => self.vanilla_rows.written = true,
+            }
+        }
+    }
+
+    /// The driver calls [`Self::doubt_vanilla_block_items`] whenever it must.
+    pub(crate) fn watch_vanilla_block_items(&mut self) {
+        self.vanilla_rows.watched = true;
+    }
+
+    /// Any row of `Item.BY_BLOCK` may be written from here on: a mod registers an item of its own
+    /// that writes rows itself.
+    pub fn doubt_vanilla_block_items(&mut self) {
+        self.vanilla_rows.written = true;
+    }
+
+    /// Whether a mod may have replaced the row of the vanilla block `block`. A mod that only took
+    /// the map is not counted here.
+    pub(crate) fn vanilla_row_replaced(&self, block: &str) -> bool {
+        self.vanilla_rows.written || self.vanilla_rows.replaced.contains(block)
+    }
+
+    /// Note that a mod has the map when `field` is it.
+    pub(crate) fn note_block_item_map_read(&mut self, field: &MethodRef) {
+        if field.owner == ITEM_CLASS && field.name == "BY_BLOCK" {
+            self.vanilla_rows.read = true;
+        }
+    }
+
+    /// The item of the vanilla block `receiver`. `None` when a row may have changed, for every
+    /// other receiver and in a client frame, which answers for itself.
+    pub(crate) fn vanilla_as_item(&self, r: &MethodRef, receiver: &Value) -> Option<Value> {
+        if r.name != "asItem"
+            || r.descriptor != AS_ITEM
+            || self.in_client_frame()
+            || !self.vanilla_rows.watched
+            || self.vanilla_rows.read
+            || self.is_neoforge_game_classes()
+        {
+            return None;
+        }
+        let block = vanilla_block(receiver)?;
+        let item = vanilla_block_items::item_id(block)?;
+        // An entry of a mod's own under one of the two names.
+        let kept = !self.vanilla_row_replaced(block)
+            && self
+                .observed_registry_entry("minecraft:block", block)
+                .is_none()
+            && self
+                .observed_registry_entry("minecraft:item", item)
+                .is_none()
+            && self.vanilla_block_items_kept();
+        kept.then(|| game_object::server_value(format!("game/item/{item}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn as_item(host: &StdHost, block: &str) -> Option<Value> {
+        let method = MethodRef {
+            owner: BLOCK_CLASS.into(),
+            name: "asItem".into(),
+            descriptor: AS_ITEM.into(),
+        };
+        host.vanilla_as_item(
+            &method,
+            &game_object::server_value(format!("game/block/{block}")),
+        )
+    }
+
+    fn block_item(host: &mut StdHost, block: Value) {
+        let init = MethodRef {
+            owner: "net/minecraft/world/item/BlockItem".into(),
+            name: "<init>".into(),
+            descriptor: "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V".into(),
+        };
+        host.note_block_item_blocks(&init, &[block, Value::Ref(None)]);
+    }
+
+    #[test]
+    fn a_row_is_answered_only_while_nothing_may_have_replaced_it() {
+        let item = |id: &str| Some(game_object::server_value(format!("game/item/{id}")));
+        let mut host = StdHost::new();
+        assert_eq!(as_item(&host, "minecraft:melon"), None);
+        host.watch_vanilla_block_items();
+        assert_eq!(as_item(&host, "minecraft:melon"), item("minecraft:melon"));
+        assert_eq!(
+            as_item(&host, "minecraft:wall_torch"),
+            item("minecraft:torch")
+        );
+        assert_eq!(as_item(&host, "minecraft:water"), item("minecraft:air"));
+        assert_eq!(as_item(&host, "demo:melon"), None);
+
+        let melon = game_object::server_value("game/block/minecraft:melon".into());
+        block_item(&mut host, melon.clone());
+        assert_eq!(as_item(&host, "minecraft:melon"), None);
+        assert_eq!(host.resolve_host_item_like_impl(&melon), None);
+        assert_eq!(as_item(&host, "minecraft:stone"), item("minecraft:stone"));
+
+        let mut read = host.clone();
+        read.note_block_item_map_read(&MethodRef {
+            owner: ITEM_CLASS.into(),
+            name: "BY_BLOCK".into(),
+            descriptor: "Ljava/util/Map;".into(),
+        });
+        assert_eq!(as_item(&read, "minecraft:stone"), None);
+
+        // A block nothing is known about may be any of vanilla's.
+        block_item(&mut host, Value::Ref(None));
+        assert_eq!(as_item(&host, "minecraft:stone"), None);
+    }
+}

@@ -447,6 +447,7 @@ mod tim_sort;
 mod tree_map;
 mod type_switch;
 mod value_class;
+pub mod vanilla_block_item;
 mod vanilla_block_items;
 mod vanilla_block_shapes;
 mod vanilla_block_state_definers;
@@ -4983,6 +4984,8 @@ pub struct StdHost {
     /// `block`. The item keeps the block reachable (`heap.rs`); [`block_item_links`] names it in
     /// the item's declaration.
     item_blocks: BTreeMap<String, Value>,
+    /// What a mod may have done to the rows vanilla gave its own blocks (`vanilla_block_item.rs`).
+    vanilla_rows: vanilla_block_item::VanillaRows,
     /// How many registrations `NativeJar::link_block_items` has handled: registrations only
     /// append, so each pass takes the ones after.
     block_items_linked: usize,
@@ -5729,6 +5732,7 @@ impl StdHost {
             game_block_classes: Arc::default(),
             constructed_items: BTreeSet::new(),
             constructed_blocks: BTreeSet::new(),
+            vanilla_rows: Default::default(),
             block_items: BTreeMap::new(),
             item_blocks: BTreeMap::new(),
             block_items_linked: 0,
@@ -7421,12 +7425,16 @@ impl StdHost {
     /// for it. An unregistered jar block stays unknown so the host counts the
     /// call instead of inventing Items.AIR.
     fn item_like_call(&mut self, r: &MethodRef, receiver: &Value, args: &[Value]) -> Option<Value> {
+        if let Some(item) = self.vanilla_as_item(r, receiver) {
+            return Some(item);
+        }
         // Only objects the runtime actually allocated can be recorded as a
         // mod's Item/Block.  Game handles (the P16 representation of
         // vanilla Items/Blocks) are left for the game-object/client surface;
         // a String that merely spells an object key is never an object.
         let marker = jar_object::object_key(receiver)?.to_owned();
         if r.name == "<init>" {
+            self.note_block_item_blocks(r, args);
             match r.owner.as_str() {
                 "net/minecraft/world/item/Item" | "net/minecraft/world/item/BlockItem" => {
                     self.constructed_items.insert(marker.clone());
@@ -8497,10 +8505,16 @@ impl StdHost {
                 return Some(value.clone());
             }
             if let Some(block_id) = key.strip_prefix("game/block/") {
+                if self.vanilla_row_replaced(block_id) {
+                    return None;
+                }
                 let item_id = vanilla_block_items::item_id(block_id)?;
                 return Some(game_object::server_value(format!("game/item/{item_id}")));
             }
             if let Some(block_id) = key.strip_prefix("client/block/") {
+                if self.vanilla_row_replaced(block_id) {
+                    return None;
+                }
                 let item_id = vanilla_block_items::item_id(block_id)?;
                 return Some(game_object::client_value(format!("client/item/{item_id}")));
             }
@@ -13087,6 +13101,7 @@ impl Host for StdHost {
     }
 
     fn get_static(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        self.note_block_item_map_read(r);
         // `ItemStack.EMPTY` is one object on every side: the same typed value the client surface
         // answers (`client_surface.rs`), so the client item model's `isEmpty` and the menu models
         // agree on it, server side too.

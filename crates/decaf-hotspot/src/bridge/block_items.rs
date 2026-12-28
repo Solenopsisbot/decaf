@@ -219,6 +219,7 @@ impl State {
         lanes: Option<&[i64]>,
         answer: &Value,
     ) -> Result<Option<Registration>, Fail> {
+        self.doubt_rows_of(env, args)?;
         if super::placeholder_call(answer).is_some() {
             return Ok(None);
         }

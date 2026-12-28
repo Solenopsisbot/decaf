@@ -3833,6 +3833,8 @@ mod tests {
             "level_sound",
         ];
         const HOLDS_NO_OBJECT: &[&str] = &[
+            // Vanilla block ids and a flag.
+            "vanilla_rows",
             // A flag recording whether a block builder escaped. It keeps no Java handle.
             "block_properties_exposed",
             // Refusals at the pose interface set a bool, independent of the player object.
