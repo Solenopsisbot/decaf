@@ -6,7 +6,8 @@
 //! only code that names a file can change it. For a path below `config` this module finds the code
 //! that can put its name together and everything that can lead there. When none of that is code
 //! Decaf skips, the file is still what the launch itself made of it until the entrypoint that
-//! leads there starts, and after that until the next piece of skipped code.
+//! leads there starts. After that something of the entrypoint's may hold the file, so it is known
+//! until the next piece of skipped code.
 //!
 //! **Naming.** A method names the file when it holds a string constant that is the file's name, or
 //! a leading part of it that ends at a `.`, `-`, `_` or space, and that text may end in a path.
@@ -43,13 +44,7 @@ const VALUES: usize = 4_000;
 const LOADER_STAGES: [&str; 4] = ["preLaunch", "main", "client", "server"];
 
 /// The entrypoints and config plugins that lead to a name.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Roots {
-    classes: BTreeSet<String>,
-    /// Something on the way can run without its root: an object, a lambda or a class other code
-    /// may hold once the root ran. Without it only the root's own run leads there.
-    escapes: bool,
-}
+type Roots = BTreeSet<String>;
 /// The package of the interfaces Fabric Loader calls entrypoints through.
 const API: &str = "net/fabricmc/api/";
 const LOADER: &str = "net/fabricmc/loader/api/FabricLoader";
@@ -83,8 +78,6 @@ struct State {
     /// Pieces of skipped code so far, and how many there were when each entrypoint started.
     skipped: u64,
     started: HashMap<String, u64>,
-    /// Entrypoints with a refused call, or that did not return: code of their own was left out.
-    broken: HashSet<String>,
     /// The entrypoint class that runs, [`PLUGIN`] before the first one and empty between two.
     current: Option<String>,
     /// Paths a counted call changed in a way nobody knows. An empty text is every path.
@@ -93,13 +86,6 @@ struct State {
     made: BTreeSet<String>,
     asked: BTreeMap<String, String>,
     spared: bool,
-}
-
-impl State {
-    fn leave_out(&mut self) {
-        self.skipped += 1;
-        self.broken.extend(self.current.clone());
-    }
 }
 
 impl PathReach {
@@ -124,9 +110,7 @@ impl PathReach {
     /// The entrypoint is over. One that did not return left code of its own out.
     pub fn entrypoint_ends(&self, returned: bool) {
         let mut state = self.lock();
-        if !returned {
-            state.leave_out();
-        }
+        state.skipped += u64::from(!returned);
         state.current = Some(String::new());
     }
 
@@ -158,25 +142,19 @@ impl PathReach {
         if state.made.iter().any(made) {
             return Err("a counted call may have made it".into());
         }
-        for name in names.split('/') {
-            let roots = self.roots(state, name)?;
-            let current = state.current.as_deref().unwrap_or(PLUGIN);
-            if !roots.classes.contains(current) {
-                return Err(format!("{current} is not known to lead to {name}"));
-            }
-            if !roots.escapes {
-                if let Some(root) = roots.classes.iter().find(|r| state.broken.contains(*r)) {
-                    return Err(format!("{root} leads to {name} and left code out"));
-                }
-                continue;
-            }
-            let started = roots.classes.iter().filter_map(|root| match root.as_str() {
-                PLUGIN => Some(0),
-                root => state.started.get(root).copied(),
-            });
-            if started.min() != Some(state.skipped) {
-                return Err(format!("code was skipped after {name} was first in reach"));
-            }
+        // Nothing gets below a folder without naming it.
+        let name = names.split('/').next().unwrap_or(names);
+        let roots = self.roots(state, name)?;
+        let current = state.current.as_deref().unwrap_or(PLUGIN);
+        if !roots.contains(current) {
+            return Err(format!("{current} is not known to lead to {name}"));
+        }
+        let started = roots.iter().filter_map(|root| match root.as_str() {
+            PLUGIN => Some(0),
+            root => state.started.get(root).copied(),
+        });
+        if started.min() != Some(state.skipped) {
+            return Err(format!("code was skipped after {name} was first in reach"));
         }
         Ok(())
     }
@@ -224,7 +202,7 @@ impl horizon_native_java::SkippedCode for PathReach {
     }
 
     fn note_refused(&self) {
-        self.lock().leave_out();
+        self.lock().skipped += 1;
     }
 
     fn note_changed(&self, paths: &[String]) {
@@ -289,7 +267,10 @@ struct Index {
     /// Class name to the rows that name it, and to its direct subtypes.
     users: HashMap<String, Vec<u32>>,
     children: HashMap<String, Vec<String>>,
-    /// Hash of a constant text, or of a part of it a path can hold, to the rows with it.
+    /// Classes with a library collection, or anything else of its package, above them.
+    collections: BTreeSet<String>,
+    /// Hash of a constant text, of a part of it a path can hold, or of a method that answers an
+    /// identifier, to the rows with it.
     texts: Vec<(u64, u32)>,
     metadata: Metadata,
 }
@@ -348,6 +329,7 @@ impl Index {
             by_name: HashMap::new(),
             users: HashMap::new(),
             children: HashMap::new(),
+            collections: BTreeSet::new(),
             texts: Vec::new(),
             metadata: Metadata::default(),
         };
@@ -362,6 +344,9 @@ impl Index {
                     for (part, _) in parts(text) {
                         index.texts.push((hash(1, &part), row));
                     }
+                }
+                for key in &class.answers {
+                    index.texts.push((hash(2, key), row));
                 }
                 for parent in &class.parents {
                     index
@@ -390,6 +375,10 @@ impl Index {
                     index.users.entry(class).or_default().push(row as u32);
                 }
             }
+        }
+        let library = |parent: &&String| parent.starts_with("java/util/");
+        for parent in index.children.keys().filter(library) {
+            index.collections.extend(index.subtypes(parent));
         }
         index.texts.sort_unstable();
         index.texts.dedup();
@@ -664,8 +653,6 @@ type Node = (String, String);
 #[derive(Default)]
 struct Refs {
     calls: HashSet<Member>,
-    /// The calls among them made through a method handle, whenever its holder likes.
-    handles: HashSet<Member>,
     /// Classes a static call, a static field, a `new` or a method handle initializes.
     touches: HashSet<String>,
     news: HashSet<String>,
@@ -684,8 +671,6 @@ struct Search<'a> {
     index: &'a Index,
     parsed: HashMap<u32, Arc<Parsed>>,
     zips: HashMap<usize, ZipArchive<BufReader<File>>>,
-    /// [`Roots::escapes`] of the search so far.
-    escapes: bool,
     stage_callers: Option<BTreeSet<Node>>,
 }
 
@@ -707,7 +692,6 @@ impl<'a> Search<'a> {
             index,
             parsed: HashMap::new(),
             zips: HashMap::new(),
-            escapes: false,
             stage_callers: None,
         }
     }
@@ -782,7 +766,6 @@ impl<'a> Search<'a> {
         })?;
         self.holders(&class.replace('/', "."), &mut uses)?;
         self.holders(class, &mut uses)?;
-        self.escapes |= !uses.is_empty();
         found.extend(uses);
         Ok(())
     }
@@ -796,12 +779,10 @@ impl<'a> Search<'a> {
                 return Err(format!("a library's service file names {class}"));
             }
             self.literals(service, found)?;
-            self.escapes = true;
         }
         for stage in metadata.stages.get(class).into_iter().flatten() {
             if !LOADER_STAGES.contains(&stage.as_str()) {
                 self.holders(stage, found)?;
-                self.escapes = true;
             }
         }
         if metadata.named.contains(class) {
@@ -892,7 +873,6 @@ impl<'a> Search<'a> {
         if key == ENTRY {
             // Fabric Loader.
         } else if key == ANNOTATIONS {
-            self.escapes = true;
             // Read from the class, which an object of it gives too.
             for class in self.index.subtypes(class) {
                 let rows = self.users(&class);
@@ -933,19 +913,13 @@ impl<'a> Search<'a> {
                 // Fabric calls an entrypoint once. A class that asks for entrypoints may again.
                 made.extend(self.recallers(key)?);
             }
-            self.escapes |= !once || !made.is_empty();
             found.extend(made);
         } else {
             self.literals(class, &mut found)?;
             for owner in self.family(class) {
                 let rows = self.users(&owner);
                 let named = |m: &Member| m.key == *key && m.owner == owner;
-                self.methods(rows.iter().copied(), &mut found, &|r| {
-                    r.calls.iter().any(named)
-                })?;
-                let mut held = BTreeSet::new();
-                self.methods(rows, &mut held, &|r| r.handles.iter().any(named))?;
-                self.escapes |= !held.is_empty();
+                self.methods(rows, &mut found, &|r| r.calls.iter().any(named))?;
             }
         }
         Ok(found)
@@ -960,7 +934,8 @@ impl<'a> Search<'a> {
 
     /// The entrypoints and plugins that lead to a method naming `name`, or why that is not known.
     fn roots(&mut self, name: &str) -> Found<Roots> {
-        let mut work = VecDeque::from_iter(self.naming(name)?);
+        let naming = self.naming(name)?;
+        let mut work = VecDeque::from_iter(naming.keys().cloned());
         if work.is_empty() {
             return Err(format!("no constant names {name}"));
         }
@@ -970,14 +945,16 @@ impl<'a> Search<'a> {
         let way = |seen: &HashMap<Node, Option<Node>>, node: &Node| {
             let mut text = String::new();
             let mut at = Some(node);
+            let mut using = None;
             while let Some((class, key)) = at {
+                using = naming.get(&(class.clone(), key.clone()));
                 let method = key.split('(').next().unwrap_or_default();
                 text += &format!("{class}.{method} > ");
                 at = seen
                     .get(&(class.clone(), key.clone()))
                     .and_then(Option::as_ref);
             }
-            text + name
+            format!("{text}{name} through {}", using.map_or("?", String::as_str))
         };
         let mut roots = Roots::default();
         while let Some(node) = work.pop_front() {
@@ -991,7 +968,7 @@ impl<'a> Search<'a> {
                 return Err(format!("may be skipped: {}", way(&seen, &node)));
             }
             if self.reach.entries.contains(class) {
-                roots.classes.insert(class.to_owned());
+                roots.insert(class.to_owned());
             } else if metadata.stages.get(class).is_some_and(|stages| {
                 let other = if self.reach.server {
                     "client"
@@ -1005,7 +982,7 @@ impl<'a> Search<'a> {
                 return Err(format!("does not run here: {}", way(&seen, &node)));
             }
             if metadata.plugins.contains(class) {
-                roots.classes.insert(PLUGIN.to_owned());
+                roots.insert(PLUGIN.to_owned());
             }
             for caller in self.callers(&node)? {
                 if !seen.contains_key(&caller) {
@@ -1017,12 +994,12 @@ impl<'a> Search<'a> {
                 return Err(format!("too much code leads to {name}"));
             }
         }
-        roots.escapes = self.escapes;
         Ok(roots)
     }
 
-    /// The methods that hold a constant from which the file's name can come.
-    fn naming(&mut self, name: &str) -> Found<BTreeSet<Node>> {
+    /// The methods that hold a constant from which the file's name can come, each with the use
+    /// that is not followed.
+    fn naming(&mut self, name: &str) -> Found<BTreeMap<Node, String>> {
         let pieces = pieces(name);
         let rows: BTreeSet<u32> = pieces
             .iter()
@@ -1039,73 +1016,78 @@ impl<'a> Search<'a> {
                 }
             })
         };
-        let mut found = BTreeSet::new();
+        let mut found = BTreeMap::new();
         for row in rows {
             let parsed = self.parsed(row)?;
             for (method, refs) in parsed.class.methods.iter().zip(&parsed.refs) {
                 if refs.texts.iter().any(|text| holds(text))
-                    && self.may_name(&parsed.class, method, &holds)?
+                    && let Some(using) = self.may_name(&parsed.class, method, &holds)?
                 {
-                    found.insert((parsed.class.name.clone(), method.key.clone()));
+                    found.insert((parsed.class.name.clone(), method.key.clone()), using);
                 }
             }
             let class = &parsed.class;
             if class.notes.iter().any(|text| holds(text)) {
-                found.insert((class.name.clone(), ANNOTATIONS.to_owned()));
+                let node = (class.name.clone(), ANNOTATIONS.to_owned());
+                found.insert(node, "an annotation".into());
             }
             // A constant field is read as a field only where the compiler did not copy its text.
             for (field, _) in class.constants.iter().filter(|(_, text)| holds(text)) {
                 for owner in self.family(&class.name) {
                     let rows = self.users(&owner);
-                    self.methods(rows, &mut found, &|r| {
+                    let mut readers = BTreeSet::new();
+                    self.methods(rows, &mut readers, &|r| {
                         r.fields.iter().any(|m| m.key == *field && m.owner == owner)
                     })?;
+                    found.extend(readers.into_iter().map(|n| (n, "a constant field".into())));
                 }
             }
         }
         Ok(found)
     }
 
-    /// Whether a text `holds` accepts in `method` can end in something that is not followed, a
-    /// file call among them.
+    /// The use that is not followed, a file call among them, a text `holds` accepts in `method` can
+    /// end in.
     fn may_name(
         &mut self,
         class: &Class,
         method: &Method,
         holds: &dyn Fn(&str) -> bool,
-    ) -> Found<bool> {
+    ) -> Found<Option<String>> {
         let index = self.index;
         let in_launch = |class: &str| index.by_name.contains_key(class);
         let node = (class.name.clone(), method.key.clone());
         let origin = |o: Origin| matches!(o, Origin::Text(text) if holds(text));
         let Some(uses) = flow::uses(class, method, &[], &origin, &in_launch) else {
-            return Ok(true);
+            return Ok(Some("code that is not followed".into()));
         };
         let mut seen = HashSet::new();
         let mut work = Vec::new();
-        if !self.follow(&node, uses, &mut seen, &mut work)? {
-            return Ok(true);
+        if let Some(using) = self.follow(&node, uses, &mut seen, &mut work)? {
+            return Ok(Some(using));
         }
         while let Some(value) = work.pop() {
             if seen.len() > VALUES {
-                return Ok(true);
+                return Ok(Some("too many values".into()));
             }
             let places: Vec<(Arc<Parsed>, usize, Vec<usize>)> = match &value {
                 Value::Parameter(node, word) => {
+                    let missing = || Some(format!("{}.{}", node.0, node.1));
                     let Some(row) = index.by_name.get(&node.0) else {
-                        return Ok(true);
+                        return Ok(missing());
                     };
                     let parsed = self.parsed(*row as u32)?;
                     let at = parsed.class.methods.iter().position(|m| m.key == node.1);
-                    let Some(at) = at else { return Ok(true) };
+                    let Some(at) = at else { return Ok(missing()) };
                     if flow::arrives(&parsed.class.methods[at], *word).is_none() {
-                        return Ok(true);
+                        return Ok(missing());
                     }
                     vec![(parsed, at, vec![*word])]
                 }
                 Value::Answer(node) => {
-                    if self.called_from_outside(node)? {
-                        return Ok(true);
+                    let keeps = flow::keeps(&node.1);
+                    if !keeps && self.called_from_outside(node)? {
+                        return Ok(Some(format!("the answer of {}.{}", node.0, node.1)));
                     }
                     let mut places = Vec::new();
                     for owner in self.family(&node.0) {
@@ -1122,6 +1104,17 @@ impl<'a> Search<'a> {
                             }
                         }
                     }
+                    // A call may name a supertype the launch does not have.
+                    let rows: BTreeSet<u32> = index.rows_with(hash(2, &node.1)).collect();
+                    for row in rows {
+                        let parsed = self.parsed(row)?;
+                        for (at, refs) in parsed.refs.iter().enumerate() {
+                            let outside = |m: &Member| m.key == node.1 && !in_launch(&m.owner);
+                            if refs.calls.iter().any(outside) {
+                                places.push((Arc::clone(&parsed), at, Vec::new()));
+                            }
+                        }
+                    }
                     // A method handle's answer goes to whoever calls the handle.
                     if places.iter().any(|(parsed, _, _)| {
                         parsed.class.bootstraps.iter().any(|row| {
@@ -1130,7 +1123,7 @@ impl<'a> Search<'a> {
                                 .any(|a| matches!(a, BootstrapArg::Handle(_, m) if m.key == node.1))
                         })
                     }) {
-                        return Ok(true);
+                        return Ok(Some(format!("a handle of {}.{}", node.0, node.1)));
                     }
                     places
                 }
@@ -1156,7 +1149,7 @@ impl<'a> Search<'a> {
                 let method = &parsed.class.methods[at];
                 let origin = |o: Origin| match (&value, o) {
                     (Value::Answer(node), Origin::Call(m)) => {
-                        m.key == node.1 && family.contains(&m.owner)
+                        m.key == node.1 && (family.contains(&m.owner) || !in_launch(&m.owner))
                     }
                     (Value::Field(field), Origin::Field(m)) => {
                         m.key == field.key && family.contains(&m.owner)
@@ -1166,47 +1159,45 @@ impl<'a> Search<'a> {
                 let Some(uses) =
                     flow::uses(&parsed.class, method, &parameters, &origin, &in_launch)
                 else {
-                    return Ok(true);
+                    return Ok(Some("code that is not followed".into()));
                 };
                 let node = (parsed.class.name.clone(), method.key.clone());
-                if !self.follow(&node, uses, &mut seen, &mut work)? {
-                    return Ok(true);
+                if let Some(using) = self.follow(&node, uses, &mut seen, &mut work)? {
+                    return Ok(Some(using));
                 }
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// Queue where `uses` in `node` take the value. `false` when one is not followed.
+    /// Queue where `uses` in `node` take the value. Answers the one that is not followed.
     fn follow(
         &mut self,
         node: &Node,
         uses: BTreeSet<Use>,
         seen: &mut HashSet<Value>,
         work: &mut Vec<Value>,
-    ) -> Found<bool> {
+    ) -> Found<Option<String>> {
         for one in uses {
             let mut values = Vec::new();
             match one {
-                Use::Unknown => return Ok(false),
+                Use::Unknown(using) => return Ok(Some(using)),
                 Use::Return => values.push(Value::Answer(node.clone())),
                 Use::Field(field) => {
                     if self.index.row(&field.owner).is_none() {
-                        return Ok(false);
+                        return Ok(Some(field.to_string()));
                     }
                     values.push(Value::Field(field));
+                }
+                Use::Shared(member, word) => {
+                    for class in &self.index.collections {
+                        values.extend(self.body(class, &member, word)?);
+                    }
                 }
                 Use::Call(member, word) => {
                     // Every body the call can reach. One the launch does not have is not followed.
                     for class in self.family(&member.owner) {
-                        let Some(row) = self.index.by_name.get(&class).copied() else {
-                            continue;
-                        };
-                        let parsed = self.parsed(row as u32)?;
-                        let body = parsed.class.methods.iter().find(|m| m.key == member.key);
-                        if body.is_some_and(|m| !m.code.is_empty()) {
-                            values.push(Value::Parameter((class, member.key.clone()), word));
-                        }
+                        values.extend(self.body(&class, &member, word)?);
                     }
                     // A lambda's object may stand behind an interface of the launch.
                     let row = self.index.by_name.get(&member.owner).copied();
@@ -1215,7 +1206,7 @@ impl<'a> Search<'a> {
                         None => true,
                     };
                     if values.is_empty() || (interface && self.lambda_of(&member.owner)?) {
-                        return Ok(false);
+                        return Ok(Some(member.to_string()));
                     }
                 }
             }
@@ -1225,7 +1216,20 @@ impl<'a> Search<'a> {
                 }
             }
         }
-        Ok(true)
+        Ok(None)
+    }
+
+    /// The parameter `class`'s own body of `member` takes word `word` in, if it has one.
+    fn body(&mut self, class: &str, member: &Member, word: usize) -> Found<Option<Value>> {
+        let Some(row) = self.index.by_name.get(class).copied() else {
+            return Ok(None);
+        };
+        let parsed = self.parsed(row as u32)?;
+        let body = parsed.class.methods.iter().find(|m| m.key == member.key);
+        let node = || (class.to_owned(), member.key.clone());
+        Ok(body
+            .filter(|m| !m.code.is_empty())
+            .map(|_| Value::Parameter(node(), word)))
     }
 
     /// Whether a class of the launch makes a lambda of `interface`.
@@ -1296,7 +1300,6 @@ fn refs(class: &Class, method: &Method) -> Option<Refs> {
                                 found.news.insert(member.owner.clone());
                             }
                             if *kind >= 5 {
-                                found.handles.insert(member.clone());
                                 found.calls.insert(member.clone());
                             }
                         }

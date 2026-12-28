@@ -25,6 +25,12 @@ pub(super) struct Member {
     pub key: String,
 }
 
+impl std::fmt::Display for Member {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.owner, self.key)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum BootstrapArg {
     Handle(u8, Member),
@@ -96,6 +102,8 @@ pub(super) struct Outline {
     /// Every class the pool names, arrays as their element class.
     pub classes: HashSet<String>,
     pub texts: Vec<String>,
+    /// Name and descriptor of every method the pool names whose answer [`super::flow::keeps`].
+    pub answers: Vec<String>,
 }
 
 impl Class {
@@ -143,6 +151,7 @@ impl Class {
         let class = Self::read(bytes, false)?;
         let mut classes = HashSet::new();
         let mut texts = Vec::new();
+        let mut answers = Vec::new();
         for entry in &class.pool {
             match entry {
                 Entry::Name(7, i) => {
@@ -157,6 +166,12 @@ impl Class {
                     classes.insert(name.to_owned());
                 }
                 Entry::Name(8, i) => texts.push(class.utf8(*i)?.to_owned()),
+                Entry::Member(_, nt) => {
+                    let (name, ty) = class.name_type(*nt)?;
+                    if super::flow::keeps(ty) {
+                        answers.push([name, ty].concat());
+                    }
+                }
                 // The interface a lambda is made for is named only by its call site's type.
                 Entry::Dynamic(_, nt) => {
                     let made = class.name_type(*nt)?.1.rsplit(")L").next();
@@ -172,6 +187,7 @@ impl Class {
             mixin: class.mixin,
             classes,
             texts,
+            answers,
         })
     }
 

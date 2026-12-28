@@ -36,6 +36,16 @@ const OUTSIDE: &[(&str, &str)] = &[
         "package net.minecraft; public class Game { public void tick() {}
            public static void later(Runnable task) {} }",
     ),
+    (
+        "net/minecraft/resources/Identifier",
+        "package net.minecraft.resources; public class Identifier {
+           public static Identifier of(String path) { return null; } }",
+    ),
+    (
+        "net/minecraft/Named",
+        "package net.minecraft; public interface Named { net.minecraft.resources.Identifier id();
+           static void add(Named one) {} }",
+    ),
 ];
 
 const MAIN: (&str, &str) = (
@@ -140,7 +150,7 @@ impl Launch {
     fn roots(&self, name: &str) -> Vec<String> {
         let mut state = self.reach.lock();
         let roots = self.reach.roots(&mut state, name).unwrap();
-        roots.classes.into_iter().collect()
+        roots.into_iter().collect()
     }
 }
 
@@ -175,66 +185,23 @@ fn a_mods_own_file_is_known_until_code_is_skipped_after_its_entrypoint_started()
     assert_ne!(l.why("/horizon/game/alpha.json"), "known");
     assert_ne!(l.why("/horizon/game/config"), "known");
     l.reach.note_skipped();
-    assert_eq!(
-        l.why(ALPHA),
-        "known",
-        "only the entrypoint's own run leads there"
-    );
-    l.reach.note_refused();
-    assert_ne!(l.why(ALPHA), "known", "that run left something out");
+    assert_ne!(l.why(ALPHA), "known", "it may hold what the mod kept");
     assert!(!l.reach.spares(ALPHA));
 }
 
 #[test]
-fn code_skipped_after_the_entrypoint_started_may_use_what_it_left_behind() {
-    for (body, escapes) in [
-        ("Config.load();", false),
-        ("net.minecraft.Game.later(() -> Config.load());", true),
-        ("net.minecraft.Game.later(Config::load);", true),
-        (
-            "Config.load(); String own = getInstance().getEntrypoints(\"own\");",
-            false,
-        ),
-        (
-            "Config.load(); Object all = getInstance().getEntrypoints(\"main\");",
-            false,
-        ),
-        (
-            "Config.load(); Object all = getInstance().getEntrypoints(\"main\");
-             ((net.fabricmc.api.ModInitializer) all).onInitialize();",
-            true,
-        ),
-        ("net.minecraft.Game.later(new Late());", true),
-        ("Object held = Config.class; Config.load();", true),
-        ("Object held = \"a.Config\"; Config.load();", true),
-    ] {
-        let main = format!(
-            "package a; public class Main implements net.fabricmc.api.ModInitializer {{
-               public void onInitialize() {{ {} }} }}",
-            body.replace(
-                "getInstance",
-                "net.fabricmc.loader.api.FabricLoader.getInstance"
-            )
-        );
-        let late = (
-            "a/Late",
-            "package a; public class Late implements Runnable {
-               public void run() { Config.read(\"alpha.json\"); } }",
-        );
-        let mut classes = vec![("a/Main", main.as_str()), CONFIG_CLASS];
-        classes.extend(body.contains("Late").then_some(late));
-        let l = launch(
-            &[Jar {
-                classes: &classes,
-                files: &[MAIN_METADATA, NO_MIXINS],
-            }],
-            &["a.Main"],
-        );
-        l.reach.entrypoint_starts("a.Main");
-        assert_eq!(l.why(ALPHA), "known", "{body}");
-        l.reach.note_skipped();
-        assert_eq!(l.why(ALPHA) != "known", escapes, "{body}");
-    }
+fn a_refused_call_is_skipped_code() {
+    let l = launch(
+        &[Jar {
+            classes: &[MAIN, CONFIG_CLASS],
+            files: &[MAIN_METADATA, NO_MIXINS],
+        }],
+        &["a.Main"],
+    );
+    l.reach.entrypoint_starts("a.Main");
+    assert_eq!(l.why(ALPHA), "known");
+    l.reach.note_refused();
+    assert_ne!(l.why(ALPHA), "known");
 }
 
 #[test]
@@ -418,23 +385,58 @@ fn a_name_put_together_from_the_mod_id_or_a_logger_is_found() {
     }
 }
 
+/// A Mixin handler with this body, and a class that keeps an identifier and is a map too.
+fn with_kept(body: &str) -> Launch {
+    let woven = format!(
+        "package a; import net.minecraft.resources.Identifier;
+        @org.spongepowered.asm.mixin.Mixin(net.minecraft.Game.class)
+        public class Woven {{ void tick() {{ {body} }} }}"
+    );
+    let kept = (
+        "a/Kept",
+        "package a; import net.minecraft.resources.Identifier;
+        public class Kept extends java.util.HashMap<String, String> implements net.minecraft.Named {
+          static Object[] all; Identifier id; Kept(Identifier id) { this.id = id; }
+          public Identifier id() { return id; }
+          public String get(Object key) { Config.read((String) key); return null; } }",
+    );
+    launch(
+        &[Jar {
+            classes: &[MAIN, CONFIG_CLASS, kept, ("a/Woven", &woven)],
+            files: &[
+                MAIN_METADATA,
+                ("alpha.mixins.json", r#"{"package":"a","mixins":["Woven"]}"#),
+            ],
+        }],
+        &["a.Main"],
+    )
+}
+
 #[test]
 fn a_name_that_is_kept_or_handed_to_unknown_code_counts() {
     for body in [
         "String[] names = {\"alpha\"}; Config.read(names[0]);",
-        "java.util.List.of(\"alpha\");",
+        "java.util.List.of(\"alpha\").forEach(Config::read);",
+        "Config.read(java.util.Map.of(\"key\", \"alpha\").get(\"key\"));",
+        "java.util.Map<String, String> none = java.util.Map.of();
+         Config.read(none.getOrDefault(\"key\", \"alpha\"));",
+        "java.util.Map<String, String> own = new Kept(null); own.get(\"alpha\");",
+        "Object[] all = new Object[1]; Kept.all = all; all[0] = \"alpha\";",
+        "net.minecraft.Named kept = new Kept(Identifier.of(\"alpha\"));
+         Config.read(kept.id().toString());",
         "java.util.function.Supplier<String> s = () -> \"alpha\"; s.get();",
     ] {
-        let l = with_mixin(
-            "mixins",
-            &format!(
-                "package a; @org.spongepowered.asm.mixin.Mixin(net.minecraft.Game.class)
-                public class Woven {{ void tick() {{ {body} }} }}"
-            ),
-        );
+        let l = with_kept(body);
         l.reach.entrypoint_starts("a.Main");
         assert_ne!(l.why(ALPHA), "known", "{body}");
     }
+}
+
+#[test]
+fn an_identifier_the_game_reads_names_nothing() {
+    let l = with_kept("net.minecraft.Named.add(new Kept(Identifier.of(\"alpha\")));");
+    l.reach.entrypoint_starts("a.Main");
+    assert_eq!(l.why(ALPHA), "known");
 }
 
 #[test]
@@ -553,7 +555,7 @@ fn a_class_that_does_not_parse_refuses_every_path() {
 }
 
 #[test]
-fn every_folder_below_config_needs_its_own_proof() {
+fn the_entry_directly_below_config_decides() {
     let nested = (
         "a/Config",
         "package a; import java.nio.file.*; public class Config {
@@ -570,6 +572,21 @@ fn every_folder_below_config_needs_its_own_proof() {
     l.reach.entrypoint_starts("a.Main");
     assert_eq!(l.why(path), "known");
     assert_ne!(l.why("/horizon/game/config/beta/main.json"), "known");
+}
+
+#[test]
+fn a_collection_with_the_text_is_followed() {
+    let l = with_mixin(
+        "mixins",
+        "package a; @org.spongepowered.asm.mixin.Mixin(net.minecraft.Game.class)
+        public class Woven { void tick() {
+          String[] all = {\"beta\", \"alpha\"};
+          if (java.util.Set.of(\"alpha\").contains(all[1])) tick();
+          if (new java.util.HashMap<String, String>().get(\"alpha\") != null) tick();
+          throw new IllegalStateException(\"alpha\"); } }",
+    );
+    l.reach.entrypoint_starts("a.Main");
+    assert_eq!(l.why(ALPHA), "known");
 }
 
 /// Diagnosis over a real pack: `DECAF_PATH_REACH` names a file of `jar <path>`, `entry <class>`
@@ -592,5 +609,8 @@ fn what_leads_to_the_names_of_a_pack() {
         let start = std::time::Instant::now();
         let roots = reach.roots(&mut reach.lock(), &name);
         println!("{name}\t{} ms\t{roots:?}", start.elapsed().as_millis());
+        for (node, using) in Search::new(&reach, &index).naming(&name).unwrap() {
+            println!("  named by {}.{} through {using}", node.0, node.1);
+        }
     }
 }

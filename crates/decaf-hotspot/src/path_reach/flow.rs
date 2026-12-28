@@ -1,5 +1,5 @@
 //! Where a value goes inside one method: an abstract run over the operand stack and the locals,
-//! one flag a word. Joins only add flags, so the uses found are at least the real ones.
+//! a few flags a word. Joins only add uses, so the uses found are at least the real ones.
 use super::class::{BootstrapArg, Class, Member, Method, STATIC, length, split, words};
 use std::collections::BTreeSet;
 
@@ -20,8 +20,12 @@ pub(super) enum Use {
     Field(Member),
     /// Handed to this member as word `n` of its parameters, the receiver first.
     Call(Member, usize),
-    /// Stored where it is not followed, or handed to code not known: it may name anything.
-    Unknown,
+    /// Handed so to a member of the library whose own code ends it. A class of the launch may have
+    /// a body for it too.
+    Shared(Member, usize),
+    /// Stored where it is not followed, or handed to code not known: it may name anything. The
+    /// text says where.
+    Unknown(String),
 }
 
 /// What a library call does with a value it is given.
@@ -34,19 +38,57 @@ pub(super) enum Library {
     Unknown,
 }
 
+/// What is known of one word.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Word {
+    /// It may hold the followed value.
+    held: bool,
+    /// It may be an array made in this method, and it is one nothing else holds yet.
+    array: bool,
+    own: bool,
+}
+
+impl Word {
+    fn held(held: bool) -> Self {
+        Word {
+            held,
+            ..Word::default()
+        }
+    }
+    /// Either of the two.
+    fn or(self, other: Word) -> Word {
+        Word {
+            held: self.held | other.held,
+            array: self.array | other.array,
+            own: self.own & other.own,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Frame {
-    locals: Vec<bool>,
-    stack: Vec<bool>,
+    locals: Vec<Word>,
+    stack: Vec<Word>,
 }
 
 impl Frame {
+    /// Take `n` words. Answers whether one may hold the value.
     fn pop(&mut self, n: usize) -> Option<bool> {
         let at = self.stack.len().checked_sub(n)?;
-        Some(self.stack.drain(at..).fold(false, |a, b| a | b))
+        Some(self.stack.drain(at..).any(|word| word.held))
     }
-    fn push(&mut self, n: usize, flag: bool) {
-        self.stack.extend(std::iter::repeat_n(flag, n));
+    /// Take `n` words that code out of sight may keep.
+    fn give(&mut self, n: usize) -> Option<Vec<Word>> {
+        let at = self.stack.len().checked_sub(n)?;
+        let given: Vec<Word> = self.stack.drain(at..).collect();
+        if given.iter().any(|word| word.array) {
+            let words = self.locals.iter_mut().chain(&mut self.stack);
+            words.for_each(|word| word.own = false);
+        }
+        Some(given)
+    }
+    fn push(&mut self, n: usize, held: bool) {
+        self.stack.extend(std::iter::repeat_n(Word::held(held), n));
     }
     fn join(&mut self, other: &Frame) -> Option<bool> {
         if self.stack.len() != other.stack.len() {
@@ -59,8 +101,9 @@ impl Frame {
             .chain(&mut self.stack)
             .zip(other.locals.iter().chain(&other.stack))
         {
-            changed |= *b && !*a;
-            *a |= b;
+            let both = a.or(*b);
+            changed |= both != *a;
+            *a = both;
         }
         Some(changed)
     }
@@ -81,11 +124,11 @@ pub(super) fn uses(
         return Some(found);
     }
     let mut first = Frame {
-        locals: vec![false; method.locals],
+        locals: vec![Word::default(); method.locals],
         stack: Vec::new(),
     };
     for word in parameters {
-        *first.locals.get_mut(*word)? = true;
+        first.locals.get_mut(*word)?.held = true;
     }
     let mut frames: Vec<Option<Frame>> = vec![None; code.len()];
     frames[0] = Some(first);
@@ -96,7 +139,7 @@ pub(super) fn uses(
         for (_, _, to) in method.handlers.iter().filter(|h| h.0 <= at && at < h.1) {
             let state = Frame {
                 locals: frame.locals.clone(),
-                stack: vec![false],
+                stack: vec![Word::default()],
             };
             enter(&mut frames, &mut work, *to, &state)?;
         }
@@ -107,7 +150,7 @@ pub(super) fn uses(
         for (_, _, to) in method.handlers.iter().filter(|h| h.0 <= at && at < h.1) {
             let state = Frame {
                 locals: frame.locals.clone(),
-                stack: vec![false],
+                stack: vec![Word::default()],
             };
             enter(&mut frames, &mut work, *to, &state)?;
         }
@@ -174,14 +217,19 @@ fn step(
         Some(true)
     };
     let load = |f: &mut Frame, i: usize, n: usize| {
-        let flag = *f.locals.get(i)?;
-        f.push(n, n == 1 && flag);
+        let word = *f.locals.get(i)?;
+        if n == 1 {
+            f.stack.push(word);
+        } else {
+            f.push(n, false);
+        }
         Some(true)
     };
     let store = |f: &mut Frame, i: usize, n: usize| {
-        let flag = f.pop(n)?;
+        let word = *f.stack.last()?;
+        f.pop(n)?;
         for k in 0..n {
-            *f.locals.get_mut(i + k)? = flag;
+            *f.locals.get_mut(i + k)? = if n == 1 { word } else { Word::default() };
         }
         Some(true)
     };
@@ -205,7 +253,12 @@ fn step(
             let i = usize::from(op - 0x1a);
             load(f, i % 4, if matches!(i / 4, 1 | 3) { 2 } else { 1 })
         }
-        0x2e | 0x30 | 0x32..=0x35 => simple(f, 2, 1),
+        0x32 => {
+            let held = f.pop(2)?;
+            f.push(1, held);
+            Some(true)
+        }
+        0x2e | 0x30 | 0x33..=0x35 => simple(f, 2, 1),
         0x2f | 0x31 => simple(f, 2, 2),
         0x36 | 0x38 | 0x3a => store(f, u8_at(1)?, 1),
         0x37 | 0x39 => store(f, u8_at(1)?, 2),
@@ -216,11 +269,17 @@ fn step(
         0x50 | 0x52 => simple(f, 4, 0),
         0x4f | 0x51 | 0x54..=0x56 => simple(f, 3, 0),
         0x53 => {
-            // The array is not followed.
-            if f.pop(1)? {
-                found.insert(Use::Unknown);
+            let value = f.give(1)?[0];
+            f.pop(1)?;
+            let array = f.stack.pop()?;
+            if value.held && !array.own {
+                found.insert(Use::Unknown("an array".into()));
+            } else if value.held {
+                // Every word that may be the array now holds the value.
+                let words = f.locals.iter_mut().chain(&mut f.stack);
+                words.for_each(|word| word.held |= word.array);
             }
-            simple(f, 2, 0)
+            Some(true)
         }
         0x57 => simple(f, 1, 0),
         0x58 => simple(f, 2, 0),
@@ -291,7 +350,7 @@ fn step(
         }
         0xac | 0xad | 0xae | 0xaf | 0xb1 => Some(false),
         0xb0 => {
-            if f.pop(1)? {
+            if f.give(1)?[0].held {
                 found.insert(Use::Return);
             }
             Some(false)
@@ -304,7 +363,7 @@ fn step(
             let (field, ty) = class.member(u16_at(1)?)?;
             let n = words(ty);
             if matches!(op, 0xb3 | 0xb5) {
-                if f.pop(n)? {
+                if f.give(n)?.iter().any(|word| word.held) {
                     found.insert(Use::Field(field));
                 }
                 f.pop(usize::from(op == 0xb5))?;
@@ -318,19 +377,22 @@ fn step(
             let (member, ty) = class.member(u16_at(1)?)?;
             let (parameters, answer) = split(ty)?;
             let n = usize::from(op != 0xb8) + parameters.iter().map(|ty| words(ty)).sum::<usize>();
-            let from = f.stack.len().checked_sub(n)?;
-            let given: Vec<usize> = (0..n).filter(|i| f.stack[from + i]).collect();
-            f.stack.truncate(from);
+            let taken = f.give(n)?;
+            let given: Vec<usize> = (0..n).filter(|i| taken[*i].held).collect();
             let mut flag = origin(Origin::Call(&member));
             if !given.is_empty() {
                 if in_launch(&member.owner) {
                     found.extend(given.into_iter().map(|i| Use::Call(member.clone(), i)));
                 } else {
-                    match library(&member, answer) {
+                    if COLLECTIONS.contains(&member.owner.as_str()) {
+                        let shared = given.iter().filter(|i| **i > 0);
+                        found.extend(shared.map(|i| Use::Shared(member.clone(), *i)));
+                    }
+                    match library(&member, answer, op != 0xb8, &given) {
                         Library::Ends => {}
                         Library::Answer => flag = true,
                         Library::Unknown => {
-                            found.insert(Use::Unknown);
+                            found.insert(Use::Unknown(member.to_string()));
                         }
                     }
                 }
@@ -342,9 +404,8 @@ fn step(
             let (row, ty) = class.dynamic(u16_at(1)?)?;
             let (parameters, answer) = split(ty)?;
             let n = parameters.iter().map(|ty| words(ty)).sum::<usize>();
-            let from = f.stack.len().checked_sub(n)?;
-            let given: Vec<usize> = (0..n).filter(|i| f.stack[from + i]).collect();
-            f.stack.truncate(from);
+            let taken = f.give(n)?;
+            let given: Vec<usize> = (0..n).filter(|i| taken[*i].held).collect();
             // A recipe's own text is part of the string made.
             let mut flag = row
                 .args
@@ -366,19 +427,28 @@ fn step(
                                 );
                             }
                             _ => {
-                                found.insert(Use::Unknown);
+                                found.insert(Use::Unknown("a lambda".into()));
                             }
                         }
                     }
                     _ => {
-                        found.insert(Use::Unknown);
+                        found.insert(Use::Unknown(row.method.to_string()));
                     }
                 }
             }
             f.push(words(answer), flag);
             Some(true)
         }
-        0xbc | 0xbd | 0xbe | 0xc1 => simple(f, 1, 1),
+        0xbd => {
+            f.pop(1)?;
+            f.stack.push(Word {
+                held: false,
+                array: true,
+                own: true,
+            });
+            Some(true)
+        }
+        0xbc | 0xbe | 0xc1 => simple(f, 1, 1),
         0xc0 => Some(true),
         0xc2 | 0xc3 => simple(f, 1, 0),
         0xc4 => {
@@ -397,6 +467,23 @@ fn step(
     }
 }
 
+/// The library's own collections. What a launch's class overrides is asked of that class.
+const COLLECTIONS: [&str; 14] = [
+    "java/lang/Iterable",
+    "java/util/Collection",
+    "java/util/Iterator",
+    "java/util/List",
+    "java/util/Set",
+    "java/util/Map",
+    "java/util/Map$Entry",
+    "java/util/ArrayList",
+    "java/util/HashSet",
+    "java/util/LinkedHashSet",
+    "java/util/HashMap",
+    "java/util/LinkedHashMap",
+    "java/util/concurrent/ConcurrentMap",
+    "java/util/concurrent/ConcurrentHashMap",
+];
 const IDENTIFIER: &str = "Lnet/minecraft/resources/Identifier;";
 const KEEPERS: [&str; 3] = [
     IDENTIFIER,
@@ -404,10 +491,18 @@ const KEEPERS: [&str; 3] = [
     "Lnet/minecraft/tags/TagKey;",
 ];
 
+/// Whether a method of this descriptor answers a game identifier, which names a resource. Code
+/// outside the launch makes no config path of one.
+pub(super) fn keeps(ty: &str) -> bool {
+    let answer = ty.rsplit(')').next();
+    ty.contains(')') && answer.is_some_and(|answer| KEEPERS.contains(&answer))
+}
+
 /// What a member outside the launch's own classes does with a value it is handed, as its receiver
-/// or an argument. `Ends` needs a reason: the member neither keeps the text where the launch's
-/// classes can read it back nor turns it into a file.
-fn library(member: &Member, answer: &str) -> Library {
+/// or an argument. `given`: its words that hold the value, the `receiver` first if it has one.
+/// `Ends` needs a reason: the member neither keeps the text where the launch's classes can read it
+/// back nor turns it into a file. What an exception says is only ever printed.
+fn library(member: &Member, answer: &str, receiver: bool, given: &[usize]) -> Library {
     use Library::{Answer, Ends, Unknown};
     let owner = member.owner.as_str();
     let name = member.key.split('(').next().unwrap_or_default();
@@ -455,17 +550,36 @@ fn library(member: &Member, answer: &str) -> Library {
             "get" | "orElse" | "orElseThrow" | "of" | "ofNullable" => Answer,
             _ => Unknown,
         },
-        // A question about the text, asked of a collection.
-        "java/util/Map"
-        | "java/util/HashMap"
-        | "java/util/Set"
-        | "java/util/HashSet"
-        | "java/util/List"
-        | "java/util/Collection"
-            if matches!(name, "contains" | "containsKey") =>
+        _ if name == "<init>" && (owner.ends_with("Exception") || owner.ends_with("Error")) => Ends,
+        "java/util/Map" | "java/util/List" | "java/util/Set"
+            if !receiver && matches!(name, "of" | "entry") =>
         {
-            Ends
+            Answer
         }
+        _ if receiver && COLLECTIONS.contains(&owner) => match name {
+            // The collection or its iterator holds the text and may hand it out.
+            _ if given == [0]
+                && !member.key.contains("Ljava/util/function/")
+                && !member.key.contains("([") =>
+            {
+                if number {
+                    Ends
+                } else {
+                    Answer
+                }
+            }
+            // A question about the text, asked of a collection.
+            "contains" | "containsKey" | "indexOf" => Ends,
+            "get" | "getOrDefault" if owner.ends_with("Map") => {
+                if given == [1] {
+                    Ends
+                } else {
+                    Answer
+                }
+            }
+            _ => Unknown,
+        },
+        "java/lang/invoke/MethodHandles$Lookup" if given == [2] => Ends,
         _ if owner.starts_with("net/fabricmc/loader/api/") => match name {
             "isModLoaded"
             | "getEntrypoints"
