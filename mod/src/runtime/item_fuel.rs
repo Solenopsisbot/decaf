@@ -21,7 +21,7 @@ use std::sync::Arc;
 use crate::runtime::{
     ClassFile, Host, ITEM_CLASS, ITEM_PROPERTIES_CLASS, ITEM_PROPERTIES_DESC, MethodRef,
     RegistryDeclaration, StdHost, Value, builder_row_mut, expect_ref, game_object, host_ids,
-    jar_object, vanilla_registry_keys,
+    vanilla_registry_keys,
 };
 
 /// The component's id.
@@ -277,12 +277,17 @@ const CONSTRUCTOR_READ: [(&str, &str); 2] = [
 ];
 
 /// SuperMartijn642's Core Lib 1.1.27: its `@WrapWithCondition` drops the initializer of an item
-/// that is one of its own `BaseItem` / `BaseBlockItem`, and of no other. An object of a vanilla
-/// class is neither.
+/// that is `instanceof` one of [`CORE_ITEMS`], and of no other.
 const OWN_ITEMS_ONLY: (&str, &str) = (
     "com/supermartijn642/core/mixin/ItemMixin",
     "e39c3de7eb7275d3fa9d19aef317e01db709dba48c29c2deb83e0f8cf91a9b72",
 );
+
+/// The two classes [`OWN_ITEMS_ONLY`] asks for. Both are the library's own.
+const CORE_ITEMS: [&str; 2] = [
+    "com/supermartijn642/core/item/BaseItem",
+    "com/supermartijn642/core/item/BaseBlockItem",
+];
 
 /// Whether `file`, the mods' own copy of `mixin`, is one of [`CONSTRUCTOR_READ`].
 pub(crate) fn constructor_file_read(mixin: &str, file: &ClassFile) -> bool {
@@ -317,13 +322,10 @@ impl StdHost {
                 && crate::runtime::graph_mixins::digest(hex)
                     .is_some_and(|digest| self.launch_mixin_is(name, &digest))
         };
-        let vanilla_class = expect_ref(item)
-            .and_then(|marker| jar_object::key_class(marker))
-            .is_some_and(|class| class.starts_with("net/minecraft/"));
         let constructor = |mixin: &str| {
             self.item_constructor_read(mixin)
                 || CONSTRUCTOR_READ.into_iter().any(|pin| is(pin, mixin))
-                || vanilla_class && is(OWN_ITEMS_ONLY, mixin)
+                || is(OWN_ITEMS_ONLY, mixin) && self.descends_from(item, &CORE_ITEMS) == Some(false)
         };
         !self.is_neoforge_game_classes()
             && methods
@@ -774,7 +776,10 @@ pub(crate) mod tests {
     /// Whether `demo:guarded`, a wood fuel of `class`, is declared under `mixins`. It stays typed
     /// and counted once, alone, whatever the answer.
     fn declares_wood(mixins: GameMixins, class: &str) -> bool {
-        let mut host = StdHost::new();
+        declares_wood_in(StdHost::new(), mixins, class)
+    }
+
+    fn declares_wood_in(mut host: StdHost, mixins: GameMixins, class: &str) -> bool {
         let builder = builder(&mut host, "guarded", 1);
         fuel(&mut host, &builder, WOOD);
         let item = item(&mut host, &builder, class, 1);
@@ -945,6 +950,69 @@ pub(crate) mod tests {
                     "{name} {class} {found:?}"
                 );
             }
+        }
+    }
+
+    /// The library's Mixin drops the components of its own two classes and what extends them. A
+    /// mod's class is told from those by the class files of its chain.
+    #[test]
+    fn the_library_drops_its_own_items_components_alone() {
+        let class = |name: &str, body: &str| (format!("{name}.java"), body.to_owned());
+        let files = [
+            class(
+                "com/supermartijn642/core/item/BaseItem",
+                "package com.supermartijn642.core.item; \
+                 public class BaseItem extends net.minecraft.world.item.Item {}",
+            ),
+            class(
+                "net/minecraft/world/item/Item",
+                "package net.minecraft.world.item; public class Item {}",
+            ),
+            class(
+                "demo/Plain",
+                "package demo; public class Plain extends net.minecraft.world.item.Item {}",
+            ),
+            class(
+                "demo/Next",
+                "package demo; public class Next extends Plain {}",
+            ),
+            class(
+                "demo/Own",
+                "package demo; public class Own extends com.supermartijn642.core.item.BaseItem {}",
+            ),
+        ];
+        let files: Vec<_> = files
+            .iter()
+            .map(|(p, s)| (p.as_str(), s.as_str()))
+            .collect();
+        let Some(classes) = javac("item-fuel-own", &files) else {
+            return;
+        };
+        let body = "@Inject(method = \"<init>\", at = @At(\"RETURN\")) \
+                    private void h(CallbackInfo ci) {}";
+        for (class, linked, kept) in [
+            ("demo/Plain", true, true),
+            ("demo/Next", true, true),
+            ("demo/Own", true, false),
+            (CORE_ITEMS[0], true, false),
+            (CORE_ITEMS[1], false, false),
+            ("demo/Plain", false, false),
+        ] {
+            let mut host = StdHost::new();
+            if linked {
+                let files = classes
+                    .iter()
+                    .filter(|(name, _)| !name.starts_with("net/"))
+                    .map(|(_, bytes)| ClassFile::parse(bytes).unwrap());
+                host.link_classes("fixture", files).unwrap();
+            }
+            let (name, digest) = OWN_ITEMS_ONLY;
+            let mixins = one_mixin(name, ITEM_CLASS, body, Some(digest)).unwrap();
+            assert_eq!(
+                declares_wood_in(host, mixins, class),
+                kept,
+                "{class} {linked}"
+            );
         }
     }
 
