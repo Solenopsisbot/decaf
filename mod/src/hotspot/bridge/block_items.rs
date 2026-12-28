@@ -232,7 +232,9 @@ impl State {
             && matches!(answer, Value::Host(h) if h.kind() == super::HostKind::RegistryHolder);
         if let [registry, argument, object] = args {
             let key = if holder || route.returns_object_for_identifier(answer, args) {
-                hotspot_api::registration_key(registry, argument)
+                self.backend
+                    .host()
+                    .registration_key(registry, argument)
                     .map(|key| self.backend.host().bind_resource_key(key, None, argument))
             } else if route.kind == RouteKind::Static {
                 self.backend

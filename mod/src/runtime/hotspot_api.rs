@@ -537,15 +537,6 @@ pub fn resource_helper_loader(helper: &Value) -> Option<Value> {
     crate::runtime::client_reload::helper_loader(helper)
 }
 
-/// Registry.register and registerForHolder with an Identifier intern the same key as
-/// ResourceKey.create(registry.key(), identifier) before delegating.
-pub fn registration_key(registry: &Value, identifier: &Value) -> Option<Value> {
-    let registry = crate::runtime::host_registry::registry_id(registry)?;
-    let location = host_ids::identifier_key(identifier)?;
-    crate::runtime::vanilla_registries::is_built_in(registry)
-        .then(|| host_ids::resource_key_named(registry, location))
-}
-
 /// Public ResourceKey.create overload that reads registryName.identifier.
 pub const RESOURCE_KEY_CREATE: &str = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;";
 

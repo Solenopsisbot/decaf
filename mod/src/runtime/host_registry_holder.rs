@@ -1475,6 +1475,16 @@ impl StdHost {
                 && crate::runtime::neoforge_registries::is_built_in(registry))
     }
 
+    /// `Registry.register` and `registerForHolder` with an `Identifier` intern the same key as
+    /// `ResourceKey.create(registry.key(), identifier)` before delegating, and `registry` holds
+    /// that key for the run.
+    pub fn registration_key(&self, registry: &Value, identifier: &Value) -> Option<Value> {
+        let registry = crate::runtime::host_registry::registry_id(registry)?;
+        let location = host_ids::identifier_key(identifier)?;
+        self.keeps_its_entries(registry)
+            .then(|| host_ids::resource_key_named(registry, location))
+    }
+
     /// Whether the row just written by `Registry.register`, `registerForHolder` or
     /// `MappedRegistry#register` holds this very `object` in `registry`, which holds it for the
     /// run. An equal key with another origin is not that allocation. A `String` has no origin
@@ -2710,8 +2720,14 @@ mod tests {
         host.record_observed_registry("probe:custom", "probe:tile".into(), first.clone());
         assert!(!host.is_current_registration(&custom, &first));
         assert!(!host.is_current_registration(&blocks, &first));
-        // One a mod put in the root lives for the run, and so do its entries.
+        let location = host_ids::identifier("probe", "tile");
+        assert!(host.registration_key(&custom, &location).is_none());
+        // One a mod put in the root lives for the run, and so do its entries and their keys.
         host.jar_registries.insert("probe:custom".into());
+        assert_eq!(
+            host.registration_key(&custom, &location),
+            Some(host_ids::resource_key_named("probe:custom", "probe:tile"))
+        );
         assert!(host.is_current_registration(&custom, &first));
         assert!(!host.is_current_registration(&custom, &object("probe/Tile#01")));
         // Many registries hold functional interfaces: the entry is a lambda.

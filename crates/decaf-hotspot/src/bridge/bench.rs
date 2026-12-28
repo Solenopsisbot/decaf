@@ -4512,7 +4512,7 @@ mod tests {
                     with(|s| {
                         let registry = s.decode_value(env, &registry, "Ljava/lang/Object;").unwrap();
                         let location = s.decode_value(env, &id, "Ljava/lang/Object;").unwrap();
-                        let key = horizon_native_java::hotspot_api::registration_key(&registry, &location).unwrap();
+                        let key = s.backend.host().registration_key(&registry, &location).unwrap();
                         let handle = s.handles.id(&key).unwrap();
                         assert_eq!(s.unknown_count(), 0);
                         assert!(s.refusals.is_empty());
