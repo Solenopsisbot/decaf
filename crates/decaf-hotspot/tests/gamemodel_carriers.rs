@@ -10008,6 +10008,140 @@ public class Colors {{
     }
 }
 
+/// A block's builder starts with one loot function, the same object in every builder. Core Lib
+/// reads it through a class tweaker, keeps it and casts it back. A builder that was given another
+/// one, and a call of the function, are counted.
+#[test]
+fn a_block_builders_first_loot_function_is_one_object() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "default-drops";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    let root = s.dir.join(tag);
+    // Compile against the opened signatures only. The launch has the pinned private field and the
+    // access widener below.
+    let api = root.join("compile-only");
+    let resources = "net/minecraft/resources";
+    let sources = [
+        (
+            format!("{resources}/ResourceKey.java"),
+            "package net.minecraft.resources; public class ResourceKey<T> {}",
+        ),
+        (
+            format!("{resources}/DependantName.java"),
+            "package net.minecraft.resources; public interface DependantName<T, V> { V get(ResourceKey<T> id); }",
+        ),
+        (
+            "net/minecraft/world/level/block/state/BlockBehaviour.java".to_owned(),
+            r#"package net.minecraft.world.level.block.state;
+public class BlockBehaviour {
+    public static class Properties {
+        public net.minecraft.resources.DependantName<?, ?> drops;
+        public static native Properties of();
+        public native Properties strength(float value);
+        public native Properties noLootTable();
+        public native Properties overrideDescription(String id);
+    }
+}"#,
+        ),
+    ]
+    .map(|(path, text)| write_file(&api.join(path), text));
+    run(Command::new("javac")
+        .args(["--release", "25", "-d"])
+        .arg(&api)
+        .args(&sources));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    cp.insert(0, api);
+    let facts = dir.join("facts.txt");
+    for (name, body, refused) in [
+        (
+            "drops_kept",
+            r#"
+            Properties first = Properties.of().strength(2.0F);
+            KEPT.set(first.drops);
+            first.overrideDescription("").noLootTable();
+            DependantName<?, ?> kept = (DependantName<?, ?>) KEPT.get();
+            if (kept == null || kept != Properties.of().drops) throw new AssertionError("another object");
+            if (!kept.equals(Properties.of().drops)) throw new AssertionError("not equal");
+            "#,
+            None,
+        ),
+        (
+            "drops_replaced",
+            "KEPT.set(Properties.of().noLootTable().drops); if (KEPT.get() == null) KEPT.remove();",
+            Some("BlockBehaviour$Properties#drops"),
+        ),
+        (
+            "drops_called",
+            "if (Properties.of().drops.get(null) == null) KEPT.remove();",
+            Some("net/minecraft/resources/DependantName#get"),
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &root,
+            name,
+            &cp,
+            "fabric",
+            "probe/Drops.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.resources.DependantName;
+import net.minecraft.world.level.block.state.BlockBehaviour.Properties;
+public class Drops {{
+    private static final ThreadLocal<Object> KEPT = new ThreadLocal<>();
+    public void onInitialize() {{ {body} }}
+}}"#
+            ),
+        );
+        let classes = root.join(format!("mod-{name}/classes"));
+        let id = name.replace('_', "-");
+        write_file(
+            &classes.join("fabric.mod.json"),
+            &format!(
+                r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","accessWidener":"drops.aw","entrypoints":{{"main":["probe.Drops"]}}}}"#
+            ),
+        );
+        write_file(
+            &classes.join("drops.aw"),
+            "accessWidener v2 official\naccessible field net/minecraft/world/level/block/state/BlockBehaviour$Properties drops Lnet/minecraft/resources/DependantName;\n",
+        );
+        run(Command::new("jar")
+            .arg("cf")
+            .arg(&jar)
+            .arg("-C")
+            .arg(&classes)
+            .arg("."));
+        let report = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failures = report["failed"].as_array().unwrap();
+        let Some(call) = refused else {
+            assert!(failures.is_empty(), "{name}: {report}");
+            assert_eq!(hotspot_counts(&report), [], "{name}: {report}");
+            continue;
+        };
+        assert_eq!(failures.len(), 1, "{name}: {report}");
+        assert!(
+            failures[0].as_str().unwrap().contains(call),
+            "{name}: {report}"
+        );
+    }
+}
+
 /// Each `ArmorMaterials` constant is one real record holding what `ArmorMaterials.<clinit>` gave
 /// it: Wover's armor tiers copy the values into materials of their own.
 #[test]

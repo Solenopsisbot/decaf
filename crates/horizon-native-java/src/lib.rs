@@ -99,6 +99,7 @@ mod commons_pair;
 mod concurrent_sync;
 pub mod content;
 mod declarations_content;
+mod default_drops;
 mod default_language;
 pub mod dependencies;
 mod description_id;
@@ -457,9 +458,9 @@ mod vanilla_holders;
 mod vanilla_holders_table;
 mod vanilla_item_data;
 mod vanilla_items;
+mod vanilla_map_colors;
 mod vanilla_poi_types;
 mod vanilla_registries;
-mod vanilla_map_colors;
 mod vanilla_registry_keys;
 mod vanilla_static;
 mod vanilla_values;
@@ -5166,6 +5167,8 @@ pub struct StdHost {
     /// can then change, so from then on a copy of any block is unknown
     /// (`vanilla_copy_sources.rs`, `hotspot_api/blocks/plain_copies.rs`).
     pub(crate) block_properties_exposed: bool,
+    /// `next_property_builder` at the last such call: a builder made later was not in its reach.
+    pub(crate) block_properties_exposed_at: usize,
     /// The call the interpreter is about to dispatch and the numeric arguments it proved do not
     /// come from a counted call (bit `i` for argument `i`, `primitive_origin.rs`): the one call
     /// that may write them as known after [`Self::counted_numeric_answered`]. Taken by the call.
@@ -5792,6 +5795,7 @@ impl StdHost {
             food_inputs: Default::default(),
             counted_numeric_answered: false,
             block_properties_exposed: false,
+            block_properties_exposed_at: 0,
             clean_primitive_args: None,
             tool_inputs: None,
             counted_sites: std::collections::HashSet::new(),
@@ -6477,10 +6481,13 @@ impl StdHost {
         }
         // HotSpot spells a field with a `:` before its descriptor. A widened write of a builder
         // field changes that builder, and its count names none.
-        if r.owner == BLOCK_PROPERTIES_CLASS {
-            self.block_properties_exposed |= !r.descriptor.starts_with('(');
-        } else if answered.strip_prefix(':').unwrap_or(answered) == BLOCK_PROPERTIES_DESC {
+        if if r.owner == BLOCK_PROPERTIES_CLASS {
+            !r.descriptor.starts_with('(')
+        } else {
+            answered.strip_prefix(':').unwrap_or(answered) == BLOCK_PROPERTIES_DESC
+        } {
             self.block_properties_exposed = true;
+            self.block_properties_exposed_at = self.next_property_builder;
         }
     }
 
@@ -11935,6 +11942,9 @@ impl Host for StdHost {
         if let Some(value) = voxel_shape::get_field(receiver, r) {
             return value;
         }
+        if let Some(value) = self.default_drops(receiver, r) {
+            return Ok(value);
+        }
         // A block's centre (`facade_distance.rs`): answered or refused, never neutral.
         if facade_distance::is_made_center(receiver) {
             return self
@@ -15478,6 +15488,7 @@ impl Host for StdHost {
                             (None, None) => row.mark_unknown(copied),
                         }
                         row.mark_uncarried(omissions);
+                        row.drops_copied = r.name == "ofFullCopy";
                     }
                 }
                 Ok(Value::Ref(Some(marker)))

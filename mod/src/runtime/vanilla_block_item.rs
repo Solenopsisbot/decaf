@@ -11,7 +11,8 @@
 //!   (Fabric's `BlockItemTracker` calls `registerBlocks`), unless the game had asked before, which
 //!   nothing here knows. So the block counts from the constructor on, registered or not;
 //! - no mod read the map itself, and none registered a `BlockItem` whose class has its own
-//!   `registerBlocks` or `getBlock`: either could write any row.
+//!   `registerBlocks` or `getBlock`: either could write any row. The driver runs a
+//!   `registerBlocks` that only files the mod's own blocks, and then nothing is given up.
 
 use super::*;
 
@@ -88,6 +89,11 @@ impl StdHost {
     /// that writes rows itself.
     pub fn doubt_vanilla_block_items(&mut self) {
         self.vanilla_rows.written = true;
+    }
+
+    /// Whether a mod's own code may have written any row.
+    pub(crate) fn vanilla_rows_written(&self) -> bool {
+        self.vanilla_rows.written
     }
 
     /// Whether a mod may have replaced the row of the vanilla block `block`. A mod that only took

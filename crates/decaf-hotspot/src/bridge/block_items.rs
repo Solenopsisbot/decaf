@@ -219,8 +219,9 @@ impl State {
         lanes: Option<&[i64]>,
         answer: &Value,
     ) -> Result<Option<Registration>, Fail> {
-        self.doubt_rows_of(env, args)?;
-        if super::placeholder_call(answer).is_some() {
+        let counted = super::placeholder_call(answer).is_some();
+        self.doubt_rows_of(env, args, !counted)?;
+        if counted {
             return Ok(None);
         }
         self.retain_registered_product(env, route, args, lanes, answer)?;

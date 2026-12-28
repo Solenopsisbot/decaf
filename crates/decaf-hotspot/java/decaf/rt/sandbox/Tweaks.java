@@ -352,6 +352,7 @@ public final class Tweaks {
     private static final MethodHandle COUNTED;
     private static final MethodHandle REQUIRE_RECEIVER;
     private static final MethodHandle BUILDER_WRITE;
+    private static final MethodHandle BLOCK_DROPS;
 
     static {
         try {
@@ -362,6 +363,8 @@ public final class Tweaks {
                     MethodType.methodType(Object.class, Object.class));
             BUILDER_WRITE = lookup.findStatic(Boundary.class, "countBuilderWrite",
                     MethodType.methodType(void.class, Object.class, Object.class, String.class, String.class, String.class));
+            BLOCK_DROPS = lookup.findStatic(Tweaks.class, "blockDrops",
+                    MethodType.methodType(Object.class, Object.class, String.class, String.class, String.class, Class.class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -378,6 +381,9 @@ public final class Tweaks {
      * emitted site is the same as before. The map color's site may name a mod's subclass as its owner,
      * so its owner is not compared: the host finds the builder itself.
      *
+     * <p>A read of a block builder's {@code drops} is answered while the builder still holds what its
+     * constructor stored ({@link Bridge#blockDrops}), and counted like any other from then on.
+     *
      * <p>A read of {@code PoiTypes.TYPE_BY_STATE} is counted like any other, and its placeholder also
      * takes the writes the bridge can keep ({@link PoiMapWrites}).
      */
@@ -391,6 +397,12 @@ public final class Tweaks {
             MethodHandle write = MethodHandles.insertArguments(BUILDER_WRITE, 2, owner, name, desc);
             return new ConstantCallSite(MethodHandles.filterArguments(write, 0, REQUIRE_RECEIVER).asType(type));
         }
+        if (instance != 0 && result != void.class
+                && owner.equals("net/minecraft/world/level/block/state/BlockBehaviour$Properties")
+                && (name + desc).equals("drops:Lnet/minecraft/resources/DependantName;")) {
+            MethodHandle read = MethodHandles.insertArguments(BLOCK_DROPS, 1, owner, name, desc, result);
+            return new ConstantCallSite(MethodHandles.filterArguments(read, 0, REQUIRE_RECEIVER).asType(type));
+        }
         MethodHandle answer = MethodHandles.insertArguments(COUNTED, 0, owner, name, desc, result)
                 .asType(MethodType.methodType(result));
         answer = MethodHandles.dropArguments(answer, 0, type.parameterList());
@@ -398,6 +410,11 @@ public final class Tweaks {
         // is inaccessible. A null receiver throws before any count. Static arguments may be null.
         if (instance != 0) answer = MethodHandles.filterArguments(answer, 0, REQUIRE_RECEIVER);
         return new ConstantCallSite(answer);
+    }
+
+    private static Object blockDrops(Object builder, String owner, String name, String desc, Class<?> result) {
+        Object drops = Placeholders.isPlaceholder(builder) ? null : Bridge.blockDrops(builder);
+        return drops != null ? drops : answer(owner, name, desc, result);
     }
 
     private static Object answer(String owner, String name, String desc, Class<?> result) {

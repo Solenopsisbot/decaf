@@ -4306,6 +4306,25 @@ impl StdHost {
         })
     }
 
+    /// Whether no Mixin on `owner` may store its field `name` at all, from any member it adds or
+    /// changes or through a setter it adds. For a field that is not final. By the same rule as
+    /// [`Self::game_method_untouched`].
+    pub(crate) fn game_field_never_stored(
+        &self,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+    ) -> bool {
+        self.game_field_untouched(owner, name, descriptor)
+            && self.game_member_untouched(owner, &format!("store of {name}:{descriptor}"), &|m| {
+                m.summary
+                    .members
+                    .iter()
+                    .any(|member| member.effects.may_write(name, descriptor))
+                    .then(|| "a member may store it".to_owned())
+            })
+    }
+
     /// Whether no Mixin's field initializer may store `owner`'s instance field `name`, by the same
     /// rule as [`Self::game_method_untouched`]. Initializers are merged into `owner`'s own
     /// constructors, where the JVM allows a final field to be stored again, so neither
@@ -5745,6 +5764,85 @@ mod tests {
         assert!(!kept(init(), "<clinit>", None, false, true));
         assert!(!kept(inject(), "<clinit>", None, false, false));
         assert!(!kept(inject(), "appendHoverText", None, true, false));
+    }
+
+    /// A field that is not final is given up for a store in any member the Mixin has, whatever
+    /// method it runs in.
+    #[test]
+    fn a_plain_field_is_never_stored_unless_a_member_may_store_it() {
+        use crate::mixin_handlers::Effects;
+        const DROPS: &str = "Lnet/minecraft/resources/DependantName;";
+        let kept = |role: Role, descriptor: &str, writes: Option<&str>, cut: bool| {
+            let effects = Effects {
+                writes: writes
+                    .map(|name| FieldKey {
+                        owner: Owner::Target,
+                        name: name.to_owned(),
+                        descriptor: DROPS.to_owned(),
+                    })
+                    .into_iter()
+                    .collect(),
+                cut,
+                ..Effects::default()
+            };
+            let summary = MixinSummary {
+                mixin: "demo/M".into(),
+                targets: vec![PROPS.to_owned()],
+                interfaces: Vec::new(),
+                added_fields: Vec::new(),
+                mutable: Vec::new(),
+                members: vec![MemberSummary {
+                    name: "member".into(),
+                    descriptor: descriptor.into(),
+                    access: 0,
+                    role,
+                    selectors: vec![Selector::Exact {
+                        name: "drops".into(),
+                        descriptor: None,
+                    }],
+                    points: vec![Point::Return],
+                    cancellable: false,
+                    effects,
+                }],
+                opaque: None,
+            };
+            let mixin = SelectedMixin {
+                mod_id: "demo".into(),
+                summary: Arc::new(summary),
+                expressions: BTreeMap::new(),
+                unique: BTreeSet::new(),
+                statics_kept: BTreeMap::new(),
+                property_code_kept: false,
+                empty_mixin_chain: false,
+                appends_pose: false,
+                placement_read_kept: false,
+                place_settings_kept: false,
+                super_mixin: None,
+                client_fields: None,
+                main_argument_unread: BTreeSet::new(),
+                late_client_injector: false,
+                lazy_biome_codec: false,
+                locked_pool_codec: false,
+                ingredient_codec: false,
+                item_constructor_read: false,
+                separate_biome_codecs: false,
+            };
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(Selection {
+                by_target: [(PROPS.to_owned(), vec![Arc::new(mixin)])].into(),
+                ..Selection::default()
+            })));
+            host.game_field_never_stored(PROPS, "drops", DROPS)
+        };
+        let getter = format!("(){DROPS}");
+        let setter = format!("({DROPS})V");
+        assert!(kept(Role::Accessor, &getter, None, false));
+        assert!(kept(Role::Merged, "()V", Some("own"), false));
+        assert!(!kept(Role::Accessor, &setter, None, false));
+        assert!(!kept(Role::Merged, "()V", Some("drops"), false));
+        assert!(!kept(Role::Merged, "()V", None, true));
+        let inject = Role::Injector("Inject".to_owned());
+        assert!(!kept(inject, "()V", Some("drops"), false));
     }
 
     /// Which readable edits leave `EntityTypes` fields distinct and prove the bootstrap ran. The

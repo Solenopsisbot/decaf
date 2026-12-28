@@ -3837,6 +3837,8 @@ mod tests {
             "vanilla_rows",
             // A flag recording whether a block builder escaped. It keeps no Java handle.
             "block_properties_exposed",
+            // The serial of the next builder when it last did. A number.
+            "block_properties_exposed_at",
             // Refusals at the pose interface set a bool, independent of the player object.
             "pose_input_asked",
             // Static registry ids and hook state, and a method plus two offsets.

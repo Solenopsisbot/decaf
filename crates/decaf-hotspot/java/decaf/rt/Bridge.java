@@ -293,6 +293,19 @@ public final class Bridge {
         }
     }
 
+    /**
+     * The loot function a {@code BlockBehaviour.Properties} holds, when it is known to be the one its
+     * constructor stores. Null, with nothing counted, when it is not.
+     */
+    public static native Object blockDrops(Object builder);
+
+    /**
+     * {@link decaf.rt.placeholder.BlockItemRows}: keep {@code item} as the item of the mod's own
+     * {@code block}. Whether that block is known to have had no row; an operand the bridge does
+     * not model is refused.
+     */
+    public static native boolean putBlockItemRow(Object block, Object item);
+
     /** False when the call is not modelled for these operands; then nothing was written. */
     private static native boolean recordPoiStates(Object holder, Object states);
 

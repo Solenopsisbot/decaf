@@ -380,6 +380,8 @@ pub enum HostKind {
     Aabb,
     /// A canonical Minecraft 26.3 `BooleanOp` constant (`voxel_shape.rs`).
     BooleanOp,
+    /// The function a block's builder starts with for its loot table (`default_drops.rs`).
+    DefaultDrops,
     /// A modelled Minecraft 26.3 `CollisionContext` (`CollisionContext.empty()`).
     CollisionContext,
     /// `net.minecraft.references.BlockItemId`: key the block and item ids'
@@ -1728,6 +1730,16 @@ const KINDS: &[KindInfo] = &[
         },
         canonical: always_canonical,
         methods: &crate::runtime::voxel_shape::BOOLEAN_OP_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::DefaultDrops,
+        tag: "ddrop",
+        class: ClassRule::Unknown {
+            declared: crate::runtime::default_drops::declared_types,
+        },
+        // One lambda that captures nothing: its call site makes one object.
+        canonical: always_canonical,
+        methods: &crate::runtime::host_events::DECLARED_TYPE_METHODS,
     },
     KindInfo {
         kind: HostKind::CollisionContext,

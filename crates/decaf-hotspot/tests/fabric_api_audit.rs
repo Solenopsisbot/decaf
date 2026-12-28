@@ -4922,6 +4922,108 @@ fn door_probe_direct_template() {
     }
 }
 
+/// Fabric's `BlockItemTracker` hands a registered item `Item.BY_BLOCK`. An item's own
+/// `registerBlocks` (Farmer's Delight's tomato seeds) runs inside the registration and may file
+/// other blocks of its mod. Any other use of the map is refused, and vanilla's rows with it.
+#[test]
+#[ignore = "needs pinned Fabric and Minecraft inputs"]
+fn an_items_own_register_blocks_runs_when_it_is_registered() {
+    const MEMBERS: &str = r#"
+    static net.minecraft.world.level.block.Block block(String name) {
+        return new net.minecraft.world.level.block.Block(
+            net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().setId(
+                ResourceKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("entityprobe", name))));
+    }
+    static final net.minecraft.world.level.block.Block FIRST = block("first"), SECOND = block("second");
+    static final java.util.List<String> RAN = new java.util.ArrayList<>();
+    static class Seeds extends net.minecraft.world.item.BlockItem {
+        Seeds() {
+            super(FIRST, new net.minecraft.world.item.Item.Properties().setId(ResourceKey.create(
+                Registries.ITEM, Identifier.fromNamespaceAndPath("entityprobe", "seeds"))));
+        }
+        void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {}
+        @Override public void registerBlocks(
+                java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map,
+                net.minecraft.world.item.Item item) {
+            super.registerBlocks(map, item);
+            if (item != this) throw new AssertionError("another item");
+            more(map);
+            RAN.add("rows");
+        }
+    }
+    static void add(Seeds seeds) {
+        Registry.register(BuiltInRegistries.ITEM, Identifier.fromNamespaceAndPath("entityprobe", "seeds"), seeds);
+        RAN.add("registered");
+    }
+    static void melon() {
+        if (net.minecraft.world.level.block.Blocks.MELON.asItem() != net.minecraft.world.item.Items.MELON)
+            throw new AssertionError("melon");
+    }"#;
+    let run = |body: &str| entity_probe_with(body, "", MEMBERS, "");
+
+    let filed = run(r#"
+        Seeds seeds = new Seeds() {
+            @Override void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {
+                if (map.put(SECOND, this) != null) throw new AssertionError("a row before");
+            }
+        };
+        add(seeds);
+        if (!RAN.equals(java.util.List.of("rows", "registered"))) throw new AssertionError(RAN);
+        if (FIRST.asItem() != seeds || SECOND.asItem() != seeds) throw new AssertionError("rows");
+        melon();
+    "#);
+    assert_eq!(probe_results(&filed), [true], "{filed}");
+    assert_eq!(filed["failed"], json!([]), "{filed}");
+    let calls = probe_calls(&filed);
+    assert!(
+        !calls
+            .iter()
+            .any(|(call, _)| call.contains("BY_BLOCK") || call.contains("asItem")),
+        "{calls:?}"
+    );
+
+    // The game's exception is the mod's own.
+    let thrown = run(r#"
+        try {
+            add(new Seeds() {
+                @Override void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {
+                    throw new IllegalStateException("own");
+                }
+            });
+        } catch (IllegalStateException e) {
+            if (!"own".equals(e.getMessage())) throw e;
+            RAN.add("thrown");
+        }
+        if (!RAN.equals(java.util.List.of("thrown"))) throw new AssertionError(RAN);
+    "#);
+    assert_eq!(probe_results(&thrown), [true], "{thrown}");
+
+    for (more, used) in [
+        (
+            "map.put(net.minecraft.world.level.block.Blocks.MELON, this);",
+            "Item.BY_BLOCK.put of a row the host cannot keep",
+        ),
+        (
+            "if (map.size() == 0) RAN.clear();",
+            "java/util/Map#size()I: unknown value from counted host call net/minecraft/world/item/Item#BY_BLOCK",
+        ),
+        (
+            "if (map.put(FIRST, this) == this) RAN.clear();",
+            "unknown value from counted host call net/minecraft/world/item/Item#BY_BLOCK.put",
+        ),
+    ] {
+        let seeds = format!(
+            "new Seeds() {{ @Override void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {{ {more} }} }}"
+        );
+        let refused = run(&format!("add({seeds});"));
+        assert_eq!(probe_results(&refused), [false], "{more}: {refused}");
+        assert!(
+            refused["failed"][0].as_str().unwrap().contains(used),
+            "{more}: {refused}"
+        );
+    }
+}
+
 fn entity_probe(body: &str, config_name: &str) -> Value {
     entity_probe_with(
         body,

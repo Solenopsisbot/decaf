@@ -30,6 +30,7 @@ mod colors;
 pub(crate) mod command_source;
 mod component_fields;
 mod consumables;
+mod default_drops;
 mod dispenser;
 mod effect_proofs;
 mod entity_data;
@@ -234,6 +235,9 @@ pub struct State {
     /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
     /// Released automatically when `State` drops at session end.
     session_pins: BTreeMap<i64, GlobalRef>,
+    /// Registered items whose own `registerBlocks` runs once the state is released
+    /// (`block_item_put.rs`).
+    row_writers: Vec<GlobalRef>,
     /// The record made for each `ArmorMaterials` constant read so far, by its pinned handle
     /// (`equipment.rs`).
     vanilla_materials: [Option<i64>; 9],
@@ -2590,6 +2594,7 @@ impl State {
             schema_flag: Default::default(),
             server_class: None,
             session_pins: BTreeMap::new(),
+            row_writers: Vec::new(),
             vanilla_materials: [None; 9],
             item_values: item_values::Session::default(),
             vec3: vec3_values::Coordinates::default(),
@@ -11195,7 +11200,11 @@ fn native_object<'l>(
         let mut stream = None;
         let mut attachment = None;
         let mut float_factory = None;
-        let (answer, ty, pin, counted_static_field) = match retrying(env, call) {
+        let produced = retrying(env, call).and_then(|produced| {
+            block_item_put::write_rows(env)?;
+            Ok(produced)
+        });
+        let (answer, ty, pin, counted_static_field) = match produced {
             Ok(Produced::FromEnum(value, ty, supplier)) => {
                 if !env
                     .get_static_field("decaf/rt/sandbox/Rewrite", "GUARDED", "Z")
@@ -12236,7 +12245,10 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
 fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
     matches!(
         kind,
-        HostKind::FabricLoaderInstance | HostKind::FabricMappingResolver
+        HostKind::FabricLoaderInstance
+            | HostKind::FabricMappingResolver
+            // The one lambda object its call site keeps for the run.
+            | HostKind::DefaultDrops
     ) || (loader_exact
         && (crate::loader::exact::is_loader_singleton_kind(kind)
             || kind == HostKind::FabricExactCustomValues
@@ -15262,6 +15274,16 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "countAndRefuse",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ldecaf/rt/Refused;",
             count_and_refuse as *mut std::ffi::c_void,
+        ),
+        native(
+            "blockDrops",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            default_drops::block_drops as *mut std::ffi::c_void,
+        ),
+        native(
+            "putBlockItemRow",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            block_item_put::put_row as *mut std::ffi::c_void,
         ),
         native(
             "recordPoiStates",
