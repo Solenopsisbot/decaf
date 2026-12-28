@@ -960,6 +960,10 @@ fn interpreter(jar: &Path) -> (Result<(), NativeError>, Vec<(String, usize)>) {
 }
 
 fn hotspot(s: &Surface, jar: &Path) -> Value {
+    hotspot_with(s, jar, "-Ddecaf.rewrite.cache=off")
+}
+
+fn hotspot_with(s: &Surface, jar: &Path, opts: &str) -> Value {
     let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
     command
         .current_dir(&s.dir)
@@ -967,7 +971,7 @@ fn hotspot(s: &Surface, jar: &Path) -> Value {
         .arg(&s.facts)
         .env("DECAF_SPIKE_FACTS", "1")
         .args(["--cp", "runtime:shims:libs"])
-        .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off");
+        .env("DECAF_JVM_OPTS", opts);
     let output = command.arg(jar).output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let report: Value = stdout
@@ -21366,6 +21370,13 @@ fn the_empty_bees_record_is_the_same_across_repeated_reads() {
 /// a launch that has to rewrite its classes takes more than one that finds them cached.
 fn loop_registrations(name: &str, draws: usize, body: &str) -> Value {
     let s = surface();
+    let report = hotspot(s, &loop_jar(s, name, draws, body));
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(report["report_refused"], Value::Null, "{report}");
+    report
+}
+
+fn loop_jar(s: &Surface, name: &str, draws: usize, body: &str) -> PathBuf {
     let body = format!(
         r#"class Kind {{ final String id; Kind(String id) {{ this.id = id; }} }}
         Consumer<String> register = id -> {{
@@ -21376,9 +21387,7 @@ fn loop_registrations(name: &str, draws: usize, body: &str) -> Value {
         for (int i = 0; i < {draws}; i++) System.identityHashCode(new Object());
         {body}"#
     );
-    let report = hotspot(s, &mod_jar(s, &format!("{name}_{draws}"), "1.0.0", &body));
-    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
-    report
+    mod_jar(s, &format!("{name}_{draws}"), "1.0.0", &body)
 }
 
 fn registered(report: &Value) -> Vec<&str> {
@@ -21471,6 +21480,180 @@ fn registrations_in_a_fixed_order_keep_it() {
     }
 }
 
+/// Every form in `oracle/OrderForms.java`, in eight launches whose identity hashes and salts differ.
+/// What the report shows and what it says of the order is the same in all of them. The rows of a
+/// table with no order are one run from the first to the last, whatever took them from it.
+#[test]
+fn every_way_through_a_table_with_no_order_is_reported_alike_in_every_launch() {
+    let s = surface();
+    let reports: Vec<_> = (0..8)
+        .map(|draws: usize| {
+            let body = include_str!("oracle/OrderForms.java").replace("DRAWS", &draws.to_string());
+            hotspot(
+                s,
+                &mod_jar(s, &format!("order_forms_{draws}"), "1.0.0", &body),
+            )
+        })
+        .collect();
+    for report in &reports {
+        assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+        assert_eq!(report["report_refused"], Value::Null, "{report}");
+        for field in ["registrations", "registration_order_unknown"] {
+            assert_eq!(report[field], reports[0][field], "{field}");
+        }
+    }
+
+    // `registrations` lists the rows of a run by id. A fence is in no run.
+    let rows = registered(&reports[0]);
+    let fences: Vec<_> = (0..rows.len())
+        .filter(|&row| rows[row].ends_with("/fence"))
+        .collect();
+    let ends = fences.iter().skip(1).copied().chain([rows.len()]);
+    let expected: Vec<_> = fences
+        .iter()
+        .zip(ends)
+        .filter(|(fence, _)| rows[**fence].starts_with("demo:without_"))
+        .map(|(fence, end)| (rows[fence + 1], fence + 1, end - fence - 1))
+        .collect();
+    assert!(expected.len() > 40 && expected.len() < fences.len());
+    let number = |value: &Value| value.as_u64().unwrap() as usize;
+    let runs = reports[0]["registration_order_unknown"].as_array().unwrap();
+    let runs: Vec<_> = runs
+        .iter()
+        .map(|run| {
+            (
+                rows[number(&run["first"])],
+                number(&run["first"]),
+                number(&run["count"]),
+            )
+        })
+        .collect();
+    assert_eq!(runs, expected);
+
+    // Most of them did run in more than one order: the launches would show nothing otherwise.
+    let varied = (0..runs.len()).filter(|&run| {
+        let order = |report: &Value| report["registration_order_happened"][run]["order"].clone();
+        reports
+            .iter()
+            .any(|report| order(report) != order(&reports[0]))
+    });
+    let varied = varied.count();
+    assert!(varied > 35, "{varied} of {} forms", runs.len());
+}
+
+/// C2 takes the iterator of a hot loop apart, and its frame then shows no iterator. The loop is
+/// marked or the report is refused: a hot `tryAdvance` was neither.
+#[test]
+fn registrations_of_a_hot_loop_are_marked_or_refused() {
+    let s = surface();
+    let body = r#"
+        class Hot {
+            static int mode;
+            static void step(Kind kind, Consumer<String> register) {
+                if (mode == 2) register.accept(kind.id);
+            }
+            static void advance(Set<Kind> kinds, Consumer<String> register) {
+                Spliterator<Kind> all = kinds.spliterator();
+                while (all.tryAdvance(kind -> step(kind, register)));
+            }
+        }
+        Set<Kind> kinds = new HashSet<>();
+        for (String id : ids) kinds.add(new Kind(id));
+        for (int i = 0; i < 60_000; i++) { Hot.mode = i & 1; Hot.advance(kinds, register); }
+        Hot.mode = 2;
+        Hot.advance(kinds, register);"#;
+    let opts = "-Ddecaf.rewrite.cache=off -XX:TieredStopAtLevel=4 -Xbatch -XX:CompileCommand=quiet \
+        -XX:CompileCommand=dontinline,probe.Mod$1Hot::*";
+    let report = hotspot_with(s, &loop_jar(s, "hot_loop", 0, body), opts);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(registered(&report).len(), 10);
+    match report["report_refused"].as_str() {
+        None => assert_eq!(
+            report["registration_order_unknown"],
+            serde_json::json!([{"first": 0, "count": 10,
+                "reason": "identity hash of probe.Mod$1Kind"}])
+        ),
+        Some(why) => {
+            assert!(
+                why.contains("compiled code hides the iterator of "),
+                "{why}"
+            );
+            assert_eq!(report["verdict"], "refused");
+        }
+    }
+
+    // The same loop over strings has an order. It is never marked, and refused at most.
+    let jar = loop_jar(
+        s,
+        "hot_loop_strings",
+        0,
+        &body
+            .replace("new Kind(id)", "id")
+            .replace("kind.id", "kind")
+            .replace("Kind", "String"),
+    );
+    let report = hotspot_with(s, &jar, opts);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(registered(&report).len(), 10);
+    assert_eq!(report["registration_order_unknown"], serde_json::json!([]));
+    if let Some(why) = report["report_refused"].as_str() {
+        assert!(
+            why.contains("compiled code hides the iterator of "),
+            "{why}"
+        );
+    }
+}
+
+/// When the detector fails, no row says whether its order is known. That is the driver's failure:
+/// the report is refused, and the rows stay as they were registered.
+#[test]
+fn a_registering_loop_that_was_not_read_refuses_the_report() {
+    let s = surface();
+    let source = write_file(
+        &s.dir
+            .join("no-hash-order-src/decaf/rt/sandbox/HashOrder.java"),
+        r#"package decaf.rt.sandbox;
+public final class HashOrder {
+    public static String observe(java.lang.invoke.MethodHandles.Lookup trusted) {
+        throw new IllegalStateException("a frame was not read");
+    }
+}"#,
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-d"])
+        .arg(s.dir.join("no-hash-order"))
+        .arg(&source));
+    let body = "for (String id : ids) register.accept(id);";
+    let output = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .current_dir(&s.dir)
+        .args(["run", "--kind", "main", "--facts"])
+        .arg(&s.facts)
+        .env("DECAF_SPIKE_FACTS", "1")
+        .args(["--cp", "no-hash-order:runtime:shims:libs"])
+        .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off")
+        .arg(loop_jar(s, "unread_loop", 0, body))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: Value = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap();
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert_eq!(
+        report["report_refused"],
+        "registration order: the loops around 10 registrations were not read: \
+         java.lang.IllegalStateException: a frame was not read"
+    );
+    assert_eq!(
+        registered(&report),
+        ["m", "c", "k", "a", "z", "f", "q", "b", "x", "e"].map(|id| format!("demo:{id}"))
+    );
+    assert_eq!(report["registration_order_unknown"], serde_json::json!([]));
+}
+
 /// `decaf.rt.sandbox.HashOrder` itself, interpreted and compiled: a compiled frame drops the locals
 /// it no longer needs, and an interpreted one keeps the iterator of a loop it has left.
 #[test]
@@ -21485,8 +21668,24 @@ fn hash_order_reads_live_loops_in_every_tier() {
         .arg(&classes)
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/HashOrderProbe.java")));
     let cp = std::env::join_paths([&runtime, &classes]).unwrap();
-    for mode in [&["-Xint"][..], &["-Xcomp", "-XX:TieredStopAtLevel=1"], &[]] {
-        run(Command::new("java")
+    // C2 keeps the fields of an iterator in registers and shows its slot as null. That is an error,
+    // where the loop would be missed.
+    let hiding = [
+        "-XX:TieredStopAtLevel=4",
+        // The loop waits for its compiler, however busy the machine is.
+        "-Xbatch",
+        "-XX:CompileCommand=quiet",
+        "-XX:CompileCommand=dontinline,HashOrderProbe::slow",
+        "-XX:CompileCommand=dontinline,HashOrderProbe::hot*",
+    ];
+    for mode in [
+        &["-Xint"][..],
+        &["-Xcomp", "-XX:TieredStopAtLevel=1"],
+        &["-Xcomp", "-XX:TieredStopAtLevel=4"],
+        &["-XX:TieredStopAtLevel=4"],
+        &hiding,
+    ] {
+        let output = Command::new("java")
             .args(mode)
             .args([
                 "--add-opens",
@@ -21494,6 +21693,20 @@ fn hash_order_reads_live_loops_in_every_tier() {
                 "-cp",
             ])
             .arg(&cp)
-            .arg("HashOrderProbe"));
+            .arg("HashOrderProbe")
+            .args(mode.contains(&"-Xcomp").then_some("compiled"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.ends_with("ok\n"),
+            "{mode:?}: {text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if mode == hiding {
+            for form in ["for", "list"] {
+                assert!(text.contains(&format!("hidden: {form}\n")), "{text}");
+            }
+        }
     }
 }
