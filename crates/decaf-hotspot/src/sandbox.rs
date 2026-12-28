@@ -1350,6 +1350,8 @@ enum IoAnswer {
     /// The interpreter counted the call and answered a placeholder (#705): `FileStreams`
     /// hands the mod a placeholder of the declared type, or refuses at return.
     Counted,
+    /// The open fails as the kernel's `ENOENT` (`StreamVerdict::Missing`): `FileStreams` throws.
+    Missing,
 }
 
 /// `Boundary.io`: run one JDK file-stream member through the model session's interpreter,
@@ -1761,7 +1763,7 @@ fn stream_call(
         Some(file) if closes => {
             match ctx.stream_verdict(false, call, table_key.as_deref(), &values) {
                 StreamVerdict::Answer => StreamVerdict::Answer,
-                StreamVerdict::Count { .. } => StreamVerdict::Count {
+                StreamVerdict::Count { .. } | StreamVerdict::Missing => StreamVerdict::Count {
                     writes: file.clone(),
                     file: file.clone(),
                 },
@@ -1778,6 +1780,9 @@ fn stream_call(
             &values,
         ),
     };
+    if verdict == StreamVerdict::Missing {
+        return Ok((IoAnswer::Missing, vec![None; operands.len()]));
+    }
     if let StreamVerdict::Count { writes, file } = verdict {
         if horizon_native_java::epoch_ladder::causes_on()
             && call.owner == "java/nio/file/Files"
@@ -1956,10 +1961,14 @@ fn io_answer<'l>(env: &mut JNIEnv<'l>, answer: IoAnswer) -> jni::errors::Result<
                 &[JValue::Long(l)],
             )?
             .l(),
-        IoAnswer::Counted => env
+        IoAnswer::Counted | IoAnswer::Missing => env
             .get_static_field(
                 "decaf/rt/sandbox/FileStreams",
-                "COUNTED",
+                if matches!(answer, IoAnswer::Missing) {
+                    "MISSING"
+                } else {
+                    "COUNTED"
+                },
                 "Ljava/lang/Object;",
             )?
             .l(),
@@ -3130,16 +3139,11 @@ mod tests {
             ("outputTruncates", "[7]", &[], Some(&[])),
             ("inputBytes", "6 10 2[20, 30] 1 [50, -1] -1", &[], Some(&[])),
             (
+                // The interpreter, frozen, counts this open and `openChecks`' missing ones.
                 "inputMissing",
-                "opened",
-                &[
-                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileInputStream#close()V", 1),
-                ],
-                Some(&[
-                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileInputStream#close()V", 1),
-                ]),
+                "java.io.FileNotFoundException: config/h6-fs-missing.bin (No such file or directory)",
+                &[],
+                None,
             ),
             (
                 "writeAfterClose",
@@ -3260,27 +3264,17 @@ mod tests {
             ),
             (
                 "openChecks",
-                "opened|opened|opened|opened|opened|opened|false",
+                "java.io.FileNotFoundException: config/h6-fs-none.bin (No such file or directory)|java.io.FileNotFoundException: config/h6-fs-none.bin (No such file or directory)|opened|java.io.FileNotFoundException: config/h6-fs-nope/x.txt (No such file or directory)|opened|opened|false",
                 &[
-                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 2),
+                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
                     ("java/io/FileOutputStream#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 2),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
                     (
                         "java/nio/file/Files#isDirectory(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
                         1,
                     ),
                 ],
-                Some(&[
-                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 2),
-                    ("java/io/FileOutputStream#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 2),
-                    (
-                        "java/nio/file/Files#isDirectory(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
-                        1,
-                    ),
-                ]),
+                None,
             ),
             (
                 "writerChecks",
@@ -3897,6 +3891,23 @@ mod tests {
                 "null|null|0|[h6-fs-r11-a.txt]|1:config/h6-fs-r11-one/h6-fs-r11-a.txt",
                 &[],
                 Some(&[]),
+            ),
+            // The open finds nothing: the JDK's exception with this process's own `strerror`
+            // text (the interpreter, frozen, counts it).
+            (
+                "missingOpens",
+                "java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.nio.file.NoSuchFileException: config/fp-nope/x|false|0",
+                &[],
+                None,
+            ),
+            (
+                "missingNot",
+                "opened|opened|opened",
+                &[
+                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
+                ],
+                None,
             ),
             // A loop that only skips folders cannot tell their order (`ListingLoops`); the
             // interpreter, frozen, counts every listing of two or more.

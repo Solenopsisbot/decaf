@@ -1150,9 +1150,15 @@ call before the interpreter sees it.
   - A counted write (a lone surrogate from `write(int)` or `write(char[])`, an unmodelled open
     option, a counted append, copy or move) sets the epoch ("Files", rule 1). Nothing makes a
     path known again.
-  - Opening a missing file, a directory, or a file under a missing parent is counted: the JDK's
-    `FileNotFoundException` message (`"(No such file or directory)"`, `"(Is a directory)"`) comes
-    from the OS. So is an unseeded path outside the modelled directories.
+  - Opening a directory, a missing file or a file under a missing parent is counted in the
+    interpreter: the JDK's `FileNotFoundException` message (`"(No such file or directory)"`,
+    `"(Is a directory)"`) comes from the OS. So is an unseeded path outside the modelled
+    directories. HotSpot answers the missing ones (`StreamVerdict::Missing`): a constructor that
+    reads a known-missing file, or writes (or appends) below a known-missing folder, throws the
+    JDK's exception with the path as given and the text this same process's JDK gives for a path
+    that is not there, so the wording and the locale are the launch's own. Nothing is created
+    and no path becomes unknown. `Files.newBufferedWriter` fails on the same open with
+    `NoSuchFileException`. A regular file above the path, a doubled `/` and Windows stay counted.
   - A `FileReader` with a charset other than UTF-8 is counted. After `close`, `read`, `ready`
     and `skip` throw `IOException("Stream closed")`.
   - **Text constructors, by allow-list (review round 8).** In the interpreter one check

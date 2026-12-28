@@ -19,6 +19,7 @@ import java.nio.CharBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.Charset;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -58,6 +59,30 @@ public final class FileStreams {
 
     /** {@code Boundary.io}'s answer for a counted call whose interpreter answer is a placeholder. */
     static final Object COUNTED = new Object();
+
+    /** {@code Boundary.io}'s answer for a constructor whose open finds no file, or no folder to create one in. */
+    static final Object MISSING = new Object();
+
+    /**
+     * The text the JDK puts after a path that is not there, as {@code open} fails in this process:
+     * {@code strerror}'s, in the launch's own locale. The JDK makes it here for a path of ours.
+     * Null where it cannot be read so (Windows words a missing file and a missing folder apart).
+     */
+    private static final class NotThere {
+        static final String REASON = reason();
+
+        private static String reason() {
+            if (File.separatorChar != '/') return null;
+            String absent = "/decaf-no-such-folder/file";
+            try (var in = new FileInputStream(absent)) {
+                return null;
+            } catch (IOException e) {
+                String text = e.getMessage();
+                return text != null && text.startsWith(absent + " (") && text.endsWith(")")
+                        ? text.substring(absent.length()) : null;
+            }
+        }
+    }
 
     static final int VIRTUAL = 0;
     static final int STATIC = 1;
@@ -270,6 +295,9 @@ public final class FileStreams {
     static FileWriter textOutput(File file) {
         try {
             return new TextOutput(file);
+        } catch (FileNotFoundException e) {
+            // `Files` fails on the same open with its own exception, which names only the path.
+            throw FileStreams.<RuntimeException>sneaky(new NoSuchFileException(file.getPath()));
         } catch (IOException e) {
             throw FileStreams.<RuntimeException>sneaky(e);
         }
@@ -278,6 +306,8 @@ public final class FileStreams {
     static FileReader textInput(File file) {
         try {
             return new TextInput(file);
+        } catch (FileNotFoundException e) {
+            throw FileStreams.<RuntimeException>sneaky(new NoSuchFileException(file.getPath()));
         } catch (IOException e) {
             throw FileStreams.<RuntimeException>sneaky(e);
         }
@@ -307,6 +337,15 @@ public final class FileStreams {
             }
         }
         Object marker = Boundary.io(CONSTRUCTOR, owner, "<init>", desc, null, operands(args), collected());
+        if (marker == MISSING) {
+            if (NotThere.REASON == null) {
+                Boundary.count(owner, "<init>", desc, Boundary.OTHER);
+                return track(stream, COUNTED_STREAM);
+            }
+            // The JDK names the file by its `File`'s path.
+            String path = args[0] instanceof File file ? file.getPath() : new File((String) args[0]).getPath();
+            throw FileStreams.<RuntimeException>sneaky(new FileNotFoundException(path + NotThere.REASON));
+        }
         return track(stream, (String) marker);
     }
 

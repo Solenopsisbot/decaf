@@ -367,7 +367,7 @@ public final class FileProbe {
         return latin + "|" + opened(() -> reader.read()) + "|" + opened(() -> reader.ready()) + "|" + opened(() -> reader.skip(1));
     }
 
-    /** Item 4: missing files, directories and missing parents are counted; nothing opens. */
+    /** Item 4: directories are counted, missing files and folders throw; nothing opens. */
     public static String openChecks() throws Exception {
         Files.createDirectories(Path.of("config/h6-fs-dir"));
         return opened(() -> new FileInputStream("config/h6-fs-none.bin")) + "|"
@@ -1574,6 +1574,35 @@ public final class FileProbe {
             String refused = opened(() -> Files.write(p, java.util.List.of("x"), StandardOpenOption.READ));
             return first + "|" + refused + "|" + in.read();
         }
+    }
+
+    /**
+     * Full-pack parity (Custom Villager Trades writes below a folder that is not there): the
+     * open throws, creates nothing and leaves the paths known. JDK 25 on Linux in English, with
+     * "nope" for "config/fp-nope": "nope/x (No such file or directory)" for each of the first
+     * seven, NoSuchFileException: nope/x for the last, then false|0.
+     */
+    public static String missingOpens() throws Exception {
+        String x = "config/fp-nope/x";
+        File file = new File(x);
+        String out = opened(() -> new FileInputStream(file)) + "|"
+                + opened(() -> new FileReader(x)) + "|"
+                + opened(() -> new FileReader(file, StandardCharsets.ISO_8859_1)) + "|"
+                + opened(() -> new FileOutputStream(x)) + "|"
+                + opened(() -> new FileOutputStream(file, true)) + "|"
+                + opened(() -> new FileWriter(file)) + "|"
+                + opened(() -> new FileWriter(x, StandardCharsets.UTF_8, true)) + "|"
+                + opened(() -> Files.newBufferedWriter(Path.of(x)));
+        new File("config/fp-there").mkdirs();
+        return out + "|" + file.getParentFile().exists() + "|" + new File("config/fp-there").list().length;
+    }
+
+    /** The file is there after all, and a file above it is no missing folder: opened, then counted. */
+    public static String missingNot() throws Exception {
+        Files.writeString(Path.of("config/fp-file"), "f");
+        return opened(() -> new FileInputStream("config/fp-file")) + "|"
+                + opened(() -> new FileInputStream("config/fp-file/x")) + "|"
+                + opened(() -> new FileWriter("config/fp-file/x"));
     }
 
     /** A folder of its own, holding two folders. */
