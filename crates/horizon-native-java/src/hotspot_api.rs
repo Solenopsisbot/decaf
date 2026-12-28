@@ -1639,6 +1639,24 @@ impl HostContext<'_, '_> {
         self.runtime.store_stream_copy(path, bytes).map(Some)
     }
 
+    /// What `Path.register` finds at `target` right now: `"folder"`, `"file"` or `"missing"`, or
+    /// `None` where the model does not know.
+    pub fn watched_folder(&mut self, target: &str) -> Option<&'static str> {
+        use file_attributes::FileKind;
+        let target = crate::strip_leading_dot_segments(target);
+        let path = host_path::sandbox_canonical(target);
+        if self.runtime.io_file_unknown(&path)
+            || !self.runtime.io_path_answerable_below_missing(target)
+        {
+            return None;
+        }
+        Some(match self.runtime.file_kind(&path) {
+            FileKind::Directory => "folder",
+            FileKind::RegularFile => "file",
+            FileKind::Missing => "missing",
+        })
+    }
+
     /// Whether the session can move a closed, regular UTF-8 file onto a sibling with
     /// `ATOMIC_MOVE`. The caller still runs the real model instruction under the same lock.
     /// Neither a missing source (the exception carries two path fields) nor a resource

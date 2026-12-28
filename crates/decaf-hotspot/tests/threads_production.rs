@@ -163,6 +163,51 @@ public class Real {
         if (mode == 13) check("new".equals(Files.readString(FILE)) && !Files.exists(next));
         else Files.exists(FILE);
     }
+    /** nightconfig's FileWatcher: a daemon thread of a named group, looping on a timed poll. */
+    static void watches() throws Exception {
+        Path dir = Files.createDirectories(Path.of("config"));
+        var service = dir.getFileSystem().newWatchService();
+        var looped = new CountDownLatch(3);
+        var group = new ThreadGroup("watchers-0");
+        Thread worker = new Thread(group, () -> {
+            try {
+                var key = dir.register(service, StandardWatchEventKinds.ENTRY_MODIFY,
+                        StandardWatchEventKinds.ENTRY_CREATE);
+                check(key.isValid() && key.watchable() == dir);
+                for (;;) {
+                    if (service.poll(2_000_000, TimeUnit.NANOSECONDS) != null) throw new AssertionError("event");
+                    looped.countDown();
+                }
+            } catch (ClosedWatchServiceException closed) { result = "closed"; }
+            catch (Throwable t) { result = t.toString(); }
+        }, "watchers-0 thread-0");
+        worker.setDaemon(true);
+        worker.start();
+        looped.await();
+        Files.writeString(FILE, "changed");
+        service.close();
+        worker.join();
+        check("closed".equals(result));
+        // `take` waits too, and an interrupt ends the wait as the JDK's does.
+        var idle = FileSystems.getDefault().newWatchService();
+        Thread taker = new Thread(() -> {
+            try { idle.take(); result = "event"; }
+            catch (InterruptedException e) { result = "interrupted"; }
+        });
+        taker.start();
+        taker.interrupt();
+        taker.join();
+        check("interrupted".equals(result));
+        // The watcher's look at the folder makes nothing in it unknown.
+        check("changed".equals(Files.readString(FILE)));
+    }
+    static class Group extends ThreadGroup { Group() { super("own"); } }
+    static void groups() {
+        try { new Group(); throw new AssertionError(); }
+        catch (Error e) { check("java/lang/ThreadGroup#<init>(Ljava/lang/String;)V".equals(e.getMessage())); }
+        try { new ThreadGroup("held").interrupt(); throw new AssertionError(); }
+        catch (Error e) { check("java/lang/ThreadGroup#interrupt()V".equals(e.getMessage())); }
+    }
 
     static class Both implements Runnable, Callable<Integer> {
         boolean ran;
@@ -435,6 +480,8 @@ public class Real {
         else if (mode == 11) poolPolls();
         else if (mode == 12) starts();
         else if (mode == 13 || mode == 14) moves(mode);
+        else if (mode == 15) watches();
+        else if (mode == 16) groups();
         else opening();
     }
 }"#;
@@ -484,7 +531,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 5] {
+            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 5] {
                 let inst = rt::try_install_with_resource("worker.txt", b"A")?;
                 let sid = rt::active_session_id();
                 env.call_static_method(
@@ -513,7 +560,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                     (
                         match mode {
                             4 | 8 => 1,
-                            9 | 10 => 2,
+                            9 | 10 | 16 => 2,
                             _ => 0,
                         },
                         if mode == 6 { 2 } else { 0 }
@@ -522,12 +569,16 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                 );
                 assert_eq!(poison.is_some(), mode == 5, "mode {mode}: {poison:?}");
                 match mode {
-                    0 | 12 | 13 => assert_eq!(count, 0, "{keys:?}"),
+                    0 | 12 | 13 | 16 => assert_eq!(count, 0, "{keys:?}"),
                     14 => {
                         assert_eq!(count, 2, "{keys:?}");
                         for key in ["concurrent file access", "Files#exists"] {
                             assert!(keys.iter().any(|(k, _)| k.contains(key)), "{keys:?}");
                         }
+                    }
+                    15 => {
+                        let key = "java/nio/file/FileSystem#newWatchService()Ljava/nio/file/WatchService;";
+                        assert_eq!((count, keys[0].0.as_str()), (2, key), "{keys:?}");
                     }
                     1..=3 => {
                         let expected = if mode == 3 {

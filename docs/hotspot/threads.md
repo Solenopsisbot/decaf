@@ -1093,7 +1093,7 @@ Java-observable behavior is 100% deterministic and identical on Linux!
   - `Thread#getState()` and `isAlive()` execute the real JDK call. Polling another started
     supervised thread before observing its untimed join counts once per context, thread and key.
     Joining a pool worker does not observe any of its individual tasks.
-  - `Thread#getThreadGroup()`: stays **`COUNT`** (`ThreadGroup` itself stays `REFUSE`).
+  - `Thread#getThreadGroup()`: stays **`COUNT`** (`ThreadGroup`'s members stay `REFUSE`; `new ThreadGroup(String)` runs, sandbox.md "Watch services").
   - `LockSupport#park*` / `unpark`: `park*` exact on mod threads (`PASS`/`GUARD` with launch-bound
     awareness); `unpark(Thread)` `GUARD`ed to current-session `ModThreads` threads or
     `Thread.currentThread()` (never unparking `decaf-handle-reaper` or JVM threads).

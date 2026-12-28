@@ -672,8 +672,9 @@ public class Probe implements ModInitializer {{
 
     // 3. What stays counted, each once. A container's `findPath` is counted under the member
     // its shim stub names: since wave-1220 P2 only a null name on an otherwise exact mod (the
-    // built-ins' roots answer, part 2). `toUri` and `getFileSystem` count twice: a default path
-    // and the loader jar's unplaced root; `readAllBytes` reads the game jar's names-only root.
+    // built-ins' roots answer, part 2). `toUri` counts twice: a default path and the
+    // loader jar's unplaced root. `getFileSystem` counts for that root only, since a default path
+    // answers the JDK's own default file system. `readAllBytes` reads the game jar's names-only root.
     let report = launch(&inputs, "server", std::slice::from_ref(&probe));
     let mut counts = counted(&report);
     for (suffix, expected) in [
@@ -719,7 +720,7 @@ public class Probe implements ModInitializer {{
             ),
             (
                 "java/nio/file/Path#getFileSystem()Ljava/nio/file/FileSystem;".to_owned(),
-                2
+                1
             ),
             ("java/nio/file/Path#toUri()Ljava/net/URI;".to_owned(), 2),
             (files("readAllBytes(Ljava/nio/file/Path;)[B"), 1),

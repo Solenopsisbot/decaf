@@ -278,7 +278,10 @@ final class Models {
         // A default path's `toUri` needs no clause here: the model counts it itself (file-inert,
         // `io_epoch.rs`) and answers the same counted placeholder; `fabric_roots` pins both
         // (realpack-r9 measured the clause it replaced as having no effect).
+        if (name.equals("register")) return Watches.register(owner, name, desc, args);
         if (owner.equals("java/nio/file/Path") && name.equals("getFileSystem")) {
+            // The JDK's own object: `Boundary` gates every member a mod can call on it.
+            if (args[0].getClass() == DEFAULT_PATH) return ((Path) args[0]).getFileSystem();
             return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
         }
         // realpack-r16: nightconfig's `AsynchronousFileChannel.open` (AsyncFiles).

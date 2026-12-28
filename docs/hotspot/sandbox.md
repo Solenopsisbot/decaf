@@ -1023,6 +1023,36 @@ Central, pinned by SHA-256; their classes are byte-identical to Iceberg 1.4.3.1'
 skipping it. CI has no decaf-hotspot test job (its inputs live in agentbox storage), so these run
 in the gates, as `RUNES_JAR` and the modmeta tests do.
 
+### Watch services
+
+`Path.getFileSystem()` on a default path and `FileSystems.getDefault()` answer the JDK's own
+default file system. Its lexical members (`getSeparator`, `getPath`, `getRootDirectories`,
+`isOpen`, `isReadOnly`) run. Every other member stays counted. `newWatchService()` on it answers a
+stand-in (`Watches`) for the loop nightconfig's `FileWatcher` runs: a daemon thread of a named
+`ThreadGroup` that registers folders and waits on `poll(timeout, unit)`.
+
+JDK 25's Linux service reads inotify on a thread of its own and queues keys from there. Nothing
+orders a delivery before any point of the program, so a watcher that has not been handed an event
+yet is a schedule the JDK can produce. The stand-in answers that schedule: it never delivers one.
+
+- **Counted once**, file-inert, at `newWatchService()` on the thread that asks: changes to a watched
+  folder are not reported. Later calls on a watcher thread add nothing, so the count does not depend
+  on how far that thread got. A watcher that is never joined is reported at window end like any
+  other mod thread.
+- **Exact:** `register` (one key a folder, the first path as `watchable()`, and JDK 25's order of
+  checks), `isValid`, `cancel`, `reset` of a key that was never signalled and `close`. Off the
+  dispatch thread the waits are too: `poll(timeout, unit)` runs its full time and answers null,
+  `take()` blocks, and `close` or an interrupt ends either one.
+- **Still counted**, with a placeholder that refuses on use: `poll()` and `pollEvents()` anywhere,
+  and `poll(timeout, unit)` and `take()` on the dispatch thread or inside an inline task. Such a
+  caller acts on the answer in program order, often after its own write. A registration with
+  modifiers, with an event kind of the mod's own, or of a folder that is not known is counted too.
+
+A mod that waits on the dispatch thread for its own watcher to report a change would wait for ever.
+
+`new ThreadGroup(name)` runs as the JDK's own. A subclass of `ThreadGroup` and every member of the
+class stay refused.
+
 ## File streams
 
 The interpreter models JDK file streams in `invoke_io` and `open_options.rs`: a stream is a

@@ -1329,6 +1329,12 @@ public final class Rewrite {
             code.invokespecial(type, "<init>", ctor);
             return;
         }
+        if (site.owner.equals("java/lang/ThreadGroup")) {
+            // A subclass could answer `uncaughtException` for the threads it is given.
+            if (site.owner.equals(SUPERCLASS.get())) refuse(code, site.key());
+            else code.invokespecial(type, "<init>", ctor);
+            return;
+        }
         if (site.owner.equals("java/util/Timer")) {
             // A Timer starts its worker inside <init>. Check the daemon
             // argument before the JDK sees it, including constructor refs.

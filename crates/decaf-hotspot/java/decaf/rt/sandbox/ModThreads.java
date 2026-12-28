@@ -574,6 +574,9 @@ public final class ModThreads {
         }
     }
 
+    /** The session's own thread, or null outside a session. */
+    static Thread dispatchThread() { return dispatchThread; }
+
     /** The session's own thread, outside every task window. Other threads may be running. */
     static boolean onDispatch() {
         return Thread.currentThread() == dispatchThread && !inTaskWindow() && !InlineExecutor.inTask();

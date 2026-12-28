@@ -174,7 +174,7 @@ public final class FileStreams {
         // Realpack-r16 review B1: the asynchronous channel's stand-in. The JDK's class
         // (`sun.nio.ch.SimpleAsynchronousFileChannelImpl`) is not its superclass, so, as for
         // the channel streams below, counted rather than mapped.
-        if (type == AsyncFiles.Channel.class || type == FileChannels.Channel.class
+        if (type == AsyncFiles.Channel.class || type == FileChannels.Channel.class || Watches.standIn(type)
                 || InlineExecutor.class.isAssignableFrom(type)) {
             return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
         }
@@ -308,8 +308,6 @@ public final class FileStreams {
             return new TextInput(file);
         } catch (FileNotFoundException e) {
             throw FileStreams.<RuntimeException>sneaky(new NoSuchFileException(file.getPath()));
-        } catch (IOException e) {
-            throw FileStreams.<RuntimeException>sneaky(e);
         }
     }
 

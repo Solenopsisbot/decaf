@@ -1605,6 +1605,66 @@ public final class FileProbe {
                 + opened(() -> new FileWriter("config/fp-file/x"));
     }
 
+    /** The default file system is the JDK's own object, and its lexical members run. */
+    public static String defaultFileSystem() {
+        var fs = Path.of("config").getFileSystem();
+        return (fs == java.nio.file.FileSystems.getDefault()) + "|" + fs.getSeparator() + "|"
+                + fs.getPath("a", "b") + "|" + fs.isOpen() + "|" + fs.isReadOnly() + "|"
+                + fs.getRootDirectories().iterator().next();
+    }
+
+    /** Any other member of it stays counted. */
+    public static String defaultFileSystemStores() {
+        return opened(() -> Path.of("config").getFileSystem().getFileStores());
+    }
+
+    private static java.nio.file.WatchService watcher() throws Exception {
+        return java.nio.file.FileSystems.getDefault().newWatchService();
+    }
+
+    private static final java.nio.file.WatchEvent.Kind<Path> MODIFIED =
+            java.nio.file.StandardWatchEventKinds.ENTRY_MODIFY;
+
+    /** JDK 25's answers for everything but the events themselves. */
+    public static String watchKeys() throws Exception {
+        Path dir = Files.createDirectories(Path.of("config/fp-watch"));
+        Path file = Files.writeString(Path.of("config/fp-watch.txt"), "w"), none = Path.of("config/fp-none");
+        var service = watcher();
+        var key = dir.register(service, MODIFIED);
+        String out = (dir.register(service, java.nio.file.StandardWatchEventKinds.ENTRY_CREATE) == key) + "|"
+                + (key.watchable() == dir) + "|" + key.isValid() + "|" + key.reset() + "|";
+        for (Step step : new Step[] {() -> none.register(service, MODIFIED), () -> file.register(service, MODIFIED),
+                () -> dir.register(service), () -> dir.register(service, MODIFIED, null)}) {
+            try { step.run(); } catch (Exception e) { out += e + "|"; }
+        }
+        key.cancel();
+        out += key.isValid() + "|" + key.reset() + "|";
+        var again = dir.register(service, MODIFIED);
+        out += (again != key) + "|";
+        service.close();
+        return out + again.isValid() + "|" + opened(() -> dir.register(service, MODIFIED)) + "|"
+                + opened(() -> service.poll()) + "|" + opened(() -> { service.close(); return null; });
+    }
+
+    /** The dispatch thread asks, or waits, in program order after its own write: no answer. */
+    public static String watchAsked() throws Exception {
+        Path dir = Files.createDirectories(Path.of("config/fp-asked"));
+        var service = watcher();
+        var key = dir.register(service, MODIFIED);
+        Files.writeString(dir.resolve("x"), "x");
+        return opened(() -> service.poll().isValid()) + "|"
+                + opened(() -> service.poll(1, java.util.concurrent.TimeUnit.MILLISECONDS).isValid()) + "|"
+                + opened(() -> service.take().isValid()) + "|" + opened(() -> key.pollEvents().size());
+    }
+
+    /** A folder a counted call may have removed: the registration is counted, the key refuses. */
+    public static String watchUnknown() throws Exception {
+        Path dir = Files.createDirectories(Path.of("config/fp-lost"));
+        var service = watcher();
+        opened(() -> Files.writeString(dir.resolve("x"), "x", StandardCharsets.ISO_8859_1));
+        return opened(() -> Path.of("config").register(service, MODIFIED).isValid());
+    }
+
     /** A folder of its own, holding two folders. */
     private static File twoFolders(String name) {
         File dir = new File("config/" + name);

@@ -1187,6 +1187,15 @@ fn model_answer(
             .copy_resource_if_missing(target, payload)?;
         return Ok(Answer::Value(copied.unwrap_or(Value::Ref(None))));
     }
+    // `Watches.register` asks what is at the path as it registers. No effect is logged for it
+    // (`pure_path_call`): `newWatchService` is counted already, for all that follows from it.
+    if call.owner == "java/nio/file/Path" && call.name == "watched" {
+        let [Value::Ref(Some(target))] = values.as_slice() else {
+            return Err(NativeError::Metadata("invalid watch operand".into()));
+        };
+        let found = s.model_context().watched_folder(target);
+        return Ok(Answer::Value(Value::Ref(found.map(str::to_owned))));
+    }
     // Files.move is normally counted by Models. Its one supported shape runs directly
     // in the session so it sees both open streams and the real watch state. Null here
     // means no operation was attempted. Models then takes its ordinary count path.
@@ -2799,6 +2808,8 @@ mod tests {
             2,
         )];
         const RESOURCE_COPY: &str = "java/nio/file/Files#copy(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J";
+        const WATCH: &str =
+            "java/nio/file/FileSystem#newWatchService()Ljava/nio/file/WatchService;";
         // Probes whose counted number or `Class` HotSpot refuses (no placeholder), by count.
         const REFUSED: &[(&str, usize)] = &[
             ("readerChecks", 3),
@@ -3906,6 +3917,59 @@ mod tests {
                 &[
                     ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
                     ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
+                ],
+                None,
+            ),
+            ("defaultFileSystem", "true|/|a/b|true|false|/", &[], None),
+            (
+                "defaultFileSystemStores",
+                "opened",
+                &[(
+                    "java/nio/file/FileSystem#getFileStores()Ljava/lang/Iterable;",
+                    1,
+                )],
+                None,
+            ),
+            (
+                "watchKeys",
+                "true|true|true|true|java.nio.file.NoSuchFileException: config/fp-none|java.nio.file.NotDirectoryException: config/fp-watch.txt|java.lang.IllegalArgumentException: No events to register|java.lang.NullPointerException: An element in event set is 'null'|false|false|true|false|java.nio.file.ClosedWatchServiceException: null|java.nio.file.ClosedWatchServiceException: null|opened",
+                &[(WATCH, 1)],
+                None,
+            ),
+            (
+                "watchAsked",
+                "decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused",
+                &[
+                    (WATCH, 1),
+                    ("java/nio/file/WatchKey#pollEvents()Ljava/util/List;", 1),
+                    (
+                        "java/nio/file/WatchService#poll()Ljava/nio/file/WatchKey;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/WatchService#poll(JLjava/util/concurrent/TimeUnit;)Ljava/nio/file/WatchKey;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/WatchService#take()Ljava/nio/file/WatchKey;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "watchUnknown",
+                "decaf.rt.Refused",
+                &[
+                    (WATCH, 1),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Path#register(Ljava/nio/file/WatchService;[Ljava/nio/file/WatchEvent$Kind;)Ljava/nio/file/WatchKey;",
+                        1,
+                    ),
                 ],
                 None,
             ),
