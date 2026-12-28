@@ -4098,7 +4098,7 @@ fn block_entity_builder_snapshots_and_lookup_registration() {
 
 #[test]
 #[ignore = "requires pinned Fabric API, runtime and release shims"]
-fn block_entity_builder_early_parent_counts_without_registry_sync() {
+fn block_entity_builder_parent_counts_once_with_or_without_registry_sync() {
     let inputs = inputs();
     let work = tempfile::tempdir().unwrap();
     let jar = fixture_mod(
@@ -4129,32 +4129,33 @@ public final class EarlyBlockBuilder implements ModInitializer {
         )),
         json!({"main":["fx.EarlyBlockBuilder"]}),
     );
-    // Early runs do not enable registry sync. The real Fabric builder still owns
-    // the product and the parent shim must keep its count without aborting it.
-    let run = launch_report(
-        &inputs,
-        work.path(),
-        "earlyblock",
-        &inputs.api,
-        &jar,
-        "preLaunch,main,server",
-    );
-    assert_eq!(
-        run.counted("net/minecraft/world/level/block/entity/BlockEntityType#<init>(Lnet/minecraft/world/level/block/entity/BlockEntityType$BlockEntitySupplier;Ljava/util/Set;)V"),
-        1
-    );
-    assert!(
-        run.report["registrations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| {
-                row["registry"] == "minecraft:block_entity_type"
-                    && row["id"] == "earlyblockfixture:type"
-            }),
-        "early builder failed: {}",
-        run.report["failed"]
-    );
+    // The real Fabric builder owns the product, and the parent shim must keep its one count
+    // without aborting it. That holds in both whole server sequences, which have Fabric's
+    // registry sync, and in a partial one, which has none.
+    for (label, kind) in [
+        ("serverblock", "fabric"),
+        ("earlyblock", "preLaunch,main,server"),
+        ("probeblock", "preLaunch,main"),
+    ] {
+        let run = launch_report(&inputs, work.path(), label, &inputs.api, &jar, kind);
+        assert_eq!(
+            run.counted("net/minecraft/world/level/block/entity/BlockEntityType#<init>(Lnet/minecraft/world/level/block/entity/BlockEntityType$BlockEntitySupplier;Ljava/util/Set;)V"),
+            1,
+            "{kind}"
+        );
+        assert!(
+            run.report["registrations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row["registry"] == "minecraft:block_entity_type"
+                        && row["id"] == "earlyblockfixture:type"
+                }),
+            "{kind} builder failed: {}",
+            run.report["failed"]
+        );
+    }
 }
 
 /// `new BlockEntityType(factory, Set.of(...))` under Fabric API's own `BlockEntityType` Mixins:
@@ -4409,7 +4410,10 @@ fn block_entity_builder_early_registration_lifetime() {
             ]),
         )
         .unwrap();
-        let report = run_entity_probe(&inputs, root, &jar, "preLaunch,main,server", api);
+        // A partial sequence has no registry sync. With it, as in the whole one, the registry
+        // keeps an unregistered product until the freeze, so the fixture's discarded product
+        // rightly stays alive.
+        let report = run_entity_probe(&inputs, root, &jar, "preLaunch,main", api);
         let failed = report["failed"].as_array().unwrap();
         assert_eq!(failed.len(), 1, "{mode}: {failed:?}");
         assert!(

@@ -89,6 +89,9 @@ public final class Bridge {
     /** Mod code is about to write a {@code Vec3} in a way the JVM refuses: {@code ModClassLoader}. */
     public static native void vec3Written();
 
+    /** Mod code gets the loader's own entrypoint map: {@code LoaderStorage}. */
+    public static native void exposeEntrypointStorage();
+
     /** A verified provider query on the active session's own pinned loader. */
     public static native boolean queryFabricLaunchArguments(Object receiver);
 

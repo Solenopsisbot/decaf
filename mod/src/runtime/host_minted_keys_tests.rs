@@ -450,6 +450,7 @@ fn own_kind_model_keys_are_no_allocation_keys() {
     );
     let condition = crate::runtime::fabric_resource_conditions::static_call(
         &mut Default::default(),
+        false,
         &method(
             "net/fabricmc/fabric/api/resource/conditions/v1/ResourceConditionType",
             "create",

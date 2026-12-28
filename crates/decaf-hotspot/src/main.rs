@@ -314,7 +314,7 @@ fn parse_args() -> Args {
     // The full standalone Fabric dedicated-server command uses the game provider
     // from selection. Stage probes and embedders have no such argv contract.
     a.fabric_config.use_server_arguments = matches!(a.cmd.as_str(), "run" | "ticks")
-        && matches!(a.kind.as_str(), "fabric" | "preLaunch,main,server")
+        && declared_launch::server_launch(&a.kind)
         && !a.facts_json;
     if a.fabric_config.game_effects.is_some()
         && (a.cmd != "run"
@@ -328,11 +328,11 @@ fn parse_args() -> Args {
     // The ladder alone declares no launch input, on a client either.
     if a.fabric_config.epoch_ladder
         && (a.cmd != "run"
-            || !matches!(a.kind.as_str(), "fabric" | "fabric-client")
+            || !(declared_launch::server_launch(&a.kind) || a.kind == "fabric-client")
             || a.facts_json)
     {
         a.config_error = Some(
-            "--fabric-epoch-ladder requires run --kind fabric or fabric-client without --facts-json"
+            "--fabric-epoch-ladder requires run --kind fabric, preLaunch,main,server or fabric-client without --facts-json"
                 .into(),
         );
     }
@@ -362,8 +362,9 @@ fn parse_args() -> Args {
         };
         if let Some(reason) = refused {
             a.config_error = Some(format!(
-                "--fabric-tmpdir requires Linux run --kind fabric, or run --kind fabric-client \
-                 with a client profile, with a real JVM and TMPDIR unset: {reason}"
+                "--fabric-tmpdir requires Linux run --kind fabric or preLaunch,main,server, or run \
+                 --kind fabric-client with a client profile, with a real JVM and TMPDIR unset: \
+                 {reason}"
             ));
         } else if a.fabric_config.undeclared {
             a.config_error = Some("--fabric-tmpdir and --fabric-undeclared conflict".into());
