@@ -3474,18 +3474,18 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::runtime::host_creative_tab::ITEM_STACK_METHODS,
     },
     KindInfo {
-        kind: HostKind::DataFixReference,
-        tag: "dfrf",
-        class: ClassRule::Fixed(crate::runtime::data_fix_references::REFERENCE),
-        canonical: always_canonical,
-        methods: &crate::runtime::data_fix_references::METHODS,
-    },
-    KindInfo {
         kind: HostKind::FeatureFlag,
         tag: "fflg",
         class: ClassRule::Fixed("net/minecraft/world/flag/FeatureFlag"),
         canonical: always_canonical,
         methods: &crate::runtime::host_creative_tab::FEATURE_FLAG_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::DataFixReference,
+        tag: "dfrf",
+        class: ClassRule::Fixed(crate::runtime::data_fix_references::REFERENCE),
+        canonical: always_canonical,
+        methods: &crate::runtime::data_fix_references::METHODS,
     },
     KindInfo {
         kind: HostKind::FeatureFlagSet,

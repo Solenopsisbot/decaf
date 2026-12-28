@@ -10,7 +10,7 @@
 //! counted by its own rule. A mod's own `reference(String)` stays counted.
 
 use crate::host_ref::{ClassHierarchy, HostKind, HostRef, Methods, Nested};
-use crate::{MethodRef, NativeError, StdHost, Value};
+use crate::{Host, MethodRef, NativeError, StdHost, Value};
 
 const REFERENCES: &str = "net/minecraft/util/datafix/fixes/References";
 pub(crate) const REFERENCE: &str = "net/minecraft/util/datafix/fixes/References$1";
