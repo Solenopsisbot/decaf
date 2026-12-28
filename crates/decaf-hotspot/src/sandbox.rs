@@ -1064,7 +1064,8 @@ extern "system" fn model<'l>(
             if files {
                 FILE_CALLS.fetch_add(1, Ordering::SeqCst);
             }
-            let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
+            let filtered =
+                matches!(values.get(1), Some(Value::Ref(Some(mark))) if mark == "filter");
             let Some(answer) = with_worker_model(env, |s| {
                 let access = (files && !pure_path_call(&call)).then(|| {
                     let ctx = s.model_context();
@@ -2047,6 +2048,22 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
             // Fileio round 11 (docs/hotspot/sandbox.md, "Directory listings"): the interpreter's
             // `File` model decides the listing, with its own gate and counting, from whether
             // there is a filter (`Models.listing` sends `"filter"` for one, never the filter).
+            // `Models.folders` asks for the entries only if they are two or more, all folders:
+            // its caller cannot tell their order. Any other answer is null, nothing counted,
+            // and the caller then makes the plain call.
+            if matches!(args.get(1), Some(Value::Ref(Some(mark))) if mark == "folders") {
+                return Ok(
+                    match text.as_deref().and_then(|text| host.io_folders_in(text)) {
+                        Some(names) => Answer::Entries(
+                            names
+                                .into_iter()
+                                .map(|name| Value::Ref(Some(name)))
+                                .collect(),
+                        ),
+                        None => Answer::Value(Value::Ref(None)),
+                    },
+                );
+            }
             let file = invoke_path("toFile", "()Ljava/io/File;", host)?;
             let filter = match args.get(1) {
                 Some(Value::Ref(Some(_))) => Value::Ref(Some("filter".into())),
@@ -2789,6 +2806,12 @@ mod tests {
             ("bulkReadClosedZero", 1),
             ("atomicMoveAfterUnknown", 1),
             ("atomicMoveUnderReader", 1),
+            ("foldersAndFile", 1),
+            ("foldersNamed", 1),
+            ("foldersSorted", 1),
+            ("foldersLast", 1),
+            ("foldersUnknownBelow", 1),
+            ("foldersGone", 1),
             ("r3Copy", 2),
             // Review round 5 (H4): the `Files.list` placeholder returns; only `readString` refuses.
             ("r3Move", 1),
@@ -3874,6 +3897,50 @@ mod tests {
                 "null|null|0|[h6-fs-r11-a.txt]|1:config/h6-fs-r11-one/h6-fs-r11-a.txt",
                 &[],
                 Some(&[]),
+            ),
+            // A loop that only skips folders cannot tell their order (`ListingLoops`); the
+            // interpreter, frozen, counts every listing of two or more.
+            ("foldersSkipped", "0 of 2, 0 of 2, 0", &[], None),
+            (
+                "foldersAndFile",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles()[Ljava/io/File; was used",
+                &[("java/io/File#listFiles()[Ljava/io/File;", 1)],
+                None,
+            ),
+            (
+                "foldersNamed",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles()[Ljava/io/File; was used",
+                &[("java/io/File#listFiles()[Ljava/io/File;", 1)],
+                None,
+            ),
+            (
+                "foldersSorted",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles()[Ljava/io/File; was used",
+                &[("java/io/File#listFiles()[Ljava/io/File;", 1)],
+                None,
+            ),
+            (
+                "foldersLast",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles()[Ljava/io/File; was used",
+                &[("java/io/File#listFiles()[Ljava/io/File;", 1)],
+                None,
+            ),
+            (
+                "foldersUnknownBelow",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles()[Ljava/io/File; was used",
+                &[
+                    ("java/io/File#listFiles()[Ljava/io/File;", 1),
+                    ("java/io/FileOutputStream#<init>(Ljava/io/File;Z)V", 1),
+                    ("java/io/FileOutputStream#close()V", 1),
+                    ("java/io/FileOutputStream#write(I)V", 1),
+                ],
+                None,
+            ),
+            (
+                "foldersGone",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: the order of the entries is not known",
+                &[],
+                None,
             ),
             ("r11ReaderThenWriter", "k=v/0", &[], Some(&[])),
             ("r11WriterOptions", "a = 1", &[], Some(&[])),

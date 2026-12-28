@@ -678,7 +678,12 @@ and counts the rest:
 - an empty known directory: an empty array on every overload, filters never called;
 - one entry, no filter (or a null one): that entry, as a `String` or as
   `new File(this, name)` (the path as the receiver spelled it, then `/name`);
-- counted: two or more entries, any entry under a non-null filter (the filter is mod code, and
+- two or more entries of an unfiltered `listFiles()`, all known folders, for a caller that
+  cannot tell their order (HotSpot only, `ListingLoops`, Custom Villager Trades). A dataflow
+  proof on the woven method requires that the array stays in local variables and that every
+  element read goes straight into `File.isDirectory()`, with no other read of it on the branch a
+  folder takes. If an entry then does not answer `isDirectory()` with `true`, the launch refuses;
+- counted: any other two or more entries, any entry under a non-null filter (the filter is mod code, and
   its answer decides the array), the loader's own folders and their ancestors (the game folder,
   `config`, `mods`: what the loader put there is not all in the model), and anything outside
   the modelled roots or unknown (rules 1 to 3 first). A counted filtered listing is noted at

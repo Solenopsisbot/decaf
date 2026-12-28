@@ -1576,6 +1576,92 @@ public final class FileProbe {
         }
     }
 
+    /** A folder of its own, holding two folders. */
+    private static File twoFolders(String name) {
+        File dir = new File("config/" + name);
+        new File(dir, "b").mkdirs();
+        new File(dir, "a").mkdirs();
+        return dir;
+    }
+
+    /**
+     * Full-pack parity (Custom Villager Trades): the entries are all folders and the loop skips
+     * folders, so JDK 25 does the same in either order: "0 of 2, 0 of 2, 0".
+     */
+    public static String foldersSkipped() {
+        File dir = twoFolders("fp-skip");
+        File[] files = dir.listFiles(), empty = new File(dir, "a").listFiles();
+        int other = 0, still = 0, none = 0;
+        for (File f : files) {
+            if (!f.isDirectory() && f.getName().endsWith(".json")) other++;
+        }
+        if (files != null) {
+            for (int i = 0; i < files.length; i++) {
+                File f = files[i];
+                if (f.isDirectory()) continue;
+                still++;
+            }
+        }
+        for (File f : empty) none++;
+        return other + " of " + files.length + ", " + still + " of " + files.length + ", " + none;
+    }
+
+    /** Counted: one entry is a file, which the loop does not skip. */
+    public static String foldersAndFile() throws Exception {
+        File dir = twoFolders("fp-mixed");
+        Files.writeString(dir.toPath().resolve("c.json"), "c");
+        int other = 0;
+        for (File f : dir.listFiles()) if (!f.isDirectory()) other++;
+        return "" + other;
+    }
+
+    /** Counted: the folders' names are read, so the order shows. */
+    public static String foldersNamed() {
+        String names = "";
+        for (File f : twoFolders("fp-named").listFiles()) if (f.isDirectory()) names += f.getName();
+        return names;
+    }
+
+    /** Counted: the array leaves the method's loop. */
+    public static String foldersSorted() {
+        File[] files = twoFolders("fp-sorted").listFiles();
+        Arrays.sort(files);
+        int other = 0;
+        for (File f : files) if (!f.isDirectory()) other++;
+        return other + files[0].getName();
+    }
+
+    /** Counted: the last entry is read after the loop. */
+    public static String foldersLast() {
+        File last = null;
+        for (File f : twoFolders("fp-last").listFiles()) {
+            last = f;
+            if (!f.isDirectory()) return "file";
+        }
+        return last.getName();
+    }
+
+    /** Counted: a counted append may have changed what one of the folders holds. */
+    public static String foldersUnknownBelow() throws Exception {
+        File dir = twoFolders("fp-unknown");
+        try (FileOutputStream out = new FileOutputStream(new File(dir, "a/x.txt"), true)) {
+            out.write(1);
+        }
+        int other = 0;
+        for (File f : dir.listFiles()) if (!f.isDirectory()) other++;
+        return "" + other;
+    }
+
+    /** Refused: an entry stopped being a folder after the listing, so the loop would see it. */
+    public static String foldersGone() {
+        File dir = twoFolders("fp-gone");
+        File[] files = dir.listFiles();
+        new File(dir, "a").delete();
+        int other = 0;
+        for (File f : files) if (!f.isDirectory()) other++;
+        return "" + other;
+    }
+
     private static String nullFailure(NullPointerException e) {
         return e.getMessage() + " @" + e.getStackTrace()[0].getClassName();
     }

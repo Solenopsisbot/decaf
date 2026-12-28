@@ -6114,6 +6114,33 @@ impl StdHost {
         }
     }
 
+    /// The names in the directory at `path` (a `File`'s text) when it is known whole, holds two
+    /// or more entries and every one is a known directory, in no meaningful order. For a caller
+    /// proved unable to tell the order (decaf-hotspot `ListingLoops`); `None` counts nothing.
+    pub fn io_folders_in(&self, path: &str) -> Option<Vec<String>> {
+        let canonical = host_path::sandbox_canonical(path);
+        // Only the path's one plain spelling (`Runtime::io_path_answerable`, rule 2).
+        if host_path::sandbox_absolute(path) != canonical || self.io_file_unknown(path) {
+            return None;
+        }
+        let below = format!("{canonical}/");
+        if ["?unknown-file:", "?unknown-path:"].iter().any(|kind| {
+            let first = format!("{kind}{below}");
+            self.io_paths
+                .range(first.clone()..)
+                .next()
+                .is_some_and(|(key, _)| key.starts_with(&first))
+        }) {
+            return None;
+        }
+        self.io_listing(&canonical).filter(|names| {
+            names.len() > 1
+                && names
+                    .iter()
+                    .all(|name| self.io_dirs.contains(&format!("{below}{name}")))
+        })
+    }
+
     /// Whether the file at `path` (a `Path`'s text) is unknown to the model, as
     /// `Runtime::io_file_unknown` reads the marks kept with the host's files: its contents
     /// (`?unknown-file:`), or the path itself, or any directory above it, of either kind (the

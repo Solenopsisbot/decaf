@@ -479,6 +479,21 @@ final class Models {
     }
 
     /**
+     * {@code file.listFiles()} for a folder that holds two or more entries, all of them folders,
+     * to a caller that cannot tell their order ({@link ListingLoops}). Null, with nothing
+     * counted, for any other folder: the caller then makes the call as written.
+     */
+    static File[] folders(File file) {
+        String path = file.getPath();
+        if (!plainText(path)) return null;
+        Object answer = Boundary.model("java/io/File", "listFiles", "()[Ljava/io/File;", new String[] { path, "folders" });
+        if (!(answer instanceof String[] names)) return null;
+        File[] files = new File[names.length];
+        for (int i = 0; i < names.length; i++) files[i] = new File(file, names[i]);
+        return files;
+    }
+
+    /**
      * Fileio round 11: whether {@code options} (a {@code StandardOpenOption} bit set, by ordinal) is
      * an open JDK 25 makes exactly as the default one, create-or-truncate: no option, or
      * {@code CREATE} and {@code TRUNCATE_EXISTING} with any of {@code WRITE}, {@code SPARSE},
