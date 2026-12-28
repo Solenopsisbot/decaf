@@ -1417,6 +1417,16 @@ deadlock.
 > (Verified in current `sandbox.rs:258-600`: `count`, `model`, `io`, and `write_console` already
 > follow this extract → lock → release → marshal pattern.)
 
+**The mod loader's monitor comes before `STATE`.** A thread that defines a mod class holds the
+loader's monitor and calls natives that take `STATE` (a weave reads its refusals). Dispatch natives
+do run small Java helpers under `STATE`, and some look a shim class up through the mod loader
+(`Driver.classFor`). When that lookup needed the monitor, a mod thread that loaded a class at the
+same moment deadlocked the launch: Cicada alone did so in 5 of 12 launches. `FabricClassLoader` is
+parallel capable, as Knot is, so HotSpot takes no monitor for a caller, and it finds a class of its
+parent without one. Only a class of the mods, or a name the parent does not have, needs the monitor.
+A lookup under `STATE` asks for neither: `classFor` checks that the class exists, and a mod class
+cannot be woven there. `tests/class_tweakers.rs` (`a_shim_lookup_never_waits…`) keeps this.
+
 ### 7.4 In-flight worker native drain before `Vm::destroy_bounded` (m5)
 Spike 1 proved `DestroyJavaVM()` does not wait for parked daemon threads. However, if a daemon
 worker thread is **currently inside a Rust JNI native holding `STATE`** when `DestroyJavaVM()`
