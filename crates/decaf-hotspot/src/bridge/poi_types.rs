@@ -800,13 +800,11 @@ impl State {
     ///
     /// The put checks again, for its arguments run in between. One it does not keep counts the read.
     fn poi_map_receiver(&mut self) -> jlong {
-        if self.backend.host_only
-            || self.backend.poi_map_exposed
+        if self.backend.poi_map_exposed
             || self.backend.poi_map_replaced
             || !self.entity_types_open()
             || off_dispatch_origin().is_some()
-            || !self.facts.pinned_fabric_surface()
-            || !self.routes.uses_facts(&self.facts)
+            || !self.pinned_fabric_surface()
             || !self.backend.host().jvm_poi_writes_exact()
         {
             return 0;

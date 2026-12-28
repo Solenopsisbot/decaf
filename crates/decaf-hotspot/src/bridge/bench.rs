@@ -1927,6 +1927,18 @@ mod tests {
         with(|state| state.set_entity_type_phase(None));
         assert_eq!(read(env)?.0, 1, "between entrypoints");
         with(|state| state.open_entity_types_for_test());
+        // In another thread's task: that put would race with the game's own.
+        let session = with(|state| state.session_id);
+        assert!(super::super::enter_task_window(
+            session,
+            71,
+            Vec::new(),
+            "fixture".into(),
+            "worker".into(),
+        ));
+        let worker = read(env)?.0;
+        assert!(super::super::exit_task_window(session, 71).is_some());
+        assert_eq!(worker, 1, "worker");
 
         let (counted, map) = read(env)?;
         assert_eq!(counted, 0);
