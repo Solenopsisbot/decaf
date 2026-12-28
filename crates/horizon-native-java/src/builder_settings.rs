@@ -25,6 +25,7 @@ use std::sync::Arc;
 use crate::Value;
 use crate::block_gameplay::Recorded;
 use crate::item_description::Description;
+use crate::item_food::Foods;
 
 /// Settings kept per builder. Builders in the wild set a handful; past this a new setting is
 /// dropped rather than growing host state, and the call that set it is counted.
@@ -371,6 +372,8 @@ pub(crate) struct BuilderSettings {
     pub(crate) description: Description,
     /// Whether the last write of `DAMAGE_RESISTANT` was `fireResistant()`'s (`item_resistance.rs`).
     pub(crate) fire_resistant: bool,
+    /// What the item builder was given to eat (`item_food.rs`), `None` before any such call.
+    pub(crate) foods: Option<Box<Foods>>,
     /// One-based serial of the original block factory builder, preserved by
     /// copy-on-write. `ofLegacyCopy` reads the source block's live properties.
     /// An ordinary registration still sees only the constructor snapshot.
@@ -526,6 +529,7 @@ impl BuilderSettings {
                 Description::Fixed(text) => text.len(),
                 Description::Unstated | Description::Block => 0,
             }
+            + self.foods.as_deref().map_or(0, std::mem::size_of_val)
     }
 
     fn find(&self, setting: &str) -> Result<usize, usize> {

@@ -2,11 +2,13 @@
 //! mutable FoodProperties.Builder with two primitive setters and the no-argument
 //! alwaysEdible, which only stores true and returns its receiver. The product is
 //! a different type, a record with saturation rather than saturationModifier.
-//! There is no arithmetic, default, getter or equality model here. A build
-//! still counts and answers its ordinary #705 placeholder. Only a store into
-//! Item.Properties can transfer these inputs without reading that record.
+//! There is no getter or equality model here. A build still counts and answers
+//! its ordinary #705 placeholder. Only a store into Item.Properties can transfer
+//! these inputs without reading that record; what the item is then declared with
+//! is item_food.rs's.
 
 use super::*;
+use crate::runtime::item_food::{Eaten, Food, Status};
 
 const BUILDER: &str = "net/minecraft/world/food/FoodProperties$Builder";
 const BUILD: &str = "()Lnet/minecraft/world/food/FoodProperties;";
@@ -58,6 +60,15 @@ impl Inputs {
             _ => false,
         }
     }
+
+    /// The food `build` makes of a [`Self::buildable`] builder, `None` when a number of it may be
+    /// a counted call's.
+    fn stated(&self) -> Option<Food> {
+        // A field no setter wrote is what `Object.<init>` left: 0, 0.0 and false.
+        let modifier = f32::from_bits(self.modifier.unwrap_or(0));
+        (!self.uncertain)
+            .then(|| Food::built(self.nutrition.unwrap_or(0), modifier, self.always_edible))
+    }
 }
 
 #[derive(Debug)]
@@ -107,6 +118,35 @@ enum Applied {
 }
 
 impl Consumable {
+    /// The consumable the calls make, `None` when a number of it or what its effect does is not
+    /// known.
+    fn stated(&self) -> Option<Eaten> {
+        let mut eaten = Eaten::factory(self.factory == "defaultDrink");
+        if let Some((bits, uncertain)) = self.seconds {
+            if uncertain {
+                return None;
+            }
+            eaten.seconds = Some(bits);
+        }
+        eaten.effect = match self.effect {
+            Some(Applied::Status(Effect { mob, probability })) if !mob.uncertain => {
+                // 26.3: `this(effect, duration, amplifier, false, true)`.
+                let (ambient, visible) = mob.flags.unwrap_or((false, true));
+                Some(Status {
+                    id: mob.id,
+                    duration: mob.duration,
+                    amplifier: mob.amplifier,
+                    ambient,
+                    visible,
+                    probability,
+                })
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        Some(eaten)
+    }
+
     /// The diagnostic text of the calls.
     fn text(&self) -> String {
         let mut text = self.factory.to_owned();
@@ -275,6 +315,7 @@ impl StdHost {
             }
             return Some(result);
         }
+        let doubted = self.numbers_doubted(r);
         let inputs = self.food_inputs.builders.get_mut(marker)?;
         if inputs.origin != handle.origin() {
             return None;
@@ -286,7 +327,7 @@ impl StdHost {
                 [Value::Int(n)],
             ) if (1..=20).contains(n) => {
                 inputs.nutrition = Some(*n);
-                inputs.uncertain |= self.counted_numeric_answered;
+                inputs.uncertain |= doubted;
             }
             (
                 "saturationModifier",
@@ -294,7 +335,7 @@ impl StdHost {
                 [Value::Float(m)],
             ) if (0.0..=1.0).contains(m) && !m.is_sign_negative() && *m == f64::from(*m as f32) => {
                 inputs.modifier = Some((*m as f32).to_bits());
-                inputs.uncertain |= self.counted_numeric_answered;
+                inputs.uncertain |= doubted;
             }
             // No operand, so no numeric provenance to lose.
             ("alwaysEdible", ALWAYS_EDIBLE, []) => inputs.always_edible = true,
@@ -311,6 +352,53 @@ impl StdHost {
         }
         self.record(r, Some(receiver), args);
         Some(Ok(receiver.clone()))
+    }
+
+    /// Whether the call of `r` is one the bridge should look for a proof of the numbers of
+    /// ([`Self::prove_block_numbers`]): each is stored in a food, a consumable or an effect.
+    #[doc(hidden)]
+    pub fn wants_food_number_proof(&self, r: &MethodRef) -> bool {
+        self.counted_numeric_answered
+            && matches!(
+                (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),
+                (
+                    BUILDER,
+                    "nutrition",
+                    "(I)Lnet/minecraft/world/food/FoodProperties$Builder;"
+                ) | (
+                    BUILDER,
+                    "saturationModifier",
+                    "(F)Lnet/minecraft/world/food/FoodProperties$Builder;"
+                ) | (CONSUMABLE_BUILDER, "consumeSeconds", CONSUME_SECONDS)
+                    | (
+                        MOB,
+                        "<init>",
+                        "(Lnet/minecraft/core/Holder;II)V" | "(Lnet/minecraft/core/Holder;IIZZ)V"
+                    )
+                    | (
+                        APPLY,
+                        "<init>",
+                        "(Lnet/minecraft/world/effect/MobEffectInstance;F)V"
+                    )
+            )
+    }
+
+    /// Whether a number or a boolean of this call of `r` may be a counted call's 0 or false: one
+    /// was answered in the session, and the bridge did not prove this call's to be constants.
+    fn numbers_doubted(&self, r: &MethodRef) -> bool {
+        let proven = self
+            .clean_primitive_args
+            .as_ref()
+            .filter(|(call, _)| call == r)
+            .map_or(0, |(_, mask)| *mask);
+        self.counted_numeric_answered
+            && descriptor_arguments(&r.descriptor)
+                .iter()
+                .enumerate()
+                .any(|(index, parameter)| {
+                    (parameter == "Z" || is_numeric_descriptor(parameter))
+                        && (index >= 64 || proven & (1u64 << index) == 0)
+                })
     }
 
     fn capture_product(
@@ -443,7 +531,7 @@ impl StdHost {
                     duration: *duration,
                     amplifier: *amplifier,
                     flags,
-                    uncertain: self.counted_numeric_answered,
+                    uncertain: self.numbers_doubted(r),
                 })
             }
             (APPLY, descriptor, [Value::Host(instance), probability @ ..])
@@ -466,7 +554,7 @@ impl StdHost {
                     _ => return None,
                 };
                 if let Some(Stage::Instance(mut mob)) = self.food_inputs.stage(instance, MOB) {
-                    mob.uncertain |= self.counted_numeric_answered;
+                    mob.uncertain |= self.numbers_doubted(r);
                     Stage::Application(Effect {
                         mob,
                         probability: probability.to_bits(),
@@ -511,8 +599,7 @@ impl StdHost {
                     && !seconds.is_sign_negative()
                     && *seconds == f64::from(*seconds as f32) =>
             {
-                consumable.seconds =
-                    Some(((*seconds as f32).to_bits(), self.counted_numeric_answered));
+                consumable.seconds = Some(((*seconds as f32).to_bits(), self.numbers_doubted(r)));
             }
             // 26.3 offsets 0-12: ArrayList.add of the operand, then `return
             // this`. The receiver is the answer whatever the effect is.
@@ -667,7 +754,15 @@ impl StdHost {
             supplied.push(',');
             supplied.push_str(&consumable.text());
         }
-        self.write_inputs(r, receiver, args, supplied)
+        let answer = self.write_inputs(r, receiver, args, supplied);
+        if matches!(answer, Some(Ok(_)))
+            && let Some(marker) = jar_object::object_key(receiver)
+        {
+            // `food(food)` is `food(food, Consumables.DEFAULT_FOOD)`.
+            let eaten = consumable.map_or(Some(Eaten::factory(false)), |given| given.stated());
+            self.store_item_food(marker, inputs.stated(), eaten);
+        }
+        answer
     }
 
     /// `component(FOOD or CONSUMABLE, ..)`. One this trace cannot follow
@@ -706,9 +801,14 @@ impl StdHost {
         if r.descriptor != COMPONENT || game_object::handle_key(kind) != Some(CONSUMABLE_TYPE) {
             return None;
         }
-        let supplied = match self.food_product(value, CONSUMABLE_BUILDER, CONSUMABLE_BUILD) {
-            Some(Product::Consumable(consumable)) => consumable.text(),
-            _ => self.counted_default_consumable(value)?.to_owned(),
+        let (supplied, eaten) = match self.food_product(value, CONSUMABLE_BUILDER, CONSUMABLE_BUILD)
+        {
+            Some(Product::Consumable(consumable)) => (consumable.text(), consumable.stated()),
+            _ => {
+                let name = self.counted_default_consumable(value)?;
+                let eaten = Eaten::factory(name == "DEFAULT_DRINK");
+                (name.to_owned(), Some(eaten))
+            }
         };
         let marker = jar_object::object_key(receiver)?;
         if self.constructed_items.contains(marker)
@@ -727,7 +827,11 @@ impl StdHost {
             Some(food) => format!("{food},{supplied}"),
             None => supplied,
         };
-        self.write_inputs(r, receiver, args, supplied)
+        let answer = self.write_inputs(r, receiver, args, supplied);
+        if matches!(answer, Some(Ok(_))) {
+            self.store_item_consumable(marker, eaten);
+        }
+        answer
     }
 
     /// The counted placeholder of `Consumables.DEFAULT_FOOD` or `DEFAULT_DRINK`,

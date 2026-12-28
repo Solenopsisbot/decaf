@@ -845,6 +845,14 @@ component of that type replaces it. Both ask the same of the Mixin selection as
 a fuel does. `content.item_names` and `content.item_resistance` say how many the
 game accepted.
 
+A food built from `FoodProperties$Builder`, with or without a
+`Consumable$Builder`, is stated as the whole `minecraft:food` and
+`minecraft:consumable` components (`item_food.rs`, `mod/src/item_foods.rs`) and
+not counted. Every number in it needs a `ToolNumbers` proof, and every effect a
+name. It stays counted when the item's class overrides one of the methods that
+eat it, and when the builder was given another component of the kind.
+`content.item_foods` says how many the game accepted.
+
 The inferred block declaration omits the other settings, so the native SDK
 uses the template values. Each successful inference counts each affected
 kind once, even after repeated writes. A copy retains possible omissions

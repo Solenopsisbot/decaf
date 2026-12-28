@@ -30,15 +30,17 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Literal numbers given to {@code new ToolMaterial(..)} and to an {@code Item.Properties} tool
- * setter ({@code State::tool_numbers_known}), in the exact bytes passed to defineClass.
+ * Literal numbers given to {@code new ToolMaterial(..)}, to an {@code Item.Properties} tool setter
+ * and to the calls that make a food, a consumable or its status effect
+ * ({@code State::tool_numbers_known}), in the exact bytes passed to defineClass.
  *
  * <p>The rule is {@link BlockNumbers}'s: after a counted 0 or false no number is known, unless the
  * code shows that it is a constant and that no jump, switch or return came before the call. Tool
  * code adds one step to it. A mod's helper or item constructor takes the numbers as parameters and
  * hands them on ({@code material(tag, 2281, 4.0F, 15, tag)}), so here a number may also be a
  * parameter that its method never stored to, when that method's own caller is a recorded call of
- * it that pushes a constant there. One such step is followed, never two.
+ * it that pushes a constant there. One such step is followed, never two. A boolean is a constant
+ * 0 or 1 in the same way.
  */
 final class ToolNumbers {
     static final String MATERIAL = "net/minecraft/world/item/ToolMaterial";
@@ -46,6 +48,11 @@ final class ToolNumbers {
     private static final String MATERIAL_INIT =
             "(Lnet/minecraft/tags/TagKey;IFFILnet/minecraft/tags/TagKey;)V";
     private static final String SETTER = "(L" + MATERIAL + ";FF)L" + PROPERTIES + ";";
+    private static final String FOOD = "net/minecraft/world/food/FoodProperties$Builder";
+    private static final String CONSUMABLE = "net/minecraft/world/item/component/Consumable$Builder";
+    private static final String EFFECT = "net/minecraft/world/effect/MobEffectInstance";
+    private static final String APPLY =
+            "net/minecraft/world/item/consume_effects/ApplyStatusEffectsConsumeEffect";
     private static final StackWalker WALK = StackWalker.getInstance(
             Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
 
@@ -65,11 +72,20 @@ final class ToolNumbers {
     private final Map<Class<?>, Map<Site, Call>> callers = new ConcurrentHashMap<>();
 
     static boolean target(String owner, String name, String type) {
-        return owner.equals(MATERIAL) && name.equals("<init>") && type.equals(MATERIAL_INIT)
-                || owner.equals(PROPERTIES) && type.equals(SETTER) && switch (name) {
-                    case "pickaxe", "axe", "hoe", "shovel", "sword" -> true;
-                    default -> false;
-                };
+        return switch (owner) {
+            case MATERIAL -> name.equals("<init>") && type.equals(MATERIAL_INIT);
+            case PROPERTIES -> type.equals(SETTER) && switch (name) {
+                case "pickaxe", "axe", "hoe", "shovel", "sword" -> true;
+                default -> false;
+            };
+            case FOOD -> name.equals("nutrition") && type.equals("(I)L" + FOOD + ";")
+                    || name.equals("saturationModifier") && type.equals("(F)L" + FOOD + ";");
+            case CONSUMABLE -> name.equals("consumeSeconds") && type.equals("(F)L" + CONSUMABLE + ";");
+            case EFFECT -> name.equals("<init>") && (type.equals("(Lnet/minecraft/core/Holder;II)V")
+                    || type.equals("(Lnet/minecraft/core/Holder;IIZZ)V"));
+            case APPLY -> name.equals("<init>") && type.equals("(L" + EFFECT + ";F)V");
+            default -> false;
+        };
     }
 
     /** A target, or a method that could hand its numbers on to one. */
@@ -85,7 +101,7 @@ final class ToolNumbers {
     }
 
     private static boolean number(String type) {
-        return type.equals("I") || type.equals("F");
+        return type.equals("I") || type.equals("F") || type.equals("Z");
     }
 
     void record(Class<?> type, ClassModel model) {
@@ -260,8 +276,9 @@ final class ToolNumbers {
             if (operand instanceof Parameter parameter && outer != null) {
                 operand = outer.arguments().get(parameter.index());
             }
-            // Float.equals compares the bits.
-            if (!(operand instanceof Literal known) || !known.value().equals(args[index])) return false;
+            // The code pushes a boolean as an int. Float.equals compares the bits.
+            Object given = args[index] instanceof Boolean flag ? Integer.valueOf(flag ? 1 : 0) : args[index];
+            if (!(operand instanceof Literal known) || !known.value().equals(given)) return false;
         }
         return true;
     }

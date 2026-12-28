@@ -306,6 +306,7 @@ pub use client_item_parts::{
     ClientItemOutcome, ItemModelHolder, TooltipComponentSize, TooltipImage,
 };
 pub mod item_description;
+pub mod item_food;
 pub mod item_fuel;
 mod item_parts;
 pub mod item_resistance;
@@ -9931,6 +9932,7 @@ impl StdHost {
                     self.declare_item_fuel(value, &mut properties);
                     self.declare_item_description(value, &mut properties);
                     self.declare_item_resistance(value, &mut properties);
+                    self.declare_item_foods(value, &mut properties);
                     RegistryDeclaration::Item {
                         template: INFERRED_ITEM_TEMPLATE.to_owned(),
                         properties,
@@ -10522,6 +10524,9 @@ impl StdHost {
         }
         if properties.contains_key(item_resistance::PROPERTY) {
             kinds &= !uncarried::FIRE_RESISTANT;
+        }
+        if item_food::states_food(properties) {
+            kinds &= !uncarried::FOOD;
         }
         // `Item$Properties.<init>` sets `FeatureFlags.VANILLA_SET`; anything else (a mod's flag,
         // or one the host could not read) gates the item in a way the declaration cannot say.
@@ -11130,6 +11135,7 @@ impl StdHost {
                 self.note_item_fuel(marker, r, &args);
                 self.note_item_description(marker, r, &args);
                 self.note_item_resistance(marker, r, &args);
+                self.note_item_food(marker, r, &args);
                 // `useItemDescriptionPrefix()` puts 26.3's default description id back (round 19,
                 // review18 L3): an earlier `overrideDescription` / `useBlockDescriptionPrefix`
                 // no longer stands.

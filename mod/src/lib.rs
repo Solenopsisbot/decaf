@@ -416,6 +416,7 @@ mod game_hooks;
 /// docs/hotspot/mod-integration.md). Generated and not committed; the default build never reads it.
 #[cfg(decaf_hotspot)]
 mod hotspot;
+mod item_foods;
 mod item_fuels;
 mod item_names;
 mod item_parts;
@@ -4338,6 +4339,8 @@ struct JarRow {
     item_names: item_fuels::Tally,
     /// Fire resistant items, in the same way (`item_resistance.rs`).
     item_resistance: item_fuels::Tally,
+    /// Items with a stated food or consumable, in the same way (`item_foods.rs`).
+    item_foods: item_fuels::Tally,
     /// The blocks whose Java placement and shape updates run on HotSpot, and what they answered
     /// (`placement.rs`).
     /// Once, on the pack's primary row; `None` for a pack without any such jar.
@@ -4405,6 +4408,7 @@ impl JarRow {
             item_fuels: item_fuels::Tally::default(),
             item_names: item_fuels::Tally::default(),
             item_resistance: item_fuels::Tally::default(),
+            item_foods: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
             #[cfg(decaf_hotspot)]
@@ -4512,6 +4516,7 @@ impl JarRow {
                 "item_fuels": self.item_fuels.json(),
                 "item_names": self.item_names.json(),
                 "item_resistance": self.item_resistance.json(),
+                "item_foods": self.item_foods.json(),
                 "skipped": self.content_skipped.iter().map(|(namespace, (blocks, items))| {
                     json!({ "namespace": namespace, "blocks": blocks, "items": items })
                 }).collect::<Vec<_>>(),
@@ -4800,6 +4805,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             item_fuels: item_fuels::Tally::default(),
             item_names: item_fuels::Tally::default(),
             item_resistance: item_fuels::Tally::default(),
+            item_foods: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
             #[cfg(decaf_hotspot)]
@@ -4843,6 +4849,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             item_fuels: item_fuels::Tally::default(),
             item_names: item_fuels::Tally::default(),
             item_resistance: item_fuels::Tally::default(),
+            item_foods: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
             #[cfg(decaf_hotspot)]

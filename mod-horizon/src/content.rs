@@ -392,6 +392,15 @@ pub(crate) fn declare_items(
                     jar.row.id
                 );
             }
+            if ["minecraft:food", "minecraft:consumable"]
+                .iter()
+                .any(|id| declaration.components.contains_key(*id))
+            {
+                log::warn!(
+                    "{LOG}: {}: item {id} is declared without what makes it edible",
+                    jar.row.id
+                );
+            }
             event
                 .items
                 .push(item_entry(&declaration, &id, !owns_assets(context, &id)));

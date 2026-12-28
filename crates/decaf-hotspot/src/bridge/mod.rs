@@ -8435,6 +8435,7 @@ impl State {
         self.prove_registered_items(env, &route, raw_arguments, &args)?;
         // Last before the dispatch, so nothing can leave with the proof still set.
         self.prove_block_numbers(env, &route, receiver.as_ref(), raw_arguments)?;
+        self.prove_food_numbers(env, &route, raw_arguments)?;
         if let Err(error) = self.offer_tool_material(env, &route, receiver.as_ref(), raw_arguments)
         {
             self.backend.host().clear_block_number_proof();

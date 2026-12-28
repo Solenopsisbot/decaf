@@ -817,6 +817,8 @@ pub(crate) fn declare_items(
         jar.row
             .item_resistance
             .proven(jar.host.stated_fire_resistant_items());
+        let foods = jar.host.declared_item_foods();
+        jar.row.item_foods.proven(jar.host.stated_item_foods());
         for declaration in runtime::content::declarations(jar.host.registrations()) {
             let runtime::content::ContentDeclaration::Item(declaration) = declaration else {
                 continue;
@@ -863,6 +865,9 @@ pub(crate) fn declare_items(
             let resistant = resistant.contains(&id);
             item.components
                 .extend(resistant.then(crate::item_resistance::component));
+            let food = foods.get(&id);
+            item.components
+                .extend(food.into_iter().flat_map(crate::item_foods::components));
             if let Err(error) = event.register(item) {
                 log::warn!("{LOG}: {}: item {id} refused by game: {error}", jar.row.id);
                 continue;
@@ -878,6 +883,9 @@ pub(crate) fn declare_items(
             }
             if resistant {
                 jar.row.item_resistance.delivered();
+            }
+            if food.is_some() {
+                jar.row.item_foods.delivered();
             }
             let speed = runtime::measured_mining_speed(jar.host.registrations(), &id);
             let defaults = tool_components(&jar.row.id, &declaration, speed, &tags);
