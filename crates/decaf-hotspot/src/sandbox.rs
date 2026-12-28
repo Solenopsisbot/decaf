@@ -153,6 +153,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
                 fn_ptr: count_file_inert as *mut c_void,
             },
+            NativeMethod {
+                name: "countValueNative".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J".into(),
+                fn_ptr: count_value as *mut c_void,
+            },
             // Review round 6: the shared JDK-data classes and option allow-list
             // (`horizon_native_java::io_epoch`), read by `Boundary.tierOf` and `optionsAllowed`.
             NativeMethod {
@@ -905,6 +910,26 @@ extern "system" fn count_file_inert<'l>(
     desc: JString<'l>,
 ) -> i32 {
     counted(env, owner, name, desc, FileEffect::Inert, |_, _, _| Ok(()))
+}
+
+/// `Boundary.countValue`: [`count_file_inert`] for a call that then hands the mod a value of its
+/// own making (`StdHost::note_counted_value`). Answers `Boundary.sessionSkips` as it was right
+/// before this count, read under the same borrow, so that nothing another thread did can fall in
+/// between; -1 when there was no session.
+extern "system" fn count_value<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+) -> i64 {
+    let before = std::cell::Cell::new(-1);
+    let shape = counted(env, owner, name, desc, FileEffect::Inert, |s, _, _| {
+        before.set((s.unknown_count() + s.raised.len()) as i64);
+        s.host().note_counted_value();
+        Ok(())
+    });
+    if shape == -2 { -2 } else { before.get() }
 }
 
 /// Explicit file effects share the same count, attribution and placeholder path.

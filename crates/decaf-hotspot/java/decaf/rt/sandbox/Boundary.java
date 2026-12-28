@@ -3671,6 +3671,20 @@ public final class Boundary {
         return shape;
     }
 
+    /**
+     * {@link #countInert} for a call whose answer the caller makes itself: a value the mod can use,
+     * that is not the reference launch's. From here every number the mod computes may rest on it, as
+     * after a counted number. Answers {@link #sessionSkips} from right before this count.
+     */
+    static long countValue(String owner, String name, String desc) {
+        PluginCalls.counted(owner + "#" + name + desc);
+        long before = countValueNative(owner, name, desc);
+        if (before == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
+        return before;
+    }
+
+    private static native long countValueNative(String owner, String name, String desc);
+
     /** {@link #counted(String, String, String, Class)} through {@link #countInert}. */
     static Object countedInert(String owner, String name, String desc, Class<?> result) {
         return neutral(countInert(owner, name, desc), owner, name, desc, result);

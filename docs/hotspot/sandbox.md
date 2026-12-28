@@ -696,13 +696,17 @@ rename. `TempFiles` answers this in the launch's temporary directory.
   the dispatch thread, a prefix of 3 to 32 and a suffix of up to 32 letters, digits, `-`, `_` and `.`
   (or a `null` suffix, `.tmp`), and `java.io.tmpdir` at a writable, real `/tmp` that no mod may have
   changed. `/tmp` is outside the game folder, so the new file changes nothing the file model holds.
+  The mod can read the name, and nothing marks what it computes from it: a length, a hash, a
+  comparison, a digit of the path or URI. So handing it out does to the session what a counted number
+  does (`StdHost::note_counted_value`): no model takes a later number as known without a proof.
 - **`deleteOnExit()`** on such a file does nothing before the JVM exits, and is not counted.
 - **`Files.move` with `ATOMIC_MOVE`**, alone or with `REPLACE_EXISTING`, from one such file onto
   another is one `rename` in one directory, which succeeds whatever the names are. It returns the
   target and is not counted. The source is gone afterwards.
 
 The files are forgotten as soon as the session counts or refuses any call on any thread, because
-that call may have removed them. Anything else that names such a path is counted, as every path
+that call may have removed them. A creation compares the session's total from right before its own
+count, read in the same step. Anything else that names such a path is counted, as every path
 outside the game folder is. So is `createTempFile` with a directory, and `Files.createTempFile`.
 
 ### Config plugins and the file model

@@ -1644,6 +1644,101 @@ fn a_closed_console_descriptor_answers_as_the_jdk_does() {
     }
 }
 
+/// A temporary file's name is random and Decaf draws its own, so a number a mod computes from it is
+/// no more known than a counted one. `Vec3` keeps the coordinates a mod gives it only while every
+/// number is the mod's own.
+#[test]
+fn a_number_from_a_temporary_files_name_is_not_known() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("temp-names");
+    let release = inputs.facts.with_file_name("shims.jar");
+    let source = work.0.join("Names.java");
+    // Each entrypoint method with the number it makes. `known` makes no file.
+    let numbers = [
+        ("known", "\"abc1end\".length()"),
+        ("counted", "(int) Runtime.getRuntime().freeMemory()"),
+        ("name", "make().getName().length()"),
+        ("path", "make().getPath().hashCode()"),
+        ("text", "make().toString().charAt(8)"),
+        ("hash", "make().hashCode()"),
+        ("compared", "make().compareTo(make())"),
+        ("route", "make().toPath().getFileName().toString().length()"),
+        ("uri", "make().toURI().toString().length()"),
+        ("joined", "(\"file \" + make()).length()"),
+    ];
+    let mut text = String::from(
+        "package probe; import java.io.File; import net.minecraft.world.phys.Vec3;\n\
+         public class Names {\n\
+         static File make() throws Exception { return File.createTempFile(\"abc\", \"end\"); }\n\
+         static void use(int n) { if (new Vec3(n, 2, 3).x != n) throw new AssertionError(); }\n",
+    );
+    for (name, number) in numbers {
+        text += &format!("public static void {name}() throws Exception {{ use({number}); }}\n");
+    }
+    fs::write(&source, text + "}").unwrap();
+    let classes = work.0.join("classes");
+    javac(
+        &["-cp", release.to_str().unwrap()],
+        std::slice::from_ref(&source),
+        &classes,
+    );
+    let class = fs::read(classes.join("probe/Names.class")).unwrap();
+    for (name, _) in numbers {
+        let meta = serde_json::json!({
+            "schemaVersion": 1, "id": "names", "version": "1",
+            "entrypoints": {"main": [format!("probe.Names::{name}")]},
+        });
+        let path = work.0.join("names.jar");
+        fs::write(
+            &path,
+            jar(&[
+                ("fabric.mod.json", meta.to_string().into_bytes()),
+                ("probe/Names.class", class.clone()),
+            ]),
+        )
+        .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+        command
+            .env_remove("TMPDIR")
+            // Spelled out: an inherited value can name another directory, which is not answered.
+            .env("JAVA_TOOL_OPTIONS", "-Djava.io.tmpdir=/tmp")
+            .args(["run", "--kind", "fabric", "--facts"])
+            .arg(&inputs.facts)
+            .arg("--cp")
+            .arg(&inputs.cp)
+            .arg(&path);
+        let report = report_of(command);
+        let counted = counted(&report);
+        if name == "known" {
+            assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+            assert_eq!(counted, BTreeMap::new(), "{report}");
+            continue;
+        }
+        // The URI itself is a counted value, so its text already refuses.
+        let used = if name == "uri" {
+            "java/io/File#toURI()Ljava/net/URI;"
+        } else {
+            "net/minecraft/world/phys/Vec3#<init>(DDD)V"
+        };
+        let (owner, _) = used.split_once('#').unwrap();
+        assert!(
+            report["failed"].to_string().contains(owner),
+            "{name}: {report}"
+        );
+        let made =
+            "java/io/File#createTempFile(Ljava/lang/String;Ljava/lang/String;)Ljava/io/File;";
+        let files = match name {
+            "counted" => None,
+            "compared" => Some(2),
+            _ => Some(1),
+        };
+        assert_eq!(counted.get(made).copied(), files, "{name}: {report}");
+        assert!(counted.contains_key(used), "{name}: {report}");
+    }
+}
+
 /// realpack-r6: a resolve-only launch (`DECAF_RESOLVE_ONLY`) writes its report to
 /// `--report-file`, as every other launch does, instead of to stdout past an empty file.
 #[test]

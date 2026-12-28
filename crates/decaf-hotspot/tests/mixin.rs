@@ -2011,6 +2011,27 @@ public class Main {
     }
     let exit = launch("exit", "", &[]);
     assert_eq!(calls(&exit), ["java/io/File#deleteOnExit()V"], "{exit}");
+
+    // A counted call of another thread can fall between a creation's look at the session and its
+    // own count, and may have removed the file before. The runtime under test makes one there.
+    let look = "if (name.equals(\"deleteOnExit\")) return null;\n        look();\n";
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt/sandbox/TempFiles.java"),
+    )
+    .unwrap();
+    assert_eq!(source.matches(look).count(), 1);
+    let source = source.replace(
+        look,
+        &format!("{look}        if (!FRESH.isEmpty()) Boundary.count(\"java/lang/Runtime\", \"gc\", \"()V\");\n"),
+    );
+    let source = write(&rt.work.join("race/TempFiles.java"), &source);
+    javac(
+        &["-cp", rt.classes.to_str().unwrap()],
+        &[source],
+        &rt.classes,
+    );
+    let raced = launch("run", "", &[]);
+    assert!(calls(&raced).iter().any(|c| c == MOVE), "{raced}");
 }
 
 /// The names in `/tmp` that start with `prefix`.
