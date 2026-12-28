@@ -334,7 +334,8 @@ fn identifier_text(value: &Value) -> Option<String> {
 /// P14d2). `None` for any other call.
 ///
 /// Two ids of one bucket are listed in registration order. When a loop with no fixed order
-/// registered both (`unordered`), the walk has no one answer and is refused.
+/// registered both (`unordered`), or it is not known which loops did, the walk has no one answer and
+/// is refused.
 pub(crate) fn key_set(
     facts: &ServerFacts,
     unordered: impl Fn(&str) -> Option<UnorderedIds>,
@@ -357,8 +358,10 @@ pub(crate) fn key_set(
             .map(|indices| (order, indices))
         })
         .filter(|(order, indices)| {
-            unordered(id)
-                .is_none_or(|loops| loops.values().all(|ids| order_free(order, indices, ids)))
+            unordered(id).is_none_or(|unordered| {
+                let mut loops = unordered.loops.values();
+                !unordered.unread && loops.all(|ids| order_free(order, indices, ids))
+            })
         })
     else {
         return Some(refuse(r).map(|_| Vec::new()));
@@ -1087,21 +1090,25 @@ mod tests {
         facts
             .registration_order
             .insert("minecraft:item".into(), Arc::new(ids.to_vec()));
-        let read = |loops: &[(i32, &[&str])]| {
-            let loops: UnorderedIds = loops
+        let read_with = |loops: &[(i32, &[&str])], unread| {
+            let loops = loops
                 .iter()
                 .map(|(of, ids)| (*of, ids.iter().map(|id| (*id).to_owned()).collect()))
                 .collect();
+            let unordered = UnorderedIds { loops, unread };
             key_set(
                 &facts,
-                |registry| (registry == "minecraft:item").then(|| loops.clone()),
+                |registry| (registry == "minecraft:item").then(|| unordered.clone()),
                 "game/registry/minecraft:item",
                 &call("net/minecraft/core/Registry", "keySet", "()Ljava/util/Set;"),
             )
             .expect("a key set")
             .is_ok()
         };
+        let read = |loops| read_with(loops, false);
         assert!(read(&[]));
+        // Which loops registered them was not found out.
+        assert!(!read_with(&[], true));
         assert!(!read(&[(1, &["demo:copper", "demo:iron"])]));
         assert!(!read(&[(1, &["demo:copper", "demo:iron", "demo:other"])]));
         // Different buckets, and two loops one after the other.

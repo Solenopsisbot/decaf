@@ -23,10 +23,19 @@
 use crate::StdHost;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The ids one registry got from loops whose order Java does not fix (a walk of a `HashSet` keyed by
-/// identity hash, or of a salted `Set.of`), by loop. The ids of one loop have no known order among
-/// each other.
-pub type UnorderedIds = BTreeMap<i32, BTreeSet<String>>;
+/// The entries of one registry that have no known order among each other.
+#[derive(Clone, Debug, Default)]
+pub struct UnorderedIds {
+    /// The ids registered in loops whose order Java does not fix (a walk of a `HashSet` keyed by
+    /// identity hash, or of a salted `Set.of`), by loop. The ids of one loop have no known order.
+    pub loops: BTreeMap<i32, BTreeSet<String>>,
+    /// The launcher could not tell which loops an entry was registered in: it can be in any with
+    /// any other, so no two entries have a known order.
+    pub unread: bool,
+}
+
+/// Stands for every registry in `unordered_registrations`. No registry has this id.
+const EVERY: &str = "";
 
 impl StdHost {
     /// The launcher found that `ids` were registered into `registry` in different steps of the loop
@@ -40,16 +49,32 @@ impl StdHost {
         self.unordered_registrations
             .entry(registry.to_owned())
             .or_default()
+            .loops
             .entry(of)
             .or_default()
             .extend(ids);
+    }
+
+    /// The launcher could not find out in which loops something was registered into `registry`, or
+    /// into which registry it was (`None`). Nothing later takes this back.
+    pub fn registration_order_not_read(&mut self, registry: Option<&str>) {
+        self.unordered_registrations
+            .entry(registry.unwrap_or(EVERY).to_owned())
+            .or_default()
+            .unread = true;
+    }
+
+    /// What is known to have no order in `registry`.
+    pub(crate) fn unordered_in(&self, registry: &str) -> Option<&UnorderedIds> {
+        let every = self.unordered_registrations.get(EVERY);
+        every.or_else(|| self.unordered_registrations.get(registry))
     }
 
     /// Whether every entry the jar registered into `registry` so far has a known place among the
     /// others. While this is false, a walk of the registry, a numeric id or `byId` has no one answer
     /// and is counted.
     pub fn registry_order_known(&self, registry: &str) -> bool {
-        !self.unordered_registrations.contains_key(registry)
+        self.unordered_in(registry).is_none()
     }
 }
 

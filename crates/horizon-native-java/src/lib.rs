@@ -5248,8 +5248,8 @@ pub struct StdHost {
     /// (`FabricRegistryBuilder.buildAndRegister`), by id: the only ones whose
     /// every entry the host saw registered (`registry_contents.rs`).
     jar_registries: BTreeSet<String>,
-    /// The registrations made in a loop whose order Java does not fix, by registry and loop
-    /// (`registry_contents.rs`).
+    /// The registrations made in a loop whose order Java does not fix, or in one that was not read,
+    /// by registry (`registry_contents.rs`).
     unordered_registrations: BTreeMap<String, registry_contents::UnorderedIds>,
     /// Verified root additions made by class initialization mixins.
     root_additions: Vec<String>,
@@ -12833,7 +12833,7 @@ impl Host for StdHost {
     }
 
     fn unordered_ids(&self, registry: &str) -> Option<registry_contents::UnorderedIds> {
-        self.unordered_registrations.get(registry).cloned()
+        self.unordered_in(registry).cloned()
     }
 
     fn service_providers(&self, service: &str) -> Vec<String> {

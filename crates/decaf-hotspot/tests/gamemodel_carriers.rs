@@ -960,6 +960,10 @@ fn interpreter(jar: &Path) -> (Result<(), NativeError>, Vec<(String, usize)>) {
 }
 
 fn hotspot(s: &Surface, jar: &Path) -> Value {
+    hotspot_with(s, jar, "-Ddecaf.rewrite.cache=off")
+}
+
+fn hotspot_with(s: &Surface, jar: &Path, opts: &str) -> Value {
     let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
     command
         .current_dir(&s.dir)
@@ -967,7 +971,7 @@ fn hotspot(s: &Surface, jar: &Path) -> Value {
         .arg(&s.facts)
         .env("DECAF_SPIKE_FACTS", "1")
         .args(["--cp", "runtime:shims:libs"])
-        .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off");
+        .env("DECAF_JVM_OPTS", opts);
     let output = command.arg(jar).output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let report: Value = stdout
@@ -21675,6 +21679,226 @@ fn registrations_from_identifiers_enum_maps_and_sorts_keep_their_order() {
     }
 }
 
+/// The unordered loop of ten steps that `registrations_over_...` tests expect, first row at `first`.
+fn ten_steps(first: u64) -> (u64, u64, Vec<u64>, &'static str) {
+    (first, 10, vec![1; 10], "identity hash of probe.Mod$1Kind")
+}
+
+/// What the called code does with an iterator that a frame below holds says nothing about the loop.
+/// The lambda of each step moves `names`, and ten steps were ten loops of one step, unmarked.
+#[test]
+fn registrations_of_a_loop_that_moves_another_iterator_have_no_one_place() {
+    let body = r#"
+        Map<Kind, String> kinds = new HashMap<>();
+        for (String id : ids) kinds.put(new Kind(id), id);
+        Iterator<String> names = Arrays.asList(ids).iterator();
+        kinds.forEach((kind, id) -> register.accept(id + "_" + names.next()));
+        Iterator<String> again = Arrays.asList(ids).iterator();
+        kinds.keySet().stream().forEach(kind -> { again.next(); register.accept("s_" + kind.id); });
+        // The iterator of the loop around it, and a lambda that is the same object in each pass.
+        Iterator<String> outer = Arrays.asList("p", "q", "r").iterator();
+        BiConsumer<Kind, String> moves = (kind, id) -> {
+            if (outer.hasNext()) outer.next();
+            register.accept("o_" + id);
+        };
+        while (outer.hasNext()) { outer.next(); kinds.forEach(moves); }"#;
+    let mut ids = LOOP_IDS;
+    ids.sort_unstable();
+    for draws in [0, 3] {
+        let report = loop_registrations("moving_loop", draws, body);
+        assert_eq!(
+            unordered(&report),
+            [ten_steps(0), ten_steps(10), ten_steps(20)]
+        );
+        let rows = registered(&report);
+        let mut first: Vec<_> = rows[..10].iter().map(|id| &id[5..6]).collect();
+        first.sort_unstable();
+        assert_eq!(first, ids);
+        assert_eq!(rows[10..20], ids.map(|id| format!("demo:s_{id}")));
+        assert_eq!(rows[20..], ids.map(|id| format!("demo:o_{id}")));
+    }
+}
+
+/// The same loops over tables with one order.
+#[test]
+fn registrations_of_a_loop_over_strings_that_moves_another_iterator_keep_their_order() {
+    let body = r#"
+        Map<String, String> kinds = new HashMap<>();
+        for (String id : ids) kinds.put(id, id);
+        Iterator<String> names = Arrays.asList(ids).iterator();
+        kinds.forEach((kind, id) -> register.accept(id + "_" + names.next()));
+        Iterator<String> again = Arrays.asList(ids).iterator();
+        kinds.keySet().stream().forEach(kind -> { again.next(); register.accept("s_" + kind); });
+        BiConsumer<String, String> ready = (kind, id) -> register.accept("o_" + id);
+        for (String pass : List.of("x")) kinds.forEach(ready);
+        Spliterator<String> all = kinds.keySet().spliterator();
+        while (all.tryAdvance(id -> register.accept("t_" + id)));"#;
+    let mut hashed = LOOP_IDS;
+    hashed.sort_by_key(|id| id.as_bytes()[0] % 16);
+    let mut expected: Vec<_> = hashed
+        .iter()
+        .zip(LOOP_IDS)
+        .map(|(id, name)| format!("demo:{id}_{name}"))
+        .collect();
+    for form in ["s", "o", "t"] {
+        expected.extend(hashed.iter().map(|id| format!("demo:{form}_{id}")));
+    }
+    for draws in [0, 3] {
+        let report = loop_registrations("moving_fixed_loop", draws, body);
+        assert_eq!(registered(&report), expected);
+        assert_eq!(report["registration_order_unknown"], serde_json::json!([]));
+    }
+}
+
+/// Passes over one table from one place, each for the entry that is ready: a mod that resolves what
+/// it can until nothing is left. The passes fix the order. Where nothing but the place in the table
+/// told two passes apart, the marks and the listed rows changed with the hashes.
+#[test]
+fn registrations_of_repeated_passes_are_reported_alike_in_every_launch() {
+    let body = r#"
+        Map<Kind, String> kinds = new HashMap<>();
+        for (String id : ids) kinds.put(new Kind(id), id);
+        int[] pass = new int[1];
+        while (pass[0] < ids.length) {
+            kinds.forEach((kind, id) -> { if (id.equals(ids[pass[0]])) register.accept(id); });
+            pass[0]++;
+        }
+        register.accept("between");
+        pass[0] = 0;
+        while (pass[0] < ids.length) {
+            for (Kind kind : kinds.keySet()) if (kind.id.equals(ids[pass[0]])) register.accept("i_" + kind.id);
+            pass[0]++;
+        }
+        // One lambda for all passes: two calls show no difference, and are one loop.
+        BiConsumer<Kind, String> ready = (kind, id) -> {
+            if (id.equals(ids[pass[0] / 2])) register.accept((pass[0] % 2 == 0 ? "z_" : "a_") + id);
+        };
+        for (pass[0] = 0; pass[0] < 2 * ids.length; pass[0]++) kinds.forEach(ready);"#;
+    let mut expected: Vec<_> = LOOP_IDS.map(|id| format!("demo:{id}")).into();
+    expected.push("demo:between".into());
+    expected.extend(LOOP_IDS.map(|id| format!("demo:i_{id}")));
+    let mut ids = LOOP_IDS;
+    ids.sort_unstable();
+    // The rows of one element have an order: the pass for `z_` came first.
+    let one = "identity hash of probe.Mod$1Kind";
+    let mut pairs: Vec<_> = ids
+        .iter()
+        .flat_map(|id| [format!("demo:z_{id}"), format!("demo:a_{id}")])
+        .collect();
+    expected.append(&mut pairs);
+    for draws in [0, 1, 3, 7] {
+        let report = loop_registrations("passes_loop", draws, body);
+        assert_eq!(registered(&report), expected, "{draws}");
+        assert_eq!(unordered(&report), [(21, 20, vec![2; 10], one)], "{draws}");
+    }
+}
+
+/// An iterator that is asked again after a row outside its loop. How many rows came before that one
+/// is fixed, and not which.
+#[test]
+fn registrations_of_a_loop_that_goes_on_later_cover_what_is_between() {
+    let body = r#"
+        Set<Kind> kinds = new HashSet<>();
+        for (String id : ids) kinds.add(new Kind(id));
+        register.accept("zz_first");
+        Iterator<Kind> all = kinds.iterator();
+        for (int i = 0; i < 4 && all.hasNext(); i++) register.accept(all.next().id);
+        register.accept("between");
+        while (all.hasNext()) register.accept(all.next().id);
+        register.accept("a_last");"#;
+    let mut run: Vec<_> = LOOP_IDS.map(|id| format!("demo:{id}")).into();
+    run.push("demo:between".into());
+    run.sort_unstable();
+    let mut expected = vec!["demo:zz_first".to_owned()];
+    expected.append(&mut run);
+    expected.push("demo:a_last".into());
+    for draws in [0, 3] {
+        let report = loop_registrations("later_loop", draws, body);
+        assert_eq!(registered(&report), expected);
+        let why = "identity hash of probe.Mod$1Kind";
+        assert_eq!(unordered(&report), [(1, 11, vec![1; 11], why)]);
+    }
+}
+
+/// The JDK's other ways through a table: one element a call, a table that moves its buckets while a
+/// loop is in them, a task, and a method that walks one collection and calls the mod's.
+#[test]
+fn registrations_from_other_walks_of_a_table_have_no_one_place() {
+    let body = r#"
+        Set<Kind> kinds = new HashSet<>();
+        for (String id : ids) kinds.add(new Kind(id));
+        Spliterator<Kind> all = kinds.spliterator();
+        while (all.tryAdvance(kind -> register.accept(kind.id)));
+        register.accept("between_1");
+        java.util.concurrent.ConcurrentHashMap<Kind, String> moving = new java.util.concurrent.ConcurrentHashMap<>();
+        for (Kind kind : kinds) moving.put(kind, kind.id);
+        boolean[] grown = new boolean[1];
+        moving.forEach((kind, id) -> {
+            if (!grown[0]) for (int i = 0; i < 200; i++) moving.put(new Kind("more"), "more");
+            grown[0] = true;
+            if (!id.equals("more")) register.accept("c_" + id);
+        });
+        register.accept("between_2");
+        moving.values().removeIf("more"::equals);
+        moving.forEach(Long.MAX_VALUE, (kind, id) -> register.accept("t_" + id));
+        register.accept("between_3");
+        new AbstractCollection<Kind>() {
+            public boolean add(Kind kind) { register.accept("a_" + kind.id); return true; }
+            public Iterator<Kind> iterator() { return Collections.emptyIterator(); }
+            public int size() { return 0; }
+        }.addAll(kinds);"#;
+    let mut ids = LOOP_IDS;
+    ids.sort_unstable();
+    let mut expected: Vec<_> = ids.map(|id| format!("demo:{id}")).into();
+    for (at, form) in ["c", "t", "a"].iter().enumerate() {
+        expected.push(format!("demo:between_{}", at + 1));
+        expected.extend(ids.map(|id| format!("demo:{form}_{id}")));
+    }
+    for draws in [0, 3] {
+        let report = loop_registrations("other_walks", draws, body);
+        assert_eq!(registered(&report), expected);
+        assert_eq!(unordered(&report), [0, 11, 22, 33].map(ten_steps));
+    }
+}
+
+/// C2 takes the iterator of a hot loop apart, and its frame then shows no iterator. The loop is
+/// marked or the report is refused: a hot `tryAdvance` was neither.
+#[test]
+fn registrations_of_a_hot_loop_are_marked_or_refused() {
+    let s = surface();
+    let body = r#"
+        class Hot {
+            static int mode;
+            static void step(Kind kind, Consumer<String> register) {
+                if (mode == 2) register.accept(kind.id);
+            }
+            static void advance(Set<Kind> kinds, Consumer<String> register) {
+                Spliterator<Kind> all = kinds.spliterator();
+                while (all.tryAdvance(kind -> step(kind, register)));
+            }
+        }
+        Set<Kind> kinds = new HashSet<>();
+        for (String id : ids) kinds.add(new Kind(id));
+        for (int i = 0; i < 60_000; i++) { Hot.mode = i & 1; Hot.advance(kinds, register); }
+        Hot.mode = 2;
+        Hot.advance(kinds, register);"#;
+    let opts = "-Ddecaf.rewrite.cache=off -XX:TieredStopAtLevel=4 -Xbatch -XX:CompileCommand=quiet \
+        -XX:CompileCommand=dontinline,probe.Mod$1Hot::*";
+    let report = hotspot_with(s, &loop_jar(s, "hot_loop", 0, body), opts);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(registered(&report).len(), 10);
+    match report["report_refused"].as_str() {
+        None => assert_eq!(unordered(&report), [ten_steps(0)]),
+        Some(why) => {
+            assert!(
+                why.contains("compiled code hides the iterator of "),
+                "{why}"
+            );
+            assert_eq!(report["verdict"], "refused");
+        }
+    }
+}
+
 /// When the detector fails, no row says whether its order is known. That is the driver's failure:
 /// the report is refused, and the rows stay as they were registered.
 #[test]
@@ -21715,7 +21939,7 @@ public final class HashOrder {
     assert_eq!(report["verdict"], "refused", "{report}");
     assert_eq!(
         report["report_refused"],
-        "registration order: the loops around 1 registrations were not read: \
+        "registration order: the loops around 10 registrations were not read: \
          java.lang.IllegalStateException: a frame was not read"
     );
     assert_eq!(registered(&report), LOOP_IDS.map(|id| format!("demo:{id}")));
@@ -21744,6 +21968,7 @@ fn hash_order_reads_live_loops_in_every_tier() {
         "-Xbatch",
         "-XX:CompileCommand=quiet",
         "-XX:CompileCommand=dontinline,HashOrderProbe::slow",
+        "-XX:CompileCommand=dontinline,HashOrderProbe::hot*",
     ];
     for mode in [
         &["-Xint"][..],
@@ -21761,6 +21986,7 @@ fn hash_order_reads_live_loops_in_every_tier() {
             ])
             .arg(&cp)
             .arg("HashOrderProbe")
+            .args(mode.contains(&"-Xcomp").then_some("compiled"))
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
@@ -21770,7 +21996,9 @@ fn hash_order_reads_live_loops_in_every_tier() {
             String::from_utf8_lossy(&output.stderr)
         );
         if mode == hiding {
-            assert!(text.contains("hidden"), "{text}");
+            for form in ["for", "tryAdvance", "list"] {
+                assert!(text.contains(&format!("hidden: {form}\n")), "{text}");
+            }
         }
     }
 }

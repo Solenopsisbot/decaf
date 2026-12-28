@@ -3,13 +3,19 @@
 //! A mod that registers in a loop over a set keyed by identity hash (Waystones: `HashSet` of a
 //! class with no `hashCode`) or over a salted `Map.of` (Lithostitched) registers in an order that
 //! Java does not fix, so real Fabric's own order is not known here. `decaf.rt.sandbox.HashOrder`
-//! recognizes the loop. The steps of one loop have no known order among themselves. The rows that
-//! one step registers do, and so do the rows of two loops.
+//! recognizes the loop and says what one loop is and what a step of it. The steps of one loop have no
+//! known order among themselves. The rows that one step registers do, and so do the rows of two loops
+//! that ran one after the other. Where two loops mix (one goes on after rows outside it, or both
+//! move on in turns), which row fell in which step is the order's too, and every row from the first
+//! to the last of them is a step of its own.
 //!
 //! The launch keeps the order that happened. The report says which rows are covered and lists the
 //! steps of each such loop by registry and id. A registry with rows in two steps of one loop is
 //! unordered for the host too (`StdHost::registry_order_known`), so an answer that depends on the
 //! order is counted.
+//!
+//! When the frames cannot be read, the report is refused and the registries of those rows are
+//! unordered for the host, for good: in the game nobody reads the report.
 //!
 //! No mark is not a proof. A list or a linked map that such a loop filled has the order of that
 //! loop, and a later loop over it is not recognized (`HashOrder` lists the forms). The report then
@@ -65,6 +71,8 @@ pub(super) struct Open {
     rows: BTreeMap<usize, Vec<Mark>>,
     /// The rows of each registry one loop added.
     loops: BTreeMap<(i32, String), Placed>,
+    /// How many rows were registered where the frames could not be read, and why the first were not.
+    unread: Option<(usize, String)>,
 }
 
 struct Placed {
@@ -130,33 +138,67 @@ impl Open {
                     .collect()
             })
             .collect();
-        nodes(&chains, 0..rows, 0)
+        let rows: Vec<usize> = (0..rows).collect();
+        nodes(&chains, &rows, 0)
     }
 }
 
-fn nodes(chains: &[Vec<&Mark>], rows: Range<usize>, depth: usize) -> Vec<Node> {
+/// `rows` in the order that happened, inside `depth` loops.
+fn nodes(chains: &[Vec<&Mark>], rows: &[usize], depth: usize) -> Vec<Node> {
+    // Where each loop has its last row.
+    let mut last = BTreeMap::new();
+    for (at, &row) in rows.iter().enumerate() {
+        for mark in chains[row].iter().skip(depth) {
+            last.insert(mark.of, at);
+        }
+    }
     let mut out = Vec::new();
-    let mut at = rows.start;
-    while at < rows.end {
-        let Some(mark) = chains[at].get(depth) else {
-            out.push(Node::Row(at));
+    let mut at = 0;
+    while at < rows.len() {
+        let Some(mark) = chains[rows[at]].get(depth) else {
+            out.push(Node::Row(rows[at]));
             at += 1;
             continue;
         };
-        // A row registered between them, by another thread, keeps its place.
-        let run = |from: usize, same: &dyn Fn(&Mark) -> bool| {
-            (from..rows.end)
-                .find(|&row| !chains[row].get(depth).is_some_and(|mark| same(mark)))
-                .unwrap_or(rows.end)
-        };
-        let end = run(at, &|other| other.of == mark.of);
-        let mut steps = Vec::new();
-        while at < end {
-            let step = chains[at][depth].step;
-            let stop = run(at, &|other| other.step == step).min(end);
-            steps.push(nodes(chains, at..stop, depth + 1));
-            at = stop;
+        // The rows up to its last one, and to the last of every loop met on the way.
+        let mut end = at;
+        let mut next = at;
+        while next <= end {
+            for mark in chains[rows[next]].iter().skip(depth) {
+                end = end.max(last[&mark.of]);
+            }
+            next += 1;
         }
+        let span = &rows[at..=end];
+        at = end + 1;
+        // In the order each step was first met. A step can be met again.
+        let mut steps: Vec<Vec<usize>> = Vec::new();
+        let mut place = BTreeMap::new();
+        // A loop in two steps of this one went on while this one moved.
+        let mut inside = BTreeMap::new();
+        let mut clean = true;
+        for &row in span {
+            let Some(own) = chains[row].get(depth).filter(|own| own.of == mark.of) else {
+                clean = false;
+                break;
+            };
+            let step = *place.entry(own.step).or_insert(steps.len());
+            if step == steps.len() {
+                steps.push(Vec::new());
+            }
+            steps[step].push(row);
+            for inner in &chains[row][depth + 1..] {
+                clean &= *inside.entry(inner.of).or_insert(own.step) == own.step;
+            }
+        }
+        let steps = if clean {
+            steps
+                .iter()
+                .map(|rows| nodes(chains, rows, depth + 1))
+                .collect()
+        } else {
+            span.iter().map(|&row| vec![Node::Row(row)]).collect()
+        };
         out.push(Node::Loop {
             reason: mark.reason.clone(),
             steps,
@@ -290,16 +332,29 @@ impl State {
     }
 
     /// Not looked at is not known, and it is not the mod's doing: the report cannot say which of
-    /// its rows have an order, so it is refused.
+    /// its rows have an order, so it is refused. An answer cannot say so either, and is counted.
     fn order_not_read(&mut self, rows: &[Range<usize>], why: &str) {
-        let count: usize = rows.iter().map(Range::len).sum();
-        self.report_refused.get_or_insert_with(|| {
-            format!(
-                "registration order: the loops around {count} registrations were not read: {why}"
-            )
-        });
+        for row in rows.iter().cloned().flatten() {
+            let host = self.backend.host();
+            let registry = host
+                .registrations()
+                .get(row)
+                .map(|row| row.registry.clone());
+            host.registration_order_not_read(registry.as_deref());
+        }
+        let unread = &mut self.registration_order.unread;
+        let (count, first) = unread.get_or_insert_with(|| (0, why.to_owned()));
+        *count += rows.iter().map(Range::len).sum::<usize>();
+        let text = format!("{NOT_READ} around {count} registrations were not read: {first}");
+        match &mut self.report_refused {
+            // Of two reasons the first stays, but this one is one reason with a count.
+            Some(other) if !other.starts_with(NOT_READ) => {}
+            refused => *refused = Some(text),
+        }
     }
 }
+
+const NOT_READ: &str = "registration order: the loops";
 
 /// The report's registrations, the loops in them that have no one order, and the order that
 /// happened in each of those (the listed positions of its rows, in turn).

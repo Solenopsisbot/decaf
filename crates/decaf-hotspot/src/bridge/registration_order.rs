@@ -3,13 +3,19 @@
 //! A mod that registers in a loop over a set keyed by identity hash (Waystones: `HashSet` of a
 //! class with no `hashCode`) or over a salted `Map.of` (Lithostitched) registers in an order that
 //! Java does not fix, so real Fabric's own order is not known here. `decaf.rt.sandbox.HashOrder`
-//! recognizes the loop. The steps of one loop have no known order among themselves. The rows that
-//! one step registers do, and so do the rows of two loops.
+//! recognizes the loop and says what one loop is and what a step of it. The steps of one loop have no
+//! known order among themselves. The rows that one step registers do, and so do the rows of two loops
+//! that ran one after the other. Where two loops mix (one goes on after rows outside it, or both
+//! move on in turns), which row fell in which step is the order's too, and every row from the first
+//! to the last of them is a step of its own.
 //!
 //! The launch keeps the order that happened. The report says which rows are covered and lists the
 //! steps of each such loop by registry and id. A registry with rows in two steps of one loop is
 //! unordered for the host too (`StdHost::registry_order_known`), so an answer that depends on the
 //! order is counted.
+//!
+//! When the frames cannot be read, the report is refused and the registries of those rows are
+//! unordered for the host, for good: in the game nobody reads the report.
 //!
 //! No mark is not a proof. A list or a linked map that such a loop filled has the order of that
 //! loop, and a later loop over it is not recognized (`HashOrder` lists the forms). The report then
@@ -65,6 +71,8 @@ pub(super) struct Open {
     rows: BTreeMap<usize, Vec<Mark>>,
     /// The rows of each registry one loop added.
     loops: BTreeMap<(i32, String), Placed>,
+    /// How many rows were registered where the frames could not be read, and why the first were not.
+    unread: Option<(usize, String)>,
 }
 
 struct Placed {
@@ -130,33 +138,67 @@ impl Open {
                     .collect()
             })
             .collect();
-        nodes(&chains, 0..rows, 0)
+        let rows: Vec<usize> = (0..rows).collect();
+        nodes(&chains, &rows, 0)
     }
 }
 
-fn nodes(chains: &[Vec<&Mark>], rows: Range<usize>, depth: usize) -> Vec<Node> {
+/// `rows` in the order that happened, inside `depth` loops.
+fn nodes(chains: &[Vec<&Mark>], rows: &[usize], depth: usize) -> Vec<Node> {
+    // Where each loop has its last row.
+    let mut last = BTreeMap::new();
+    for (at, &row) in rows.iter().enumerate() {
+        for mark in chains[row].iter().skip(depth) {
+            last.insert(mark.of, at);
+        }
+    }
     let mut out = Vec::new();
-    let mut at = rows.start;
-    while at < rows.end {
-        let Some(mark) = chains[at].get(depth) else {
-            out.push(Node::Row(at));
+    let mut at = 0;
+    while at < rows.len() {
+        let Some(mark) = chains[rows[at]].get(depth) else {
+            out.push(Node::Row(rows[at]));
             at += 1;
             continue;
         };
-        // A row registered between them, by another thread, keeps its place.
-        let run = |from: usize, same: &dyn Fn(&Mark) -> bool| {
-            (from..rows.end)
-                .find(|&row| !chains[row].get(depth).is_some_and(|mark| same(mark)))
-                .unwrap_or(rows.end)
-        };
-        let end = run(at, &|other| other.of == mark.of);
-        let mut steps = Vec::new();
-        while at < end {
-            let step = chains[at][depth].step;
-            let stop = run(at, &|other| other.step == step).min(end);
-            steps.push(nodes(chains, at..stop, depth + 1));
-            at = stop;
+        // The rows up to its last one, and to the last of every loop met on the way.
+        let mut end = at;
+        let mut next = at;
+        while next <= end {
+            for mark in chains[rows[next]].iter().skip(depth) {
+                end = end.max(last[&mark.of]);
+            }
+            next += 1;
         }
+        let span = &rows[at..=end];
+        at = end + 1;
+        // In the order each step was first met. A step can be met again.
+        let mut steps: Vec<Vec<usize>> = Vec::new();
+        let mut place = BTreeMap::new();
+        // A loop in two steps of this one went on while this one moved.
+        let mut inside = BTreeMap::new();
+        let mut clean = true;
+        for &row in span {
+            let Some(own) = chains[row].get(depth).filter(|own| own.of == mark.of) else {
+                clean = false;
+                break;
+            };
+            let step = *place.entry(own.step).or_insert(steps.len());
+            if step == steps.len() {
+                steps.push(Vec::new());
+            }
+            steps[step].push(row);
+            for inner in &chains[row][depth + 1..] {
+                clean &= *inside.entry(inner.of).or_insert(own.step) == own.step;
+            }
+        }
+        let steps = if clean {
+            steps
+                .iter()
+                .map(|rows| nodes(chains, rows, depth + 1))
+                .collect()
+        } else {
+            span.iter().map(|&row| vec![Node::Row(row)]).collect()
+        };
         out.push(Node::Loop {
             reason: mark.reason.clone(),
             steps,
@@ -290,16 +332,29 @@ impl State {
     }
 
     /// Not looked at is not known, and it is not the mod's doing: the report cannot say which of
-    /// its rows have an order, so it is refused.
+    /// its rows have an order, so it is refused. An answer cannot say so either, and is counted.
     fn order_not_read(&mut self, rows: &[Range<usize>], why: &str) {
-        let count: usize = rows.iter().map(Range::len).sum();
-        self.report_refused.get_or_insert_with(|| {
-            format!(
-                "registration order: the loops around {count} registrations were not read: {why}"
-            )
-        });
+        for row in rows.iter().cloned().flatten() {
+            let host = self.backend.host();
+            let registry = host
+                .registrations()
+                .get(row)
+                .map(|row| row.registry.clone());
+            host.registration_order_not_read(registry.as_deref());
+        }
+        let unread = &mut self.registration_order.unread;
+        let (count, first) = unread.get_or_insert_with(|| (0, why.to_owned()));
+        *count += rows.iter().map(Range::len).sum::<usize>();
+        let text = format!("{NOT_READ} around {count} registrations were not read: {first}");
+        match &mut self.report_refused {
+            // Of two reasons the first stays, but this one is one reason with a count.
+            Some(other) if !other.starts_with(NOT_READ) => {}
+            refused => *refused = Some(text),
+        }
     }
 }
+
+const NOT_READ: &str = "registration order: the loops";
 
 /// The report's registrations, the loops in them that have no one order, and the order that
 /// happened in each of those (the listed positions of its rows, in turn).
@@ -337,6 +392,7 @@ fn listing(open: &Open, mut rows: Vec<Json>) -> (Vec<Json>, Vec<Json>, Vec<Json>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_native_java::Host;
 
     fn mark(of: i32, step: i32) -> Mark {
         Mark {
@@ -369,8 +425,13 @@ mod tests {
         assert_eq!(runs(&[(3..4, 0), (4..6, 0)]), [3..6]);
         // Two loops back to back do not mix: every row of the first precedes the second's.
         assert_eq!(runs(&[(3..5, 0), (5..7, 1)]), [3..5, 5..7]);
-        // A row registered between them keeps its place.
-        assert_eq!(runs(&[(3..5, 0), (6..8, 0)]), [3..5, 6..8]);
+        // One that goes on after a row outside it covers that row: how many steps came before the
+        // row is known, and not which. Listed as two runs, each launch had other rows in the first.
+        assert_eq!(runs(&[(3..5, 0), (6..8, 0)]), [3..8]);
+        assert_eq!(
+            runs(&[(3..4, 0), (4..5, 1), (5..6, 0), (6..7, 1), (7..9, 2)]),
+            [3..7, 7..9]
+        );
         // One row has one order.
         assert!(runs(&[(3..4, 0), (4..5, 1)]).is_empty());
     }
@@ -443,6 +504,45 @@ mod tests {
         );
     }
 
+    /// Two calls from one place are one loop, and the elements are its steps: which of them each call
+    /// came to first is the order's, and the rows of one element are not.
+    #[test]
+    fn a_step_met_again_is_the_same_step() {
+        let (a, b, c) = ([mark(1, 0)], [mark(1, 1)], [mark(1, 2)]);
+        let one = listed_as(
+            &["a", "b", "a2", "c"],
+            &[(0, &a), (1, &b), (2, &a), (3, &c)],
+        );
+        assert_eq!(one.0, ["a", "a2", "b", "c"]);
+        assert_eq!(
+            one.1,
+            json!([{"first": 0, "count": 4, "steps": [2, 1, 1], "reason": "loop 1"}])
+        );
+        assert_eq!(one.2, json!([{"first": 0, "order": [0, 2, 1, 3]}]));
+        let other = listed_as(
+            &["b", "a", "a2", "c"],
+            &[(0, &a), (1, &b), (2, &b), (3, &c)],
+        );
+        assert_eq!((&one.0, &one.1), (&other.0, &other.1));
+    }
+
+    /// An outer loop whose iterator the inner one moves: how the inner steps fall into the outer ones
+    /// is another in each launch, so no row is listed as part of a step.
+    #[test]
+    fn two_loops_that_move_in_turns_are_one_run_of_rows() {
+        let at = |outer, inner| [mark(1, outer), mark(2, inner)];
+        let (one, two, three, four) = (at(0, 0), at(0, 1), at(1, 2), at(1, 3));
+        let marks: &[(usize, &[Mark])] = &[(0, &one), (1, &two), (2, &three), (3, &four)];
+        let first = listed_as(&["d", "a", "c", "b", "end"], marks);
+        assert_eq!(first.0, ["a", "b", "c", "d", "end"]);
+        assert_eq!(
+            first.1,
+            json!([{"first": 0, "count": 4, "steps": [1, 1, 1, 1], "reason": "loop 1"}])
+        );
+        let second = listed_as(&["a", "b", "c", "d", "end"], marks);
+        assert_eq!((&first.0, &first.1), (&second.0, &second.1));
+    }
+
     #[test]
     fn a_registry_with_rows_in_two_steps_has_no_known_order() {
         let mut open = Open::default();
@@ -472,33 +572,33 @@ mod tests {
         );
     }
 
-    /// What the detector found reaches the host's own answer: a walk of a registry the mod built.
-    #[test]
-    fn a_walk_is_counted_once_two_steps_registered() {
-        use horizon_native_java::Host;
-        const REGISTRY: &str = "net/minecraft/core/Registry";
-        const BUILDER: &str = "net/fabricmc/fabric/api/event/registry/FabricRegistryBuilder";
-        const ID: &str = "net/minecraft/resources/Identifier";
-        const KEY: &str = "net/minecraft/resources/ResourceKey";
-        let call = |owner: &str, name: &str, descriptor: String| MethodRef {
+    const REGISTRY: &str = "net/minecraft/core/Registry";
+    const ID: &str = "net/minecraft/resources/Identifier";
+
+    fn call(owner: &str, name: &str, descriptor: String) -> MethodRef {
+        MethodRef {
             owner: owner.into(),
             name: name.into(),
             descriptor,
-        };
+        }
+    }
+
+    fn id(host: &mut StdHost, path: &str) -> Value {
+        let text = |text: &str| Value::Ref(Some(text.into()));
+        let descriptor = format!("(Ljava/lang/String;Ljava/lang/String;)L{ID};");
+        let of = call(ID, "fromNamespaceAndPath", descriptor);
+        host.invoke(&of, &[text("demo"), text(path)]).unwrap()
+    }
+
+    /// A registry a mod built, which the host answers a walk of.
+    fn built_registry() -> (State, Value) {
+        const BUILDER: &str = "net/fabricmc/fabric/api/event/registry/FabricRegistryBuilder";
+        const KEY: &str = "net/minecraft/resources/ResourceKey";
         let facts = Facts::read("facts/fabric.txt").unwrap();
         let host = StdHost::new().with_strict_unknown_host_calls();
         let mut state = State::try_new(host, facts).unwrap();
         let host = state.backend.host();
         host.set_root_registry_open(true);
-        let id = |host: &mut StdHost, path: &str| {
-            let text = |text: &str| Value::Ref(Some(text.into()));
-            let of = call(
-                ID,
-                "fromNamespaceAndPath",
-                format!("(Ljava/lang/String;Ljava/lang/String;)L{ID};"),
-            );
-            host.invoke(&of, &[text("demo"), text(path)]).unwrap()
-        };
         let things = id(host, "things");
         let key = call(KEY, "createRegistryKey", format!("(L{ID};)L{KEY};"));
         let key = host.invoke(&key, &[things]).unwrap();
@@ -510,36 +610,59 @@ mod tests {
             "()Lnet/minecraft/core/WritableRegistry;".into(),
         );
         let registry = host.invoke_instance(&build, &builder, &[]).unwrap();
-        let register = |state: &mut State, path: &str, marks: &[Mark]| {
-            let host = state.backend.host();
-            let row = host.registrations().len();
-            let id = id(host, path);
-            let object = "Ljava/lang/Object;";
-            let register = call(
-                REGISTRY,
-                "register",
-                format!("(L{REGISTRY};L{ID};{object}){object}"),
-            );
-            host.invoke(&register, &[registry.clone(), id.clone(), id])
-                .unwrap();
-            assert_eq!(host.registrations().len(), row + 1);
-            if !marks.is_empty() {
-                state.unordered(&[row..row + 1], marks);
-            }
-        };
-        let walk = |state: &mut State| {
-            let iterator = call(REGISTRY, "iterator", "()Ljava/util/Iterator;".into());
-            let host = state.backend.host();
-            let answered = host.invoke_instance(&iterator, &registry, &[]).is_ok();
-            (answered, host.unknown_host_call_count())
-        };
-        register(&mut state, "first", &[]);
-        register(&mut state, "b", &[mark(1, 0)]);
-        assert_eq!(walk(&mut state), (true, 0));
-        register(&mut state, "c", &[mark(1, 0)]);
-        assert_eq!(walk(&mut state), (true, 0));
-        register(&mut state, "a", &[mark(1, 1)]);
-        assert_eq!(walk(&mut state), (false, 1));
+        (state, registry)
+    }
+
+    fn register(state: &mut State, registry: &Value, path: &str, marks: &[Mark]) -> usize {
+        let host = state.backend.host();
+        let row = host.registrations().len();
+        let id = id(host, path);
+        let object = "Ljava/lang/Object;";
+        let descriptor = format!("(L{REGISTRY};L{ID};{object}){object}");
+        let register = call(REGISTRY, "register", descriptor);
+        host.invoke(&register, &[registry.clone(), id.clone(), id])
+            .unwrap();
+        assert_eq!(host.registrations().len(), row + 1);
+        if !marks.is_empty() {
+            state.unordered(&[row..row + 1], marks);
+        }
+        row
+    }
+
+    /// Whether a walk was answered, and the calls counted so far.
+    fn walk(state: &mut State, registry: &Value) -> (bool, usize) {
+        let iterator = call(REGISTRY, "iterator", "()Ljava/util/Iterator;".into());
+        let host = state.backend.host();
+        let answered = host.invoke_instance(&iterator, registry, &[]).is_ok();
+        (answered, host.unknown_host_call_count())
+    }
+
+    /// What the detector found reaches the host's own answer: a walk of a registry the mod built.
+    #[test]
+    fn a_walk_is_counted_once_two_steps_registered() {
+        let (mut state, registry) = built_registry();
+        register(&mut state, &registry, "first", &[]);
+        register(&mut state, &registry, "b", &[mark(1, 0)]);
+        assert_eq!(walk(&mut state, &registry), (true, 0));
+        register(&mut state, &registry, "c", &[mark(1, 0)]);
+        assert_eq!(walk(&mut state, &registry), (true, 0));
+        register(&mut state, &registry, "a", &[mark(1, 1)]);
+        assert_eq!(walk(&mut state, &registry), (false, 1));
+    }
+
+    /// A detector that failed closes the same answer, and only for the registry of its rows.
+    #[test]
+    fn a_walk_is_counted_once_a_row_was_not_read() {
+        let (mut state, registry) = built_registry();
+        register(&mut state, &registry, "first", &[]);
+        assert_eq!(walk(&mut state, &registry), (true, 0));
+        let row = register(&mut state, &registry, "second", &[]);
+        state.order_not_read(&[row..row + 1], "no frames");
+        assert_eq!(walk(&mut state, &registry), (false, 1));
+        assert!(state.backend.host().registry_order_known("minecraft:block"));
+        // It stays so: a later row says nothing of an earlier one.
+        register(&mut state, &registry, "third", &[]);
+        assert_eq!(walk(&mut state, &registry), (false, 2));
     }
 
     /// A detector that failed says nothing about the order, and the report is refused for it.
@@ -549,11 +672,23 @@ mod tests {
         let mut state = State::try_new(StdHost::new(), facts).unwrap();
         assert_eq!(state.report_refused(), None);
         state.order_not_read(&[2..4, 7..8], "no frames");
-        assert_eq!(
-            state.report_refused(),
-            Some("registration order: the loops around 3 registrations were not read: no frames")
-        );
+        let text = |count: usize| {
+            format!(
+                "registration order: the loops around {count} registrations were not read: no frames"
+            )
+        };
+        assert_eq!(state.report_refused(), Some(&*text(3)));
         assert!(state.registration_order.rows.is_empty());
+        // The rows of the next failure are counted too.
+        state.order_not_read(&[9..10], "no bytecode");
+        assert_eq!(state.report_refused(), Some(&*text(4)));
+        // Another reason that was first stays.
+        state.report_refused = Some("the jar changed".into());
+        state.order_not_read(&[10..11], "no frames");
+        assert_eq!(state.report_refused(), Some("the jar changed"));
+        // Rows that cannot be named can be in any registry.
+        let host = state.backend.host();
+        assert!(!host.registry_order_known("minecraft:block"));
     }
 
     #[test]

@@ -88,8 +88,49 @@ public class HashOrderProbe {
 
     static int ticks;
 
+    static void caught(Collection<?> values) {
+        for (Object value : values) {
+            try {
+                register(value);
+                throw new IllegalStateException();
+            } catch (IllegalStateException next) {
+                last = next;
+            }
+        }
+    }
+
     static void sometimes(Object value) {
         if (ticks++ % 10_000 == 0) register(value);
+    }
+
+    static Spliterator<?> held;
+
+    static boolean advance() { return held.tryAdvance(HashOrderProbe::register); }
+
+    /** Every look inside is an error, or none is. */
+    static void unread(String what, Runnable body) {
+        try {
+            run(body);
+        } catch (AssertionError refused) {
+            if (refused.getCause() instanceof IllegalStateException) return;
+        }
+        throw new AssertionError(what + ": " + found);
+    }
+
+    /** {@code Collection.addAll} calls the {@code add} of its receiver. */
+    static class Registers extends ArrayList<Object> {
+        @Override public boolean addAll(Collection<?> all) {
+            boolean changed = false;
+            for (Object one : all) changed |= add(one);
+            return changed;
+        }
+        @Override public boolean add(Object one) { register(one); return true; }
+    }
+
+    static class Deque extends AbstractCollection<Object> {
+        @Override public boolean add(Object one) { register(one); return true; }
+        @Override public Iterator<Object> iterator() { return Collections.emptyIterator(); }
+        @Override public int size() { return 0; }
     }
 
     static int mode;
@@ -105,20 +146,31 @@ public class HashOrderProbe {
 
     static void hot(Set<Kind> kinds) { for (Kind kind : kinds) tick(kind); }
 
-    static void hidden(Set<Kind> kinds) {
+    static void hotAdvance(Set<Kind> kinds) {
+        Spliterator<Kind> all = kinds.spliterator();
+        while (all.tryAdvance(HashOrderProbe::tick));
+    }
+
+    static void hotList(List<Kind> kinds) { for (Kind kind : kinds) tick(kind); }
+
+    /** A loop C2 may have taken apart: {@code read} tells what it says when it has not. */
+    static void hidden(String what, Runnable loop, Runnable read) {
         for (int i = 0; i < 300_000; i++) {
             mode = i & 1;
-            hot(kinds);
+            loop.run();
         }
         mode = 2;
         try {
-            open("a hot loop", 3, "identity hash", () -> hot(kinds));
+            read.run();
         } catch (AssertionError refused) {
             if (!(refused.getCause() instanceof IllegalStateException why)
                     || !why.getMessage().contains("hides the iterator")) throw refused;
-            System.out.println("hidden");
+            System.out.println("hidden: " + what);
         }
     }
+
+    /** "Aa" and "BB" have one hash. */
+    static IntFunction<String> bit(int number) { return bit -> (number & bit) == 0 ? "Aa" : "BB"; }
 
     static <T> Set<T> set(Supplier<T> make) {
         return Stream.generate(make).limit(3).collect(Collectors.toSet());
@@ -128,9 +180,13 @@ public class HashOrderProbe {
         var field = MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
         field.setAccessible(true);
         trusted = (MethodHandles.Lookup) field.get(null);
+        boolean compiled = args.length > 0;
 
         // Waystones' shape: Collectors.toSet() of a class with no hashCode of its own.
         Set<Kind> kinds = set(Kind::new);
+        // First, while the loop has met one class of spliterator: C2 then takes it apart.
+        hidden("tryAdvance", () -> hotAdvance(kinds),
+                () -> open("a hot tryAdvance", 3, "identity hash", () -> hotAdvance(kinds)));
         open("for over a set", 3, "identity hash of HashOrderProbe$Kind", () -> each(kinds));
         open("Set.forEach", 3, "identity hash", () -> kinds.forEach(HashOrderProbe::register));
         open("stream", 3, "identity hash", () -> kinds.stream().map(k -> k).forEach(HashOrderProbe::register));
@@ -170,7 +226,9 @@ public class HashOrderProbe {
                 () -> { for (Kind kind : kinds) for (String name : List.of("x", "y")) register(name); });
         steps("each step in turn", "identity hash", "000111", new int[] {0, 1, 2, 0, 1, 2},
                 () -> { for (String name : List.of("x", "y")) for (Kind kind : kinds) register(kind); });
-        steps("the same, by forEach", "identity hash", "000111", new int[] {0, 1, 2, 0, 1, 2},
+        // Nothing tells these two calls apart but the outer iterator, and what the lambda calls could
+        // have moved that. They are one loop, and the two rows of one element keep their order.
+        steps("the same, by forEach", "identity hash", "000000", new int[] {0, 1, 2, 0, 1, 2},
                 () -> { for (String name : List.of("x", "y")) own.forEach((k, v) -> register(k)); });
         // Every step of the outer loop is one loop of the inner kind, though nothing else changes.
         for (Runnable both : List.<Runnable>of(
@@ -179,18 +237,18 @@ public class HashOrderProbe {
                 () -> own.forEach((k, v) -> own.forEach((x, y) -> register(x))),
                 () -> own.forEach((k, v) -> kinds.stream().forEach(HashOrderProbe::register)),
                 () -> kinds.stream().flatMap(k -> kinds.stream()).forEach(HashOrderProbe::register))) {
-            var got = run(both);
+            var nested = run(both);
             var outer = new HashSet<String>();
             var inner = new HashSet<String>();
             for (int i = 0; i < 9; i++) {
-                var at = nest(got, i);
+                var at = nest(nested, i);
                 outer.add(at.get(0));
                 inner.add(at.get(1));
                 if (at.size() != 2 || !at.get(0).endsWith(":" + i / 3) || !at.get(1).endsWith(":" + i % 3)) {
-                    throw new AssertionError("two unordered loops: " + got);
+                    throw new AssertionError("two unordered loops: " + nested);
                 }
             }
-            if (got.size() != 9 || outer.size() != 3 || inner.size() != 9) throw new AssertionError(got);
+            if (nested.size() != 9 || outer.size() != 3 || inner.size() != 9) throw new AssertionError(nested);
         }
 
         // Three loops over one set are three. What one step registers has an order.
@@ -231,6 +289,155 @@ public class HashOrderProbe {
             var copy = new HashSet<>(kinds);
             for (var it = copy.iterator(); it.hasNext();) { register(it.next()); it.remove(); register("x"); }
         });
+
+        // What runs in a step moves an iterator that a frame below holds. That is no new loop.
+        for (boolean itself : new boolean[] { false, true }) {
+            steps("another iterator moves", "identity hash", "000", new int[] {0, 1, 2}, () -> {
+                Iterator<String> names = List.of("x", "y", "z", "w").iterator();
+                if (itself) names.next();
+                own.forEach((k, v) -> { names.next(); register(k); });
+            });
+            steps("another moves, by stream", "identity hash", "000", new int[] {0, 1, 2}, () -> {
+                Iterator<String> names = List.of("x", "y", "z", "w").iterator();
+                if (itself) names.next();
+                kinds.stream().forEach(k -> { names.next(); register(k); });
+            });
+        }
+        steps("the outer loop's own moves", "identity hash", "000", new int[] {0, 1, 2}, () -> {
+            for (Iterator<String> names = List.of("x", "y", "z", "w").iterator(); names.hasNext();) {
+                names.next();
+                own.forEach((k, v) -> { names.next(); register(k); });
+            }
+        });
+        var words = new HashMap<>(Map.of("a", 1, "b", 2, "c", 3));
+        fixed("another iterator moves, String keys", () -> {
+            Iterator<String> names = List.of("x", "y", "z").iterator();
+            words.forEach((k, v) -> { names.next(); register(k); });
+        });
+
+        // One call site again and again, each time for the element that is ready. Which bucket it is
+        // in tells nothing: the elements are the steps, in every launch.
+        var order = new ArrayList<>(kinds);
+        for (int turn = 0; turn < 3; turn++) {
+            Collections.rotate(order, 1);
+            steps("a pass for each", "identity hash", "000", new int[] {0, 1, 2}, () -> {
+                int[] pass = new int[1];
+                BiConsumer<Kind, String> ready = (k, v) -> { if (k == order.get(pass[0])) register(k); };
+                while (pass[0] < 3) {
+                    own.forEach(ready);
+                    pass[0]++;
+                }
+            });
+            // The second pass registers for the element of the first again, and for another.
+            steps("an element again", "identity hash", "000000", new int[] {0, 0, 1, 0, 1, 2}, () -> {
+                int[] turns = { 0, 0, 1, 0, 1, 2 };
+                int[] pass = new int[1];
+                BiConsumer<Kind, String> ready = (k, v) -> { if (k == order.get(turns[pass[0]])) register(k); };
+                while (pass[0] < 6) {
+                    own.forEach(ready);
+                    pass[0]++;
+                }
+            });
+            // A lambda made for each pass is another object in each, and that does tell them apart.
+            steps("a lambda for each", "identity hash", "012", new int[] {0, 0, 0}, () -> {
+                int[] pass = new int[1];
+                while (pass[0] < 3) {
+                    own.forEach((k, v) -> { if (k == order.get(pass[0])) register(k); });
+                    pass[0]++;
+                }
+            });
+        }
+        steps("passes with an iterator", "identity hash", "012", new int[] {0, 0, 0}, () -> {
+            int[] pass = new int[1];
+            while (pass[0] < 3) {
+                for (Kind kind : own.keySet()) if (kind == order.get(pass[0])) register(kind);
+                pass[0]++;
+            }
+        });
+        // A registration outside ends it. So does a change of the table.
+        steps("passes with a row between", "identity hash", "0-1-2-", new int[6], () -> {
+            int[] pass = new int[1];
+            while (pass[0] < 3) {
+                own.forEach((k, v) -> { if (k == order.get(pass[0])) register(k); });
+                register("between");
+                pass[0]++;
+            }
+        });
+        steps("passes that take one out", "identity hash", "01", new int[2], () -> {
+            var left = new HashMap<>(own);
+            int[] pass = new int[1];
+            while (pass[0] < 2) {
+                left.forEach((k, v) -> { if (k == order.get(pass[0])) register(k); });
+                left.remove(order.get(pass[0]++));
+            }
+        });
+        // An iterator is its loop wherever it is asked.
+        steps("one iterator in two loops", "identity hash", "0-00", new int[] {0, 0, 1, 2}, () -> {
+            Iterator<Kind> all = kinds.iterator();
+            for (int i = 0; i < 1 && all.hasNext(); i++) register(all.next());
+            register("between");
+            while (all.hasNext()) register(all.next());
+        });
+        open("a caught error in each step", 3, "identity hash", () -> caught(kinds));
+        open("do while", 3, "identity hash", () -> {
+            Iterator<Kind> all = kinds.iterator();
+            do register(all.next()); while (all.hasNext());
+        });
+        open("removeIf", 3, "identity hash", () -> new HashSet<>(kinds).removeIf(k -> { register(k); return false; }));
+        open("replaceAll", 3, "identity hash", () -> own.replaceAll((k, v) -> { register(k); return v; }));
+
+        // One element a call.
+        open("tryAdvance", 3, "identity hash", () -> {
+            Spliterator<Kind> all = kinds.spliterator();
+            while (all.tryAdvance(HashOrderProbe::register));
+        });
+        open("tryAdvance, salted", 3, "salted", () -> {
+            Spliterator<String> all = Set.of("a", "b", "c").spliterator();
+            while (all.tryAdvance(HashOrderProbe::register));
+        });
+        open("tryAdvance, held", 3, "identity hash", () -> {
+            held = kinds.spliterator();
+            while (advance());
+        });
+        fixed("tryAdvance, String keys", () -> {
+            Spliterator<String> all = words.keySet().spliterator();
+            while (all.tryAdvance(HashOrderProbe::register));
+        });
+        // Compiled code drops what this one asks once it has asked.
+        Runnable wrapped = () -> {
+            held = Set.of("a", "b", "c").spliterator();
+            while (advance());
+        };
+        if (compiled) unread("tryAdvance, held and salted", wrapped);
+        else open("tryAdvance, held and salted", 3, "salted", wrapped);
+
+        // Methods of the JDK that walk one collection and call the other's.
+        open("addAll", 3, "identity hash", () -> new Deque().addAll(kinds));
+        open("a mod's addAll", 3, "identity hash", () -> new Registers().addAll(kinds));
+        open("putAll", 3, "identity hash", () -> new TreeMap<Object, Object>() {
+            @Override public Object put(Object key, Object value) { register(key); return null; }
+        }.putAll(own));
+        fixed("addAll of a list", () -> new Deque().addAll(List.of("a", "b")));
+
+        // A concurrent map moves its buckets while a loop is in them.
+        var moving = new ConcurrentHashMap<Kind, String>(own);
+        open("concurrent, moving", 3, "identity hash", () -> moving.forEach((k, v) -> {
+            if (moving.size() == 3) for (int i = 0; i < 300; i++) moving.put(new Kind(), "more");
+            if (!v.equals("more")) register(k);
+        }));
+        List<String> got;
+        open("concurrent forEach, by a task", 3, "identity hash",
+                () -> concurrent.forEach(Long.MAX_VALUE, (k, v) -> register(k)));
+
+        // Keys of one hash that cannot be compared: the tree they are in asks for their identity.
+        var tree = new HashMap<List<String>, Integer>(256);
+        for (int i = 0; i < 16; i++) {
+            tree.put(IntStream.of(8, 4, 2, 1).mapToObj(bit(i)).toList(), i);
+        }
+        open("a tree of one hash", 16, "tree bucket", () -> each(tree.keySet()));
+        fixed("a tree of strings", () -> each(new HashSet<>(tree.keySet().stream().map(k -> String.join("", k)).toList())));
+        open("math contexts", 2, "hashCode written by java.math.MathContext",
+                () -> each(new HashSet<>(List.of(java.math.MathContext.DECIMAL32, java.math.MathContext.DECIMAL64))));
 
         // Keys put in the same buckets between two loops.
         var growing = new HashMap<Kind, String>();
@@ -293,13 +500,16 @@ public class HashOrderProbe {
                 () -> { for (Kind kind : many.keySet()) sometimes(kind); },
                 () -> many.keySet().stream().forEach(HashOrderProbe::sometimes))) {
             ticks = 0;
-            var got = run(one);
+            got = run(one);
             var loops = got.stream().map(line -> line.split("\t")[0]).distinct().toList();
             var steps = got.stream().map(line -> line.split("\t")[1]).distinct().toList();
             if (got.size() != 10 || loops.size() != 1 || steps.size() != 10) throw new AssertionError("compiled: " + got);
         }
         // A loop C2 has taken apart shows no iterator: an error, not an answer.
-        hidden(kinds);
+        hidden("for", () -> hot(kinds), () -> open("a hot loop", 3, "identity hash", () -> hot(kinds)));
+        // Nor does it say that the order would have been fixed.
+        var plain = new ArrayList<>(kinds);
+        hidden("list", () -> hotList(plain), () -> fixed("a hot list", () -> hotList(plain)));
 
         fixed("no loop", () -> register("x"));
         fixed("a list", () -> each(List.of(new Kind(), new Kind())));

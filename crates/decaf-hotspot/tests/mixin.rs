@@ -5375,6 +5375,7 @@ public class Look {
                 r#"package own;
 public class Walker {
     static class Key {}
+    public static void load() {}
     public static String walk() {
         var keys = new java.util.HashSet<Key>();
         for (int i = 0; i < 3; i++) keys.add(new Key());
@@ -5398,41 +5399,77 @@ public class WalkerMixin {
             ),
             (
                 "own/Use.java",
-                r#"package own; public class Use { public static void run() {
-    throw new AssertionError("OBSERVED " + Walker.walk());
-} }"#,
+                r#"package own; public class Use {
+    public static void run() { throw new AssertionError("OBSERVED " + Walker.walk()); }
+    public static void late() {
+        Walker.load();
+        org.spongepowered.asm.mixin.Mixins.addConfiguration("late.mixins.json");
+        throw new AssertionError("OBSERVED " + Other.name() + " " + Walker.walk());
+    }
+}"#,
+            ),
+            (
+                "own/Other.java",
+                "package own; public class Other { public static String name() { return \"plain\"; } }",
+            ),
+            (
+                "own/mixin/OtherMixin.java",
+                r#"package own.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(own.Other.class)
+public class OtherMixin {
+    @Inject(method = "name", at = @At("HEAD"), cancellable = true)
+    private static void other(CallbackInfoReturnable<String> cir) { cir.setReturnValue("woven"); }
+}"#,
             ),
         ],
         std::slice::from_ref(&rt.classes),
     );
     fs::create_dir(rt.classes.join("look")).unwrap();
     fs::write(rt.classes.join("look/Look.class"), rt.class("look/Look").1).unwrap();
-    for woven in [true, false] {
+    // `late`: Mixin selects another config after the class was defined. The cache is then another
+    // selection's, and the class is still the one that was defined.
+    for (name, entry, woven) in [
+        ("woven", "run", true),
+        ("plain", "run", false),
+        ("late", "late", true),
+    ] {
         let mut metadata = json!({"schemaVersion":1,"id":"own","version":"1",
-            "entrypoints":{"main":["own.Use::run"]}});
-        if woven {
+            "entrypoints":{"main":[format!("own.Use::{entry}")]}});
+        if name == "woven" {
             metadata["mixins"] = json!(["own.mixins.json"]);
+        } else if name == "late" {
+            metadata["mixins"] = json!(["none.mixins.json"]);
         }
+        let config = |mixins: &str| {
+            format!(r#"{{"required":true,"package":"own.mixin","mixins":[{mixins}]}}"#).into_bytes()
+        };
         let jar = rt.jar(
-            if woven { "woven.jar" } else { "plain.jar" },
+            &format!("{name}.jar"),
             metadata,
             &[
                 "own/Walker",
                 "own/Walker$Key",
                 "own/Use",
+                "own/Other",
                 "own/mixin/WalkerMixin",
+                "own/mixin/OtherMixin",
             ],
-            vec![(
-                "own.mixins.json",
-                br#"{"required":true,"package":"own.mixin","mixins":["WalkerMixin"]}"#.to_vec(),
-            )],
+            vec![
+                ("own.mixins.json", config("\"WalkerMixin\"")),
+                ("none.mixins.json", config("")),
+                ("late.mixins.json", config("\"OtherMixin\"")),
+            ],
         );
         let opts = "-Xint --add-opens=java.base/java.lang.invoke=ALL-UNNAMED";
         let report = rt.launch(&[&jar], "main", true, opts);
         assert_eq!(report["mixin"]["woven_classes"].as_u64() > Some(0), woven);
+        let other = if name == "late" { "woven " } else { "" };
         assert_eq!(
             observed(&report),
-            "identity hash of own.Walker$Key, then none",
+            format!("{other}identity hash of own.Walker$Key, then none"),
             "{report}"
         );
     }
