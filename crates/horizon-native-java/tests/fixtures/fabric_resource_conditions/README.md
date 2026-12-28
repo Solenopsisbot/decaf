@@ -20,3 +20,8 @@ java -cp "out:$CP" demo.Probe counted > java25_counted.txt
 `fabricDefault=ok` in the counted file is the reason that case is counted: Fabric's own
 `DefaultResourceConditionTypes` are registered by the module's `main` entrypoint, which this run
 didn't execute. In the game it would normally have run first, and then the same call throws.
+
+`java25_lookups.txt` is `lookups()` (argument `lookups`), captured on `openjdk 25.0.4.1` against the module
+of `fabric-api-0.168.0+26.3.jar`, where `rows()` and the counted cases print what the two files above hold.
+The lookups Decaf counts (argument `counted-lookups`) print `lookup=null`, `default=null` (this run did not
+execute the module's entrypoint) and `own=true`.

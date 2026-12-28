@@ -180,6 +180,41 @@ mod tests {
         assert!(!Window::default().open(true));
     }
 
+    /// The full server sequence keeps the registry sync only while the selection judged at open
+    /// still holds, and `preLaunch` itself opens neither window.
+    #[test]
+    fn a_config_added_before_the_bootstrap_withdraws_the_registry_sync() {
+        use horizon_native_java::LaunchMixinDecisions;
+        let rows = |rows: &[&str]| {
+            let rows: Vec<String> = rows.iter().map(|row| (*row).to_owned()).collect();
+            LaunchMixinDecisions::parse(&rows).unwrap()
+        };
+        for (decisions, kept) in [
+            (Some(rows(&[])), true),
+            // `Mixins.addConfiguration` after selection (`MixinWeaver.noteLateConfig`).
+            (Some(rows(&["*\tglobal"])), false),
+            // No selection handed over.
+            (None, false),
+        ] {
+            let mut state = State::new(StdHost::new(), Facts::default());
+            state.install_registry_sync(true);
+            state.install_root_walk(Some(&[]));
+            state.set_registry_initialization(false);
+            state.set_entity_type_phase(Some("preLaunch"));
+            assert!(!state.entity_types_open() && !state.simple_registry_phase());
+            state.set_entity_type_phase(None);
+            if let Some(decisions) = decisions {
+                state.follow_launch_mixin_decisions(decisions);
+            }
+            state.keep_registry_sync_after_pre_launch();
+            state.set_registry_initialization(true);
+            state.set_entity_type_phase(Some("main"));
+            assert_eq!(state.entity_types_open(), kept);
+            assert_eq!(state.simple_registry_phase(), kept);
+            assert_eq!(state.root_walk != root_stream::Walk::Unknown, kept);
+        }
+    }
+
     #[test]
     fn the_freeze_hands_out_each_product_once() {
         let product = Value::Host(HostRef::new(HostKind::JarObject, "example#1"));

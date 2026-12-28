@@ -406,6 +406,25 @@ public final class FileStreams {
     public static final class Output extends FileOutputStream {
         private static final String OWNER = "java/io/FileOutputStream";
         private final String marker;
+        /** The host console a stream over a standard descriptor writes to, or null for a file. */
+        private final OutputStream console;
+
+        /**
+         * {@code new FileOutputStream(FileDescriptor.out)} (or {@code .err}): the process's own
+         * standard output, which for mod code is the host console, as {@code System.out} is. Any
+         * other descriptor names something this stream cannot show, and stays refused as every
+         * construction over a descriptor was: a null one too, since a counted {@code getFD()} is
+         * where a mod would have got it.
+         */
+        public Output(FileDescriptor fd) {
+            super(new FileDescriptor());
+            if (fd == null || fd != FileDescriptor.out && fd != FileDescriptor.err) {
+                throw decaf.rt.Bridge.refuse(OWNER + "#<init>(Ljava/io/FileDescriptor;)V");
+            }
+            console = Boundary.console(fd == FileDescriptor.err);
+            // A member the console does not answer is counted under a marker of no session.
+            marker = track(this, COUNTED_STREAM);
+        }
 
         public Output(String name) throws FileNotFoundException { this("(Ljava/lang/String;)V", name); }
         public Output(String name, boolean append) throws FileNotFoundException {
@@ -418,13 +437,37 @@ public final class FileStreams {
 
         private Output(String desc, Object... args) {
             super(new FileDescriptor());
+            console = null;
             marker = open(this, OWNER, desc, args);
         }
 
-        @Override public void write(int b) { call(marker, OWNER, "write", "(I)V", b); }
-        @Override public void write(byte[] b) { call(marker, OWNER, "write", "([B)V", (Object) b); }
-        @Override public void write(byte[] b, int off, int len) { call(marker, OWNER, "write", "([BII)V", b, off, len); }
-        @Override public void flush() { call(marker, OWNER, "flush", "()V"); }
+        @Override public void write(int b) throws IOException {
+            if (console != null) console.write(b);
+            else call(marker, OWNER, "write", "(I)V", b);
+        }
+        @Override public void write(byte[] b) throws IOException {
+            // A null array: counted, as the JDK's message names its own local.
+            if (console != null && b != null) write(b, 0, b.length);
+            else call(marker, OWNER, "write", "([B)V", (Object) b);
+        }
+        @Override public void write(byte[] b, int off, int len) throws IOException {
+            if (console == null) {
+                call(marker, OWNER, "write", "([BII)V", b, off, len);
+                return;
+            }
+            // The JDK's native write (io_util.c, writeBytes): both exceptions carry no message.
+            if (b == null) throw new NullPointerException();
+            if (off < 0 || len < 0 || b.length - off < len) throw new IndexOutOfBoundsException();
+            if (len != 0) console.write(b, off, len);
+        }
+        /** {@code FileOutputStream} buffers nothing and inherits {@code OutputStream.flush}, a no-op. */
+        @Override public void flush() {
+            if (console == null) call(marker, OWNER, "flush", "()V");
+        }
+        /**
+         * Closing the stream over a standard descriptor closes the process's descriptor: nothing
+         * printed later appears. The host console stays open, so that is counted.
+         */
         @Override public void close() { call(marker, OWNER, "close", "()V"); }
         @Override public FileChannel getChannel() {
             return (FileChannel) call(marker, OWNER, "getChannel", "()Ljava/nio/channels/FileChannel;");

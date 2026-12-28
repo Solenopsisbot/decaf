@@ -1676,6 +1676,180 @@ public class Main {
     }
 }
 
+/// The full server sequence (`preLaunch,main,server`) is the same launch as `fabric` with one more
+/// stage, so it is declared too: its answers, and a stream over the process's standard output, are
+/// the reference launch's. A part of the sequence stays an undeclared probe.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_full_server_sequence_is_declared_with_its_console() {
+    let work = work("declared-sequence");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let libs = parent_library_jars(&rt.libs);
+    if !libs
+        .iter()
+        .any(|p| p.ends_with("netty-common-4.2.16.Final.jar"))
+    {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
+            "missing pinned netty-common"
+        );
+        return;
+    }
+    let early = work.0.join("PreLaunchEntrypoint.java");
+    fs::write(
+        &early,
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    )
+    .unwrap();
+    javac(&[], &[early], &rt.classes);
+    rt.compile_with(
+        &[(
+            "demo/Early.java",
+            r#"package demo;
+import io.netty.util.internal.PlatformDependent;
+import java.io.*;
+public class Early {
+    static String queue() {
+        java.util.Queue<Object> queue = PlatformDependent.newMpscQueue();
+        queue.offer("first");
+        return "windows=" + PlatformDependent.isWindows() + " queue=" + queue.poll() + "," + queue.poll();
+    }
+    public static void netty() { throw new AssertionError("OBSERVED " + queue()); }
+    public static void main() {}
+    public static void server() {}
+    static String thrown(FileOutputStream out, byte[] bytes, int off, int len) throws IOException {
+        try { out.write(bytes, off, len); return "wrote"; }
+        catch (NullPointerException | IndexOutOfBoundsException e) {
+            return e.getClass().getSimpleName() + ":" + e.getMessage();
+        }
+    }
+    public static void console() throws Exception {
+        FileOutputStream out = new FileOutputStream(FileDescriptor.out);
+        FileOutputStream err = new FileOutputStream(FileDescriptor.err);
+        String charset = System.getProperty("stdout.encoding");
+        PrintStream printer = new PrintStream(out, true, charset);
+        printer.println("console line one");
+        out.write("console line two\n".getBytes(charset));
+        out.write('!');
+        out.flush();
+        err.write("console line three\n".getBytes(System.getProperty("stderr.encoding")));
+        throw new AssertionError("OBSERVED " + java.nio.charset.Charset.forName(charset)
+            + " " + out.getClass().getName()
+            + " " + thrown(out, null, 0, 1) + " " + thrown(out, new byte[2], 1, 2)
+            + " " + thrown(out, new byte[2], -1, 1) + " " + thrown(out, new byte[2], 2, 0));
+    }
+    // Everything below names something the console stream cannot show.
+    public static void input() throws Exception { new FileOutputStream(FileDescriptor.in); }
+    public static void missing() throws Exception { new FileOutputStream((FileDescriptor) null); }
+    public static void reader() throws Exception { new FileInputStream(FileDescriptor.out); }
+    public static void close() throws Exception { new FileOutputStream(FileDescriptor.out).close(); }
+    public static void encoding() { System.getProperty("stdout.encoding"); }
+    public static void input_encoding() { System.getProperty("stdin.encoding"); }
+}"#,
+        )],
+        &libs,
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(libs.iter().map(PathBuf::as_path));
+    let inherited_tmp = work.0.join("inherited-tmp");
+    std::fs::create_dir_all(&inherited_tmp).unwrap();
+    let launch = |kind: &str, method: &str, inherited: bool, opts: &str| {
+        let jar = rt.jar(
+            "early.jar",
+            json!({"schemaVersion":1,"id":"early","version":"1",
+            "entrypoints":{"preLaunch":[format!("demo.Early::{method}")],
+                "main":["demo.Early::main"],"server":["demo.Early::server"]}}),
+            &["demo/Early"],
+            vec![],
+        );
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+        cmd.current_dir(&work.0)
+            .env_remove("TMPDIR")
+            .env("LC_ALL", "C.UTF-8")
+            .env("DECAF_JVM_OPTS", opts)
+            .env("DECAF_SPIKE_FACTS", "1")
+            .args(["run", "--kind", kind, "--cp"])
+            .arg(class_path(&parent))
+            .arg("--facts")
+            .arg(&rt.facts);
+        if inherited {
+            cmd.env("TMPDIR", &inherited_tmp);
+        }
+        let out = cmd.arg(jar).output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{text}"));
+        (report, text)
+    };
+    let full = "preLaunch,main,server";
+    let (netty, _) = launch(full, "netty", false, "");
+    assert_eq!(netty["fabric_declared_launch"]["declared"], true, "{netty}");
+    assert_eq!(
+        observed(&netty),
+        "windows=false queue=first,null",
+        "{netty}"
+    );
+    assert_eq!(netty["unknown_host_call_count"], 0, "{netty}");
+    // The later stages still run, marked as the hypothetical results they are.
+    assert_eq!(netty["after_failed_prelaunch"], true, "{netty}");
+    // The same sequence that inherits TMPDIR is not declared, and a part of the sequence is a probe,
+    // which has no declaration at all.
+    let undeclared = json!({"declared": false, "reason": "TMPDIR is set"});
+    for (kind, inherited, declaration) in [
+        (full, true, undeclared),
+        ("preLaunch", false, Value::Null),
+        ("preLaunch,main", false, Value::Null),
+    ] {
+        let (probe, _) = launch(kind, "netty", inherited, "");
+        assert_eq!(probe["fabric_declared_launch"], declaration, "{probe}");
+        let calls = probe["unknown_host_calls"].to_string();
+        assert!(calls.contains("PlatformDependent#"), "{kind}: {probe}");
+    }
+
+    let (console, _) = launch(full, "console", false, "");
+    assert_eq!(
+        observed(&console),
+        "UTF-8 java.io.FileOutputStream NullPointerException:null \
+         IndexOutOfBoundsException:null IndexOutOfBoundsException:null wrote",
+        "{console}"
+    );
+    assert_eq!(console["unknown_host_call_count"], 0, "{console}");
+    for method in ["input", "missing", "reader"] {
+        let (report, _) = launch(full, method, false, "");
+        let failed = report["failed"].to_string();
+        assert!(
+            failed.contains("#<init>(Ljava/io/FileDescriptor;)V"),
+            "{method}: {report}"
+        );
+    }
+    let (close, _) = launch(full, "close", false, "");
+    let calls = close["unknown_host_calls"].to_string();
+    assert!(
+        calls.contains("java/io/FileOutputStream#close()V"),
+        "{close}"
+    );
+    // The console's encoding is a declared input; standard input's is not, and a launch that
+    // declares nothing, or whose option makes it differ from the locale's, counts both.
+    let property = "java/lang/System#getProperty";
+    let (known, _) = launch(full, "encoding", false, "");
+    assert_eq!(known["unknown_host_call_count"], 0, "{known}");
+    for (method, inherited, opts) in [
+        ("input_encoding", false, ""),
+        ("encoding", true, ""),
+        ("encoding", false, "-Dstdout.encoding=ISO-8859-1"),
+    ] {
+        let (report, _) = launch(full, method, inherited, opts);
+        let calls = report["unknown_host_calls"].to_string();
+        assert!(calls.contains(property), "{method} {opts}: {report}");
+    }
+}
+
 /// A client's config plugin asks Netty for the OS and the VM while Mixin selects, as C2ME's does.
 /// With the pinned client the real answers count but leave the files known, whatever `TMPDIR`
 /// says. The queue C2ME asks for next,

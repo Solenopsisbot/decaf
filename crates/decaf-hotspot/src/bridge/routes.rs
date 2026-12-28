@@ -775,6 +775,45 @@ impl BrigadierBuilder {
     }
 }
 
+const LOADER_API: &str = "net/fabricmc/loader/api/FabricLoader";
+
+/// `FabricLoaderImpl`'s implementation of a method Fabric Loader 0.20.1's `FabricLoader` interface
+/// declares. The class is final and its one instance is the loader, so the two members are one
+/// call. The host names it by the interface.
+fn loader_api_method(member: &MethodRef) -> bool {
+    member.owner == crate::loader::exact::LOADER_IMPL
+        && matches!(
+            (member.name.as_str(), member.descriptor.as_str()),
+            (
+                "getEntrypoints" | "getEntrypointContainers",
+                "(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;"
+            ) | (
+                "invokeEntrypoints",
+                "(Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V"
+            ) | ("getObjectShare", "()Lnet/fabricmc/loader/api/ObjectShare;")
+                | (
+                    "getMappingResolver",
+                    "()Lnet/fabricmc/loader/api/MappingResolver;"
+                )
+                | (
+                    "getModContainer",
+                    "(Ljava/lang/String;)Ljava/util/Optional;"
+                )
+                | ("getAllMods", "()Ljava/util/Collection;")
+                | ("isModLoaded", "(Ljava/lang/String;)Z")
+                | ("isDevelopmentEnvironment", "()Z")
+                | ("getEnvironmentType", "()Lnet/fabricmc/api/EnvType;")
+                | ("getRawGameVersion", "()Ljava/lang/String;")
+                | ("getGameInstance", "()Ljava/lang/Object;")
+                | ("getGameDir" | "getConfigDir", "()Ljava/nio/file/Path;")
+                | (
+                    "getGameDirectory" | "getConfigDirectory",
+                    "()Ljava/io/File;"
+                )
+                | ("getLaunchArguments", "(Z)[Ljava/lang/String;")
+        )
+}
+
 impl Route {
     pub(super) fn simple_registry_insertion(&self) -> bool {
         self.registration_key.is_some()
@@ -801,7 +840,10 @@ impl Route {
             && self.member.owner == "net/minecraft/commands/Commands"
     }
 
-    fn new(spec: RouteSpec) -> Result<Self, String> {
+    fn new(mut spec: RouteSpec) -> Result<Self, String> {
+        if spec.kind == RouteKind::Virtual && loader_api_method(&spec.member) {
+            spec.member.owner = LOADER_API.into();
+        }
         let desc = &spec.member.descriptor;
         let (params, result) = shape(spec.kind, desc)?;
         Ok(Self {
@@ -1572,6 +1614,40 @@ mod tests {
                 name: name.into(),
                 descriptor: descriptor.into(),
             },
+        }
+    }
+
+    /// The loader object's own class answers as the interface it implements, and nothing else moves.
+    #[test]
+    fn the_loader_implementation_answers_as_the_loader_interface() {
+        let owner = |kind, owner: &str, name: &str, descriptor: &str| {
+            let route = Route::new(RouteSpec {
+                kind,
+                member: MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            })
+            .unwrap();
+            route.member.owner.to_string()
+        };
+        let implementation = crate::loader::exact::LOADER_IMPL;
+        let present = ("isModLoaded", "(Ljava/lang/String;)Z");
+        let v = RouteKind::Virtual;
+        assert_eq!(owner(v, implementation, present.0, present.1), LOADER_API);
+        for (kind, class, name, descriptor) in [
+            // Another method, another descriptor, another kind and another class.
+            (v, implementation, "getGameProvider", "()Ljava/lang/Object;"),
+            (v, implementation, present.0, "(Ljava/lang/String;)I"),
+            (RouteKind::Static, implementation, present.0, present.1),
+            (v, "net/fabricmc/loader/FabricLoader", present.0, present.1),
+        ] {
+            assert_eq!(
+                owner(kind, class, name, descriptor),
+                class,
+                "{name}{descriptor}"
+            );
         }
     }
 
