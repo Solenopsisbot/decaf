@@ -459,7 +459,7 @@ impl StdHost {
                 .is_none()
             && self.game_block_properties_exact(source.field)
             && source.class.is_none_or(|(class, constructor)| {
-                self.block_subclass_keeps_builder(class, constructor)
+                self.block_subclass_keeps_builder(class, constructor, &|_| false)
             })
             && source.built_with.iter().all(|(name, params)| {
                 self.game_builder_exact(&MethodRef {

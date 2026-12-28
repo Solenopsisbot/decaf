@@ -996,6 +996,7 @@ impl HostContext<'_, '_> {
             selected.iter().any(|mixin| {
                 !self.graph_proofs(class, mixin).plugin_harmless
                     || !(self.wall_shape_cache(class, mixin)
+                        || self.read_on(class, mixin)
                         || declared_statics_kept(
                             class,
                             &crate::runtime::mixin_handlers::summarize(mixin, &lookup),

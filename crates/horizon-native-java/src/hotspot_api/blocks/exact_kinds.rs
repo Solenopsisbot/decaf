@@ -111,12 +111,31 @@ pub(crate) const UNPROVEN: &str = "net/minecraft/core/Registry#register minecraf
 /// A selected Mixin may change an answer the block's joining asks for.
 pub(crate) const CONNECTIONS: &str = "net/minecraft/core/Registry#register minecraft:block: a Mixin may change which blocks the declared fence or pane connects to";
 
-/// Farmer's Delight Refabricated 3.6.30's `FenceGateBlockMixin`, the only Mixin admitted on
-/// `FenceGateBlock` beyond those that change no method.
-const ROPE_GATE_SOUNDS: &str =
-    "vectorwing/farmersdelight/common/mixin/refabricated/FenceGateBlockMixin";
-const ROPE_GATE_SOUNDS_SHA256: &str =
-    "9c3fef253b12c3fb1995b131a97e719df7bd76a1b3329b976be31ac8a6414415";
+/// Farmer's Delight Refabricated 3.6.30's two Mixins for its rope fence and gate and Snow! Real
+/// Magic 26.3.4's accessor, by target, name and content ([`HostContext::read_on`]).
+const READ: [(&str, &str, &str); 3] = [
+    (
+        FENCE,
+        "vectorwing/farmersdelight/common/mixin/RopeFenceConnectionMixin",
+        "35f7f34a52d003174e68fee9b8e41d3f979bbe76b2d0d0a32dbe8e08b08ca528",
+    ),
+    (
+        GATE,
+        "vectorwing/farmersdelight/common/mixin/refabricated/FenceGateBlockMixin",
+        "9c3fef253b12c3fb1995b131a97e719df7bd76a1b3329b976be31ac8a6414415",
+    ),
+    (
+        GATE,
+        GATE_TYPE,
+        "e47124cbe8eee7862dc0de4b81d0d1e37838eb495b55cbb1c80d210bfba0143d",
+    ),
+];
+const GATE_TYPE: &str = "snownee/snow/mixin/FenceGateBlockAccess";
+/// The one class of the jar that calls the accessor.
+const GATE_TYPE_USER: (&str, &str) = (
+    "snownee/snow/block/SnowFenceGateBlock",
+    "abb8e01bb23f4a7fb2d41e2f2d9dbb48f4812dcf7d8e024f579a5cd1fc697ec2",
+);
 
 fn states(class: &str) -> Option<&'static [State]> {
     Some(match class {
@@ -276,25 +295,43 @@ impl StdHost {
 }
 
 impl HostContext<'_, '_> {
-    /// Whether `mixin` is the reviewed one for the sounds of Farmer's Delight's rope gate, by
-    /// content.
+    /// Whether `mixin` on `target` is one of [`READ`], by content.
     ///
-    /// Each of its handlers takes the sound `fenceGateOpen()` or `fenceGateClose()` returned and
-    /// gives it back unless `this` is a `RopeFenceGateBlock`, the mod's own subclass. It has no
-    /// field, no initializer and no other member, so an object of exactly `FenceGateBlock` keeps
-    /// every answer.
-    fn rope_gate_sounds(&self, mixin: &str) -> bool {
-        mixin == ROPE_GATE_SOUNDS
-            && self.runtime.mixin_class(mixin).is_some_and(|file| {
-                file.name == ROPE_GATE_SOUNDS && initializers::pinned(file, ROPE_GATE_SOUNDS_SHA256)
-            })
+    /// The fence's has two handlers, on `connectsTo` and `isSameFence`: each answers false for the
+    /// rope gate's or the rope fence's own state and does nothing else, which the registration
+    /// counts ([`CONNECTIONS`]). Each handler of Farmer's Delight's on the gate takes the sound
+    /// `fenceGateOpen()` or `fenceGateClose()` returned and gives it back unless `this` is a
+    /// `RopeFenceGateBlock`, the mod's own subclass. All they reach is a `Supplier` of the mod's
+    /// registry class: the summary follows that class's own initializer, which the mod's
+    /// entrypoint runs with or without them.
+    ///
+    /// The accessor reads and stores the instance field `type`, which no other code of the jar
+    /// does. `SnowFenceGateBlock.adjustSounds` alone calls it, from its own `useItemOn`,
+    /// `useWithoutItem` and `updateShape`, and stores into the block of the state those were called
+    /// with: itself.
+    ///
+    /// So an object of exactly `FenceGateBlock` keeps every answer. None of the three has a field,
+    /// an initializer or an interface, runs in a constructor or the class's `<clinit>`, or names a
+    /// builder.
+    pub(super) fn read_on(&self, target: &str, mixin: &str) -> bool {
+        let is = |name: &str, hash: &str| {
+            self.runtime
+                .mixin_class(name)
+                .is_some_and(|file| file.name == name && initializers::pinned(file, hash))
+        };
+        READ.iter().any(|&(class, name, hash)| {
+            class == target
+                && name == mixin
+                && is(name, hash)
+                && (name != GATE_TYPE || is(GATE_TYPE_USER.0, GATE_TYPE_USER.1))
+        }) && !self.runtime.host.is_neoforge_game_classes()
             && self.runtime.host.mixin_unmapped(mixin)
     }
 
     /// Whether an object of exactly `class` keeps the builder it was handed and has vanilla's
     /// methods: no jar replaces the class or a vanilla class above it, and no selected Mixin
     /// changes a method of one. The joining of a fence may be changed: it is counted.
-    fn exact_kind_kept(&self, class: &str) -> bool {
+    fn exact_kind_kept(&self, class: &str, descriptor: &str) -> bool {
         const OTHERS: [&str; 3] = [
             bases::WATERLOGGABLE,
             bases::BUCKET_PICKUP,
@@ -309,12 +346,14 @@ impl HostContext<'_, '_> {
             _ => return false,
         };
         !host.is_neoforge_game_classes()
-            && host.builder_settings_kept(class)
+            && host.subclass_settings_kept_except(class, descriptor, &|mixin| {
+                self.read_on(class, mixin)
+            })
             && !host.linked_classes.contains_key(class)
             && match class {
                 // Handlers on `connectsTo` and `isSameFence`, and no other member.
                 FENCE => self.state_mixins_verified(FENCE),
-                GATE => host.game_class_exact_except(GATE, &|mixin| self.rope_gate_sounds(mixin)),
+                GATE => host.game_class_exact_except(GATE, &|mixin| self.read_on(GATE, mixin)),
                 _ => host.game_class_exact(class),
             }
             && above
@@ -361,7 +400,7 @@ impl HostContext<'_, '_> {
         if jar_object::key_class(marker) != Some(class)
             || !constructor(ctor)
             || !declaration_constructor(ctor, args)
-            || !self.exact_kind_kept(class)
+            || !self.exact_kind_kept(class, &ctor.descriptor)
         {
             return false;
         }
@@ -845,9 +884,9 @@ mod tests {
             .collect();
         let selected = |mixin: &str, target: &str| {
             let rows = [(mixin.to_owned(), [target.to_owned()].into())].into();
-            // The reviewed Mixin's name on other content.
+            // A reviewed Mixin's name on other content.
             let selection = Selection::build(&rows, vec![], &|name| {
-                classes.get(if name == ROPE_GATE_SOUNDS {
+                classes.get(if READ.iter().any(|(_, read, _)| *read == name) {
                     "demo/Opening"
                 } else {
                     name
@@ -871,15 +910,17 @@ mod tests {
                 counts(host)
             );
         }
-        for mixin in ["demo/Opening", ROPE_GATE_SOUNDS] {
+        // The fence's own name on a handler of another method.
+        for (class, mixin, _) in READ.into_iter().chain([(GATE, "demo/Opening", "")]) {
             let mut session = session(StdHost::new());
             let mut ctx = session.enter();
             let builder = builder(ctx.runtime.host, &[]);
-            let mixins = selected(mixin, GATE);
-            ctx.runtime.host.install_game_mixins(mixins);
+            ctx.runtime.host.install_game_mixins(selected(mixin, class));
             let hooks = BlockHooks::default();
-            assert!(!construct(&mut ctx, hooks, (GATE, Some("OAK")), &builder));
-            assert!(constructor_counted(&counts(ctx.runtime.host), GATE));
+            let wood = (class == GATE).then_some("OAK");
+            let kept = construct(&mut ctx, hooks, (class, wood), &builder);
+            assert!(!kept, "{mixin}");
+            assert!(constructor_counted(&counts(ctx.runtime.host), class));
         }
     }
 }

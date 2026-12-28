@@ -79,7 +79,7 @@ impl StdHost {
     /// Mixin may run in the constructor or the `sound` it calls, change the builder or change a
     /// set type.
     pub(crate) fn door_constructor_exact(&self) -> bool {
-        self.block_subclass_keeps_builder(CLASS, CTOR)
+        self.block_subclass_keeps_builder(CLASS, CTOR, &|_| false)
             && self.game_class_exact(SET_TYPE)
             && self.game_builder_exact(&MethodRef {
                 owner: BLOCK_PROPERTIES_CLASS.into(),

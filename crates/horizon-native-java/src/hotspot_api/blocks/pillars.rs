@@ -84,7 +84,7 @@ impl StdHost {
     /// none on the class does more than read or add members.
     fn pillar_class_exact(&self) -> bool {
         !self.is_neoforge_game_classes()
-            && self.block_subclass_keeps_builder(CLASS, PROPS_CTOR)
+            && self.block_subclass_keeps_builder(CLASS, PROPS_CTOR, &|_| false)
             && self.game_class_exact(CLASS)
     }
 }

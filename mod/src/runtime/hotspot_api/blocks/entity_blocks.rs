@@ -54,12 +54,23 @@ impl StdHost {
     /// [`Self::builder_settings_kept`] for a block built through `base(descriptor)`. `StairBlock`
     /// does override one of [`GETTERS`]: what that answers is `stairs.rs`'s question.
     pub(super) fn subclass_settings_kept(&self, base: &str, descriptor: &str) -> bool {
+        self.subclass_settings_kept_except(base, descriptor, &|_| false)
+    }
+
+    /// [`Self::subclass_settings_kept`], where the caller has read the Mixins on `base` that
+    /// `proven` names and found none to run in its constructor or to reach a builder.
+    pub(super) fn subclass_settings_kept_except(
+        &self,
+        base: &str,
+        descriptor: &str,
+        proven: &dyn Fn(&str) -> bool,
+    ) -> bool {
         let classes = [base, BLOCK_CLASS, BEHAVIOUR];
         !self.is_neoforge_game_classes()
             && classes
                 .iter()
                 .all(|class| !self.linked_classes.contains_key(class))
-            && self.block_subclass_keeps_builder(base, descriptor)
+            && self.block_subclass_keeps_builder(base, descriptor, proven)
             && [
                 ("explosionResistance", "F"),
                 ("friction", "F"),

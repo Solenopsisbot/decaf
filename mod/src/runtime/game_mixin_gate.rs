@@ -3364,7 +3364,14 @@ impl StdHost {
     /// `Block` subclass `class`: it keeps the builder it was handed, and no selected Mixin on
     /// `class` runs in its constructor `<init>(descriptor)` or names a builder. `Absent`: true;
     /// `Pending`: false.
-    pub(crate) fn block_subclass_keeps_builder(&self, class: &str, descriptor: &str) -> bool {
+    ///
+    /// `proven` names the Mixins on `class` the caller has read and found to do neither.
+    pub(crate) fn block_subclass_keeps_builder(
+        &self,
+        class: &str,
+        descriptor: &str,
+        proven: &dyn Fn(&str) -> bool,
+    ) -> bool {
         !self.linked_classes.contains_key(class)
             && match &*self.game_mixins {
                 GameMixins::Absent => true,
@@ -3375,7 +3382,7 @@ impl StdHost {
                         && selection
                             .on(class)
                             .iter()
-                            .all(|m| leaves_block_properties(m, class))
+                            .all(|m| proven(&m.summary.mixin) || leaves_block_properties(m, class))
                         && self.game_method_exact(class, "<init>", descriptor)
                 }
             }
