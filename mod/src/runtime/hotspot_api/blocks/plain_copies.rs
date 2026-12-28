@@ -13,7 +13,7 @@
 //!   builder was handed out or widened ([`StdHost::block_properties_exposed`]).
 //!
 //! Every other source stays unknown, as before. A copy takes no id, and what a declaration cannot
-//! carry (map color, sound, instrument) stays an omission of the copy, counted at its own
+//! carry (a function of the state, a mod's own sound) stays an omission of the copy, counted at its own
 //! registration. This is about the settings only: it declares no block. `slabs.rs`, `stairs.rs`,
 //! `walls.rs` and `pillars.rs` ask for their own proof.
 use super::*;
