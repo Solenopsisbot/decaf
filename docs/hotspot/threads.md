@@ -1567,6 +1567,26 @@ Tests:
 
 ---
 
+### 7.7 Answers off the dispatch thread
+
+A mod thread, and a `TaskWindow` on the dispatch thread, may not call the bridge (B8). A few
+questions have one answer for the whole launch, fixed before any such thread exists. Those are
+answered (`WorkerAnswers.java`, `src/bridge/worker_answers.rs`), and every other bridge call keeps
+its refusal and its event.
+
+| Question | Why no order of the threads can change it |
+|---|---|
+| `FabricLoader.getInstance()` | `FabricLoaderImpl.INSTANCE` is a static final. `Entrypoints.open` makes its Java object on the dispatch thread before Mixin selects, so before any mod code. A worker gets that object. An object that only a mod's own dispatch call made is not used: whether it came first would be a race. |
+| `FabricLoader.isModLoaded(id)` on that object | The mod list is the real loader's selection, complete before the loader opens. |
+| `DetectedVersion.tryDetectVersion().name()`, the two calls adjacent | The `name` of the game's own `/version.json`. It needs the pinned game, no Mixin on the version classes, both shims by content, and no `version.json` in a mod (Fabric's class path puts the mods first). A thread that a config plugin started may ask while Mixin still selects, so it is refused. |
+
+`getEntrypoints` on the loader needs no bridge call, so it works from there too, and it makes the
+instances on the asking thread, as Fabric does.
+
+These natives follow §7.3: under `STATE` they read the model and make JNI references. They run no
+Java. The version name alone crosses, never the `WorldVersion` object: a mod that stores the
+object is refused as before.
+
 ## 8. Measured counts in `settled-198` and `realpack-200` (M5)
 
 All measurements below were run on `origin/hotspot` (`2c8a424b8`) in an agentbox `standard-4`

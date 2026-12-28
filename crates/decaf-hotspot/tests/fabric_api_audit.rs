@@ -7578,6 +7578,88 @@ public final class Versions {
     }
 }
 
+/// `WorkerAnswers.java`: a mod thread gets the launch's loader and the pinned game's version name.
+/// The version object, and a version a mod jar shadows, keep their refusal.
+#[test]
+#[ignore = "requires real Fabric API, runtime and release shims"]
+fn a_mod_thread_reads_the_loader_and_the_detected_version() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "workerreads",
+        None,
+        Some((
+            "fx/Workers.java",
+            r#"package fx;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.DetectedVersion;
+import net.minecraft.WorldVersion;
+public final class Workers {
+    interface Body { void run() throws Throwable; }
+    private static void onThread(Body body) throws Throwable {
+        Throwable[] failed = new Throwable[1];
+        Thread t = new Thread(() -> { try { body.run(); } catch (Throwable e) { failed[0] = e; } });
+        t.start();
+        t.join();
+        if (failed[0] != null) throw failed[0];
+    }
+    public static void loader() throws Throwable {
+        FabricLoader mine = FabricLoader.getInstance();
+        onThread(() -> {
+            FabricLoader loader = FabricLoader.getInstance();
+            if (loader != mine || !loader.isModLoaded("workerreads") || loader.isModLoaded("absent")
+                    || loader.getEntrypoints("absent", Object.class).size() != 0) throw new AssertionError();
+        });
+    }
+    public static void version() throws Throwable {
+        onThread(() -> {
+            String name = DetectedVersion.tryDetectVersion().name();
+            if (!name.equals("26.3") || name == "26.3") throw new AssertionError(name);
+        });
+    }
+    public static void object() throws Throwable {
+        onThread(() -> {
+            WorldVersion version = DetectedVersion.tryDetectVersion();
+            version.name();
+        });
+    }
+}"#,
+        )),
+        json!({"main":["fx.Workers::loader","fx.Workers::version","fx.Workers::object"]}),
+    );
+    let failures = |jar: &Path| {
+        let r = server_report(&i, w.path(), &[jar]);
+        let failed: Vec<String> = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            failed
+                .iter()
+                .all(|f| f.contains("bridge call from mod thread")),
+            "{failed:?}"
+        );
+        failed.len()
+    };
+    let exact = failures(&jar);
+    let mut files = vec![("version.json".to_owned(), br#"{"name":"other"}"#.to_vec())];
+    let mut archive = zip::ZipArchive::new(fs::File::open(&jar).unwrap()).unwrap();
+    for at in 0..archive.len() {
+        let mut entry = archive.by_index(at).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+        files.push((entry.name().to_owned(), bytes));
+    }
+    let shadowed = w.path().join("shadowed.jar");
+    fs::write(&shadowed, zip(files)).unwrap();
+    // The stored object fails in both. The adjacent read fails only beside the mod's own file.
+    assert_eq!(failures(&shadowed), 2 * exact);
+}
+
 const POI_STATES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes#registerBlockStates(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";
 
 fn poi_calls(r: &Value) -> u64 {

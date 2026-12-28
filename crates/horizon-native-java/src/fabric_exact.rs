@@ -943,6 +943,19 @@ impl StdHost {
         self.fabric_exact.is_some()
     }
 
+    /// [`Self::fabric_exact_mode`], for the HotSpot bridge.
+    pub fn exact_fabric_loader(&self) -> bool {
+        self.fabric_exact_mode()
+    }
+
+    /// `FabricLoader.isModLoaded(id)` under the exact loader, from a mod thread: the answer
+    /// `exact_loader_call` gives dispatch, or `None` without the real selection. The mod list is
+    /// complete before any mod code runs.
+    pub fn exact_mod_loaded(&self, id: Option<&str>) -> Option<bool> {
+        self.fabric_exact_mode()
+            .then(|| id.is_some_and(|id| self.fabric_mod_present(id)))
+    }
+
     fn exact_mod(&self, id: &str) -> Option<&FabricExactMod> {
         self.fabric_exact.as_ref()?.get(id)
     }
