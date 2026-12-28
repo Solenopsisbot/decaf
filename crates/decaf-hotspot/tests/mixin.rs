@@ -1778,7 +1778,10 @@ public class Main {
             &["demo/Main"],
             vec![],
         );
-        rt.run_output(&rt.work, &[&jar], "fabric", &parent, opts, args)
+        // Spelled out, because an inherited JAVA_TOOL_OPTIONS can name another directory. The last
+        // -D wins, so `opts` can still change it.
+        let opts = format!("-Djava.io.tmpdir=/tmp {opts}");
+        rt.run_output(&rt.work, &[&jar], "fabric", &parent, &opts, args)
             .0
     };
     const CREATE: &str =
