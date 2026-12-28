@@ -7,6 +7,7 @@
 //! covers and lists each such run by id, and [`State::registry_order_known`] is what an answer that
 //! depends on the order (a numeric id, a walk of the registry) has to ask first.
 use super::*;
+use horizon_native_java::RegistryEntry;
 use std::cell::Cell;
 use std::ops::Range;
 
@@ -137,14 +138,22 @@ impl State {
 
     /// Whether every registration `registry` has seen so far has a known place among the others.
     /// While this is false, a numeric id, `byId` or a walk of `registry` must stay counted.
+    #[allow(
+        dead_code,
+        reason = "no order-dependent registry read is answered yet; the first one has to ask"
+    )]
     pub fn registry_order_known(&mut self, registry: &str) -> bool {
         let runs = self.registration_order.runs();
-        let rows = self.backend.host().registrations();
-        !runs.iter().any(|run| {
-            rows.get(run.rows.clone())
-                .is_none_or(|rows| rows.iter().filter(|row| row.registry == registry).count() > 1)
-        })
+        order_known(&runs, self.backend.host().registrations(), registry)
     }
+}
+
+/// A run with one row of `registry` leaves that registry's own order as it is.
+fn order_known(runs: &[Run], rows: &[RegistryEntry], registry: &str) -> bool {
+    !runs.iter().any(|run| {
+        rows.get(run.rows.clone())
+            .is_none_or(|rows| rows.iter().filter(|row| row.registry == registry).count() > 1)
+    })
 }
 
 /// The report's registrations and the runs in them that have no one order. Each run is listed by
@@ -189,6 +198,33 @@ mod tests {
         assert_eq!(runs(&[(3..5, 0), (6..8, 0)]), [3..5, 6..8]);
         // One row has one order.
         assert!(runs(&[(3..4, 0), (4..5, 1)]).is_empty());
+    }
+
+    #[test]
+    fn a_registry_with_two_rows_of_one_run_has_no_known_order() {
+        let row = |registry: &str, id: &str| RegistryEntry {
+            registry: registry.into(),
+            id: id.into(),
+            value: Value::Void,
+            declaration: None,
+        };
+        let rows = [
+            row("block", "demo:first"),
+            row("block", "demo:a"),
+            row("item", "demo:a"),
+            row("block", "demo:b"),
+            row("sound", "demo:s"),
+        ];
+        let run = |rows| Run {
+            rows,
+            reason: "loop".into(),
+        };
+        assert!(!order_known(&[run(1..4)], &rows, "block"));
+        assert!(order_known(&[run(1..4)], &rows, "item"));
+        assert!(order_known(&[run(1..4)], &rows, "sound"));
+        assert!(order_known(&[], &rows, "block"));
+        // A run past the rows is no proof of anything.
+        assert!(!order_known(&[run(4..9)], &rows, "sound"));
     }
 
     #[test]
