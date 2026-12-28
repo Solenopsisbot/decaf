@@ -7044,7 +7044,15 @@ impl State {
                 .backend
                 .host()
                 .game_static_exact(field.owner, field.name, field.desc);
+        // ContextIntProviders and ContextFloatProviders 0..8 store
+        // Codec.lazyInitialized in DIRECT_CODEC. RecursiveCodec declares decode,
+        // encode and toString alone, so both mappings are the interface's own and
+        // leave the supplier unread. The declaration gate below refuses the field
+        // while a Mixin could change it.
+        let number_providers =
+            matches!(field.owner, CONTEXT_INT_PROVIDERS | CONTEXT_FLOAT_PROVIDERS);
         let mapping_source = optional_stack
+            || number_providers && field.name == "DIRECT_CODEC"
             || field.name == "CODEC"
                 && matches!(
                     field.owner,
@@ -7090,8 +7098,11 @@ impl State {
         let pool_element = field.owner
             == "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement"
             && field.name == "CODEC";
+        // The other two are RegistryCodecs.holder and holderSet over DIRECT_CODEC
+        // (11..32): a RegistryFileCodec and a HolderSetCodec, as in Biome.
         let declaration = biome
             || pool_element
+            || number_providers && matches!(field.name, "DIRECT_CODEC" | "CODEC" | "LIST_CODEC")
             || matches!(
                 (field.owner, field.name),
                 (
@@ -10969,6 +10980,10 @@ const WEIGHTED_ELEMENTS_CALL: &str = "net/minecraft/util/random/WeightedList#cod
 const WEIGHTED_NONEMPTY_CALL: &str = "net/minecraft/util/random/WeightedList#nonEmptyCodec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
 const CLIMATE_LIST: &str = "net/minecraft/world/level/biome/Climate$ParameterList";
 const CLIMATE_LIST_CALL: &str = "net/minecraft/world/level/biome/Climate$ParameterList#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
+const CONTEXT_INT_PROVIDERS: &str =
+    "net/minecraft/world/level/storage/loot/providers/number/ints/ContextIntProviders";
+const CONTEXT_FLOAT_PROVIDERS: &str =
+    "net/minecraft/world/level/storage/loot/providers/number/floats/ContextFloatProviders";
 const INCLUSIVE_RANGE: &str = "net/minecraft/util/InclusiveRange";
 const INCLUSIVE_RANGE_CALL: &str = "net/minecraft/util/InclusiveRange#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const COMPACT_LIST_CALL: &str = "net/minecraft/util/ExtraCodecs#compactListCodec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
