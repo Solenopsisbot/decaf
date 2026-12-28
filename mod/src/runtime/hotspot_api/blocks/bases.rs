@@ -494,6 +494,17 @@ const ALIASES: &[(&str, &str, &str, &str, &str)] = &[
     (BEEHIVE, "HONEY_LEVEL", INTEGER, PROPERTIES, "LEVEL_HONEY"),
 ];
 
+/// Whether `field` is a static its owner declares and whose one store, in the owner's `<clinit>`,
+/// copies a `BlockStateProperties` value: the [`ALIASES`] rows with that source.
+pub(super) fn copies_property(field: &MethodRef) -> bool {
+    ALIASES.iter().any(|&(owner, name, descriptor, source, _)| {
+        owner == field.owner
+            && name == field.name
+            && descriptor == field.descriptor
+            && source == PROPERTIES
+    })
+}
+
 /// The captured BlockStateProperties value a base's static alias holds, under
 /// the same conditions as [`StdHost::block_property_alias`]: the exact typed
 /// descriptor, Fabric game classes, and neither the alias's owner, the class
