@@ -44,6 +44,7 @@ pub use loader::fabric_view;
 mod mixin;
 #[path = "bin/parity.rs"]
 mod parity;
+mod path_reach;
 mod sandbox;
 /// H9: pack-scale measurements (docs/hotspot/scale.md).
 mod scale;

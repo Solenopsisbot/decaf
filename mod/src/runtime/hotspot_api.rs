@@ -1417,6 +1417,12 @@ impl HostContext<'_, '_> {
         })
     }
 
+    /// Whether an answer still has to be noted for the file marks: the root is known, or the
+    /// embedder follows skipped code past the root mark ([`crate::runtime::SkippedCode`]).
+    pub fn file_notes_due(&self) -> bool {
+        !self.runtime.io_file_unknown("/") || self.runtime.host.skipped_code().is_some()
+    }
+
     /// Read the live root mark and the counted call behind it, if any. A path can
     /// be marked directly, so the mark alone determines whether the root is unknown.
     pub fn file_epoch(&self) -> (bool, Option<&(MethodRef, OperandTier)>) {

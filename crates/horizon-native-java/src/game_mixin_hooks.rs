@@ -105,6 +105,7 @@ impl StdHost {
             trace_epoch(cause, tier);
             self.observe_file_epoch(cause, tier);
         }
+        self.note_code_skipped();
         self.io_paths
             .insert("?unknown-path:/".to_owned(), "/".to_owned());
     }
@@ -166,11 +167,15 @@ impl Runtime<'_, StdHost> {
 impl<H: Host> Runtime<'_, H> {
     /// [`Host::game_mixin_hooked`] for an answer the host gave for `r`: sets the file epoch
     /// with `r` as its cause, once (a later hooked answer finds the root already unknown and
-    /// adds no ladder attempt, only a hidden cause where the ladder lists them).
+    /// adds no ladder attempt, only a hidden cause where the ladder lists them and a note to
+    /// [`crate::SkippedCode`]).
     pub(crate) fn note_game_mixin_hooked_answer(&mut self, r: &MethodRef) {
         if self.host.game_mixin_hooked(&r.owner) {
             if self.io_file_unknown("/") {
                 ladder::note_hidden(r, OperandTier::Other, ladder::Source::Hooked);
+                if let Some(skipped) = self.host.skipped_code() {
+                    skipped.note_skipped();
+                }
             } else {
                 self.io_set_epoch_from(r, OperandTier::Other, ladder::Source::Hooked);
             }
@@ -251,7 +256,7 @@ impl<H: Host> Runtime<'_, H> {
         // unknown nothing is left to mark (or, for the cause list, only to name).
         if !self.host.game_mixin_hooked(ANY_GAME_CLASS)
             || self.host.counted_unknown_calls() != before
-            || (self.io_file_unknown("/") && !ladder::causes_on())
+            || self.file_notes_done()
         {
             return;
         }
@@ -336,9 +341,7 @@ impl<H: Host> Runtime<'_, H> {
     /// nothing for a class outside the jar). [`Self::note_game_mixin_hooked_answer`] with
     /// `class`'s `<clinit>` as the cause.
     pub(crate) fn note_game_class_initialized(&mut self, class: &str) {
-        if !self.host.game_mixin_hooked(class)
-            || (self.io_file_unknown("/") && !ladder::causes_on())
-        {
+        if !self.host.game_mixin_hooked(class) || self.file_notes_done() {
             return;
         }
         self.note_game_mixin_hooked_answer(&MethodRef {
