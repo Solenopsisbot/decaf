@@ -7656,7 +7656,7 @@ public final class Workers {
         let mut entry = archive.by_index(at).unwrap();
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
-        files.push((entry.name().to_owned(), bytes));
+        files.push((entry.name().unwrap().into_owned(), bytes));
     }
     let shadowed = w.path().join("shadowed.jar");
     fs::write(&shadowed, zip(files)).unwrap();
