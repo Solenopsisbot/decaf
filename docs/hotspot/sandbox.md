@@ -611,7 +611,15 @@ marked unknown in the default model, so calls on them are counted. See
    counted (`open_options::invoke_files`, the sandbox's `model_answer`); one the JDK refuses
    before it opens the file (`READ`) leaves them readable. Round 11 had counted it, and the
    counted write set the epoch: every config read of the pack after ferrite-core's was counted.
-   A writer still holds its file against any open and any whole-file write. Every interpreter
+   A writer still holds its file against any open and any whole-file write, with one exception.
+   An **idle writer** (`Runtime::io_idle_writer`) is a `FileWriter`, or the writer of
+   `Files.newBufferedWriter`, whose file already has every character it was given: nothing was
+   written, or `flush` came last. It holds a file like a reader: a write-open or a whole-file
+   write goes ahead and retires it, and if Java collects it unclosed the file stays known and
+   held. Night Config 3.8.4 leaves two of them for each config it creates and saves
+   (`ConfigFormat.initEmptyFile`, `AsyncFileConfig.saveNow`). A later `write` or `flush` on a
+   retired writer is counted and makes the file unknown, since it would write at its own old
+   position. A writer that still holds text back stays as it was. Every interpreter
    stream registers through `Runtime::io_register_stream`; HotSpot's carry their tables
    across collection points. A wrapper (`BufferedReader` over a `FileReader`, `PrintWriter`
    over a `FileOutputStream`) is one stream with what it wraps (`Runtime::io_link_wrapper`),

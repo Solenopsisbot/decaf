@@ -38,7 +38,10 @@ public class Saves {
 }"#;
 
 const MOD: &str = r#"package mod;
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -252,9 +255,17 @@ public class Saver {
     static ScheduledExecutorService saves;
     static Future<?> save;
     // A config plugin saves its file later, on a pool of its own.
-    static void plugin() throws Exception {
+    static void plugin(boolean known) throws Exception {
         Files.createDirectories(Path.of("config"));
-        Files.writeString(RACE, "old");
+        // `FileNotFoundAction.CREATE_EMPTY`, then `ConfigParser.parse`.
+        if (known) {
+            check(Files.notExists(RACE));
+            Files.createFile(RACE);
+            try (InputStream in = Files.newInputStream(RACE)) {
+                var reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder()));
+                check(reader.read() == -1);
+            }
+        }
         saves = Executors.newScheduledThreadPool(2);
         save = saves.schedule(() -> {
             try { Thread.sleep(300); } catch (InterruptedException e) { throw new AssertionError(e); }
@@ -319,7 +330,8 @@ public class Saver {
             case 21 -> refused(() -> Files.newOutputStream(A, StandardOpenOption.APPEND).close());
             case 22 -> refused(() -> Files.delete(A));
             case 23 -> folderLost();
-            case 25, 26, 27, 28, 29 -> plugin();
+            case 25, 26, 27, 28 -> plugin(true);
+            case 29 -> plugin(false);
             case 30 -> writers();
             case 31 -> refused(() -> new java.io.FileWriter(A.toFile(), true).close());
             default -> close();

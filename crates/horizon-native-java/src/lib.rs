@@ -40423,11 +40423,63 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     /// do to the file. Only the reader's own later reads differ (they read the new bytes from
     /// its old position), so they are what the model gives up ([`Self::io_retire_readers_on`]).
     pub(crate) fn io_only_readers_open_on(&self, path: &str, except: Option<&str>) -> bool {
-        !self.io_open_writer_on(path, except)
+        !self.io_open_writer_where(path, except, |marker| !self.io_idle_writer(marker))
             && self
                 .io_streams_open_on(path, except)
                 .iter()
-                .all(|marker| self.io_read_only_chain(marker))
+                .all(|marker| self.io_read_only_chain(marker) || self.io_idle_writer(marker))
+    }
+
+    /// Whether `marker` is an open `FileWriter` that holds back no text: nothing was written, or
+    /// `flush` was the last thing to change its file. JDK 25's encoder is empty then, so on Linux
+    /// this writer is one more descriptor on the file, as an open reader is. Another write-open
+    /// goes ahead, and a collection (which closes the descriptor and writes nothing) leaves the
+    /// file's contents known. Night Config leaves two behind for each config it creates and
+    /// saves: `ConfigFormat.initEmptyFile` and `AsyncFileConfig.saveNow` never close theirs.
+    ///
+    /// The sink has every character written since the open and the file only the flushed ones, so
+    /// the two are equal exactly when nothing is held back. A writer with a counted call is not
+    /// followed and never idle.
+    pub(crate) fn io_idle_writer(&self, marker: &str) -> bool {
+        if jar_object::packaged_key_class(marker) != Some("java/io/FileWriter")
+            || self.io_stream_closed(marker)
+        {
+            return false;
+        }
+        if self.io_retired_readers.contains(marker) {
+            return true;
+        }
+        let Some(path) = self.io_paths.get(marker) else {
+            return false;
+        };
+        let key = format!("file:{path}");
+        !self.io_chain_counted(marker)
+            && !self.counted_text_objects.contains(&key)
+            && !self.io_writer_bytes.contains_key(&key)
+            && self.io_writers.get(&key).is_some_and(|sink| {
+                self.io_files.get(path) == Some(sink)
+                    && self
+                        .io_file_bytes
+                        .get(path)
+                        .is_none_or(|bytes| bytes == sink.as_bytes())
+            })
+    }
+
+    /// A write-open or whole-file write over canonical `path` goes ahead with only readers and
+    /// idle writers open on it. Its own position is all an idle writer keeps, so every later call
+    /// on it but `close` is counted, like a retired reader's ([`Self::io_retire_readers_on`]).
+    /// This comes before the write: the file's one sink is the new writer's from then on.
+    pub(crate) fn io_retire_idle_writers(&mut self, path: &str, except: Option<&str>) {
+        for marker in self.io_streams_open_on(path, except) {
+            if self.io_idle_writer(&marker) {
+                self.io_release_file_sink(&marker);
+                self.io_paths.remove(&marker);
+                // The registry still names its file: a counted write through it reaches that.
+                self.io_register_stream(&marker, path);
+                self.io_counted_streams.insert(marker.clone());
+                self.io_retired_readers.insert(marker);
+            }
+        }
     }
 
     /// Fileio round 11: a write-open over canonical `path` went ahead with only readers open
@@ -41061,7 +41113,8 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     /// follows nothing of it any more and it changes nothing in its file, so it no longer
     /// holds the file for rule 4.
     pub(crate) fn io_reader_retired(&self, marker: &str) -> bool {
-        self.io_chain_counted(marker) && self.io_read_only_chain(marker)
+        self.io_retired_readers.contains(marker)
+            || (self.io_chain_counted(marker) && self.io_read_only_chain(marker))
     }
 
     /// Whether a `Files`/`File` call or a file-stream constructor creates, writes, replaces,
@@ -41379,6 +41432,11 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         {
             return counted(self);
         }
+        for path in &held {
+            if !beside_text_readers {
+                self.io_retire_idle_writers(path, except);
+            }
+        }
         // 4. A listing, a walk or a directory delete over unknown paths below.
         let reads_below = matches!(
             (owner, name),
@@ -41626,6 +41684,15 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     /// streams share one sink in this model, where Java gives each its own position and
     /// buffer, so a second open, and a whole-file write under an open one, are counted.
     pub(crate) fn io_open_writer_on(&self, path: &str, except: Option<&str>) -> bool {
+        self.io_open_writer_where(path, except, |_| true)
+    }
+
+    fn io_open_writer_where(
+        &self,
+        path: &str,
+        except: Option<&str>,
+        counts: impl Fn(&str) -> bool,
+    ) -> bool {
         // An open writer has the file's sink row in this runtime (`io_open_writer`; a HotSpot
         // session carries it across its runtimes). `io_paths` alone outlives the invocation
         // that opened the stream, whose closed state does not.
@@ -41640,6 +41707,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                     Some("java/io/FileOutputStream" | "java/io/FileWriter")
                 )
                 && !self.io_closed.contains(marker)
+                && counts(marker)
         })
     }
 
