@@ -1262,7 +1262,8 @@ impl<H: Host> GameHookHost<'_, H> {
     ) -> Option<Result<Value, NativeError>> {
         if facade_server::owns(text) {
             // A registry's `keySet()`: a set of its own (#156 P14d2).
-            if let Some(ids) = facade_server::key_set(&self.context.server, text, r) {
+            let unordered = |registry: &str| self.inner.unordered_ids(registry);
+            if let Some(ids) = facade_server::key_set(&self.context.server, unordered, text, r) {
                 return Some(ids.and_then(|ids| {
                     self.inner
                         .factory_collection("java/util/Collections", "unmodifiableSet", "set", ids)
@@ -2338,6 +2339,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
 
     fn level_resource_id(&self, marker: &str) -> Option<String> {
         self.inner.level_resource_id(marker)
+    }
+
+    fn unordered_ids(&self, registry: &str) -> Option<crate::registry_contents::UnorderedIds> {
+        self.inner.unordered_ids(registry)
     }
 
     fn mixin_side(&self) -> MixinSide {

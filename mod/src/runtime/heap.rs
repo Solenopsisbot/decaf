@@ -3962,6 +3962,8 @@ mod tests {
             "log4j_levels",
             // Registry ids the jar built (`registry_contents.rs`): names, no objects.
             "jar_registries",
+            // Row numbers and registry ids (`registry_contents.rs`): no objects.
+            "unordered_registrations",
             "registry_lifecycles",
             "random_seed_uniquifier",
             "random_time_origin",

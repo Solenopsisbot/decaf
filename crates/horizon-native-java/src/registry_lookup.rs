@@ -444,6 +444,61 @@ mod tests {
         )
     }
 
+    /// A walk of a registry the jar built is in registration order, so it is answered only while
+    /// that order is known.
+    #[test]
+    fn a_walk_of_a_built_registry_asks_whether_its_order_is_known() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let registry = build(&mut host).unwrap();
+        for (registry, id) in [
+            (CONDITIONS, "demo:c"),
+            ("demo:other", "demo:x"),
+            ("demo:other", "demo:y"),
+            (CONDITIONS, "demo:b"),
+            (CONDITIONS, "demo:a"),
+        ] {
+            host.registrations.push(crate::RegistryEntry {
+                registry: registry.into(),
+                id: id.into(),
+                value: crate::callback_marker::test_token(id),
+                declaration: None,
+            });
+        }
+        assert!(host.registry_order_known(CONDITIONS));
+        assert!(walk(&mut host, &registry).is_ok());
+
+        // Another registry's run says nothing about this one, and one row of this has one order.
+        host.registered_in_no_order(1..4);
+        assert!(!host.registry_order_known("demo:other"));
+        assert!(host.registry_order_known(CONDITIONS));
+        assert!(walk(&mut host, &registry).is_ok());
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        // A run that overlaps it takes in both.
+        host.registered_in_no_order(3..5);
+        assert_eq!(host.runs_in_no_order(), [1..5]);
+        assert!(!host.registry_order_known(CONDITIONS));
+        assert!(matches!(
+            walk(&mut host, &registry),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        assert_eq!(host.unknown_host_call_count(), 1);
+    }
+
+    /// Runs are kept in order and apart, whatever order they are found in.
+    #[test]
+    fn runs_with_no_order_join_where_they_overlap() {
+        let mut host = StdHost::new();
+        for rows in [2..4, 8..10, 4..6, 6..8, 12..14] {
+            host.registered_in_no_order(rows);
+        }
+        assert_eq!(host.runs_in_no_order(), [2..4, 4..6, 6..8, 8..10, 12..14]);
+        host.registered_in_no_order(5..9);
+        assert_eq!(host.runs_in_no_order(), [2..4, 4..10, 12..14]);
+        host.registered_in_no_order(0..20);
+        assert_eq!(host.runs_in_no_order(), [0..20]);
+    }
+
     /// Waystones 26.3.0.4 `RepurposedStructuresIntegration.<init>`: look the registry up in the
     /// root and register `waystones:config` into it.
     #[test]
