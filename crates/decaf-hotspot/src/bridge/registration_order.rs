@@ -10,6 +10,10 @@
 //! steps of each such loop by registry and id. A registry with rows in two steps of one loop is
 //! unordered for the host too (`StdHost::registry_order_known`), so an answer that depends on the
 //! order is counted.
+//!
+//! No mark is not a proof. A list or a linked map that such a loop filled has the order of that
+//! loop, and a later loop over it is not recognized (`HashOrder` lists the forms). The report then
+//! shows the order that happened as if it were the only one.
 use super::*;
 use serde_json::{Value as Json, json};
 use std::cell::Cell;
