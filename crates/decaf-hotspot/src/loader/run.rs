@@ -864,6 +864,7 @@ pub(crate) fn run<'vm>(
                 Some(_) => "refused",
                 None => horizon_native_java::verdict::verdict(ran, failures.len(), counted),
             };
+            let (registrations, unordered) = bridge::registration_order::report(s);
             json!({
                 "status": "ok",
                 "runtime": "hotspot",
@@ -884,7 +885,9 @@ pub(crate) fn run<'vm>(
                 "bridge_poisoned": s.poisoned(),
                 "outside_context_refusals": outside,
                 "reentrant_bridge_refusals": reentrant,
-                "registrations": horizon_native_java::verdict::registration_facts(s.backend.host()),
+                "registrations": registrations,
+                // Rows with no one order in Java, listed by id (`bridge/registration_order.rs`).
+                "registration_order_unknown": unordered,
                 "listeners": s.backend.host().listener_registrations().count(),
                 "game_listeners": match &listeners {
                     Ok(listeners) => json!({
