@@ -2393,7 +2393,11 @@ fn stack_instance_call_empty(
         }
         // `getMaxStackSize()` is 1, so `isStackable()` is false.
         ("isStackable", "()Z") => Value::Int(0),
-        _ => return Some(host.unknown_host_call(r)),
+        // `isEmpty() || getItem().isEnabled(flags)`.
+        ("isItemEnabled", "(Lnet/minecraft/world/flag/FeatureFlagSet;)Z") => Value::Int(1),
+        // The count and the item, `getItem().toString()` being its id.
+        ("toString", "()Ljava/lang/String;") => Value::Ref(Some("0 minecraft:air".into())),
+        _ => return None,
     };
     Some(if empty_stack_member_exact(host, r) {
         Ok(answer)
@@ -4646,6 +4650,14 @@ mod tests {
             ("limitSize(I)V", void.clone()),
             ("getMaxStackSize()I", int(1)),
             ("isStackable()Z", int(0)),
+            (
+                "toString()Ljava/lang/String;",
+                format!("{:?}", Value::Ref(Some("0 minecraft:air".into()))),
+            ),
+            (
+                "isItemEnabled(Lnet/minecraft/world/flag/FeatureFlagSet;)Z",
+                int(1),
+            ),
             ("getDamageValue()I", int(0)),
             ("getMaxDamage()I", int(0)),
             ("isDamageableItem()Z", int(0)),
@@ -4685,7 +4697,7 @@ mod tests {
             ("copyAndClear()Lnet/minecraft/world/item/ItemStack;", empty),
         ]);
         let members = stack_members("I");
-        let mut seen = 0;
+        let (mut seen, mut wrong) = (0, Vec::new());
         for r in &members {
             let member = format!("{}{}", r.name, r.descriptor);
             let args: Vec<Value> = crate::jdk_string_builder::parameters(&r.descriptor)
@@ -4709,9 +4721,11 @@ mod tests {
                     pending.install_game_mixins(crate::GameMixins::Pending);
                     assert!(empty_asks(&mut pending, r, &args).1, "{member}");
                 }
-                None => assert!(counted, "{member} answered {answer}"),
+                None if counted => {}
+                None => wrong.push(format!("{member}: {answer}")),
             }
         }
+        assert_eq!(wrong, Vec::<String>::new(), "answered elsewhere");
         assert_eq!(seen, exact.len());
 
         // What it is.
