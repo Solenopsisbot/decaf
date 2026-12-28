@@ -80,6 +80,32 @@ public final class WorkerAnswersProbe {
         refused(onWorker(() -> Bridge.callNamed(owner, "isModLoaded", "()Z", loader, new Object[0]), "main"));
     }
 
+    /**
+     * The mod loader sends an interface call through `SymbolicCall`. A worker may be the first to
+     * reach the site: naming the declaring class itself asks the bridge nothing.
+     */
+    public static void links() throws Exception {
+        FabricLoader loader = FabricLoader.getInstance();
+        same(true, onWorker(() -> linked(loader, "net/fabricmc/loader/api/FabricLoader", "linked"), "main"));
+    }
+
+    /** Another owner needs an alias of the route table: the refused lookup stays an event. */
+    public static void linksInherited() throws Exception {
+        FabricLoader loader = FabricLoader.getInstance();
+        same(true, onWorker(() -> linked(loader, "fixture/Inherited", "legacy: "), "main"));
+    }
+
+    private static Object linked(FabricLoader loader, String owner, String adapter) {
+        try {
+            var lookup = java.lang.invoke.MethodHandles.lookup();
+            var method = java.lang.invoke.MethodType.methodType(boolean.class, String.class);
+            var site = SymbolicCall.bootstrap(lookup, "isModLoaded", method.insertParameterTypes(0, FabricLoader.class),
+                    lookup.findVirtual(FabricLoader.class, "isModLoaded", method), owner);
+            if (!SymbolicCall.lastLink.startsWith(adapter)) throw new AssertionError(SymbolicCall.lastLink);
+            return (boolean) site.dynamicInvoker().invokeExact(loader, "fixture");
+        } catch (Throwable e) { throw new AssertionError(e); }
+    }
+
     /** The surface here is not the pinned release's, so its version name is not known. */
     public static void version() throws Exception {
         for (String stage : new String[]{"main", "mixin-plugin:onLoad"}) {
@@ -161,7 +187,17 @@ fn a_mod_thread_is_answered_only_from_what_the_launch_fixed() {
         crate::sandbox::register(env)?;
         crate::mixin::register(env)?;
         for (exact, steps) in [
-            (true, &["notReady", "ready", "others", "version"][..]),
+            (
+                true,
+                &[
+                    "notReady",
+                    "ready",
+                    "others",
+                    "links",
+                    "linksInherited",
+                    "version",
+                ][..],
+            ),
             // Without the loader's real selection `readyLoader` makes nothing.
             (false, &["inexact"]),
         ] {
@@ -174,6 +210,8 @@ fn a_mod_thread_is_answered_only_from_what_the_launch_fixed() {
                     "notReady" => ("notReady", 2),
                     "ready" => ("ready", 0),
                     "others" => ("others", 3),
+                    "links" => ("links", 0),
+                    "linksInherited" => ("linksInherited", 1),
                     "version" => ("version", 0),
                     _ => {
                         env.call_static_method("decaf/rt/WorkerAnswers", "readyLoader", "()V", &[])

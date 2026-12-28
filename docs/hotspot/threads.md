@@ -1583,6 +1583,12 @@ its refusal and its event.
 `getEntrypoints` on the loader needs no bridge call, so it works from there too, and it makes the
 instances on the asking thread, as Fabric does.
 
+The mod loader sends every interface call on a shim through `SymbolicCall`. A site whose bytecode
+names the declaring class links to the plain call, without asking the bridge for a route: the alias
+would be the stub's own route. So the first call from a mod thread records no refusal for the
+linking, and the site it leaves for dispatch is the same. A site that names a subclass needs an
+alias, and linking it from a mod thread is still refused.
+
 These natives follow §7.3: under `STATE` they read the model and make JNI references. They run no
 Java. The version name alone crosses, never the `WorldVersion` object: a mod that stores the
 object is refused as before.
