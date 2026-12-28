@@ -21684,6 +21684,31 @@ fn ten_steps(first: u64) -> (u64, u64, Vec<u64>, &'static str) {
     (first, 10, vec![1; 10], "identity hash of probe.Mod$1Kind")
 }
 
+/// A body with `Kind` keys, over their names instead: the order is then the same in every launch.
+fn over_strings(body: &str) -> String {
+    [
+        ("new Kind(id)", "id"),
+        ("new Kind(\"more\" + i)", "\"more\" + i"),
+        ("Kind", "String"),
+        ("kind.id", "kind"),
+        ("next().id", "next()"),
+    ]
+    .iter()
+    .fold(body.into(), |body, (from, to)| body.replace(from, to))
+}
+
+/// `body` over strings registers `rows` rows in one order, and no row says otherwise.
+fn keeps_its_order_over_strings(name: &str, body: &str, rows: usize) {
+    let body = over_strings(body);
+    let reports = [0, 3].map(|draws| loop_registrations(name, draws, &body));
+    for report in &reports {
+        assert_eq!(report["registration_order_unknown"], serde_json::json!([]));
+        assert_eq!(report["registration_order_happened"], serde_json::json!([]));
+        assert_eq!(registered(report).len(), rows);
+        assert_eq!(registered(report), registered(&reports[0]));
+    }
+}
+
 /// What the called code does with an iterator that a frame below holds says nothing about the loop.
 /// The lambda of each step moves `names`, and ten steps were ten loops of one step, unmarked.
 #[test]
@@ -21818,6 +21843,7 @@ fn registrations_of_a_loop_that_goes_on_later_cover_what_is_between() {
         let why = "identity hash of probe.Mod$1Kind";
         assert_eq!(unordered(&report), [(1, 11, vec![1; 11], why)]);
     }
+    keeps_its_order_over_strings("later_loop_strings", body, 13);
 }
 
 /// The JDK's other ways through a table: one element a call, a table that moves its buckets while a
@@ -21834,7 +21860,7 @@ fn registrations_from_other_walks_of_a_table_have_no_one_place() {
         for (Kind kind : kinds) moving.put(kind, kind.id);
         boolean[] grown = new boolean[1];
         moving.forEach((kind, id) -> {
-            if (!grown[0]) for (int i = 0; i < 200; i++) moving.put(new Kind("more"), "more");
+            if (!grown[0]) for (int i = 0; i < 200; i++) moving.put(new Kind("more" + i), "more");
             grown[0] = true;
             if (!id.equals("more")) register.accept("c_" + id);
         });
@@ -21859,6 +21885,7 @@ fn registrations_from_other_walks_of_a_table_have_no_one_place() {
         assert_eq!(registered(&report), expected);
         assert_eq!(unordered(&report), [0, 11, 22, 33].map(ten_steps));
     }
+    keeps_its_order_over_strings("other_walks_strings", body, 43);
 }
 
 /// C2 takes the iterator of a hot loop apart, and its frame then shows no iterator. The loop is
@@ -21896,6 +21923,19 @@ fn registrations_of_a_hot_loop_are_marked_or_refused() {
             );
             assert_eq!(report["verdict"], "refused");
         }
+    }
+
+    // The same loop over strings has an order. It is never marked, and refused at most.
+    let jar = loop_jar(s, "hot_loop_strings", 0, &over_strings(body));
+    let report = hotspot_with(s, &jar, opts);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(registered(&report).len(), 10);
+    assert_eq!(report["registration_order_unknown"], serde_json::json!([]));
+    if let Some(why) = report["report_refused"].as_str() {
+        assert!(
+            why.contains("compiled code hides the iterator of "),
+            "{why}"
+        );
     }
 }
 
