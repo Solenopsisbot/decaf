@@ -243,6 +243,26 @@ public final class Stage0Probe {
         err.write("err".getBytes("UTF-8"));
     }
 
+    /** 6d. Once standard output is closed nothing reaches it, until the next launch. */
+    public static void consoleClosed() throws Exception {
+        var out = new decaf.rt.sandbox.FileStreams.Output(java.io.FileDescriptor.out);
+        PrintStream system = Boundary.console(false);
+        out.close();
+        try {
+            out.write('x');
+            throw new AssertionError("wrote to a closed descriptor");
+        } catch (java.io.IOException expected) {
+            if (!"Stream Closed".equals(expected.getMessage())) throw expected;
+        }
+        system.println("lost");
+        if (!system.checkError()) throw new AssertionError("no trouble");
+        Boundary.console(true).print("err,");
+        Boundary.reopenConsole();
+        if (system.checkError()) throw new AssertionError("trouble in the next launch");
+        out.write('o');
+        system.print("ut");
+    }
+
     /**
      * 6b. High-contention 8-thread atomic counter hammer on ModClassLoader's updaters (1.6M bumps
      * each). Reverting the Atomic*FieldUpdaters to plain ++ reliably loses thousands of updates.
@@ -878,6 +898,9 @@ fn threads_stage0_concurrency_hardening() {
             with(|s| s.host().take_stdout()),
             "printed \u{e9}\nbytes!err"
         );
+        env.call_static_method("decaf/rt/Stage0Probe", "consoleClosed", "()V", &[])
+            .map_err(|_| crate::java_error(env))?;
+        assert_eq!(with(|s| s.host().take_stdout()), "err,out");
 
         // 6a. High-contention 8-thread ModClassLoader atomic counter hammer (1.6M bumps each).
         let facts_j_atomics = env.new_string(empty_facts.to_string_lossy()).unwrap();

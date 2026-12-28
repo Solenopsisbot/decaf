@@ -27,6 +27,12 @@ public final class Entrypoints {
     private record Declaration(String kind, String className, String method, String adapter, String provider,
             String definition) {}
     private static Declaration[] declarations;
+    /**
+     * The key of an entry a mod built and has not put in the storage. Compared by identity: a mod
+     * may use any key, an empty one and null included.
+     */
+    @SuppressWarnings("StringOperationCanBeSimplified")
+    private static final String NO_KEY = new String("no key");
     /** How many of {@link #declarations} the mods' metadata declares. {@link LoaderStorage} adds the rest. */
     private static int declared;
     private static boolean auditNeedsWeaver;
@@ -58,6 +64,7 @@ public final class Entrypoints {
         auditNeedsWeaver = false;
         decaf.rt.sandbox.JarRoots.reset();
         decaf.rt.sandbox.SystemProperties.reset();
+        decaf.rt.sandbox.Boundary.reopenConsole();
     }
 
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
@@ -241,8 +248,8 @@ public final class Entrypoints {
     /**
      * {@code FabricLoader.getEntrypoints(kind, type)} as a mod calls it ({@code FabricClassLoader}
      * rewrites the call here). Fabric Loader 0.20.1's {@code EntrypointStorage.getEntrypoints}:
-     * {@code Collections.emptyList()} for a key no mod declares (a null key included: its
-     * {@code entryMap} is a {@code HashMap}), otherwise a new list of each entry's
+     * {@code Collections.emptyList()} for a key without entries (its {@code entryMap} is a
+     * {@code HashMap}, so a null key has some only if a mod put them there), otherwise a new list of each entry's
      * {@code getOrCreate(type)}, which is {@link #entrypoint}'s answer. Every failure refuses
      * (Fabric collects them into an {@code EntrypointException}, which Decaf does not build).
      */
@@ -262,7 +269,7 @@ public final class Entrypoints {
      * {@code FabricLoader.invokeEntrypoints(name, type, invoker)} as a mod calls it
      * ({@code FabricClassLoader} rewrites both API and legacy spellings here). Matches Fabric
      * Loader 0.20.1 {@code FabricLoaderImpl.invokeEntrypoints} bytecode: returns immediately when
-     * no mod declares {@code name} (including {@code null}), otherwise iterates
+     * {@code name} has no entries ({@code null} included), otherwise iterates
      * {@link #getEntrypointContainers}, passes each {@code getEntrypoint()} to {@code invoker},
      * and collects non-refusal {@code Throwable}s into a single {@code RuntimeException}
      * ({@code ExceptionUtil.gatherExceptions}). Sandbox {@link decaf.rt.Refused} exceptions are
@@ -278,7 +285,7 @@ public final class Entrypoints {
                     loader, name, type, invoker);
             return;
         }
-        if (name == null || slotsOf(name).isEmpty()) return;
+        if (slotsOf(name).isEmpty()) return;
         List<?> cs = getEntrypointContainers(loader, name, type);
         RuntimeException gathered = null;
         for (Object c : cs) {
@@ -333,7 +340,10 @@ public final class Entrypoints {
         return t;
     }
 
-    /** The entries of {@code kind}, in storage order (none for a null kind). */
+    /**
+     * The entries of {@code kind}, in storage order. A null kind has none until a mod holds the
+     * loader's map and puts some under its null key.
+     */
     private static List<Integer> slotsOf(String kind) {
         var live = LoaderStorage.slots(kind);
         return live != null ? live : declaredSlots(kind);
@@ -372,7 +382,7 @@ public final class Entrypoints {
     static int declare(String className, String method, String provider, String definition) {
         int slot = declarations.length;
         var rows = java.util.Arrays.copyOf(declarations, slot + 1);
-        rows[slot] = new Declaration("", className, method, "default", provider, definition);
+        rows[slot] = new Declaration(NO_KEY, className, method, "default", provider, definition);
         instances = java.util.Arrays.copyOf(instances, slot + 1);
         typed = java.util.Arrays.copyOf(typed, slot + 1);
         declarations = rows;
@@ -382,11 +392,11 @@ public final class Entrypoints {
     /** The entry of {@code slot} is under {@code kind}. False if it is under another key too. */
     static boolean adopt(int slot, String kind) {
         var row = declarations[slot];
-        if (row.kind.isEmpty() && slot >= declared && kind != null && !kind.isEmpty()) {
+        if (row.kind == NO_KEY) {
             declarations[slot] = new Declaration(kind, row.className, row.method, row.adapter, row.provider, row.definition);
             return true;
         }
-        return row.kind.equals(kind);
+        return Objects.equals(row.kind, kind);
     }
 
     /**
@@ -530,8 +540,8 @@ public final class Entrypoints {
     /**
      * realpack-r5: {@code FabricLoader.getEntrypointContainers(kind, type)} as a mod calls it
      * ({@code FabricClassLoader} rewrites the call here). Fabric Loader 0.20.1's
-     * {@code EntrypointStorage}: {@code Collections.emptyList()} for a key no mod declares (a
-     * null key included), otherwise a new {@code ArrayList} of new containers, the key's entries
+     * {@code EntrypointStorage}: {@code Collections.emptyList()} for a key without entries (a
+     * null key has none before a mod adds one), otherwise a new {@code ArrayList} of new containers, the key's entries
      * in mod-id order, then declaration order. The host answers the entries; each is paired with
      * its declaration, and crosses as a new bare {@code EntrypointContainerImpl} (see
      * {@link #containerFactory}). Its {@code getEntrypoint()} builds the instance in this JVM as
@@ -549,9 +559,9 @@ public final class Entrypoints {
         MethodHandle factory = containerFactory();
         // Without an exact container class the query is the host's (`getEntrypoint()` counted).
         if (factory == null) return (List<?>) call(query, loader, kind, type);
-        // `entryMap.get(null)` is null: no JSON key is.
-        if (kind == null) return Collections.emptyList();
         if (LoaderStorage.slots(kind) != null) return storedContainers(loader, kind, type, factory);
+        // `entryMap.get(null)` is null: no JSON key is, and no mod holds the map.
+        if (kind == null) return Collections.emptyList();
         // The host's containers cross once per key and type: they are never canonical, so a
         // second crossing of an equal handle would alias one host object onto two (the bridge
         // refuses that). Their facts are fixed; this call's list and containers stay new.
@@ -1104,6 +1114,7 @@ public final class Entrypoints {
     /** The interface Fabric gives {@code DefaultLanguageAdapter.create} for a stage, or null. */
     private static String stageInterface(String kind) {
         return switch (kind) {
+            case null -> null;
             case "preLaunch" -> "net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint";
             case "main" -> "net.fabricmc.api.ModInitializer";
             case "server" -> "net.fabricmc.api.DedicatedServerModInitializer";

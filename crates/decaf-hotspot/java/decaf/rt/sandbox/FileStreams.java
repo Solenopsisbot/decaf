@@ -445,7 +445,7 @@ public final class FileStreams {
         private static final String OWNER = "java/io/FileOutputStream";
         private final String marker;
         /** The host console a stream over a standard descriptor writes to, or null for a file. */
-        private final OutputStream console;
+        private final Boundary.ConsoleStream console;
 
         /**
          * {@code new FileOutputStream(FileDescriptor.out)} (or {@code .err}): the process's own
@@ -459,7 +459,7 @@ public final class FileStreams {
             if (fd == null || fd != FileDescriptor.out && fd != FileDescriptor.err) {
                 throw decaf.rt.Bridge.refuse(OWNER + "#<init>(Ljava/io/FileDescriptor;)V");
             }
-            console = Boundary.console(fd == FileDescriptor.err);
+            console = Boundary.consoleStream(fd == FileDescriptor.err);
             // A member the console does not answer is counted under a marker of no session.
             marker = track(this, COUNTED_STREAM);
         }
@@ -480,8 +480,8 @@ public final class FileStreams {
         }
 
         @Override public void write(int b) throws IOException {
-            if (console != null) console.write(b);
-            else call(marker, OWNER, "write", "(I)V", b);
+            if (console == null) call(marker, OWNER, "write", "(I)V", b);
+            else print(new byte[] {(byte) b}, 0, 1);
         }
         @Override public void write(byte[] b) throws IOException {
             // A null array: counted, as the JDK's message names its own local.
@@ -496,17 +496,29 @@ public final class FileStreams {
             // The JDK's native write (io_util.c, writeBytes): both exceptions carry no message.
             if (b == null) throw new NullPointerException();
             if (off < 0 || len < 0 || b.length - off < len) throw new IndexOutOfBoundsException();
-            if (len != 0) console.write(b, off, len);
+            if (len != 0) print(b, off, len);
+        }
+        /** Bytes for the descriptor, which this stream has no buffer before. */
+        private void print(byte[] b, int off, int len) throws IOException {
+            synchronized (console) {
+                // The native write's check, after the array's own (io_util.c).
+                if (console.descriptorClosed()) throw new IOException("Stream Closed");
+                Boundary.writeConsole(b, off, len);
+            }
         }
         /** {@code FileOutputStream} buffers nothing and inherits {@code OutputStream.flush}, a no-op. */
         @Override public void flush() {
             if (console == null) call(marker, OWNER, "flush", "()V");
         }
         /**
-         * Closing the stream over a standard descriptor closes the process's descriptor: nothing
-         * printed later appears. The host console stays open, so that is counted.
+         * Closing the stream over a standard descriptor closes the process's descriptor for every
+         * stream over it ({@code Boundary.ConsoleStream}). The first close is counted, and later
+         * ones do nothing.
          */
-        @Override public void close() { call(marker, OWNER, "close", "()V"); }
+        @Override public void close() {
+            if (console == null) call(marker, OWNER, "close", "()V");
+            else console.closeDescriptor(OWNER);
+        }
         @Override public FileChannel getChannel() {
             return (FileChannel) call(marker, OWNER, "getChannel", "()Ljava/nio/channels/FileChannel;");
         }

@@ -53,6 +53,7 @@ public final class Driver {
         resetDispatchThread();
         decaf.rt.sandbox.JarRoots.reset();
         decaf.rt.sandbox.SystemProperties.reset();
+        decaf.rt.sandbox.Boundary.reopenConsole();
         DfuCodecs.resetSession();
         loader = new ModClassLoader(jars, facts, Driver.class.getClassLoader());
         // As Knot and FML do: ServiceLoader.load(Class) and friends read the context loader.

@@ -2020,7 +2020,8 @@ fn identity_member_class_opens_with_its_constructor() {
 
 /// Better Nether's rows open `DripParticle.DripHangParticle`, a private member class a particle of
 /// its own extends. The class row alone lets the JVM define the subclass, as on Fabric. Making one
-/// needs the constructor's row and counts through its route.
+/// needs the constructor's row and counts through its route. On Fabric the constructor's row opens
+/// the class as well; Decaf wants both rows and refuses a mod that has only that one.
 #[test]
 fn member_class_opens_for_a_mods_subclass() {
     const HANGING: &str = "net/minecraft/fixture/Drips$Hanging";
@@ -2092,8 +2093,8 @@ fn member_class_opens_for_a_mods_subclass() {
     );
 
     let both = [class(HANGING), constructor(HANGING)];
-    // Without a class row the JVM refuses the subclass, and without the constructor's its `super`
-    // call, as on Fabric.
+    // Without any row the JVM refuses the subclass, and without the constructor's its `super` call,
+    // as on Fabric.
     for (name, body, rows, reason) in [
         (
             "base_bare",
@@ -2118,6 +2119,7 @@ fn member_class_opens_for_a_mods_subclass() {
 
     let closed = format!("{HANGING}, which only a class tweaker makes accessible");
     for (report, reason) in [
+        // Needlessly: `AccessWidenerImpl` makes the class of an accessible constructor accessible.
         (
             launch("base_ctor", &own("Hanging", link), &both[1..], cp),
             closed.clone(),

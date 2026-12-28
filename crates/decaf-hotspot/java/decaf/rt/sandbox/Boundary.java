@@ -299,6 +299,10 @@ public final class Boundary {
 
     private static native void writeConsole(String text);
 
+    static void writeConsole(byte[] bytes, int off, int len) {
+        writeConsole(new String(bytes, off, len, StandardCharsets.UTF_8));
+    }
+
     private static byte[] vfsClass() throws java.io.IOException {
         try (var stream = Boundary.class.getResourceAsStream("VfsCalls.class")) {
             return Objects.requireNonNull(stream).readAllBytes();
@@ -313,8 +317,15 @@ public final class Boundary {
      * refused thread's bytes into the next writer's output. Every public write/print/format/append
      * path here calls {@link #writeConsole} directly under {@code synchronized (this)} with zero
      * intermediate character buffer.
+     *
+     * <p>Each stream also stands for its standard descriptor. Closing that descriptor, through this
+     * stream or through a {@code FileOutputStream} over it ({@link FileStreams.Output}), marks the
+     * JDK's one {@code FileDescriptor} object as closed: a later write through a file stream throws
+     * and one through a print stream is lost and sets its trouble flag (JDK 25, docs/hotspot/sandbox.md,
+     * "File streams"). The close itself is counted, since the game's own log goes to the same
+     * descriptor and the host keeps that.
      */
-    private static final class ConsoleStream extends PrintStream {
+    static final class ConsoleStream extends PrintStream {
         private static final OutputStream SINK = new OutputStream() {
             @Override public void write(int b) {
                 writeConsole(new String(new byte[] {(byte) b}, StandardCharsets.UTF_8));
@@ -325,23 +336,81 @@ public final class Boundary {
             }
         };
 
+        /** The descriptor is closed. Guarded by this, as the other three are. */
+        private boolean descriptorClosed;
+        /** This print stream is closed, which closes the descriptor too. */
+        private boolean closed;
+        /** The JDK's stream holds a byte of {@code write(int)} it has not handed to the descriptor. */
+        private boolean pending;
+        private boolean trouble;
+
         ConsoleStream() {
             super(SINK, false, StandardCharsets.UTF_8);
         }
 
-        private synchronized void emit(String text) {
-            writeConsole(text);
+        /** A new launch is a new process. */
+        synchronized void reopen() {
+            descriptorClosed = closed = pending = trouble = false;
         }
 
-        @Override public void flush() {}
-        @Override public void close() {}
+        synchronized boolean descriptorClosed() {
+            return descriptorClosed;
+        }
+
+        /** Close the descriptor, counted as {@code owner}'s {@code close()}. Closing it again does nothing. */
+        synchronized void closeDescriptor(String owner) {
+            if (descriptorClosed) return;
+            count(owner, "close", "()V", OTHER);
+            descriptorClosed = true;
+        }
+
+        /** Whether a write of {@code empty} or some bytes reaches the descriptor. */
+        private boolean open(boolean empty) {
+            if (!descriptorClosed) {
+                if (!empty) pending = false;
+                return true;
+            }
+            if (closed || !empty) trouble = true;
+            return false;
+        }
+
+        private synchronized void emit(String text) {
+            if (open(text.isEmpty())) writeConsole(text);
+        }
+
+        @Override public synchronized void flush() {
+            if (closed || descriptorClosed && pending) trouble = true;
+            if (!descriptorClosed) pending = false;
+        }
+        @Override public synchronized void close() {
+            if (closed) return;
+            flush();
+            closeDescriptor("java/io/PrintStream");
+            closed = true;
+        }
+        @Override public synchronized boolean checkError() {
+            if (!closed) flush();
+            return trouble;
+        }
 
         @Override public synchronized void write(int b) {
+            if (closed) {
+                trouble = true;
+                return;
+            }
+            // Only a line feed is handed on at once. The host shows any byte now.
+            pending = b != '\n' || descriptorClosed;
+            if (descriptorClosed) {
+                if (b == '\n') trouble = true;
+                return;
+            }
             writeConsole(new String(new byte[] {(byte) b}, StandardCharsets.UTF_8));
         }
         @Override public synchronized void write(byte[] buf, int off, int len) {
             Objects.checkFromIndexSize(off, len, buf.length);
-            writeConsole(new String(buf, off, len, StandardCharsets.UTF_8));
+            // The JDK's stream is flushed after every array, an empty one included.
+            if (len == 0) flush();
+            if (open(len == 0)) writeConsole(new String(buf, off, len, StandardCharsets.UTF_8));
         }
         @Override public void writeBytes(byte[] buf) {
             write(buf, 0, buf.length);
@@ -399,11 +468,21 @@ public final class Boundary {
     }
 
     /** Stage 0: shared thread-safe unbuffered PrintStream pair. */
-    private static final PrintStream CONSOLE_OUT = new ConsoleStream();
-    private static final PrintStream CONSOLE_ERR = new ConsoleStream();
+    private static final ConsoleStream CONSOLE_OUT = new ConsoleStream();
+    private static final ConsoleStream CONSOLE_ERR = new ConsoleStream();
 
     public static PrintStream console(boolean error) {
+        return consoleStream(error);
+    }
+
+    static ConsoleStream consoleStream(boolean error) {
         return error ? CONSOLE_ERR : CONSOLE_OUT;
+    }
+
+    /** A new launch starts, in a process whose standard descriptors are open. */
+    public static void reopenConsole() {
+        CONSOLE_OUT.reopen();
+        CONSOLE_ERR.reopen();
     }
     public static native int refusalCount();
     /** Realpack-r16: counted calls in this execution context; -1 when there is no session. */
@@ -3624,6 +3703,20 @@ public final class Boundary {
         if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
         return shape;
     }
+
+    /**
+     * {@link #countInert} for a call whose answer the caller makes itself: a value the mod can use,
+     * that is not the reference launch's. From here every number the mod computes may rest on it, as
+     * after a counted number. Answers {@link #sessionSkips} from right before this count.
+     */
+    static long countValue(String owner, String name, String desc) {
+        PluginCalls.counted(owner + "#" + name + desc);
+        long before = countValueNative(owner, name, desc);
+        if (before == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
+        return before;
+    }
+
+    private static native long countValueNative(String owner, String name, String desc);
 
     /** {@link #counted(String, String, String, Class)} through {@link #countInert}. */
     static Object countedInert(String owner, String name, String desc, Class<?> result) {

@@ -3981,6 +3981,7 @@ mod tests {
             // Review17 rule (a) (`primitive_origin.rs`): a flag, a method reference with an
             // argument mask, and (frame id, pc) pairs.
             "counted_numeric_answered",
+            "counted_value_answered",
             "clean_primitive_args",
             // The next tool helper's material fields (`tool_inputs.rs`), cleared when it returns.
             "tool_inputs",
