@@ -5091,6 +5091,8 @@ impl State {
     /// So does `ExtraCodecs.compactListCodec` for the live `StructureProcessorType.SINGLE_CODEC`
     /// placeholder. A codec that is no placeholder takes the exact DFU factory instead.
     /// So does `ExtraCodecs.nonEmptyHolderSet` for the live `PlacedFeature.LIST_CODEC` placeholder.
+    /// So does `ConditionalEffect.codec` for the live `EnchantmentValueEffect.CODEC` placeholder,
+    /// and `SingleItemRecipe.simpleMapCodec` for any factory of a mod.
     /// Any other operand takes the ordinary counted call.
     fn counted_weighted<'l>(
         &mut self,
@@ -5172,6 +5174,36 @@ impl State {
                 {
                     return Ok(None);
                 }
+                arg
+            }
+            (RouteKind::Static, "codec", Some(arg)) if r.owner == CONDITIONAL_EFFECT => {
+                // The game asks the effect codec for a field inside this call.
+                // Vanilla's own codec runs no mod code.
+                if !recv.is_null()
+                    || !self.backend.host().conditional_effect_codec_exact()
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/Placeholders",
+                            "effectElement",
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&arg)],
+                        )?
+                        .z()?
+                {
+                    return Ok(None);
+                }
+                arg
+            }
+            (RouteKind::Static, "simpleMapCodec", Some(arg)) => {
+                // The game only captures the factory (a null one throws there)
+                // and names no codec. No mod code runs before data is read.
+                if !recv.is_null()
+                    || arg.is_null()
+                    || !self.backend.host().simple_recipe_codec_exact()
+                {
+                    return Ok(None);
+                }
+                self.refuse_if_placeholder_jobject(env, &arg)?;
                 arg
             }
             (RouteKind::Static, "nonEmptyHolderSet", Some(arg)) => {
@@ -7125,6 +7157,8 @@ impl State {
         // 106..114 and Rarity 82..90 fromValues' StringRepresentableCodec, the
         // class it extends. BlockSetType and WoodType 10..31 store
         // Codec.stringResolver, a Codec$2 from STRING.flatXmap.
+        // EnchantmentValueEffect 0..21 stores byNameCodec().dispatch, a
+        // MapCodecCodec.
         // A selected Mixin that could change the stored codec leaves the
         // read an ordinary counted placeholder.
         let biome = field.owner == "net/minecraft/world/level/biome/Biome"
@@ -7192,6 +7226,7 @@ impl State {
                             | "net/minecraft/world/item/component/Consumable"
                             | "net/minecraft/world/item/ItemUseAnimation"
                             | "net/minecraft/world/item/Rarity"
+                            | "net/minecraft/world/item/enchantment/effects/EnchantmentValueEffect"
                             | "net/minecraft/world/item/equipment/ArmorType"
                             | "net/minecraft/world/level/block/state/properties/BlockSetType"
                             | "net/minecraft/world/level/block/state/properties/WoodType",
@@ -7351,6 +7386,8 @@ impl State {
                 | CLIMATE_LIST_CALL
                 | INCLUSIVE_RANGE_CALL
                 | COMPACT_LIST_CALL
+                | CONDITIONAL_EFFECT_CALL
+                | SIMPLE_RECIPE_CALL
                 | NONEMPTY_HOLDER_SET_CALL
         ) && let Some(id) = self.handles.id(&value)
         {
@@ -9680,8 +9717,12 @@ impl Backend {
                 return Err(Fail::NullRegistryTest);
             }
         }
-        // `new OptionInstance` in an entrypoint stores its two and observes neither.
-        if result.is_ok() && !self.host().captures_option_arguments(r, receiver, args) {
+        // `new OptionInstance` in an entrypoint stores its two and observes neither, and so does
+        // `new RecipeSerializer`.
+        if result.is_ok()
+            && !self.host().captures_option_arguments(r, receiver, args)
+            && !self.host().stores_recipe_codecs(r, receiver)
+        {
             door.refuse_placeholder_arguments(args)?;
         }
         result
@@ -11037,6 +11078,10 @@ const CONTEXT_FLOAT_PROVIDERS: &str =
     "net/minecraft/world/level/storage/loot/providers/number/floats/ContextFloatProviders";
 const INCLUSIVE_RANGE: &str = "net/minecraft/util/InclusiveRange";
 const INCLUSIVE_RANGE_CALL: &str = "net/minecraft/util/InclusiveRange#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const CONDITIONAL_EFFECT: &str = "net/minecraft/world/item/enchantment/ConditionalEffect";
+const CONDITIONAL_EFFECT_CALL: &str = "net/minecraft/world/item/enchantment/ConditionalEffect#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const SINGLE_ITEM_RECIPE: &str = "net/minecraft/world/item/crafting/SingleItemRecipe";
+const SIMPLE_RECIPE_CALL: &str = "net/minecraft/world/item/crafting/SingleItemRecipe#simpleMapCodec(Lnet/minecraft/world/item/crafting/SingleItemRecipe$Factory;)Lcom/mojang/serialization/MapCodec;";
 const COMPACT_LIST_CALL: &str = "net/minecraft/util/ExtraCodecs#compactListCodec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const NONEMPTY_HOLDER_SET_CALL: &str = "net/minecraft/util/ExtraCodecs#nonEmptyHolderSet(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_DESC: &str =
@@ -11064,22 +11109,27 @@ fn weighted_method(route: &Route) -> bool {
             CLIMATE_LIST,
             "codec",
             "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
-        ) | (INCLUSIVE_RANGE, "codec", WEIGHTED_ELEMENTS_DESC)
-            | (
-                "net/minecraft/util/ExtraCodecs",
-                "compactListCodec" | "nonEmptyHolderSet",
-                WEIGHTED_ELEMENTS_DESC
-            )
-            | (
-                WEIGHTED_LIST,
-                "builder",
-                "()Lnet/minecraft/util/random/WeightedList$Builder;"
-            )
-            | (
-                WEIGHTED_BUILDER,
-                "build",
-                "()Lnet/minecraft/util/random/WeightedList;"
-            )
+        ) | (
+            INCLUSIVE_RANGE | CONDITIONAL_EFFECT,
+            "codec",
+            WEIGHTED_ELEMENTS_DESC
+        ) | (
+            SINGLE_ITEM_RECIPE,
+            "simpleMapCodec",
+            "(Lnet/minecraft/world/item/crafting/SingleItemRecipe$Factory;)Lcom/mojang/serialization/MapCodec;"
+        ) | (
+            "net/minecraft/util/ExtraCodecs",
+            "compactListCodec" | "nonEmptyHolderSet",
+            WEIGHTED_ELEMENTS_DESC
+        ) | (
+            WEIGHTED_LIST,
+            "builder",
+            "()Lnet/minecraft/util/random/WeightedList$Builder;"
+        ) | (
+            WEIGHTED_BUILDER,
+            "build",
+            "()Lnet/minecraft/util/random/WeightedList;"
+        )
     )
 }
 

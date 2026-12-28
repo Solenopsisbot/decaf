@@ -20927,6 +20927,132 @@ fn counted_compact_lists_only_permit_a_required_field_of_the_processor_codec() {
     });
 }
 
+/// Farmer's Delight's enchantment component: `ConditionalEffect.codec` over
+/// `EnchantmentValueEffect.CODEC`, as a list. The read and the call both count. DFU's three
+/// registration wrappers hold the result, and nothing names it or reads data through it.
+#[test]
+fn a_conditional_effect_codec_is_only_wrapped() {
+    const CODEC: &str = "net.minecraft.world.item.enchantment.ConditionalEffect.codec";
+    const VALUE: &str = "net.minecraft.world.item.enchantment.effects.EnchantmentValueEffect.CODEC";
+    let call = "enchantment/ConditionalEffect#codec(Lcom/mojang/serialization/Codec;)";
+    let leaf = "effects/EnchantmentValueEffect#CODEC";
+    registration_probe("conditional-effect", |launch, facts| {
+        let once = [(leaf, 1), (call, 1)];
+        let other = [("state/BlockState#CODEC", 1), (call, 1)];
+        for (name, element, body, failure, expected) in [
+            (
+                "effect_wrapped",
+                VALUE,
+                r#"effect.listOf(); effect.optionalFieldOf("maybe");
+                   if (!effect.fieldOf("effect").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("effect")))
+                       throw new AssertionError("key");"#,
+                None,
+                &once[..],
+            ),
+            (
+                "effect_name",
+                VALUE,
+                "effect.toString();",
+                Some(call),
+                &once[..],
+            ),
+            (
+                "effect_list_name",
+                VALUE,
+                "effect.listOf().toString();",
+                Some(call),
+                &once[..],
+            ),
+            (
+                "effect_data",
+                VALUE,
+                "effect.listOf().parse(JavaOps.INSTANCE, List.of(1));",
+                Some(call),
+                &once[..],
+            ),
+            (
+                "effect_map",
+                VALUE,
+                "effect.xmap(x -> x, x -> x);",
+                Some(call),
+                &once[..],
+            ),
+            // Another counted codec leaves the ordinary placeholder.
+            (
+                "effect_other",
+                "BlockState.CODEC",
+                "effect.listOf();",
+                Some(call),
+                &other[..],
+            ),
+        ] {
+            let report = launch(
+                name,
+                &format!(
+                    "Codec<Object> effect = (Codec<Object>) (Codec) {CODEC}((Codec<Object>) (Codec) {element}); {body}"
+                ),
+                facts,
+            );
+            assert_registration(name, &report, failure, expected);
+        }
+    });
+}
+
+/// Better Archeology's recipe: `SingleItemRecipe.simpleMapCodec` over a factory of the mod, stored
+/// in a `RecipeSerializer`. The factory does not run, and nothing reads through the codec.
+#[test]
+fn a_simple_recipe_codec_is_only_stored() {
+    const RECIPE: &str = "net.minecraft.world.item.crafting.SingleItemRecipe";
+    let call = "crafting/SingleItemRecipe#simpleMapCodec(";
+    let new = "crafting/RecipeSerializer#<init>";
+    let make = format!(
+        "MapCodec<{RECIPE}> map = {RECIPE}.<{RECIPE}>simpleMapCodec((info, input, result) -> {{ throw new AssertionError(\"eager factory\"); }});"
+    );
+    registration_probe("simple-recipe", |launch, facts| {
+        let once = [(call, 1)];
+        for (name, body, failure, expected) in [
+            (
+                "recipe_stored",
+                format!(
+                    "{make} new net.minecraft.world.item.crafting.RecipeSerializer<{RECIPE}>(map, null);"
+                ),
+                None,
+                &[(call, 1), (new, 1)][..],
+            ),
+            // What the serializer hands back is still the counted codec: nothing reads through it.
+            (
+                "recipe_read_back",
+                format!(
+                    "{make} new net.minecraft.world.item.crafting.RecipeSerializer<{RECIPE}>(map, null).codec().keys(JavaOps.INSTANCE);"
+                ),
+                Some("crafting/RecipeSerializer#codec()"),
+                &[(call, 1), (new, 1), ("crafting/RecipeSerializer#codec()", 1)][..],
+            ),
+            (
+                "recipe_keys",
+                format!("{make} map.keys(JavaOps.INSTANCE);"),
+                Some(call),
+                &once[..],
+            ),
+            (
+                "recipe_codec",
+                format!("{make} map.codec().parse(JavaOps.INSTANCE, Map.of());"),
+                Some(call),
+                &once[..],
+            ),
+            (
+                "recipe_no_factory",
+                format!("{RECIPE}.simpleMapCodec(null);"),
+                Some(call),
+                &once[..],
+            ),
+        ] {
+            let report = launch(name, &body, facts);
+            assert_registration(name, &report, failure, expected);
+        }
+    });
+}
+
 /// Repurposed Structures' `OceanTemperatureRandomSelector`: `nonEmptyHolderSet` over
 /// `PlacedFeature.LIST_CODEC` as two required record fields. Each read and each call counts, and
 /// only `fieldOf(String)` accepts the result.

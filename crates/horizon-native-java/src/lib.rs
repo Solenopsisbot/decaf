@@ -15558,7 +15558,9 @@ impl Host for StdHost {
         if matches!(r.name.as_str(), "fabric_getAddObjectEvent" | "addAlias") {
             self.expose_registry_hooks(receiver);
         }
-        if self.captures_option_arguments(r, Some(receiver), args) {
+        if self.captures_option_arguments(r, Some(receiver), args)
+            || self.stores_recipe_codecs(r, Some(receiver))
+        {
             // It stores its two unknown arguments and observes neither.
             unknown_observation::note(self, Some(receiver), args);
         } else {

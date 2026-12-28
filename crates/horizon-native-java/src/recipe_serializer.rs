@@ -25,7 +25,7 @@ use crate::host_ref::{ClassHierarchy, HostKind, HostRef, Methods, Nested, exact_
 use crate::{Host, MethodRef, NativeError, Runtime, Value, jar_object};
 
 pub(crate) const OWNER: &str = "net/minecraft/world/item/crafting/RecipeSerializer";
-const INIT_DESC: &str =
+pub(crate) const INIT_DESC: &str =
     "(Lcom/mojang/serialization/MapCodec;Lnet/minecraft/network/codec/StreamCodec;)V";
 const CODEC_DESC: &str = "()Lcom/mojang/serialization/MapCodec;";
 const STREAM_CODEC_DESC: &str = "()Lnet/minecraft/network/codec/StreamCodec;";

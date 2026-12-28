@@ -655,6 +655,18 @@ public final class Placeholders {
     /** One result of ExtraCodecs.nonEmptyHolderSet and the placed feature codec it was made from. */
     private record NonEmptyHolderSet(Object codec, Object element) {}
 
+    private static final String EFFECT_FIELD =
+            "net/minecraft/world/item/enchantment/effects/EnchantmentValueEffect"
+            + "#CODECLcom/mojang/serialization/Codec;";
+    private static final String EFFECT_CODEC = "net/minecraft/world/item/enchantment/ConditionalEffect"
+            + "#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+    private static final String SIMPLE_RECIPE = "net/minecraft/world/item/crafting/SingleItemRecipe"
+            + "#simpleMapCodec(Lnet/minecraft/world/item/crafting/SingleItemRecipe$Factory;)"
+            + "Lcom/mojang/serialization/MapCodec;";
+
+    /** One result of ConditionalEffect.codec and the effect codec it was made from. */
+    private record EffectCodec(Object codec, Object element) {}
+
     private static boolean weightedScope(Object object, long epoch) {
         if (object == null) return false;
         synchronized (MARKS) {
@@ -691,6 +703,10 @@ public final class Placeholders {
         if (call.equals(RANGE_CODEC)) return makeRange(key, call, source, epoch);
         if (call.equals(COMPACT_CODEC)) return makeCompactList(key, call, source);
         if (call.equals(HOLDER_SET_CHECK)) return makeNonEmptyHolderSet(key, call, source);
+        if (call.equals(EFFECT_CODEC)) return makeEffectCodec(key, call, source);
+        // RecordCodecBuilder.mapCodec's result: a non-null MapCodec, whose final forGetter
+        // only captures it. Every other use refuses against the call, which is counted.
+        if (call.equals(SIMPLE_RECIPE)) return makeCountedMapCodec(key, call);
         try {
             Class<?> builder = Driver.classFor(WEIGHT_BUILDER);
             Class<?> list = Driver.classFor(WEIGHTED);
@@ -918,6 +934,35 @@ public final class Placeholders {
                 && site.equals("com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)"
                         + "Lcom/mojang/serialization/MapCodec;")
                 && placedSetElement(n.element());
+    }
+
+    /** Whether {@code element} is the live, admitted EnchantmentValueEffect.CODEC placeholder. Its
+     * permission carries the session, the facts epoch and the Mixin check. */
+    private static boolean effectElement(Object element) {
+        return isPlaceholder(element) && EFFECT_FIELD.equals(callOf(element))
+                && DfuCodecs.admittedCodecField(element, false);
+    }
+
+    /**
+     * ConditionalEffect.codec(Codec) is RecordCodecBuilder.create, so its result is a non-null
+     * MapCodecCodec, which overrides none of DFU's registration defaults. Its name and data stay
+     * unknown. Only the bridge calls this, for the effect codec, after counting the call.
+     */
+    private static Object makeEffectCodec(String key, String call, Object element) {
+        try {
+            Object result = make(Class.forName("com.mojang.serialization.Codec", false,
+                    Placeholders.class.getClassLoader()), key, call, false);
+            if (result != null && effectElement(element)) captures(result, new EffectCodec(result, element));
+            return result;
+        } catch (Exception | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    /** Codec.listOf(), fieldOf(String) and optionalFieldOf(String), which only capture such a
+     * result, while the effect codec is live. */
+    private static boolean effectCodecField(Object self, Object data) {
+        return data instanceof EffectCodec e && e.codec() == self && effectElement(e.element());
     }
 
     /** The exact name of InclusiveRange.INT or of one live result of InclusiveRange.codec, or null. */
@@ -1207,7 +1252,7 @@ public final class Placeholders {
         if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)
                 && !mappedListField(self, data, site) && !weightedElementsField(self, data, site)
                 && !climateListField(self, data, site) && !compactListField(self, data, site)
-                && !nonEmptyHolderSetField(self, data, site)) {
+                && !nonEmptyHolderSetField(self, data, site) && !effectCodecField(self, data)) {
             throw used(self, site);
         }
     }
