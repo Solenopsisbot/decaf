@@ -10,6 +10,8 @@ public class HashOrderProbe {
     static class Kind {}
     enum Tone { A, B, C }
     record Id(String path) {}
+    record Toned(String path, Tone tone) {}
+    record Written(String path) { @Override public int hashCode() { return System.identityHashCode(this); } }
     /** Balm's shape: the mod's own map class, registering from {@code forEach}. */
     static class Registrations<T> extends HashMap<T, String> {}
 
@@ -77,6 +79,13 @@ public class HashOrderProbe {
         open("class keys", 2, "identity hash of java.lang.Class", () -> each(new HashSet<>(List.of(Kind.class, Tone.class))));
         open("a list key holding one", 2, "identity hash",
                 () -> each(new HashSet<>(List.of(List.of(new Kind()), List.of(new Kind())))));
+        open("a record holding one", 2, "identity hash of HashOrderProbe$Tone",
+                () -> each(new HashSet<>(List.of(new Toned("a", Tone.A), new Toned("a", Tone.B)))));
+        open("a set key holding one", 2, "identity hash",
+                () -> each(new HashSet<>(List.of(Set.of(new Kind()), Set.of(new Kind())))));
+        // What a written hashCode reads is not checked.
+        open("a written hash", 2, "hashCode written by HashOrderProbe$Written",
+                () -> each(new HashSet<>(List.of(new Written("a"), new Written("b")))));
         var concurrent = new ConcurrentHashMap<Kind, String>(own);
         open("concurrent", 3, "identity hash", () -> each(concurrent.keySet()));
         open("concurrent forEach", 3, "identity hash", () -> concurrent.forEach((k, v) -> register(k)));
@@ -101,6 +110,8 @@ public class HashOrderProbe {
         fixed("no loop", () -> register("x"));
         fixed("a list", () -> each(List.of(new Kind(), new Kind())));
         fixed("String keys", () -> each(new HashSet<>(List.of("a", "b", "c"))));
+        fixed("records of values", () -> each(new HashSet<>(List.of(new Id("a"), new Id("b")))));
+        fixed("lists of values", () -> each(new HashSet<>(List.of(List.of(new Id("a"), 1), List.of("b", 2L)))));
         fixed("String map", () -> new HashMap<>(salted).forEach((k, v) -> register(k)));
         fixed("linked", () -> each(new LinkedHashSet<>(kinds)));
         fixed("linked map", () -> new LinkedHashMap<>(own).forEach((k, v) -> register(k)));

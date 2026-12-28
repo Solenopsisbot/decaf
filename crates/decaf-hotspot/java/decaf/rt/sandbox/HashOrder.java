@@ -8,6 +8,7 @@ import java.lang.classfile.Instruction;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.classfile.instruction.BranchInstruction;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.LoadInstruction;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -15,6 +16,7 @@ import java.lang.invoke.MethodType;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumSet;
@@ -40,6 +42,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>{@code Set.of}, {@code Map.of} and their copies. {@code ImmutableCollections.SALT32L} is
  *       made from {@code System.nanoTime()} once per JVM, to vary the order between runs.</li>
  * </ul>
+ *
+ * <p>A key whose class wrote its own {@code hashCode} counts as the first kind: what it reads is not
+ * checked. A generated record hash is followed into the components.
  *
  * <p>The bridge asks after a call that registered something: registrations made in such a loop have
  * no one position. The live frames of the thread are read ({@code java.lang.LiveStackFrame}), so mod
@@ -230,33 +235,72 @@ public final class HashOrder {
         return keys < 2 ? null : why;
     }
 
-    /** Why the hash of {@code key} is not a function of its value alone, or null when it is. */
+    /**
+     * Why the hash of {@code key} is not shown to be a function of its value alone, or null when it
+     * is. No mod code runs here: a {@code hashCode} someone wrote is not known, only a record's own.
+     */
     private static String identity(Object key, int depth) throws Throwable {
         Class<?> type = key.getClass();
-        // A list or an entry hashes what it holds. Only the JDK's own: no mod code runs here.
-        if (type.getClassLoader() == null && depth < 4) {
-            Iterable<?> parts = key instanceof List<?> list ? list
-                    : key instanceof Map.Entry<?, ?> entry ? java.util.Arrays.asList(entry.getKey(), entry.getValue())
-                    : key instanceof Optional<?> optional ? optional.stream().toList() : null;
-            if (parts != null) {
-                for (Object part : parts) {
-                    String why = part == null ? null : identity(part, depth + 1);
-                    if (why != null) return why;
-                }
-                return null;
-            }
+        if (depth == 4) return "hash of a deeply nested " + type.getName();
+        // These hash what they hold. The JDK's own only.
+        Collection<?> parts = type.getClassLoader() != null ? null
+                : key instanceof List<?> || key instanceof java.util.Set<?> ? (Collection<?>) key
+                : key instanceof Map<?, ?> map ? map.entrySet()
+                : key instanceof Map.Entry<?, ?> entry ? java.util.Arrays.asList(entry.getKey(), entry.getValue())
+                : key instanceof Optional<?> optional ? optional.stream().toList() : null;
+        // An identity map's own hash is of its keys' identities.
+        if (key instanceof IdentityHashMap<?, ?>) return "identity map";
+        if (parts == null) {
+            String known = HASHES.get(type);
+            if (known == null) HASHES.put(type, known = hash(type));
+            if (!known.equals(RECORD)) return known.isEmpty() ? null : known;
+            parts = components(type, key);
         }
-        String known = HASHES.get(type);
-        if (known == null) {
-            // Resolves the one member. Class.getMethod would load every type its class names.
-            Class<?> declares = access.lookup.revealDirect(access.lookup.findVirtual(type, "hashCode",
-                    MethodType.methodType(int.class))).getDeclaringClass();
-            known = declares == Object.class || declares == Enum.class
-                    ? "identity hash of " + type.getName()
-                    : declares.getClassLoader() == null ? "" : "OWN hash of " + type.getName();
-            HASHES.put(type, known);
+        for (Object part : parts) {
+            String why = part == null ? null : identity(part, depth + 1);
+            if (why != null) return why;
         }
-        return known.isEmpty() ? null : known;
+        return null;
+    }
+
+    /** {@link #HASHES} for a record that did not write its own: the hash of its components. */
+    private static final String RECORD = "record";
+
+    private static String hash(Class<?> type) throws Throwable {
+        // Resolves the one member. Class.getMethod would load every type its class names.
+        Class<?> declares = access.lookup.revealDirect(access.lookup.findVirtual(type, "hashCode",
+                MethodType.methodType(int.class))).getDeclaringClass();
+        if (declares == Object.class || declares == Enum.class) return "identity hash of " + type.getName();
+        if (declares.getClassLoader() == null) return "";
+        // 31 * namespace.hashCode() + path.hashCode() in 26.3. The shim's body asks the host for it.
+        if (declares.getName().equals("net.minecraft.resources.Identifier")) return "";
+        if (type.isRecord() && generated(type)) return RECORD;
+        return "hashCode written by " + declares.getName();
+    }
+
+    /** Whether a record's {@code hashCode} is the one javac makes, from {@code ObjectMethods}. */
+    private static boolean generated(Class<?> type) {
+        byte[] bytes = bytes(type);
+        if (bytes == null) return false;
+        for (MethodModel method : ClassFile.of().parse(bytes).methods()) {
+            if (!method.methodName().equalsString("hashCode") || !method.methodType().equalsString("()I")) continue;
+            List<Instruction> body = method.code().stream().flatMap(code -> code.elementStream())
+                    .filter(Instruction.class::isInstance).map(Instruction.class::cast).toList();
+            return body.size() == 3 && body.get(1) instanceof InvokeDynamicInstruction call
+                    && call.bootstrapMethod().owner().descriptorString().equals("Ljava/lang/runtime/ObjectMethods;");
+        }
+        return false;
+    }
+
+    /** A record's reference components. The key was hashed, so their types are resolved already. */
+    private static List<Object> components(Class<?> type, Object key) throws Throwable {
+        List<Object> parts = new ArrayList<>();
+        for (var field : type.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive()) continue;
+            parts.add((Object) access.lookup.unreflectGetter(field)
+                    .asType(MethodType.methodType(Object.class, Object.class)).invokeExact(key));
+        }
+        return parts;
     }
 
     /**
