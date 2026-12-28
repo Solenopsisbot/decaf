@@ -15,7 +15,8 @@ const OUTSIDE: &[(&str, &str)] = &[
         "net/fabricmc/loader/api/FabricLoader",
         "package net.fabricmc.loader.api; public interface FabricLoader {
            static FabricLoader getInstance() { return null; }
-           java.nio.file.Path getConfigDir(); boolean isModLoaded(String id); }",
+           java.nio.file.Path getConfigDir(); boolean isModLoaded(String id);
+           String getEntrypoints(String stage); }",
     ),
     (
         "org/spongepowered/asm/mixin/Mixin",
@@ -58,8 +59,10 @@ struct Jar<'a> {
 
 const MAIN_METADATA: (&str, &str) = (
     "fabric.mod.json",
-    r#"{"id":"alpha","entrypoints":{"main":["a.Main"]}}"#,
+    r#"{"id":"alpha","entrypoints":{"main":["a.Main"]},"mixins":["alpha.mixins.json"]}"#,
 );
+
+const NO_MIXINS: (&str, &str) = ("alpha.mixins.json", r#"{"package":"a","mixins":[]}"#);
 
 struct Launch {
     _work: tempfile::TempDir,
@@ -137,7 +140,7 @@ impl Launch {
     fn roots(&self, name: &str) -> Vec<String> {
         let mut state = self.reach.lock();
         let roots = self.reach.roots(&mut state, name).unwrap();
-        roots.into_iter().collect()
+        roots.classes.into_iter().collect()
     }
 }
 
@@ -158,21 +161,154 @@ fn a_mods_own_file_is_known_until_code_is_skipped_after_its_entrypoint_started()
     let l = launch(
         &[Jar {
             classes: &[MAIN, CONFIG_CLASS],
-            files: &[MAIN_METADATA],
+            files: &[MAIN_METADATA, NO_MIXINS],
         }],
         &["a.Main", "b.Main"],
     );
     l.reach.note_skipped();
     assert_ne!(l.why(ALPHA), "known", "nothing that leads there runs");
+    assert!(!l.reach.spares(ALPHA) && !l.reach.spared());
     l.reach.entrypoint_starts("a.Main");
     assert_eq!(l.why(ALPHA), "known", "what was skipped cannot lead there");
-    assert!(l.reach.spares(ALPHA));
+    assert!(l.reach.spares(ALPHA) && l.reach.spared());
     assert_ne!(l.why("/horizon/game/config/other.json"), "known");
     assert_ne!(l.why("/horizon/game/alpha.json"), "known");
     assert_ne!(l.why("/horizon/game/config"), "known");
     l.reach.note_skipped();
-    assert_ne!(l.why(ALPHA), "known", "it may run code of the mod");
+    assert_eq!(
+        l.why(ALPHA),
+        "known",
+        "only the entrypoint's own run leads there"
+    );
+    l.reach.note_refused();
+    assert_ne!(l.why(ALPHA), "known", "that run left something out");
     assert!(!l.reach.spares(ALPHA));
+}
+
+#[test]
+fn code_skipped_after_the_entrypoint_started_may_use_what_it_left_behind() {
+    for (body, escapes) in [
+        ("Config.load();", false),
+        ("net.minecraft.Game.later(() -> Config.load());", true),
+        ("net.minecraft.Game.later(Config::load);", true),
+        (
+            "Config.load(); String own = getInstance().getEntrypoints(\"own\");",
+            false,
+        ),
+        (
+            "Config.load(); Object all = getInstance().getEntrypoints(\"main\");",
+            false,
+        ),
+        (
+            "Config.load(); Object all = getInstance().getEntrypoints(\"main\");
+             ((net.fabricmc.api.ModInitializer) all).onInitialize();",
+            true,
+        ),
+        ("net.minecraft.Game.later(new Late());", true),
+        ("Object held = Config.class; Config.load();", true),
+        ("Object held = \"a.Config\"; Config.load();", true),
+    ] {
+        let main = format!(
+            "package a; public class Main implements net.fabricmc.api.ModInitializer {{
+               public void onInitialize() {{ {} }} }}",
+            body.replace(
+                "getInstance",
+                "net.fabricmc.loader.api.FabricLoader.getInstance"
+            )
+        );
+        let late = (
+            "a/Late",
+            "package a; public class Late implements Runnable {
+               public void run() { Config.read(\"alpha.json\"); } }",
+        );
+        let mut classes = vec![("a/Main", main.as_str()), CONFIG_CLASS];
+        classes.extend(body.contains("Late").then_some(late));
+        let l = launch(
+            &[Jar {
+                classes: &classes,
+                files: &[MAIN_METADATA, NO_MIXINS],
+            }],
+            &["a.Main"],
+        );
+        l.reach.entrypoint_starts("a.Main");
+        assert_eq!(l.why(ALPHA), "known", "{body}");
+        l.reach.note_skipped();
+        assert_eq!(l.why(ALPHA) != "known", escapes, "{body}");
+    }
+}
+
+#[test]
+fn a_part_of_a_longer_path_is_a_whole_name() {
+    for (text, names) in [
+        ("alpha/x", false),
+        ("x/alpha", true),
+        ("alpha.json/x", true),
+        ("other/x", false),
+    ] {
+        let l = with_mixin(
+            "mixins",
+            &format!(
+                "package a; @org.spongepowered.asm.mixin.Mixin(net.minecraft.Game.class)
+                public class Woven {{ void tick(String end) {{ Config.read(\"{text}\" + end); }} }}"
+            ),
+        );
+        l.reach.entrypoint_starts("a.Main");
+        assert_eq!(l.why(ALPHA) != "known", names, "{text}");
+    }
+}
+
+#[test]
+fn only_mixins_of_a_configuration_the_launch_applies_count() {
+    let woven = (
+        "a/Woven",
+        "package a; @org.spongepowered.asm.mixin.Mixin(net.minecraft.Game.class)
+        public class Woven { void tick() { Config.load(); } }",
+    );
+    let adds = (
+        "a/Adds",
+        "package a; class Adds { Object name = \"other.mixins.json\"; }",
+    );
+    let main = r#"{"entrypoints":{"main":["a.Main"]}"#;
+    let listed = r#"{"package":"a","mixins":["Woven"]}"#;
+    let plugin = r#"{"package":"a","mixins":[],"plugin":"p.Plugin"}"#;
+    for (mixins, config, class, applies) in [
+        ("", listed, None, false),
+        ("", listed, Some(adds), true),
+        (r#","mixins":["other.mixins.json"]"#, listed, None, true),
+        (r#","mixins":["other.mixins.json"]"#, plugin, None, true),
+        (r#","mixins":["other.mixins.json"]"#, "{ // a", None, true),
+        (
+            r#","mixins":["other.mixins.json"]"#,
+            "{\n// a\n\"package\":\"a\",\"mixins\":[\"None\",\n]\n}",
+            None,
+            false,
+        ),
+        // Valid, and nothing Mixin takes. A class may still have its name as a text.
+        ("", "[\"a\"]", Some(adds), false),
+        (r#","mixins":["missing.json"]"#, listed, None, true),
+        (
+            r#","mixins":[{"config":"other.mixins.json","environment":"client"}]"#,
+            listed,
+            None,
+            false,
+        ),
+    ] {
+        let metadata = format!("{main}{mixins}}}");
+        let mut classes = vec![MAIN, CONFIG_CLASS, woven];
+        classes.extend(class);
+        let l = launch(
+            &[Jar {
+                classes: &classes,
+                files: &[
+                    ("fabric.mod.json", &metadata),
+                    ("other.mixins.json", config),
+                ],
+            }],
+            &["a.Main"],
+        );
+        l.reach.entrypoint_starts("a.Main");
+        assert_eq!(l.why(ALPHA) != "known", applies, "{mixins} {config}");
+    }
 }
 
 #[test]
@@ -180,7 +316,7 @@ fn an_entrypoint_not_found_to_lead_to_the_file_is_not_answered() {
     let l = launch(
         &[Jar {
             classes: &[MAIN, CONFIG_CLASS],
-            files: &[MAIN_METADATA],
+            files: &[MAIN_METADATA, NO_MIXINS],
         }],
         &["a.Main", "b.Main"],
     );
@@ -196,7 +332,7 @@ fn an_entrypoint_that_failed_left_code_out() {
     let l = launch(
         &[Jar {
             classes: &[MAIN, CONFIG_CLASS],
-            files: &[MAIN_METADATA],
+            files: &[MAIN_METADATA, NO_MIXINS],
         }],
         &["a.Main"],
     );
@@ -212,7 +348,7 @@ fn a_counted_change_ends_the_proof_for_the_paths_it_can_reach() {
         let l = launch(
             &[Jar {
                 classes: &[MAIN, CONFIG_CLASS],
-                files: &[MAIN_METADATA],
+                files: &[MAIN_METADATA, NO_MIXINS],
             }],
             &["a.Main"],
         );
@@ -240,7 +376,7 @@ fn a_mixin_that_leads_to_the_name_refuses_the_proof() {
     let l = with_mixin("mixins", class);
     l.reach.entrypoint_starts("a.Main");
     assert!(
-        l.why(ALPHA).contains("a/Woven leads to"),
+        l.why(ALPHA).contains("a/Woven.tick > a/Config.load"),
         "{}",
         l.why(ALPHA)
     );
@@ -320,7 +456,10 @@ fn an_annotation_that_holds_the_name_counts() {
                     public class Woven { Object tick() { return new Data(); } }",
                 ),
             ],
-            files: &[MAIN_METADATA],
+            files: &[
+                MAIN_METADATA,
+                (NO_MIXINS.0, r#"{"package":"a","mixins":["Woven"]}"#),
+            ],
         }],
         &["a.Main"],
     );
@@ -334,7 +473,7 @@ fn another_mod_that_names_the_file_shares_it() {
         &[
             Jar {
                 classes: &[MAIN, CONFIG_CLASS],
-                files: &[MAIN_METADATA],
+                files: &[MAIN_METADATA, NO_MIXINS],
             },
             Jar {
                 classes: &[(
@@ -372,7 +511,7 @@ fn an_entrypoint_method_a_supertype_has_belongs_to_the_entrypoint() {
                 ),
                 CONFIG_CLASS,
             ],
-            files: &[MAIN_METADATA],
+            files: &[MAIN_METADATA, NO_MIXINS],
         }],
         &["a.Main"],
     );
@@ -405,7 +544,7 @@ fn a_class_that_does_not_parse_refuses_every_path() {
     let l = launch(
         &[Jar {
             classes: &[MAIN, CONFIG_CLASS],
-            files: &[MAIN_METADATA, ("x/Broken.class", "no class")],
+            files: &[MAIN_METADATA, NO_MIXINS, ("x/Broken.class", "no class")],
         }],
         &["a.Main"],
     );
@@ -424,11 +563,34 @@ fn every_folder_below_config_needs_its_own_proof() {
     let l = launch(
         &[Jar {
             classes: &[MAIN, nested],
-            files: &[MAIN_METADATA],
+            files: &[MAIN_METADATA, NO_MIXINS],
         }],
         &["a.Main"],
     );
     l.reach.entrypoint_starts("a.Main");
     assert_eq!(l.why(path), "known");
     assert_ne!(l.why("/horizon/game/config/beta/main.json"), "known");
+}
+
+/// Diagnosis over a real pack: `DECAF_PATH_REACH` names a file of `jar <path>`, `entry <class>`
+/// and `ask <config name>` lines. Prints what leads to each name.
+#[test]
+#[ignore = "needs a pack on this machine"]
+fn what_leads_to_the_names_of_a_pack() {
+    let Some(list) = std::env::var_os("DECAF_PATH_REACH") else {
+        return;
+    };
+    let list = std::fs::read_to_string(list).unwrap();
+    let lines = |kind: &str| -> Vec<String> {
+        let texts = list.lines().filter_map(|line| line.strip_prefix(kind));
+        texts.map(|text| text.trim().to_owned()).collect()
+    };
+    let reach = PathReach::new(&lines("jar "), lines("entry "), true);
+    let index = Index::read(&reach.jars, true).unwrap();
+    println!("a configuration is not read: {:?}", index.metadata.unread);
+    for name in lines("ask ") {
+        let start = std::time::Instant::now();
+        let roots = reach.roots(&mut reach.lock(), &name);
+        println!("{name}\t{} ms\t{roots:?}", start.elapsed().as_millis());
+    }
 }

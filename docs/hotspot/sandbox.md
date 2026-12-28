@@ -661,6 +661,40 @@ or a delete), with two exceptions from round 11: a write-open that retires the r
 open on a file drops their `?open-reader:` row (rule 4), and the config plugins' shadow runs
 are undone whole (below).
 
+### Paths the root mark spares
+
+A pack of any size sets the root mark before its first entrypoint: one Mixin handler that did not
+run is enough. That handler could have changed any file, but most config files belong to one mod,
+and code has to name a file to change it. `decaf-hotspot/src/path_reach` therefore keeps a path
+below `config/` known under the root mark when it can show that nothing Decaf skipped reaches it.
+It reads every class of the launch, nested jars included. Each folder and the file need their own proof:
+
+- **Naming.** A method names the file when it holds a string constant with the name, or with a
+  leading part of it that ends at `.`, `-`, `_` or a space, and that text may end in a path. The
+  text is followed through locals, fields, parameters, answers and string concatenation. Loggers,
+  identifiers, map keys and comparisons end it. A use that cannot be followed counts as naming.
+- **Leading there.** Every caller of a naming method is followed back: calls through supertypes,
+  method handles, static initialisation, class constants, class names in strings, service files
+  and custom entrypoint stages. What code outside the launch may call through a supertype is led
+  to by whatever creates an object of the class.
+- **Refused.** The way back meets a method of a Mixin that may apply on this side, an entrypoint
+  class whose stage this launch does not run, a class only metadata or a library's service file
+  names, or a class that does not parse. The search also has bounds.
+- **When.** The entrypoint or config plugin that runs must be one the way back found. If nothing on
+  the way can outlive the entrypoint's own run (an object, a lambda, a class constant), the path
+  stays known until that run leaves code out: a refused call, or no return. Otherwise it is known
+  only while nothing has been skipped since the first of those entrypoints started.
+
+Local marks win: a counted call that names a path or a folder above it still makes it unknown, and
+so does a counted `mkdirs`. A counted file call whose paths are not known ends the proof for every path.
+
+**What the proof leaves out.** A name made only from data has no constant to find: a mod id read from
+metadata, a class or registry name, a folder listing, a file's contents. So has a recursive delete of
+`config/`, and reflection that never names the class. A launch that relied on the proof therefore
+counts `hotspot#config paths no skipped code names`, and its report never reads as clean.
+`fabric_paths_asked` lists every path asked about under the root mark with the reason (diagnosis
+runs with the epoch ladder only).
+
 ### Directory listings
 
 Fileio round 11 (kiwi and Snow! Real Magic list `gameDir/kiwipacks` from their Mixin config

@@ -105,7 +105,9 @@ impl StdHost {
             trace_epoch(cause, tier);
             self.observe_file_epoch(cause, tier);
         }
-        self.note_code_skipped();
+        if let Some(skipped) = self.skipped_code() {
+            skipped.note_skipped();
+        }
         self.io_paths
             .insert("?unknown-path:/".to_owned(), "/".to_owned());
     }

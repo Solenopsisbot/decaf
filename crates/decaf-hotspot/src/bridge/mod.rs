@@ -1905,7 +1905,7 @@ impl Refusal {
         }
         state.raised.push(self.text.clone());
         // Real Fabric runs what this refused.
-        state.backend.host().note_code_skipped();
+        state.backend.host().note_code_refused();
         if !self.counted {
             state.refusals.push(self.text);
         }

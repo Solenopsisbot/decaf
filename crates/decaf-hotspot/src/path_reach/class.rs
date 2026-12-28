@@ -60,8 +60,8 @@ pub(super) struct Class {
     /// The texts in the class's annotations and those of its members.
     pub notes: Vec<String>,
     pub bootstraps: Vec<Bootstrap>,
-    /// Declares `@Mixin`.
-    pub mixin: bool,
+    /// The classes a `@Mixin` names.
+    pub mixin: Option<Vec<String>>,
 }
 
 pub(super) const STATIC: u16 = 8;
@@ -91,7 +91,8 @@ impl<'a> Reader<'a> {
 pub(super) struct Outline {
     pub name: String,
     pub parents: Vec<String>,
-    pub mixin: bool,
+    /// The targets of its `@Mixin`.
+    pub mixin: Option<Vec<String>>,
     /// Every class the pool names, arrays as their element class.
     pub classes: HashSet<String>,
     pub texts: Vec<String>,
@@ -189,7 +190,7 @@ impl Class {
             constants: Vec::new(),
             notes: Vec::new(),
             bootstraps: Vec::new(),
-            mixin: false,
+            mixin: None,
         };
         class.access = r.u16()?;
         class.name = class.class_name(r.u16()?)?.to_owned();
@@ -279,12 +280,7 @@ impl Class {
                     }
                 }
                 kind => {
-                    // Any annotation whose type is `@Mixin` is in the pool by that text. A class
-                    // that only names the type in a nested value is taken for a Mixin too.
-                    class.mixin |= class.annotations(kind, body)?
-                        && class.pool.iter().any(|e| {
-                            matches!(e, Entry::Utf8(t) if t == "Lorg/spongepowered/asm/mixin/Mixin;")
-                        });
+                    class.annotations(kind, body)?;
                 }
             }
         }
@@ -313,18 +309,24 @@ impl Class {
     fn annotation(&mut self, r: &mut Reader) -> Option<()> {
         let before = self.notes.len();
         // Kotlin's own description of the class: names of members, read by its reflection.
-        let kotlin = self.utf8(r.u16()?)? == "Lkotlin/Metadata;";
+        let ty = self.utf8(r.u16()?)?.to_owned();
+        let mut classes = Vec::new();
         for _ in 0..r.u16()? {
             r.u16()?;
-            self.annotation_value(r)?;
+            self.annotation_value(r, &mut classes)?;
         }
-        if kotlin {
+        if ty == "Lorg/spongepowered/asm/mixin/Mixin;" {
+            classes.extend(self.notes.drain(before..).map(|t| t.replace('.', "/")));
+            self.mixin = Some(classes);
+        }
+        if ty == "Lkotlin/Metadata;" {
             self.notes.truncate(before);
         }
         Some(())
     }
 
-    fn annotation_value(&mut self, r: &mut Reader) -> Option<()> {
+    /// `classes` gets the class constants.
+    fn annotation_value(&mut self, r: &mut Reader, classes: &mut Vec<String>) -> Option<()> {
         match r.u8()? {
             b's' => {
                 let text = self.utf8(r.u16()?)?.to_owned();
@@ -336,8 +338,12 @@ impl Class {
             b'@' => self.annotation(r)?,
             b'[' => {
                 for _ in 0..r.u16()? {
-                    self.annotation_value(r)?;
+                    self.annotation_value(r, classes)?;
                 }
+            }
+            b'c' => {
+                let ty = self.utf8(r.u16()?)?;
+                classes.push(ty.trim_start_matches('L').trim_end_matches(';').to_owned());
             }
             _ => {
                 r.take(2)?;

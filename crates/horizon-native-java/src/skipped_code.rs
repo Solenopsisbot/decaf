@@ -10,8 +10,10 @@ pub trait SkippedCode: std::fmt::Debug + Send + Sync {
     /// Whether no code skipped so far can have touched canonical `path`.
     fn spares(&self, path: &str) -> bool;
     /// Code was skipped: a counted call that is not file-inert, a Mixin handler of a member the
-    /// host answered, a listener nobody proved inert, a refused call.
+    /// host answered, a listener nobody proved inert.
     fn note_skipped(&self);
+    /// A call was refused, and the code that made it did not go on as it would have.
+    fn note_refused(&self);
     /// A counted call may have changed what is at, above or below these canonical paths. None
     /// means the change cannot be confined.
     fn note_changed(&self, paths: &[String]);
@@ -27,12 +29,18 @@ impl StdHost {
         self
     }
 
-    /// The embedder refused a call or could not finish an entrypoint: what it left out counts as
-    /// skipped code for [`SkippedCode`]. It sets no mark.
-    pub fn note_code_skipped(&self) {
+    /// The embedder refused a call ([`SkippedCode::note_refused`]). It sets no mark.
+    pub fn note_code_refused(&self) {
         if let Some(skipped) = &self.skipped_code {
-            skipped.note_skipped();
+            skipped.note_refused();
         }
+    }
+
+    /// An answer relied on [`SkippedCode::spares`], whose proof leaves names made from data out.
+    pub fn count_spared_paths(&mut self) {
+        self.unknown_host_calls.count(
+            "hotspot#config paths no skipped code names (a name made from data is not seen)()V",
+        );
     }
 
     /// [`SkippedCode::spares`] for this host, asked only while the root mark is set.
@@ -85,6 +93,9 @@ mod tests {
         fn note_skipped(&self) {
             self.add("skipped".into());
         }
+        fn note_refused(&self) {
+            self.add("refused".into());
+        }
         fn note_changed(&self, paths: &[String]) {
             self.add(format!("changed {paths:?}"));
         }
@@ -128,10 +139,10 @@ mod tests {
         let told = Arc::new(Told::default());
         let mut host = StdHost::new().with_skipped_code(Arc::clone(&told) as _);
         host.enforce_game_mixin_hooks();
-        host.note_code_skipped();
+        host.note_code_refused();
         let mut session = HostSession::new(NativeJar::default(), host, Default::default());
         let mut context = session.enter();
-        assert_eq!(told.take(), ["skipped"], "a refusal");
+        assert_eq!(told.take(), ["refused"]);
         for _ in 0..2 {
             context.note_counted_call(&call("demo/Game", "run"), OperandTier::Other);
             assert_eq!(told.take(), ["skipped"], "a counted call");

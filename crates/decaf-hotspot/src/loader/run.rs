@@ -826,6 +826,10 @@ pub(crate) fn run<'vm>(
             report["entrypoint_results"] = results.into();
             super::report_undrained_client_tasks(report, undrained);
         };
+        if reach.spared() {
+            bridge::try_with(|s| s.backend.host().count_spared_paths())
+                .map_err(|fail| format!("report session: {fail:?}"))?;
+        }
         // The block each registered `BlockItem` places, as the interpreter settles it. It reads
         // the items' classes: a jar that changed on disk refuses the report (`State::read_jar`).
         bridge::try_with(|s| {
