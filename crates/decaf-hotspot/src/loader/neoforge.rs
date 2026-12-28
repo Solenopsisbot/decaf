@@ -173,6 +173,7 @@ pub fn run(
                 Some(_) => "refused",
                 None => horizon_native_java::verdict::verdict(ran, failures.len(), counted),
             };
+            let (registrations, unordered) = crate::bridge::registration_order::report(s);
             serde_json::json!({
                 "status": "ok",
                 "runtime": "hotspot",
@@ -188,7 +189,8 @@ pub fn run(
                 "bridge_poisoned": s.poisoned(),
                 "outside_context_refusals": outside,
                 "reentrant_bridge_refusals": reentrant,
-                "registrations": horizon_native_java::verdict::registration_facts(s.backend.host()),
+                "registrations": registrations,
+                "registration_order_unknown": unordered,
                 "listeners": s.backend.host().listener_registrations().count(),
                 "game_listeners": serde_json::json!({
                     "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
