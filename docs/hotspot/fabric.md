@@ -617,7 +617,8 @@ The carrier gives identity, not a running client. Outside a firing:
 | `gameDirectory` | the virtual game folder, unless a Mixin may change it | the same |
 | `user` and the other fields stored earlier | counted | counted |
 | A getter that only returns a field stored after bci 555 (`getWindow`, `getEntityRenderDispatcher`; `client_surface::NULL_GETTERS`) | `null`, unless a Mixin may edit it or store the field | counted and refused |
-| Any other method (`getUser`, `execute`, `submit`) | counted and refused | counted and refused |
+| A getter that only returns an object stored before bci 555 (`getUser`, `getResourcePackRepository`; `client_surface::SET_GETTERS`) | counted; its unknown value refuses on use. Counted and refused if a Mixin may edit it | counted and refused |
+| Any other method without its own rule (`isPaused`) | counted and refused | counted and refused |
 
 `gameDirectory` is one `java.io.File` naming `/horizon/game`, the folder
 `FabricLoader.getGameDir()` answers. In a real launch they are the same folder:
