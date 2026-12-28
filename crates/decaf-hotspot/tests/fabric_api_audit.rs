@@ -7511,9 +7511,9 @@ fn entity_probe_transitive_hooks_count() {
 /// The adjacent reads need neither the identity of BUILT_IN nor that of a DataVersion.
 #[test]
 #[ignore = "requires real Fabric API, runtime and release shims"]
-fn client_immediate_version_queries_keep_the_fallback_distinct() {
+fn immediate_version_queries_keep_the_fallback_distinct_on_either_side() {
     let i = inputs();
-    for unresolved in [false, true] {
+    for (server, unresolved) in [(false, false), (false, true), (true, false), (true, true)] {
         let w = tempfile::tempdir().unwrap();
         let jar = fixture_mod(
             w.path(),
@@ -7550,7 +7550,11 @@ public final class Versions {
             )),
             json!({"main":["fx.Versions::builtin","fx.Versions::data","fx.Versions::escaped","fx.Versions::fresh","fx.Versions::nullReceiver"]}),
         );
-        let r = client_report(&i, w.path(), &[&jar]);
+        let r = if server {
+            server_report(&i, w.path(), &[&jar])
+        } else {
+            client_report(&i, w.path(), &[&jar])
+        };
         let failed = r["failed"].as_array().unwrap();
         let builtin = "net/minecraft/DetectedVersion#BUILT_INLnet/minecraft/WorldVersion;";
         let data = "net/minecraft/WorldVersion#dataVersion()Lnet/minecraft/world/level/storage/DataVersion;";
@@ -7576,6 +7580,48 @@ public final class Versions {
             );
         }
     }
+}
+
+/// The game detects its version after `preLaunch`, where `getCurrentVersion` still throws.
+#[test]
+#[ignore = "requires real Fabric API, runtime and release shims"]
+fn the_data_version_is_not_answered_before_the_game_detects_it() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "earlyversion",
+        None,
+        Some((
+            "fx/Early.java",
+            r#"package fx;
+import net.minecraft.SharedConstants;
+public final class Early {
+    public static void data() {
+        if (SharedConstants.getCurrentVersion().dataVersion().version() != 5023) throw new AssertionError();
+    }
+}"#,
+        )),
+        json!({"preLaunch":["fx.Early::data"],"main":["fx.Early::data"]}),
+    );
+    let r = client_stage_report(&i, w.path(), &[&jar], None, "preLaunch,main,server");
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed[0].as_str().unwrap().starts_with("preLaunch "),
+        "{failed:?}"
+    );
+    let data =
+        "net/minecraft/WorldVersion#dataVersion()Lnet/minecraft/world/level/storage/DataVersion;";
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([data, 1])),
+        "{}",
+        r["unknown_host_calls"]
+    );
 }
 
 const POI_STATES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes#registerBlockStates(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";

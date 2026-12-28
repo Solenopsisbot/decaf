@@ -535,8 +535,8 @@ public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
 
+    // The stage reports the first refusal even when the mod catches it.
     let report = launch(&inputs, "server", std::slice::from_ref(&probe));
-    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
     let calls = counted(&report);
     for call in [
         "java/net/ServerSocket#accept()Ljava/net/Socket;",
@@ -545,15 +545,19 @@ public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
     ] {
         assert_eq!(calls.get(call), Some(&1), "{call}: {report}");
     }
-    let refusals = report["bridge_refusals"].to_string();
-    for call in [
-        "java/net/ServerSocket#<init>(I)V",
-        "java/net/ServerSocket#<init>(II)V",
-        "java/security/SecureRandom#<init>()V",
-        "java/security/SecureRandom#<init>([B)V",
-    ] {
-        assert!(refusals.contains(call), "{call}: {report}");
-    }
+    // One per call, in order: none of them answered.
+    assert_eq!(
+        report["bridge_refusals"],
+        serde_json::json!([
+            "java/net/ServerSocket#<init>(I)V",
+            "java/net/ServerSocket#<init>(II)V",
+            "java/net/ServerSocket#<init>(I)V",
+            "java/security/SecureRandom#<init>()V",
+            "java/security/SecureRandom#<init>([B)V",
+            "java/net/ServerSocket#accept()Ljava/net/Socket;: unknown value from counted host call java/net/ServerSocket#accept()Ljava/net/Socket; was used",
+        ]),
+        "{report}"
+    );
 }
 
 #[test]

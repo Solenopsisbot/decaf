@@ -870,8 +870,11 @@ final class FabricClassLoader extends ModClassLoader {
     }
 
     @Override
-    protected boolean clientVersionSurface() {
-        return clientMods;
+    protected boolean versionSurface() {
+        // SharedConstants, DetectedVersion, WorldVersion$Simple, DataVersion and version.json are
+        // the same bytes in the 26.3 client and server jars, and both Main classes detect the
+        // version before Fabric's main entrypoints. The host refuses it before that.
+        return clientMods || serverMaps;
     }
 
     @Override

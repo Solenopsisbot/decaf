@@ -313,6 +313,11 @@ impl crate::runtime::StdHost {
         }
     }
 
+    /// Whether the code that runs next runs before the game's `main` got to its bootstrap.
+    pub(crate) fn before_bootstrap(&self) -> bool {
+        self.static_keys.pre_launch
+    }
+
     /// Called only after a successful, gated static read. All siblings are
     /// initialized together, including ones the mod has not yet read.
     pub(crate) fn observe_key_static(&mut self, key: &Value) {
