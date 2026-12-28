@@ -1181,7 +1181,25 @@ public class Cases {
         EntrypointContainer<Runnable> c = FabricLoader.getInstance().getEntrypointContainers("ep_ok", Runnable.class).get(0);
         java.util.function.Supplier<Runnable> get = c::getEntrypoint;
         kept = get.get();
-        if (!(kept instanceof Ok)) throw new AssertionError("bound reference");
+        if (!(kept instanceof Ok) || kept != c.getEntrypoint()) throw new AssertionError("bound reference");
+        java.util.function.Supplier<String> definition = c::getDefinition;
+        if (!definition.get().equals("probe.Ok")) throw new AssertionError(definition.get());
+        // A container of the mod's own answers through its own method.
+        EntrypointContainer<Runnable> own = new OwnContainer();
+        get = own::getEntrypoint;
+        if (get.get() != null) throw new AssertionError("own container");
+        java.util.function.Supplier<Object> provider = own::getProvider;
+        try {
+            throw new AssertionError(provider.get());
+        } catch (IllegalStateException e) {
+            if (!"own".equals(e.getMessage())) throw e;
+        }
+        EntrypointContainer<Runnable> none = null;
+        try {
+            get = none::getEntrypoint;
+            throw new AssertionError("null receiver linked");
+        } catch (NullPointerException expected) {
+        }
     }
     public static void control() {
         var c = FabricLoader.getInstance().getEntrypointContainers("ep_ok", Runnable.class).get(0);
@@ -1205,6 +1223,12 @@ public class Cases {
             "package probe;\npublic class Throwing implements net.fabricmc.api.DedicatedServerModInitializer {\n    \
              public Throwing() { throw new IllegalStateException(\"decaf-probe-throwing\"); }\n    \
              @Override public void onInitializeServer() {}\n}\n",
+        ),
+        (
+            "OwnContainer.java",
+            "package probe;\npublic class OwnContainer implements net.fabricmc.loader.api.entrypoint.EntrypointContainer<Runnable> {\n    \
+             @Override public Runnable getEntrypoint() { return null; }\n    \
+             @Override public net.fabricmc.loader.api.ModContainer getProvider() { throw new IllegalStateException(\"own\"); }\n}\n",
         ),
         (
             "Ok.java",
@@ -1271,6 +1295,7 @@ public class Cases {
             "Throwing",
             "Ok",
             "HiddenAsker",
+            "OwnContainer",
         ] {
             entries.push((
                 format!("probe/{class}.class"),
@@ -1308,24 +1333,12 @@ public class Cases {
     let report = launch(&inputs, "case_control", &jars);
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
-    // A bound method reference must link as on real Fabric. It is not relinked to the static
-    // container method (LambdaMetafactory would reject the captured receiver), so its call
-    // stays on the ordinary path and counts.
+    // A bound method reference links as on real Fabric and gives the entry's one instance, which
+    // the written-out call gives too. It captures the container as `Object`, the static method's
+    // parameter type. A null receiver fails where javac checks it, before the site.
     let report = launch(&inputs, "case_boundReference", &jars);
-    assert!(
-        !report.to_string().contains("LambdaConversionException")
-            && !report.to_string().contains("BootstrapMethodError"),
-        "bound method reference failed to link: {report}"
-    );
-    assert_eq!(
-        counted(&report),
-        BTreeMap::from([(
-            "net/fabricmc/loader/impl/entrypoint/EntrypointContainerImpl#getEntrypoint()Ljava/lang/Object;"
-                .to_owned(),
-            1
-        )]),
-        "{report}"
-    );
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
     for (case, why) in cases {
         let report = launch(&inputs, &format!("case_{case}"), &jars);
         assert_eq!(report["verdict"], "refused", "{case}: {report}");

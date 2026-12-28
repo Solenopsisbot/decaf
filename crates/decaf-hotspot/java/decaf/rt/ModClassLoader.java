@@ -2092,7 +2092,13 @@ public class ModClassLoader extends URLClassLoader {
             // ({@link #lambdaImplementation}). The site then records the original target, as a
             // sandbox forwarder's does.
             DirectMethodHandleDesc swapped = target.isEmpty() ? lambdaImplementation(idi) : null;
+            MethodTypeDesc site = idi.typeSymbol();
             if (swapped != null) {
+                // LambdaMetafactory wants a captured argument's type to equal the implementation's
+                // parameter type, so a bound receiver is captured as that (wider) type.
+                for (int i = 0; i < site.parameterCount(); i++) {
+                    site = site.changeParameterType(i, swapped.invocationType().parameterType(i));
+                }
                 DirectMethodHandleDesc old = (DirectMethodHandleDesc) args.get(1);
                 String owner = old.owner().descriptorString();
                 target = owner.substring(1, owner.length() - 1) + "#" + old.methodName() + old.lookupDescriptor();
@@ -2103,7 +2109,7 @@ public class ModClassLoader extends URLClassLoader {
             args.add(siteOffset);
             args.add(idi.bootstrapMethod().methodName().equals("altMetafactory") ? "alt"
                     : sandboxPass.lambdaKind(idi));
-            cob.invokedynamic(DynamicCallSiteDesc.of(LAMBDAS, idi.name().stringValue(), idi.typeSymbol(),
+            cob.invokedynamic(DynamicCallSiteDesc.of(LAMBDAS, idi.name().stringValue(), site,
                     args.toArray(ConstantDesc[]::new)));
             return;
         }
