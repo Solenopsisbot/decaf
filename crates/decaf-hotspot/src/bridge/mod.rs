@@ -15177,6 +15177,21 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             root_stream::vanilla_item_key as *mut std::ffi::c_void,
         ),
         native(
+            "vanillaItem",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            root_stream::vanilla_item as *mut std::ffi::c_void,
+        ),
+        native(
+            "ingredientKeys",
+            "(Ljava/lang/Object;)[Ljava/lang/Object;",
+            root_stream::ingredient_keys as *mut std::ffi::c_void,
+        ),
+        native(
+            "ingredientOfKeys",
+            "([Ljava/lang/Object;)Ljava/lang/Object;",
+            root_stream::ingredient_of_keys as *mut std::ffi::c_void,
+        ),
+        native(
             "setComponentCodec",
             "(Ljava/lang/Object;I)Z",
             set_component_codec as *mut std::ffi::c_void,

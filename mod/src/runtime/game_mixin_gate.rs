@@ -273,6 +273,9 @@ pub struct SelectedMixin {
     /// It is the pinned lock around `StructurePoolElement.CODEC` ([`LOCKED_POOL_CODEC_FILES`]).
     /// Only [`StdHost::game_pool_element_codec_kept`] reads it.
     locked_pool_codec: bool,
+    /// It is Fabric API's `Ingredient` Mixin, from the mods' own jars
+    /// ([`INGREDIENT_CODEC_FILES`]). Only [`StdHost::game_ingredient_codec_kept`] reads it.
+    ingredient_codec: bool,
     /// It targets `Item` and its file, from the mods' own jars, is one of
     /// `item_fuel::CONSTRUCTOR_READ`. Only [`StdHost::item_constructor_read`] reads it.
     pub(crate) item_constructor_read: bool,
@@ -673,6 +676,9 @@ impl Selection {
                 lazy_biome_codec: targets.contains(BIOME_CLASS) && lazy_biome_codec(mixin, lookup),
                 locked_pool_codec: targets.contains(POOL_ELEMENT_CLASS)
                     && locked_pool_codec(mixin, lookup),
+                ingredient_codec: targets.contains(INGREDIENT_CLASS)
+                    && mixin == INGREDIENT_CODEC_FILES[0].0
+                    && files_pinned(&INGREDIENT_CODEC_FILES, lookup),
                 item_constructor_read: targets.contains(crate::runtime::ITEM_CLASS)
                     && lookup(mixin)
                         .is_some_and(|file| crate::runtime::item_fuel::constructor_file_read(mixin, file)),
@@ -917,6 +923,7 @@ impl Selection {
         for (name, digest) in LAZY_BIOME_CODEC_FILES
             .into_iter()
             .chain(LOCKED_POOL_CODEC_FILES)
+            .chain(INGREDIENT_CODEC_FILES)
         {
             sink(name.as_bytes());
             sink(&digest);
@@ -1384,6 +1391,21 @@ pub(crate) const LOCKED_POOL_CODEC_FILES: [(&str, [u8; 32]); 2] = [
         ],
     ),
 ];
+/// Fabric API 0.168.0's `Ingredient` Mixin (`fabric-recipe-api-v1` 10.0.14), by its SHA-256. At
+/// the end of `<clinit>` it stores `Codec.either(custom, vanilla)` mapped to the ingredient in
+/// either side: one with no `getCustomIngredient()` goes through the vanilla codec, and `custom`
+/// is a `dispatch`, so it reads maps only. Its other handlers wrap the two stream codecs and
+/// answer `items` and `equals` for its own `HolderSet` class.
+pub(crate) const INGREDIENT_CODEC_FILES: [(&str, [u8; 32]); 1] = [(
+    "net/fabricmc/fabric/mixin/recipe/ingredient/IngredientMixin",
+    [
+        0x40, 0x60, 0xec, 0x74, 0x09, 0x00, 0x84, 0x4e, 0x3d, 0xcf, 0x29, 0x08, 0x90, 0xcb, 0x65,
+        0x2e, 0xf4, 0xbd, 0x2d, 0xa2, 0x72, 0xe9, 0x23, 0x6b, 0xe0, 0xe8, 0xcd, 0x99, 0x92, 0xc2,
+        0x5a, 0xdc,
+    ],
+)];
+pub(crate) const INGREDIENT_CLASS: &str = "net/minecraft/world/item/crafting/Ingredient";
+
 const LOCKED_POOL_CODEC_MIXIN: &str =
     "com/ishland/c2me/fixes/chunkio/threading_issues/mixin/MixinStructurePoolElement";
 const POOL_CODEC_LOCK: &str =
@@ -3238,6 +3260,47 @@ impl StdHost {
                         ExpressionRule::Each,
                     )
             })
+    }
+
+    /// Whether `Ingredient.CODEC` writes and reads an ingredient made of items as the game's own
+    /// codec does. Weaker than [`Self::game_static_exact`], and no evidence for its name: Fabric
+    /// API's Mixin may have put its `Codec.either` around it ([`INGREDIENT_CODEC_FILES`]), so an
+    /// uncertain row passes too. Any other Mixin gets the class-level rule. The holder set's own
+    /// codec, `Item.CODEC` and what builds them must be untouched. `Absent`: true; `Pending`:
+    /// false.
+    pub fn game_ingredient_codec_kept(&self) -> bool {
+        const CODEC: &str = "Lcom/mojang/serialization/Codec;";
+        const HOLDER_SET_CODEC: &str = "net/minecraft/core/registries/codec/HolderSetCodec";
+        let selection = match &*self.game_mixins {
+            GameMixins::Absent => return true,
+            GameMixins::Pending => return false,
+            GameMixins::Selected(selection) => selection,
+        };
+        selection.complete(INGREDIENT_CLASS)
+            && selection.on(INGREDIENT_CLASS).iter().all(|m| {
+                m.ingredient_codec && m.summary.opaque.is_none()
+                    || static_safe(
+                        m,
+                        INGREDIENT_CLASS,
+                        "CODEC",
+                        CODEC,
+                        None,
+                        ExpressionRule::Each,
+                    )
+            })
+            && selection.complete(HOLDER_SET_CODEC)
+            && selection.on(HOLDER_SET_CODEC).is_empty()
+            && self.game_static_exact(crate::runtime::ITEM_CLASS, "CODEC", CODEC)
+            && self.game_method_exact(
+                "net/minecraft/util/ExtraCodecs",
+                "compactListCodec",
+                "(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+            )
+            && self.game_method_exact(
+                "net/minecraft/util/ExtraCodecs",
+                "nonEmptyHolderSet",
+                "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+            )
     }
 
     /// [`Self::game_static_exact`] for a single `Blocks` constant with pinned facts (false without
@@ -5348,6 +5411,7 @@ mod tests {
                 late_client_injector: false,
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
+                ingredient_codec: false,
                 item_constructor_read: false,
                 separate_biome_codecs: false,
             };
@@ -5432,6 +5496,7 @@ mod tests {
                 late_client_injector: false,
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
+                ingredient_codec: false,
                 item_constructor_read: false,
                 separate_biome_codecs: false,
             };
@@ -5647,6 +5712,7 @@ mod tests {
                 late_client_injector: false,
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
+                ingredient_codec: false,
                 item_constructor_read: false,
                 separate_biome_codecs: false,
             };
@@ -7306,6 +7372,100 @@ mod tests {
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
             assert!(!host.game_biome_codec_kept("CODEC"), "{target}");
             assert!(!host.game_biome_codec_kept("LIST_CODEC"), "{target}");
+        }
+    }
+
+    /// `Ingredient.CODEC` beside Fabric API's own Mixin, which stores it anew: kept by that
+    /// Mixin's bytes alone, and not with any other Mixin that stores it or one on the codec inside.
+    #[test]
+    fn ingredient_codec_survives_the_pinned_wrapper_alone() {
+        const HOLDER_SET_CODEC: &str = "net/minecraft/core/registries/codec/HolderSetCodec";
+        let wrapper = INGREDIENT_CODEC_FILES[0].0;
+        let (package, name) = wrapper.rsplit_once('/').unwrap();
+        let store = "@Shadow @Mutable @Final public static com.mojang.serialization.Codec CODEC;\n\
+             @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) { CODEC = null; } }";
+        let on = |target: &str| {
+            format!(
+                "import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; \
+                 import org.spongepowered.asm.mixin.injection.callback.*; \
+                 @Mixin(targets = \"{}\") public class",
+                target.replace('/', ".")
+            )
+        };
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            (
+                format!("{wrapper}.java"),
+                format!(
+                    "package {}; {} {name} {{ {store}",
+                    package.replace('/', "."),
+                    on(INGREDIENT_CLASS)
+                ),
+            ),
+            (
+                "demo/IngredientStore.java".into(),
+                format!(
+                    "package demo; {} IngredientStore {{ {store}",
+                    on(INGREDIENT_CLASS)
+                ),
+            ),
+            (
+                "demo/IngredientRead.java".into(),
+                format!(
+                    "package demo; {} IngredientRead {{ @Shadow @Final public static com.mojang.serialization.Codec CODEC; }}",
+                    on(INGREDIENT_CLASS)
+                ),
+            ),
+            (
+                "demo/InsideStore.java".into(),
+                format!(
+                    "package demo; {} InsideStore {{ @Inject(method = \"encode\", at = @At(\"HEAD\"), cancellable = true) private void hook(CallbackInfo ci) {{}} }}",
+                    on(HOLDER_SET_CODEC)
+                ),
+            ),
+        ]) else {
+            return;
+        };
+        let kept = |mixins: &[(&str, &str)], pinned: bool| {
+            let selected: BTreeMap<String, BTreeSet<String>> = mixins
+                .iter()
+                .map(|(name, target)| ((*name).to_owned(), [(*target).to_owned()].into()))
+                .collect();
+            let mut selection = Selection::build(&selected, Vec::new(), &|name| classes.get(name));
+            if pinned {
+                // As if the bytes were the pinned ones.
+                selection.replace_mixins(|_, m| {
+                    (m.summary.mixin == wrapper).then(|| {
+                        let mut copy = (**m).clone();
+                        assert!(!copy.ingredient_codec);
+                        copy.ingredient_codec = true;
+                        Arc::new(copy)
+                    })
+                });
+            }
+            let cached = Selection::from_bytes(&selection.to_bytes()).unwrap();
+            let [built, cached] = [selection, cached].map(|selection| {
+                let mut host = StdHost::new();
+                host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+                host.game_ingredient_codec_kept()
+            });
+            assert_eq!(built, cached);
+            built
+        };
+        let alone = [(wrapper, INGREDIENT_CLASS)];
+        assert!(kept(&[], false));
+        assert!(kept(&[("demo/IngredientRead", INGREDIENT_CLASS)], false));
+        assert!(!kept(&alone, false));
+        assert!(kept(&alone, true));
+        for beside in [
+            ("demo/IngredientStore", INGREDIENT_CLASS),
+            ("demo/InsideStore", HOLDER_SET_CODEC),
+        ] {
+            assert!(!kept(&[beside], false), "{beside:?}");
+            assert!(!kept(&[alone[0], beside], true), "{beside:?}");
         }
     }
 
@@ -10784,6 +10944,7 @@ mod tests {
                 assert_eq!(before.late_client_injector, after.late_client_injector);
                 assert_eq!(before.lazy_biome_codec, after.lazy_biome_codec);
                 assert_eq!(before.locked_pool_codec, after.locked_pool_codec);
+                assert_eq!(before.ingredient_codec, after.ingredient_codec);
                 assert_eq!(before.item_constructor_read, after.item_constructor_read);
                 assert_eq!(before.separate_biome_codecs, after.separate_biome_codecs);
                 assert_eq!(before.summary.members.len(), after.summary.members.len());
@@ -10973,7 +11134,7 @@ mod codec {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const MAGIC: &[u8; 8] = b"DCGM0033";
+    const MAGIC: &[u8; 8] = b"DCGM0034";
 
     struct Encoder {
         intern: HashMap<String, u32>,
@@ -11184,6 +11345,7 @@ mod codec {
             self.bool(m.late_client_injector);
             self.bool(m.lazy_biome_codec);
             self.bool(m.locked_pool_codec);
+            self.bool(m.ingredient_codec);
             self.bool(m.item_constructor_read);
             self.bool(m.separate_biome_codecs);
             let s = &*m.summary;
@@ -11639,6 +11801,7 @@ mod codec {
             let late_client_injector = self.bool()?;
             let lazy_biome_codec = self.bool()?;
             let locked_pool_codec = self.bool()?;
+            let ingredient_codec = self.bool()?;
             let item_constructor_read = self.bool()?;
             let separate_biome_codecs = self.bool()?;
             let mixin = self.string()?;
@@ -11767,6 +11930,7 @@ mod codec {
                 late_client_injector,
                 lazy_biome_codec,
                 locked_pool_codec,
+                ingredient_codec,
                 item_constructor_read,
                 separate_biome_codecs,
                 summary: Arc::new(MixinSummary {

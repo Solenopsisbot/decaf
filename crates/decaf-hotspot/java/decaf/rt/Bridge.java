@@ -134,6 +134,15 @@ public final class Bridge {
 
     static native Object vanillaItemKey(Object registry, Object item);
 
+    /** The vanilla item the item registry holds under {@code id}, or null. */
+    static native Object vanillaItem(Object registry, Object id);
+
+    /** The names {@code Ingredient.CODEC} writes for a list of vanilla items, or null. */
+    static native Object[] ingredientKeys(Object ingredient);
+
+    /** The ingredient {@code Ingredient.CODEC} reads from those names, or null. */
+    static native Object ingredientOfKeys(Object[] ids);
+
     private static native boolean setComponentCodec(Object builder, int source);
 
     /**
