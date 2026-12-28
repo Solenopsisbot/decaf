@@ -129,7 +129,7 @@ mod fabric_flammable;
 mod server_views;
 pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactModList,
-    FabricExactOrigin, FabricExactRoot, FabricJarKind, fabric_exact_provides, fabric_exact_root,
+    FabricExactOrigin, FabricExactRoot, FabricJarKind, FabricModRow, fabric_exact_provides, fabric_exact_root,
     fabric_version_display_class,
 };
 mod fabric_game_rules;
@@ -262,6 +262,7 @@ mod jar_throwables;
 mod java_format;
 mod java_format_args;
 mod java_identifier;
+pub use java_identifier::IDENTIFIER_FACTORIES;
 mod java_immutable;
 mod java_math;
 pub use jar_components::{JarComponentType, content_json};

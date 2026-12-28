@@ -236,6 +236,8 @@ pub struct State {
     session_pins: BTreeMap<i64, GlobalRef>,
     /// Dispatch made the loader's object before any mod code ran (`worker_answers.rs`).
     worker_loader_ready: bool,
+    /// The mods whose objects dispatch made then, by `WorkerAnswers`' row.
+    worker_mods: Vec<horizon_native_java::FabricModRow>,
     /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
     /// `ItemAttributeModifiers.Display.Default` instance of the session.
     item_values: item_values::Session,
@@ -2587,6 +2589,7 @@ impl State {
             server_class: None,
             session_pins: BTreeMap::new(),
             worker_loader_ready: false,
+            worker_mods: vec![],
             item_values: item_values::Session::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
@@ -13346,11 +13349,8 @@ extern "system" fn call<'l>(
             Some(Fast::SendSuccess) | None => {}
         }
     }
-    if recv.is_null() && worker_answers::asks_loader(id) {
-        let loader = worker_answers::loader(&mut env);
-        if !loader.is_null() || env.exception_check().unwrap_or(true) {
-            return loader;
-        }
+    if let Some(answer) = worker_answers::answer(&mut env, id, &recv, &args) {
+        return answer;
     }
     let entered = Cell::new(false);
     let answer = native_object(
@@ -15331,6 +15331,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
                 "modLoaded",
                 "(Ljava/lang/Object;Ljava/lang/String;)I",
                 worker_answers::mod_loaded as *mut std::ffi::c_void,
+            ),
+            native(
+                "modContainer",
+                "(Ljava/lang/Object;Ljava/lang/String;)I",
+                worker_answers::mod_container as *mut std::ffi::c_void,
             ),
             native(
                 "pinnedVersion",

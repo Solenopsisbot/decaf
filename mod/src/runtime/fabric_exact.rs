@@ -198,6 +198,15 @@ pub struct FabricExactMod {
     pub jar: Option<FabricExactJar>,
 }
 
+/// One mod's container and what `getMetadata()`, then `getVersion()`, then
+/// `getFriendlyString()` answer on it ([`StdHost::exact_mod_rows`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FabricModRow {
+    pub container: Value,
+    pub metadata: Option<Value>,
+    pub version: Option<(Value, String)>,
+}
+
 /// realpack-r8: a mod jar as Decaf holds it and as the game would show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FabricExactJar {
@@ -954,6 +963,66 @@ impl StdHost {
     pub fn exact_mod_loaded(&self, id: Option<&str>) -> Option<bool> {
         self.fabric_exact_mode()
             .then(|| id.is_some_and(|id| self.fabric_mod_present(id)))
+    }
+
+    /// The container `getModContainer(id)` finds, as the index of its row in
+    /// [`Self::exact_mod_rows`], or `None` when the mod is not loaded.
+    pub fn exact_container_row(&self, rows: &[FabricModRow], id: &str) -> Option<usize> {
+        if !self.fabric_mod_present(id) {
+            return None;
+        }
+        let container = self.fabric_container(id);
+        rows.iter().position(|row| row.container == container)
+    }
+
+    /// Every mod of the real selection with the objects its container hands out, for the threads
+    /// that cannot ask the model. Empty without the exact loader. What the model would count for a
+    /// mod is `None` here.
+    pub fn exact_mod_rows(&self) -> Vec<FabricModRow> {
+        let Some(exact) = &self.fabric_exact else {
+            return vec![];
+        };
+        let mut containers = self.fabric_containers();
+        for id in exact.keys().filter(|id| self.fabric_mod_present(id)) {
+            let container = self.fabric_container(id);
+            if !containers.contains(&container) {
+                containers.push(container);
+            }
+        }
+        let friendly = MethodRef {
+            owner: "net/fabricmc/loader/api/Version".into(),
+            name: "getFriendlyString".into(),
+            descriptor: "()Ljava/lang/String;".into(),
+        };
+        let row = |container: Value| {
+            let id = loader::container_id(&container)?;
+            let (builtin, version) = match self.exact_mod(&id) {
+                Some(exact) => (Some(false), exact.document["version"].as_str()),
+                None => {
+                    let builtin = self.id_only_metadata_class(&id);
+                    let version = (builtin == Some(true))
+                        .then(|| self.fabric_exact_builtins.get(&id).map(String::as_str))
+                        .flatten();
+                    (builtin, version)
+                }
+            };
+            let version = version
+                .and_then(|text| exact_version(&id, text))
+                .and_then(|value| {
+                    match crate::runtime::fabric_version::instance_call(&friendly, &value, &[]) {
+                        crate::runtime::fabric_version::Call::Answer(Ok(Value::Ref(Some(text)))) => {
+                            Some((value, text))
+                        }
+                        _ => None,
+                    }
+                });
+            Some(FabricModRow {
+                container,
+                metadata: builtin.map(|builtin| metadata(&id, builtin)),
+                version,
+            })
+        };
+        containers.into_iter().filter_map(row).collect()
     }
 
     fn exact_mod(&self, id: &str) -> Option<&FabricExactMod> {
@@ -2341,6 +2410,67 @@ mod tests {
             .unwrap();
             assert_eq!(host.unknown_host_call_count(), before + 1, "{id}");
         }
+    }
+
+    /// The rows for mod threads hold what the calls answer, and nothing where a call counts.
+    #[test]
+    fn mod_rows_are_what_the_calls_answer() {
+        assert_eq!(StdHost::default().exact_mod_rows(), vec![]);
+        let mut host = host();
+        // A mod is loaded when the launch has its metadata, exact or not.
+        for json in [FULL, MINIMAL, EMPTY_NAME, CLIENT, NESTED] {
+            let document: serde_json::Value = serde_json::from_str(json).unwrap();
+            let id = document["id"].as_str().unwrap().to_owned();
+            host.fabric_metadata.insert(id, document);
+        }
+        host.fabric_metadata.insert(
+            "decaf_no_version".to_owned(),
+            serde_json::json!({"schemaVersion": 1, "id": "decaf_no_version"}),
+        );
+        let rows = host.exact_mod_rows();
+        let (mut exact, mut unknown) = (0, 0);
+        for row in &rows {
+            let before = host.unknown_host_call_count();
+            let mut ask = |owner: &str, name: &str, descriptor: &str, receiver: &Value| {
+                let answer =
+                    host.fabric_exact_instance(&call(owner, name, descriptor), receiver, &[]);
+                let counted = host.unknown_host_call_count() != before;
+                (!counted).then(|| answer.unwrap().unwrap())
+            };
+            let metadata = ask(
+                CONTAINER_IMPL,
+                "getMetadata",
+                "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
+                &row.container,
+            );
+            assert_eq!(row.metadata, metadata);
+            let version = metadata.and_then(|metadata| {
+                ask(
+                    V1_MOD_METADATA,
+                    "getVersion",
+                    "()Lnet/fabricmc/loader/api/Version;",
+                    &metadata,
+                )
+            });
+            assert_eq!(
+                row.version.as_ref().map(|(value, _)| value),
+                version.as_ref()
+            );
+            match &row.version {
+                Some(_) => exact += 1,
+                None => unknown += 1,
+            }
+            let id = loader::container_id(&row.container).unwrap();
+            let at = host.exact_container_row(&rows, &id).unwrap();
+            assert_eq!(rows[at].container, row.container);
+        }
+        assert!(exact > 0 && unknown > 0, "{exact} {unknown}");
+        assert!(rows.iter().any(|row| {
+            row.version
+                .as_ref()
+                .is_some_and(|(_, text)| text == "1.2.3+build.4")
+        }));
+        assert_eq!(host.exact_container_row(&rows, "decaf_absent"), None);
     }
 
     /// `fabricloader` answers from the 0.20.1 jar's own document; its origin is counted.
