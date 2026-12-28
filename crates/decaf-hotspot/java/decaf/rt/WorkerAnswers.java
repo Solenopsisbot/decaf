@@ -68,6 +68,11 @@ public final class WorkerAnswers {
         if (!owner.equals(LOADER) || receiver == null || args.length != 1) return null;
         boolean container = name.equals("getModContainer") && desc.equals("(Ljava/lang/String;)Ljava/util/Optional;");
         if (!container && !(name.equals("isModLoaded") && desc.equals("(Ljava/lang/String;)Z"))) return null;
+        return ofLoader(container, receiver, args);
+    }
+
+    /** {@code getModContainer} or {@code isModLoaded}, also from the bridge's call by the loader's own class. */
+    private static Object ofLoader(boolean container, Object receiver, Object[] args) {
         Object id = args[0];
         if (id != null && Placeholders.isPlaceholder(id)) return null;
         if (!container) {

@@ -18,6 +18,22 @@ const LOADER_DESC: &str = "Lnet/fabricmc/loader/api/FabricLoader;";
 /// The installed session's route for `FabricLoader.getInstance()`.
 static LOADER_ROUTE: AtomicI32 = AtomicI32::new(NO_ROUTE);
 
+/// The questions about the mod list whose stubs are the loader object's own class, with whether
+/// each is `getModContainer`. A loader that crosses as a carrier asks through
+/// `WorkerAnswers.named` instead.
+const LOADER_MEMBERS: [(bool, &str, &str); 2] = [
+    (false, "isModLoaded", "(Ljava/lang/String;)Z"),
+    (
+        true,
+        "getModContainer",
+        "(Ljava/lang/String;)Ljava/util/Optional;",
+    ),
+];
+
+/// The installed session's routes for [`LOADER_MEMBERS`].
+static LOADER_MEMBER_ROUTES: [AtomicI32; LOADER_MEMBERS.len()] =
+    [const { AtomicI32::new(NO_ROUTE) }; LOADER_MEMBERS.len()];
+
 /// The getters on a mod's objects, each with the operation `WorkerAnswers.member` knows it by. A
 /// container, a metadata and a version cross as these classes, whose stubs call the bridge.
 const MEMBERS: [(jint, &str, &str, &str); 6] = [
@@ -81,6 +97,10 @@ pub(super) fn install(state: &State) {
     };
     let loader = route(LOADER, "getInstance", &format!("(){LOADER_DESC}"));
     LOADER_ROUTE.store(loader, Ordering::Release);
+    for (slot, (_, name, descriptor)) in LOADER_MEMBER_ROUTES.iter().zip(LOADER_MEMBERS) {
+        let owner = crate::loader::exact::LOADER_IMPL;
+        slot.store(route(owner, name, descriptor), Ordering::Release);
+    }
     for (slot, (_, owner, name, descriptor)) in MEMBER_ROUTES.iter().zip(MEMBERS) {
         slot.store(route(owner, name, descriptor), Ordering::Release);
     }
@@ -113,6 +133,11 @@ pub(super) fn answer(
             Some(at) => identifier(env, at, args),
             None => (id == LOADER_ROUTE.load(Ordering::Acquire)).then(|| loader(env))?,
         }
+    } else if let Some(at) = LOADER_MEMBER_ROUTES
+        .iter()
+        .position(|route| id == route.load(Ordering::Acquire))
+    {
+        of_loader(env, LOADER_MEMBERS[at].0, recv, args)
     } else {
         let at = MEMBER_ROUTES
             .iter()
@@ -278,6 +303,24 @@ fn ready_mods(env: &mut JNIEnv) -> Result<(), Fail> {
         )?;
     }
     Ok(())
+}
+
+/// One of [`LOADER_MEMBERS`], or null. The Java half asks the state whether `recv` is the loader.
+fn of_loader(env: &mut JNIEnv, container: bool, recv: &JObject, args: &JObjectArray) -> jobject {
+    worker_boundary(env, std::ptr::null_mut(), |env| {
+        env.call_static_method(
+            "decaf/rt/WorkerAnswers",
+            "ofLoader",
+            "(ZLjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+            &[
+                JValue::Bool(container.into()),
+                JValue::Object(recv),
+                JValue::Object(args),
+            ],
+        )
+        .and_then(|found| found.l())
+        .map_or(std::ptr::null_mut(), |found| found.into_raw())
+    })
 }
 
 /// One of [`MEMBERS`] on an object [`ready_mods`] made, or null. The lookup is Java's, before the

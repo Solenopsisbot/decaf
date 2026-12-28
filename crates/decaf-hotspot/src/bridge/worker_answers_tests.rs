@@ -18,7 +18,20 @@ public interface FabricLoader {
 "#;
 
 /// The classes a mod's objects cross as, with the generated stubs' calls.
-const MOD_SHIMS: [(&str, &str); 7] = [
+const MOD_SHIMS: [(&str, &str); 8] = [
+    (
+        "net/fabricmc/loader/impl/FabricLoaderImpl",
+        r#"public final class FabricLoaderImpl implements net.fabricmc.loader.api.FabricLoader {
+    private FabricLoaderImpl() {}
+    private Object call(String route, Object... args) {
+        return decaf.rt.Bridge.call(decaf.rt.SymbolicCall.route(Integer.getInteger("fixture." + route)), decaf.rt.Bridge.arg(this), args);
+    }
+    public boolean isModLoaded(String id) { return decaf.rt.Bridge.unZ(call("loaded", id)); }
+    @SuppressWarnings("unchecked")
+    public java.util.Optional<Object> getModContainer(String id) { return (java.util.Optional<Object>) call("container", id); }
+    public boolean isDevelopmentEnvironment() { return decaf.rt.Bridge.unZ(call("development")); }
+}"#,
+    ),
     (
         "net/minecraft/resources/Identifier",
         r#"public final class Identifier implements Comparable<Identifier> {
@@ -82,6 +95,10 @@ const MOD_SHIMS: [(&str, &str); 7] = [
 
 /// Their rows, which the small checked-in fact file leaves out.
 const MOD_FACTS: &str = "\
+C 0x31 net/fabricmc/loader/impl/FabricLoaderImpl java/lang/Object net/fabricmc/loader/api/FabricLoader known
+M 0x1 net/fabricmc/loader/impl/FabricLoaderImpl isModLoaded (Ljava/lang/String;)Z known
+M 0x1 net/fabricmc/loader/impl/FabricLoaderImpl getModContainer (Ljava/lang/String;)Ljava/util/Optional; known
+M 0x1 net/fabricmc/loader/impl/FabricLoaderImpl isDevelopmentEnvironment ()Z known
 C 0x21 net/fabricmc/loader/impl/ModContainerImpl java/lang/Object net/fabricmc/loader/api/ModContainer known
 M 0x1041 net/fabricmc/loader/impl/ModContainerImpl getMetadata ()Lnet/fabricmc/loader/api/metadata/ModMetadata; known
 C 0x30 net/fabricmc/loader/impl/metadata/V1ModMetadata java/lang/Object net/fabricmc/loader/api/metadata/ModMetadata known
@@ -120,6 +137,12 @@ public final class WorkerAnswersProbe {
         if (answer instanceof Throwable t) throw new AssertionError("failed", t);
         if (expected instanceof Boolean ? !expected.equals(answer) : expected != answer)
             throw new AssertionError(expected + " != " + answer);
+    }
+
+    /** Without the loader's real selection `readyLoader` makes nothing. */
+    public static void inexact() throws Exception {
+        WorkerAnswers.readyLoader();
+        notReady();
     }
 
     /** No answer without `readyLoader`, although dispatch has the object by now. */
@@ -217,6 +240,10 @@ public final class WorkerAnswersProbe {
         String owner = "net/fabricmc/loader/api/FabricLoader", desc = "(Ljava/lang/String;)Z";
         refused(onWorker(() -> Bridge.callNamed(owner, "isModLoaded", desc, new Object(), new Object[]{"fixture"}), "main"));
         refused(onWorker(() -> Bridge.callNamed(owner, "isModLoaded", "()Z", loader, new Object[0]), "main"));
+        int loaded = SymbolicCall.route(Integer.getInteger("fixture.loaded"));
+        refused(onWorker(() -> Bridge.call(loaded, new Object(), new Object[]{"fixture"}), "main"));
+        same(true, onWorker(() -> Bridge.call(loaded, loader, new Object[]{"fixture"}), "main"));
+        same(true, onWorker(() -> Bridge.callNamed(owner, "isModLoaded", desc, loader, new Object[]{"fixture"}), "main"));
     }
 
     /**
@@ -337,6 +364,24 @@ fn a_mod_thread_is_answered_only_from_what_the_launch_fixed() {
             "()Lnet/fabricmc/loader/api/FabricLoader;",
         ),
         route(
+            "loaded",
+            "impl/FabricLoaderImpl",
+            "isModLoaded",
+            "(Ljava/lang/String;)Z",
+        ),
+        route(
+            "container",
+            "impl/FabricLoaderImpl",
+            "getModContainer",
+            "(Ljava/lang/String;)Ljava/util/Optional;",
+        ),
+        route(
+            "development",
+            "impl/FabricLoaderImpl",
+            "isDevelopmentEnvironment",
+            "()Z",
+        ),
+        route(
             "metadata",
             "impl/ModContainerImpl",
             "getMetadata",
@@ -409,7 +454,6 @@ fn a_mod_thread_is_answered_only_from_what_the_launch_fixed() {
                     "version",
                 ][..],
             ),
-            // Without the loader's real selection `readyLoader` makes nothing.
             (false, &["inexact"]),
         ] {
             let host = if exact { exact_host() } else { StdHost::new() };
@@ -420,18 +464,14 @@ fn a_mod_thread_is_answered_only_from_what_the_launch_fixed() {
                 let (method, refusals) = match *step {
                     "notReady" => ("notReady", 2),
                     "ready" => ("ready", 0),
-                    "others" => ("others", 3),
+                    "others" => ("others", 4),
                     "container" => ("container", 1),
                     "identifiers" => ("identifiers", 0),
                     "identifiersRefused" => ("identifiersRefused", 4),
                     "links" => ("links", 0),
                     "linksInherited" => ("linksInherited", 1),
                     "version" => ("version", 0),
-                    _ => {
-                        env.call_static_method("decaf/rt/WorkerAnswers", "readyLoader", "()V", &[])
-                            .map_err(|_| crate::java_error(env))?;
-                        ("notReady", 2)
-                    }
+                    _ => ("inexact", 2),
                 };
                 env.call_static_method("decaf/rt/WorkerAnswersProbe", method, "()V", &[])
                     .map_err(|_| format!("{step}: {}", crate::java_error(env)))?;
