@@ -80,11 +80,30 @@ impl StdHost {
     /// Whether a counted call gave the mod a number: the neutral `0`, which nothing marks as made
     /// up, so a number the mod computes later may rest on it. A `boolean` is not one (a branch on
     /// it chooses between the mod's own numbers), nor is how much a `java.io` or `java.nio` call
-    /// moved, nor a field of `Vec3`, whose counted read never returns.
+    /// moved, nor a field of `Vec3`, whose counted read never returns. Nor is a `Math.random()`
+    /// that the calling method only compares ([`Self::note_compared_number`]).
     pub fn counted_call_gave_a_number(&self) -> bool {
-        self.unknown_host_calls.keys().any(|key| gave_a_number(key))
+        self.unknown_host_calls.iter().any(|(key, count)| {
+            gave_a_number(key) && !(key == RANDOM && *count <= self.unknown_host_calls.compared)
+        })
+    }
+
+    /// The next counted call is a `Math.random()` whose number its caller only compares, by a
+    /// proof over the caller's bytecode. It chooses between the mod's own numbers, as a `boolean`
+    /// does, and is part of none.
+    pub fn note_compared_number(&mut self) {
+        self.unknown_host_calls.compared += 1;
+    }
+
+    /// How many calls [`Self::note_compared_number`] announced. Such a call has no operand, so it
+    /// cannot write an object of the mod's either.
+    pub fn compared_numbers(&self) -> usize {
+        self.unknown_host_calls.compared
     }
 }
+
+/// The one call [`StdHost::note_compared_number`] is about.
+const RANDOM: &str = "java/lang/Math#random()D";
 
 /// [`StdHost::counted_call_gave_a_number`] for one `owner#name` + descriptor key.
 fn gave_a_number(key: &str) -> bool {
@@ -111,6 +130,7 @@ fn gave_a_number(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::Host;
 
     #[test]
     fn a_counted_number_is_told_from_everything_else() {
@@ -142,6 +162,30 @@ mod tests {
         ] {
             assert!(!gave_a_number(key), "{key}");
         }
+    }
+
+    #[test]
+    fn a_number_that_is_only_compared_is_not_one_the_mod_computes_with() {
+        let mut host = StdHost::default();
+        let random = crate::runtime::MethodRef {
+            owner: "java/lang/Math".into(),
+            name: "random".into(),
+            descriptor: "()D".into(),
+        };
+        host.note_compared_number();
+        host.unknown_operand_call(&random).unwrap();
+        assert!(!host.counted_call_gave_a_number());
+        let mark = host.unknown_calls_mark();
+        // One that is not proved, then a proved one: a rewind takes both back.
+        host.unknown_operand_call(&random).unwrap();
+        host.note_compared_number();
+        host.unknown_operand_call(&random).unwrap();
+        assert!(host.counted_call_gave_a_number());
+        host.rewind_unknown_calls(mark);
+        assert!(!host.counted_call_gave_a_number());
+        assert_eq!(host.compared_numbers(), 1);
+        host.unknown_operand_call(&random).unwrap();
+        assert!(host.counted_call_gave_a_number());
     }
 
     #[test]

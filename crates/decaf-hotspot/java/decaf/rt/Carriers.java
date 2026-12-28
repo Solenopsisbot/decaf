@@ -1379,12 +1379,25 @@ public final class Carriers {
                 "c070e2b7f9ae7ef8f533639e45d3af63dae248375752299c99e1f8f9e3281ae9");
     }
 
+    private static final String DETECTED_VERSION_SHIM =
+            "8a2d70236a28bee6d32e8d2fdae2718473e9913a3d9ef3c4c5e160cbcea3afbb";
+
     /** The fallback record carries this literal name even in a release installation.
      * Its random id, creation time and object identity never cross this path. */
     public static String builtInVersionName(Class<?> detected, Class<?> world) {
         if (!pinnedWorldVersion(world) || !pinnedVersionClass(detected, "net/minecraft/DetectedVersion",
-                "8a2d70236a28bee6d32e8d2fdae2718473e9913a3d9ef3c4c5e160cbcea3afbb")) return null;
+                DETECTED_VERSION_SHIM)) return null;
         return exactVersionQuery(null) ? "Development Version" : null;
+    }
+
+    /**
+     * The adjoining {@code DetectedVersion.tryDetectVersion().name()} off the dispatch thread. Null
+     * leaves both calls, which the dispatch thread always makes.
+     */
+    public static String detectedVersionName(Class<?> detected, Class<?> world) {
+        if (!Bridge.offDispatch() || !pinnedWorldVersion(world)
+                || !pinnedVersionClass(detected, "net/minecraft/DetectedVersion", DETECTED_VERSION_SHIM)) return null;
+        return WorkerAnswers.detectedVersionName();
     }
 
     public static int worldDataVersion(Object version, Class<?> data) {

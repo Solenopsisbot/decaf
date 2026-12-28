@@ -47,7 +47,11 @@ public final class Bridge {
     /** Compatibility for shims generated before library-method IDs were linked in the stub. */
     public static Object callNamed(String owner, String name, String desc, Object receiver,
             Object[] args) {
-        requireAdmitted();
+        if (offDispatch()) {
+            Object answer = WorkerAnswers.named(owner, name, desc, receiver, args);
+            if (answer != null) return answer;
+            checkAdmitted();
+        }
         var methods = NAMED.computeIfAbsent(owner, unused -> new ConcurrentHashMap<>());
         var signatures = methods.computeIfAbsent(name, unused -> new ConcurrentHashMap<>());
         Integer route = signatures.get(desc);
@@ -528,9 +532,12 @@ public final class Bridge {
      * dispatch thread refuses without mutating handle tables.
      */
     private static void requireAdmitted() {
-        if (Thread.currentThread() != dispatchThread || decaf.rt.sandbox.ModThreads.inTaskWindow()) {
-            checkAdmitted();
-        }
+        if (offDispatch()) checkAdmitted();
+    }
+
+    /** Any thread but the dispatch thread, and the dispatch thread inside a {@code TaskWindow}. */
+    static boolean offDispatch() {
+        return Thread.currentThread() != dispatchThread || decaf.rt.sandbox.ModThreads.inTaskWindow();
     }
 
     static {

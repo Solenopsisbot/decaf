@@ -102,7 +102,12 @@ public final class SymbolicCall {
         // the receiver's declared type, as the JVM selects it.
         Class<?> selectedOn = virtual ? type.parameterType(0) : info.getDeclaringClass();
         Class<?> declaring = declaring(selectedOn, info.getName(), info.getMethodType().parameterArray());
-        int declared = Bridge.declaredRoute(declaring.getName().replace('.', '/'), info.getName(),
+        String declaringName = declaring.getName().replace('.', '/');
+        // The mod named the declaring class itself, so the alias would be the stub's own route
+        // and parking it changes nothing: the call is the JVM's. Asking the bridge would only
+        // refuse the first call from a mod thread, and leave dispatch the legacy adapter there.
+        if (virtual && declaringName.equals(owner)) return original.asType(type);
+        int declared = Bridge.declaredRoute(declaringName, info.getName(),
                 info.getMethodType().toMethodDescriptorString());
         int alias = Bridge.alias(declared, owner);
         MethodHandle target = original.asType(type);

@@ -124,6 +124,20 @@ public final class Boundary {
 
     private static native int countBuilderWriteNative(Object builder, int present, String owner, String name, String desc);
 
+    /**
+     * {@code Math.random()} where {@code decaf.rt.ComparedNumbers} proved that the method only compares
+     * the number. It is counted as at any other site, and the host notes that no number came of it.
+     */
+    public static double comparedRandom() {
+        PluginCalls.counted("java/lang/Math#random()D");
+        if (countCompared("java/lang/Math", "random", "()D") == LATE_COUNT) {
+            throw decaf.rt.Refused.alreadyCounted("java/lang/Math#random()D: post-close count");
+        }
+        return 0.0;
+    }
+
+    private static native int countCompared(String owner, String name, String desc);
+
     /** {@link #count(String, String, String, int)} for a call whose operands were not classified: {@link #OTHER}. */
     static int count(String owner, String name, String desc) {
         return count(owner, name, desc, OTHER);
@@ -488,7 +502,14 @@ public final class Boundary {
     public static void checkManifestURL(String spec) {
         if (CALLER_WALKER.getCallerClass().getClassLoader() instanceof ModClassLoader mod
                 && mod.fabricSources() != null && mod.fabricSources().isManifest(spec)) return;
+        // The JDK's own handler, whose every use is checked again (Offline).
+        if (Offline.web(spec) && Offline.process()) return;
         throw Bridge.refuse("java/net/URL#<init>(Ljava/lang/String;)V");
+    }
+
+    /** The rewrite's check before {@code new DatagramSocket()}, which binds a port the kernel picks. */
+    public static void checkOfflineSocket() {
+        if (!Offline.process()) throw Bridge.refuse("java/net/DatagramSocket#<init>()V");
     }
 
     public static void refuseSubclass(String key) {
@@ -501,7 +522,7 @@ public final class Boundary {
      * host have bound by then, which this process does not reproduce.
      */
     public static void checkEphemeralPort(int port) {
-        if (port != 0) throw Bridge.refuse("java/net/ServerSocket#<init>(I)V");
+        if (port != 0 || !Offline.process()) throw Bridge.refuse("java/net/ServerSocket#<init>(I)V");
     }
 
     public static void checkInlineConstructor(String key) {
@@ -2367,6 +2388,11 @@ public final class Boundary {
                     if (opened != null) return opened.manifest();
                 }
                 return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+            } else if (owner.equals("java/net/DatagramSocket") || owner.equals("java/net/URLConnection")
+                    || owner.equals("java/net/HttpURLConnection")) {
+                if (!Offline.answers(receiver, name)) {
+                    return countedWithOperands(owner, name, desc, result, args);
+                }
             } else if (receiver instanceof Executor || receiver instanceof ThreadFactory ||
                     receiver instanceof java.net.http.HttpClient || receiver instanceof java.net.http.HttpClient.Builder) {
                 if (!Models.isLocalModel(receiver)) {

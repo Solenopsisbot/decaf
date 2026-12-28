@@ -39,6 +39,10 @@
 //! * a cast or an interface call to the interface a Mixin adds, a reflective or method-handle
 //!   write, and `Bridge.putField`, all of which refuse.
 //!
+//! A `Math.random()` that its caller only compares (`decaf.rt.ComparedNumbers`) is left out of
+//! both rules: it takes no operand and gives the mod no number to compute with. A mod thread may
+//! count one at any time, so it would otherwise forget another mod's numbers or not, by chance.
+//!
 //! Two ways of asking make the JVM itself throw, with no count and no refusal: a plain `putfield`
 //! of the `final` field and a call of `fromVector3d` on `Vec3`, which has no such method.
 //! `ModClassLoader` puts [`written`] before both. It ends this module for the session, from any
@@ -172,7 +176,9 @@ impl State {
         if arity != route.params.len() {
             return Ok(None);
         }
-        let now = (self.unknown_count(), self.raised.len());
+        // A `Math.random()` has no operand, so it writes no `Vec3`.
+        let writers = self.unknown_count() - self.backend.host().compared_numbers();
+        let now = (writers, self.raised.len());
         if self.vec3.look(now) && !self.vec3.number {
             self.vec3.number = self.backend.host().counted_call_gave_a_number();
         }

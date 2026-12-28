@@ -70,6 +70,7 @@ mod transfer;
 mod vanilla_statics;
 mod vec3_values;
 mod voxel_shapes;
+mod worker_answers;
 mod worker_files;
 pub use attachment_targets::player_cloned;
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
@@ -236,6 +237,10 @@ pub struct State {
     /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
     /// Released automatically when `State` drops at session end.
     session_pins: BTreeMap<i64, GlobalRef>,
+    /// Dispatch made the loader's object before any mod code ran (`worker_answers.rs`).
+    worker_loader_ready: bool,
+    /// The mods whose objects dispatch made then, by `WorkerAnswers`' row.
+    worker_mods: Vec<crate::runtime::FabricModRow>,
     /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
     /// `ItemAttributeModifiers.Display.Default` instance of the session.
     item_values: item_values::Session,
@@ -1724,6 +1729,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
         route.store(id.unwrap_or(NO_ROUTE), Ordering::Release);
     }
     KEY_CALL_MISSED.store(false, Ordering::Release);
+    worker_answers::install(&state);
     registration_effects::FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
     SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     let session_id = state.session_id;
@@ -2596,6 +2602,8 @@ impl State {
             schema_flag: Default::default(),
             server_class: None,
             session_pins: BTreeMap::new(),
+            worker_loader_ready: false,
+            worker_mods: vec![],
             item_values: item_values::Session::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
@@ -13413,6 +13421,9 @@ extern "system" fn call<'l>(
             Some(Fast::SendSuccess) | None => {}
         }
     }
+    if let Some(answer) = worker_answers::answer(&mut env, id, &recv, &args) {
+        return answer;
+    }
     let entered = Cell::new(false);
     let answer = native_object(
         &mut env,
@@ -15404,6 +15415,34 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
     methods.extend(lanes::natives());
     env.register_native_methods(class, &methods)
         .map_err(|e| format!("RegisterNatives: {e}"))?;
+    if let Ok(answers) = env.find_class("decaf/rt/WorkerAnswers") {
+        let answer_methods = [
+            native(
+                "readyLoader",
+                "()V",
+                worker_answers::ready_loader as *mut std::ffi::c_void,
+            ),
+            native(
+                "modLoaded",
+                "(Ljava/lang/Object;Ljava/lang/String;)I",
+                worker_answers::mod_loaded as *mut std::ffi::c_void,
+            ),
+            native(
+                "modContainer",
+                "(Ljava/lang/Object;Ljava/lang/String;)I",
+                worker_answers::mod_container as *mut std::ffi::c_void,
+            ),
+            native(
+                "pinnedVersion",
+                "()Z",
+                worker_answers::pinned_version as *mut std::ffi::c_void,
+            ),
+        ];
+        env.register_native_methods(&answers, &answer_methods)
+            .map_err(|e| format!("RegisterNatives WorkerAnswers: {e}"))?;
+    } else {
+        let _ = env.exception_clear();
+    }
     if let Ok(carriers) = env.find_class("decaf/rt/Carriers") {
         let carrier_methods = [
             native(

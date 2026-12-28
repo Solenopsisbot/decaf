@@ -1340,6 +1340,12 @@ public final class Rewrite {
             code.invokespecial(type, "<init>", ctor);
             return;
         }
+        if (site.owner.equals("java/net/DatagramSocket")) {
+            refuseSuper(code, site);
+            code.invokestatic(BOUNDARY, "checkOfflineSocket", MethodTypeDesc.of(CD_void));
+            code.invokespecial(type, "<init>", ctor);
+            return;
+        }
         if (site.owner.equals("java/util/Timer")) {
             // A Timer starts its worker inside <init>. Check the daemon
             // argument before the JDK sees it, including constructor refs.

@@ -130,8 +130,8 @@ mod fabric_flammable;
 mod server_views;
 pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactModList,
-    FabricExactOrigin, FabricExactRoot, FabricJarKind, fabric_exact_provides, fabric_exact_root,
-    fabric_version_display_class,
+    FabricExactOrigin, FabricExactRoot, FabricJarKind, FabricModRow, fabric_exact_provides,
+    fabric_exact_root, fabric_version_display_class,
 };
 mod fabric_game_rules;
 mod fabric_json;
@@ -263,6 +263,7 @@ mod jar_throwables;
 mod java_format;
 mod java_format_args;
 mod java_identifier;
+pub use java_identifier::IDENTIFIER_FACTORIES;
 mod java_immutable;
 mod java_math;
 pub use jar_components::{JarComponentType, content_json};
@@ -4790,6 +4791,9 @@ pub(crate) const IO_ANSWER_WRITES: bool = true;
 pub struct CountedCalls {
     calls: BTreeMap<String, usize>,
     total: usize,
+    /// How many of these answered a number that the calling method only compared
+    /// ([`StdHost::note_compared_number`]). It is here so that a rewind takes it back too.
+    compared: usize,
     /// Set only while an embedder asks for names ([`StdHost::start_counted_trace`]).
     trace: Option<CountedTrace>,
 }
