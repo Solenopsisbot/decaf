@@ -386,8 +386,7 @@ fn an_entrypoint_behind_unfinished_code_of_its_jar_is_marked() {
     let rt = runtime(&work);
     let source = write(
         &work.0.join("Users.java"),
-        r#"import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
-public class Users {
+        r#"public class Users {
     public static void load() { Loader.load(); }
     public static void touch() { Broken.touch(); }
     public static void own() { throw new AssertionError("its own"); }
@@ -404,17 +403,19 @@ class Broken {
     static int value = Integer.parseInt("x");
     static void touch() {}
 }
-class Library implements PreLaunchEntrypoint {
-    public Library() {}
-    public void onPreLaunch() {}
-    public static void main() { Loader.load(); }
-}
 class Library2 { public static void main() {} }
 class Apart { public static void main() {} }"#,
     );
+    let library = write(
+        &work.0.join("Library.java"),
+        r#"public class Library implements net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint {
+    public void onPreLaunch() {}
+    public static void main() { Loader.load(); }
+}"#,
+    );
     javac(
         &["-cp", rt.classes.to_str().unwrap()],
-        &[source],
+        &[source, library],
         &rt.fixture,
     );
     let file = |name: &'static str| (name, class(&rt.fixture, name));

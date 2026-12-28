@@ -852,7 +852,7 @@ impl HostContext<'_, '_> {
             })
             || !types.iter().all(|name| {
                 self.runtime.class(name).is_none()
-                    && !host.linked_classes.contains_key(*name)
+                    && !host.linked_classes.contains_key(name)
                     // `None` while some Mixin of the launch on it may be unseen.
                     && host.possible_mixins(name).is_some()
                     && host.target_unedited(name)
