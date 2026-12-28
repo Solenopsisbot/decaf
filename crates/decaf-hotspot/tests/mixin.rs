@@ -6072,6 +6072,52 @@ fn plugin_decision_from_a_counted_call_counts_the_targets() {
     assert!(counted(&report, "demo/Target"), "{report}");
 }
 
+/// A plugin that shares its jar with a counted one is not trusted, and the report names the jar.
+/// The jar is read from a folder of this process, which must not make two launches differ.
+#[test]
+fn a_shared_jar_is_reported_the_same_by_every_launch() {
+    let work = work("shared-jar");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        ("demo/Plug.java", &plugin("", "return Math.random() != 0;")),
+        (
+            "demo/Quiet.java",
+            &plugin("", "return true;").replace("class Plug", "class Quiet"),
+        ),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ]);
+    let jar = rt.jar(
+        "cp.jar",
+        json!({"schemaVersion":1,"id":"cp","version":"1","mixins":["cp.mixins.json","quiet.mixins.json"],
+               "entrypoints":{"main":["demo.Observe::run"]}}),
+        &["demo/Target", "demo/Observe", "demo/Plug", "demo/Quiet", "demo/mixin/OnlyMixin"],
+        vec![
+            (
+                "cp.mixins.json",
+                br#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin"]}"#
+                    .to_vec(),
+            ),
+            (
+                "quiet.mixins.json",
+                br#"{"required":true,"package":"demo.quiet","plugin":"demo.Quiet"}"#.to_vec(),
+            ),
+        ],
+    );
+    let [first, second] = [(); 2].map(|()| rt.launch(&[&jar], "main", true, ""));
+    let why = first["mixin"]["plugin_decisions"]["verdicts"]["demo.Quiet"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{first}"));
+    assert!(
+        why.starts_with("shares ") && why.contains(".jar with a counted") && !why.contains('/'),
+        "{why}"
+    );
+    assert_eq!(first["mixin"], second["mixin"]);
+}
+
 /// A plugin's `shouldApplyMixin` reads a counted reference call: `Integer.getInteger` answers
 /// a #705 placeholder, which the sandbox refuses where it would reach the plugin, naming the
 /// call (the interpreter refuses the same call at the plugin's `!= null`). Mixin's selection
