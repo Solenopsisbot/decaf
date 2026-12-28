@@ -66,6 +66,18 @@ pub fn real_entries_of_path(path: &std::path::Path) -> Result<Vec<(String, Vec<u
         .collect())
 }
 
+/// The bytes of the entry `name` of the jar at `path`, `None` when they cannot be read.
+pub fn entry_of_path(path: &std::path::Path, name: &str) -> Option<Vec<u8>> {
+    /// Of a small data file. A jar states an entry's size itself.
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    let mut bytes = Vec::new();
+    let entry = zip.by_name(name).ok()?;
+    entry.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= LIMIT).then_some(bytes)
+}
+
 /// One metadata entry a Fabric view rewrites.
 struct Rewrite {
     name: String,
@@ -235,6 +247,20 @@ mod tests {
             zip.write_all(bytes).unwrap();
         }
         zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn an_entry_is_read_from_the_jar_or_not_at_all() {
+        let folder = std::env::temp_dir().join(format!("decaf-entry-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("tags.jar");
+        let long = vec![b' '; 4 * 1024 * 1024 + 1];
+        std::fs::write(&path, jar(&[("a.json", b"{}"), ("long.json", &long)])).unwrap();
+        assert_eq!(entry_of_path(&path, "a.json"), Some(b"{}".to_vec()));
+        assert_eq!(entry_of_path(&path, "long.json"), None);
+        assert_eq!(entry_of_path(&path, "b.json"), None);
+        assert_eq!(entry_of_path(&folder.join("none.jar"), "a.json"), None);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     fn config(package: &str) -> Vec<u8> {

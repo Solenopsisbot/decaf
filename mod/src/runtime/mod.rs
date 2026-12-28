@@ -71,8 +71,8 @@ mod block_item_links;
 pub mod block_map_color;
 mod block_names;
 mod block_tags;
-mod built_ids;
 mod block_use;
+mod built_ids;
 pub use block_use::{
     BlockHitData, BlockUseContext, BlockUseOutcome, BlockUsePlayerData, BlockUseSide,
     InteractionItemContext, InteractionResultValue, MenuCloseOutcome, MenuEffect, OpenMenuEffect,
@@ -105,8 +105,8 @@ mod commons_lang;
 mod commons_pair;
 mod concurrent_sync;
 pub mod content;
-mod declarations_content;
 mod data_fix_references;
+mod declarations_content;
 mod default_language;
 pub mod dependencies;
 mod description_id;

@@ -66,6 +66,18 @@ pub fn real_entries_of_path(path: &std::path::Path) -> Result<Vec<(String, Vec<u
         .collect())
 }
 
+/// The bytes of the entry `name` of the jar at `path`, `None` when they cannot be read.
+pub fn entry_of_path(path: &std::path::Path, name: &str) -> Option<Vec<u8>> {
+    /// Of a small data file. A jar states an entry's size itself.
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    let mut bytes = Vec::new();
+    let entry = zip.by_name(name).ok()?;
+    entry.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= LIMIT).then_some(bytes)
+}
+
 /// One metadata entry a Fabric view rewrites.
 struct Rewrite {
     name: String,

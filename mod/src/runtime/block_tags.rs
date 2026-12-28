@@ -9,7 +9,7 @@
 //! up their `values`. A name in one of them stays in the tag unless a later file says `replace`.
 //! So a name counts as listed only while every file of the tag this launch's jars hold is read
 //! here, and none replaces. A file with a key this does not know (`fabric:load_conditions`), one
-//! that was not kept or not parsed, and one in a folder of its own (an overlay, a built-in pack a
+//! that cannot be read or parsed, and one in a folder of its own (an overlay, a built-in pack a
 //! player may turn on) leave the whole tag undecided. A data pack of the world's is not in a jar:
 //! it changes the tag for both games.
 //!
@@ -28,33 +28,44 @@ const ASKED: [(&str, &[&str]); 2] = [(DOORS, &["minecraft:wooden_doors"]), (FENC
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModBlockTags(BTreeMap<&'static str, BTreeSet<String>>);
 
-/// Every file of one tag: `None` once one of them may leave out what another adds.
-type Files = BTreeMap<String, Option<BTreeSet<String>>>;
+/// The files of each tag: the jar, the entry's name, and whether it is the jar's own data.
+type Files<'a> = BTreeMap<String, Vec<(usize, &'a str, bool)>>;
 
 impl ModBlockTags {
-    /// The tags of a launch that selected `jars`, nested ones among them.
-    pub fn of<'a>(jars: impl IntoIterator<Item = &'a NativeJar>) -> Self {
+    /// The tags of a launch that selected `jars`, nested ones among them. `unkept` reads an entry
+    /// of the jar with that index whose bytes the model does not hold: a jar past its resource
+    /// budget keeps the names alone.
+    pub fn of<'a>(
+        jars: impl IntoIterator<Item = &'a NativeJar>,
+        unkept: impl Fn(usize, &str) -> Option<Vec<u8>>,
+    ) -> Self {
+        let jars: Vec<&NativeJar> = jars.into_iter().collect();
         let mut files = Files::new();
-        for jar in jars {
+        for (index, jar) in jars.iter().enumerate() {
             for name in jar.resources.keys() {
-                let Some((tag, of_the_jar)) = tag_of(name) else {
-                    continue;
-                };
-                let values = of_the_jar
-                    .then(|| jar.resource_bytes.get(name))
-                    .flatten()
-                    .and_then(|bytes| values(&bytes.transient()));
-                let held = files.entry(tag).or_insert_with(|| Some(BTreeSet::new()));
-                *held = held.take().zip(values).map(|(mut held, values)| {
-                    held.extend(values);
-                    held
-                });
+                if let Some((tag, own)) = tag_of(name) {
+                    files.entry(tag).or_default().push((index, name, own));
+                }
             }
         }
+        // The values of every file of a tag, `None` once one may leave out what another adds.
+        let read = |tag: &str| {
+            let mut all = BTreeSet::new();
+            for &(index, name, own) in files.get(tag).into_iter().flatten() {
+                if !own {
+                    return None;
+                }
+                all.extend(match jars[index].resource_bytes.get(name) {
+                    Some(bytes) => values(&bytes.transient()),
+                    None => values(&unkept(index, name)?),
+                }?);
+            }
+            Some(all)
+        };
         Self(
             ASKED
                 .into_iter()
-                .map(|(tag, vanilla)| (tag, members(&files, tag, vanilla)))
+                .map(|(tag, vanilla)| (tag, members(&read, tag, vanilla)))
                 .collect(),
         )
     }
@@ -104,24 +115,27 @@ fn values(bytes: &[u8]) -> Option<BTreeSet<String>> {
 }
 
 /// The blocks `tag` has by the files that are decided, following the tags they name.
-fn members(files: &Files, tag: &str, vanilla: &[&str]) -> BTreeSet<String> {
+fn members(
+    read: &impl Fn(&str) -> Option<BTreeSet<String>>,
+    tag: &str,
+    vanilla: &[&str],
+) -> BTreeSet<String> {
     let mut blocks = BTreeSet::new();
-    let mut seen = BTreeSet::new();
-    let mut open: Vec<String> = vec![tag.to_owned()];
+    let mut seen = BTreeSet::from([tag.to_owned()]);
     // A file that replaces the tag drops the tags vanilla's names too.
-    if !matches!(files.get(tag), Some(None)) {
-        open.extend(vanilla.iter().map(|tag| (*tag).to_owned()));
-    }
-    while let Some(tag) = open.pop() {
-        if !seen.insert(tag.clone()) {
-            continue;
-        }
-        for name in files.get(&tag).into_iter().flatten().flatten() {
-            match name.strip_prefix('#') {
-                Some(tag) => open.push(tag.to_owned()),
-                None => {
-                    blocks.insert(name.clone());
-                }
+    let Some(own) = read(tag) else {
+        return blocks;
+    };
+    let mut open: Vec<String> = own.into_iter().collect();
+    open.extend(vanilla.iter().map(|tag| format!("#{tag}")));
+    while let Some(name) = open.pop() {
+        match name.strip_prefix('#') {
+            Some(tag) if seen.insert(tag.to_owned()) => {
+                open.extend(read(tag).into_iter().flatten())
+            }
+            Some(_) => {}
+            None => {
+                blocks.insert(name);
             }
         }
     }
@@ -168,7 +182,7 @@ mod tests {
 
     #[test]
     fn a_name_is_found_in_the_tag_and_in_the_tags_it_names() {
-        let tags = ModBlockTags::of(&[
+        let jars = [
             jar(&[(
                 DOOR_FILE,
                 r##"{"values": ["demo:iron_gate", "#demo:doors"]}"##,
@@ -188,7 +202,8 @@ mod tests {
                     r#"{"values": ["demo:old"]}"#,
                 ),
             ]),
-        ]);
+        ];
+        let tags = ModBlockTags::of(&jars, |_, _| None);
         for listed in [
             "demo:iron_gate",
             "demo:oak",
@@ -207,7 +222,7 @@ mod tests {
     fn a_tag_with_a_file_that_is_not_plainly_added_lists_nothing() {
         let plain = (WOODEN, r#"{"values": ["demo:oak"]}"#);
         let listed = |other: (&str, &str)| {
-            ModBlockTags::of(&[jar(&[plain]), jar(&[other])]).lists(DOORS, "demo:oak")
+            ModBlockTags::of(&[jar(&[plain]), jar(&[other])], |_, _| None).lists(DOORS, "demo:oak")
         };
         assert!(listed((WOODEN, r#"{"values": []}"#)));
         for other in [
@@ -223,8 +238,15 @@ mod tests {
         ] {
             assert!(!listed(other), "{other:?}");
         }
-        let mut unread = jar(&[plain]);
-        unread.resource_bytes.clear();
-        assert!(!ModBlockTags::of(&[unread]).lists(DOORS, "demo:oak"));
+        // The other jar of the tag kept no bytes: its file is read again, or the tag is not known.
+        let mut unkept = jar(&[(WOODEN, "")]);
+        unkept.resource_bytes.clear();
+        let jars = [jar(&[plain]), unkept];
+        assert!(!ModBlockTags::of(&jars, |_, _| None).lists(DOORS, "demo:oak"));
+        let tags = ModBlockTags::of(&jars, |jar, name| {
+            assert_eq!((jar, name), (1, WOODEN));
+            Some(br#"{"values": ["demo:elm"]}"#.to_vec())
+        });
+        assert!(tags.lists(DOORS, "demo:oak") && tags.lists(DOORS, "demo:elm"));
     }
 }

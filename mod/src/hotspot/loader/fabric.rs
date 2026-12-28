@@ -1836,7 +1836,9 @@ fn resolve(
     host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
     config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
     // The game's mobs know a mod's door and gate by a tag; the real ones by the block's class.
-    host.set_mod_block_tags(ModBlockTags::of(&providers));
+    host.set_mod_block_tags(ModBlockTags::of(&providers, |jar, name| {
+        super::fabric_view::entry_of_path(Path::new(&urls[jar]), name)
+    }));
     // The default language of the same game, unless a mod's jar may change what it was read from.
     if client_game_names && let Some(input) = &config.client_version {
         match input.language().beside(&providers) {

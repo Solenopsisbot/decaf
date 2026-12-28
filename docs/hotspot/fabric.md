@@ -1383,6 +1383,10 @@ Integration 1220a (review P2-1) closes that gap: `withhold` calls `StdHost::seal
 entries held at that point once each, as before. After it, every answered `add`, `remove` or `clear` is still applied
 as the impl would apply it, and is also counted under the same key.
 
+A declared block does take the odds its mod gave it where a vanilla block has the same ones and is otherwise the same
+block: its declaration names that block as the template (`fire_twins.rs`), and the entry is not counted. Every other
+entry is, now also in a launch without a game, whose driver and offline probe seal before their report.
+
 The impl's constructor also registers a cache-clearing `TAGS_LOADED` listener. No mod can observe that listener
 without reflection into a shim.
 
