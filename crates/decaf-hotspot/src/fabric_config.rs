@@ -1,4 +1,4 @@
-//! Explicit Fabric CLI inputs. Only the requested client jar is read here.
+//! Explicit Fabric CLI inputs. Only the requested game jar is read here.
 use horizon_native_java::{DefaultLanguage, NativeJar, StdHost};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,7 +14,7 @@ pub(crate) struct ClientVersion {
     /// Every entry name, one per line, in the central directory's order. Names only: they give
     /// the client's builtin `minecraft` container its root (`loader/builtin_roots.rs`).
     names: Arc<str>,
-    /// The bytes of the few entries a mod may read through that root ([`Self::READABLE`]).
+    /// The bytes of the few entries a mod may read through that root ([`READABLE`]).
     data: Arc<[(String, Vec<u8>)]>,
     /// The keys of the default `Language`, from [`Self::LANGUAGE_FILES`]. Their text is not kept.
     language: DefaultLanguage,
@@ -25,12 +25,6 @@ impl ClientVersion {
     const ENTRY: &str = "70444a856374443fbd57e4b23e9acfdd50309b25906ced3e3cf658abf25dd3ae";
     /// SHA-256 of [`Self::names`] over that jar: 34,227 names, each followed by a newline.
     const NAMES: &str = "2616c63acb3493adc5cc4ce248bf3b4307bdcf66625ccfb490197429f72149a6";
-    /// The only entries whose bytes are kept: Moog's Structure Lib (`Files.readString`) and
-    /// Cristel Lib (`Files.newInputStream`) read the game's own structure sets.
-    const READABLE: &str = "data/minecraft/worldgen/structure_set/";
-    /// SHA-256 of [`Self::data`] over that jar: for each of the 21 `.json` entries under
-    /// [`Self::READABLE`], in the jar's order, its name, a newline and its 7,882 bytes in all.
-    const DATA: &str = "839e559a52242e7376a7fc85a02d2a76dbd8e3ece4d1b89173d9da48df82dde2";
     /// What `Language.loadDefault` reads, with each size.
     const LANGUAGE_FILES: [(&str, u64); 2] = [
         ("assets/minecraft/lang/en_us.json", 546_577),
@@ -67,26 +61,7 @@ impl ClientVersion {
         if format!("{:x}", Sha256::digest(&names)) != Self::NAMES {
             return Err("changed 26.3 client entry names".into());
         }
-        let mut data = Vec::new();
-        let mut hash = Sha256::new();
-        for name in names
-            .lines()
-            .filter(|name| name.starts_with(Self::READABLE) && name.ends_with(".json"))
-        {
-            let mut bytes = Vec::new();
-            jar.by_name(name)
-                .map_err(|e| e.to_string())?
-                .take(1794 + 1) // the largest, bounded as above
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
-            hash.update(name);
-            hash.update(b"\n");
-            hash.update(&bytes);
-            data.push((name.to_owned(), bytes));
-        }
-        if format!("{:x}", hash.finalize()) != Self::DATA {
-            return Err("changed 26.3 client structure sets".into());
-        }
+        let data = structure_sets(&mut jar)?;
         let mut files = Vec::new();
         let mut hash = Sha256::new();
         for (name, size) in Self::LANGUAGE_FILES {
@@ -128,6 +103,88 @@ impl ClientVersion {
     /// The default `Language` of a launch with no other copy of its files.
     pub fn language(&self) -> &DefaultLanguage {
         &self.language
+    }
+}
+
+/// The only game jar entries whose bytes are kept: Moog's Structure Lib (`Files.readString`) and
+/// Cristel Lib (`Files.newInputStream`) read the game's own structure sets.
+const READABLE: &str = "data/minecraft/worldgen/structure_set/";
+/// SHA-256 over the 21 `.json` entries under [`READABLE`], the same in the 26.3 client and server
+/// game jars: for each, in the jar's order, its name, a newline and its bytes (7,882 in all).
+const STRUCTURE_SETS: &str = "839e559a52242e7376a7fc85a02d2a76dbd8e3ece4d1b89173d9da48df82dde2";
+
+/// The names and bytes of the structure sets in a 26.3 game jar, checked against
+/// [`STRUCTURE_SETS`].
+fn structure_sets<R: Read + std::io::Seek>(
+    jar: &mut zip::ZipArchive<R>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut data = Vec::new();
+    let mut hash = Sha256::new();
+    for i in 0..jar.len() {
+        let entry = jar.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        if !name.starts_with(READABLE) || !name.ends_with(".json") {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry
+            .take(1794 + 1) // the largest, bounded against a replacement after the jar's check
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        hash.update(&name);
+        hash.update(b"\n");
+        hash.update(&bytes);
+        data.push((name, bytes));
+    }
+    if format!("{:x}", hash.finalize()) != STRUCTURE_SETS {
+        return Err("changed 26.3 structure sets".into());
+    }
+    Ok(data)
+}
+
+/// The dedicated server's own game jar (`--fabric-server-game-jar`), for the few entries a mod may
+/// read through the builtin `minecraft` container. Its names are the committed index's
+/// (`loader/builtin_roots.rs`), which was taken from this very jar.
+#[derive(Clone)]
+pub(crate) struct ServerGame(Arc<[(String, Vec<u8>)]>);
+
+impl ServerGame {
+    /// Where the bundled `server.jar` holds the game jar it extracts and runs.
+    const BUNDLED: &str = "META-INF/versions/26.3/server-26.3.jar";
+    /// The game jar's size, which bounds what is read from a bundle.
+    const SIZE: u64 = 26_652_008;
+
+    /// `path` is the game jar itself or the `server.jar` that bundles it. Nothing else is read
+    /// before the game jar's SHA-256 is the index's.
+    pub fn read(path: &str) -> Result<Self, String> {
+        let mut bytes = Vec::new();
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let bundled = zip::ZipArchive::new(&mut file).ok().and_then(|mut jar| {
+            let entry = jar.by_name(Self::BUNDLED).ok()?;
+            Some(entry.take(Self::SIZE + 1).read_to_end(&mut bytes))
+        });
+        match bundled {
+            Some(read) => read.map_err(|e| e.to_string())?,
+            None => {
+                std::io::Seek::rewind(&mut file).map_err(|e| e.to_string())?;
+                file.take(Self::SIZE + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?
+            }
+        };
+        if format!("{:x}", Sha256::digest(&bytes))
+            != crate::loader::builtin_roots::INDEX_GAME_JAR_SHA256
+        {
+            return Err("expected the pinned 26.3 server game jar, or its server.jar".into());
+        }
+        let mut jar =
+            zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        Ok(Self(structure_sets(&mut jar)?.into()))
+    }
+
+    /// Entry names and their exact bytes, in the jar's order.
+    pub fn data(&self) -> &[(String, Vec<u8>)] {
+        &self.0
     }
 }
 
@@ -236,6 +293,8 @@ pub(crate) struct FabricConfig {
     /// Also declare the four Fabric data generation and game test inputs absent.
     pub play_client: bool,
     pub client_version: Option<ClientVersion>,
+    /// `--fabric-server-game-jar`.
+    pub server_game: Option<ServerGame>,
     pub install_view: Option<InstallView>,
 }
 
@@ -360,6 +419,7 @@ impl FabricConfig {
             && !self.production_client
             && !self.play_client
             && self.client_version.is_none()
+            && self.server_game.is_none()
             && self.install_view.is_none()
     }
 
@@ -402,6 +462,11 @@ impl FabricConfig {
         if self.client_version.is_some() {
             report["fabric_client_version_input"] = json!({
                 "client_sha256": ClientVersion::JAR, "entry_sha256": ClientVersion::ENTRY
+            });
+        }
+        if self.server_game.is_some() {
+            report["fabric_server_game_input"] = json!({
+                "game_sha256": crate::loader::builtin_roots::INDEX_GAME_JAR_SHA256
             });
         }
         if let Some(view) = &self.install_view {
@@ -467,6 +532,9 @@ impl FabricConfig {
             }
             if self.client_version.is_some() {
                 manifest = json!({"client_version": ClientVersion::ENTRY, "config": manifest});
+            }
+            if self.server_game.is_some() {
+                manifest = json!({"server_game": STRUCTURE_SETS, "config": manifest});
             }
             // Only that there is one. A view changes no answer: it lets the version lookup give
             // its one answer, or not. Its text changes with every log file in the game folder.
@@ -535,11 +603,41 @@ mod tests {
         let total: usize = input.data().iter().map(|(_, bytes)| bytes.len()).sum();
         assert_eq!(total, 7882);
         for (name, bytes) in input.data() {
-            assert!(name.starts_with(ClientVersion::READABLE), "{name}");
+            assert!(name.starts_with(READABLE), "{name}");
             assert!(input.names().lines().any(|line| line == name), "{name}");
             let set: Value = serde_json::from_slice(bytes).unwrap();
             assert!(set["placement"]["type"].is_string(), "{name}");
         }
+    }
+
+    /// The game jar is the one the committed name index was taken from, and no other file is read.
+    /// The second half needs the real `server.jar`, never committed (`DECAF_FABRIC_SERVER_JAR`).
+    #[test]
+    fn the_server_jar_gives_its_structure_sets_only_at_the_pinned_hash() {
+        use std::io::Write;
+        let fake = tempfile::NamedTempFile::new().unwrap();
+        assert!(ServerGame::read(fake.path().to_str().unwrap()).is_err());
+        // A bundle whose inner jar is not the pinned one, though it holds a structure set.
+        let mut inner = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        inner
+            .start_file(format!("{READABLE}villages.json"), options)
+            .unwrap();
+        inner.write_all(b"{}").unwrap();
+        let inner = inner.finish().unwrap().into_inner();
+        let mut bundle = zip::ZipWriter::new(fake.reopen().unwrap());
+        bundle.start_file(ServerGame::BUNDLED, options).unwrap();
+        bundle.write_all(&inner).unwrap();
+        bundle.finish().unwrap();
+        assert!(ServerGame::read(fake.path().to_str().unwrap()).is_err());
+        let Some(path) = std::env::var_os("DECAF_FABRIC_SERVER_JAR") else {
+            eprintln!("skipped: needs DECAF_FABRIC_SERVER_JAR");
+            return;
+        };
+        let game = ServerGame::read(path.to_str().unwrap()).unwrap();
+        assert_eq!(game.data().len(), 21);
+        let total: usize = game.data().iter().map(|(_, bytes)| bytes.len()).sum();
+        assert_eq!(total, 7882);
     }
 
     /// Needs the real client jar, as above.

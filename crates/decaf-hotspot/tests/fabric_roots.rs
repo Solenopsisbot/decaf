@@ -1370,9 +1370,34 @@ fn a_client_reads_the_games_structure_sets_and_nothing_else() {
         eprintln!("skipped: needs DECAF_FABRIC_CLIENT_JAR");
         return;
     };
+    let game = fs::read(&client).unwrap();
+    reads_the_structure_sets(game, |inputs, jars| launch_client(inputs, &client, jars));
+}
+
+/// The same on a server whose launcher names its `server.jar`.
+#[test]
+fn a_server_reads_the_named_games_structure_sets_and_nothing_else() {
+    let Some(server) = std::env::var_os("DECAF_FABRIC_SERVER_JAR").map(PathBuf::from) else {
+        eprintln!("skipped: needs DECAF_FABRIC_SERVER_JAR");
+        return;
+    };
+    let mut bundle = zip::ZipArchive::new(fs::File::open(&server).unwrap()).unwrap();
+    let mut game = Vec::new();
+    let mut entry = bundle
+        .by_name("META-INF/versions/26.3/server-26.3.jar")
+        .unwrap();
+    std::io::Read::read_to_end(&mut entry, &mut game).unwrap();
+    reads_the_structure_sets(game, |inputs, jars| {
+        let mut args: Vec<PathBuf> = vec!["--fabric-server-game-jar".into(), server.clone()];
+        args.extend_from_slice(jars);
+        launch(inputs, "fabric", &args)
+    });
+}
+
+fn reads_the_structure_sets(game: Vec<u8>, launch: impl Fn(&Inputs, &[PathBuf]) -> Value) {
     let Some(inputs) = inputs() else { return };
     // The real jar's own files, as Java literals (names and texts are ASCII JSON).
-    let mut game = zip::ZipArchive::new(fs::File::open(&client).unwrap()).unwrap();
+    let mut game = zip::ZipArchive::new(Cursor::new(game)).unwrap();
     let mut expected = String::new();
     let mut count = 0;
     for i in 0..game.len() {
@@ -1494,7 +1519,7 @@ public class SetsProbe implements net.fabricmc.api.ModInitializer {{
             ]),
         )
         .unwrap();
-        let report = launch_client(&inputs, &client, std::slice::from_ref(&probe));
+        let report = launch(&inputs, std::slice::from_ref(&probe));
         // A counted String or array cannot carry a placeholder. Its call must refuse
         // even if the probe discards the result. A stream can carry a placeholder,
         // and an unused long is counted without stopping the caller.

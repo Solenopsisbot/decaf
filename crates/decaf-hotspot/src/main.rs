@@ -206,6 +206,15 @@ fn parse_args() -> Args {
                 }
                 _ => a.config_error = Some("--fabric-client-version-jar expects one file".into()),
             },
+            "--fabric-server-game-jar" => match it.next_if(|v| !v.starts_with("--")) {
+                Some(path) if a.fabric_config.server_game.is_none() => {
+                    match fabric_config::ServerGame::read(&path) {
+                        Ok(input) => a.fabric_config.server_game = Some(input),
+                        Err(e) => a.config_error = Some(format!("--fabric-server-game-jar: {e}")),
+                    }
+                }
+                _ => a.config_error = Some("--fabric-server-game-jar expects one file".into()),
+            },
             "--fabric-install-view" => match it.next_if(|v| !v.starts_with("--")) {
                 Some(path) if a.fabric_config.install_view.is_none() => {
                     match fabric_config::InstallView::read(&path) {
@@ -302,6 +311,11 @@ fn parse_args() -> Args {
             "--fabric-client-version-jar requires --fabric-production-client with a real JVM"
                 .into(),
         );
+    }
+    if a.fabric_config.server_game.is_some()
+        && !matches!(a.kind.as_str(), "fabric" | "preLaunch,main,server")
+    {
+        a.config_error = Some("--fabric-server-game-jar requires a Fabric server launch".into());
     }
     if a.fabric_config.production_client
         && (a.cmd != "run" || a.kind != "fabric-client" || a.facts_json)
