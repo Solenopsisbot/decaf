@@ -80,7 +80,9 @@ pub(super) mod text;
 // library dispatch.
 #[path = "client_registrations.rs"]
 mod client_registrations;
-pub(crate) use client_registrations::{IdMapper, id_mapper_registrations, is_id_mapper_handle};
+pub(crate) use client_registrations::{
+    IdMapper, id_mapper_registrations, is_id_mapper_handle, simple_particle,
+};
 #[path = "client_config.rs"]
 mod config;
 // `Font.width` / `Font.split`: the glyph model and the embedder's answers.

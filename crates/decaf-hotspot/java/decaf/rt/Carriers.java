@@ -274,6 +274,27 @@ public final class Carriers {
         }
     }
 
+    /** What {@code FabricParticleTypes.simple} makes, and all it inherits. None has a field a mod can read. */
+    static boolean isFabricSimpleParticleShim(Class<?> cls) {
+        try {
+            String particles = "net/minecraft/core/particles/";
+            Class<?> simple = load(particles + "SimpleParticleType");
+            Class<?> type = load(particles + "ParticleType");
+            Class<?> options = load(particles + "ParticleOptions");
+            return cls != null && cls == load("net/fabricmc/fabric/api/particle/v1/FabricParticleTypes$1")
+                    && cls.getSuperclass() == simple && cls.getInterfaces().length == 0
+                    && simple.getSuperclass() == type && Arrays.equals(simple.getInterfaces(), new Class<?>[] { options })
+                    && type.getSuperclass() == Object.class && type.getInterfaces().length == 0
+                    && options.getInterfaces().length == 0
+                    && pinnedClass(cls, "29aa6ec00e642790c7c271e4b066f06a5327309077c2a78c2969250386f2e3b3")
+                    && pinnedClass(simple, "b4715cafeeccdd00316d9a74474504238039e01445e5152a3e2e1097c8392a79")
+                    && pinnedClass(type, "d4b5c102e2fe938e70e9980620008f6ebcc36962e3a49a888d7d80881ba208dc")
+                    && pinnedClass(options, "31582534174b2e2b9d64c148a06892aebdf9a7b81bd560432f7223526bdbb3e3");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Only the audited Fabric surface has these exact inheritance and
     // storage edges. The two interfaces are shims whose defaults route
     // to Bridge.call. No library default can observe a bare instance.

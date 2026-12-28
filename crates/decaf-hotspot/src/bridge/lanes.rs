@@ -366,6 +366,20 @@ macro_rules! lane {
                             return Ok(stream);
                         }
                     }
+                    if super::empty_stack::candidate(&route) && recv == 0
+                        && let Some(answer) = s.empty_stack_field(env, &route)?
+                    {
+                        return Ok(answer);
+                    }
+                    if super::particles::candidate(&route) && recv == 0 && args.len() == route.params.len() {
+                        let mut values = Vec::with_capacity(args.len());
+                        for (&ty, &raw) in route.param_codes.iter().zip(args.iter()) {
+                            values.push(value(&s.handles, ty, raw)?);
+                        }
+                        if let Some(particle) = s.fabric_particle(&route, &values) {
+                            return Ok(particle);
+                        }
+                    }
                     if super::block_entities::constructor(&route) && s.registry_initialization == Some(true)
                         && s.supports_transfer_api() {
                         s.require_initialized("net/minecraft/core/Holder$Reference")?;

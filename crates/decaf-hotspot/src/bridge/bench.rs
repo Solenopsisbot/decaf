@@ -858,6 +858,8 @@ mod tests {
             | "vanilla_entity_type_identity"
             | "vanilla_entity_type_selection_at_set_construction"
             | "registry_keys_answer_only_a_registered_id"
+            | "fabrics_simple_particles_are_objects_of_its_class"
+            | "the_empty_stack_field_is_one_object"
             | "the_dispenser_map_answers_only_the_vanilla_brush"
             | "identifier_registration_dispatches_once"
             | "resource_key_sessions"
@@ -883,6 +885,8 @@ mod tests {
                 | "review_w1220_p4_define_id_on_an_interface_is_not_answered"
                 | "voxel_shape_for_all_boxes"
                 | "registry_keys_answer_only_a_registered_id"
+                | "fabrics_simple_particles_are_objects_of_its_class"
+                | "the_empty_stack_field_is_one_object"
                 | "equipment_damage_literals"
         ) {
             let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
@@ -909,6 +913,10 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/entitydata/EntityDataProbe.java"));
             } else if test == "registry_keys_answer_only_a_registered_id" {
                 javac.arg(crate_dir.join("tests/fixtures/registration/RegistryKeysProbe.java"));
+            } else if test == "the_empty_stack_field_is_one_object" {
+                javac.arg(crate_dir.join("tests/fixtures/registration/EmptyStackProbe.java"));
+            } else if test == "fabrics_simple_particles_are_objects_of_its_class" {
+                javac.arg(crate_dir.join("tests/fixtures/registration/FabricParticleProbe.java"));
             } else if test == "equipment_damage_literals" {
                 javac.arg(crate_dir.join("tests/fixtures/items/EquipmentLiteralsProbe.java"));
             } else if test == "voxel_shape_for_all_boxes" {
@@ -3820,6 +3828,97 @@ mod tests {
             )
             .map_err(|_| crate::java_error(env))?;
             refused(env, &late, &id, "an unread Mixin");
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: no active session or attached thread remains.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// `FabricParticleTypes.simple` makes and registers objects of Fabric's class on a server.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn fabrics_simple_particles_are_objects_of_its_class() {
+        const PROBE: &str = "fixture/registry/FabricParticleProbe";
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims(
+            "fabrics_simple_particles_are_objects_of_its_class",
+            Some(&dir),
+        ) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: every local reference remains inside this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let host = StdHost::with_counted_history().with_environment_type("SERVER");
+            let _session = install(State::try_new(host, facts)?);
+            let total = || with(|state| state.backend.host().unknown_host_call_count());
+            let before = total();
+            env.call_static_method(PROBE, "made", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(total(), before, "nothing was counted");
+
+            // A Mixin selection that is not read yet may hold one on the constructor.
+            with(|state| {
+                let mixins = horizon_native_java::GameMixins::Pending;
+                state.backend.host().install_game_mixins(mixins);
+            });
+            let _ = env
+                .call_static_method(PROBE, "one", "()Ljava/lang/Object;", &[])
+                .map_err(|_| crate::java_error(env));
+            assert!(total() > before, "pending Mixins");
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: no active session or attached thread remains.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// `ItemStack.EMPTY` is one Java object, and no other empty stack crosses as it.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn the_empty_stack_field_is_one_object() {
+        const PROBE: &str = "fixture/registry/EmptyStackProbe";
+        const STACK: &str = "Lnet/minecraft/world/item/ItemStack;";
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("the_empty_stack_field_is_one_object", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: every local reference remains inside this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let host = StdHost::with_counted_history().with_environment_type("SERVER");
+            let _session = install(State::try_new(host, facts)?);
+            let other = |env: &mut JNIEnv| {
+                with(|state| {
+                    let empty = HostRef::new(HostKind::GameValue, "client/stack/empty");
+                    state.encode_value(env, Value::Host(empty), STACK).err()
+                })
+            };
+            assert!(other(env).is_some(), "before the field was read");
+            env.call_static_method(PROBE, "field", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(
+                with(|state| state.backend.host().unknown_host_call_count()),
+                0
+            );
+            // A model's empty stack, say a slot's, need not be the field's object.
+            let refused = other(env).expect("another empty stack");
+            assert!(format!("{refused:?}").contains("may not be ItemStack.EMPTY"));
+            env.call_static_method(PROBE, "field", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
             Ok(())
         })
         .unwrap();

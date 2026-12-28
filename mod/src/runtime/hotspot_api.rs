@@ -7,11 +7,13 @@ mod block_item_state;
 pub mod blocks;
 pub(crate) mod category_extension;
 mod own_tag_ints;
+mod particles;
 mod place_settings;
 mod vec3;
 pub use block_item_state::block_item_state_with;
 pub use category_extension::CategoryWrite;
 pub use own_tag_ints::own_custom_data;
+pub use particles::{FABRIC_SIMPLE_PARTICLE, fabric_simple_particle};
 #[cfg(test)]
 pub(crate) use place_settings::open as place_settings_open;
 #[cfg(test)]

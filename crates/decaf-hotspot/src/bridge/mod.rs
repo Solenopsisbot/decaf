@@ -32,6 +32,7 @@ mod component_fields;
 mod consumables;
 mod dispenser;
 mod effect_proofs;
+mod empty_stack;
 mod entity_data;
 mod entity_freeze;
 pub(crate) mod entity_refusals;
@@ -47,6 +48,7 @@ pub(crate) mod mining_speed;
 mod mob_categories;
 mod own_tag_ints;
 pub mod owner_shutdown;
+mod particles;
 mod place_settings;
 pub(crate) mod placement;
 mod player_identity;
@@ -240,6 +242,8 @@ pub struct State {
     vec3: vec3_values::Coordinates,
     /// Whether a mod's `putInt` may still be kept (`own_tag_ints.rs`).
     own_tag_ints: own_tag_ints::Numbers,
+    /// Whether `ItemStack.EMPTY` has its Java object (`empty_stack.rs`).
+    empty_stack: empty_stack::EmptyStack,
     /// The mod block's placement that runs now (`placement.rs`).
     placement: Option<placement::Open>,
     /// A counted public static final Holder, or `MANIPULATORS`, has one root per verified
@@ -2585,6 +2589,7 @@ impl State {
             item_values: item_values::Session::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
+            empty_stack: empty_stack::EmptyStack::default(),
             placement: None,
             counted_holder_fields: BTreeMap::new(),
             player_list_class: None,
@@ -3316,6 +3321,14 @@ impl State {
         if server_objects::is_root(handle) {
             return self.pinned_fabric_surface().then_some(LEVEL_RESOURCE);
         }
+        // So is ItemStack.EMPTY.
+        if self.reads_empty_stack(handle) {
+            return self
+                .facts
+                .class(ITEM_STACK)
+                .is_some_and(|shim| !shim.needs_adapter)
+                .then_some(ITEM_STACK);
+        }
         if self.server_stopped {
             return None;
         }
@@ -3701,6 +3714,7 @@ impl State {
         // object is held per life instead (`pin_current_player`), never for the session.
         if self.exact_server_class(handle).is_some()
             || (server_objects::is_root(handle) && self.exact_game_class(handle).is_some())
+            || self.reads_empty_stack(handle)
             || (handle.kind() == HostKind::GameSingleton && self.exact_game_class(handle).is_some())
         {
             return true;
@@ -5045,6 +5059,12 @@ impl State {
         {
             return None;
         }
+        // Only what `FabricParticleTypes.simple` made. No mod can construct one.
+        if exact == hotspot_api::FABRIC_SIMPLE_PARTICLE
+            && (!self.pinned_fabric_surface() || !hotspot_api::fabric_simple_particle(handle))
+        {
+            return None;
+        }
         if !is_verified_exact_shim(exact) {
             return None;
         }
@@ -6013,6 +6033,12 @@ impl State {
                 crate::embed::commands::server_dispatcher(env).map_err(Fail::Refuse)?;
             return Ok(env.new_local_ref(dispatcher.as_obj())?);
         }
+        // Before reuse: the field's object may be live.
+        if self.other_empty_stack(&value) {
+            return Err(Fail::Refuse(
+                "an empty stack that may not be ItemStack.EMPTY".into(),
+            ));
+        }
         // Check before reuse as well as allocation, including direct host
         // crossings outside a producing route.
         if let Value::Host(handle) = &value
@@ -6664,6 +6690,18 @@ impl State {
                     .z()?
             {
                 return Err(Fail::Refuse("unaudited registry builder shim".into()));
+            }
+            if carrier == hotspot_api::FABRIC_SIMPLE_PARTICLE
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isFabricSimpleParticleShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited Fabric particle type shim".into()));
             }
             let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
             (obj, class.class == declared)
@@ -8098,6 +8136,26 @@ impl State {
             self.registration_lookup_answer(env, &route, receiver.as_ref(), recv, args)?
         {
             return Ok(answer);
+        }
+        if empty_stack::candidate(&route)
+            && let Some(answer) = self.empty_stack_field(env, &route)?
+        {
+            return Ok(answer);
+        }
+        if particles::candidate(&route) {
+            let args = args.filter(|a| !a.is_null());
+            let arity = args.map_or(Ok(0), |a| env.get_array_length(a))?;
+            let mut values = Vec::with_capacity(route.params.len());
+            for (index, ty) in (0..arity).zip(&route.params) {
+                let argument = env.get_object_array_element(args.unwrap(), index)?;
+                values.push(self.decode_value(env, &argument, ty)?);
+                env.delete_local_ref(argument)?;
+            }
+            if arity as usize == route.params.len()
+                && let Some(answer) = self.fabric_particle(&route, &values)
+            {
+                return Ok(answer);
+            }
         }
         if let Some(answer) = self.poi_type_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
@@ -12268,6 +12326,13 @@ const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 /// Every entry carries an explicit [`PinPolicy`] stating where its real-game counterpart is
 /// strongly reachable (or why it is weak/unpinned in the real game).
 pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: hotspot_api::FABRIC_SIMPLE_PARTICLE,
+        pin: PinPolicy::Always(
+            "one per FabricParticleTypes.simple call, which a registry row holds as the game's registry does",
+        ),
+        why: "Fabric fdcd7c055 only, super=SimpleParticleType -> ParticleType -> Object, ifaces=[ParticleOptions] (shim, no default method); inherits Object toString/equals/hashCode; all four files verified by Carriers.isFabricSimpleParticleShim",
+    },
     ExactShimEntry {
         class: COPPER_CHEST,
         pin: PinPolicy::Always("four registered waxed copper chests owned by Blocks.COPPER_CHEST"),
