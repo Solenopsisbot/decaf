@@ -419,6 +419,7 @@ mod hotspot;
 mod item_fuels;
 mod item_names;
 mod item_parts;
+mod item_resistance;
 mod level_random;
 mod live_menu;
 #[cfg(test)]
@@ -4335,6 +4336,8 @@ struct JarRow {
     item_fuels: item_fuels::Tally,
     /// Item names the declarations state, and those the game accepted (`item_names.rs`).
     item_names: item_fuels::Tally,
+    /// Fire resistant items, in the same way (`item_resistance.rs`).
+    item_resistance: item_fuels::Tally,
     /// The blocks whose Java placement and shape updates run on HotSpot, and what they answered
     /// (`placement.rs`).
     /// Once, on the pack's primary row; `None` for a pack without any such jar.
@@ -4401,6 +4404,7 @@ impl JarRow {
             map_colors: map_colors::Tally::default(),
             item_fuels: item_fuels::Tally::default(),
             item_names: item_fuels::Tally::default(),
+            item_resistance: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
             #[cfg(decaf_hotspot)]
@@ -4507,6 +4511,7 @@ impl JarRow {
                 "map_colors": self.map_colors.json(&self.counted_at_start),
                 "item_fuels": self.item_fuels.json(),
                 "item_names": self.item_names.json(),
+                "item_resistance": self.item_resistance.json(),
                 "skipped": self.content_skipped.iter().map(|(namespace, (blocks, items))| {
                     json!({ "namespace": namespace, "blocks": blocks, "items": items })
                 }).collect::<Vec<_>>(),
@@ -4794,6 +4799,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             map_colors: map_colors::Tally::default(),
             item_fuels: item_fuels::Tally::default(),
             item_names: item_fuels::Tally::default(),
+            item_resistance: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
             #[cfg(decaf_hotspot)]
@@ -4836,6 +4842,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             map_colors: map_colors::Tally::default(),
             item_fuels: item_fuels::Tally::default(),
             item_names: item_fuels::Tally::default(),
+            item_resistance: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
             #[cfg(decaf_hotspot)]

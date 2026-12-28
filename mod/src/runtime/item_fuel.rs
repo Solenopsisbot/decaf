@@ -133,7 +133,7 @@ const FUEL: &str = "net/minecraft/world/item/component/CookingFuel";
 const COMPONENTS: &str = "net/minecraft/core/component/DataComponents";
 const INITIALIZERS: &str = "net/minecraft/core/component/DataComponentInitializers";
 const INITIALIZER: &str = "net/minecraft/core/component/DataComponentInitializers$Initializer";
-const INITIALIZER_DESC: &str =
+pub(crate) const INITIALIZER_DESC: &str =
     "Lnet/minecraft/core/component/DataComponentInitializers$Initializer;";
 const MAP_BUILDER: &str = "net/minecraft/core/component/DataComponentMap$Builder";
 const INTS: &str = "net/minecraft/world/level/storage/loot/providers/number/ints/ResolvableInt";
@@ -664,9 +664,10 @@ pub(crate) mod tests {
         let item = item(&mut host, &builder, BLOCK_ITEM, 1);
         register(&mut host, "partial", &item);
         assert!(recorded(&host).is_some());
+        // The declaration has the fire resistance. The other two are one kind.
         assert_eq!(omissions(&host), 1);
-        assert_eq!(host.unknown_host_call_count(), 2);
-        assert_eq!(host.declaration_omission_count(), 2);
+        assert_eq!(host.unknown_host_call_count(), 1);
+        assert_eq!(host.declaration_omission_count(), 1);
     }
 
     /// FriendsAndFoes' beehive items. The value is known, and the SDK still has no place for it.

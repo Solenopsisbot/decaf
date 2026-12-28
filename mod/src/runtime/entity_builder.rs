@@ -1365,6 +1365,7 @@ impl StdHost {
         self.forget_every_written_block_setting(field);
         self.forget_written_item_fuel(None, field);
         self.forget_written_item_description(None, field);
+        self.forget_written_item_resistance(None, field);
         if let Some(written) = written_facet(field) {
             for row in self.entity_builder.entity_builders.values_mut() {
                 row.forget_written(written, None);
@@ -1394,6 +1395,7 @@ impl StdHost {
             self.forget_written_block_setting(receiver, field);
             self.forget_written_item_fuel(Some(receiver), field);
             self.forget_written_item_description(Some(receiver), field);
+            self.forget_written_item_resistance(Some(receiver), field);
             return false;
         };
         let Some((k, origin)) = live_handle(receiver, ENTITY_BUILDER) else {

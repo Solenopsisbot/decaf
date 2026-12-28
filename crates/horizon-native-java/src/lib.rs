@@ -308,6 +308,7 @@ pub use client_item_parts::{
 pub mod item_description;
 pub mod item_fuel;
 mod item_parts;
+pub mod item_resistance;
 pub use item_parts::ItemStackRequest;
 pub use item_parts::{
     CountedDrawStop, GAME_PROTOTYPE_COMPONENTS, ItemBarOutcome, ItemCallReport, ItemClick,
@@ -9925,6 +9926,7 @@ impl StdHost {
                     // The registration counts the component either way.
                     self.declare_item_fuel(value, &mut properties);
                     self.declare_item_description(value, &mut properties);
+                    self.declare_item_resistance(value, &mut properties);
                     RegistryDeclaration::Item {
                         template: INFERRED_ITEM_TEMPLATE.to_owned(),
                         properties,
@@ -10512,6 +10514,9 @@ impl StdHost {
         }
         if properties.contains_key(item_description::PROPERTY) {
             kinds &= !uncarried::DESCRIPTION;
+        }
+        if properties.contains_key(item_resistance::PROPERTY) {
+            kinds &= !uncarried::FIRE_RESISTANT;
         }
         // `Item$Properties.<init>` sets `FeatureFlags.VANILLA_SET`; anything else (a mod's flag,
         // or one the host could not read) gates the item in a way the declaration cannot say.
@@ -11119,6 +11124,7 @@ impl StdHost {
                 self.note_block_setting(marker, r, &args);
                 self.note_item_fuel(marker, r, &args);
                 self.note_item_description(marker, r, &args);
+                self.note_item_resistance(marker, r, &args);
                 // `useItemDescriptionPrefix()` puts 26.3's default description id back (round 19,
                 // review18 L3): an earlier `overrideDescription` / `useBlockDescriptionPrefix`
                 // no longer stands.
@@ -74381,7 +74387,6 @@ mandatory = true
                 uncarried::EQUIPPABLE,
             ),
             ("worn", "durability", "I", uncarried::MAX_DAMAGE),
-            ("tough", "fireResistant", "", uncarried::FIRE_RESISTANT),
         ] {
             let mut host = StdHost::new();
             let args = match name {
@@ -74410,6 +74415,19 @@ mandatory = true
             );
             assert_eq!(host.unknown_host_calls(), vec![(key(kind), 1)], "{id}");
         }
+        // `fireResistant()` takes no value: the declaration has the whole component.
+        let mut host = StdHost::new();
+        r17_item(&mut host, 1, "tough", &[("fireResistant", "", vec![])]);
+        let Some(RegistryDeclaration::Item { properties, .. }) =
+            r17_declaration(&host, "minecraft:item", "tough")
+        else {
+            panic!("no declaration")
+        };
+        assert_eq!(
+            properties.get("component:minecraft:damage_resistant"),
+            Some(&r##"{"types":"#minecraft:is_fire"}"##.to_owned())
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
         // The setter table: carried, removed and vanilla-typed components.
         use uncarried as u;
         assert_eq!(

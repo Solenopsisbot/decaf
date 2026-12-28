@@ -369,6 +369,8 @@ pub(crate) struct BuilderSettings {
     cooking_fuel: Option<&'static str>,
     /// What the item builder's `descriptionId` gives (`item_description.rs`).
     pub(crate) description: Description,
+    /// Whether the last write of `DAMAGE_RESISTANT` was `fireResistant()`'s (`item_resistance.rs`).
+    pub(crate) fire_resistant: bool,
     /// One-based serial of the original block factory builder, preserved by
     /// copy-on-write. `ofLegacyCopy` reads the source block's live properties.
     /// An ordinary registration still sees only the constructor snapshot.

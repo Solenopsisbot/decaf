@@ -383,6 +383,15 @@ pub(crate) fn declare_items(
                     jar.row.id
                 );
             }
+            if declaration
+                .components
+                .contains_key("minecraft:damage_resistant")
+            {
+                log::warn!(
+                    "{LOG}: {}: item {id} is declared without its fire resistance",
+                    jar.row.id
+                );
+            }
             event
                 .items
                 .push(item_entry(&declaration, &id, !owns_assets(context, &id)));
