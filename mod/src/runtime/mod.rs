@@ -102,6 +102,7 @@ mod commons_pair;
 mod concurrent_sync;
 pub mod content;
 mod declarations_content;
+mod data_fix_references;
 mod default_drops;
 mod default_language;
 pub mod dependencies;
@@ -13173,6 +13174,9 @@ impl Host for StdHost {
         if let Some(value) = host_creative_tab::feature_flag_static_field(r) {
             return Ok(value);
         }
+        if let Some(value) = self.data_fix_reference(r) {
+            return Ok(value);
+        }
         if let Some(value) = vanilla_static::static_field(r) {
             return Ok(value);
         }
@@ -13617,6 +13621,18 @@ impl Host for StdHost {
             && self.fabric_exact_mode()
         {
             return fabric_version::parse_client(args, next_object).map(Ok);
+        }
+        // Loader's own code, the same on both sides. `*` is answered with the other statics.
+        if receiver.is_none()
+            && r.owner == fabric_version::PREDICATE
+            && r.name == "parse"
+            && r.descriptor
+                == "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/version/VersionPredicate;"
+            && self.real_fabric_selection
+            && self.fabric_exact_mode()
+            && let Some(predicate) = fabric_version::parse_single(args, next_object)
+        {
+            return Some(Ok(predicate));
         }
         let mut numbers = jar_object::Numbers::new(next_object);
         let answer =
@@ -15605,6 +15621,9 @@ impl Host for StdHost {
             return Ok(Value::Void);
         }
         if let Some(value) = stream_codec::jar_receiver_call(r, receiver, args) {
+            return Ok(value);
+        }
+        if let Some(value) = self.data_fix_reference_call(r, receiver) {
             return Ok(value);
         }
         if let Some(value) =
@@ -75280,6 +75299,8 @@ mod vendored_clinit_inputs_26_3_tsv;
 mod vendored_clinit_methods_26_3_tsv;
 #[path = "fabric_server_bootstrap_classes_26_3.txt.rs"]
 mod vendored_fabric_server_bootstrap_classes_26_3_txt;
+#[path = "fabric_version_predicate_java25.txt.rs"]
+mod vendored_fabric_version_predicate_java25_txt;
 #[path = "game_rules_dedicated_oracle.tsv.rs"]
 mod vendored_game_rules_dedicated_oracle_tsv;
 #[path = "game_rules_oracle.tsv.rs"]

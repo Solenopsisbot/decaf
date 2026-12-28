@@ -91,6 +91,11 @@ public final class PoiStatesProbe {
         return (Map<Object, Object>) site(MethodType.methodType(Map.class)).invoke();
     }
 
+    /** What the same read becomes where only a put with a dropped result receives it. */
+    public static Object receiver() {
+        return Tweaks.poiMapReceiver();
+    }
+
     /** A {@code putstatic} of the same field. */
     public static void replace() throws Throwable {
         site(MethodType.methodType(void.class, Map.class)).invoke((Map<?, ?>) new HashMap<>());

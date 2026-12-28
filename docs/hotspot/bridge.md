@@ -694,10 +694,22 @@ gate is asked before the first step.
   call's placeholder and the map is unseen.
 
 `TYPE_BY_STATE.put(state, holder)`, when an access widener opens the field
-(VillagersPlus), is that write without the duplicate check. The read is still
-counted. Its placeholder (`PoiMapWrites`) keeps a put of a verified state and a real
-holder in the same entries, under the same Mixin rule, so a later
-`registerBlockStates` finds it.
+(VillagersPlus), is that write without the duplicate check. The read's placeholder
+(`PoiMapWrites`) keeps a put of a verified state and a real holder in the same entries,
+under the same Mixin rule, so a later `registerBlockStates` finds it.
+- The read is counted, because its value is not the game's `HashMap`, and JDK code that
+  gets it can tell (`HashMap.class::isInstance`, an identity set, a weak reference).
+- It is not counted where the mod's bytecode shows that one put gets the value and
+  nothing else does (`PutReceivers`). From the `getstatic` to the put there is one
+  straight run of instructions: no jump, switch or handler enters or leaves it, and
+  each instruction takes only what was pushed above the value. The value is the
+  receiver of `invokeinterface java/util/Map.put`, and a `pop` drops the result. A
+  handler never sees the value, for no local holds it.
+- Such a read still counts where a put cannot be kept: outside the `main`, `client` and
+  `server` entrypoints before the freeze (there the read may initialize the class), on
+  another thread, with an unread Mixin on `PoiTypes`, after a `putstatic`, once the map
+  holds unseen states, and with the placeholder guards off. The put checks again after its
+  arguments ran, and counts the read if it does not keep the write.
 - `put` returns the previous holder, or `null`, while the map holds no unseen states.
   Afterwards the write is still kept, because it replaces the holder whatever was
   there. Its result is then a counted placeholder

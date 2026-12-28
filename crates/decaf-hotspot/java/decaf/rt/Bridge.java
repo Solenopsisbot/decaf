@@ -315,6 +315,12 @@ public final class Bridge {
     /** The running session, for {@link decaf.rt.placeholder.PoiMapWrites}. Zero when there is none. */
     public static native long poiMapSession();
 
+    /**
+     * The running session when a read of {@code TYPE_BY_STATE} that only a put receives needs no count
+     * of its own ({@link decaf.rt.placeholder.PoiMapWrites#receiver}). Zero otherwise.
+     */
+    public static native long poiMapReceiver();
+
     /** {@link #recordPoiPut}: not modelled, and nothing was written. */
     public static final int POI_PUT_REFUSED = 0;
     /** {@link #recordPoiPut}: written, and {@code previous[0]} is the holder it replaced, or null. */

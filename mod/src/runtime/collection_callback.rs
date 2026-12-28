@@ -64,8 +64,11 @@ const TEST: (&str, &str, &str) = (
 /// Predicates with a host implementation of the erased Predicate.test method.
 /// A counted result from either implementation is never a selection decision.
 pub(crate) fn is_host_predicate(value: &Value) -> bool {
-    matches!(value, Value::Host(handle) if handle.kind() == crate::runtime::host_ref::HostKind::FabricAnyVersionPredicate)
-        || crate::runtime::host_jdk_constant::predicate_text(value).is_some()
+    matches!(value, Value::Host(handle) if matches!(
+        handle.kind(),
+        crate::runtime::host_ref::HostKind::FabricAnyVersionPredicate
+            | crate::runtime::host_ref::HostKind::FabricSingleVersionPredicate
+    )) || crate::runtime::host_jdk_constant::predicate_text(value).is_some()
 }
 
 impl<H: Host> Runtime<'_, H> {

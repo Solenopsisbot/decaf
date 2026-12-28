@@ -9585,6 +9585,7 @@ impl Backend {
                 | HostKind::FileToIdConverter
                 | HostKind::DataComponentPatch
                 | HostKind::FabricBooleanRuleBuilder
+                | HostKind::FabricSingleVersionPredicate
                 | HostKind::Component)
                 || h.class() == Some("net/fabricmc/fabric/api/attachment/v1/AttachmentType")
                 || h.is_vanilla_entity_type()
@@ -11996,6 +11997,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::FileToIdConverter
             | HostKind::DataComponentPatch
             | HostKind::FabricAnyVersionPredicate
+            | HostKind::FabricSingleVersionPredicate
             | HostKind::CommandRequirement
             | HostKind::CommandSource
             | HostKind::BlockStateProperty
@@ -12006,6 +12008,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::JvmBlockState
             | HostKind::JvmProperty
             | HostKind::VanillaPoiType
+            | HostKind::DataFixReference
             | HostKind::BlockItemState
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
@@ -12179,6 +12182,11 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
             "pinned: reachable from V1ModMetadata.version / BuiltinModMetadata.version in FabricLoaderImpl for JVM lifetime (fresh Version.parse results are excluded by should_session_pin)",
         ),
         why: "super=util/version/SemanticVersionImpl, ifaces=[SemanticVersion]; toString/equals/hashCode are shim bridge stubs in 70d9b323f/fabric",
+    },
+    ExactShimEntry {
+        class: SINGLE_VERSION_PREDICATE,
+        pin: PinPolicy::ValueObject("a new object per VersionPredicate.parse, no static owner"),
+        why: "Loader 0.20.1 and fdcd7c055 shim extend Object, implement VersionPredicate and PredicateTerm and inherit only Predicate.and/negate/or defaults. Shim toString/equals/hashCode and both test descriptors route to the host.",
     },
     ExactShimEntry {
         class: "net/minecraft/network/chat/MutableComponent",
@@ -12381,6 +12389,9 @@ fn is_identity_hashed_registry_object(handle: &HostRef) -> bool {
 const ANY_VERSION_PREDICATE: &str =
     "net/fabricmc/loader/impl/util/version/VersionPredicateParser$AnyVersionPredicate";
 
+const SINGLE_VERSION_PREDICATE: &str =
+    "net/fabricmc/loader/impl/util/version/VersionPredicateParser$SingleVersionPredicate";
+
 const INTERACTION_SUCCESS: &str = "net/minecraft/world/InteractionResult$Success";
 const INTERACTION_FAIL: &str = "net/minecraft/world/InteractionResult$Fail";
 const INTERACTION_PASS: &str = "net/minecraft/world/InteractionResult$Pass";
@@ -12419,6 +12430,11 @@ const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 /// Every entry carries an explicit [`PinPolicy`] stating where its real-game counterpart is
 /// strongly reachable (or why it is weak/unpinned in the real game).
 pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: "net/minecraft/util/datafix/fixes/References$1",
+        pin: PinPolicy::Always("static finals of net.minecraft.util.datafix.fixes.References"),
+        why: "26.3's one anonymous DSL.TypeReference -> Object, equals and hashCode inherited, typeName and toString routed, DFU's own TypeReference.in inherited by both",
+    },
     ExactShimEntry {
         class: COPPER_CHEST,
         pin: PinPolicy::Always("four registered waxed copper chests owned by Blocks.COPPER_CHEST"),
@@ -13166,7 +13182,21 @@ fn is_verified_dfu_codec_shim(class: &str) -> bool {
 #[cfg(test)]
 pub(crate) const REAL_INHERITED_DEFAULTS: &[(&str, &[&str])] = &[
     (
+        "net/minecraft/util/datafix/fixes/References$1",
+        &[
+            "com/mojang/datafixers/DSL$TypeReference#in(Lcom/mojang/datafixers/schemas/Schema;)Lcom/mojang/datafixers/types/templates/TypeTemplate;",
+        ],
+    ),
+    (
         ANY_VERSION_PREDICATE,
+        &[
+            "java/util/function/Predicate#and(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
+            "java/util/function/Predicate#negate()Ljava/util/function/Predicate;",
+            "java/util/function/Predicate#or(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
+        ],
+    ),
+    (
+        SINGLE_VERSION_PREDICATE,
         &[
             "java/util/function/Predicate#and(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
             "java/util/function/Predicate#negate()Ljava/util/function/Predicate;",
@@ -15397,6 +15427,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             poi_types::map_session as *mut std::ffi::c_void,
         ),
         native(
+            "poiMapReceiver",
+            "()J",
+            poi_types::map_receiver as *mut std::ffi::c_void,
+        ),
+        native(
             "recordPoiPut",
             "(JLjava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;)I",
             poi_types::record_put as *mut std::ffi::c_void,
@@ -15876,11 +15911,13 @@ mod lock_tests {
             HostKind::ResourceKey,
             HostKind::FabricVersion,
             HostKind::FabricAnyVersionPredicate,
+            HostKind::FabricSingleVersionPredicate,
             HostKind::NeoForgeModInfo,
             HostKind::RegistryHolder,
             HostKind::RegistryBuilder,
             HostKind::ArtifactVersion,
             HostKind::VanillaPoiType,
+            HostKind::DataFixReference,
         ] {
             assert!(
                 super::requires_exact_shim(kind),
@@ -15891,11 +15928,13 @@ mod lock_tests {
             super::exact_shim_entry(super::ANY_VERSION_PREDICATE).map(|entry| entry.pin),
             Some(super::PinPolicy::Always(_))
         ));
-        for other in ["Single", "Multi"] {
-            assert!(!super::is_verified_exact_shim(&format!(
-                "net/fabricmc/loader/impl/util/version/VersionPredicateParser${other}VersionPredicate"
-            )));
-        }
+        assert!(matches!(
+            super::exact_shim_entry(super::SINGLE_VERSION_PREDICATE).map(|entry| entry.pin),
+            Some(super::PinPolicy::ValueObject(_))
+        ));
+        assert!(!super::is_verified_exact_shim(
+            "net/fabricmc/loader/impl/util/version/VersionPredicateParser$MultiVersionPredicate"
+        ));
         // Explicit verified exact-shim allow-list admits only audited classes.
         for verified in [
             "net/neoforged/fml/loading/FMLLoader",

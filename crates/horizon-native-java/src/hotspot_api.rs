@@ -55,6 +55,9 @@ impl StdHost {
         }
         match current {
             None => true,
+            // The game detects its version after `preLaunch`: until then
+            // `getCurrentVersion` throws on both sides.
+            Some(_) if self.before_bootstrap() => false,
             Some(Value::Host(handle)) => {
                 handle.kind() == HostKind::WorldVersion
                     && matches!(handle.held(), [Value::Ref(Some(name))] if name == "26.3")
@@ -2973,6 +2976,11 @@ mod tests {
         assert!(!host.exact_version_query(Some(&fresh)));
         assert!(!host.exact_version_query(Some(&Value::Ref(None))));
         assert!(!host.exact_version_query(Some(&host_neoforge_loader::world_version("26.2"))));
+        host.set_resource_key_pre_launch(true);
+        assert!(host.exact_version_query(None));
+        assert!(!host.exact_version_query(Some(&current)));
+        host.set_resource_key_pre_launch(false);
+        assert!(host.exact_version_query(Some(&current)));
         host.note_late_selection();
         for h in [
             host,

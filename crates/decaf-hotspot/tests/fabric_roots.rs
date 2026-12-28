@@ -348,11 +348,26 @@ public class Probe implements net.fabricmc.api.ModInitializer {{
 public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
     @SuppressWarnings("deprecation")
     public void onInitializeServer() {
+        manifest("jar:file:/horizon/game/mods/missing.jar!/probe/Counted.class");
+        manifest("http://127.0.0.1:9/");
+        String own = Counted.class.getResource("Counted.class").toString();
+        manifest(own.replace("Counted.class", "Missing.class"));
         try {
             Counted.class.getResource("Counted.class").openStream();
             new java.net.URL("jar:file:/horizon/game/mods/missing.jar!/META-INF/MANIFEST.MF");
             throw new AssertionError("foreign URL accepted");
         } catch (java.io.IOException e) { throw new AssertionError(e); }
+    }
+    /** None of these may answer: another jar, another protocol, and an entry the jar lacks. */
+    private static void manifest(String url) {
+        String answer;
+        try {
+            answer = ((java.net.JarURLConnection) java.net.URI.create(url).toURL().openConnection())
+                    .getManifest().getMainAttributes().getValue("Implementation-Title");
+        } catch (Throwable refused) {
+            return;
+        }
+        throw new AssertionError("answered " + answer);
     }
 }"#,
     )
@@ -373,6 +388,16 @@ public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
     let report = launch(&inputs, "server", std::slice::from_ref(&probe));
     assert_eq!(
         counted(&report).get("java/net/URL#openStream()Ljava/io/InputStream;"),
+        Some(&1),
+        "{report}"
+    );
+    assert_eq!(
+        counted(&report).get("java/net/URL#openConnection()Ljava/net/URLConnection;"),
+        Some(&2),
+        "{report}"
+    );
+    assert_eq!(
+        counted(&report).get("java/net/JarURLConnection#getManifest()Ljava/util/jar/Manifest;"),
         Some(&1),
         "{report}"
     );
@@ -398,6 +423,139 @@ public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
         report["bridge_refusals"]
             .to_string()
             .contains("no exact Fabric code source for probe.Sibling"),
+        "{report}"
+    );
+}
+
+/// docs/hotspot/sandbox.md, "Ephemeral ports" and "Secure randomness". Both answers differ on
+/// every launch of the game too, so the probe checks what holds on all of them. The server
+/// entrypoint holds the calls next to them that must stay counted or refused.
+#[test]
+fn ephemeral_ports_and_secure_draws_are_the_jdks_own() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    let classes = root.join("classes");
+    let main = root.join("Probe.java");
+    fs::write(
+        &main,
+        r#"package probe;
+import java.net.ServerSocket;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.Random;
+public class Probe implements net.fabricmc.api.ModInitializer {
+    interface Open { ServerSocket at(int port) throws java.io.IOException; }
+    private static void check(boolean value) { if (!value) throw new AssertionError(); }
+    public void onInitialize() {
+        try {
+            ServerSocket first = new ServerSocket(0);
+            Open open = ServerSocket::new;
+            try (ServerSocket second = open.at(0)) {
+                int a = first.getLocalPort(), b = second.getLocalPort();
+                check(a > 0 && a < 65536 && b > 0 && b < 65536 && a != b);
+                check(first.isBound() && !first.isClosed());
+            }
+            first.close();
+            check(first.isClosed() && first.isBound());
+            SecureRandom random = new SecureRandom();
+            byte[] x = new byte[32], y = new byte[32];
+            random.nextBytes(x);
+            new SecureRandom().nextBytes(y);
+            check(!Arrays.equals(x, y) && !Arrays.equals(x, new byte[32]));
+            int small = random.nextInt(7);
+            check(small >= 0 && small < 7);
+            Random general = random;
+            check(general.nextLong() != general.nextLong());
+        } catch (java.io.IOException e) { throw new AssertionError(e); }
+    }
+}"#,
+    )
+    .unwrap();
+    let negative = root.join("Counted.java");
+    fs::write(
+        &negative,
+        r#"package probe;
+import java.net.ServerSocket;
+import java.security.SecureRandom;
+public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
+    interface Call { Object run() throws Throwable; }
+    static final class Port extends ServerSocket {
+        Port() throws java.io.IOException { super(0); }
+    }
+    static final class Fixed extends SecureRandom {
+        @Override public void nextBytes(byte[] out) {}
+    }
+    /** Runs a call that must not answer. A counted void call returns. */
+    private static void stopped(Call call) {
+        Object answer;
+        try { answer = String.valueOf(call.run()); } catch (Throwable refused) { return; }
+        throw new AssertionError("answered " + answer);
+    }
+    public void onInitializeServer() {
+        stopped(() -> new ServerSocket(25599));
+        stopped(() -> new ServerSocket(0, 1));
+        stopped(Port::new);
+        stopped(Fixed::new);
+        stopped(() -> new SecureRandom(new byte[] {1}));
+        try (ServerSocket socket = new ServerSocket(0)) {
+            stopped(socket::accept);
+        } catch (java.io.IOException e) { throw new AssertionError(e); }
+        new SecureRandom().setSeed(1L);
+        ((java.util.Random) new SecureRandom()).setSeed(1L);
+    }
+}"#,
+    )
+    .unwrap();
+    javac(
+        &["-cp", inputs.loader.to_str().unwrap()],
+        &[main, negative],
+        &classes,
+    );
+    let mut entries = vec![(
+        "fabric.mod.json",
+        PROBE_JSON
+            .replace(r#","jars":[{"file":"META-INF/jars/rootslib.jar"}]"#, "")
+            .into_bytes(),
+    )];
+    for name in [
+        "probe/Probe.class",
+        "probe/Probe$Open.class",
+        "probe/Counted.class",
+        "probe/Counted$Call.class",
+        "probe/Counted$Port.class",
+        "probe/Counted$Fixed.class",
+    ] {
+        entries.push((name, fs::read(classes.join(name)).unwrap()));
+    }
+    let probe = root.join("effects.jar");
+    fs::write(&probe, jar(&entries)).unwrap();
+    let report = launch(&inputs, "main", std::slice::from_ref(&probe));
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+
+    // The stage reports the first refusal even when the mod catches it.
+    let report = launch(&inputs, "server", std::slice::from_ref(&probe));
+    let calls = counted(&report);
+    for call in [
+        "java/net/ServerSocket#accept()Ljava/net/Socket;",
+        "java/security/SecureRandom#setSeed(J)V",
+        "java/util/Random#setSeed(J)V",
+    ] {
+        assert_eq!(calls.get(call), Some(&1), "{call}: {report}");
+    }
+    // One per call, in order: none of them answered.
+    assert_eq!(
+        report["bridge_refusals"],
+        serde_json::json!([
+            "java/net/ServerSocket#<init>(I)V",
+            "java/net/ServerSocket#<init>(II)V",
+            "java/net/ServerSocket#<init>(I)V",
+            "java/security/SecureRandom#<init>()V",
+            "java/security/SecureRandom#<init>([B)V",
+            "java/net/ServerSocket#accept()Ljava/net/Socket;: unknown value from counted host call java/net/ServerSocket#accept()Ljava/net/Socket; was used",
+        ]),
         "{report}"
     );
 }
