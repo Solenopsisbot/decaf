@@ -675,21 +675,26 @@ It reads every class of the launch, nested jars included. The proof is about the
 - **Naming.** A method names the file when it holds a string constant with the name, or with a
   leading part of it that ends at `.`, `-`, `_` or a space, and that text may end in a path. The
   text is followed through locals, fields, parameters, answers, arrays, collections and string
-  concatenation. Log lines, game identifiers, map lookups and comparisons end it. A use that cannot be followed counts as naming.
+  concatenation. Log lines, game identifiers, map lookups and comparisons end it. A use that
+  cannot be followed counts as naming.
 - **Leading there.** Every caller of a naming method is followed back: calls through supertypes,
   method handles, static initialisation, class constants, class names in strings, service files
-  and custom entrypoint stages. What code outside the launch may call through a supertype is led
-  to by whatever creates an object of the class.
-- **Refused.** The way back meets a method of a Mixin that may apply on this side, an entrypoint
+  and entrypoint stages. What code outside the launch may call through a supertype is led
+  to by whatever creates an object of the class. A method that asks Fabric for a stage leads to the
+  classes of that stage: to their objects only when it asks for a type they have. A stage name that
+  is not a constant stands for every stage.
+- **Refused.** The way back meets a method of a Mixin the target's own code runs, an entrypoint
   class whose stage this launch does not run, a class only metadata or a library's service file
-  names, or a class that does not parse. The search also has bounds.
-- **When.** The entrypoint or config plugin that runs must be one the way back found. If nothing on
-  the way can outlive the entrypoint's own run (an object, a lambda, a class constant), the path
-  stays known until that run leaves code out: a refused call, or no return. Otherwise it is known
-  only while nothing has been skipped since the first of those entrypoints started.
+  names, or a class that does not parse. A Mixin that cannot apply on this side does not count, and
+  neither does a Mixin's own method: a `@Unique` one, a lambda body, or a name with a `$` in it is
+  led to by its callers. The search also has bounds, on the work too: about three seconds a name.
+- **When.** The entrypoint or config plugin that runs must be one the way back found, and nothing
+  may have been skipped since the first of those started. From then on a field or an object may
+  hold the file's path, and skipped code that uses it names nothing.
 
 Local marks win: a counted call that names a path or a folder above it still makes it unknown, and
-so does a counted `mkdirs`. A counted file call whose paths are not known is skipped code like any other:
+so does a counted `mkdirs`. A counted file call whose paths are not known is skipped code like any
+other:
 the code that could name the file has started when it is this one.
 
 **What the proof leaves out.** A name made only from data has no constant to find: a mod id read from

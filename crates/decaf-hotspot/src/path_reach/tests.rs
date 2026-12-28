@@ -16,11 +16,24 @@ const OUTSIDE: &[(&str, &str)] = &[
         "package net.fabricmc.loader.api; public interface FabricLoader {
            static FabricLoader getInstance() { return null; }
            java.nio.file.Path getConfigDir(); boolean isModLoaded(String id);
-           String getEntrypoints(String stage); }",
+           String getEntrypoints(String stage);
+           <T> java.util.List<T> getEntrypoints(String stage, Class<? extends T> type); }",
     ),
     (
         "org/spongepowered/asm/mixin/Mixin",
         "package org.spongepowered.asm.mixin; public @interface Mixin { Class<?>[] value(); }",
+    ),
+    (
+        "org/spongepowered/asm/mixin/Unique",
+        "package org.spongepowered.asm.mixin; public @interface Unique {}",
+    ),
+    (
+        "org/spongepowered/asm/mixin/Overwrite",
+        "package org.spongepowered.asm.mixin; public @interface Overwrite {}",
+    ),
+    (
+        "org/spongepowered/asm/mixin/injection/Inject",
+        "package org.spongepowered.asm.mixin.injection; public @interface Inject { String[] method(); }",
     ),
     (
         "org/slf4j/LoggerFactory",
@@ -354,6 +367,85 @@ fn a_mixin_that_leads_to_the_name_refuses_the_proof() {
     assert_eq!(l.why(ALPHA), "known");
 }
 
+/// The Mixin's own methods run when something calls them. The target's code calls the others, and a
+/// method without an annotation takes the place of the target's method of its name.
+#[test]
+fn a_mixins_own_method_is_led_to_by_its_callers() {
+    for (body, into) in [
+        ("@Unique private void own() { Config.load(); }", None),
+        ("void alpha$own() { Config.load(); }", None),
+        (
+            "@Unique private void own() { Config.load(); } void alpha$own() { own(); }",
+            None,
+        ),
+        (
+            "@Unique private void own() { Config.load(); }
+             @Inject(method = \"tick\") private void alpha$own() { own(); }",
+            Some("tick"),
+        ),
+        (
+            "@Unique private Runnable own() { return () -> Config.load(); }
+             @Overwrite public void tick() { own(); }",
+            Some("tick()V"),
+        ),
+        (
+            "@Unique private void own() { Config.load(); } private void secret() { own(); }",
+            Some("secret()V"),
+        ),
+        ("void $values() { Config.load(); }", Some("$values()V")),
+        ("static { Config.load(); }", Some("<clinit>()V")),
+    ] {
+        let l = with_mixin(
+            "mixins",
+            &format!(
+                "package a; import org.spongepowered.asm.mixin.*;
+                import org.spongepowered.asm.mixin.injection.Inject;
+                @Mixin(net.minecraft.Game.class) public class Woven {{ {body} }}"
+            ),
+        );
+        l.reach.entrypoint_starts("a.Main");
+        let why = l.why(ALPHA);
+        match into {
+            None => assert_eq!(why, "known", "{body}"),
+            Some(into) => assert!(
+                why.ends_with(&format!("into [\"net/minecraft/Game\"] {into}")),
+                "{body}: {why}"
+            ),
+        }
+    }
+}
+
+/// Another class can call the Mixin's own method through an interface the Mixin adds.
+#[test]
+fn a_mixins_own_method_may_be_called_through_an_interface() {
+    let duck = (
+        "a/Duck",
+        "package a; public interface Duck { void alpha$own(); }",
+    );
+    let woven = (
+        "a/Woven",
+        "package a; @org.spongepowered.asm.mixin.Mixin(net.minecraft.Game.class)
+        public class Woven implements Duck { public void alpha$own() { Config.load(); } }",
+    );
+    let other = (
+        "a/Other",
+        "package a; @org.spongepowered.asm.mixin.Mixin(net.minecraft.Game.class)
+        public class Other { void tick() { ((Duck) (Object) this).alpha$own(); } }",
+    );
+    for (mixins, known) in [("\"Woven\"", true), ("\"Woven\",\"Other\"", false)] {
+        let config = format!(r#"{{"package":"a","mixins":[{mixins}]}}"#);
+        let l = launch(
+            &[Jar {
+                classes: &[MAIN, CONFIG_CLASS, duck, woven, other],
+                files: &[MAIN_METADATA, ("alpha.mixins.json", &config)],
+            }],
+            &["a.Main"],
+        );
+        l.reach.entrypoint_starts("a.Main");
+        assert_eq!(l.why(ALPHA) == "known", known, "{mixins}: {}", l.why(ALPHA));
+    }
+}
+
 #[test]
 fn a_text_that_ends_in_a_question_names_nothing() {
     let l = with_mixin(
@@ -539,6 +631,132 @@ fn an_entrypoint_or_class_this_launch_does_not_run_refuses_the_proof() {
         );
         l.reach.entrypoint_starts("a.Main");
         assert_eq!(l.why(ALPHA) == "known", known, "{metadata}");
+    }
+}
+
+/// Who asks Fabric for the entrypoints of a stage makes their objects, and only those.
+#[test]
+fn who_asks_for_a_stage_makes_its_entrypoints() {
+    let page = (
+        "a/Page",
+        "package a; public class Page implements Runnable { public void run() { Config.load(); } }",
+    );
+    let ask = |stage: &str| {
+        format!(
+            "net.fabricmc.loader.api.FabricLoader loader =
+               net.fabricmc.loader.api.FabricLoader.getInstance();
+             if (loader.isModLoaded(\"page\")) {{ {stage} }}"
+        )
+    };
+    let helper = "ask(\"page\"); } void ask(String stage) {
+        net.fabricmc.loader.api.FabricLoader.getInstance().getEntrypoints(stage);";
+    let handle = "each(this::ask); } static void each(java.util.function.Consumer<String> to) {}
+        void ask(String stage) {
+          net.fabricmc.loader.api.FabricLoader.getInstance().getEntrypoints(stage);";
+    let captured = "String stage = \"main\"; Runnable r = () ->
+        net.fabricmc.loader.api.FabricLoader.getInstance().getEntrypoints(stage + \"\"); r.run();";
+    for (stage, body, known) in [
+        ("page", ask("loader.getEntrypoints(\"main\");"), true),
+        ("page", ask("loader.getEntrypoints(\"page\");"), false),
+        ("client", ask("loader.getEntrypoints(\"main\");"), true),
+        ("client", ask("loader.getEntrypoints(\"client\");"), false),
+        (
+            "page",
+            ask("loader.getEntrypoints(System.getenv(\"x\"));"),
+            false,
+        ),
+        ("page", helper.to_owned(), false),
+        ("other", helper.to_owned(), true),
+        ("page", handle.to_owned(), false),
+        ("other", captured.to_owned(), true),
+    ] {
+        let metadata = format!(
+            r#"{{"id":"alpha","entrypoints":{{"main":["a.Main"],"{stage}":["a.Page"]}},
+            "mixins":["alpha.mixins.json"]}}"#
+        );
+        let woven = format!(
+            "package a; @org.spongepowered.asm.mixin.Mixin(net.minecraft.Game.class)
+            public class Woven {{ void tick() {{ {body} }} }}"
+        );
+        let l = launch(
+            &[Jar {
+                classes: &[MAIN, CONFIG_CLASS, page, ("a/Woven", &woven)],
+                files: &[
+                    ("fabric.mod.json", &metadata),
+                    (NO_MIXINS.0, r#"{"package":"a","mixins":["Woven"]}"#),
+                ],
+            }],
+            &["a.Main"],
+        );
+        l.reach.entrypoint_starts("a.Main");
+        let why = l.why(ALPHA);
+        assert_eq!(why == "known", known, "{stage}: {body}: {why}");
+    }
+}
+
+/// Fabric makes an object of an entrypoint only for a type it has, and loads its class for any.
+#[test]
+fn a_stage_asked_for_another_type_makes_no_object_of_an_entrypoint() {
+    let ask = |ty: &str| {
+        format!(
+            "net.fabricmc.loader.api.FabricLoader.getInstance()
+               .getEntrypoints(System.getenv(\"x\"), {ty});"
+        )
+    };
+    let made = "public class Page implements Runnable { public void run() { Config.load(); } }";
+    let loaded = "public class Page implements Runnable { static { Config.load(); }
+        public void run() {} }";
+    let either = "System.nanoTime() > 0 ? Runnable.class : Comparable.class";
+    let page = "\"a.Page\"";
+    for (class, entry, ty, known) in [
+        (made, page, "a.Other.class", true),
+        (made, page, "a.Page.class", false),
+        (made, page, "getClass()", false),
+        (
+            made,
+            page,
+            "System.nanoTime() > 0 ? a.Page.class : a.Other.class",
+            false,
+        ),
+        (made, page, either, false),
+        (loaded, page, "a.Other.class", false),
+        (made, "\"a.Page::run\"", "a.Other.class", false),
+        (
+            made,
+            r#"{"value":"a.Page","adapter":"x"}"#,
+            "a.Other.class",
+            false,
+        ),
+    ] {
+        let metadata = format!(
+            r#"{{"id":"alpha","entrypoints":{{"main":["a.Main"],"page":[{entry}]}},
+            "mixins":["alpha.mixins.json"]}}"#
+        );
+        let woven = format!(
+            "package a; @org.spongepowered.asm.mixin.Mixin(net.minecraft.Game.class)
+            public class Woven {{ void tick() {{ {} }} }}",
+            ask(ty)
+        );
+        let class = format!("package a; {class}");
+        let l = launch(
+            &[Jar {
+                classes: &[
+                    MAIN,
+                    CONFIG_CLASS,
+                    ("a/Page", &class),
+                    ("a/Other", "package a; public interface Other {}"),
+                    ("a/Woven", &woven),
+                ],
+                files: &[
+                    ("fabric.mod.json", &metadata),
+                    (NO_MIXINS.0, r#"{"package":"a","mixins":["Woven"]}"#),
+                ],
+            }],
+            &["a.Main"],
+        );
+        l.reach.entrypoint_starts("a.Main");
+        let why = l.why(ALPHA);
+        assert_eq!(why == "known", known, "{class} {entry} {ty}: {why}");
     }
 }
 

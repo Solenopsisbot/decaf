@@ -23,6 +23,8 @@ pub(super) enum Use {
     /// Handed so to a member of the library whose own code ends it. A class of the launch may have
     /// a body for it too.
     Shared(Member, usize),
+    /// Asked of Fabric as the name of an entrypoint stage ([`asks_for_stage`]). No path comes of it.
+    Stage,
     /// Stored where it is not followed, or handed to code not known: it may name anything. The
     /// text says where.
     Unknown(String),
@@ -33,6 +35,8 @@ pub(super) enum Use {
 pub(super) enum Library {
     /// It ends there: a comparison, a log line, an id lookup.
     Ends,
+    /// It names the entrypoint stage Fabric is asked for.
+    Stage,
     /// The answer may hold it.
     Answer,
     Unknown,
@@ -390,6 +394,9 @@ fn step(
                     }
                     match library(&member, answer, op != 0xb8, &given) {
                         Library::Ends => {}
+                        Library::Stage => {
+                            found.insert(Use::Stage);
+                        }
                         Library::Answer => flag = true,
                         Library::Unknown => {
                             found.insert(Use::Unknown(member.to_string()));
@@ -498,6 +505,17 @@ pub(super) fn keeps(ty: &str) -> bool {
     ty.contains(')') && answer.is_some_and(|answer| KEEPERS.contains(&answer))
 }
 
+/// Whether `member` asks Fabric Loader for the entrypoints of the stage its first argument names.
+pub(super) fn asks_for_stage(member: &Member) -> bool {
+    let name = member.key.split('(').next().unwrap_or_default();
+    member.owner.starts_with("net/fabricmc/loader/")
+        && member.key.contains("(Ljava/lang/String;")
+        && matches!(
+            name,
+            "getEntrypoints" | "getEntrypointContainers" | "invokeEntrypoints"
+        )
+}
+
 /// What a member outside the launch's own classes does with a value it is handed, as its receiver
 /// or an argument. `given`: its words that hold the value, the `receiver` first if it has one.
 /// `Ends` needs a reason: the member neither keeps the text where the launch's classes can read it
@@ -580,14 +598,15 @@ fn library(member: &Member, answer: &str, receiver: bool, given: &[usize]) -> Li
             _ => Unknown,
         },
         "java/lang/invoke/MethodHandles$Lookup" if given == [2] => Ends,
+        _ if asks_for_stage(member) => {
+            if given.contains(&1) {
+                Library::Stage
+            } else {
+                Ends
+            }
+        }
         _ if owner.starts_with("net/fabricmc/loader/api/") => match name {
-            "isModLoaded"
-            | "getEntrypoints"
-            | "getEntrypointContainers"
-            | "invokeEntrypoints"
-            | "findPath"
-            | "getRootPath"
-            | "getRootPaths" => Ends,
+            "isModLoaded" | "findPath" | "getRootPath" | "getRootPaths" => Ends,
             _ if number => Ends,
             _ => Answer,
         },

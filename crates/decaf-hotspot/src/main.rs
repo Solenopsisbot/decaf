@@ -114,6 +114,12 @@ struct Args {
     config_error: Option<String>,
 }
 
+/// Whether `kind` lists stages Fabric runs itself.
+fn fabric_stages(kind: &str) -> bool {
+    kind.split(',')
+        .all(|stage| matches!(stage, "preLaunch" | "main" | "client" | "server"))
+}
+
 fn parse_args() -> Args {
     let mut it = std::env::args().skip(1).peekable();
     let mut a = Args {
@@ -343,11 +349,12 @@ fn parse_args() -> Args {
     // The ladder alone declares no launch input, on a client either.
     if a.fabric_config.epoch_ladder
         && (a.cmd != "run"
-            || !matches!(a.kind.as_str(), "fabric" | "fabric-client")
+            || !(matches!(a.kind.as_str(), "fabric" | "fabric-client") || fabric_stages(&a.kind))
             || a.facts_json)
     {
         a.config_error = Some(
-            "--fabric-epoch-ladder requires run --kind fabric or fabric-client without --facts-json"
+            "--fabric-epoch-ladder requires run --kind fabric, fabric-client or Fabric's stages \
+             without --facts-json"
                 .into(),
         );
     }

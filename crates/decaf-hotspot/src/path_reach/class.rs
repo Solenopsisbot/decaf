@@ -52,6 +52,11 @@ pub(super) struct Method {
     /// Start, end and handler of each exception range.
     pub handlers: Vec<(usize, usize, usize)>,
     pub locals: usize,
+    /// In a Mixin: the methods of its targets the method is woven into, as its annotation names
+    /// them. None for a method of the Mixin's own. Empty when the annotation does not say.
+    pub woven: Option<Vec<String>>,
+    /// In a Mixin: `@Unique`, so it never takes the place of a method of its targets.
+    pub unique: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -68,7 +73,32 @@ pub(super) struct Class {
     pub bootstraps: Vec<Bootstrap>,
     /// The classes a `@Mixin` names.
     pub mixin: Option<Vec<String>>,
+    /// [`Method::woven`] of the member that is read.
+    woven: Option<Vec<String>>,
+    unique: bool,
 }
+
+const UNIQUE: &str = "Lorg/spongepowered/asm/mixin/Unique;";
+/// Annotations that leave a Mixin's method its own.
+const OWN: [&str; 12] = [
+    "Lorg/spongepowered/asm/mixin/Shadow;",
+    UNIQUE,
+    "Lorg/spongepowered/asm/mixin/Final;",
+    "Lorg/spongepowered/asm/mixin/Mutable;",
+    "Lorg/spongepowered/asm/mixin/gen/Accessor;",
+    "Lorg/spongepowered/asm/mixin/gen/Invoker;",
+    "Ljava/lang/Deprecated;",
+    "Lnet/fabricmc/api/Environment;",
+    "Lorg/jetbrains/annotations/Nullable;",
+    "Lorg/jetbrains/annotations/NotNull;",
+    "Lorg/jspecify/annotations/Nullable;",
+    "Ljavax/annotation/Nullable;",
+];
+/// Those of a method that takes the place of the target's method of its name.
+const REPLACES: [&str; 2] = [
+    "Lorg/spongepowered/asm/mixin/Overwrite;",
+    "Lorg/spongepowered/asm/mixin/Intrinsic;",
+];
 
 pub(super) const STATIC: u16 = 8;
 pub(super) const INTERFACE: u16 = 0x200;
@@ -207,6 +237,8 @@ impl Class {
             notes: Vec::new(),
             bootstraps: Vec::new(),
             mixin: None,
+            woven: None,
+            unique: false,
         };
         class.access = r.u16()?;
         class.name = class.class_name(r.u16()?)?.to_owned();
@@ -233,7 +265,11 @@ impl Class {
                     code: Vec::new(),
                     handlers: Vec::new(),
                     locals: 0,
+                    woven: None,
+                    unique: false,
                 };
+                class.woven = None;
+                class.unique = false;
                 for _ in 0..r.u16()? {
                     let name = r.u16()?;
                     let n = r.u32()?;
@@ -264,6 +300,11 @@ impl Class {
                         b.u16()?;
                         row.handlers.push((start.into(), end.into(), to.into()));
                     }
+                }
+                row.woven = class.woven.take();
+                row.unique = class.unique;
+                for own in row.woven.iter_mut().flatten().filter(|m| m.is_empty()) {
+                    own.clone_from(&row.key);
                 }
                 if code && method {
                     class.methods.push(row);
@@ -314,10 +355,14 @@ impl Class {
             Some("ParameterAnnotations") => r.u8()?,
             _ => return Some(false),
         };
+        let woven = self.woven.clone();
         for _ in 0..sets {
             for _ in 0..r.u16()? {
                 self.annotation(r)?;
             }
+        }
+        if kind == Some("ParameterAnnotations") {
+            self.woven = woven;
         }
         Some(true)
     }
@@ -327,9 +372,23 @@ impl Class {
         // Kotlin's own description of the class: names of members, read by its reflection.
         let ty = self.utf8(r.u16()?)?.to_owned();
         let mut classes = Vec::new();
+        let mut methods = Vec::new();
         for _ in 0..r.u16()? {
-            r.u16()?;
+            let element = self.utf8(r.u16()?)? == "method";
+            let from = self.notes.len();
             self.annotation_value(r, &mut classes)?;
+            if element {
+                methods.extend_from_slice(&self.notes[from..]);
+            }
+        }
+        self.unique |= ty == UNIQUE;
+        // An expression's definition names what it looks for, not where it goes.
+        if !OWN.contains(&ty.as_str()) && !ty.contains("/expression/") {
+            if REPLACES.contains(&ty.as_str()) {
+                // Its own name, which the reader of the method knows.
+                methods.push(String::new());
+            }
+            self.woven.get_or_insert_default().extend(methods);
         }
         if ty == "Lorg/spongepowered/asm/mixin/Mixin;" {
             classes.extend(self.notes.drain(before..).map(|t| t.replace('.', "/")));

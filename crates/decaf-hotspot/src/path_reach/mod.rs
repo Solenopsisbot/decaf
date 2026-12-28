@@ -40,6 +40,8 @@ const PRIVATE: u16 = 2;
 /// Bounds of one path's search. Past them it is not proved.
 const METHODS: usize = 20_000;
 const VALUES: usize = 4_000;
+/// Classes looked through, each as often as it is.
+const LOOKS: usize = 800_000;
 /// The stages Fabric Loader itself runs.
 const LOADER_STAGES: [&str; 4] = ["preLaunch", "main", "client", "server"];
 
@@ -47,7 +49,7 @@ const LOADER_STAGES: [&str; 4] = ["preLaunch", "main", "client", "server"];
 type Roots = BTreeSet<String>;
 /// The package of the interfaces Fabric Loader calls entrypoints through.
 const API: &str = "net/fabricmc/api/";
-const LOADER: &str = "net/fabricmc/loader/api/FabricLoader";
+const LOADER: &str = "net/fabricmc/loader/";
 const PLUGIN: &str = "<config plugin>";
 /// What Fabric calls on an entrypoint, once.
 const INITIALIZERS: [&str; 4] = [
@@ -141,11 +143,20 @@ impl PathReach {
         if state.made.iter().any(made) {
             return Err("a counted call may have made it".into());
         }
+        // The entrypoint that runs has to be one that leads there, so what is skipped since it
+        // started decides without a search.
+        let current = state.current.as_deref().unwrap_or(PLUGIN).to_owned();
+        let since = match current.as_str() {
+            PLUGIN => 0,
+            current => state.started.get(current).copied().unwrap_or(0),
+        };
+        if since != state.skipped {
+            return Err(format!("code was skipped after {current} started"));
+        }
         // Nothing gets below a folder without naming it.
         let name = names.split('/').next().unwrap_or(names);
         let roots = self.roots(state, name)?;
-        let current = state.current.as_deref().unwrap_or(PLUGIN);
-        if !roots.contains(current) {
+        if !roots.contains(&current) {
             return Err(format!("{current} is not known to lead to {name}"));
         }
         let started = roots.iter().filter_map(|root| match root.as_str() {
@@ -229,6 +240,9 @@ struct Row {
 struct Metadata {
     /// Entrypoint class to its stages.
     stages: HashMap<String, BTreeSet<String>>,
+    /// Entrypoint classes of which a member is the entrypoint, or that a language adapter makes:
+    /// an object may be made for any type asked for.
+    adapted: HashSet<String>,
     /// Service provider to the interfaces it is listed under.
     services: HashMap<String, BTreeSet<String>>,
     /// The Mixin configurations of `fabric.mod.json`, and whether each is for the client only.
@@ -271,6 +285,8 @@ struct Index {
     /// identifier, to the rows with it.
     texts: Vec<(u64, u32)>,
     metadata: Metadata,
+    /// [`Search::requests`], found once.
+    requests: std::sync::OnceLock<Result<Requests, String>>,
 }
 
 fn hash(kind: u8, text: &str) -> u64 {
@@ -330,6 +346,7 @@ impl Index {
             collections: BTreeSet::new(),
             texts: Vec::new(),
             metadata: Metadata::default(),
+            requests: std::sync::OnceLock::new(),
         };
         let mut named = Vec::new();
         for (jar, one) in read.into_iter().enumerate() {
@@ -369,7 +386,7 @@ impl Index {
         }
         for (row, classes) in named.into_iter().enumerate() {
             for class in classes {
-                if index.by_name.contains_key(&class) || class == LOADER {
+                if index.by_name.contains_key(&class) || class.starts_with(LOADER) {
                     index.users.entry(class).or_default().push(row as u32);
                 }
             }
@@ -467,6 +484,7 @@ impl Metadata {
         for (class, stages) in other.stages {
             self.stages.entry(class).or_default().extend(stages);
         }
+        self.adapted.extend(other.adapted);
         for (class, services) in other.services {
             self.services.entry(class).or_default().extend(services);
         }
@@ -574,11 +592,13 @@ impl Metadata {
                 for (stage, entries) in value.as_object().into_iter().flatten() {
                     for entry in entries.as_array().into_iter().flatten() {
                         let text = entry.as_str().or_else(|| entry.get("value")?.as_str());
-                        let class = text.unwrap_or_default().split("::").next();
-                        self.stages
-                            .entry(class.unwrap_or_default().replace('.', "/"))
-                            .or_default()
-                            .insert(stage.clone());
+                        let text = text.unwrap_or_default();
+                        let class = text.split("::").next().unwrap_or_default();
+                        let class = class.replace('.', "/");
+                        if text.contains("::") || entry.get("adapter").is_some() {
+                            self.adapted.insert(class.clone());
+                        }
+                        self.stages.entry(class).or_default().insert(stage.clone());
                     }
                 }
             }
@@ -657,6 +677,10 @@ struct Refs {
     literals: HashSet<String>,
     texts: HashSet<String>,
     fields: HashSet<Member>,
+    /// Those of `calls` the method calls itself, and those a method handle holds, for whoever
+    /// calls it.
+    direct: HashSet<Member>,
+    handed: HashSet<Member>,
 }
 
 struct Parsed {
@@ -669,7 +693,28 @@ struct Search<'a> {
     index: &'a Index,
     parsed: HashMap<u32, Arc<Parsed>>,
     zips: HashMap<usize, ZipArchive<BufReader<File>>>,
-    stage_callers: Option<BTreeSet<Node>>,
+    looks: usize,
+}
+
+/// The types a method asks Fabric for entrypoints of. `None`: not all of them are constants.
+type Types = Option<BTreeSet<String>>;
+
+/// What asks Fabric Loader for the entrypoints of which stage.
+#[derive(Default)]
+struct Requests {
+    by_stage: HashMap<String, HashMap<Node, Types>>,
+    /// These ask for a stage whose name is data.
+    any: HashMap<Node, Types>,
+}
+
+fn join(found: &mut HashMap<Node, Types>, node: &Node, types: &Types) {
+    let row = found
+        .entry(node.clone())
+        .or_insert_with(|| Some(BTreeSet::new()));
+    match (row.as_mut(), types) {
+        (Some(row), Some(types)) => row.extend(types.iter().cloned()),
+        _ => *row = None,
+    }
 }
 
 /// A followed value: where it enters which method.
@@ -683,6 +728,13 @@ enum Value {
 
 type Found<T> = Result<T, String>;
 
+/// Where the target of a Mixin takes a method of it.
+enum Woven {
+    Own,
+    /// Into these methods of the targets, as the Mixin selects them.
+    Into(Vec<String>),
+}
+
 impl<'a> Search<'a> {
     fn new(reach: &'a PathReach, index: &'a Index) -> Self {
         Self {
@@ -690,11 +742,15 @@ impl<'a> Search<'a> {
             index,
             parsed: HashMap::new(),
             zips: HashMap::new(),
-            stage_callers: None,
+            looks: 0,
         }
     }
 
     fn parsed(&mut self, row: u32) -> Found<Arc<Parsed>> {
+        self.looks += 1;
+        if self.looks > LOOKS {
+            return Err("too much code to look through".into());
+        }
         if let Some(parsed) = self.parsed.get(&row) {
             return Ok(Arc::clone(parsed));
         }
@@ -780,7 +836,7 @@ impl<'a> Search<'a> {
         }
         for stage in metadata.stages.get(class).into_iter().flatten() {
             if !LOADER_STAGES.contains(&stage.as_str()) {
-                self.holders(stage, found)?;
+                found.extend(self.askers(stage, Some(class))?);
             }
         }
         if metadata.named.contains(class) {
@@ -789,53 +845,156 @@ impl<'a> Search<'a> {
         Ok(())
     }
 
+    /// Methods that ask Fabric for the entrypoints of `stage`, or may. Fabric makes an object of
+    /// `made` only for one that asks for a type it has. Without one: any question loads the class.
+    fn askers(&mut self, stage: &str, made: Option<&str>) -> Found<BTreeSet<Node>> {
+        let index = self.index;
+        let requests = match index.requests.get() {
+            Some(requests) => requests,
+            None => {
+                let found = self.requests();
+                index.requests.get_or_init(|| found)
+            }
+        };
+        let requests = requests.as_ref().map_err(Clone::clone)?;
+        let made = made.filter(|class| !index.metadata.adapted.contains(*class));
+        let supers = made.map(|class| index.supers(class).0);
+        let makes = |types: &Types| match (&supers, types) {
+            (Some(supers), Some(types)) => types
+                .iter()
+                .any(|ty| supers.contains(ty) || index.row(ty).is_none()),
+            _ => true,
+        };
+        let by_stage = requests.by_stage.get(stage).into_iter().flatten();
+        Ok(by_stage
+            .chain(&requests.any)
+            .filter(|(_, types)| makes(types))
+            .map(|(node, _)| node.clone())
+            .collect())
+    }
+
+    /// Every question for a stage. Its name is a text of the method that asks, a parameter, whose
+    /// callers are looked at the same way, or data.
+    fn requests(&mut self) -> Found<Requests> {
+        let index = self.index;
+        let in_launch = |class: &str| index.by_name.contains_key(class);
+        let mut found = Requests::default();
+        let mut seen = HashSet::new();
+        // The parameter that is a stage's name, with the types it is asked for. `None` is Fabric
+        // Loader's own.
+        let mut work: Vec<(Option<(Node, usize)>, Types)> = vec![(None, None)];
+        while let Some((sink, types)) = work.pop() {
+            let family = sink.as_ref().map(|((class, _), _)| self.family(class));
+            let leads = |m: &Member| match (&sink, &family) {
+                (Some(((_, key), _)), Some(family)) => m.key == *key && family.contains(&m.owner),
+                _ => flow::asks_for_stage(m),
+            };
+            let hits = |uses: Option<BTreeSet<Use>>| {
+                uses.is_none_or(|uses| {
+                    uses.iter().any(|one| match (one, &sink) {
+                        (Use::Stage, None) => true,
+                        (Use::Call(m, word), Some((_, at))) => word == at && leads(m),
+                        _ => false,
+                    })
+                })
+            };
+            let rows: BTreeSet<u32> = match &family {
+                Some(family) => family.iter().flat_map(|c| self.users(c)).collect(),
+                None => {
+                    let loader = index.users.iter().filter(|(c, _)| c.starts_with(LOADER));
+                    loader.flat_map(|(_, rows)| rows.iter().copied()).collect()
+                }
+            };
+            for row in rows {
+                let parsed = self.parsed(row)?;
+                for (method, refs) in parsed.class.methods.iter().zip(&parsed.refs) {
+                    if !refs.calls.iter().any(leads) {
+                        continue;
+                    }
+                    let node = (parsed.class.name.clone(), method.key.clone());
+                    let types = match &sink {
+                        Some(_) => types.clone(),
+                        None => asked_types(&parsed.class, method),
+                    };
+                    let uses = |parameters: &[usize], origin: &dyn Fn(Origin) -> bool| {
+                        flow::uses(&parsed.class, method, parameters, origin, &in_launch)
+                    };
+                    let mut known = false;
+                    for text in &refs.texts {
+                        if hits(uses(&[], &|o| matches!(o, Origin::Text(t) if t == text))) {
+                            let by = found.by_stage.entry(text.clone()).or_default();
+                            join(by, &node, &types);
+                            known = true;
+                        }
+                    }
+                    let outside = self.called_from_outside(&node)?;
+                    for word in (0..method.locals).filter(|n| flow::arrives(method, *n).is_some()) {
+                        if hits(uses(&[word], &|_| false)) {
+                            known = true;
+                            if outside {
+                                join(&mut found.any, &node, &types);
+                            }
+                            if seen.insert((node.clone(), word, types.clone())) {
+                                work.push((Some((node.clone(), word)), types.clone()));
+                            }
+                        }
+                    }
+                    // Neither shows how the name gets there, or data can be it as well.
+                    let data = |o: Origin| !matches!(o, Origin::Text(_));
+                    // What a handle does not hold itself, its caller gives.
+                    let handed = refs.handed.iter().any(leads) && refs.direct.iter().any(leads);
+                    if !known || hits(uses(&[], &data)) || handed {
+                        join(&mut found.any, &node, &types);
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The methods that read field `field` of `class`.
+    fn readers(&mut self, class: &str, field: &str) -> Found<BTreeSet<Node>> {
+        let mut readers = BTreeSet::new();
+        for owner in self.family(class) {
+            let rows = self.users(&owner);
+            self.methods(rows, &mut readers, &|r| {
+                r.fields.iter().any(|m| m.key == *field && m.owner == owner)
+            })?;
+        }
+        Ok(readers)
+    }
+
     /// Fabric makes an object of an entrypoint class, and Mixin one of a config plugin. What
     /// asks Fabric for the entrypoints of a stage may make them early.
-    fn launched(&mut self, class: &str, found: &mut BTreeSet<Node>) -> Found<()> {
+    fn launched(&mut self, class: &str, made: bool, found: &mut BTreeSet<Node>) -> Found<()> {
         let metadata = &self.index.metadata;
-        let stages = metadata.stages.contains_key(class);
-        if stages || metadata.plugins.contains(class) {
+        let stages = metadata.stages.get(class);
+        if stages.is_some() || metadata.plugins.contains(class) {
             found.insert((class.to_owned(), "<init>()V".to_owned()));
         }
-        if stages {
-            found.extend(self.stage_callers()?);
+        for stage in stages.into_iter().flatten() {
+            found.extend(self.askers(stage, made.then_some(class))?);
         }
         Ok(())
     }
 
-    /// Methods that ask Fabric for the entrypoints of a stage it runs itself.
-    fn stage_callers(&mut self) -> Found<BTreeSet<Node>> {
-        if self.stage_callers.is_none() {
-            let mut found = BTreeSet::new();
-            self.methods(self.users(LOADER), &mut found, &|r| {
-                let asks = |m: &Member| {
-                    m.owner == LOADER
-                        && (m.key.starts_with("getEntrypoint")
-                            || m.key.starts_with("invokeEntrypoints"))
-                };
-                r.calls.iter().any(asks)
-                    && LOADER_STAGES.iter().any(|stage| r.texts.contains(*stage))
-            })?;
-            self.stage_callers = Some(found);
-        }
-        Ok(self.stage_callers.clone().unwrap_or_default())
-    }
-
-    /// Those of [`Search::stage_callers`] whose class also calls `key` on an entrypoint.
+    /// Those of [`Search::askers`] whose class also calls `key` on an entrypoint.
     fn recallers(&mut self, key: &str) -> Found<BTreeSet<Node>> {
         let outer = |class: &str| class.split('$').next().unwrap_or_default().to_owned();
         let calls = |m: &Member| m.key == key && m.owner.starts_with(API);
         let mut found = BTreeSet::new();
-        for node in self.stage_callers()? {
-            let mut callers = BTreeSet::new();
-            self.methods(self.users(LOADER), &mut callers, &|r| {
-                r.calls.iter().any(calls)
-            })?;
-            if callers
-                .iter()
-                .any(|caller| outer(&caller.0) == outer(&node.0))
-            {
-                found.insert(node);
+        for stage in LOADER_STAGES {
+            for node in self.askers(stage, None)? {
+                let row = self.index.by_name[&node.0] as u32;
+                let nest = self.index.rows.iter().zip(0u32..);
+                let nest = nest.filter(|(row, _)| outer(&row.name) == outer(&node.0));
+                let mut callers = BTreeSet::new();
+                self.methods(nest.map(|(_, row)| row).chain([row]), &mut callers, &|r| {
+                    r.calls.iter().any(calls)
+                })?;
+                if !callers.is_empty() {
+                    found.insert(node);
+                }
             }
         }
         Ok(found)
@@ -876,13 +1035,13 @@ impl<'a> Search<'a> {
                 let rows = self.users(&class);
                 self.methods(rows, &mut found, &|r| r.news.contains(&class))?;
                 self.made_by_name(&class, &mut found)?;
-                self.launched(&class, &mut found)?;
+                self.launched(&class, true, &mut found)?;
             }
         } else if key == "<clinit>()V" {
             for class in self.index.subtypes(class) {
                 let rows = self.users(&class);
                 self.methods(rows, &mut found, &|r| r.touches.contains(&class))?;
-                self.launched(&class, &mut found)?;
+                self.launched(&class, false, &mut found)?;
             }
             self.literals(class, &mut found)?;
         } else if key.starts_with("<init>") {
@@ -893,8 +1052,8 @@ impl<'a> Search<'a> {
             let rows = self.users(class);
             self.methods(rows, &mut found, &|r| r.calls.contains(&member))?;
             self.made_by_name(class, &mut found)?;
-            self.launched(class, &mut found)?;
-        } else if self.called_from_outside(node)? {
+            self.launched(class, true, &mut found)?;
+        } else if !self.in_mixin(class) && self.called_from_outside(node)? {
             let once = INITIALIZERS.contains(&key.as_str());
             let mut made = BTreeSet::new();
             for class in self.index.subtypes(class) {
@@ -902,7 +1061,7 @@ impl<'a> Search<'a> {
                 self.methods(rows, &mut made, &|r| r.news.contains(&class))?;
                 self.made_by_name(&class, &mut made)?;
                 if !once {
-                    self.launched(&class, &mut found)?;
+                    self.launched(&class, true, &mut found)?;
                 } else if self.index.metadata.stages.contains_key(&class) {
                     found.insert((class, ENTRY.to_owned()));
                 }
@@ -921,6 +1080,31 @@ impl<'a> Search<'a> {
             }
         }
         Ok(found)
+    }
+
+    fn in_mixin(&self, class: &str) -> bool {
+        self.index.row(class).is_some_and(|row| row.mixin.is_some())
+    }
+
+    /// Where a Mixin's method goes. Mixin puts one without an annotation in the place of a target's
+    /// method of its name and type. Only a method that cannot meet one is called like any other: a
+    /// `@Unique` one, a lambda body, and a name with a `$` in it, which no method of the game has.
+    fn woven(&mut self, node: &Node) -> Found<Woven> {
+        if node.1 == ANNOTATIONS {
+            return Ok(Woven::Into(Vec::new()));
+        }
+        let row = self.index.by_name[&node.0];
+        let parsed = self.parsed(row as u32)?;
+        let method = parsed.class.methods.iter().find(|m| m.key == node.1);
+        let Some(method) = method.filter(|_| !node.1.starts_with('<')) else {
+            return Ok(Woven::Into(vec![node.1.clone()]));
+        };
+        let name = node.1.split('(').next().unwrap_or_default();
+        Ok(match &method.woven {
+            Some(methods) => Woven::Into(methods.clone()),
+            None if method.unique || name.find('$').is_some_and(|at| at > 0) => Woven::Own,
+            None => Woven::Into(vec![node.1.clone()]),
+        })
     }
 
     /// The types in the launch a member of `class` can be named through.
@@ -963,7 +1147,11 @@ impl<'a> Search<'a> {
                 if !metadata.applies(class, targets, self.reach.server) {
                     continue;
                 }
-                return Err(format!("may be skipped: {}", way(&seen, &node)));
+                if let Woven::Into(methods) = self.woven(&node)? {
+                    let into = methods.join(" ");
+                    let way = way(&seen, &node);
+                    return Err(format!("may be skipped: {way} into {targets:?} {into}"));
+                }
             }
             if self.reach.entries.contains(class) {
                 roots.insert(class.to_owned());
@@ -1031,14 +1219,8 @@ impl<'a> Search<'a> {
             }
             // A constant field is read as a field only where the compiler did not copy its text.
             for (field, _) in class.constants.iter().filter(|(_, text)| holds(text)) {
-                for owner in self.family(&class.name) {
-                    let rows = self.users(&owner);
-                    let mut readers = BTreeSet::new();
-                    self.methods(rows, &mut readers, &|r| {
-                        r.fields.iter().any(|m| m.key == *field && m.owner == owner)
-                    })?;
-                    found.extend(readers.into_iter().map(|n| (n, "a constant field".into())));
-                }
+                let readers = self.readers(&class.name, field)?;
+                found.extend(readers.into_iter().map(|n| (n, "a constant field".into())));
             }
         }
         Ok(found)
@@ -1180,6 +1362,7 @@ impl<'a> Search<'a> {
             let mut values = Vec::new();
             match one {
                 Use::Unknown(using) => return Ok(Some(using)),
+                Use::Stage => {}
                 Use::Return => values.push(Value::Answer(node.clone())),
                 Use::Field(field) => {
                     if self.index.row(&field.owner).is_none() {
@@ -1248,6 +1431,38 @@ impl<'a> Search<'a> {
     }
 }
 
+/// The types `method` asks Fabric Loader for, if each is a class constant right before the question
+/// and nothing jumps in between.
+fn asked_types(class: &Class, method: &Method) -> Types {
+    let mut types = BTreeSet::new();
+    let code = &method.code;
+    let (mut at, mut last) = (0, None);
+    let (mut asked, mut jumps) = (Vec::new(), Vec::new());
+    while at < code.len() {
+        let n = length(code, at)?;
+        let operand = || u16::from_be_bytes([code[at + 1], code[at + 2]]);
+        let mut constant = None;
+        match code[at] {
+            0x12 => constant = class.class_name(code[at + 1].into()),
+            0x13 => constant = class.class_name(operand()),
+            0x99..=0xa8 | 0xc6 | 0xc7 => {
+                jumps.push(at.checked_add_signed((operand() as i16).into())?);
+            }
+            // A switch, or a wide jump.
+            0xaa | 0xab | 0xc8 | 0xc9 => return None,
+            0xb6..=0xb9 if flow::asks_for_stage(&class.member(operand())?.0) => {
+                // `invokeEntrypoints` has one more argument after the type.
+                types.insert(last?);
+                asked.push(at);
+            }
+            _ => {}
+        }
+        last = constant.map(str::to_owned);
+        at += n;
+    }
+    (!asked.iter().any(|at| jumps.contains(at))).then_some(types)
+}
+
 fn refs(class: &Class, method: &Method) -> Option<Refs> {
     let mut found = Refs::default();
     let code = &method.code;
@@ -1274,6 +1489,7 @@ fn refs(class: &Class, method: &Method) -> Option<Refs> {
                     found.touches.insert(member.owner.clone());
                 }
                 if op >= 0xb6 {
+                    found.direct.insert(member.clone());
                     found.calls.insert(member);
                 } else {
                     found.fields.insert(member);
@@ -1299,6 +1515,7 @@ fn refs(class: &Class, method: &Method) -> Option<Refs> {
                             }
                             if *kind >= 5 {
                                 found.calls.insert(member.clone());
+                                found.handed.insert(member.clone());
                             }
                         }
                         BootstrapArg::Text(text) => {
