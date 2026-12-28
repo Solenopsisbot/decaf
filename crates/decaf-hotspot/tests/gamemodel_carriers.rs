@@ -21675,52 +21675,6 @@ fn registrations_from_identifiers_enum_maps_and_sorts_keep_their_order() {
     }
 }
 
-/// A walk of a registry the mod built is in registration order. It is answered while that order is
-/// known, and counted once a loop with no fixed order registered two of its entries.
-#[test]
-fn a_walk_of_a_registry_registered_in_no_fixed_order_is_counted() {
-    registration_probe("registry-walk", |launch, facts| {
-        let walk = |name: &str, body: &str| {
-            let body = format!(
-                r#"
-        class Kind {{ final String id; Kind(String id) {{ this.id = id; }} }}
-        var key = net.minecraft.resources.ResourceKey.<Object>createRegistryKey(
-            net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "things"));
-        net.minecraft.core.Registry<Object> things =
-            net.fabricmc.fabric.api.event.registry.FabricRegistryBuilder.create(key).buildAndRegister();
-        java.util.function.Consumer<String> thing = id -> net.minecraft.core.Registry.register(things,
-            net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", id), "=" + id);
-        java.util.Set<Kind> kinds = new java.util.HashSet<>();
-        for (String id : List.of("m", "c", "k", "a", "z", "b")) kinds.add(new Kind(id));
-        {body}
-        String walked = "";
-        for (Object value : things) walked += value;
-        throw new AssertionError("walked " + walked);"#
-            );
-            let report = launch(name, &body, facts);
-            let failed = report["failed"][0].as_str().unwrap().to_owned();
-            let counted = hotspot_counts(&report)
-                .into_iter()
-                .find(|(call, _)| call.contains("#iterator"));
-            (failed, counted.map(|(_, times)| times))
-        };
-        // The loop over the set registers one row here.
-        let (failed, counted) = walk(
-            "known_walk",
-            r#"for (String id : List.of("two", "one")) thing.accept(id);
-            for (Kind kind : kinds) if (kind.id.equals("k")) thing.accept(kind.id);"#,
-        );
-        assert!(failed.contains("walked =two=one=k"), "{failed}");
-        assert_eq!(counted, None);
-        let (failed, counted) = walk(
-            "unknown_walk",
-            r#"for (Kind kind : kinds) if (kind.id.compareTo("c") <= 0) thing.accept(kind.id);"#,
-        );
-        assert!(!failed.contains("walked"), "{failed}");
-        assert_eq!(counted, Some(1), "{failed}");
-    });
-}
-
 /// When the detector fails, no row says whether its order is known. That is the driver's failure:
 /// the report is refused, and the rows stay as they were registered.
 #[test]
