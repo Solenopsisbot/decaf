@@ -3,7 +3,7 @@ use crate::runtime::{Host, MethodRef, Value, vanilla_entity_types, vanilla_poi_t
 const ENCHANTMENTS: &str = "net/minecraft/world/item/enchantment/Enchantments";
 const CREATIVE_MODE_TABS: &str = "net/minecraft/world/item/CreativeModeTabs";
 const DAMAGE_TYPES: &str = "net/minecraft/world/damagesource/DamageTypes";
-const EQUIPMENT_ASSETS: &str = "net/minecraft/world/item/equipment/EquipmentAssets";
+pub(crate) const EQUIPMENT_ASSETS: &str = "net/minecraft/world/item/equipment/EquipmentAssets";
 const EQUIPMENT_ROOT: &str = "minecraft:equipment_asset";
 const CONTEXT_INT_PROVIDERS: &str =
     "net/minecraft/world/level/storage/loot/providers/number/ints/ContextIntProviders";
@@ -48,6 +48,10 @@ pub(crate) const LEVEL_DIMENSION_FIELDS: &[(&str, &str)] = &[
 /// capture: `<clinit>` passes one distinct literal per field to `createKey`, which is
 /// `ResourceKey.create(Registries.CONTEXT_INT_PROVIDER, Identifier.withDefaultNamespace(name))`.
 /// They name the keys only. What a provider evaluates to is data pack content, not known here.
+///
+/// The 13 `EquipmentAssets` rows were read the same way: one distinct literal per field, passed
+/// to `createId` (`equipment_assets.rs`). Its `CARPETS` and `HARNESSES` maps hold 32 more keys
+/// ([`is_equipment_asset`]).
 const CAPTURED_KEYS: &str = crate::runtime::vendored_resource_keys_26_3_tsv::VENDORED_DATA;
 
 type KeyRows =
@@ -74,6 +78,19 @@ fn is_captured_key(registry: &str, location: &str) -> bool {
     KEYS.contains(&(registry, location))
 }
 
+/// Whether `location` names a key 26.3's `EquipmentAssets.<clinit>` makes: a field's, or one of
+/// `CARPETS` and `HARNESSES`, which call `createId` with each `DyeColor`'s serialized name and
+/// `_carpet` or `_harness`. Read from the client jar's bytecode.
+fn is_equipment_asset(location: &str) -> bool {
+    is_captured_key(EQUIPMENT_ROOT, location)
+        || location.strip_prefix("minecraft:").is_some_and(|name| {
+            ["_carpet", "_harness"]
+                .iter()
+                .filter_map(|suffix| name.strip_suffix(suffix))
+                .any(crate::runtime::color_collection::is_dye_name)
+        })
+}
+
 /// The captured key `registry` / `location`'s own location text.
 pub(crate) fn captured_key_location(registry: &str, location: &str) -> Option<&'static str> {
     CAPTURED_KEY_FIELDS
@@ -94,7 +111,7 @@ fn captured(name: &str) -> Option<&'static str> {
 /// Whether `(registry, location)` is a vanilla block/item registration or the exact value
 /// of a static key in 26.3 (`Registries.*`, `Enchantments.*`, `CreativeModeTabs.*`,
 /// `DamageTypes.*`, `PoiTypes.*`, `Level.OVERWORLD/NETHER/END`, and the captured `Biomes`, `LevelStem`, `Noises`,
-/// `WorldPresets`, `ContextFloatProviders` and `ContextIntProviders` keys) or,
+/// `WorldPresets`, `ContextFloatProviders`, `ContextIntProviders` and `EquipmentAssets` keys) or,
 /// on NeoForge only, `NeoForgeRegistries$Keys.*`.
 ///
 /// Declaration only. Reachability also depends on the owner's initialization.
@@ -127,6 +144,7 @@ pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: b
         "minecraft:dimension" => LEVEL_DIMENSION_FIELDS
             .iter()
             .any(|(_, loc)| *loc == location),
+        EQUIPMENT_ROOT => is_equipment_asset(location),
         "minecraft:worldgen/biome"
         | "minecraft:worldgen/noise"
         | "minecraft:worldgen/world_preset"
@@ -147,6 +165,7 @@ const ITEM_IDS: &str = "net/minecraft/references/ItemIds";
 /// Keep the loader's existing NeoForge policy separate from the Fabric traces.
 const DEFERRED_OWNERS: &[(&str, &str)] = &[
     ("minecraft:root", EQUIPMENT_ASSETS),
+    (EQUIPMENT_ROOT, EQUIPMENT_ASSETS),
     ("minecraft:damage_type", DAMAGE_TYPES),
     (
         vanilla_entity_types::REGISTRY,
@@ -420,7 +439,7 @@ impl crate::runtime::StdHost {
 }
 
 /// A captured `Biomes`/`LevelStem`/`Noises`/`WorldPresets`/`ContextFloatProviders`/
-/// `ContextIntProviders` field ([`CAPTURED_KEYS`]): the interned key. Read only through
+/// `ContextIntProviders`/`EquipmentAssets` field ([`CAPTURED_KEYS`]): the interned key. Read only through
 /// `StdHost::captured_vanilla_static`, which first checks the launch's selected game Mixins
 /// (`game_mixin_gate`).
 pub(crate) fn captured_key_static(r: &MethodRef) -> Option<Value> {
@@ -713,7 +732,7 @@ mod captured_key_tests {
     /// w1220-p1b: the captured worldgen keys are the interned `ResourceKey`s, pinned.
     #[test]
     fn captured_worldgen_keys_are_the_interned_keys() {
-        assert_eq!(CAPTURED_KEYS.lines().count(), 171);
+        assert_eq!(CAPTURED_KEYS.lines().count(), 184);
         let read = |owner: &str, field: &str| {
             captured_key_static(&MethodRef {
                 owner: owner.into(),

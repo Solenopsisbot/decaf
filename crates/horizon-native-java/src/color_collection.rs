@@ -38,6 +38,11 @@ const COLORS: [(&str, &str, &str); 16] = [
     ("BLACK", "black", "black"),
 ];
 
+/// Whether `name` is the serialized name of a vanilla `DyeColor`.
+pub(crate) fn is_dye_name(name: &str) -> bool {
+    COLORS.iter().any(|&(_, serialized, _)| serialized == name)
+}
+
 impl<H: Host> Runtime<'_, H> {
     fn color_collection(&mut self, values: Vec<Value>) -> Value {
         // Realpack-r14: numbered from the host session's floor like every other array.
