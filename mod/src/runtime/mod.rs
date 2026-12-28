@@ -11031,9 +11031,19 @@ impl StdHost {
                         );
                     } else if r.name == "spawnEgg" {
                         // `Item$Properties.spawnEgg(EntityType<?>)` (offsets 0..25) copies
-                        // `entityType.requiredFeatures()`, which is not modelled for arbitrary
-                        // entities: mark unknown (`None`) so `isEnabled` is counted.
-                        self.item_required_features.insert(marker.to_owned(), None);
+                        // `entityType.requiredFeatures()`. That of a type the host does not
+                        // know is `None`, so `isEnabled` is counted.
+                        let kept = self.game_method_untouched(
+                            "net/minecraft/world/entity/EntityType",
+                            "requiredFeatures",
+                            "()Lnet/minecraft/world/flag/FeatureFlagSet;",
+                            &|_| false,
+                        );
+                        let mask = args
+                            .first()
+                            .filter(|_| kept)
+                            .and_then(|kind| self.entity_type_required_features(kind));
+                        self.item_required_features.insert(marker.to_owned(), mask);
                     }
                 }
                 // `setId(ResourceKey)` (MC 26.3, both builders): `putfield id; areturn this`.

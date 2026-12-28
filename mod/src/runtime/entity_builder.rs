@@ -5717,6 +5717,64 @@ mod tests {
         (entity, set)
     }
 
+    /// `spawnEgg` copies the type's set. The default is every item's own, so nothing is left out;
+    /// a flag of the type's, a type whose set is not known, one the host does not have and a
+    /// getter a Mixin may change are counted.
+    #[test]
+    fn a_spawn_egg_takes_its_types_required_features() {
+        use crate::runtime::item_fuel::tests as items;
+        const KEY: &str = "required features";
+        let hook = "@Inject(method = \"requiredFeatures\", at = @At(\"HEAD\"), cancellable = true) \
+                    private void h(CallbackInfo ci) {}";
+        for case in [
+            "default",
+            "flag",
+            "tainted",
+            "foreign",
+            "hooked",
+            "elsewhere",
+        ] {
+            let mut host = StdHost::new();
+            let mut next = 0;
+            let misc = mob_category(&mut host, &mut next, "MISC");
+            let types = make_builder(&mut host, &mut next, misc);
+            if case == "flag" {
+                let args = [feature_flag_array(&mut host, "TRADE_REBALANCE")];
+                let setter = builder_method("requiredFeatures", FLAG_ARRAY);
+                host.invoke_instance(&setter, &types, &args).unwrap();
+            }
+            if case == "tainted" {
+                let refused = builder_method("requiredFeatures", FLAG_ARRAY);
+                host.forget_refused_entity_features(&refused, &types);
+            }
+            let (kind, _) = entity_with_features(&mut host, &mut next, &types, "demo:beast");
+            if let Some(target) = match case {
+                "hooked" => Some(ENTITY_TYPE),
+                "elsewhere" => Some("net/minecraft/world/entity/Entity"),
+                _ => None,
+            } {
+                let Some(mixins) = items::one_mixin("demo/Hook", target, hook, None) else {
+                    return;
+                };
+                host.install_game_mixins(mixins);
+            }
+            let kind = match case {
+                "foreign" => Value::Host(HostRef::new(HostKind::JarObject, "demo/Type#7")),
+                _ => kind,
+            };
+            let egg = items::builder(&mut host, "beast_spawn_egg", 1);
+            let class = "Lnet/minecraft/world/entity/EntityType;";
+            items::set(&mut host, &egg, "spawnEgg", class, &[kind]);
+            let item = items::item(&mut host, &egg, "net/minecraft/world/item/SpawnEggItem", 1);
+            items::register(&mut host, "beast_spawn_egg", &item);
+            let counted = host
+                .unknown_host_calls()
+                .iter()
+                .any(|(call, _)| call.ends_with(KEY));
+            assert_eq!(counted, !matches!(case, "default" | "elsewhere"), "{case}");
+        }
+    }
+
     /// `r` refused `refused` times, plus the one late selection each cleared launch counts.
     fn assert_refusals(host: &StdHost, r: &MethodRef, refused: usize, cleared: usize) {
         let mut counted = host.unknown_host_calls();
