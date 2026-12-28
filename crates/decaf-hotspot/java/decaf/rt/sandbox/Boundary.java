@@ -2187,11 +2187,16 @@ public final class Boundary {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             } else if (owner.equals("java/nio/file/FileSystem")) {
-                // realpack-r7: only a jar root's file system answers (`JarRoots`); any other's
+                // realpack-r7: a jar root's file system answers its lexical members (`JarRoots`), and
+                // so does the default one, which also opens a watch service (`Watches`). Any other
                 // member is counted, as the COUNT plan it had before.
-                if (!JarRoots.ownsFileSystem(receiver)) {
+                boolean watch = name.equals("newWatchService");
+                if (watch && Watches.defaultFileSystem(receiver)) return Watches.open();
+                if (watch || !JarRoots.ownsFileSystem(receiver) && !Watches.defaultFileSystem(receiver)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+            } else if (owner.equals(Watches.SERVICE) || owner.equals(Watches.KEY)) {
+                return Watches.guarded(receiver, owner, name, desc, args, result);
             } else if (owner.equals("java/nio/file/DirectoryStream")) {
                 // realpack-r7: only a stream the JDK opened over a jar root (`JarRoots`). A
                 // mod's own `DirectoryStream` never gets here (its own method is selected), and

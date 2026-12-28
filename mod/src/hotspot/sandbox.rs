@@ -1079,7 +1079,8 @@ extern "system" fn model<'l>(
             if files {
                 FILE_CALLS.fetch_add(1, Ordering::SeqCst);
             }
-            let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
+            let filtered =
+                matches!(values.get(1), Some(Value::Ref(Some(mark))) if mark == "filter");
             let Some(answer) = with_worker_model(env, |s| {
                 let access = (files && !pure_path_call(&call)).then(|| {
                     let ctx = s.model_context();
@@ -1200,6 +1201,15 @@ fn model_answer(
             .model_context()
             .copy_resource_if_missing(target, payload)?;
         return Ok(Answer::Value(copied.unwrap_or(Value::Ref(None))));
+    }
+    // `Watches.register` asks what is at the path as it registers. No effect is logged for it
+    // (`pure_path_call`): `newWatchService` is counted already, for all that follows from it.
+    if call.owner == "java/nio/file/Path" && call.name == "watched" {
+        let [Value::Ref(Some(target))] = values.as_slice() else {
+            return Err(NativeError::Metadata("invalid watch operand".into()));
+        };
+        let found = s.model_context().watched_folder(target);
+        return Ok(Answer::Value(Value::Ref(found.map(str::to_owned))));
     }
     // Files.move is normally counted by Models. Its one supported shape runs directly
     // in the session so it sees both open streams and the real watch state. Null here
@@ -1364,6 +1374,8 @@ enum IoAnswer {
     /// The interpreter counted the call and answered a placeholder (#705): `FileStreams`
     /// hands the mod a placeholder of the declared type, or refuses at return.
     Counted,
+    /// The open fails as the kernel's `ENOENT` (`StreamVerdict::Missing`): `FileStreams` throws.
+    Missing,
 }
 
 /// `Boundary.io`: run one JDK file-stream member through the model session's interpreter,
@@ -1775,7 +1787,7 @@ fn stream_call(
         Some(file) if closes => {
             match ctx.stream_verdict(false, call, table_key.as_deref(), &values) {
                 StreamVerdict::Answer => StreamVerdict::Answer,
-                StreamVerdict::Count { .. } => StreamVerdict::Count {
+                StreamVerdict::Count { .. } | StreamVerdict::Missing => StreamVerdict::Count {
                     writes: file.clone(),
                     file: file.clone(),
                 },
@@ -1792,6 +1804,9 @@ fn stream_call(
             &values,
         ),
     };
+    if verdict == StreamVerdict::Missing {
+        return Ok((IoAnswer::Missing, vec![None; operands.len()]));
+    }
     if let StreamVerdict::Count { writes, file } = verdict {
         if crate::runtime::epoch_ladder::causes_on()
             && call.owner == "java/nio/file/Files"
@@ -1970,10 +1985,14 @@ fn io_answer<'l>(env: &mut JNIEnv<'l>, answer: IoAnswer) -> jni::errors::Result<
                 &[JValue::Long(l)],
             )?
             .l(),
-        IoAnswer::Counted => env
+        IoAnswer::Counted | IoAnswer::Missing => env
             .get_static_field(
                 "decaf/rt/sandbox/FileStreams",
-                "COUNTED",
+                if matches!(answer, IoAnswer::Missing) {
+                    "MISSING"
+                } else {
+                    "COUNTED"
+                },
                 "Ljava/lang/Object;",
             )?
             .l(),
@@ -2062,6 +2081,22 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
             // Fileio round 11 (docs/hotspot/sandbox.md, "Directory listings"): the interpreter's
             // `File` model decides the listing, with its own gate and counting, from whether
             // there is a filter (`Models.listing` sends `"filter"` for one, never the filter).
+            // `Models.folders` asks for the entries only if they are two or more, all folders:
+            // its caller cannot tell their order. Any other answer is null, nothing counted,
+            // and the caller then makes the plain call.
+            if matches!(args.get(1), Some(Value::Ref(Some(mark))) if mark == "folders") {
+                return Ok(
+                    match text.as_deref().and_then(|text| host.io_folders_in(text)) {
+                        Some(names) => Answer::Entries(
+                            names
+                                .into_iter()
+                                .map(|name| Value::Ref(Some(name)))
+                                .collect(),
+                        ),
+                        None => Answer::Value(Value::Ref(None)),
+                    },
+                );
+            }
             let file = invoke_path("toFile", "()Ljava/io/File;", host)?;
             let filter = match args.get(1) {
                 Some(Value::Ref(Some(_))) => Value::Ref(Some("filter".into())),

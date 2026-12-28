@@ -49,7 +49,9 @@
 //! (`ClientVersion::data`), and `JarRoots` lets `Files.readString` and `Files.newInputStream` alone
 //! read them: Moog's Structure Lib and Cristel Lib read the game's structure sets so. They are
 //! deflated, as in the real jar, so zipfs opens the same kind of stream over them. A read of any
-//! other entry is counted.
+//! other entry is counted. A server launcher can name its game jar the same way
+//! (`--fabric-server-game-jar`, `ServerGame::read`: only the indexed jar, by SHA-256). The names stay
+//! the index's, and the 21 structure sets, whose bytes are the client's, are then read alike.
 //!
 //! **Where a jar lies.** The presented install places a mod jar (`/horizon/game/mods/<file>`) and a
 //! nested copy (`/horizon/game/.fabric/processedMods/<name>`); it does not place the loader jar or
@@ -18710,7 +18712,8 @@ impl BuiltinRoots {
 /// `client_game`, the verified client jar's own names and readable entries
 /// (`ClientVersion::names` and `data`). A server
 /// launch gets the names root only when `game_jar` ([`server_game_jar`] of its facts) is the jar
-/// the index was taken from ([`INDEX_GAME_JAR_SHA256`]); for any other game jar, or an unknown
+/// the index was taken from ([`INDEX_GAME_JAR_SHA256`]), with the readable entries of
+/// `server_game` when the launcher named that jar (`ServerGame::data`); for any other game jar, or an unknown
 /// one, `minecraft` has no root and every root member on it is counted.
 pub(super) fn builtin_roots(
     loader_jar: Option<&Path>,
@@ -18719,6 +18722,7 @@ pub(super) fn builtin_roots(
     client: bool,
     game_jar: Option<&str>,
     client_game: Option<(&str, &EntryData)>,
+    server_game: Option<&EntryData>,
 ) -> Result<BuiltinRoots, Refusal> {
     let refuse = |e: String| Refusal::at("resolve", format!("built-in container roots: {e}"));
     let mut roots = BuiltinRoots::default();
@@ -18763,7 +18767,7 @@ pub(super) fn builtin_roots(
     } else {
         (game_jar == Some(INDEX_GAME_JAR_SHA256)).then_some((
             SERVER_26_3_ENTRIES,
-            &[] as &EntryData,
+            server_game.unwrap_or_default(),
             UNPLACED_GAME,
         ))
     };

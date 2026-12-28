@@ -1079,7 +1079,8 @@ extern "system" fn model<'l>(
             if files {
                 FILE_CALLS.fetch_add(1, Ordering::SeqCst);
             }
-            let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
+            let filtered =
+                matches!(values.get(1), Some(Value::Ref(Some(mark))) if mark == "filter");
             let Some(answer) = with_worker_model(env, |s| {
                 let access = (files && !pure_path_call(&call)).then(|| {
                     let ctx = s.model_context();
@@ -1200,6 +1201,15 @@ fn model_answer(
             .model_context()
             .copy_resource_if_missing(target, payload)?;
         return Ok(Answer::Value(copied.unwrap_or(Value::Ref(None))));
+    }
+    // `Watches.register` asks what is at the path as it registers. No effect is logged for it
+    // (`pure_path_call`): `newWatchService` is counted already, for all that follows from it.
+    if call.owner == "java/nio/file/Path" && call.name == "watched" {
+        let [Value::Ref(Some(target))] = values.as_slice() else {
+            return Err(NativeError::Metadata("invalid watch operand".into()));
+        };
+        let found = s.model_context().watched_folder(target);
+        return Ok(Answer::Value(Value::Ref(found.map(str::to_owned))));
     }
     // Files.move is normally counted by Models. Its one supported shape runs directly
     // in the session so it sees both open streams and the real watch state. Null here
@@ -1364,6 +1374,8 @@ enum IoAnswer {
     /// The interpreter counted the call and answered a placeholder (#705): `FileStreams`
     /// hands the mod a placeholder of the declared type, or refuses at return.
     Counted,
+    /// The open fails as the kernel's `ENOENT` (`StreamVerdict::Missing`): `FileStreams` throws.
+    Missing,
 }
 
 /// `Boundary.io`: run one JDK file-stream member through the model session's interpreter,
@@ -1775,7 +1787,7 @@ fn stream_call(
         Some(file) if closes => {
             match ctx.stream_verdict(false, call, table_key.as_deref(), &values) {
                 StreamVerdict::Answer => StreamVerdict::Answer,
-                StreamVerdict::Count { .. } => StreamVerdict::Count {
+                StreamVerdict::Count { .. } | StreamVerdict::Missing => StreamVerdict::Count {
                     writes: file.clone(),
                     file: file.clone(),
                 },
@@ -1792,6 +1804,9 @@ fn stream_call(
             &values,
         ),
     };
+    if verdict == StreamVerdict::Missing {
+        return Ok((IoAnswer::Missing, vec![None; operands.len()]));
+    }
     if let StreamVerdict::Count { writes, file } = verdict {
         if horizon_native_java::epoch_ladder::causes_on()
             && call.owner == "java/nio/file/Files"
@@ -1970,10 +1985,14 @@ fn io_answer<'l>(env: &mut JNIEnv<'l>, answer: IoAnswer) -> jni::errors::Result<
                 &[JValue::Long(l)],
             )?
             .l(),
-        IoAnswer::Counted => env
+        IoAnswer::Counted | IoAnswer::Missing => env
             .get_static_field(
                 "decaf/rt/sandbox/FileStreams",
-                "COUNTED",
+                if matches!(answer, IoAnswer::Missing) {
+                    "MISSING"
+                } else {
+                    "COUNTED"
+                },
                 "Ljava/lang/Object;",
             )?
             .l(),
@@ -2062,6 +2081,22 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
             // Fileio round 11 (docs/hotspot/sandbox.md, "Directory listings"): the interpreter's
             // `File` model decides the listing, with its own gate and counting, from whether
             // there is a filter (`Models.listing` sends `"filter"` for one, never the filter).
+            // `Models.folders` asks for the entries only if they are two or more, all folders:
+            // its caller cannot tell their order. Any other answer is null, nothing counted,
+            // and the caller then makes the plain call.
+            if matches!(args.get(1), Some(Value::Ref(Some(mark))) if mark == "folders") {
+                return Ok(
+                    match text.as_deref().and_then(|text| host.io_folders_in(text)) {
+                        Some(names) => Answer::Entries(
+                            names
+                                .into_iter()
+                                .map(|name| Value::Ref(Some(name)))
+                                .collect(),
+                        ),
+                        None => Answer::Value(Value::Ref(None)),
+                    },
+                );
+            }
             let file = invoke_path("toFile", "()Ljava/io/File;", host)?;
             let filter = match args.get(1) {
                 Some(Value::Ref(Some(_))) => Value::Ref(Some("filter".into())),
@@ -2788,6 +2823,8 @@ mod tests {
             2,
         )];
         const RESOURCE_COPY: &str = "java/nio/file/Files#copy(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J";
+        const WATCH: &str =
+            "java/nio/file/FileSystem#newWatchService()Ljava/nio/file/WatchService;";
         // Probes whose counted number or `Class` HotSpot refuses (no placeholder), by count.
         const REFUSED: &[(&str, usize)] = &[
             ("readerChecks", 3),
@@ -2804,6 +2841,12 @@ mod tests {
             ("bulkReadClosedZero", 1),
             ("atomicMoveAfterUnknown", 1),
             ("atomicMoveUnderReader", 1),
+            ("foldersAndFile", 1),
+            ("foldersNamed", 1),
+            ("foldersSorted", 1),
+            ("foldersLast", 1),
+            ("foldersUnknownBelow", 1),
+            ("foldersGone", 1),
             ("r3Copy", 2),
             // Review round 5 (H4): the `Files.list` placeholder returns; only `readString` refuses.
             ("r3Move", 1),
@@ -3122,16 +3165,11 @@ mod tests {
             ("outputTruncates", "[7]", &[], Some(&[])),
             ("inputBytes", "6 10 2[20, 30] 1 [50, -1] -1", &[], Some(&[])),
             (
+                // The interpreter, frozen, counts this open and `openChecks`' missing ones.
                 "inputMissing",
-                "opened",
-                &[
-                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileInputStream#close()V", 1),
-                ],
-                Some(&[
-                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileInputStream#close()V", 1),
-                ]),
+                "java.io.FileNotFoundException: config/h6-fs-missing.bin (No such file or directory)",
+                &[],
+                None,
             ),
             (
                 "writeAfterClose",
@@ -3252,27 +3290,17 @@ mod tests {
             ),
             (
                 "openChecks",
-                "opened|opened|opened|opened|opened|opened|false",
+                "java.io.FileNotFoundException: config/h6-fs-none.bin (No such file or directory)|java.io.FileNotFoundException: config/h6-fs-none.bin (No such file or directory)|opened|java.io.FileNotFoundException: config/h6-fs-nope/x.txt (No such file or directory)|opened|opened|false",
                 &[
-                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 2),
+                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
                     ("java/io/FileOutputStream#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 2),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
                     (
                         "java/nio/file/Files#isDirectory(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
                         1,
                     ),
                 ],
-                Some(&[
-                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 2),
-                    ("java/io/FileOutputStream#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
-                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 2),
-                    (
-                        "java/nio/file/Files#isDirectory(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
-                        1,
-                    ),
-                ]),
+                None,
             ),
             (
                 "writerChecks",
@@ -3889,6 +3917,120 @@ mod tests {
                 "null|null|0|[h6-fs-r11-a.txt]|1:config/h6-fs-r11-one/h6-fs-r11-a.txt",
                 &[],
                 Some(&[]),
+            ),
+            // The open finds nothing: the JDK's exception with this process's own `strerror`
+            // text (the interpreter, frozen, counts it).
+            (
+                "missingOpens",
+                "java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.io.FileNotFoundException: config/fp-nope/x (No such file or directory)|java.nio.file.NoSuchFileException: config/fp-nope/x|false|0",
+                &[],
+                None,
+            ),
+            (
+                "missingNot",
+                "opened|opened|opened",
+                &[
+                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
+                ],
+                None,
+            ),
+            ("defaultFileSystem", "true|/|a/b|true|false|/", &[], None),
+            (
+                "defaultFileSystemStores",
+                "opened",
+                &[(
+                    "java/nio/file/FileSystem#getFileStores()Ljava/lang/Iterable;",
+                    1,
+                )],
+                None,
+            ),
+            (
+                "watchKeys",
+                "true|true|true|true|java.nio.file.NoSuchFileException: config/fp-none|java.nio.file.NotDirectoryException: config/fp-watch.txt|java.lang.IllegalArgumentException: No events to register|java.lang.NullPointerException: An element in event set is 'null'|false|false|true|false|java.nio.file.ClosedWatchServiceException: null|java.nio.file.ClosedWatchServiceException: null|opened",
+                &[(WATCH, 1)],
+                None,
+            ),
+            (
+                "watchAsked",
+                "decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused",
+                &[
+                    (WATCH, 1),
+                    ("java/nio/file/WatchKey#pollEvents()Ljava/util/List;", 1),
+                    (
+                        "java/nio/file/WatchService#poll()Ljava/nio/file/WatchKey;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/WatchService#poll(JLjava/util/concurrent/TimeUnit;)Ljava/nio/file/WatchKey;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/WatchService#take()Ljava/nio/file/WatchKey;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "watchUnknown",
+                "decaf.rt.Refused",
+                &[
+                    (WATCH, 1),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Path#register(Ljava/nio/file/WatchService;[Ljava/nio/file/WatchEvent$Kind;)Ljava/nio/file/WatchKey;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            // A loop that only skips folders cannot tell their order (`ListingLoops`); the
+            // interpreter, frozen, counts every listing of two or more.
+            ("foldersSkipped", "0 of 2, 0 of 2, 0", &[], None),
+            (
+                "foldersAndFile",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles()[Ljava/io/File; was used",
+                &[("java/io/File#listFiles()[Ljava/io/File;", 1)],
+                None,
+            ),
+            (
+                "foldersNamed",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles()[Ljava/io/File; was used",
+                &[("java/io/File#listFiles()[Ljava/io/File;", 1)],
+                None,
+            ),
+            (
+                "foldersSorted",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles()[Ljava/io/File; was used",
+                &[("java/io/File#listFiles()[Ljava/io/File;", 1)],
+                None,
+            ),
+            (
+                "foldersLast",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles()[Ljava/io/File; was used",
+                &[("java/io/File#listFiles()[Ljava/io/File;", 1)],
+                None,
+            ),
+            (
+                "foldersUnknownBelow",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: unknown value from counted host call java/io/File#listFiles()[Ljava/io/File; was used",
+                &[
+                    ("java/io/File#listFiles()[Ljava/io/File;", 1),
+                    ("java/io/FileOutputStream#<init>(Ljava/io/File;Z)V", 1),
+                    ("java/io/FileOutputStream#close()V", 1),
+                    ("java/io/FileOutputStream#write(I)V", 1),
+                ],
+                None,
+            ),
+            (
+                "foldersGone",
+                "THROWS decaf.rt.Refused: java/io/File#listFiles()[Ljava/io/File;: the order of the entries is not known",
+                &[],
+                None,
             ),
             ("r11ReaderThenWriter", "k=v/0", &[], Some(&[])),
             ("r11WriterOptions", "a = 1", &[], Some(&[])),

@@ -1604,6 +1604,7 @@ fn resolve(
             client,
             game_jar,
             client_game,
+            config.server_game.as_ref().map(|game| game.data()),
         )?
     } else {
         Default::default()

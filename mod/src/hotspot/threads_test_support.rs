@@ -30,6 +30,15 @@ pub fn try_install_empty() -> Result<bridge::Installation, String> {
     bridge::try_install(state)
 }
 
+/// A session holding one mod resource, `name`.
+pub fn try_install_with_resource(name: &str, bytes: &[u8]) -> Result<bridge::Installation, String> {
+    let host = StdHost::new()
+        .with_resource(name, name)
+        .with_resource_bytes(name, bytes.to_vec());
+    let state = bridge::State::try_new(host, facts::Facts::default())?;
+    bridge::try_install(state)
+}
+
 /// A session with one declared absent folder, `/horizon/game/<name>`.
 pub fn try_install_with_folder(name: &str) -> Result<bridge::Installation, String> {
     let mut host = StdHost::new();

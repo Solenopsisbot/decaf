@@ -1247,6 +1247,9 @@ root now carries a kind (`FabricJarKind`, written last on the root handle) that 
   Structure Lib and Cristel Lib read the game's structure sets so. Every other entry is empty and its reads, like every other content or size member, stay counted
   (`JarRoots.filled`). Without the flag, or off the pinned Fabric
   surface, a client's `minecraft` roots stay counted.
+  `--fabric-server-game-jar <server.jar>` does the same for a server's structure sets. It takes the bundled `server.jar`
+  or the game jar in it, and only when the game jar is the one the committed index names. The names stay the index's,
+  and the 21 files are the same bytes as the client's. Without it a server's reads of them are counted.
   The index answers for its own jar only (integration 1220a). Its header names the jar's SHA-256 (`a362163e…`,
   `builtin_roots::INDEX_GAME_JAR_SHA256`). A launch's game jar is known only through its shim surface:
   `builtin_roots::server_game_jar` gives the `server-game.jar` row of `facts/26.3-fabric-sources.json` for the pinned

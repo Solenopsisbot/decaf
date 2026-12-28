@@ -433,7 +433,8 @@ fn field_read(route: &Route) -> bool {
 /// `ListTag`'s one-call members, `mapOrDefault`), which answer with no bridge state borrowed,
 /// must still borrow it once to note their route ([`State::note_fast_route_entry`]). True from
 /// `install` until the session's file root is unknown; after that no note can add anything,
-/// because the epoch is never reset. A launch whose hooks settle Mixin-free keeps borrowing:
+/// because the epoch is never reset, unless the launch follows skipped code past the root mark
+/// (`path_reach`), when every note still counts. A launch whose hooks settle Mixin-free keeps borrowing:
 /// a later reselection could hook its members again.
 pub(super) static FAST_ROUTE_NOTES_DUE: AtomicBool = AtomicBool::new(true);
 
@@ -449,7 +450,7 @@ impl State {
             .backend
             .session
             .as_mut()
-            .is_some_and(|session| session.enter().file_epoch().0)
+            .is_some_and(|session| !session.enter().file_notes_due())
         {
             FAST_ROUTE_NOTES_DUE.store(false, Ordering::Release);
         }

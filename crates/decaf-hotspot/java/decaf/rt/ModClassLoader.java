@@ -5,6 +5,7 @@ import static java.lang.constant.ConstantDescs.*;
 import decaf.rt.sandbox.ClassInputs;
 import decaf.rt.placeholder.PoiMapWrites;
 import decaf.rt.sandbox.InitializerCaller;
+import decaf.rt.sandbox.ListingLoops;
 import decaf.rt.sandbox.Tweaks;
 import decaf.rt.sandbox.TweakSites;
 import decaf.rt.sandbox.Boundary;
@@ -914,6 +915,7 @@ public class ModClassLoader extends URLClassLoader {
         var libraries = localLibraryPlans(cm, methods, bytes);
         boolean poiMap = libraries.isEmpty() && !localImplementation(cls) && namesPoiMap(cm);
         Rewrite.Pass sandboxPass = sandbox.forClass(cm);
+        boolean listings = ListingLoops.candidate(cm);
         byte[] out;
         try {
             out = cf.transformClass(cm, new ClassTransform() {
@@ -936,6 +938,7 @@ public class ModClassLoader extends URLClassLoader {
                                 needsCustomRewrite(e) || tweakPlan(cls, e) != null
                                 || e instanceof InvokeInstruction i && fullFields != null
                                         && fullFields.routedOwner(i) != null);
+                        var listing = listings && !wrapCallback ? ListingLoops.plan(mm) : null;
                         var replacements = libraries.isEmpty() ? null : libraries.get(methodKey(mm));
                         int[] offset = {0};
                         clb.transformMethod(mm, (mb, me) -> {
@@ -975,6 +978,14 @@ public class ModClassLoader extends URLClassLoader {
                                                 && pair.left >= 0 && pair.right >= 0 && coe instanceof InvokeInstruction call) {
                                             emitCodecMapping(cob, call, pair, "pairListMapping");
                                             return;
+                                        }
+                                        if (listing != null && coe instanceof Instruction) {
+                                            if (listing.calls().contains(siteOffset)) {
+                                                ListingLoops.emitListing(cob, () -> rewrite(cob, coe, source, siteOffset, sandboxPass));
+                                                return;
+                                            }
+                                            Integer array = listing.tests().get(siteOffset);
+                                            if (array != null) ListingLoops.emitTest(cob, array);
                                         }
                                         rewrite(cob, coe, source, siteOffset, sandboxPass);
                                         if (pair != null && coe instanceof FieldInstruction) pair.capture(cob, siteOffset);

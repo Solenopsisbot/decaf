@@ -881,6 +881,9 @@ pub enum StreamVerdict {
         writes: Option<String>,
         file: Option<String>,
     },
+    /// A constructor's open fails as the kernel's `ENOENT`: the JDK's `FileNotFoundException`,
+    /// nothing opened or created. The message holds the OS's text, which the caller has.
+    Missing,
 }
 
 /// w1220 P5: the file epoch's cause for registration effects accounted where no answered call
@@ -1028,6 +1031,59 @@ impl HostContext<'_, '_> {
         }
     }
 
+    /// Whether a stream constructor's open finds nothing to open: for reading, a known-missing
+    /// file; for writing, truncating or not, a file whose folder is known to be missing. The
+    /// strict path rule holds but for the missing folders, so no regular file is above the path
+    /// (`ENOTDIR`) and nothing on it is unknown. Every overload opens the file before it looks
+    /// at a charset; one with a null argument is still counted.
+    fn stream_open_missing(&mut self, m: &MethodRef, args: &[Value]) -> bool {
+        let writes = match m.owner.as_str() {
+            "java/io/FileInputStream" | "java/io/FileReader" => false,
+            "java/io/FileOutputStream" | "java/io/FileWriter" => true,
+            _ => return false,
+        };
+        let Some(rest) = m
+            .descriptor
+            .strip_prefix("(Ljava/lang/String;")
+            .or_else(|| m.descriptor.strip_prefix("(Ljava/io/File;"))
+        else {
+            return false;
+        };
+        let overload = match m.owner.as_str() {
+            "java/io/FileInputStream" => rest == ")V",
+            "java/io/FileOutputStream" => matches!(rest, ")V" | "Z)V"),
+            "java/io/FileReader" => matches!(rest, ")V" | "Ljava/nio/charset/Charset;)V"),
+            _ => matches!(
+                rest,
+                ")V" | "Z)V" | "Ljava/nio/charset/Charset;)V" | "Ljava/nio/charset/Charset;Z)V"
+            ),
+        };
+        if !overload || args.iter().any(|arg| matches!(arg, Value::Ref(None))) {
+            return false;
+        }
+        let Some(raw) = args.first().and_then(|file| self.runtime.io_path_raw(file)) else {
+            return false;
+        };
+        let raw = crate::strip_leading_dot_segments(raw).to_owned();
+        if !self.runtime.io_path_answerable_below_missing(&raw) {
+            return false;
+        }
+        let Some(path) = args.first().and_then(|file| self.runtime.io_path_of(file)) else {
+            return false;
+        };
+        if self.runtime.io_file_unknown(&path)
+            || self.stream_open_on(&path, None)
+            || self.runtime.file_kind(&path) != file_attributes::FileKind::Missing
+        {
+            return false;
+        }
+        !writes
+            || path.rsplit_once('/').is_some_and(|(folder, _)| {
+                !folder.is_empty()
+                    && self.runtime.file_kind(folder) == file_attributes::FileKind::Missing
+            })
+    }
+
     /// Whether an open for writing `path` is answered (round 4, rule 3): writes are on
     /// ([`crate::IO_ANSWER_WRITES`]); an existing regular file or a new file in an existing
     /// directory (the strict path rule, checked at [`Self::stream_path`], makes every
@@ -1114,6 +1170,9 @@ impl HostContext<'_, '_> {
         let owner = m.owner.as_str();
         let desc = m.descriptor.as_str();
         if constructor {
+            if self.stream_open_missing(m, args) {
+                return StreamVerdict::Missing;
+            }
             let path = self.stream_path(args.first(), true);
             let charset_ok = |index: usize| matches!(args.get(index), Some(Value::Ref(Some(marker))) if marker == UTF8_MARKER);
             let flag = |index: usize| int_operand(args, index).is_some_and(|flag| flag != 0);
@@ -1420,6 +1479,12 @@ impl HostContext<'_, '_> {
         })
     }
 
+    /// Whether an answer still has to be noted for the file marks: the root is known, or the
+    /// embedder follows skipped code past the root mark ([`crate::SkippedCode`]).
+    pub fn file_notes_due(&self) -> bool {
+        !self.runtime.io_file_unknown("/") || self.runtime.host.skipped_code().is_some()
+    }
+
     /// Read the live root mark and the counted call behind it, if any. A path can
     /// be marked directly, so the mark alone determines whether the root is unknown.
     pub fn file_epoch(&self) -> (bool, Option<&(MethodRef, OperandTier)>) {
@@ -1548,7 +1613,6 @@ impl HostContext<'_, '_> {
         use base64_codec::{DecoderKind, decode};
         if !crate::IO_ANSWER_WRITES
             || target.len() > 4095
-            || self.runtime.io_file_unknown("/")
             || self.runtime.has_class("java/nio/file/Files")
             || self.runtime.linked.contains_key("java/nio/file/Files")
         {
@@ -1584,6 +1648,24 @@ impl HostContext<'_, '_> {
         self.runtime.store_stream_copy(path, bytes).map(Some)
     }
 
+    /// What `Path.register` finds at `target` right now: `"folder"`, `"file"` or `"missing"`, or
+    /// `None` where the model does not know.
+    pub fn watched_folder(&mut self, target: &str) -> Option<&'static str> {
+        use file_attributes::FileKind;
+        let target = crate::strip_leading_dot_segments(target);
+        let path = host_path::sandbox_canonical(target);
+        if self.runtime.io_file_unknown(&path)
+            || !self.runtime.io_path_answerable_below_missing(target)
+        {
+            return None;
+        }
+        Some(match self.runtime.file_kind(&path) {
+            FileKind::Directory => "folder",
+            FileKind::RegularFile => "file",
+            FileKind::Missing => "missing",
+        })
+    }
+
     /// Whether the session can move a closed, regular UTF-8 file onto a sibling with
     /// `ATOMIC_MOVE`. The caller still runs the real model instruction under the same lock.
     /// Neither a missing source (the exception carries two path fields) nor a resource
@@ -1591,7 +1673,6 @@ impl HostContext<'_, '_> {
     pub fn can_move_atomic_sibling(&mut self, source: &str, target: &str) -> bool {
         use file_attributes::FileKind;
         if !crate::IO_ANSWER_WRITES
-            || self.runtime.io_file_unknown("/")
             || self.runtime.has_class("java/nio/file/Files")
             || self.runtime.linked.contains_key("java/nio/file/Files")
         {

@@ -367,7 +367,7 @@ public final class FileProbe {
         return latin + "|" + opened(() -> reader.read()) + "|" + opened(() -> reader.ready()) + "|" + opened(() -> reader.skip(1));
     }
 
-    /** Item 4: missing files, directories and missing parents are counted; nothing opens. */
+    /** Item 4: directories are counted, missing files and folders throw; nothing opens. */
     public static String openChecks() throws Exception {
         Files.createDirectories(Path.of("config/h6-fs-dir"));
         return opened(() -> new FileInputStream("config/h6-fs-none.bin")) + "|"
@@ -1574,6 +1574,181 @@ public final class FileProbe {
             String refused = opened(() -> Files.write(p, java.util.List.of("x"), StandardOpenOption.READ));
             return first + "|" + refused + "|" + in.read();
         }
+    }
+
+    /**
+     * Full-pack parity (Custom Villager Trades writes below a folder that is not there): the
+     * open throws, creates nothing and leaves the paths known. JDK 25 on Linux in English, with
+     * "nope" for "config/fp-nope": "nope/x (No such file or directory)" for each of the first
+     * seven, NoSuchFileException: nope/x for the last, then false|0.
+     */
+    public static String missingOpens() throws Exception {
+        String x = "config/fp-nope/x";
+        File file = new File(x);
+        String out = opened(() -> new FileInputStream(file)) + "|"
+                + opened(() -> new FileReader(x)) + "|"
+                + opened(() -> new FileReader(file, StandardCharsets.ISO_8859_1)) + "|"
+                + opened(() -> new FileOutputStream(x)) + "|"
+                + opened(() -> new FileOutputStream(file, true)) + "|"
+                + opened(() -> new FileWriter(file)) + "|"
+                + opened(() -> new FileWriter(x, StandardCharsets.UTF_8, true)) + "|"
+                + opened(() -> Files.newBufferedWriter(Path.of(x)));
+        new File("config/fp-there").mkdirs();
+        return out + "|" + file.getParentFile().exists() + "|" + new File("config/fp-there").list().length;
+    }
+
+    /** The file is there after all, and a file above it is no missing folder: opened, then counted. */
+    public static String missingNot() throws Exception {
+        Files.writeString(Path.of("config/fp-file"), "f");
+        return opened(() -> new FileInputStream("config/fp-file")) + "|"
+                + opened(() -> new FileInputStream("config/fp-file/x")) + "|"
+                + opened(() -> new FileWriter("config/fp-file/x"));
+    }
+
+    /** The default file system is the JDK's own object, and its lexical members run. */
+    public static String defaultFileSystem() {
+        var fs = Path.of("config").getFileSystem();
+        return (fs == java.nio.file.FileSystems.getDefault()) + "|" + fs.getSeparator() + "|"
+                + fs.getPath("a", "b") + "|" + fs.isOpen() + "|" + fs.isReadOnly() + "|"
+                + fs.getRootDirectories().iterator().next();
+    }
+
+    /** Any other member of it stays counted. */
+    public static String defaultFileSystemStores() {
+        return opened(() -> Path.of("config").getFileSystem().getFileStores());
+    }
+
+    private static java.nio.file.WatchService watcher() throws Exception {
+        return java.nio.file.FileSystems.getDefault().newWatchService();
+    }
+
+    private static final java.nio.file.WatchEvent.Kind<Path> MODIFIED =
+            java.nio.file.StandardWatchEventKinds.ENTRY_MODIFY;
+
+    /** JDK 25's answers for everything but the events themselves. */
+    public static String watchKeys() throws Exception {
+        Path dir = Files.createDirectories(Path.of("config/fp-watch"));
+        Path file = Files.writeString(Path.of("config/fp-watch.txt"), "w"), none = Path.of("config/fp-none");
+        var service = watcher();
+        var key = dir.register(service, MODIFIED);
+        String out = (dir.register(service, java.nio.file.StandardWatchEventKinds.ENTRY_CREATE) == key) + "|"
+                + (key.watchable() == dir) + "|" + key.isValid() + "|" + key.reset() + "|";
+        for (Step step : new Step[] {() -> none.register(service, MODIFIED), () -> file.register(service, MODIFIED),
+                () -> dir.register(service), () -> dir.register(service, MODIFIED, null)}) {
+            try { step.run(); } catch (Exception e) { out += e + "|"; }
+        }
+        key.cancel();
+        out += key.isValid() + "|" + key.reset() + "|";
+        var again = dir.register(service, MODIFIED);
+        out += (again != key) + "|";
+        service.close();
+        return out + again.isValid() + "|" + opened(() -> dir.register(service, MODIFIED)) + "|"
+                + opened(() -> service.poll()) + "|" + opened(() -> { service.close(); return null; });
+    }
+
+    /** The dispatch thread asks, or waits, in program order after its own write: no answer. */
+    public static String watchAsked() throws Exception {
+        Path dir = Files.createDirectories(Path.of("config/fp-asked"));
+        var service = watcher();
+        var key = dir.register(service, MODIFIED);
+        Files.writeString(dir.resolve("x"), "x");
+        return opened(() -> service.poll().isValid()) + "|"
+                + opened(() -> service.poll(1, java.util.concurrent.TimeUnit.MILLISECONDS).isValid()) + "|"
+                + opened(() -> service.take().isValid()) + "|" + opened(() -> key.pollEvents().size());
+    }
+
+    /** A folder a counted call may have removed: the registration is counted, the key refuses. */
+    public static String watchUnknown() throws Exception {
+        Path dir = Files.createDirectories(Path.of("config/fp-lost"));
+        var service = watcher();
+        opened(() -> Files.writeString(dir.resolve("x"), "x", StandardCharsets.ISO_8859_1));
+        return opened(() -> Path.of("config").register(service, MODIFIED).isValid());
+    }
+
+    /** A folder of its own, holding two folders. */
+    private static File twoFolders(String name) {
+        File dir = new File("config/" + name);
+        new File(dir, "b").mkdirs();
+        new File(dir, "a").mkdirs();
+        return dir;
+    }
+
+    /**
+     * Full-pack parity (Custom Villager Trades): the entries are all folders and the loop skips
+     * folders, so JDK 25 does the same in either order: "0 of 2, 0 of 2, 0".
+     */
+    public static String foldersSkipped() {
+        File dir = twoFolders("fp-skip");
+        File[] files = dir.listFiles(), empty = new File(dir, "a").listFiles();
+        int other = 0, still = 0, none = 0;
+        for (File f : files) {
+            if (!f.isDirectory() && f.getName().endsWith(".json")) other++;
+        }
+        if (files != null) {
+            for (int i = 0; i < files.length; i++) {
+                File f = files[i];
+                if (f.isDirectory()) continue;
+                still++;
+            }
+        }
+        for (File f : empty) none++;
+        return other + " of " + files.length + ", " + still + " of " + files.length + ", " + none;
+    }
+
+    /** Counted: one entry is a file, which the loop does not skip. */
+    public static String foldersAndFile() throws Exception {
+        File dir = twoFolders("fp-mixed");
+        Files.writeString(dir.toPath().resolve("c.json"), "c");
+        int other = 0;
+        for (File f : dir.listFiles()) if (!f.isDirectory()) other++;
+        return "" + other;
+    }
+
+    /** Counted: the folders' names are read, so the order shows. */
+    public static String foldersNamed() {
+        String names = "";
+        for (File f : twoFolders("fp-named").listFiles()) if (f.isDirectory()) names += f.getName();
+        return names;
+    }
+
+    /** Counted: the array leaves the method's loop. */
+    public static String foldersSorted() {
+        File[] files = twoFolders("fp-sorted").listFiles();
+        Arrays.sort(files);
+        int other = 0;
+        for (File f : files) if (!f.isDirectory()) other++;
+        return other + files[0].getName();
+    }
+
+    /** Counted: the last entry is read after the loop. */
+    public static String foldersLast() {
+        File last = null;
+        for (File f : twoFolders("fp-last").listFiles()) {
+            last = f;
+            if (!f.isDirectory()) return "file";
+        }
+        return last.getName();
+    }
+
+    /** Counted: a counted append may have changed what one of the folders holds. */
+    public static String foldersUnknownBelow() throws Exception {
+        File dir = twoFolders("fp-unknown");
+        try (FileOutputStream out = new FileOutputStream(new File(dir, "a/x.txt"), true)) {
+            out.write(1);
+        }
+        int other = 0;
+        for (File f : dir.listFiles()) if (!f.isDirectory()) other++;
+        return "" + other;
+    }
+
+    /** Refused: an entry stopped being a folder after the listing, so the loop would see it. */
+    public static String foldersGone() {
+        File dir = twoFolders("fp-gone");
+        File[] files = dir.listFiles();
+        new File(dir, "a").delete();
+        int other = 0;
+        for (File f : files) if (!f.isDirectory()) other++;
+        return "" + other;
     }
 
     private static String nullFailure(NullPointerException e) {

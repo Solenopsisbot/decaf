@@ -497,8 +497,10 @@ marked unknown in the default model, so calls on them are counted. See
    the model created (the JDK creates files `0666 & ~umask`, never executable); a file only a
    jar seeds is the host's, with a mode the model does not know, and is counted.
    HotSpot also models one `Files.move(source, target, options)` on the dispatch thread outside
-   tasks and with no supervised work. Both paths must be exact default paths naming different
-   siblings. The source must be a closed regular file whose stored bytes match its UTF-8 view.
+   tasks. Mod threads may be alive: the call goes through the file order (threads.md §7.2) as a
+   change of both paths, so a worker's unordered access to either one is recorded as a conflict
+   and a worker's unordered write makes the move counted. Both paths must be exact default paths
+   naming different siblings. The source must be a closed regular file whose stored bytes match its UTF-8 view.
    The target must be absent or a closed regular file. Both paths must pass the strict path
    and unknown checks, with no resource alias or unknown descendant.
    The options are `ATOMIC_MOVE` alone or once
@@ -683,6 +685,47 @@ or a delete), with two exceptions from round 11: a write-open that retires the r
 open on a file drops their `?open-reader:` row (rule 4), and the config plugins' shadow runs
 are undone whole (below).
 
+### Paths the root mark spares
+
+A pack of any size sets the root mark before its first entrypoint: one Mixin handler that did not
+run is enough. That handler could have changed any file, but most config files belong to one mod,
+and code has to name a file to change it. `decaf-hotspot/src/path_reach` therefore keeps a path
+below `config/` known under the root mark when it can show that nothing Decaf skipped reaches it.
+It reads every class of the launch, nested jars included. The proof is about the entry directly below
+`config/`, since nothing gets below a folder without naming it:
+
+- **Naming.** A method names the file when it holds a string constant with the name, or with a
+  leading part of it that ends at `.`, `-`, `_` or a space, and that text may end in a path. The
+  text is followed through locals, fields, parameters, answers, arrays, collections and string
+  concatenation. Log lines, game identifiers, map lookups and comparisons end it. A use that
+  cannot be followed counts as naming.
+- **Leading there.** Every caller of a naming method is followed back: calls through supertypes,
+  method handles, static initialisation, class constants, class names in strings, service files
+  and entrypoint stages. What code outside the launch may call through a supertype is led
+  to by whatever creates an object of the class. A method that asks Fabric for a stage leads to the
+  classes of that stage: to their objects only when it asks for a type they have. A stage name that
+  is not a constant stands for every stage.
+- **Refused.** The way back meets a method of a Mixin the target's own code runs, an entrypoint
+  class whose stage this launch does not run, a class only metadata or a library's service file
+  names, or a class that does not parse. A Mixin that cannot apply on this side does not count, and
+  neither does a Mixin's own method: a `@Unique` one, a lambda body, or a name with a `$` in it is
+  led to by its callers. The search also has bounds, on the work too: about three seconds a name.
+- **When.** The entrypoint or config plugin that runs must be one the way back found, and nothing
+  may have been skipped since the first of those started. From then on a field or an object may
+  hold the file's path, and skipped code that uses it names nothing.
+
+Local marks win: a counted call that names a path or a folder above it still makes it unknown, and
+so does a counted `mkdirs`. A counted file call whose paths are not known is skipped code like any
+other:
+the code that could name the file has started when it is this one.
+
+**What the proof leaves out.** A name made only from data has no constant to find: a mod id read from
+metadata, a class or registry name, a folder listing, a file's contents, an exception's message. So has a recursive delete of
+`config/`, and reflection that never names the class. A launch that relied on the proof therefore
+counts `hotspot#config paths no skipped code names`, and its report never reads as clean.
+`fabric_paths_asked` lists every path asked about under the root mark with the reason (diagnosis
+runs with the epoch ladder only).
+
 ### Directory listings
 
 Fileio round 11 (kiwi and Snow! Real Magic list `gameDir/kiwipacks` from their Mixin config
@@ -700,7 +743,12 @@ and counts the rest:
 - an empty known directory: an empty array on every overload, filters never called;
 - one entry, no filter (or a null one): that entry, as a `String` or as
   `new File(this, name)` (the path as the receiver spelled it, then `/name`);
-- counted: two or more entries, any entry under a non-null filter (the filter is mod code, and
+- two or more entries of an unfiltered `listFiles()`, all known folders, for a caller that
+  cannot tell their order (HotSpot only, `ListingLoops`, Custom Villager Trades). A dataflow
+  proof on the woven method requires that the array stays in local variables and that every
+  element read goes straight into `File.isDirectory()`, with no other read of it on the branch a
+  folder takes. If an entry then does not answer `isDirectory()` with `true`, the launch refuses;
+- counted: any other two or more entries, any entry under a non-null filter (the filter is mod code, and
   its answer decides the array), the loader's own folders and their ancestors (the game folder,
   `config`, `mods`: what the loader put there is not all in the model), and anything outside
   the modelled roots or unknown (rules 1 to 3 first). A counted filtered listing is noted at
@@ -1059,6 +1107,36 @@ Central, pinned by SHA-256; their classes are byte-identical to Iceberg 1.4.3.1'
 skipping it. CI has no decaf-hotspot test job (its inputs live in agentbox storage), so these run
 in the gates, as `RUNES_JAR` and the modmeta tests do.
 
+### Watch services
+
+`Path.getFileSystem()` on a default path and `FileSystems.getDefault()` answer the JDK's own
+default file system. Its lexical members (`getSeparator`, `getPath`, `getRootDirectories`,
+`isOpen`, `isReadOnly`) run. Every other member stays counted. `newWatchService()` on it answers a
+stand-in (`Watches`) for the loop nightconfig's `FileWatcher` runs: a daemon thread of a named
+`ThreadGroup` that registers folders and waits on `poll(timeout, unit)`.
+
+JDK 25's Linux service reads inotify on a thread of its own and queues keys from there. Nothing
+orders a delivery before any point of the program, so a watcher that has not been handed an event
+yet is a schedule the JDK can produce. The stand-in answers that schedule: it never delivers one.
+
+- **Counted once**, file-inert, at `newWatchService()` on the thread that asks: changes to a watched
+  folder are not reported. Later calls on a watcher thread add nothing, so the count does not depend
+  on how far that thread got. A watcher that is never joined is reported at window end like any
+  other mod thread.
+- **Exact:** `register` (one key a folder, the first path as `watchable()`, and JDK 25's order of
+  checks), `isValid`, `cancel`, `reset` of a key that was never signalled and `close`. Off the
+  dispatch thread the waits are too: `poll(timeout, unit)` runs its full time and answers null,
+  `take()` blocks, and `close` or an interrupt ends either one.
+- **Still counted**, with a placeholder that refuses on use: `poll()` and `pollEvents()` anywhere,
+  and `poll(timeout, unit)` and `take()` on the dispatch thread or inside an inline task. Such a
+  caller acts on the answer in program order, often after its own write. A registration with
+  modifiers, with an event kind of the mod's own, or of a folder that is not known is counted too.
+
+A mod that waits on the dispatch thread for its own watcher to report a change would wait for ever.
+
+`new ThreadGroup(name)` runs as the JDK's own. A subclass of `ThreadGroup` and every member of the
+class stay refused.
+
 ## File streams
 
 The interpreter models JDK file streams in `invoke_io` and `open_options.rs`: a stream is a
@@ -1192,9 +1270,15 @@ call before the interpreter sees it.
   - A counted write (a lone surrogate from `write(int)` or `write(char[])`, an unmodelled open
     option, a counted append, copy or move) sets the epoch ("Files", rule 1). Nothing makes a
     path known again.
-  - Opening a missing file, a directory, or a file under a missing parent is counted: the JDK's
-    `FileNotFoundException` message (`"(No such file or directory)"`, `"(Is a directory)"`) comes
-    from the OS. So is an unseeded path outside the modelled directories.
+  - Opening a directory, a missing file or a file under a missing parent is counted in the
+    interpreter: the JDK's `FileNotFoundException` message (`"(No such file or directory)"`,
+    `"(Is a directory)"`) comes from the OS. So is an unseeded path outside the modelled
+    directories. HotSpot answers the missing ones (`StreamVerdict::Missing`): a constructor that
+    reads a known-missing file, or writes (or appends) below a known-missing folder, throws the
+    JDK's exception with the path as given and the text this same process's JDK gives for a path
+    that is not there, so the wording and the locale are the launch's own. Nothing is created
+    and no path becomes unknown. `Files.newBufferedWriter` fails on the same open with
+    `NoSuchFileException`. A regular file above the path, a doubled `/` and Windows stay counted.
   - A `FileReader` with a charset other than UTF-8 is counted. After `close`, `read`, `ready`
     and `skip` throw `IOException("Stream closed")`.
   - **Text constructors, by allow-list (review round 8).** In the interpreter one check

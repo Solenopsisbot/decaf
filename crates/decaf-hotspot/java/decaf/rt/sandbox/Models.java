@@ -285,7 +285,10 @@ final class Models {
         // A default path's `toUri` needs no clause here: the model counts it itself (file-inert,
         // `io_epoch.rs`) and answers the same counted placeholder; `fabric_roots` pins both
         // (realpack-r9 measured the clause it replaced as having no effect).
+        if (name.equals("register")) return Watches.register(owner, name, desc, args);
         if (owner.equals("java/nio/file/Path") && name.equals("getFileSystem")) {
+            // The JDK's own object: `Boundary` gates every member a mod can call on it.
+            if (args[0].getClass() == DEFAULT_PATH) return ((Path) args[0]).getFileSystem();
             return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
         }
         // realpack-r16: nightconfig's `AsynchronousFileChannel.open` (AsyncFiles).
@@ -294,7 +297,7 @@ final class Models {
         if (owner.equals(FileChannels.OWNER)) return FileChannels.open(args);
         if (owner.equals("java/nio/file/Files") && name.equals("copy")
                 && desc.equals("(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J")
-                && ModThreads.onDispatchOutsideTask()
+                && ModThreads.onDispatch()
                 && args[0] instanceof ResourceStream stream
                 && args[1] instanceof Path path && path.getClass() == DEFAULT_PATH
                 && args[2] instanceof CopyOption[] options && options.length == 0) {
@@ -311,7 +314,7 @@ final class Models {
                 && TempFiles.moved(pathText((Path) args[0]), pathText((Path) args[1]), options)) return args[1];
         if (owner.equals("java/nio/file/Files") && name.equals("move")
                 && desc.equals("(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;")
-                && ModThreads.onDispatchOutsideTask()
+                && ModThreads.onDispatch()
                 && args[0] != null && args[0].getClass() == DEFAULT_PATH
                 && args[1] != null && args[1].getClass() == DEFAULT_PATH
                 && args[2] instanceof CopyOption[] options && options.length <= 2
@@ -485,6 +488,21 @@ final class Models {
         Object answer = Boundary.model("java/io/File", name, desc,
                 filtered ? new String[] { path, "filter" } : new String[] { path });
         if (!(answer instanceof String[] names) || name.equals("list")) return answer;
+        File[] files = new File[names.length];
+        for (int i = 0; i < names.length; i++) files[i] = new File(file, names[i]);
+        return files;
+    }
+
+    /**
+     * {@code file.listFiles()} for a folder that holds two or more entries, all of them folders,
+     * to a caller that cannot tell their order ({@link ListingLoops}). Null, with nothing
+     * counted, for any other folder: the caller then makes the call as written.
+     */
+    static File[] folders(File file) {
+        String path = file.getPath();
+        if (!plainText(path)) return null;
+        Object answer = Boundary.model("java/io/File", "listFiles", "()[Ljava/io/File;", new String[] { path, "folders" });
+        if (!(answer instanceof String[] names)) return null;
         File[] files = new File[names.length];
         for (int i = 0; i < names.length; i++) files[i] = new File(file, names[i]);
         return files;

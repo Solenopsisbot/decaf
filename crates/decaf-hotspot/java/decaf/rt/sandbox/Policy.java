@@ -306,7 +306,11 @@ final class Policy {
                 case "walk", "forEach", "getCallerClass" -> Action.GUARD;
                 default -> Action.PASS;
             };
-            case "java/lang/ThreadGroup" -> Action.REFUSE;
+            // `new ThreadGroup(name)` alone (Rewrite refuses a subclass's super call): the mod can
+            // only hand it to a Thread constructor, where the JDK's own group has the right name,
+            // parent and priority. Every member stays refused.
+            case "java/lang/ThreadGroup" -> name.equals("<init>") && type.equals("(Ljava/lang/String;)V")
+                    ? Action.INIT : Action.REFUSE;
             case "java/util/Timer" -> switch (name) {
                 case "<init>" -> type.equals("(Ljava/lang/String;Z)V") ? Action.INIT : Action.REFUSE;
                 case "schedule", "scheduleAtFixedRate" -> type.equals("(Ljava/util/TimerTask;JJ)V")
@@ -421,17 +425,32 @@ final class Policy {
                 // realpack-r8: a jar root's path answers with the presented install's URI
                 // (`Models`, `JarFiles`); any other path's is counted, as before.
                 if (name.equals("toUri") && owner.equals("java/nio/file/Path")) yield Action.MODEL;
+                if (name.equals("register")) yield Action.MODEL;
                 yield pathLexical(name) ? Action.PASS : Action.COUNT;
             }
+            // Watch services (`Watches`): over the default file system only.
+            case "java/nio/file/Watchable" -> name.equals("register") ? Action.MODEL : Action.COUNT;
+            case "java/nio/file/WatchService" -> switch (name) {
+                case "poll", "take", "close" -> Action.GUARD;
+                default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            };
+            case "java/nio/file/WatchKey" -> switch (name) {
+                case "isValid", "pollEvents", "reset", "cancel", "watchable" -> Action.GUARD;
+                default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            };
+            // The JDK's own default file system. Its members are gated below.
+            case "java/nio/file/FileSystems" -> name.equals("getDefault") ? Action.PASS : Action.COUNT;
             // realpack-r7: on a jar root's file system (`JarRoots.ownsFileSystem`) its lexical
             // members run (Boundary's GUARD); on any other, and every other member (`provider`
             // opens archives and keys them by host paths, `close`, `getFileStores` the host's
-            // volumes, `newWatchService`), counted as before. Its `toString` prints the presented
+            // volumes), counted as before. The default file system's lexical members run too, and
+            // its `newWatchService` answers a stand-in (`Watches`). Its `toString` prints the presented
             // install's path (realpack-r8, `JarFiles`) and is reached through `Object#toString`,
             // which javac names for `fs.toString()`; an explicit `FileSystem#toString` owner, which
             // javac never emits, stays counted.
             case "java/nio/file/FileSystem" -> switch (name) {
-                case "getSeparator", "getRootDirectories", "getPath", "isOpen", "isReadOnly" -> Action.GUARD;
+                case "getSeparator", "getRootDirectories", "getPath", "isOpen", "isReadOnly",
+                        "newWatchService" -> Action.GUARD;
                 case "<init>" -> Action.REFUSE;
                 default -> Action.COUNT;
             };
