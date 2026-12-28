@@ -4903,16 +4903,16 @@ fn door_probe_direct_template() {
         "",
     );
     assert_eq!(report["failed"], json!([]));
-    // Both constructors still contribute one counted call each. Only the
-    // declaration is supported, via the matching Sunrise door template.
+    // The declaration names the matching Sunrise door template and has all each constructor did,
+    // so neither is counted.
     assert!(
-        report["unknown_host_calls"]
+        !report["unknown_host_calls"]
             .as_array()
             .unwrap()
             .iter()
             .any(|row| row[0].as_str().is_some_and(
                 |name| name.starts_with("net/minecraft/world/level/block/DoorBlock#<init>")
-            ) && row[1] == 2)
+            ))
     );
     let rows = report["registrations"].as_array().unwrap();
     for name in ["entityprobe:oak", "entityprobe:iron"] {

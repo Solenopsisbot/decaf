@@ -705,6 +705,51 @@ pub fn chest_constructor(ctor: &MethodRef) -> bool {
     ctor.owner == CHEST && ctor.descriptor == CHEST_CTOR
 }
 
+/// Whether `ctor` builds `block` itself, an object of exactly the constructor's class, and that
+/// class is one whose blocks a declaration can carry whole ([`StdHost::template_block_built`]).
+/// The bridge captures such a block before it dispatches the constructor.
+pub fn template_constructor(ctor: &MethodRef, block: &Value) -> bool {
+    matches!(
+        ctor.owner.as_str(),
+        bases::DOOR | bases::SLAB | bases::STAIR | bases::WALL | bases::ROTATED_PILLAR
+    ) && jar_object::object_class(block) == Some(ctor.owner.as_str())
+}
+
+impl StdHost {
+    /// Whether everything the constructor of `block`, an object of exactly `owner`, did is held
+    /// here, so that it needs no count of its own.
+    ///
+    /// Each of the five constructors (javap, the modules of [`template_constructor`]'s classes)
+    /// is `Block.<init>`, which is answered uncounted for a plain block, and the registration of
+    /// a default state. A door's also writes its set type's sound to the builder and keeps the
+    /// type, a stair's keeps its base state and block. The states, the default and the settings
+    /// are on the block's record, and the vanilla block of the same class and type that its
+    /// declaration names has the rest. A read of a kept field is counted by its own route.
+    ///
+    /// So the class must be the game's own in every method: a selected Mixin's change to it
+    /// would be in no answer. What the declaration leaves out is counted at the registration,
+    /// except a behaviour the vocabulary has no word for ([`crate::holder_blocks::plain_behaviour`]), which keeps the
+    /// constructor counted.
+    pub(crate) fn template_block_built(&self, owner: &str, marker: &str) -> bool {
+        let settings = |row: &BuilderSettings| {
+            row.get("__template")
+                .is_some_and(|id| crate::vanilla_blocks::block_class(id) == Some(owner))
+                && crate::holder_blocks::plain_behaviour(row)
+        };
+        jar_object::key_class(marker) == Some(owner)
+            && self.game_class_exact(owner)
+            && !self.unknown_block_state_definitions.contains(marker)
+            && self
+                .jvm_block_owners
+                .get(marker)
+                .is_some_and(|built| built.vanilla_base == owner && built.default_known())
+            && self
+                .block_property_builders
+                .get(marker)
+                .is_some_and(|row| settings(row))
+    }
+}
+
 /// The argument holding the Properties of a [`declaration_constructor`].
 fn properties_argument(ctor: &MethodRef) -> usize {
     match ctor.descriptor.as_str() {

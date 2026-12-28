@@ -11,8 +11,9 @@
 //! as proved when the builder is a known copy of that very block ([`CopiedFrom`]) and still has
 //! its resistance. Every vanilla stair, and each of Puzzles Lib's, is built that way.
 //!
-//! The constructor stays counted by its ordinary route: nothing here answers it. Once its state
-//! definition is proved, [`HostContext::retain_stair`] keeps the builder's settings on the block,
+//! The constructor is counted by its ordinary route unless the block's record is the whole of what
+//! it did ([`StdHost::template_block_built`]). Once its state definition is proved,
+//! [`HostContext::retain_stair`] keeps the builder's settings on the block,
 //! which is what lets its registration declare it.
 //!
 //! Only an object of exactly `StairBlock` takes the template, a vanilla block of that very class.
@@ -199,7 +200,8 @@ impl HostContext<'_, '_> {
     /// Keep a stair's builder settings on the block, once [`BlockDeclaration::finish`] has
     /// recorded its states. `true` when they were kept.
     ///
-    /// Nothing is answered or uncounted: the constructor has been counted by its own route. The
+    /// Nothing is answered here: the constructor's own route counts it or not
+    /// ([`StdHost::template_block_built`]). The
     /// registration reads what the settings do not know, and counts it.
     pub fn retain_stair(&mut self, ctor: &MethodRef, block: &Value, args: &[Value]) -> bool {
         let Value::Host(handle) = block else {

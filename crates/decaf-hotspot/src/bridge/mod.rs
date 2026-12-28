@@ -8413,7 +8413,14 @@ impl State {
                 );
                 return Ok(Produced::Value(Value::Void, Arc::clone(&route.result)));
             }
-            Some((value, hooks))
+            if hotspot_api::blocks::template_constructor(&route.member, value) {
+                // Before the dispatch, which counts the constructor unless the record is whole.
+                let captured = (&route, hooks);
+                self.capture_block_definition(env, captured, value, recv, &args, raw_arguments)?;
+                None
+            } else {
+                Some((value, hooks))
+            }
         } else {
             None
         };

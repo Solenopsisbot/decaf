@@ -11181,6 +11181,15 @@ impl StdHost {
                     .insert(marker.to_owned(), properties);
                 Ok(Some(Value::Void))
             }
+            // The bridge has already captured this block (`blocks::template_constructor`), and
+            // its record is the whole of what the constructor did.
+            owner
+                if r.name == "<init>"
+                    && owner.starts_with("net/minecraft/world/level/block/")
+                    && self.template_block_built(owner, marker) =>
+            {
+                Ok(Some(Value::Void))
+            }
             // Vanilla subclass constructors carry class-specific arguments
             // (BlockSetType, TreeGrower, base state, ...). Until each argument
             // family is decoded exactly, keep the constructor counted.

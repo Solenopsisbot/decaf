@@ -4,8 +4,9 @@
 //! set type's sound to the builder itself, then stores `type` (12..14) and registers the default
 //! [`bases`] pins (17..90). Everything else a door block holds is its builder's.
 //!
-//! The constructor stays counted by its ordinary route: nothing here answers it. Once its state
-//! definition is proved, [`HostContext::retain_door`] keeps the builder's settings on the block,
+//! The constructor is counted by its ordinary route unless the block's record is the whole of what
+//! it did ([`StdHost::template_block_built`]). Once its state definition is proved,
+//! [`HostContext::retain_door`] keeps the builder's settings on the block,
 //! which is what lets its registration declare it.
 //!
 //! Only an exact DoorBlock takes its set type's vanilla template. The template supplies
@@ -119,7 +120,8 @@ impl HostContext<'_, '_> {
     /// recorded its states. `set_type` is the `BlockSetType` constant the JVM proved the first
     /// argument to be. `true` when they were kept.
     ///
-    /// Nothing is answered or uncounted: the constructor has been counted by its own route.
+    /// Nothing is answered here: the constructor's own route counts it or not
+    /// ([`StdHost::template_block_built`]).
     pub fn retain_door(
         &mut self,
         ctor: &MethodRef,
@@ -507,5 +509,87 @@ mod tests {
         for change in changes {
             assert!(!kept(&|host| edit(host, change), PLAIN, "OAK"));
         }
+    }
+
+    /// The constructor's own call, as the bridge dispatches it once the door is captured: how
+    /// many calls it adds to the count.
+    fn dispatch(host: &mut StdHost, block: &str) -> usize {
+        let before = host.unknown_host_call_count();
+        let set_type = Value::Ref(Some(format!("{SET_TYPE}/OAK")));
+        let args = [set_type, Value::Ref(Some(BUILDER.into()))];
+        host.invoke_instance(&member(CLASS, "<init>", CTOR), &object(block), &args)
+            .unwrap();
+        host.unknown_host_call_count() - before
+    }
+
+    /// The record of a direct door has all its constructor did, so nothing is left to count.
+    /// Whatever the record or the declaration misses keeps the constructor counted.
+    #[test]
+    fn a_whole_doors_constructor_is_not_counted() {
+        let counted = |settings: &[(&'static str, &str)], change: &dyn Fn(&mut StdHost)| {
+            let mut session = session(StdHost::new());
+            let mut ctx = session.enter();
+            prepare(ctx.runtime.host, PLAIN, &[], settings);
+            retain(&mut ctx, PLAIN, "OAK");
+            change(ctx.runtime.host);
+            dispatch(ctx.runtime.host, PLAIN)
+        };
+        assert_eq!(counted(&[("destroyTime", "3")], &|_| {}), 0);
+        // No declaration says these of a door.
+        assert_eq!(counted(&[("noCollision", "true")], &|_| {}), 1);
+        assert_eq!(counted(&[("speedFactor", "0.4")], &|_| {}), 1);
+        assert_eq!(counted(&[("randomTicks", "true")], &|_| {}), 1);
+        let changes: [&dyn Fn(&mut StdHost); 5] = [
+            // Never captured, or not whole any more.
+            &|host| drop(host.block_property_builders.remove(PLAIN)),
+            &|host| {
+                host.unknown_block_state_definitions.insert(PLAIN.into());
+            },
+            &|host| {
+                let own = Value::Host(host.jvm_block_owners[PLAIN].block.clone());
+                host.forget_default(&own);
+            },
+            // A Mixin whose changes to the class nothing here knows.
+            &|host| host.install_game_mixins(GameMixins::Pending),
+            &|host| {
+                let unread =
+                    crate::item_fuel::tests::selection(&BTreeMap::new(), &[("demo/Unread", CLASS)]);
+                host.install_game_mixins(GameMixins::Selected(unread.into()));
+            },
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            assert_eq!(counted(&[], change), 1, "{index}");
+        }
+        // Another class's Mixin says nothing of a door.
+        let elsewhere = |host: &mut StdHost| {
+            let unread = crate::item_fuel::tests::selection(
+                &BTreeMap::new(),
+                &[("demo/Unread", "net/minecraft/world/level/Level")],
+            );
+            host.install_game_mixins(GameMixins::Selected(unread.into()));
+        };
+        assert_eq!(counted(&[], &elsewhere), 0);
+    }
+
+    /// A mod's own door class is never declared as the vanilla door, so it stays counted.
+    #[test]
+    fn a_door_subclasss_constructor_stays_counted() {
+        const OWN: &str = "demo/Sliding#07";
+        let mut session = session(StdHost::new());
+        let mut ctx = session.enter();
+        prepare(ctx.runtime.host, OWN, &[], &[]);
+        assert!(!retain(&mut ctx, OWN, "OAK"));
+        assert_eq!(dispatch(ctx.runtime.host, OWN), 1);
+        let ctor = member(CLASS, "<init>", CTOR);
+        assert!(template_constructor(&ctor, &object(PLAIN)));
+        assert!(!template_constructor(&ctor, &object(OWN)));
+        // Text that spells an object's key is no object.
+        assert!(!template_constructor(
+            &ctor,
+            &Value::Ref(Some(PLAIN.into()))
+        ));
+        let other = member(BLOCK_CLASS, "<init>", PROPS_CTOR);
+        let block = object("net/minecraft/world/level/block/Block#07");
+        assert!(!template_constructor(&other, &block));
     }
 }

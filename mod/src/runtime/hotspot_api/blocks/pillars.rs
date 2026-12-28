@@ -10,8 +10,9 @@
 //! plain block would keep the states and lose the placement and the rotation. The template owns
 //! `axis`: Sunrise refuses a second declaration of it (`doors.rs`).
 //!
-//! The constructor stays counted by its ordinary route: nothing here answers it. Once its state
-//! definition is proved, [`HostContext::retain_pillar`] keeps the builder's settings on the block,
+//! The constructor is counted by its ordinary route unless the block's record is the whole of what
+//! it did ([`StdHost::template_block_built`]). Once its state definition is proved,
+//! [`HostContext::retain_pillar`] keeps the builder's settings on the block,
 //! which is what lets its registration, by `register` or `registerForHolder`, declare it. A block
 //! with a setting the declaration carries unknown is kept too, so that its registration counts
 //! that and declares nothing. One with its own collision, speed, jump or random ticks is not
@@ -92,7 +93,8 @@ impl HostContext<'_, '_> {
     /// Keep the settings of a direct `new RotatedPillarBlock(properties)` on the block, once
     /// [`BlockDeclaration::finish`] has recorded its states. `true` when they were kept.
     ///
-    /// Nothing is answered or uncounted: the constructor has been counted by its own route.
+    /// Nothing is answered here: the constructor's own route counts it or not
+    /// ([`StdHost::template_block_built`]).
     pub fn retain_pillar(&mut self, ctor: &MethodRef, block: &Value, args: &[Value]) -> bool {
         let Value::Host(handle) = block else {
             return false;
