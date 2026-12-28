@@ -572,7 +572,8 @@ final class Policy {
             };
             case "java/lang/invoke/MethodHandles$Lookup" -> {
                 if (name.startsWith("define")) yield Action.COUNT;
-                if (name.equals("lookupClass")) yield Action.COUNT;
+                // Its class is a mod's own, or counted (Boundary.ownLookupClass).
+                if (name.equals("lookupClass")) yield Action.GUARD;
                 yield name.startsWith("find") || name.startsWith("unreflect") || name.equals("bind")
                         || name.equals("in") || name.equals("accessClass") ? Action.GUARD : Action.PASS;
             }
