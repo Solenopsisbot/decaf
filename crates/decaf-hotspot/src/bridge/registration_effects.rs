@@ -867,10 +867,12 @@ mod tests {
         );
         let iterable =
             format!("(Lnet/minecraft/resources/Identifier;IILjava/lang/Iterable;){TYPE}");
+        let unknown = format!("(Lnet/minecraft/resources/Identifier;IILjava/util/Set;){TYPE}");
         for (owner, name, desc, waits) in [
             (POI, "register", key.as_str(), true),
             (HELPER, "register", blocks.as_str(), true),
-            (HELPER, "register", iterable.as_str(), false),
+            (HELPER, "register", iterable.as_str(), true),
+            (HELPER, "register", unknown.as_str(), false),
             (
                 POI,
                 "registerBlockStates",

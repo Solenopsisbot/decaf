@@ -7991,7 +7991,7 @@ public class Poi {
 }
 
 /// `PoiTypes.register` (Magnum Torch, through Puzzles Lib) and Fabric API's `PoiHelper.register`
-/// (Chef's Delight) on a mod's own blocks. The map's puts hand back what the calls left there.
+/// (Chef's Delight, and Beautify with the states themselves) on a mod's own blocks. The map's puts hand back what the calls left there.
 #[test]
 #[ignore = "requires Fabric API, runtime and release shims"]
 fn poi_type_registrations_keep_the_registrys_holder_and_every_state() {
@@ -8089,6 +8089,15 @@ public class Poi {
         for (BlockState state : states(first)) held(state, holder("helper"), "first");
         for (BlockState state : states(second)) held(state, holder("helper"), "second");
     }
+    // Beautify and Better Archeology pass the states themselves.
+    public static void given() {
+        var states = states(stone("given"));
+        PoiType type = PoiHelper.register(id("given"), 6, 7, ImmutableSet.copyOf(states));
+        check(type.matchingStates().equals(Set.copyOf(states)), "given states");
+        check(type.maxTickets() == 6 && type.validRange() == 7, "given numbers");
+        check(BuiltInRegistries.POINT_OF_INTEREST_TYPE.getValue(id("given")) == type, "given type");
+        for (BlockState state : states) held(state, holder("given"), "given");
+    }
     // The second type is registered, takes the state before the duplicate and the duplicate, and
     // never reaches the last one.
     public static void twice() {
@@ -8107,6 +8116,12 @@ public class Poi {
         held(old.get(0), holder("fresh"), "the duplicate");
         held(fresh.get(1), null, "after the duplicate");
     }
+    // An iterable of the mod's own runs the mod's code in the game. The host counts the call.
+    public static void own() {
+        var states = states(stone("own"));
+        PoiHelper.register(id("own"), 1, 1, (Iterable<BlockState>) states::iterator).maxTickets();
+        throw new AssertionError("answered");
+    }
     // The game throws on a second registration of a key. The host counts it, and the map is unseen.
     public static void again() {
         register("one", Set.copyOf(states(stone("again"))));
@@ -8119,27 +8134,46 @@ public class Poi {
     );
     let metadata = json!({"schemaVersion":1, "id":"poireg", "version":"1",
         "accessWidener":"poi.accesswidener",
-        "entrypoints":{"main":["fx.Poi::registers", "fx.Poi::helper", "fx.Poi::twice", "fx.Poi::again"]}});
-    let mut files = vec![
-        (
-            "fabric.mod.json".to_owned(),
-            metadata.to_string().into_bytes(),
-        ),
-        (
-            "poi.accesswidener".to_owned(),
-            format!(
-                "accessWidener v2 official\naccessible field {POI} TYPE_BY_STATE Ljava/util/Map;\n"
-            )
-            .into_bytes(),
-        ),
-    ];
+        "entrypoints":{"main":["fx.Poi::registers", "fx.Poi::helper", "fx.Poi::given",
+            "fx.Poi::twice", "fx.Poi::again"]}});
+    let mut own = metadata.clone();
+    own["entrypoints"]["main"] = json!(["fx.Poi::own"]);
+    let mut files = vec![(
+        "poi.accesswidener".to_owned(),
+        format!(
+            "accessWidener v2 official\naccessible field {POI} TYPE_BY_STATE Ljava/util/Map;\n"
+        )
+        .into_bytes(),
+    )];
     for name in ["Poi", "Poi$Stone", "Poi$Held"] {
         let name = format!("fx/{name}.class");
         let bytes = fs::read(classes.join(&name)).unwrap();
         files.push((name, bytes));
     }
-    let jar = w.path().join("poireg.jar");
-    fs::write(&jar, zip(files)).unwrap();
+    let [jar, own] = [("poireg.jar", metadata), ("poiown.jar", own)].map(|(name, metadata)| {
+        let jar = w.path().join(name);
+        let mut files = files.clone();
+        files.push((
+            "fabric.mod.json".to_owned(),
+            metadata.to_string().into_bytes(),
+        ));
+        fs::write(&jar, zip(files)).unwrap();
+        jar
+    });
+    let given = "net/fabricmc/fabric/api/object/builder/v1/world/poi/PoiHelper#register(Lnet/minecraft/resources/Identifier;IILjava/lang/Iterable;)Lnet/minecraft/world/entity/ai/village/poi/PoiType;";
+    let r = server_report(&i, w.path(), &[&own]);
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].as_str().unwrap().contains(given), "{failed:?}");
+    let calls = r["unknown_host_calls"].as_array().unwrap();
+    assert!(calls.contains(&json!([given, 1])), "{calls:?}");
+    // Nothing was registered or written for it.
+    assert!(
+        !calls
+            .iter()
+            .any(|row| row[0].as_str().unwrap().starts_with("decaf/PoiTypes#")),
+        "{calls:?}"
+    );
     for r in [
         server_report(&i, w.path(), &[&jar]),
         client_report(&i, w.path(), &[&jar]),
@@ -8172,10 +8206,10 @@ public class Poi {
         );
         let read = format!("{POI}#TYPE_BY_STATE:Ljava/util/Map;");
         let mut wanted = vec![
-            // Four answered registrations and ten puts.
-            ("decaf/PoiTypes#<states not delivered>()V", 14),
-            ("decaf/PoiTypes#<type not delivered>()V", 4),
-            (read.as_str(), 10),
+            // Five answered registrations and twelve puts.
+            ("decaf/PoiTypes#<states not delivered>()V", 17),
+            ("decaf/PoiTypes#<type not delivered>()V", 5),
+            (read.as_str(), 12),
             (register.as_str(), 1),
             (put.as_str(), 1),
         ];
