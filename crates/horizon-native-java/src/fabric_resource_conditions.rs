@@ -1,4 +1,5 @@
-//! Fabric's `ResourceConditionType.create` and `ResourceConditions.register` (#454).
+//! Fabric's `ResourceConditionType.create`, `ResourceConditions.register` (#454) and
+//! `ResourceConditions.getConditionType`.
 //!
 //! What Fabric API 0.166.2 (`fabric-resource-conditions-api-v1` 6.2.1) does, read from its
 //! bytecode:
@@ -11,6 +12,9 @@
 //!   then `REGISTERED_CONDITIONS.put(type.id(), type)`, and if that replaced an entry,
 //!   `IllegalArgumentException("Duplicate resource condition registered with id " + id)`. The
 //!   map holds the new type when the exception is thrown.
+//! * `ResourceConditions.getConditionType(id)`: `REGISTERED_CONDITIONS.get(id)`, so null for an id
+//!   nothing registered. Read from 0.168.0's bytecode (the module there has the same three methods
+//!   and the same ten types of its own).
 //!
 //! Counted rather than answered:
 //! * a null argument: a counted call answers null too, so a null here may be a value Java never
@@ -20,6 +24,9 @@
 //!   entrypoint registers them, and whether that ran before this jar's init depends on load
 //!   order (#457);
 //! * a type that isn't one `create` made (a jar's own implementation): its `id()` is the jar's;
+//! * `getConditionType` on a host that isn't the whole launch (the interpreter runs one jar and
+//!   doesn't see what the others registered), of one of Fabric's own ids, and of any id once a
+//!   `register` was counted that may have put a type under an id not known here;
 //! * evaluating a condition, and the type's `hashCode`/`toString`.
 
 use crate::host_ref::{HostKind, HostRef};
@@ -29,6 +36,7 @@ use std::collections::BTreeMap;
 const TYPE: &str = "net/fabricmc/fabric/api/resource/conditions/v1/ResourceConditionType";
 const CONDITIONS: &str = "net/fabricmc/fabric/api/resource/conditions/v1/ResourceConditions";
 const CREATE: &str = "(Lnet/minecraft/resources/Identifier;Lcom/mojang/serialization/MapCodec;)Lnet/fabricmc/fabric/api/resource/conditions/v1/ResourceConditionType;";
+const GET: &str = "(Lnet/minecraft/resources/Identifier;)Lnet/fabricmc/fabric/api/resource/conditions/v1/ResourceConditionType;";
 const REGISTER: &str = "(Lnet/fabricmc/fabric/api/resource/conditions/v1/ResourceConditionType;)V";
 
 /// The paths of the types `DefaultResourceConditionTypes` registers under `fabric:`.
@@ -50,8 +58,10 @@ const FABRIC_DEFAULTS: &[&str] = &[
 pub(crate) struct State {
     /// Handle key → (`namespace:path`, the `Identifier` and the codec `create` was given).
     types: BTreeMap<String, (String, Value, Value)>,
-    /// Registered id → the handle key of the type registered last under it.
-    registered: BTreeMap<String, String>,
+    /// Registered id → the type registered last under it, the very handle.
+    registered: BTreeMap<String, HostRef>,
+    /// A `register` was counted whose id this model can't name. `registered` may lack an entry.
+    unknown_entry: bool,
     next: u64,
 }
 
@@ -81,9 +91,11 @@ fn is_fabric_default(id: &str) -> bool {
         .is_some_and(|path| FABRIC_DEFAULTS.contains(&path))
 }
 
-/// `create` and `register`; `None` leaves the call counted.
+/// `create`, `register` and `getConditionType`; `None` leaves the call counted. `whole_launch`:
+/// every mod of the launch registers on this host.
 pub(crate) fn static_call(
     state: &mut State,
+    whole_launch: bool,
     r: &MethodRef,
     args: &[Value],
 ) -> Option<Result<Value, NativeError>> {
@@ -108,25 +120,39 @@ pub(crate) fn static_call(
             ))))
         }
         (CONDITIONS, "register", REGISTER) => {
-            let [Value::Host(handle)] = args else {
+            let made = match args {
+                [Value::Host(handle)] if handle.kind() == HostKind::FabricResourceConditionType => {
+                    state.types.get(handle.key()).map(|(id, _, _)| (handle, id))
+                }
+                _ => None,
+            };
+            let Some((handle, id)) = made else {
+                state.unknown_entry = true;
                 return None;
             };
-            if handle.kind() != HostKind::FabricResourceConditionType {
-                return None;
-            }
-            let (id, _, _) = state.types.get(handle.key())?;
             if is_fabric_default(id) {
                 return None;
             }
             let id = id.clone();
             // `put` first: the new type replaces the old one even when it then throws.
-            match state.registered.insert(id.clone(), handle.key().to_owned()) {
+            match state.registered.insert(id.clone(), handle.clone()) {
                 Some(_) => Some(Err(thrown(
                     "java/lang/IllegalArgumentException",
                     format!("Duplicate resource condition registered with id {id}"),
                 ))),
                 None => Some(Ok(Value::Void)),
             }
+        }
+        (CONDITIONS, "getConditionType", GET) => {
+            let [id] = args else { return None };
+            let id = host_ids::identifier_key(id)?;
+            if !whole_launch || state.unknown_entry || is_fabric_default(id) {
+                return None;
+            }
+            Some(Ok(match state.registered.get(id) {
+                Some(made) => Value::Host(made.clone()),
+                None => Value::Ref(None),
+            }))
         }
         _ => None,
     }

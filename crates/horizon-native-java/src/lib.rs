@@ -13834,9 +13834,12 @@ impl Host for StdHost {
             fabric_builtin_pack::Call::Counted => return self.unknown_host_call(r),
             fabric_builtin_pack::Call::Answer(made) => return Ok(Value::Int(i32::from(made))),
         }
-        if let Some(value) =
-            fabric_resource_conditions::static_call(&mut self.fabric_resource_conditions, r, args)
-        {
+        if let Some(value) = fabric_resource_conditions::static_call(
+            &mut self.fabric_resource_conditions,
+            self.fabric_exact.is_some(),
+            r,
+            args,
+        ) {
             return value;
         }
         if let Some(value) =
