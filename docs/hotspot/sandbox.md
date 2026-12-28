@@ -475,8 +475,10 @@ marked unknown in the default model, so calls on them are counted. See
    the model created (the JDK creates files `0666 & ~umask`, never executable); a file only a
    jar seeds is the host's, with a mode the model does not know, and is counted.
    HotSpot also models one `Files.move(source, target, options)` on the dispatch thread outside
-   tasks and with no supervised work. Both paths must be exact default paths naming different
-   siblings. The source must be a closed regular file whose stored bytes match its UTF-8 view.
+   tasks. Mod threads may be alive: the call goes through the file order (threads.md §7.2) as a
+   change of both paths, so a worker's unordered access to either one is recorded as a conflict
+   and a worker's unordered write makes the move counted. Both paths must be exact default paths
+   naming different siblings. The source must be a closed regular file whose stored bytes match its UTF-8 view.
    The target must be absent or a closed regular file. Both paths must pass the strict path
    and unknown checks, with no resource alias or unknown descendant.
    The options are `ATOMIC_MOVE` alone or once

@@ -1604,7 +1604,6 @@ impl HostContext<'_, '_> {
         use base64_codec::{DecoderKind, decode};
         if !crate::runtime::IO_ANSWER_WRITES
             || target.len() > 4095
-            || self.runtime.io_file_unknown("/")
             || self.runtime.has_class("java/nio/file/Files")
             || self.runtime.linked.contains_key("java/nio/file/Files")
         {
@@ -1647,7 +1646,6 @@ impl HostContext<'_, '_> {
     pub fn can_move_atomic_sibling(&mut self, source: &str, target: &str) -> bool {
         use file_attributes::FileKind;
         if !crate::runtime::IO_ANSWER_WRITES
-            || self.runtime.io_file_unknown("/")
             || self.runtime.has_class("java/nio/file/Files")
             || self.runtime.linked.contains_key("java/nio/file/Files")
         {

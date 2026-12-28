@@ -287,7 +287,7 @@ final class Models {
         if (owner.equals(FileChannels.OWNER)) return FileChannels.open(args);
         if (owner.equals("java/nio/file/Files") && name.equals("copy")
                 && desc.equals("(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J")
-                && ModThreads.onDispatchOutsideTask()
+                && ModThreads.onDispatch()
                 && args[0] instanceof ResourceStream stream
                 && args[1] instanceof Path path && path.getClass() == DEFAULT_PATH
                 && args[2] instanceof CopyOption[] options && options.length == 0) {
@@ -299,7 +299,7 @@ final class Models {
         }
         if (owner.equals("java/nio/file/Files") && name.equals("move")
                 && desc.equals("(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;")
-                && ModThreads.onDispatchOutsideTask()
+                && ModThreads.onDispatch()
                 && args[0] != null && args[0].getClass() == DEFAULT_PATH
                 && args[1] != null && args[1].getClass() == DEFAULT_PATH
                 && args[2] instanceof CopyOption[] options && options.length <= 2

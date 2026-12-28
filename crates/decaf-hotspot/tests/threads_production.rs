@@ -138,6 +138,32 @@ public class Real {
         } else Files.exists(FILE);
     }
 
+    /** Resource copy and atomic move while a worker is alive: exact, unless the worker reads the target. */
+    static void moves(int mode) throws Exception {
+        Files.createDirectories(Path.of("config"));
+        Path next = Path.of("config/next");
+        Files.writeString(FILE, "old");
+        CountDownLatch go = new CountDownLatch(1);
+        Thread worker = new Thread(() -> {
+            try {
+                go.await();
+                result = mode == 14 ? Files.readString(FILE) : "idle";
+            } catch (Throwable t) { result = t.toString(); }
+        });
+        worker.start();
+        if (mode == 13) try (var in = Real.class.getResourceAsStream("/worker.txt")) {
+            Path copied = Path.of("config/copied");
+            check(Files.copy(in, copied) == 1 && "A".equals(Files.readString(copied)) && in.read() == -1);
+        }
+        Files.writeString(next, "new");
+        check(Files.move(next, FILE, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING) == FILE);
+        go.countDown();
+        worker.join();
+        check((mode == 14 ? "new" : "idle").equals(result));
+        if (mode == 13) check("new".equals(Files.readString(FILE)) && !Files.exists(next));
+        else Files.exists(FILE);
+    }
+
     static class Both implements Runnable, Callable<Integer> {
         boolean ran;
         public void run() { ran = true; }
@@ -408,6 +434,7 @@ public class Real {
         else if (mode == 10) protocol();
         else if (mode == 11) poolPolls();
         else if (mode == 12) starts();
+        else if (mode == 13 || mode == 14) moves(mode);
         else opening();
     }
 }"#;
@@ -457,8 +484,8 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 5] {
-                let inst = rt::try_install_empty()?;
+            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 5] {
+                let inst = rt::try_install_with_resource("worker.txt", b"A")?;
                 let sid = rt::active_session_id();
                 env.call_static_method(
                     "decaf/rt/sandbox/Production",
@@ -495,7 +522,13 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                 );
                 assert_eq!(poison.is_some(), mode == 5, "mode {mode}: {poison:?}");
                 match mode {
-                    0 | 12 => assert_eq!(count, 0, "{keys:?}"),
+                    0 | 12 | 13 => assert_eq!(count, 0, "{keys:?}"),
+                    14 => {
+                        assert_eq!(count, 2, "{keys:?}");
+                        for key in ["concurrent file access", "Files#exists"] {
+                            assert!(keys.iter().any(|(k, _)| k.contains(key)), "{keys:?}");
+                        }
+                    }
                     1..=3 => {
                         let expected = if mode == 3 {
                             "worker file mutation"
