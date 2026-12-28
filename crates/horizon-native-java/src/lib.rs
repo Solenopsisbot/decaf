@@ -99,6 +99,7 @@ mod commons_pair;
 mod concurrent_sync;
 pub mod content;
 mod declarations_content;
+mod data_fix_references;
 mod default_language;
 pub mod dependencies;
 mod description_id;
@@ -13130,6 +13131,9 @@ impl Host for StdHost {
         if let Some(value) = host_creative_tab::feature_flag_static_field(r) {
             return Ok(value);
         }
+        if let Some(value) = self.data_fix_reference(r) {
+            return Ok(value);
+        }
         if let Some(value) = vanilla_static::static_field(r) {
             return Ok(value);
         }
@@ -15553,6 +15557,9 @@ impl Host for StdHost {
             return Ok(Value::Void);
         }
         if let Some(value) = stream_codec::jar_receiver_call(r, receiver, args) {
+            return Ok(value);
+        }
+        if let Some(value) = self.data_fix_reference_call(r, receiver) {
             return Ok(value);
         }
         if let Some(value) =

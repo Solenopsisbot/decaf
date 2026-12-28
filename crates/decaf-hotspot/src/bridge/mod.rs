@@ -11858,6 +11858,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::JvmBlockState
             | HostKind::JvmProperty
             | HostKind::VanillaPoiType
+            | HostKind::DataFixReference
             | HostKind::BlockItemState
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
@@ -12268,6 +12269,11 @@ const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 /// Every entry carries an explicit [`PinPolicy`] stating where its real-game counterpart is
 /// strongly reachable (or why it is weak/unpinned in the real game).
 pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: "net/minecraft/util/datafix/fixes/References$1",
+        pin: PinPolicy::Always("static finals of net.minecraft.util.datafix.fixes.References"),
+        why: "26.3's one anonymous DSL.TypeReference -> Object, equals and hashCode inherited, typeName and toString routed, DFU's own TypeReference.in inherited by both",
+    },
     ExactShimEntry {
         class: COPPER_CHEST,
         pin: PinPolicy::Always("four registered waxed copper chests owned by Blocks.COPPER_CHEST"),
@@ -13009,6 +13015,12 @@ fn is_verified_dfu_codec_shim(class: &str) -> bool {
 // Only the audits read it (B4B5Scanner.auditAllowlist and the lock tests); nothing at run time.
 #[cfg(test)]
 pub(crate) const REAL_INHERITED_DEFAULTS: &[(&str, &[&str])] = &[
+    (
+        "net/minecraft/util/datafix/fixes/References$1",
+        &[
+            "com/mojang/datafixers/DSL$TypeReference#in(Lcom/mojang/datafixers/schemas/Schema;)Lcom/mojang/datafixers/types/templates/TypeTemplate;",
+        ],
+    ),
     (
         ANY_VERSION_PREDICATE,
         &[
@@ -15682,6 +15694,7 @@ mod lock_tests {
             HostKind::RegistryBuilder,
             HostKind::ArtifactVersion,
             HostKind::VanillaPoiType,
+            HostKind::DataFixReference,
         ] {
             assert!(
                 super::requires_exact_shim(kind),

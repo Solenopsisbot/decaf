@@ -7624,6 +7624,72 @@ public final class Early {
     );
 }
 
+/// `References`' constants are single objects that name their type. One the mod makes itself
+/// isn't answered. The expected texts are the real 26.3 server class's.
+#[test]
+#[ignore = "requires real Fabric API, runtime and release shims"]
+fn data_fixer_type_references_answer_their_names_on_either_side() {
+    let i = inputs();
+    let made = "net/minecraft/util/datafix/fixes/References#reference(Ljava/lang/String;)Lcom/mojang/datafixers/DSL$TypeReference;";
+    for server in [false, true] {
+        let w = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "typereferences",
+            None,
+            Some((
+                "fx/Types.java",
+                r#"package fx;
+import com.mojang.datafixers.DSL.TypeReference;
+import net.minecraft.util.datafix.fixes.References;
+public final class Types {
+    private static void check(boolean value) { if (!value) throw new AssertionError(); }
+    private static void is(TypeReference type, String name) {
+        check(type.typeName().equals(name) && type.toString().equals("@" + name));
+        check(String.valueOf(type).equals("@" + name) && ("" + type).equals("@" + name));
+        check(type.equals(type) && !type.equals(name) && type.hashCode() == type.hashCode());
+    }
+    public static void constants() {
+        is(References.LEVEL, "level");
+        is(References.BLOCK_ENTITY, "block_entity");
+        is(References.SAVED_DATA_MAP_INDEX, "saved_data/idcounts");
+        is(References.WORLD_GEN_SETTINGS, "world_gen_settings");
+        TypeReference first = References.ITEM_STACK;
+        check(first == References.ITEM_STACK && first != References.ITEM_NAME);
+        check(!first.equals(References.ITEM_NAME));
+        var types = new java.util.HashMap<TypeReference, String>();
+        types.put(References.CHUNK, "chunk");
+        check(types.get(References.CHUNK).equals("chunk") && types.get(References.POI_CHUNK) == null);
+    }
+    public static void own() {
+        References.reference("fx:own").typeName();
+    }
+}"#,
+            )),
+            json!({"main":["fx.Types::constants","fx.Types::own"]}),
+        );
+        let r = if server {
+            server_report(&i, w.path(), &[&jar])
+        } else {
+            client_report(&i, w.path(), &[&jar])
+        };
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].as_str().unwrap().contains(made), "{failed:?}");
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        assert!(calls.contains(&json!([made, 1])), "{calls:?}");
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|row| row[0].as_str().unwrap().contains("fixes/References"))
+                .count(),
+            1,
+            "{calls:?}"
+        );
+    }
+}
+
 const POI_STATES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes#registerBlockStates(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";
 
 fn poi_calls(r: &Value) -> u64 {

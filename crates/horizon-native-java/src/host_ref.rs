@@ -861,6 +861,8 @@ pub enum HostKind {
     ItemStack,
     /// Vanilla `FeatureFlag` singletons (`FeatureFlags.*`).
     FeatureFlag,
+    /// The `DSL.TypeReference` constants of `References` (`data_fix_references.rs`): key the field.
+    DataFixReference,
     /// Vanilla `FeatureFlagSet` values (`FeatureFlags.VANILLA_SET`, `FeatureFlagSet.of(...)`).
     FeatureFlagSet,
     /// Opaque `BlockGetter` / `BlockPos` / `CollisionContext` probes passed into
@@ -3470,6 +3472,13 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::FromKey(crate::host_creative_tab::item_stack_class),
         canonical: always_canonical,
         methods: &crate::host_creative_tab::ITEM_STACK_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::DataFixReference,
+        tag: "dfrf",
+        class: ClassRule::Fixed(crate::data_fix_references::REFERENCE),
+        canonical: always_canonical,
+        methods: &crate::data_fix_references::METHODS,
     },
     KindInfo {
         kind: HostKind::FeatureFlag,
