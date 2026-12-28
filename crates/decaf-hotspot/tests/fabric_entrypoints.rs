@@ -156,7 +156,19 @@ fn launch_with_args(
     census: bool,
     args: &[&str],
 ) -> Value {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    let command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    launch_command(command, rt, jars, stage, census, args)
+}
+
+/// [`launch_with_args`] through `command`, which names the driver.
+fn launch_command(
+    mut command: Command,
+    rt: &Runtime,
+    jars: &[&Path],
+    stage: &str,
+    census: bool,
+    args: &[&str],
+) -> Value {
     command
         .env("TMPDIR", &rt.tmp)
         .args(["run", "--kind", stage, "--cp"])
@@ -6174,6 +6186,126 @@ fn a_kotlin_entrypoint_is_what_the_installed_adapter_builds() {
         report
             .to_string()
             .contains(&format!("language adapter {name}")),
+        "{report}"
+    );
+}
+
+/// Without a network the JDK's own HTTP and datagram code runs, on a mod thread too, and fails as
+/// it does for real Fabric there (`Offline.java`). The same mod in a process that has a network
+/// counts or refuses each of them, and the lookup of a name counts in both.
+#[test]
+fn network_members_run_only_in_a_process_without_a_network() {
+    let work = work("offline-network");
+    let rt = runtime(&work);
+    let source = write(
+        &work.0.join("Net.java"),
+        r#"import java.io.*;
+import java.net.*;
+import java.util.concurrent.CompletableFuture;
+public class Net {
+    static void fails(HttpURLConnection c) throws Exception {
+        try { c.getResponseCode(); throw new AssertionError("answered"); }
+        catch (SocketException expected) {
+            if (!"Network is unreachable".equals(expected.getMessage())) throw new AssertionError(expected);
+        }
+    }
+    static void check() throws Exception {
+        var c = (HttpURLConnection) URI.create("http://192.0.2.1/x").toURL().openConnection();
+        c.setRequestMethod("HEAD");
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(5000);
+        fails(c);
+        c.disconnect();
+        var made = new URL("http://192.0.2.1/y").openConnection();
+        try { made.connect(); throw new AssertionError("connected"); } catch (IOException expected) {}
+    }
+    public static void http() throws Exception { check(); }
+    public static void worker() throws Exception {
+        CompletableFuture.runAsync(() -> {
+            try { check(); } catch (Exception e) { throw new AssertionError(e); }
+        }).join();
+    }
+    public static void datagram() throws Exception {
+        try (var socket = new DatagramSocket()) {
+            socket.connect(InetAddress.getByName("192.0.2.1"), 53);
+            throw new AssertionError("connected");
+        } catch (UncheckedIOException expected) {
+            if (!(expected.getCause() instanceof SocketException)) throw expected;
+        }
+    }
+    static class Own extends DatagramSocket { Own() throws SocketException { super(); } }
+    public static void subclass() throws Exception { new Own(); }
+    public static void lookup() throws Exception { InetAddress.getByName("host.invalid").isReachable(1); }
+    public static void other() throws Exception { new URL("ftp://192.0.2.1/x"); }
+}"#,
+    );
+    javac(
+        &["-nowarn", "-cp", rt.classes.to_str().unwrap()],
+        &[source],
+        &rt.fixture,
+    );
+    let entries = ["http", "worker", "datagram", "subclass", "lookup", "other"];
+    let root = work.0.join("net.jar");
+    fs::write(
+        &root,
+        jar(
+            json!({"schemaVersion":1,"id":"net","version":"1",
+                   "entrypoints":{"main":entries.map(|e| format!("Net::{e}"))}}),
+            vec![
+                ("Net.class", class(&rt.fixture, "Net.class")),
+                ("Net$Own.class", class(&rt.fixture, "Net$Own.class")),
+            ],
+        ),
+    )
+    .unwrap();
+    let returned = |report: &Value| -> Vec<bool> {
+        report["entrypoint_results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{report}"))
+            .iter()
+            .map(|row| row["returned"] == true)
+            .collect()
+    };
+    let driver = env!("CARGO_BIN_EXE_decaf-hotspot");
+    // A machine whose own namespace has no network is judged as the unshared one.
+    let networked = fs::read_to_string("/proc/net/fib_trie").is_ok_and(|t| !t.trim().is_empty());
+    if networked {
+        let report = launch(&rt, &[&root], "main", false);
+        assert_eq!(returned(&report), [false; 6], "{report}");
+        let failed = report["failed"].to_string();
+        for call in [
+            "java/net/URL#openConnection()Ljava/net/URLConnection;",
+            "java/net/DatagramSocket#<init>()V",
+            "java/net/InetAddress#getByName(Ljava/lang/String;)Ljava/net/InetAddress;",
+            "java/net/URL#<init>(Ljava/lang/String;)V",
+        ] {
+            assert!(failed.contains(call), "{call}: {failed}");
+        }
+    }
+    let unshared = |program: &str| {
+        let mut command = Command::new("unshare");
+        command.args(["-rn", program]);
+        command
+    };
+    if !unshared("true").status().is_ok_and(|s| s.success()) {
+        eprintln!("no user namespaces here: the answers without a network were not checked");
+        return;
+    }
+    let report = launch_command(unshared(driver), &rt, &[&root], "main", false, &[]);
+    assert_eq!(
+        returned(&report),
+        [true, true, true, false, false, false],
+        "{report}"
+    );
+    let calls: Vec<&str> = report["unknown_host_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        calls,
+        ["java/net/InetAddress#getByName(Ljava/lang/String;)Ljava/net/InetAddress;"],
         "{report}"
     );
 }

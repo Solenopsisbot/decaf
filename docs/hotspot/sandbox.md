@@ -9,7 +9,7 @@ or its nested jars. It uses the same `StdHost` count table and virtual filesyste
 
 | Surface | Interpreter | HotSpot |
 |---|---|---|
-| URLs, connections and DNS | `host_url.rs` models `URI.toURL` and basic URL observations. Opening a URL is counted. DNS and socket operations fall back to unknown calls. | `URI.toURL` uses the host's URL model and a handler with no network access. Connection operations and DNS count, including calls naming an inherited `URLConnection` member through a mod subclass. The no-arg `Socket` constructor can create an unbound object. Constructors that can connect or bind are refused. |
+| URLs, connections and DNS | `host_url.rs` models `URI.toURL` and basic URL observations. Opening a URL is counted. DNS and socket operations fall back to unknown calls. | `URI.toURL` uses the host's URL model and a handler with no network access. Connection operations and DNS count, including calls naming an inherited `URLConnection` member through a mod subclass, except in a process without a network (below). The no-arg `Socket` constructor can create an unbound object. Constructors that can connect or bind are refused. |
 | HTTP | `http_client.rs` models request and client builders and client options. Requests and transfers such as `send` and `sendAsync` are separate. Transfer calls and unmodelled body factories count. | Request builders run on the JDK. The client builder makes an inert client with the modeled defaults and options. Transfers count without starting a selector thread. |
 | Files | `invoke_io`, `host_path.rs`, `file_attributes.rs`, `files_copy.rs`, `files_move.rs` and `open_options.rs` model a persistent virtual filesystem. Relative paths use `/horizon/game`, and the config directory is `/horizon/game/config`. An outside path never names a real host file. Some outside observations count, such as reading an unseeded absolute path outside `/horizon`. | The interpreter answers whole-file text, line and byte reads, whole-file writes, common UTF-8 buffered readers and writers, directory listing, basic stats, creation and deletion, absolute and real paths, and common `File` methods. Byte and option arrays for writers are built in the interpreter so its open-option validation and VFS bounds apply. The bridge materializes loader config paths as Java `Path` values. `FileOutputStream`, `FileInputStream`, `FileWriter`, `FileReader`, `Files.newOutputStream` and `Files.newInputStream` are answered by the session's own stream model (see "File streams"). Unsupported file operations count or are refused before a provider is called. |
 | Resources and console | `StdHost` exposes explicitly seeded resources and byte streams. The host captures console writes in memory. | Resource lookups source their names and bytes from `StdHost`. Resource URLs use an inert handler. Direct reads of `System.out` and `System.err` reach the host console sink. |
@@ -1314,6 +1314,34 @@ own helpful message. The loader drops local-variable tables (above), so the mess
 local by slot (`"<local0>"`), as it does for any NPE in a rewritten method.
 `Boundary.receiverTarget(null)` keeps a fallback that raises the same JVM NPE through a method
 handle.
+
+## A process without a network
+
+Whether a host answers is a fact about the machine, so an open connection, a socket and a DNS lookup
+count or refuse. One case is certain: a process that has no network. Real Fabric started in the same
+network namespace fails there too, in the same JDK code, and nothing can leave the process.
+`Offline.java` checks for it at each use:
+
+- `/proc/net/dev` lists `lo` and nothing else, and `/proc/net/fib_trie` and `/proc/net/if_inet6` are
+  empty: the loopback is down and no address exists, 127.0.0.1 included. `unshare -rn` gives this.
+- A member that connects to a host given by name also needs the C library to look the name up by
+  itself. It may otherwise hand the name to a daemon over a Unix socket, which a network namespace
+  does not stop: `nscd`, `systemd-resolved`, or any `hosts` source in `/etc/nsswitch.conf` other than
+  `files`, `dns`, `myhostname` and `mymachines`.
+- `java.net.useSystemProxies` is off.
+
+A check that cannot be made, as on another OS, means there may be a network. Then these run in the JDK:
+
+| Member | Condition |
+|---|---|
+| `new URL(String)` and `URL#openConnection()` for `http` and `https` | no network. The connection is the JDK's own. |
+| The request setters and getters of that connection, and `disconnect` | a connection made above |
+| Its `connect`, `getResponseCode`, `getInputStream` and the other members that connect | that, no network, and a literal address or lookups that stay in the process |
+| `new DatagramSocket()`, `connect(InetAddress, int)`, `getLocalAddress`, `isBound`, `isConnected`, `isClosed`, `close` | no network, and the JDK's own class. A subclass is refused. |
+| `InetAddress.getByName` of a dotted IPv4 address | always: the JDK parses it. Any other name counts. |
+
+With a network, every row but the last counts or refuses as before. So a report from a machine with a
+network and one from `unshare -rn` differ here, as real Fabric's two runs do.
 
 ## Rewrite cache
 

@@ -214,6 +214,16 @@ final class Models {
             }
             return Boundary.counted(owner, name, desc, java.io.InputStream.class);
         }
+        if (owner.equals("java/net/URL") && name.equals("openConnection")) {
+            var offline = Offline.open((URL) args[0]);
+            if (offline != null) return offline;
+            return Boundary.countedWithOperands(owner, name, desc, URLConnection.class, args);
+        }
+        if (owner.equals("java/net/InetAddress")) {
+            var literal = Offline.address((String) args[0]);
+            return literal != null ? literal
+                    : Boundary.countedWithOperands(owner, name, desc, java.net.InetAddress.class, args);
+        }
         if (owner.equals("java/net/URI")) {
             String url = (String) Boundary.model(owner, name, desc, new String[] {args[0].toString()});
             return url == null ? null : url(URI.create(url), url);

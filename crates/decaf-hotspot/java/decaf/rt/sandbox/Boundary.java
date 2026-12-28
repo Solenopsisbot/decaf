@@ -486,7 +486,18 @@ public final class Boundary {
     public static void checkManifestURL(String spec) {
         if (CALLER_WALKER.getCallerClass().getClassLoader() instanceof ModClassLoader mod
                 && mod.fabricSources() != null && mod.fabricSources().isManifest(spec)) return;
+        // The JDK's own handler, whose every use is checked again (Offline).
+        if (Offline.web(spec) && Offline.process()) return;
         throw Bridge.refuse("java/net/URL#<init>(Ljava/lang/String;)V");
+    }
+
+    /** The rewrite's check before {@code new DatagramSocket()}, which binds a port the kernel picks. */
+    public static void checkOfflineSocket() {
+        if (!Offline.process()) throw Bridge.refuse("java/net/DatagramSocket#<init>()V");
+    }
+
+    public static void refuseSubclass(String key) {
+        throw Bridge.refuse(key);
     }
 
     public static void checkInlineConstructor(String key) {
@@ -2321,6 +2332,11 @@ public final class Boundary {
                 if (receiver.getClass() != java.util.concurrent.ScheduledThreadPoolExecutor.class
                         || !name.endsWith("Policy")) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+            } else if (owner.equals("java/net/DatagramSocket") || owner.equals("java/net/URLConnection")
+                    || owner.equals("java/net/HttpURLConnection")) {
+                if (!Offline.answers(receiver, name)) {
+                    return countedWithOperands(owner, name, desc, result, args);
                 }
             } else if (receiver instanceof Executor || receiver instanceof ThreadFactory ||
                     receiver instanceof java.net.http.HttpClient || receiver instanceof java.net.http.HttpClient.Builder) {

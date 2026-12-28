@@ -448,12 +448,23 @@ final class Policy {
             case "java/net/URL" -> switch (name) {
                 case "<init>" -> type.equals("(Ljava/lang/String;)V") ? Action.INIT : Action.REFUSE;
                 case "openStream" -> Action.MODEL;
+                case "openConnection" -> type.equals("()Ljava/net/URLConnection;") ? Action.MODEL : Action.COUNT;
                 default -> urlLexical(name) ? Action.PASS : Action.COUNT;
             };
             case "java/net/Socket" -> name.equals("<init>") ?
                     (type.equals("()V") ? Action.PASS : Action.REFUSE) : Action.COUNT;
+            // docs/hotspot/sandbox.md, "A process without a network": Boundary's GUARD lets a member
+            // run only on a connection or socket Offline admits, and counts every other.
             case "java/net/URLConnection", "java/net/HttpURLConnection" ->
-                    name.equals("<init>") ? Action.PASS : Action.COUNT;
+                    name.equals("<init>") ? Action.PASS : Offline.connectionMember(name) ? Action.GUARD : Action.COUNT;
+            case "java/net/DatagramSocket" -> switch (name + type) {
+                case "<init>()V" -> Action.INIT;
+                case "connect(Ljava/net/InetAddress;I)V", "getLocalAddress()Ljava/net/InetAddress;",
+                        "isBound()Z", "isConnected()Z", "isClosed()Z", "close()V" -> Action.GUARD;
+                default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            };
+            case "java/net/InetAddress" -> name.equals("getByName") ? Action.MODEL
+                    : name.equals("<init>") ? Action.REFUSE : Action.COUNT;
             case "java/net/URI" -> name.equals("toURL") ? Action.MODEL : Action.PASS;
             case "java/net/URLEncoder", "java/net/URLDecoder",
                     "java/net/URISyntaxException", "java/net/MalformedURLException",
