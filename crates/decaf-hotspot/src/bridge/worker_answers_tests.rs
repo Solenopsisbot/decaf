@@ -201,12 +201,11 @@ public final class WorkerAnswersProbe {
         if (!expected.equals(identifier.toString())) throw new AssertionError(expected + " != " + identifier);
     }
 
-    /** Text the factory throws or answers null for, a plugin's thread, and a member of the object. */
+    /** Text the factory throws or answers null for, and a member of the object. */
     public static void identifiersRefused() throws Exception {
         refused(onWorker(() -> Identifier.fromNamespaceAndPath("Fixture", "a"), "main"));
         refused(onWorker(() -> Identifier.fromNamespaceAndPath("fixture", null), "main"));
         refused(onWorker(() -> Identifier.tryParse("a b"), "main"));
-        refused(onWorker(() -> Identifier.withDefaultNamespace("a"), "mixin-plugin:onLoad"));
         var made = (Identifier) onWorker(() -> Identifier.withDefaultNamespace("a"), "main");
         refused(onWorker(made::toString, "main"));
     }
@@ -424,7 +423,7 @@ fn a_mod_thread_is_answered_only_from_what_the_launch_fixed() {
                     "others" => ("others", 3),
                     "container" => ("container", 1),
                     "identifiers" => ("identifiers", 0),
-                    "identifiersRefused" => ("identifiersRefused", 5),
+                    "identifiersRefused" => ("identifiersRefused", 4),
                     "links" => ("links", 0),
                     "linksInherited" => ("linksInherited", 1),
                     "version" => ("version", 0),

@@ -135,11 +135,6 @@ fn identifier(env: &mut JNIEnv, at: usize, args: &JObjectArray) -> jobject {
 }
 
 fn make_identifier(env: &mut JNIEnv, at: usize, args: &JObjectArray) -> Option<jobject> {
-    // A config plugin's thread can be older than the selection that says whether a Mixin changes
-    // the class.
-    if !off_dispatch_origin().is_some_and(|(_, _, stage, _)| after_selection(&stage)) {
-        return None;
-    }
     let mut text = Vec::new();
     for index in 0..env.get_array_length(args).ok()? {
         let string = JString::from(env.get_object_array_element(args, index).ok()?);

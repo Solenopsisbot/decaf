@@ -203,12 +203,10 @@ pub const IDENTIFIER_FACTORIES: [(&str, &str); 5] = [
 
 impl StdHost {
     /// The new `Identifier` that factory `at` of [`IDENTIFIER_FACTORIES`] makes of valid `text`,
-    /// for a thread that cannot call the model. `None` for text it does not accept, and while a
-    /// Mixin may change the class.
+    /// for a thread that cannot call the model. It is the value [`invoke_static`] gives dispatch for
+    /// the same call, so it claims no more about a Mixin on the class than that one does. `None`
+    /// for text the factory does not accept.
     pub fn exact_identifier(&self, at: usize, text: &[&str]) -> Option<Value> {
-        if !self.game_class_exact(crate::runtime::host_ids::IDENTIFIER) {
-            return None;
-        }
         let (name, descriptor) = IDENTIFIER_FACTORIES[at];
         let r = MethodRef {
             owner: crate::runtime::host_ids::IDENTIFIER.into(),
@@ -513,7 +511,5 @@ mod tests {
             }
         }
         assert!(made > 4 && none > 4, "{made} {none}");
-        host.install_game_mixins(crate::runtime::GameMixins::Pending);
-        assert_eq!(host.exact_identifier(0, &["fixture", "a"]), None);
     }
 }
