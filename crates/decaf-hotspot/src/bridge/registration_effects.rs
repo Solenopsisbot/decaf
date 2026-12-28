@@ -148,6 +148,9 @@ impl Backend {
         if field_read(route) {
             return;
         }
+        if super::registry_views::writes_registry(&route.member) {
+            self.registry_write_ends(receiver.or_else(|| args.first()));
+        }
         if self.host().unknown_host_call_count() != counted_before {
             self.host().note_counted_registry_operands(
                 &route.member,
@@ -206,7 +209,7 @@ impl Backend {
 
     /// `poi_types.rs`: a call that may write `PoiTypes`' map unseen ends what its entries say.
     /// `block_enums.rs`: so does one that writes `BlockFamilies`' map. `registry_keys.rs`: and one
-    /// that may take an id out of a registry. `dispenser.rs`: and one that may register the brush.
+    /// that may take an id out of a registry, `registry_views.rs`: or put one in. `dispenser.rs`: and one that may register the brush.
     pub(super) fn note_poi_map_exposed(&mut self, member: &MethodRef) {
         if super::poi_types::exposes(member) {
             self.poi_map_exposed = true;
@@ -216,6 +219,12 @@ impl Backend {
         }
         if super::registry_keys::exposes(member) {
             self.registry_keys_exposed = true;
+        }
+        if super::registry_views::writes_registry(member) {
+            self.registry_write_begins();
+        }
+        if super::registry_views::adds_alias(member) {
+            self.registry_writes.alias_added();
         }
         if super::dispenser::exposes(member) {
             self.brush_behavior_exposed = true;

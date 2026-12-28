@@ -57,6 +57,7 @@ mod registration_effects;
 mod registration_lookup;
 pub(crate) mod registration_order;
 mod registry_keys;
+mod registry_views;
 mod reload_listeners;
 mod root_stream;
 mod routes;
@@ -575,6 +576,8 @@ pub struct Backend {
     poi_map_replaced: bool,
     /// Something may have taken an id out of a registry (`registry_keys.rs`). Never cleared.
     registry_keys_exposed: bool,
+    /// What the session may have written to the block registry unseen (`registry_views.rs`).
+    registry_writes: registry_views::Writes,
     /// Something may have replaced the brush's dispenser behavior (`dispenser.rs`). Never cleared.
     brush_behavior_exposed: bool,
     /// The boxed call being answered registers a dispenser behavior, and its item is not known yet
@@ -2552,6 +2555,7 @@ impl State {
             poi_register_open: false,
             poi_map_replaced: false,
             registry_keys_exposed: false,
+            registry_writes: registry_views::Writes::default(),
             brush_behavior_exposed: false,
             brush_register_open: false,
             block_family_added: false,
@@ -8147,6 +8151,24 @@ impl State {
         {
             return Ok(answer);
         }
+        if registry_views::candidate(&route) {
+            let arity = args
+                .filter(|a| !a.is_null())
+                .map_or(Ok(0), |a| env.get_array_length(a))? as usize;
+            let argument = match (arity, route.params.as_slice()) {
+                (1, [ty]) => {
+                    let argument = env.get_object_array_element(args.unwrap(), 0)?;
+                    Some(self.decode_value(env, &argument, ty)?)
+                }
+                _ => None,
+            };
+            if arity == route.params.len()
+                && let Some(answer) =
+                    self.registry_view(env, &route, receiver.as_ref(), argument.as_ref())?
+            {
+                return Ok(answer);
+            }
+        }
         if empty_stack::candidate(&route)
             && let Some(answer) = self.empty_stack_field(env, &route)?
         {
@@ -10036,11 +10058,28 @@ fn retrying<'l, T>(
     mut body: impl FnMut(&mut State, &mut JNIEnv<'l>) -> Result<T, Fail>,
 ) -> Result<T, Fail> {
     loop {
+        let mut write = false;
         match access(|state| {
             state.refuse_if_poisoned()?;
-            body(state, env)
+            let open = state.backend.registry_writes.open();
+            let answer = body(state, env);
+            if matches!(answer, Err(Fail::Initialize(_))) {
+                // The same call comes again, so it is no second write.
+                write = state.backend.registry_writes.taken_back(open);
+            }
+            answer
         }) {
-            Err(Fail::Initialize(class)) => initialize_class(env, &class)?,
+            Err(Fail::Initialize(class)) => {
+                if let Err(fail) = initialize_class(env, &class) {
+                    if write {
+                        let _ = access(|state| {
+                            state.backend.registry_writes.lost();
+                            Ok(())
+                        });
+                    }
+                    return Err(fail);
+                }
+            }
             other => return other,
         }
     }
@@ -14137,11 +14176,27 @@ extern "system" fn note_enum_read<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>) {
     )
 }
 
+/// The strings of a Java array, or `None` for null.
+fn string_elements(env: &mut JNIEnv, array: &JObjectArray) -> Result<Option<Vec<String>>, Fail> {
+    if array.is_null() {
+        return Ok(None);
+    }
+    let length = env.get_array_length(array)?;
+    let mut strings = Vec::with_capacity(length as usize);
+    for index in 0..length {
+        let text = JString::from(env.get_object_array_element(array, index)?);
+        strings.push(string_value(env, &text)?);
+        env.delete_local_ref(text)?;
+    }
+    Ok(Some(strings))
+}
+
 extern "system" fn carrier_instance_of<'l>(
     mut env: JNIEnv<'l>,
     _c: JClass<'l>,
     operand: JObject<'l>,
     target: JString<'l>,
+    injected: JString<'l>,
 ) -> jboolean {
     native_call(
         &mut env,
@@ -14159,9 +14214,9 @@ extern "system" fn carrier_instance_of<'l>(
             // The carrier is a plain `Block`, so `GameMixins.checkName` can't see that the block
             // it names has a class a selected Mixin adds the interface to.
             // Unknown when a selected Mixin on `Blocks` may have changed that class.
-            if let Some((id, exact)) = hotspot_api::blocks::named_vanilla_block(&value) {
-                let exact = exact.filter(|_| s.backend.host().game_block_class_exact(id));
-                let exact: JObject = match exact {
+            if let Some((id, _)) = hotspot_api::blocks::named_vanilla_block(&value) {
+                let known = s.backend.host().vanilla_block_class(id);
+                let exact: JObject = match known {
                     Some(class) => env.new_string(class)?.into(),
                     None => JObject::null(),
                 };
@@ -14176,6 +14231,26 @@ extern "system" fn carrier_instance_of<'l>(
                 if !row.is_null() {
                     let row: String = env.get_string(&JString::from(row))?.into();
                     return Err(Fail::Refuse(row));
+                }
+                if known.is_some() {
+                    let types = env
+                        .call_static_method(
+                            "decaf/rt/GameMixins",
+                            "blockTypes",
+                            "(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;",
+                            &[JValue::Object(&exact), JValue::Object(&injected)],
+                        )?
+                        .l()?;
+                    let types = string_elements(env, &JObjectArray::from(types))?;
+                    if let Some(types) = types
+                        && s.backend
+                            .session()
+                            .enter()
+                            .carrier_lacks_interface(&value, &wanted, &types)
+                            .map_err(native_fail)?
+                    {
+                        return Ok(0);
+                    }
                 }
             }
             let answer = s
@@ -15179,7 +15254,7 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
         ),
         native(
             "carrierInstanceOf",
-            "(Ljava/lang/Object;Ljava/lang/String;)Z",
+            "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Z",
             carrier_instance_of as *mut std::ffi::c_void,
         ),
         native(
@@ -15316,6 +15391,21 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "registryKeyPresent",
             "(JLjava/lang/Object;Ljava/lang/Object;)Z",
             registry_keys::key_present as *mut std::ffi::c_void,
+        ),
+        native(
+            "registryWrites",
+            "()J",
+            registry_views::writes as *mut std::ffi::c_void,
+        ),
+        native(
+            "registryViewCurrent",
+            "(JI)Z",
+            registry_views::view_current as *mut std::ffi::c_void,
+        ),
+        native(
+            "registryWalkUnordered",
+            "(J)Z",
+            registry_views::walk_unordered as *mut std::ffi::c_void,
         ),
         native(
             "exposeRegistryKeys",

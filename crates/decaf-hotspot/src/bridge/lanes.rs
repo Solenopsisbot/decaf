@@ -366,6 +366,16 @@ macro_rules! lane {
                             return Ok(stream);
                         }
                     }
+                    if super::registry_views::candidate(&route) && recv != 0 && args.len() == route.params.len() {
+                        let registry = handle(&s.handles, recv)?.clone();
+                        let argument = match args.as_slice() {
+                            &[id] => Some(value(&s.handles, b'L', id)?),
+                            _ => None,
+                        };
+                        if let Some(view) = s.registry_view(env, &route, Some(&registry), argument.as_ref())? {
+                            return Ok(view);
+                        }
+                    }
                     if super::empty_stack::candidate(&route) && recv == 0
                         && let Some(answer) = s.empty_stack_field(env, &route)?
                     {

@@ -91,6 +91,7 @@ pub mod client_frame;
 mod client_reload;
 pub mod client_surface;
 mod client_values;
+mod closed_registry;
 mod collection_base;
 mod collection_callback;
 mod collection_store;
@@ -447,6 +448,7 @@ mod tree_map;
 mod type_switch;
 mod value_class;
 mod vanilla_block_items;
+mod vanilla_block_order;
 mod vanilla_block_shapes;
 mod vanilla_block_state_definers;
 mod vanilla_block_state_properties;
@@ -75263,6 +75265,8 @@ mod vendored_sound_types_26_3_tsv;
 mod vendored_tag_keys_26_3_tsv;
 #[path = "vanilla_block_items_java25.tsv.rs"]
 mod vendored_vanilla_block_items_java25_tsv;
+#[path = "vanilla_block_order_26_3.tsv.rs"]
+mod vendored_vanilla_block_order_26_3_tsv;
 #[path = "vanilla_can_fit_inside_container_items_java25.txt.rs"]
 mod vendored_vanilla_can_fit_inside_container_items_java25_txt;
 #[path = "vanilla_entity_data_subclass.txt.rs"]

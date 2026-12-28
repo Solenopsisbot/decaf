@@ -6,6 +6,11 @@
 //! recognizes the loop. The launch keeps the order that happened. The report says which rows it
 //! covers and lists each such run by id, and [`State::registry_order_known`] is what an answer that
 //! depends on the order (a numeric id, a walk of the registry) has to ask first.
+//!
+//! A walk of `Registry.entrySet()` is another such loop: the game's map is keyed by `ResourceKey`,
+//! which has the identity hash. A mod can copy it into a list and register from that, where no
+//! frame shows the loop any more. So every row that the same entrypoint adds after it began a walk
+//! is taken as unordered, and no order is known from then on.
 use super::*;
 use horizon_native_java::RegistryEntry;
 use std::cell::Cell;
@@ -35,9 +40,17 @@ struct Row {
     reason: Arc<str>,
 }
 
+/// The group of rows added after a walk of an identity-hashed map. `HashOrder` counts from 0, and
+/// -1 is a loop that was not read.
+const WALKED: i32 = -2;
+
 #[derive(Default)]
 pub(super) struct Open {
     rows: BTreeMap<usize, Row>,
+    /// Why the walks this session made have no one order, once each.
+    walks: Vec<Arc<str>>,
+    /// The walk the running entrypoint made last.
+    walking: Option<Arc<str>>,
 }
 
 /// One run of registrations whose order among themselves is not known.
@@ -48,7 +61,35 @@ pub struct Run {
 }
 
 impl Open {
-    fn mark(&mut self, rows: Range<usize>, group: i32, reason: Arc<str>) {
+    /// A mod begins to walk a map of the game whose order is that of identity hashes.
+    pub(super) fn walked(&mut self, reason: &str) {
+        let reason: Arc<str> = reason.into();
+        if !self.walks.contains(&reason) {
+            self.walks.push(reason.clone());
+        }
+        self.walking = Some(reason);
+    }
+
+    /// Take the walks back, for a test that goes on.
+    #[cfg(test)]
+    pub(super) fn forget_walks(&mut self) {
+        self.walks.clear();
+        self.walking = None;
+    }
+
+    /// Mark the rows one native added, with what `HashOrder` found, if anything.
+    fn note(&mut self, rows: Range<usize>, found: Option<(i32, Arc<str>)>) {
+        // The walk's run is the wider one: a loop inside it has no known place either.
+        let found = match &self.walking {
+            Some(reason) => Some((WALKED, reason.clone())),
+            None => found,
+        };
+        if let Some((group, reason)) = found {
+            self.mark(rows, group, reason);
+        }
+    }
+
+    pub(super) fn mark(&mut self, rows: Range<usize>, group: i32, reason: Arc<str>) {
         for row in rows {
             self.rows.insert(
                 row,
@@ -114,24 +155,28 @@ pub(super) fn observe(env: &mut JNIEnv) {
         }
         answer
     });
-    let (group, reason) = match answer {
-        Ok(None) => return,
-        Ok(Some(text)) => match text.split_once('\t') {
-            Some((group, reason)) => (group.parse().unwrap_or(-1), reason.to_owned()),
-            None => (-1, text),
-        },
+    let found = match answer {
+        Ok(None) => None,
+        Ok(Some(text)) => Some(match text.split_once('\t') {
+            Some((group, reason)) => (group.parse().unwrap_or(-1), reason.into()),
+            None => (-1, text.into()),
+        }),
         // Not looked at is not known.
-        Err(error) => (-1, format!("the registering frames were not read: {error}")),
+        Err(error) => {
+            let reason = format!("the registering frames were not read: {error}");
+            Some((-1, reason.into()))
+        }
     };
     // A session that is closing has no report to mark.
-    let _ = try_with_context(|state| {
-        state
-            .registration_order
-            .mark(start..end, group, reason.into());
-    });
+    let _ = try_with_context(|state| state.registration_order.note(start..end, found));
 }
 
 impl State {
+    /// The next entrypoint runs. What it registers has its place after the last one's rows.
+    pub(crate) fn next_entrypoint(&mut self) {
+        self.registration_order.walking = None;
+    }
+
     pub(crate) fn unordered_registrations(&self) -> Vec<Run> {
         self.registration_order.runs()
     }
@@ -144,7 +189,21 @@ impl State {
     )]
     pub fn registry_order_known(&mut self, registry: &str) -> bool {
         let runs = self.registration_order.runs();
-        order_known(&runs, self.backend.host().registrations(), registry)
+        self.registration_order.walks.is_empty()
+            && order_known(&runs, self.backend.host().registrations(), registry)
+    }
+
+    /// Whether a walk of `registry` in the order of its rows is the game's now. Stricter than
+    /// [`Self::registry_order_known`]: inside an unordered loop the first row alone has a known
+    /// place, and which row it is still is not known.
+    pub(super) fn registry_walk_known(&mut self, registry: &str) -> bool {
+        let rows = self.backend.host().registrations();
+        let order = &self.registration_order;
+        order.walks.is_empty()
+            && order
+                .rows
+                .keys()
+                .all(|&at| rows.get(at).is_some_and(|row| row.registry != registry))
     }
 }
 
@@ -175,6 +234,13 @@ pub(crate) fn report(state: &mut State) -> (Vec<serde_json::Value>, Vec<serde_js
         })
         .collect();
     (rows, notes)
+}
+
+/// The report's walks of the game's maps with no one order. What a mod did with the order it saw,
+/// beside registering, is not in the report.
+pub(crate) fn walks(state: &State) -> Vec<String> {
+    let walks = state.registration_order.walks.iter();
+    walks.map(|reason| reason.to_string()).collect()
 }
 
 #[cfg(test)]
@@ -225,6 +291,49 @@ mod tests {
         assert!(order_known(&[], &rows, "block"));
         // A run past the rows is no proof of anything.
         assert!(!order_known(&[run(4..9)], &rows, "sound"));
+    }
+
+    #[test]
+    fn rows_after_a_walk_in_the_same_entrypoint_are_one_run() {
+        let mut open = Open::default();
+        open.note(0..1, None);
+        open.note(1..3, Some((0, "loop".into())));
+        open.walked("walk");
+        open.note(3..4, None);
+        open.note(4..6, Some((1, "loop".into())));
+        open.walking = None;
+        open.note(6..7, None);
+        open.note(7..9, Some((1, "loop".into())));
+        let runs: Vec<_> = open
+            .runs()
+            .into_iter()
+            .map(|run| (run.rows, run.reason))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (1..3, "loop".into()),
+                (3..6, "walk".into()),
+                (7..9, "loop".into())
+            ]
+        );
+        open.walked("walk");
+        assert_eq!(open.walks, ["walk".into()]);
+    }
+
+    #[test]
+    fn no_order_is_known_after_a_walk() {
+        let mut state = State::new(
+            horizon_native_java::StdHost::with_counted_history(),
+            Facts::default(),
+        );
+        assert!(state.registry_order_known("minecraft:block"));
+        assert!(state.registry_walk_known("minecraft:block"));
+        state.registration_order.walked("walk");
+        state.next_entrypoint();
+        assert!(!state.registry_order_known("minecraft:block"));
+        assert!(!state.registry_walk_known("minecraft:block"));
+        assert_eq!(walks(&state), ["walk"]);
     }
 
     #[test]

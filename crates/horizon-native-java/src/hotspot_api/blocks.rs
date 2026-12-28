@@ -763,13 +763,14 @@ impl HostContext<'_, '_> {
         use crate::host_ref::ClassHierarchy as _;
         const ROOT: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
         const MIXIN: &str = "Lorg/spongepowered/asm/mixin/Mixin;";
-        let Some((id, Some(exact))) = named_vanilla_block(value) else {
+        let host = &*self.runtime.host;
+        let Some(exact) =
+            named_vanilla_block(value).and_then(|(id, _)| host.vanilla_block_class(id))
+        else {
             return false;
         };
-        let host = &*self.runtime.host;
         if !matches!(host.game_mixins(), crate::GameMixins::Selected(_))
             || host.is_neoforge_game_classes()
-            || !host.game_block_class_exact(id)
         {
             return false;
         }
@@ -798,6 +799,40 @@ impl HostContext<'_, '_> {
                 None => return class == ROOT,
             }
         }
+    }
+
+    /// Whether the vanilla block `value` is proven not to implement `wanted`, an interface of the
+    /// launch's jars (`block instanceof FlammableBlock`).
+    ///
+    /// `types` is the block's class with every class and interface above it in 26.3, read by the
+    /// caller, who also knows that no Mixin and no class tweak adds `wanted` to one of them. What is
+    /// left is that each is the game's own file. Those name only the game's and the JDK's types, so
+    /// a jar's interface is not among them. A Mixin class proves nothing, being no loaded type.
+    pub(crate) fn vanilla_block_lacks_interface(
+        &self,
+        value: &Value,
+        wanted: &str,
+        types: &[String],
+    ) -> bool {
+        use crate::host_ref::ClassHierarchy as _;
+        const MIXIN: &str = "Lorg/spongepowered/asm/mixin/Mixin;";
+        let host = &*self.runtime.host;
+        let exact = named_vanilla_block(value).and_then(|(id, _)| host.vanilla_block_class(id));
+        let Some(file) = self.runtime.class(wanted) else {
+            return false;
+        };
+        exact.is_some_and(|exact| types.iter().any(|name| name == exact))
+            && matches!(host.game_mixins(), crate::GameMixins::Selected(_))
+            && !host.is_neoforge_game_classes()
+            && self.runtime.is_interface(wanted) == Some(true)
+            && !file.annotations.iter().any(|a| a.descriptor == MIXIN)
+            && types.iter().all(|name| {
+                name != wanted
+                    && self.runtime.class(name).is_none()
+                    && !host.linked_classes.contains_key(name.as_str())
+                    && host.possible_mixins(name).is_some()
+                    && host.target_unedited(name)
+            })
     }
 }
 

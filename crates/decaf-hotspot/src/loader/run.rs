@@ -702,6 +702,7 @@ pub(crate) fn run<'vm>(
                 failures.extend(failure);
             }
             enter_pre_launch(env, &mut pre_launch, kind == "preLaunch")?;
+            let _ = bridge::try_with(|s| s.next_entrypoint());
             if args.fabric_config.epoch_ladder {
                 diagnostic_slot(&index.to_string());
                 horizon_native_java::epoch_ladder::stage(&format!("{kind} {}", entry.class));
@@ -955,6 +956,10 @@ pub(crate) fn run<'vm>(
                         .map_err(|e| format!("{e:?}"))?
                         .into();
             }
+            report["unordered_registry_walks"] =
+                bridge::try_with(|s| bridge::registration_order::walks(s))
+                    .map_err(|e| format!("{e:?}"))?
+                    .into();
             report["fabric_boot"] = fabric_boot.into();
             report["nested_entrypoints"] = json!(plan.nested_entrypoints);
             report["mixin_configs"] = json!(plan.configs);
