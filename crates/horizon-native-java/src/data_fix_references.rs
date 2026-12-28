@@ -114,7 +114,7 @@ impl StdHost {
 
     fn references_unedited(&self) -> bool {
         [REFERENCES, REFERENCE].iter().all(|class| {
-            !self.linked_classes.contains_key(*class) && !self.entity_owner_hooked(class)
+            !self.linked_classes.contains_key(class) && !self.entity_owner_hooked(class)
         })
     }
 
