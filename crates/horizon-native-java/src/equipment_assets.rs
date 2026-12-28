@@ -103,7 +103,10 @@ mod tests {
             "minecraft:demo_crown",
             false
         ));
-        assert_eq!(host.invoke(&create_id(), &[text("demo_crown")]), Ok(key));
+        assert_eq!(
+            host.invoke(&create_id(), &[text("demo_crown")]).unwrap(),
+            key
+        );
         assert_eq!(host.unknown_host_call_count(), 0);
     }
 
@@ -118,7 +121,7 @@ mod tests {
             ("TRADER_LLAMA_BABY", "trader_llama_baby"),
         ] {
             let constant = field(&mut host, name);
-            assert_eq!(host.invoke(&create_id(), &[text(id)]), Ok(constant.clone()));
+            assert_eq!(host.invoke(&create_id(), &[text(id)]).unwrap(), constant);
             let location = host.key_location(&constant).unwrap();
             assert_eq!(
                 host_ids::identifier_key(&location).map(str::to_owned),
@@ -185,7 +188,16 @@ mod tests {
         let sources = [
             ("demo/OnCreate.java", on("OnCreate", "createId")),
             ("demo/OnInit.java", on("OnInit", "<clinit>")),
-            ("demo/Elsewhere.java", on("Elsewhere", "demo$other")),
+            (
+                "org/spongepowered/asm/mixin/Unique.java",
+                "package org.spongepowered.asm.mixin; public @interface Unique {}".into(),
+            ),
+            (
+                "demo/Elsewhere.java",
+                format!(
+                    "{HEAD} Elsewhere {{ @Unique private static int demo$own() {{ return 1; }} }}"
+                ),
+            ),
         ];
         let sources = sources
             .each_ref()

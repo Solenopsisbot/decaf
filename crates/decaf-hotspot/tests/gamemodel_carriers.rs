@@ -7185,13 +7185,20 @@ public class CodecFields {{
         var validated = net.minecraft.util.ExtraCodecs.nonEmptyList(modifiers).fieldOf("modifiers");
         if (!validated.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("modifiers")))
             throw new AssertionError("registration must not validate data");
+        // The mapping wraps a lazy codec, so neither function nor the supplier runs here.
+        var count = net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders.DIRECT_CODEC
+            .<Object>xmap(v -> { throw new AssertionError(); }, v -> { throw new AssertionError(); }).fieldOf("count");
+        if (!count.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("count")))
+            throw new AssertionError("count key");
         "#,
         &facts,
     );
     assert_eq!(fields["failed"], serde_json::json!([]), "{fields}");
     let counts = hotspot_counts(&fields);
-    assert_eq!(counts.len(), 6, "{fields}");
+    assert_eq!(counts.len(), 8, "{fields}");
     for (member, expected) in [
+        ("ContextIntProviders#DIRECT_CODEC", 1),
+        ("com/mojang/serialization/Codec#xmap", 1),
         ("LootItemCondition#CODEC", 1),
         ("SoundEvent#DIRECT_CODEC", 5),
         ("FloatProviders#CODEC", 1),
@@ -7279,6 +7286,18 @@ public class CodecFields {{
             "dfu_stack_data",
             r#"net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter").codec().parse(JavaOps.INSTANCE, Map.of("filter", 1));"#,
             "ItemStack#OPTIONAL_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_number_data",
+            r#"net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders.DIRECT_CODEC.fieldOf("count").codec().parse(JavaOps.INSTANCE, Map.of("count", 1));"#,
+            "ContextIntProviders#DIRECT_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_number_holder_mapping",
+            r#"net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders.CODEC.xmap(v -> v, v -> v);"#,
+            "ContextIntProviders#CODEC",
             &facts,
         ),
         (
