@@ -378,8 +378,9 @@ public final class Tweaks {
      * emitted site is the same as before. The map color's site may name a mod's subclass as its owner,
      * so its owner is not compared: the host finds the builder itself.
      *
-     * <p>A read of {@code PoiTypes.TYPE_BY_STATE} is counted like any other, and its placeholder also
-     * takes the writes the bridge can keep ({@link PoiMapWrites}).
+     * <p>A read of {@code PoiTypes.TYPE_BY_STATE} hands out a placeholder that also takes the writes the
+     * bridge can keep. While it can keep them, the read is counted at the first other use of that
+     * placeholder ({@link PoiMapWrites}), and otherwise at once.
      */
     public static CallSite counted(MethodHandles.Lookup caller, String ignored, MethodType type,
             String owner, String name, String desc, int instance) {
@@ -405,6 +406,9 @@ public final class Tweaks {
         // ":L..." or ":[..." as it can from a JVM method descriptor. Use the site's actual
         // return type here. A put has a void result even when the field holds a reference.
         if (desc.startsWith(":") && !result.isPrimitive()) {
+            // A put has a void result, which is primitive.
+            Object map = PoiMapWrites.field(owner, name, desc) ? PoiMapWrites.read(Rewrite.GUARDED) : null;
+            if (map != null) return map;
             Boundary.count(owner, name, desc);
             Object counted = decaf.rt.Placeholders.forCall(result, owner, name, desc);
             // Without the guards a mod could test an unknown previous holder unseen.

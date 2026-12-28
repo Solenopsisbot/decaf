@@ -1573,7 +1573,10 @@ public final class Placeholders {
      */
     public static Refused used(Object self, String site) {
         // The game would have gone on, perhaps to write the map.
-        if (self instanceof PoiMapWrites) Bridge.exposePoiMap(false);
+        if (self instanceof PoiMapWrites map) {
+            map.count();
+            Bridge.exposePoiMap(false);
+        }
         if (self instanceof DispenserBehaviors) Bridge.exposeDispenserBrush();
         return Refused.alreadyCounted(usedText(site, callOf(self)));
     }

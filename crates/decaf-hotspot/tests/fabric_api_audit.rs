@@ -8089,7 +8089,8 @@ public class Poi {
         );
         let calls = r["unknown_host_calls"].as_array().unwrap();
         for (call, times) in [
-            (format!("{POI}#TYPE_BY_STATE:Ljava/util/Map;"), 6),
+            // Six reads, and one use that is not a put.
+            (format!("{POI}#TYPE_BY_STATE:Ljava/util/Map;"), 1),
             (
                 format!(
                     "{POI}#TYPE_BY_STATE.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
@@ -8283,12 +8284,11 @@ public class Poi {
         let put = format!(
             "{POI}#TYPE_BY_STATE.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
         );
-        let read = format!("{POI}#TYPE_BY_STATE:Ljava/util/Map;");
+        // Every read of the map only puts, so none counts.
         let mut wanted = vec![
             // Four answered registrations and ten puts.
             ("decaf/PoiTypes#<states not delivered>()V", 14),
             ("decaf/PoiTypes#<type not delivered>()V", 4),
-            (read.as_str(), 10),
             (register.as_str(), 1),
             (put.as_str(), 1),
         ];

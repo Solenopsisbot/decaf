@@ -8,15 +8,21 @@ import decaf.rt.Refused;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /**
- * The counted read of {@code PoiTypes.TYPE_BY_STATE} by a mod whose access widener opens it
- * (docs/hotspot/bridge.md). It is a placeholder like any other: the read is counted and the
- * contents are never claimed. Only {@code put(state, holder)} is answered, for a verified state of a
+ * What a read of {@code PoiTypes.TYPE_BY_STATE} hands a mod whose access widener opens it
+ * (docs/hotspot/bridge.md). It is a placeholder like any other: the contents are never claimed, and
+ * every use but one is refused. Only {@code put(state, holder)} is answered, for a verified state of a
  * mod's block and a real holder.
+ *
+ * <p>The read itself has no effect, and its answer is the reference of the one map. So while the
+ * bridge can keep the puts ({@link #read}) it is not counted where it is made: it counts at the first
+ * use that is not an answered put, which is the first that asks for what is not known. Until then the
+ * mod has seen nothing the game would answer otherwise.
  *
  * <p>The facts, from javap of 26.3: {@code <clinit>} stores a {@code java.util.HashMap} into the
  * private static final field. Lithium stores a {@code Reference2ReferenceOpenHashMap} copy. A verified
@@ -43,11 +49,35 @@ public final class PoiMapWrites implements Map<Object, Object>, Placeholder {
     @SuppressWarnings("unused") private final String $decaf$call;
     /** The session that read the field. The bridge refuses a write from any other. */
     private final long session;
+    /** The read behind this object is not counted yet. */
+    private final AtomicBoolean uncounted;
 
-    private PoiMapWrites(String key, String call, long session) {
+    private PoiMapWrites(String key, String call, long session, boolean uncounted) {
         this.$decaf$key = key;
         this.$decaf$call = call;
         this.session = session;
+        this.uncounted = new AtomicBoolean(uncounted);
+    }
+
+    /** A new object for one read that is not counted yet, or null when it has to be counted now. */
+    public static Object read(boolean guarded) {
+        long session = guarded ? Bridge.readPoiMap() : 0;
+        return session == 0 ? null : of(session, true);
+    }
+
+    private static PoiMapWrites of(long session, boolean uncounted) {
+        return new PoiMapWrites(Placeholders.callKey(OWNER, FIELD, DESC), OWNER + "#" + FIELD + DESC, session,
+                uncounted);
+    }
+
+    /** Whether the caller owes the count of the read: true once, and never for a counted one. */
+    boolean used() {
+        return uncounted.compareAndSet(true, false);
+    }
+
+    /** Count the read, unless that was done. Every refused use comes here ({@link Placeholders#used}). */
+    public void count() {
+        if (used()) decaf.rt.sandbox.Boundary.countTrusted(OWNER, FIELD, DESC);
     }
 
     /** Whether a counted field site names this field. */
@@ -65,7 +95,7 @@ public final class PoiMapWrites implements Map<Object, Object>, Placeholder {
             Bridge.exposePoiMap(false);
             return counted;
         }
-        return new PoiMapWrites(Placeholders.callKey(OWNER, FIELD, DESC), OWNER + "#" + FIELD + DESC, session);
+        return of(session, false);
     }
 
     /** The refusal of a use. {@link Placeholders#used} tells the bridge the map is unseen from here. */

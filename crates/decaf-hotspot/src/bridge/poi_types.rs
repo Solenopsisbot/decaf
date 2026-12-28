@@ -22,7 +22,7 @@
 //! there, after replacing its holder (`poi_states.rs` has the body). For a set of verified states
 //! those writes are kept here, each the mod's own state object and holder object. A verified
 //! state belongs to a mod's block, so vanilla's own entries, written before any mod ran, cannot
-//! hold it. The entries are not the map: `TYPE_BY_STATE` itself stays counted, and so do
+//! hold it. The entries are not the map: what `TYPE_BY_STATE` holds stays counted, and so do
 //! `forState` and `hasPoi` of a state with no entry. Once the game may have put states there that
 //! this module did not see ([`exposes`]), the entries answer nothing more, and
 //! `registerBlockStates`, which acts on the previous holder, is not answered.
@@ -31,7 +31,8 @@
 //! (VillagersPlus), is the same write without that check, and is kept in the same entries
 //! (`decaf.rt.placeholder.PoiMapWrites`). It replaces the holder whatever the map held, so
 //! unseen states make only its answer unknown. Every other use of the map is refused and may have
-//! changed it.
+//! changed it. The read of the field is counted at the first such use, not before: the reference
+//! itself is known ([`State::poi_map_read`]).
 //!
 //! `PoiTypes.register` (Magnum Torch, through Puzzles Lib) and Fabric API's
 //! `PoiHelper.register(id, tickets, range, blocks...)` (Chef's Delight) are answered by running
@@ -116,6 +117,8 @@ const PUT_UNKNOWN: jint = 2;
 /// The key of a class tweaker's counted read of `TYPE_BY_STATE`, as [`placeholder_key`] writes it.
 pub(super) const MAP_KEY: &str =
     r#"["net/minecraft/world/entity/ai/village/poi/PoiTypes","TYPE_BY_STATE",":Ljava/util/Map;"]"#;
+/// The object such a read hands out while its puts can be kept.
+const MAP_WRITES: &str = "decaf/rt/placeholder/PoiMapWrites";
 /// Fabric API's helper, which passes a mod's states to `PoiTypes.register`.
 const POI_HELPER: &str = "net/fabricmc/fabric/api/object/builder/v1/world/poi/PoiHelper";
 
@@ -174,6 +177,14 @@ pub(super) extern "system" fn expose_map<'l>(
 pub(super) extern "system" fn map_session<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jlong {
     worker_boundary(&mut env, 0, |_| {
         access_context(|state| Ok(state.session_id as jlong)).unwrap_or(0)
+    })
+}
+
+/// `Bridge.readPoiMap()`: the session of a read of `TYPE_BY_STATE` that needs no count of its own
+/// ([`State::poi_map_read`]), or zero.
+pub(super) extern "system" fn read_map<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jlong {
+    worker_boundary(&mut env, 0, |_| {
+        access_context(|state| Ok(state.poi_map_read())).unwrap_or(0)
     })
 }
 
@@ -779,6 +790,54 @@ impl State {
             )?
             .l()?;
         Ok(Some(snapshot))
+    }
+
+    /// The session whose map a class tweaker's read of `TYPE_BY_STATE` hands out without a count,
+    /// or zero. The read has no effect and one answer: the reference of the one map, which is
+    /// never null. What the reference is used for is answered, or refused and counted, there
+    /// (`PoiMapWrites`, [`Self::count_poi_map_use`]).
+    ///
+    /// That holds while a put can be kept at all ([`Self::poi_map_holder`]'s gates) and no mod
+    /// stored the field. Outside the window of the entrypoints before the freeze the read may be
+    /// the one that initializes `PoiTypes`, so it counts.
+    fn poi_map_read(&mut self) -> jlong {
+        if self.backend.host_only
+            || self.backend.poi_map_replaced
+            || !self.entity_types_open()
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self.backend.host().jvm_poi_writes_exact()
+        {
+            return 0;
+        }
+        self.backend.host_calls += 1;
+        self.session_id as jlong
+    }
+
+    /// A native got `object`, whose placeholder key is `key`. If it is the map of a read nothing
+    /// counted, that read counts now: its contents were asked for.
+    pub(super) fn count_poi_map_use(
+        &mut self,
+        env: &mut JNIEnv,
+        object: &JObject,
+        key: &str,
+    ) -> Result<(), Fail> {
+        if key != MAP_KEY || !self.is_instance_of(env, object, MAP_WRITES)? {
+            return Ok(());
+        }
+        let first = env.call_method(object, "used", "()Z", &[])?.z()?;
+        if !first {
+            return Ok(());
+        }
+        self.backend
+            .session()
+            .enter()
+            .record_unknown_host_call(&MethodRef {
+                owner: POI_TYPES.into(),
+                name: "TYPE_BY_STATE".into(),
+                descriptor: ":Ljava/util/Map;".into(),
+            })
+            .map_err(native_fail)
     }
 
     /// A counted call made at a mod's own site never enters a route, so its effect on the map is

@@ -1965,6 +1965,12 @@ mod tests {
             object(env, "holder")?,
             object(env, "holder")?,
         );
+        // Outside the entrypoints before the freeze, a read counts where it is made.
+        let freeze = with(|state| {
+            let freeze = state.delayed_freeze;
+            state.set_entity_type_phase(None);
+            freeze
+        });
         let base = (entries(), undelivered(), reads());
         let map = object(env, "map")?;
         assert!(is_placeholder(env, &map));
@@ -2055,6 +2061,69 @@ mod tests {
             .map_err(|fail| format!("{fail:?}"))?;
         assert!(exposed());
 
+        // Inside that window the read counts at its first use other than an answered put, once.
+        with(|state| state.open_entity_types_for_test());
+        flags(false, false);
+        let before_reads = reads();
+        assert_eq!(before_reads, base.2 + 1);
+        let map = object(env, "map")?;
+        assert!(is_placeholder(env, &map));
+        assert!(put(env, &map, 20, &first)?.is_null());
+        assert!(!exposed());
+        assert_eq!(reads(), before_reads, "an answered put reads nothing");
+        let mut decode = |map: &JObject| {
+            with(|state| state.decode_value(env, map, "Ljava/util/Map;").map(|_| ()))
+                .map_err(|fail| format!("{fail:?}"))
+        };
+        decode(&map)?;
+        assert_eq!(reads(), before_reads + 1, "the game's code gets the map");
+        decode(&map)?;
+        assert_eq!(reads(), before_reads + 1, "one read counts once");
+        assert!(flags(false, false).0);
+        for (at, what) in ["get", "size", "copy", "remove"].into_iter().enumerate() {
+            let map = object(env, "map")?;
+            let name = env.new_string(what).unwrap();
+            for _ in 0..2 {
+                assert!(
+                    env.call_static_method(
+                        PROBE,
+                        "use",
+                        format!("(Ljava/lang/Object;{BLOCK}Ljava/lang/String;)V"),
+                        &[
+                            JValue::Object(&map),
+                            JValue::Object(block),
+                            JValue::Object(&name),
+                        ],
+                    )
+                    .is_err(),
+                    "{what}"
+                );
+                let _ = crate::java_error(env);
+                assert_eq!(reads(), before_reads + 2 + at, "{what}");
+            }
+            assert_eq!(flags(false, false), (true, false), "{what}");
+        }
+        // A put that is not kept is a use as well.
+        let refused = object(env, "map")?;
+        assert!(put(env, &refused, 21, &JObject::null()).is_err());
+        assert_eq!(reads(), before_reads + 6);
+        // Nothing is owed later when a field was stored or the selection is unread.
+        flags(false, true);
+        object(env, "map")?;
+        assert_eq!(reads(), before_reads + 7, "a stored field");
+        flags(false, false);
+        let mixins = |mixins| with(|state| state.backend.host().install_game_mixins(mixins));
+        mixins(horizon_native_java::GameMixins::Pending);
+        object(env, "map")?;
+        assert_eq!(reads(), before_reads + 8, "an unread selection");
+        mixins(horizon_native_java::GameMixins::Absent);
+        with(|state| {
+            state.set_entity_type_phase(None);
+            state.install_delayed_freeze(freeze);
+        });
+        let before = (entries(), undelivered());
+        flags(true, false);
+
         // Unseen writes leave the effect of a put known, and only its answer unknown.
         let was = put(env, &map, 12, &first)?;
         assert!(is_placeholder(env, &was));
@@ -2098,7 +2167,6 @@ mod tests {
                 .map_err(|_| crate::java_error(env))?;
             assert_eq!(put, answer);
         }
-        let mixins = |mixins| with(|state| state.backend.host().install_game_mixins(mixins));
         mixins(horizon_native_java::GameMixins::Pending);
         assert!(put(env, &map, 14, &first).is_err());
         mixins(horizon_native_java::GameMixins::Absent);

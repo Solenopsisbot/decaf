@@ -663,7 +663,8 @@ and Balm's). Otherwise the call is counted and refused.
   `registerBlockStates`, `bootstrap` or Fabric API's `PoiHelper.register` that no rule
   here answers, the map may hold unseen states. From then on no entry
   answers, and `registerBlockStates` is refused.
-- Sunrise gets no point of interest map. Each call that wrote a state counts
+- Sunrise gets none of these entries. Its `extend_poi_types` hook adds states to the vanilla
+  types only, and it has no way to register a type. Each call that wrote a state counts
   `decaf/PoiTypes#<states not delivered>()V`.
 - The duplicate's message prints the state. `StateHolder.toString` is still
   counted, so the call ends in that refusal, not in the `IllegalStateException`.
@@ -688,10 +689,16 @@ gate is asked before the first step.
   call's placeholder and the map is unseen.
 
 `TYPE_BY_STATE.put(state, holder)`, when an access widener opens the field
-(VillagersPlus), is that write without the duplicate check. The read is still
-counted. Its placeholder (`PoiMapWrites`) keeps a put of a verified state and a real
+(VillagersPlus), is that write without the duplicate check. The read hands out a
+placeholder (`PoiMapWrites`) that keeps a put of a verified state and a real
 holder in the same entries, under the same Mixin rule, so a later
 `registerBlockStates` finds it.
+- The read counts once, at the first use that is not such a put: any refused use or put,
+  or passing the map to a game method. The read alone has no effect, and its one answer,
+  the reference of the map, is not unknown. What the puts do not deliver is counted by them.
+- It counts where it is made, as any other field read does, after a `putstatic` of the
+  field, under a Mixin on `PoiTypes` that is not read whole, and outside the entrypoints
+  that run before the delayed freeze.
 - `put` returns the previous holder, or `null`, while the map holds no unseen states.
   Afterwards the write is still kept, because it replaces the holder whatever was
   there. Its result is then a counted placeholder

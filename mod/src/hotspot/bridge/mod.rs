@@ -4655,6 +4655,7 @@ impl State {
             if text == poi_types::MAP_KEY {
                 // The game's own code gets the map, and may write it.
                 self.backend.poi_map_exposed = true;
+                self.count_poi_map_use(env, obj, &text)?;
             }
             if text == dispenser::MAP_KEY {
                 self.backend.brush_behavior_exposed = true;
@@ -5424,6 +5425,7 @@ impl State {
             return Ok(());
         }
         let key: String = env.get_string(&JString::from(key_obj))?.into();
+        self.count_poi_map_use(env, obj, &key)?;
         Err(Fail::Placeholder(placeholder_member(&key)))
     }
 
@@ -15205,6 +15207,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "poiMapSession",
             "()J",
             poi_types::map_session as *mut std::ffi::c_void,
+        ),
+        native(
+            "readPoiMap",
+            "()J",
+            poi_types::read_map as *mut std::ffi::c_void,
         ),
         native(
             "recordPoiPut",
