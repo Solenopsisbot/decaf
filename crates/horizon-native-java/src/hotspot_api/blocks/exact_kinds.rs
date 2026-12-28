@@ -295,7 +295,7 @@ impl StdHost {
 }
 
 impl HostContext<'_, '_> {
-    /// Whether `mixin` on `target` is one of [`READ`], by content.
+    /// Whether `mixin` on `target` is one of [`READ`] or [`doors::CULLING`], by content.
     ///
     /// The fence's has two handlers, on `connectsTo` and `isSameFence`: each answers false for the
     /// rope gate's or the rope fence's own state and does nothing else, which the registration
@@ -319,7 +319,8 @@ impl HostContext<'_, '_> {
                 .mixin_class(name)
                 .is_some_and(|file| file.name == name && initializers::pinned(file, hash))
         };
-        READ.iter().any(|&(class, name, hash)| {
+        let door = (bases::DOOR, doors::CULLING.0, doors::CULLING.1);
+        READ.iter().chain([&door]).any(|&(class, name, hash)| {
             class == target
                 && name == mixin
                 && is(name, hash)

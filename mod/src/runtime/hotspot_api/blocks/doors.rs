@@ -74,6 +74,22 @@ pub(crate) fn on_template(builder: &BuilderSettings, property: &str) -> bool {
         && TEMPLATE_STATES.iter().any(|(name, ..)| *name == property)
 }
 
+/// Whether a door of the builder `row` has the methods of a vanilla one. `unmixed`: no Mixin is on
+/// the class. `read`: none but [`CULLING`].
+///
+/// That Mixin has one method of its own interface, which answers that no face may be left out
+/// because it touches a door. A face against a block that does not occlude is never left out
+/// anyway, so it says nothing new of a `noOcclusion` door. Any other door would hide a face.
+fn methods_kept(unmixed: bool, read: bool, row: &BuilderSettings) -> bool {
+    unmixed || read && row.contains_key("noOcclusion") && !row.unknown(facet::OCCLUSION)
+}
+
+/// More Culling 1.9.2's Mixin on `DoorBlock`, by name and content ([`HostContext::read_on`]).
+pub(super) const CULLING: (&str, &str) = (
+    "ca/fxco/moreculling/mixin/blocks/DoorBlock_cullAgainstMixin",
+    "c25eeaa20ea68dff054e71482c2ff26783da29e5635a6a07af81266086ecf07a",
+);
+
 impl StdHost {
     /// Whether a door keeps the builder it was handed and its set type is vanilla's: no selected
     /// Mixin may run in the constructor or the `sound` it calls, change the builder or change a
@@ -149,6 +165,11 @@ impl HostContext<'_, '_> {
         {
             return false;
         }
+        let unmixed = self.runtime.host.game_class_exact(CLASS);
+        let read = self
+            .runtime
+            .host
+            .game_class_exact_except(CLASS, &|mixin| self.read_on(CLASS, mixin));
         let host = &mut self.runtime.host;
         let Some(states) = host
             .jvm_block_owners
@@ -197,8 +218,13 @@ impl HostContext<'_, '_> {
         for setting in ["mapColor", "pushReaction"].iter().chain(lends) {
             row.mark_uncarried(uncarried::block_setting(setting));
         }
+        // An unmixed class is asked again when the constructor is counted.
+        let proven = !unmixed && methods_kept(unmixed, read, row);
         host.block_property_builders
             .insert(marker.to_owned(), settings);
+        if let Some(owner) = host.jvm_block_owners.get_mut(marker) {
+            owner.class_proven = proven;
+        }
         // The constructor wrote that sound to the live builder: a later block or copy has it.
         if let Some(live) = builder_row_mut(&mut host.block_property_builders, builder) {
             live.mark_uncarried(uncarried::OPAQUE_SOUND_TYPE);
@@ -569,6 +595,35 @@ mod tests {
             host.install_game_mixins(GameMixins::Selected(unread.into()));
         };
         assert_eq!(counted(&[], &elsewhere), 0);
+    }
+
+    /// The one Mixin read says nothing of a door that does not occlude. Its name on other content
+    /// is any Mixin.
+    #[test]
+    fn a_culling_hint_leaves_a_door_that_does_not_occlude() {
+        let row = |occludes: bool| {
+            let mut row = BuilderSettings::default();
+            assert!(occludes || row.insert("noOcclusion".into(), "true".into()));
+            row
+        };
+        assert!(methods_kept(false, true, &row(false)));
+        assert!(!methods_kept(false, true, &row(true)));
+        assert!(!methods_kept(false, false, &row(false)));
+        assert!(methods_kept(true, true, &row(true)));
+        let mut unknown = row(false);
+        unknown.mark_unknown(facet::OCCLUSION);
+        assert!(!methods_kept(false, true, &unknown));
+
+        let mut session = session(StdHost::new());
+        let mut ctx = session.enter();
+        prepare(ctx.runtime.host, PLAIN, &[], &[("noOcclusion", "true")]);
+        let other = crate::runtime::item_fuel::tests::selection(&BTreeMap::new(), &[(CULLING.0, CLASS)]);
+        ctx.runtime
+            .host
+            .install_game_mixins(GameMixins::Selected(other.into()));
+        assert!(!ctx.read_on(CLASS, CULLING.0));
+        retain(&mut ctx, PLAIN, "OAK");
+        assert_eq!(dispatch(ctx.runtime.host, PLAIN), 1);
     }
 
     /// A mod's own door class is never declared as the vanilla door, so it stays counted.
