@@ -9650,7 +9650,19 @@ impl Backend {
         // #705, step for step as the interpreter's `finish_host_call`. A value that is
         // already a placeholder keeps its own call. It crosses to Java as a placeholder
         // object that refuses every use (`State::encode_placeholder`).
-        if matches!(&result, Ok(answer) if placeholder_call(answer).is_some()) {
+        if let Ok(answer) = &result
+            && let Some(call) = placeholder_call(answer)
+        {
+            if let [arg @ Value::Host(_)] = args
+                && registers_block_type(r)
+                && call == format!("{}#{}{}", r.owner, r.name, r.descriptor)
+                && placeholder_call(arg).is_none()
+                && self
+                    .host()
+                    .game_method_exact(&r.owner, &r.name, &r.descriptor)
+            {
+                return Ok(arg.clone());
+            }
             return result;
         }
         // A call that did answer can count a different operation while doing
@@ -9659,6 +9671,9 @@ impl Backend {
         if let (Ok(answer), Some(before)) = (&result, before)
             && before != self.host().unknown_host_call_count()
             && !route.returns_registered_object(answer, args)
+            // The model counted the codec it was given, and answered `return this`.
+            && !(receiver == Some(answer)
+                && horizon_native_java::ContentBuilderEvent::is_codec_setter(r))
             && !self.omission_only_registration(
                 route,
                 args,
@@ -13194,6 +13209,18 @@ const MANIPULATORS: (&str, &str, &str) = (
 fn placeholder_key(call: &MethodRef) -> String {
     serde_json::to_string(&[&call.owner, &call.name, &call.descriptor])
         .expect("a placeholder key is three strings")
+}
+
+/// `WoodType.register` and `BlockSetType.register`: 26.3 (`javap`) runs `TYPES.put(type.name(),
+/// type)` and returns `type`. The write to the map is counted, and the answer is the argument.
+fn registers_block_type(r: &MethodRef) -> bool {
+    r.name == "register"
+        && matches!(
+            r.owner.as_str(),
+            "net/minecraft/world/level/block/state/properties/WoodType"
+                | "net/minecraft/world/level/block/state/properties/BlockSetType"
+        )
+        && r.descriptor == format!("(L{0};)L{0};", r.owner)
 }
 
 fn placeholder_value(call: &MethodRef) -> Value {
