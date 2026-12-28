@@ -245,21 +245,18 @@ public final class HashOrder {
                     }
                 }
                 if (local == null || !cursor(local)) continue;
-                boolean again = false;
-                for (Object one : met) again |= one == local;
-                if (again) continue;
-                Walk walk = walk(local, 0);
-                int length = walk == null ? 0 : code(frame).region(slot, frame.getByteCodeIndex());
+                List<Walk> asked = new ArrayList<>();
+                walks(local, 0, asked);
+                if (asked.isEmpty()) continue;
+                int length = code(frame).region(slot, frame.getByteCodeIndex());
                 // A step that is a call of its own can be repeated by any caller.
-                if (length == 0 && !(walk != null && hands && slot == 0)) continue;
-                met.add(local);
-                if (walk.cursor != local) {
-                    for (Object one : met.subList(0, met.size() - 1)) again |= one == walk.cursor;
-                    if (again) continue;
+                if (length == 0 && !(hands && slot == 0)) continue;
+                for (Walk walk : asked) {
+                    if (met.stream().anyMatch(one -> one == walk.cursor)) continue;
                     met.add(walk.cursor);
+                    Loop loop = asked(walk);
+                    if (loop != null) here.add(Map.entry(-length, loop));
                 }
-                Loop loop = asked(walk);
-                if (loop != null) here.add(Map.entry(-length, loop));
             }
             // Of two loops in one method the longer holds the other.
             here.sort(Map.Entry.comparingByKey());
@@ -269,7 +266,8 @@ public final class HashOrder {
                 // It no longer needs what it wraps, and says nothing about it. Its caller may.
                 boolean held = false;
                 for (var under : frames.subList(i + 1, frames.size())) {
-                    if (!under.isNativeMethod()) for (Object local : locals(under)) held |= type.isInstance(local);
+                    if (under.isNativeMethod()) continue;
+                    for (Object local : locals(under)) held |= local != null && holds(local, type, 0);
                 }
                 if (!held) throw new IllegalStateException("compiled code hides the iterator of " + name(frame));
             }
@@ -318,9 +316,8 @@ public final class HashOrder {
             boolean fixed = !writes.get(local.slot);
             // A node is in its table, so no compiler hides it: a null is the end of a bucket.
             Object value = value(locals, local, fixed && hidden);
-            if (fixed) same.add(value);
-            else if (value == HIDDEN) throw new IllegalStateException("compiled code hides where " + name(frame) + " is");
-            else at.add(value);
+            if (value == HIDDEN && !fixed) throw new IllegalStateException("no place in " + name(frame));
+            (fixed ? same : at).add(value);
         }
         if (at.isEmpty()) throw new IllegalStateException("no element in " + name(frame));
         for (var under : frames.subList(i + 1, frames.size())) {
@@ -469,25 +466,28 @@ public final class HashOrder {
         return null;
     }
 
-    /** The JDK's hash table iterator that {@code value} is or wraps, or null. */
-    private static Walk walk(Object value, int depth) throws Throwable {
+    /**
+     * The JDK's hash table iterators that {@code value} is or wraps. One that asks several in turn, as
+     * {@code Stream.concat} does, is in a loop of each: which of them moved is seen.
+     */
+    private static void walks(Object value, int depth, List<Walk> all) throws Throwable {
         Class<?> type = value.getClass();
         String name = type.getName();
         // A mod's own iterator is not read: its fields may name classes that are not loaded.
-        if (depth == 6 || type.getClassLoader() instanceof ModClassLoader || name.startsWith("decaf.rt.")) return null;
+        if (depth == 6 || type.getClassLoader() instanceof ModClassLoader || name.startsWith("decaf.rt.")) return;
         boolean jdk = type.getClassLoader() == null;
-        if (jdk && name.startsWith("java.util.stream.") && sorted(value)) return null;
+        if (jdk && name.startsWith("java.util.stream.") && sorted(value)) return;
         // AbstractMap's key iterator belongs to the table and asks the entry iterator.
+        int before = all.size();
         for (Object held : held(type, value)) {
-            Walk walk = held != null && held != value && cursor(held) ? walk(held, depth + 1) : null;
-            if (walk != null) return walk;
+            if (held != null && held != value && cursor(held)) walks(held, depth + 1, all);
         }
-        if (!jdk) return null;
+        if (!jdk || all.size() > before) return;
         // Its buckets stand for a concurrent map: that is all a compiled `forEach` keeps of it.
         Object table = traverser(value) ? get(type, value, "tab") : owner(value);
-        if (table == null) return null;
+        if (table == null) return;
         // The tasks of one `forEach(parallelism, ...)` share its elements out: they are one loop.
-        return new Walk(name.endsWith("Task") ? table : value, table, position(type, value));
+        all.add(new Walk(name.endsWith("Task") ? table : value, table, position(type, value)));
     }
 
     /**
@@ -506,6 +506,16 @@ public final class HashOrder {
             }
         }
         return all.toArray();
+    }
+
+    /** Whether {@code value} is of that type, or an iterator that asks one. */
+    private static boolean holds(Object value, Class<?> type, int depth) throws Throwable {
+        if (type.isInstance(value)) return true;
+        if (depth == 6 || !cursor(value) || value.getClass().getClassLoader() instanceof ModClassLoader) return false;
+        for (Object held : held(value.getClass(), value)) {
+            if (held != null && held != value && holds(held, type, depth + 1)) return true;
+        }
+        return false;
     }
 
     /** The reference fields of a JDK or library iterator. */
@@ -961,10 +971,9 @@ public final class HashOrder {
         }
         for (var caught : code.exceptionHandlers()) {
             int handler = java.util.Arrays.binarySearch(at, code.labelToBci(caught.handler()));
+            int start = java.util.Arrays.binarySearch(at, code.labelToBci(caught.tryStart()));
             int end = code.labelToBci(caught.tryEnd());
-            for (int i = java.util.Arrays.binarySearch(at, code.labelToBci(caught.tryStart())); i < n && at[i] < end; i++) {
-                next.get(i).set(handler);
-            }
+            for (int i = start; i < n && at[i] < end; i++) next.get(i).set(handler);
         }
         return new Code(at, next.stream().map(set -> set.stream().toArray()).toArray(int[][]::new),
                 loads, kinds, stores, types);

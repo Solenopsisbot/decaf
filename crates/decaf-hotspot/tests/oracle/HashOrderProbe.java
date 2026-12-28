@@ -231,13 +231,13 @@ public class HashOrderProbe {
         steps("the same, by forEach", "identity hash", "000000", new int[] {0, 1, 2, 0, 1, 2},
                 () -> { for (String name : List.of("x", "y")) own.forEach((k, v) -> register(k)); });
         // Every step of the outer loop is one loop of the inner kind, though nothing else changes.
-        for (Runnable both : List.<Runnable>of(
+        for (Runnable two : List.<Runnable>of(
                 () -> { for (Kind kind : kinds) for (String name : salted.keySet()) register(name); },
                 () -> { for (Kind kind : kinds) salted.forEach((k, v) -> register(k)); },
                 () -> own.forEach((k, v) -> own.forEach((x, y) -> register(x))),
                 () -> own.forEach((k, v) -> kinds.stream().forEach(HashOrderProbe::register)),
                 () -> kinds.stream().flatMap(k -> kinds.stream()).forEach(HashOrderProbe::register))) {
-            var nested = run(both);
+            var nested = run(two);
             var outer = new HashSet<String>();
             var inner = new HashSet<String>();
             for (int i = 0; i < 9; i++) {
@@ -410,6 +410,21 @@ public class HashOrderProbe {
         };
         if (compiled) unread("tryAdvance, held and salted", wrapped);
         else open("tryAdvance, held and salted", 3, "salted", wrapped);
+
+        // The mapper runs inside `hasNext`, below a spliterator that only the stream's iterator holds.
+        open("a stream's iterator, mapped", 3, "salted", () -> {
+            for (var it = Set.of("a", "b", "c").stream().map(k -> { register(k); return k; }).iterator(); it.hasNext();) {
+                it.next();
+            }
+        });
+        // One iterator over two sets: the second one's steps are its own.
+        var both = new HashSet<String>();
+        for (String one : run(() -> {
+            for (var it = Stream.concat(kinds.stream(), Set.of("a", "b", "c").stream()).iterator(); it.hasNext();) {
+                register(it.next());
+            }
+        })) both.add(one);
+        if (both.size() != 6) throw new AssertionError("two sets in one stream: " + both);
 
         // Methods of the JDK that walk one collection and call the other's.
         open("addAll", 3, "identity hash", () -> new Deque().addAll(kinds));
