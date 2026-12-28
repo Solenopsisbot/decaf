@@ -801,26 +801,28 @@ that same builder with its other settings intact. The static read still
 counts, and observing the placeholder still refuses. A later read of the
 affected builder field counts even if a direct write preceded the setter.
 
-Other unsupported settings also count on inference. These include map
-color functions, light callbacks, instruments, offsets, push reactions
-and flags such as replaceable. A live DyeColor can supply a verified
+Other unsupported settings also count on inference. These include settings a
+function decides for each state (`mapColor(Function)`, `lightLevel`), offsets
+and flags such as `forceSolidOn`. A live DyeColor can supply a verified
 state property or the audited block constructors. Generic host dispatch
 counts and refuses it, including the mapColor(DyeColor) overload.
 A direct host call to this setter counts the unmodeled function.
 
-One of them reaches the game. `mapColor(MapColor)` with a captured 26.3
-constant gives every state that color, so on Fabric the declaration records
-its id and the mod passes it as Sunrise's `BlockProperties.map_color`
-(`block_map_color.rs`, `mod/src/map_colors.rs`). The registration is still
-counted, since the runtime alone delivers nothing. The jar row's
-`content.map_colors` splits that count into `delivered` and `undelivered`.
-The color is left out, and the count kept, unless the launch's Mixin selection
-is complete and leaves alone everything between the builder and
-`BlockState.getMapColor`: the constructors of the block and state classes, the
-getter, and the `properties` and `mapColor` fields. This is asked at the
-registration and again at the declaration. A direct write of the builder's
-`mapColor` field also drops the color until a later `mapColor(MapColor)`. Its
-own count is as before.
+Seven settings reach the game (`block_gameplay.rs`): map color, sounds, light,
+piston reaction, note block instrument, lava ignition and `replaceable`. When a
+builder was given a constant, or nothing at all, every state has that one value,
+and the declaration states it as Sunrise's `BlockProperties` field of the same
+name. It is not counted then. The sounds are stated as a vanilla block that has
+the same `SoundType` constant (`sound_blocks_26_3.tsv`), and only when no class
+of the block overrides `getSoundType`. Counted as before: a function of the
+state, a dye, a mod's own `SoundType`, a placeholder, a value copied from a block
+the host cannot read, and a field written directly. A setting is also counted
+unless the launch's Mixin selection is complete and leaves alone everything
+between the builder and the state's getter: the setters, the constructors of the
+block and state classes, the getter and the fields. This is asked at the
+registration and again at the declaration. Because every constant or default is
+written out, a template's own color, sound or instrument never shows. The jar
+row's `content.map_colors` says how many proven colors were `delivered`.
 
 An item's `cookingFuel(ResourceKey)` with one of 26.3's own `ContextIntProviders`
 keys reaches the game the same way, as the exact `minecraft:cooking_fuel`
@@ -831,6 +833,16 @@ component of Sunrise's item declaration (`item_fuel.rs`,
 between the setter and the item's component map, is in the count alone. Fabric
 API's `ItemMixin` is known by the file in the mods' jars, since the parent class
 path has a Decaf shim of the same name and the loader then has no one answer.
+
+Two more components are stated and not counted. `useBlockDescriptionPrefix()`
+and `overrideDescription(String)` decide the item's `minecraft:item_name`, which
+`Item.<init>` sets after every component of the builder (`item_description.rs`).
+An item of a class that reads its description id again (potions, shields, player
+heads and six more) stays counted. `fireResistant()` is the whole
+`minecraft:damage_resistant` component (`item_resistance.rs`) unless a later
+component of that type replaces it. Both ask the same of the Mixin selection as
+a fuel does. `content.item_names` and `content.item_resistance` say how many the
+game accepted.
 
 The inferred block declaration omits the other settings, so the native SDK
 uses the template values. Each successful inference counts each affected
@@ -893,8 +905,8 @@ is not multiplied. Both sides need Decaf for the client to predict the same spee
 A copy of a vanilla block is unknown in the same way, except for
 `Blocks.NETHERITE_BLOCK`, whose values are captured from the 26.3 server
 (`vanilla_copy_sources.rs`). Its copy records hardness 50, resistance 1200,
-friction 0.6 and the required tool, and still counts the copied map color and
-sound. The 14 plain vanilla doors and 18 minerals (`STONE`, `ANDESITE`,
+friction 0.6 and the required tool, and the copied map color, sound and other
+stated settings. The 14 plain vanilla doors and 18 minerals (`STONE`, `ANDESITE`,
 `SANDSTONE`, `DEEPSLATE` and the other bases of Stoneworks' families) are
 captured the same way. This needs a settled Mixin selection that leaves the block's
 `Blocks.<clinit>` dataflow, both block constructors and the builder methods
@@ -906,8 +918,8 @@ A copy of a mod's own block is known only when the source is the exact object
 built by `new Block(properties)`, its empty state definition was committed, and
 its live builder still holds every setting the constructor read
 (`hotspot_api/blocks/plain_copies.rs`). The same Mixin and exposure rules apply.
-Copies of copies follow the same proof. Omitted settings stay with the copy and are
-counted when it is registered. The proof declares nothing itself: a slab, stair,
+Copies of copies follow the same proof. Settings that cannot be stated stay with the copy
+and are counted when it is registered. The proof declares nothing itself: a slab, stair,
 wall or pillar built from such a copy needs its own proof.
 
 `Registry.registerForHolder` declares a block as `register` does when it is an
@@ -917,10 +929,17 @@ A plain block with an unknown setting, a state definition that is not known to
 be empty, or its own collision, speed, jump or random ticks is counted once and
 stays untyped. A jar's subclass stays untyped too.
 
+The constructor of an exact `DoorBlock`, `SlabBlock`, `StairBlock`, `WallBlock`
+or `RotatedPillarBlock` is not counted once the block's record holds all it did
+(`StdHost::template_block_built`): the settings, the state definition, a known
+default and a vanilla template of the very class. The bridge captures such a
+block before it dispatches the constructor. A selected Mixin on the class, a
+collision, speed, jump or random tick setting, or a subclass keeps the count.
+
 An exact `SlabBlock` needs a known definition and default state, complete
 settings, and unchanged slab behavior. Its `minecraft:stone_slab` template
-provides shape, placement, merging and waterlogging. Color, instrument,
-view blocking and any specified sound still count as omissions. Slabs
+provides shape, placement, merging and waterlogging. View blocking still
+counts as an omission. Slabs
 without a proof stay untyped.
 
 An exact `StairBlock` is declared on `minecraft:stone_stairs`
@@ -931,14 +950,13 @@ was given. The second condition is needed because
 settings of another block are no proof, and a resistance changed after the copy
 is refused. The copy records its source block for this. No selected Mixin may
 change `StairBlock`, its interfaces, `Half` or `StairsShape`, except a handler on
-`mirror` alone (Axiom's, on the client), which is counted for each stair. Color,
-instrument, view blocking and any specified sound count as they do for a slab. A
+`mirror` alone (Axiom's, on the client), which is counted for each stair. View
+blocking counts as it does for a slab. A
 stair without the proof is counted once and stays untyped.
 
 An exact `WallBlock` needs the proof a slab does (`walls.rs`). Its
 `minecraft:stone_brick_wall` template owns `up`, the four sides, `waterlogged`,
-the shapes and the joining. Color, instrument, forced solidity and any specified
-sound count as omissions. Walls join each other by the block tag
+the shapes and the joining. Forced solidity counts as an omission. Walls join each other by the block tag
 `minecraft:walls`, which no declaration carries, so every declared wall counts
 that too: the mod's own tag file has to reach both sides. A Mixin on
 `Block.isExceptionForConnection` or `FenceGateBlock.connectsToDirection` adds one
@@ -950,8 +968,7 @@ A direct `new RotatedPillarBlock(properties)` is declared by either road on the
 clicked face and the rotation (`pillars.rs`). It needs the proven state
 definition, a class no selected Mixin changes and the settings a plain block
 needs. Hardness, resistance, friction, tool rule and occlusion are always
-written out. The template's map color and instrument, and any sound the source
-sets, are counted. If a selected handler hides the default state, it is left out
+written out, and so are the seven settings above. If a selected handler hides the default state, it is left out
 and the constructor's two writes are counted. A mod's subclass is not declared.
 
 For the piston reaction, a real enum constant comes from the
@@ -960,8 +977,7 @@ argument and makes no assumption about the enum's ordinal.
 
 The captured MapColor fields ICE, WATER, WOOD and COLOR_GRAY and
 the SoundType fields referenced by the captured block sets and woods keep
-distinct Java identities throughout the bridge session. Inferred declarations
-continue to count omitted sound and color settings. Other unaudited field
+distinct Java identities throughout the bridge session. Other unaudited field
 reads remain counted.
 
 ### Direction.Plane iteration on Fabric
