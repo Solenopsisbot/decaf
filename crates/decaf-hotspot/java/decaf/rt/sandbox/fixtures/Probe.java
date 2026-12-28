@@ -555,6 +555,66 @@ public final class Probe {
         return "unreachable";
     }
 
+    public static class Listener {
+        final java.util.ArrayList<String> heard = new java.util.ArrayList<>();
+        void hear(Object event) { heard.add("base " + event); }
+        void tick() { heard.add("tick"); }
+    }
+
+    public static final class Louder extends Listener {
+        @Override void hear(Object event) { heard.add("louder " + event); }
+    }
+
+    private static java.lang.invoke.CallSite jdkLink(String method, MethodType factory, MethodType sam,
+            java.lang.invoke.MethodHandle target) throws Throwable {
+        return java.lang.invoke.LambdaMetafactory.metafactory(MethodHandles.lookup(), method,
+                factory, sam, target, sam);
+    }
+
+    /** An event bus's shape: a mod's own listener method behind the JDK's interface. */
+    public static String jdkConverters() throws Throwable {
+        var event = MethodType.methodType(void.class, Object.class);
+        var none = MethodType.methodType(void.class);
+        var lookup = MethodHandles.lookup();
+        var hear = jdkLink("accept", MethodType.methodType(java.util.function.Consumer.class, Listener.class),
+                event, lookup.findVirtual(Listener.class, "hear", event)).getTarget();
+        var tick = jdkLink("run", MethodType.methodType(Runnable.class, Listener.class),
+                none, lookup.findVirtual(Listener.class, "tick", none)).getTarget();
+        var plain = new Listener();
+        var louder = new Louder();
+        for (Listener listener : new Listener[] {plain, louder}) {
+            @SuppressWarnings("unchecked")
+            var consumer = (java.util.function.Consumer<Object>) hear.invoke(listener);
+            consumer.accept("event");
+            ((Runnable) tick.invoke(listener)).run();
+        }
+        return plain.heard + " " + louder.heard;
+    }
+
+    public static String jdkConverterOfJdk() throws Throwable {
+        var event = MethodType.methodType(void.class, Object.class);
+        jdkLink("accept", MethodType.methodType(java.util.function.Consumer.class, java.io.PrintStream.class),
+                event, MethodHandles.lookup().findVirtual(java.io.PrintStream.class, "println", event));
+        return "unreachable";
+    }
+
+    public static String otherJdkConverter() throws Throwable {
+        var none = MethodType.methodType(void.class);
+        jdkLink("close", MethodType.methodType(AutoCloseable.class, Listener.class), none,
+                MethodHandles.lookup().findVirtual(Listener.class, "tick", none));
+        return "unreachable";
+    }
+
+    public static String ownLookups() throws Exception {
+        return (MethodHandles.lookup().lookupClass() == Probe.class) + " "
+                + (MethodHandles.lookup().in(Louder.class).lookupClass() == Louder.class) + " "
+                + (MethodHandles.publicLookup().lookupClass() == Object.class);
+    }
+
+    public static String foreignLookup() throws Exception {
+        return "" + MethodHandles.lookup().in(String.class).lookupClass();
+    }
+
     public static String localLookup() throws Exception {
         return MethodHandles.privateLookupIn(Probe.class, MethodHandles.lookup()).lookupClass() == Probe.class
                 ? "local" : "unexpected";

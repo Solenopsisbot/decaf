@@ -99,6 +99,12 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "()J".into(),
                 fn_ptr: counted_calls as *mut c_void,
             },
+            // `TempFiles`: any count or refusal, on any thread.
+            NativeMethod {
+                name: "sessionSkips".into(),
+                sig: "()J".into(),
+                fn_ptr: session_skips as *mut c_void,
+            },
             // Realpack-r16 review B2: [`FILE_CALLS`].
             NativeMethod {
                 name: "fileCalls".into(),
@@ -764,6 +770,15 @@ extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
 extern "system" fn counted_calls(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
     bridge::worker_boundary(&mut env, -1, |_| {
         bridge::try_with_thread_counted().map_or(-1, |n| n as i64)
+    })
+}
+
+/// `Boundary.sessionSkips`: the counted calls and raised refusals of the whole session, whichever
+/// thread made them, or -1 without one. While it has not moved, Decaf has skipped nothing.
+extern "system" fn session_skips(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
+    bridge::worker_boundary(&mut env, -1, |_| {
+        bridge::try_with_context_model(|s| (s.unknown_count() + s.raised.len()) as i64)
+            .unwrap_or(-1)
     })
 }
 
@@ -4479,7 +4494,38 @@ mod tests {
             Ok(Some("a!b!2".into()))
         );
         assert_eq!(bridge::with(|s| s.host().unknown_host_calls()), before);
-        for method in ["nonLocalConverter", "adaptedConverter"] {
+        // The JDK's functional interfaces over a mod's own method, an override included, and a
+        // mod's own Lookup classes.
+        for (method, expected) in [
+            ("jdkConverters", "[base event, tick] [louder event, tick]"),
+            ("ownLookups", "true true true"),
+        ] {
+            assert_eq!(
+                hotspot(&mut env, &class, method),
+                Ok(Some(expected.into())),
+                "{method}"
+            );
+            assert_eq!(
+                bridge::with(|s| s.host().unknown_host_calls()),
+                before,
+                "{method}"
+            );
+        }
+        // A Lookup of a class the mod loader did not define.
+        const LOOKUP_CLASS: &str =
+            "java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;";
+        let error = hotspot(&mut env, &class, "foreignLookup").unwrap_err();
+        assert!(error.contains(LOOKUP_CLASS), "{error}");
+        assert_eq!(
+            delta(&before, bridge::with(|s| s.host().unknown_host_calls())),
+            [(LOOKUP_CLASS.to_owned(), 1)]
+        );
+        for method in [
+            "nonLocalConverter",
+            "adaptedConverter",
+            "jdkConverterOfJdk",
+            "otherJdkConverter",
+        ] {
             let n = bridge::with(|s| s.refusals.len());
             let error = hotspot(&mut env, &class, method).unwrap_err();
             assert!(
@@ -4737,11 +4783,6 @@ mod tests {
                 "random",
                 "java/security/SecureRandom#getInstanceStrong()Ljava/security/SecureRandom;",
                 Some("java/security/SecureRandom#getInstanceStrong()Ljava/security/SecureRandom;"),
-            ),
-            (
-                "localLookup",
-                "java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;",
-                Some("java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;"),
             ),
             (
                 "commonPool",
@@ -5079,6 +5120,13 @@ mod tests {
                 ]));
                 assert!(hotspot_counts.is_empty() && refusals.is_empty());
                 assert!(actual.unwrap().unwrap().parse::<i64>().is_ok());
+                continue;
+            }
+            if method == "localLookup" {
+                // The interpreter counts it. HotSpot answers a class of the mod's own loader.
+                assert_eq!(interpreter_counts, [(LOOKUP_CLASS.to_owned(), 1)]);
+                assert_eq!(actual, Ok(Some("local".into())));
+                assert!(hotspot_counts.is_empty() && refusals.is_empty());
                 continue;
             }
             if method == "propertySetter" {

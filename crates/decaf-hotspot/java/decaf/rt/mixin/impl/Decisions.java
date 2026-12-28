@@ -883,7 +883,7 @@ public final class Decisions {
                 if (mine.contains("?")) why = "plugin hierarchy unreadable";
                 else for (String jar : mine) {
                     if (jars.contains(jar)) {
-                        why = "shares " + jar + " with a counted plugin";
+                        why = "shares " + file(jar) + " with a counted plugin";
                         break;
                     }
                 }
@@ -891,6 +891,12 @@ public final class Decisions {
             if (why != null) out.put(plugin, why);
         }
         return out;
+    }
+
+    /** A jar's own name. Its folder is this process's, and two launches must report the same. */
+    static String file(String jar) {
+        String path = jar.endsWith("!/") ? jar.substring(0, jar.length() - 2) : jar;
+        return path.substring(path.lastIndexOf('/', path.length() - 2) + 1);
     }
 
     /**

@@ -178,8 +178,12 @@ final class LaunchAccess {
 
     /** A new subclass must not inherit a library superclass's state or behavior. */
     private boolean ordinary(ClassModel model) throws IOException {
-        if (model == null || (model.flags().flagsMask() & ACC_PUBLIC) == 0
-                || model.findAttribute(Attributes.permittedSubclasses()).isPresent()) return false;
+        return model != null && (model.flags().flagsMask() & ACC_PUBLIC) != 0
+                && model.findAttribute(Attributes.permittedSubclasses()).isEmpty() && generated(model);
+    }
+
+    /** Whether ShimGen made this class and every superclass of it. */
+    private boolean generated(ClassModel model) throws IOException {
         var visited = new HashSet<String>();
         while (model != null && visited.add(model.thisClass().asInternalName())) {
             if ((model.flags().flagsMask() & (ACC_INTERFACE | ACC_ENUM | ACC_SYNTHETIC)) != 0) return false;
@@ -255,6 +259,35 @@ final class LaunchAccess {
                     || !routed(owner, NO_ARGUMENTS, method)) continue;
             opened.add(owner);
             changes.computeIfAbsent(owner, k -> new HashMap<>()).put(NO_ARGUMENTS, makePublic(ACC_PRIVATE));
+        }
+    }
+
+    /**
+     * Open a member class that mods extend, such as {@code DripParticle.DripHangParticle}. The real
+     * widener makes the class public and no more, so a mod's subclass is defined as on Fabric. A
+     * constructor opens with an {@code accessible} row of its own and keeps its generated route,
+     * which counts every construction no model answers. Without that row the JVM refuses it, as on
+     * Fabric. {@link TweakSites} plans every other widened member by the shim's own flags.
+     */
+    private void inspectBase(String owner, int access) throws IOException {
+        int split = owner.indexOf('$');
+        if (split < 0 || owner.indexOf('$', split + 1) >= 0 || access != Tweaks.ACCESSIBLE) return;
+        ClassModel model = original(owner);
+        if (model == null || (model.flags().flagsMask() & ~ACC_ABSTRACT) != ACC_SUPER
+                || model.findAttribute(Attributes.permittedSubclasses()).isPresent()
+                || !model.superclass().orElseThrow().asInternalName().startsWith("net/minecraft/")
+                || !generated(model)) return;
+        String enclosing = owner.substring(0, split);
+        ClassModel outer = original(enclosing);
+        if (!ordinary(outer) || !member(model, owner, enclosing) || !member(outer, owner, enclosing)) return;
+        opened.add(owner);
+        var permissions = methods.getOrDefault(owner, Map.of());
+        for (var method : model.methods()) {
+            Method key = new Method(method.methodName().stringValue(), method.methodType().stringValue());
+            int flags = method.flags().flagsMask();
+            if (!key.name().equals("<init>") || permissions.getOrDefault(key, 0) != Tweaks.ACCESSIBLE
+                    || (flags & (ACC_PUBLIC | ACC_SYNTHETIC)) != 0 || !routed(owner, key, method)) continue;
+            changes.computeIfAbsent(owner, k -> new HashMap<>()).put(key, makePublic(flags));
         }
     }
 
@@ -457,9 +490,12 @@ final class LaunchAccess {
     String install() throws IOException {
         for (var row : classes.entrySet()) inspectClass(row.getKey(), row.getValue());
         for (var group : methods.entrySet()) inspectMethods(group.getKey(), group.getValue());
-        // After the methods: an identity class is no callback, so it must not open a static
+        // After the methods: neither of these is a callback, so it must not open a static
         // method that takes one (takesCallback reads the same set).
-        for (var row : classes.entrySet()) inspectIdentity(row.getKey(), row.getValue());
+        for (var row : classes.entrySet()) {
+            inspectIdentity(row.getKey(), row.getValue());
+            inspectBase(row.getKey(), row.getValue());
+        }
         var targets = new HashSet<>(changes.keySet());
         targets.addAll(extended);
         if (recipeField != null) targets.add(RECIPE);

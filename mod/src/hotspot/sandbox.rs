@@ -99,6 +99,12 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "()J".into(),
                 fn_ptr: counted_calls as *mut c_void,
             },
+            // `TempFiles`: any count or refusal, on any thread.
+            NativeMethod {
+                name: "sessionSkips".into(),
+                sig: "()J".into(),
+                fn_ptr: session_skips as *mut c_void,
+            },
             // Realpack-r16 review B2: [`FILE_CALLS`].
             NativeMethod {
                 name: "fileCalls".into(),
@@ -764,6 +770,15 @@ extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
 extern "system" fn counted_calls(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
     bridge::worker_boundary(&mut env, -1, |_| {
         bridge::try_with_thread_counted().map_or(-1, |n| n as i64)
+    })
+}
+
+/// `Boundary.sessionSkips`: the counted calls and raised refusals of the whole session, whichever
+/// thread made them, or -1 without one. While it has not moved, Decaf has skipped nothing.
+extern "system" fn session_skips(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
+    bridge::worker_boundary(&mut env, -1, |_| {
+        bridge::try_with_context_model(|s| (s.unknown_count() + s.raised.len()) as i64)
+            .unwrap_or(-1)
     })
 }
 

@@ -422,6 +422,8 @@ public final class Boundary {
     public static native int refusalCount();
     /** Realpack-r16: counted calls in this execution context; -1 when there is no session. */
     static native long countedCalls();
+    /** Counted calls and raised refusals so far, on every thread; -1 when there is no session. */
+    static native long sessionSkips();
     /**
      * Realpack-r16 review B2: whole-file model calls and file-stream calls so far, on any thread
      * ({@code FILE_CALLS} in {@code sandbox.rs}).
@@ -1583,12 +1585,16 @@ public final class Boundary {
                         table.skippedMutation();
                     }
                     if (isStatic && args.length == 0 && owner.equals(NettyTemp.PLATFORM)
-                            && NettyTemp.exact(lookup.lookupClass().getClassLoader(), name, desc)) {
+                            && (NettyTemp.exact(lookup.lookupClass().getClassLoader(), name, desc)
+                                || NettyTemp.clientExact(lookup.lookupClass().getClassLoader(), name, desc))) {
                         yield NettyTemp.answer(name, desc);
                     }
                     if (isStatic && args.length == 0 && owner.equals(NettyTemp.PLATFORM)
                             && NettyTemp.clientPlatform(lookup.lookupClass().getClassLoader(), name, desc)) {
                         yield NettyTemp.answerClient(name, desc);
+                    }
+                    if (TempFiles.answers(lookup.lookupClass().getClassLoader(), owner, name, desc, args)) {
+                        yield TempFiles.answer(name, desc, args);
                     }
                     // A store into a stand-in stream makes only that file unknown.
                     if (FileStreams.storeIntoStandIn(owner, name, desc, args)) yield FileStreams.store(args);
@@ -1894,6 +1900,9 @@ public final class Boundary {
                         if (!realMixinAccessibleMember(member)) requireLocal(member.getDeclaringClass());
                     }
                 }
+            } else if (receiver instanceof MethodHandles.Lookup lk && name.equals("lookupClass")) {
+                Class<?> seen = lk.lookupClass();
+                return ownLookupClass(seen) ? seen : counted(owner, name, desc, result);
             } else if (receiver instanceof MethodHandles.Lookup lk) {
                 boolean mixinLookup = internal(DecafNames.element(lk.lookupClass())).startsWith("org/spongepowered/asm/mixin/");
                 // Re-review 2 B3: `findClass` resolves a name in the lookup class's loader, where
@@ -2858,6 +2867,20 @@ public final class Boundary {
             return lookup.lookupClass().getClassLoader() instanceof ModClassLoader loader && loader.isShim(internal(type));
         }
 
+        /**
+         * Whether a {@code Lookup}'s class is the one real Fabric shows: a class of the caller's
+         * own loader that stands for itself, or the {@code Object} of {@code publicLookup()}.
+         * {@code BootstrapTail} runs a handler from a class of its own beside its game target, so
+         * nothing under a game package is answered, nor a shim, a stand-in or a hidden class.
+         */
+        private boolean ownLookupClass(Class<?> seen) {
+            if (seen == Object.class) return true;
+            String name = internal(seen);
+            return seen.getClassLoader() == lookup.lookupClass().getClassLoader() && !seen.isHidden()
+                    && !shim(seen) && !name.startsWith("net/minecraft/") && !name.startsWith("com/mojang/")
+                    && Policy.direct(name, "", "") == Action.PASS;
+        }
+
         // Explicit metafactory calls have runtime operands. Unlike a normal
         // invokedynamic bootstrap, no rewrite pass can inspect the implementation
         // in advance. Keep this check per invocation, including on warm sites.
@@ -2869,8 +2892,12 @@ public final class Boundary {
                     || !(args[3] instanceof MethodType sam) || !(args[4] instanceof MethodHandle impl)
                     || !(args[5] instanceof MethodType instantiated)) return false;
             Class<?> iface = factory.returnType();
-            if (!iface.isInterface() || iface.getClassLoader() != loader || shim(iface)
-                    || Policy.internal(internal(iface))) return false;
+            if (!iface.isInterface()) return false;
+            boolean local = iface.getClassLoader() == loader && !shim(iface) && !Policy.internal(internal(iface));
+            // The JDK's own functional interfaces, whose one abstract method the caller implements.
+            boolean jdk = iface == Runnable.class
+                    || iface.getClassLoader() == null && iface.getPackageName().equals("java.util.function");
+            if (!local && !jdk) return false;
             try {
                 Method declaration = iface.getDeclaredMethod(method, sam.parameterArray());
                 if (!Modifier.isAbstract(declaration.getModifiers())
@@ -2887,11 +2914,11 @@ public final class Boundary {
                 Class<?> target = info.getDeclaringClass();
                 if (target.getClassLoader() != loader || shim(target) || Policy.internal(internal(target))
                         || target.isHidden()) return false;
+                // An override of a mod class's method is a mod subclass's: that loader defined and
+                // rewrote it too, so whichever body the JVM selects is one the mod could call itself.
                 int kind = info.getReferenceKind();
                 if (kind != java.lang.invoke.MethodHandleInfo.REF_invokeStatic
-                        && !(kind == java.lang.invoke.MethodHandleInfo.REF_invokeVirtual
-                            && (Modifier.isFinal(target.getModifiers()) || Modifier.isFinal(info.getModifiers()))))
-                    return false;
+                        && kind != java.lang.invoke.MethodHandleInfo.REF_invokeVirtual) return false;
                 return action(target, info.getName(), info.getMethodType().toMethodDescriptorString()) == Action.PASS;
             } catch (NoSuchMethodException | IllegalArgumentException | LinkageError unavailable) {
                 return false;

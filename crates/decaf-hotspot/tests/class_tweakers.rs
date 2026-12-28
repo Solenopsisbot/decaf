@@ -1948,9 +1948,10 @@ fn identity_member_class_opens_with_its_constructor() {
     assert_eq!(opened["bridge_refusals"], serde_json::json!([]), "{opened}");
     assert_eq!(
         counts(&opened),
+        // Sorted, and `#` comes before `$`.
         [
-            format!("{KEY}#<init>()V"),
             format!("net/minecraft/fixture/Tokens#take{TAKE}"),
+            format!("{KEY}#<init>()V"),
         ],
         "{opened}"
     );
@@ -2013,6 +2014,133 @@ fn identity_member_class_opens_with_its_constructor() {
             "{report}"
         );
         assert_eq!(report["verdict"], "refused", "{report}");
+        assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+    }
+}
+
+/// Better Nether's rows open `DripParticle.DripHangParticle`, a private member class a particle of
+/// its own extends. The class row alone lets the JVM define the subclass, as on Fabric. Making one
+/// needs the constructor's row and counts through its route.
+#[test]
+fn member_class_opens_for_a_mods_subclass() {
+    const HANGING: &str = "net/minecraft/fixture/Drips$Hanging";
+    const FIXED: &str = "net/minecraft/fixture/Drips$Fixed";
+    let s = surface();
+    let cp = "runtime:shims/shims.jar";
+    let class = |name: &str| format!("accessible class {name}");
+    let constructor = |name: &str| format!("accessible method {name} <init> (I)V");
+    let hidden = || format!("accessible method {HANGING} hidden ()I");
+    let launch = |name: &str, body: &str, rows: &[String], cp: &str| {
+        let tweaker = (!rows.is_empty()).then(|| {
+            write(
+                &s.dir.join(format!("{name}.ct")),
+                &format!("classTweaker v2 official\n{}\n", rows.join("\n")),
+            )
+        });
+        let jar = mod_jar(s, name, body, tweaker);
+        let mut cmd = command_with_cp(s, &jar, cp);
+        cmd.env_remove("DECAF_ARCHIVE_MODE");
+        run_report(cmd)
+    };
+    let own = |parent: &str, rest: &str| {
+        format!(
+            r#"class Own extends net.minecraft.fixture.Drips.{parent} {{
+                Own() {{ super(4); }}
+                int mine() {{ return 7; }}
+            }}
+            {rest}"#
+        )
+    };
+    let link = r#"KEPT = new Own[1];
+        if (Own.class.getSuperclass().getSuperclass() != net.minecraft.fixture.Drips.class)
+            throw new AssertionError("wrong parents");"#;
+    let make = r#"Own made = new Own();
+        KEPT = made;
+        if (made.mine() != 7) throw new AssertionError("wrong override");
+        if ((net.minecraft.fixture.Drips.Hanging.class.getModifiers() & 1) == 0)
+            throw new AssertionError("inner class entry not open");"#;
+
+    // Defining the subclass runs nothing of the game's.
+    let linked = launch("base_link", &own("Hanging", link), &[class(HANGING)], cp);
+    assert_eq!(linked["failed"], serde_json::json!([]), "{linked}");
+    assert_eq!(linked["unknown_host_call_count"], 0, "{linked}");
+
+    let made = launch(
+        "base_make",
+        &own("Hanging", make),
+        &[class(HANGING), constructor(HANGING)],
+        cp,
+    );
+    assert_eq!(made["failed"], serde_json::json!([]), "{made}");
+    assert_eq!(counts(&made), [format!("{HANGING}#<init>(I)V")], "{made}");
+    assert_eq!(made["unknown_host_call_count"], 1, "{made}");
+
+    // Another widened member of the open class still counts at its site.
+    let called = launch(
+        "base_member",
+        "java.util.function.ToIntFunction<net.minecraft.fixture.Drips.Hanging> f = h -> h.hidden(); f.applyAsInt(new net.minecraft.fixture.Drips.Hanging(1));",
+        &[class(HANGING), constructor(HANGING), hidden()],
+        cp,
+    );
+    assert_eq!(
+        counts(&called),
+        [
+            format!("{HANGING}#<init>(I)V"),
+            format!("{HANGING}#hidden()I"),
+        ],
+        "{called}"
+    );
+
+    let both = [class(HANGING), constructor(HANGING)];
+    // Without a class row the JVM refuses the subclass, and without the constructor's its `super`
+    // call, as on Fabric.
+    for (name, body, rows, reason) in [
+        (
+            "base_bare",
+            link,
+            &[][..],
+            "IllegalAccessError: class fixture.",
+        ),
+        (
+            "base_class",
+            make,
+            &both[..1],
+            "tried to access method 'void net.minecraft.fixture.Drips$Hanging.<init>(int)'",
+        ),
+    ] {
+        let report = launch(name, &own("Hanging", body), rows, cp);
+        assert!(
+            report["failed"][0].as_str().unwrap().contains(reason),
+            "{reason}: {report}"
+        );
+        assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+    }
+
+    let closed = format!("{HANGING}, which only a class tweaker makes accessible");
+    for (report, reason) in [
+        (
+            launch("base_ctor", &own("Hanging", link), &both[1..], cp),
+            closed.clone(),
+        ),
+        (
+            launch(
+                "base_shadow",
+                &own("Hanging", link),
+                &both,
+                "game:runtime:shims/shims.jar",
+            ),
+            closed,
+        ),
+        // A final class stays closed: an `accessible` row does not remove the flag.
+        (
+            launch("base_final", &own("Fixed", link), &[class(FIXED)], cp),
+            format!("{FIXED}, which only a class tweaker makes accessible"),
+        ),
+    ] {
+        assert!(
+            report["failed"][0].as_str().unwrap().contains(&reason),
+            "{reason}: {report}"
+        );
         assert_eq!(report["unknown_host_call_count"], 0, "{report}");
     }
 }

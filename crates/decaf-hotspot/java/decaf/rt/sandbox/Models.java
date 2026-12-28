@@ -308,6 +308,11 @@ final class Models {
             }
         }
         if (owner.equals("java/nio/file/Files") && name.equals("move")
+                && args[0] != null && args[0].getClass() == DEFAULT_PATH
+                && args[1] != null && args[1].getClass() == DEFAULT_PATH
+                && args[2] instanceof CopyOption[] options
+                && TempFiles.moved(pathText((Path) args[0]), pathText((Path) args[1]), options)) return args[1];
+        if (owner.equals("java/nio/file/Files") && name.equals("move")
                 && desc.equals("(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;")
                 && ModThreads.onDispatchOutsideTask()
                 && args[0] != null && args[0].getClass() == DEFAULT_PATH
@@ -505,7 +510,7 @@ final class Models {
     }
 
     /** Preserve the supplied order. A different array keeps the normal count path. */
-    private static String atomicMoveOptions(CopyOption[] options) {
+    static String atomicMoveOptions(CopyOption[] options) {
         if (options.length == 1 && options[0] == StandardCopyOption.ATOMIC_MOVE) return "A";
         if (options.length == 2) {
             if (options[0] == StandardCopyOption.ATOMIC_MOVE && options[1] == StandardCopyOption.REPLACE_EXISTING)

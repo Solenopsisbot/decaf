@@ -697,6 +697,27 @@ and counts the rest:
   the modelled roots or unknown (rules 1 to 3 first). A counted filtered listing is noted at
   the Other tier, so it sets the epoch; an unfiltered one is JDK data (entry B).
 
+### Temporary files
+
+XaeroPlus's `Globals` makes two files with `File.createTempFile(prefix, suffix)`, asks for their
+deletion at exit and moves one onto the other with `ATOMIC_MOVE`, to learn whether the disk can
+rename. `TempFiles` answers this in the launch's temporary directory.
+
+- **`File.createTempFile(String, String)`** stays counted, without marking the files unknown. JDK 25
+  names the file `prefix`, an unsigned random `long`, `suffix`, so its name is random on Fabric too.
+  The answer is a `File` with a name drawn the same way, and nothing is made on the host. This needs
+  the dispatch thread, a prefix of 3 to 32 and a suffix of up to 32 letters, digits, `-`, `_` and `.`
+  (or a `null` suffix, `.tmp`), and `java.io.tmpdir` at a writable, real `/tmp` that no mod may have
+  changed. `/tmp` is outside the game folder, so the new file changes nothing the file model holds.
+- **`deleteOnExit()`** on such a file does nothing before the JVM exits, and is not counted.
+- **`Files.move` with `ATOMIC_MOVE`**, alone or with `REPLACE_EXISTING`, from one such file onto
+  another is one `rename` in one directory, which succeeds whatever the names are. It returns the
+  target and is not counted. The source is gone afterwards.
+
+The files are forgotten as soon as the session counts or refuses any call on any thread, because
+that call may have removed them. Anything else that names such a path is counted, as every path
+outside the game folder is. So is `createTempFile` with a directory, and `Files.createTempFile`.
+
 ### Config plugins and the file model
 
 A Mixin config plugin's file I/O takes the same path as entrypoint code once the JVM runs it: the
@@ -2025,27 +2046,30 @@ depend on CPU and heap inputs, so it is not a constant of C2ME.
   Any other member, thread, launch or failed check keeps the ordinary count with
   its root mark (`declared_launch_answers_netty_and_the_heap_limit_exactly`,
   `an_explicitly_declared_client_answers_netty_exactly`).
-* **Netty's OS and VM checks on an undeclared client (real but counted, M1).** A client is not
-  declared by default, and its `TMPDIR` can be set. C2ME's plugin still asks
-  `PlatformDependent.isWindows()Z` and then `isJ9Jvm()Z`, so `NettyTemp.clientPlatform` runs the
-  real member for those calls alone. `isJ9Jvm` gets this only from the command line with a client
-  profile. An embedded client keeps its root mark. The flags come from `os.name` and
-  `java.vm.name` and nothing else, and both properties already answer exactly on every launch.
-  The initializer's only possible directory write is in `tmpdir0`,
-  which returns at `java.io.tmpdir` when that is a directory and only otherwise asks for
-  `TMPDIR`. It never reads `io.netty.native.workdir`. So the call counts without a root mark when:
+* **Netty's platform checks on an undeclared client (M1).** A client is not declared by default, and
+  its `TMPDIR` can be set. C2ME's plugin still asks `isWindows()Z`, `isJ9Jvm()Z` and
+  `newMpscQueue()Ljava/util/Queue;`. On the command line with a client profile the reference is
+  real Fabric in a JVM with this one's build, options and environment, so
+  `NettyTemp.clientExact` runs the real member and counts nothing. The flags come from `os.name`
+  and `java.vm.name`, which already answer exactly on every launch. The queue's class follows the
+  JVM's options (`--sun-misc-unsafe-memory-access`, `-Dio.netty.noUnsafe`), and those are this
+  JVM's own. The initializer's only possible directory write is in `tmpdir0`, which returns at
+  `java.io.tmpdir` when that is a directory and only otherwise asks for `TMPDIR`. It never reads
+  `io.netty.native.workdir`. All of these must hold on every call:
   - the launch is a client given the pinned 26.3 client's version file, with IMBlocker 7.3.4
     selected. The file reaches the loader only beside that mod, so without it the call keeps
     its root mark although the report still lists `fabric_client_version_input`;
   - the call is on the dispatch thread, in a plugin window and outside a task;
   - Netty is the parent's, from the pinned jar, and no mod wrote a property it reads;
   - `os.name` is `Linux`, `java.io.tmpdir` is the real directory `/tmp`, `io.netty.tmpdir` is
-    unset and the host has no `/horizon`.
+    unset and the host has no `/horizon`;
+  - `JDK_JAVA_OPTIONS` is unset. The `java` command alone reads it, so the real launch would have
+    options this JVM does not.
 
-  This says nothing about what a mod sees when it reads `TMPDIR` itself. `newMpscQueue` and every
-  other member stay counted with their root mark: their answers follow the JVM's options, which
-  this launch does not declare. C2ME asks for the queue next, so on its own this rule only moves
-  the first mark
+  An embedded client runs in another process with that process's options. There
+  `NettyTemp.clientPlatform` still runs `isWindows()Z` for a plugin under the first four
+  conditions, counted without a root mark, and every other member keeps its mark. So does every
+  other member, thread, site and launch
   (`a_client_plugin_asking_for_windows_keeps_the_files_known`).
 * **JNA's platform checks (exact but counted, M1).** IMBlocker 7.3.4's config plugin calls
   `Platform.isWindows()` first in its static initializer, before it looks up the client's
@@ -2101,7 +2125,7 @@ depend on CPU and heap inputs, so it is not a constant of C2ME.
 - **Supervised starts.** C2ME's FlowSched threads and single-thread scheduler run as tagged JVM daemons. Distant Horizons submits the logger loop through a wrapped pool factory. The runtime preserves the logical daemon flag and the factory's context class loader. Starting a worker does not invalidate the file model. Worker writes and non-inert counts invalidate it, as does a worker read conflicting with a dispatch write before an untimed join. See [the ordering rules](threads.md#72-formal-file-epoch-rules-e1e5--m1) and [the production fixture](../../crates/decaf-hotspot/tests/threads_production.rs).
 - **Completion and refusal.** An unjoined raw thread or pool with unobserved tasks always counts as outliving the session and blocks JVM reuse, even after park or exit. Each unobserved task also counts against the dispatch, submitter and original callback owners. Lambda and method-reference ownership comes from the creating lookup class. A timer has one fixed worker origin. A submission requiring another origin counts against the submitting and callback owners and refuses before enqueue. A refused shim call or use of a placeholder on a worker fails the owning stage, including when mod code catches the exception. Periodic tasks and nonzero delays count at submission. Pool subclasses, custom rejection handlers and executors without a proven supervision record cannot receive ordinary supervised submissions. Unsupported calls count or refuse.
 - **Drain and polling.** Raw workers, `execute`, delayed work and the first periodic tick share a drain of at most 400 ms or half the remaining budget. Finite work can publish its refusal before close even alongside a permanent ticker. The drain can end while a body is running. A refusal published before close gets normal attribution. After close, `fold_late_events` adds only the events already present in the old session’s late ledger, under separate late-event keys. Anything arriving after that snapshot stays out of the report. Later ticks and work beyond the cutoff can therefore change affected stages, count keys and frequencies. The unjoined-work counts and JVM poison still apply. See [§7.1](threads.md#71-separating-honesty-from-determinism-m4). Timed `Object.wait` always counts. Polls of another started supervised thread via `isAlive` or `getState` count once per context, thread and key until an untimed join. These checks leave the file epoch unchanged.
-- **Netty `PlatformDependent` (three members exact on a declared launch, the rest counted); `SystemPropertyUtil` (guarded):** `io/netty/util/internal/*` remains a `COUNT` family in `LibraryPolicy` because `PlatformDependent.<clinit>` probes `Unsafe`, direct-buffer internals, and `/etc/os-release`, and an undeclared launch says nothing about the reference's. The three members above are the exception. In `c2me-fabric`, `ModuleEntryPoint` calls `PlatformDependent.isWindows()`/`isJ9Jvm()`, `C2MEStorageThread` calls `PlatformDependent.newMpscQueue()`, and `NativeLoader.<clinit>` calls `SystemPropertyUtil.get("os.arch", "")` (now guarded as `(a)` intrinsic exact, immediately before FFM `java.lang.foreign.SymbolLookup.libraryLookup`, which stays refused). Without the declared temporary directory, `PlatformDependent` advances the file epoch before the first start. Kiwi's subsequent `File#listFiles(FileFilter)` in a joint launch remains counted.
+- **Netty `PlatformDependent` (three members exact on a declared launch and in a command-line client's config plugin, the rest counted); `SystemPropertyUtil` (guarded):** `io/netty/util/internal/*` remains a `COUNT` family in `LibraryPolicy` because `PlatformDependent.<clinit>` probes `Unsafe`, direct-buffer internals, and `/etc/os-release`, and an undeclared launch says nothing about the reference's. The three members above are the exception. In `c2me-fabric`, `ModuleEntryPoint` calls `PlatformDependent.isWindows()`/`isJ9Jvm()`, `C2MEStorageThread` calls `PlatformDependent.newMpscQueue()`, and `NativeLoader.<clinit>` calls `SystemPropertyUtil.get("os.arch", "")` (now guarded as `(a)` intrinsic exact, immediately before FFM `java.lang.foreign.SymbolLookup.libraryLookup`, which stays refused). Without the declared temporary directory, `PlatformDependent` advances the file epoch before the first start. Kiwi's subsequent `File#listFiles(FileFilter)` in a joint launch remains counted.
 
 ## Host carrier `Object#hashCode` (Serilum Collective)
 
@@ -2320,6 +2344,10 @@ java -Xmx384m -cp "$B/rt" decaf.rt.sandbox.Sweep "$CORPUS"/{fabric,neoforge}/*.j
     awk -F '\t' '{ sites += $2 } END { print sites }'
 ```
 
+### `Lookup.lookupClass()`
+
+Event buses call `lookupClass()` on a lookup they made themselves. The answer is the real one when the class is the caller's own loader's and stands for itself, or the `Object` of `publicLookup()`. A shim, a hidden class, a JDK class and anything under `net/minecraft/` or `com/mojang/` still counts: a Mixin handler can run from a class of Decaf's beside its game target.
+
 ### Explicit lambda conversion
 
-A direct Java 25 `LambdaMetafactory.metafactory` call checks its lookup and implementation each time. The lookup must belong to the rewritten caller and retain full access. The interface must declare the requested abstract method in the mod loader. A direct mod implementation needs a passable static method or a virtual method with no override possible. A second supported shape captures one `MethodHandle` using the JDK's own `MethodHandles.invoker` for the same SAM and instantiated signature. This adapter only invokes a handle already held by the caller. JVM linkage, invocation, argument conversion and target exceptions remain Java's. Parent implementations, shims, arbitrary adapters, unrelated lookups and explicit `altMetafactory` calls remain refused.
+A direct Java 25 `LambdaMetafactory.metafactory` call checks its lookup and implementation each time. The lookup must belong to the rewritten caller and retain full access. The interface must declare the requested abstract method, and be the mod loader's own, `Runnable` or one of `java.util.function`. A direct mod implementation needs a passable static or virtual method of a class the mod loader defined. An override of such a method is a mod subclass's, rewritten by the same loader, so whichever body the JVM selects is one the mod could call itself. A second supported shape captures one `MethodHandle` using the JDK's own `MethodHandles.invoker` for the same SAM and instantiated signature. This adapter only invokes a handle already held by the caller. JVM linkage, invocation, argument conversion and target exceptions remain Java's. Parent implementations, shims, arbitrary adapters, unrelated lookups and explicit `altMetafactory` calls remain refused.
