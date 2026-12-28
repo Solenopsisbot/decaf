@@ -1821,6 +1821,11 @@ public final class Boundary {
                         return decaf.rt.fabric.LoaderStorage.read((Field) member, target);
                     }
                     var decision = reflectionRule(member).decision(target);
+                    if (decision.denied && name.equals("get") && member instanceof Field field
+                            && !InlineExecutor.inTask()) {
+                        MethodHandle getter = shimConstantGetter(field);
+                        if (getter != null) return shimConstant(field, getter);
+                    }
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
                     if (name.equals("invoke") && decision.action == Action.MODEL
                             && decision.member instanceof Method method && sourceLookup(method.getDeclaringClass(),
@@ -2877,6 +2882,32 @@ public final class Boundary {
             }
             return new MemberDecision(member, memberAction(member),
                     mixinFieldDenied || (shim && !constant) || Policy.internal(internal(owner)));
+        }
+
+        /**
+         * The accessor that a mod's own {@code getstatic} of the shim field {@code field} calls
+         * ({@code ShimFields.resolve}), or null when {@code Field.get} might check access or the
+         * field holds no reference. Wover walks {@code ArmorMaterials.class.getFields()}.
+         */
+        private MethodHandle shimConstantGetter(Field field) {
+            Class<?> owner = field.getDeclaringClass();
+            int flags = Modifier.PUBLIC | Modifier.STATIC | Modifier.FINAL;
+            if ((field.getModifiers() & flags) != flags || !Modifier.isPublic(owner.getModifiers())
+                    || owner.isMemberClass() || field.getType().isPrimitive() || !shim(owner)) return null;
+            try {
+                // Links this one method: no other class the shim names is loaded.
+                return MethodHandles.publicLookup().findStatic(owner, "$decaf$get$" + field.getName(),
+                        MethodType.methodType(field.getType()));
+            } catch (NoSuchMethodException | IllegalAccessException missing) {
+                return null;
+            }
+        }
+
+        /** The value of {@code getstatic}: an unknown one refuses here as it does there. */
+        private static Object shimConstant(Field field, MethodHandle getter) throws Throwable {
+            Object value = (Object) getter.invoke();
+            if (value == null) throw Bridge.refuse("counted static field " + memberKey(field));
+            return value;
         }
 
         /** Whether a static field of `type` carries a constant value, read from the class file. */

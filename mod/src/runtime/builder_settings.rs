@@ -64,6 +64,9 @@ pub(crate) mod facet {
     pub(crate) const REQUIRES_TOOL: u32 = 1 << 24;
     /// The constant color `BuilderSettings::map_color` holds (`block_map_color.rs`).
     pub(crate) const MAP_COLOR: u32 = 1 << 25;
+    /// The block's loot function (`default_drops.rs`). No recorded setting names it, so only
+    /// [`ALL`] marks it and nothing clears it again.
+    pub(crate) const DROPS: u32 = 1 << 26;
     pub(crate) const ALL: u32 = u32::MAX;
 
     /// The fields MC 26.3 `ofLegacyCopy` copies from its source block that a reader reads
@@ -373,6 +376,8 @@ pub(crate) struct BuilderSettings {
     /// Set once, by the copy factory. A later setter leaves it: it names the block, and does not
     /// say that the settings are still that block's (`hotspot_api/blocks/stairs.rs`).
     pub(crate) copied_from: Option<CopiedFrom>,
+    /// `ofFullCopy` made this builder, so its loot function is the source block's.
+    pub(crate) drops_copied: bool,
 }
 
 impl BuilderSettings {

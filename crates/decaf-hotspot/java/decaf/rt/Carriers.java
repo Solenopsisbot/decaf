@@ -495,6 +495,13 @@ public final class Carriers {
                 {"net/minecraft/world/entity/animal/Animal", "b2634a412905ceb4d35d8dfd64f75284ba5e15eed2d3fe79371f2d0aa5a638c9"},
                 {"net/minecraft/world/entity/animal/equine/AbstractHorse", "bbf3b3284e86763f032a8a76e0966791890c8137aba0e56660416e2da690a647"},
                 {"net/minecraft/world/entity/animal/equine/SkeletonHorse", "46d00ff7520647220603503f7ee77d6107543aa7e86ed4bc3819f13a65fc625b"},
+                {"net/minecraft/world/entity/PathfinderMob", "c1aeb9d4912c011240f0cc9a97dde0704b4e458d5b98a940a368a963f6f72678"},
+                {"net/minecraft/world/entity/AgeableMob", "fddf7c85b3c58173c52ab3613a5f3758b52f5e41d2a16c1fe3da0e2780162497"},
+                {"net/minecraft/world/entity/TamableAnimal", "fec9ee8b8faab895726909fe3a5dd0e07430571778e9b83c21503443090faf50"},
+                {"net/minecraft/world/entity/animal/cow/AbstractCow", "5a3fedb743d61c2b218c17d1550f4742d55231401a4c2449f96c359958436e43"},
+                {"net/minecraft/world/entity/animal/equine/AbstractChestedHorse", "b86b56e383ac507c741ead96a0d77336ec6cb6c93450032f4026ba774f42ccf8"},
+                {"net/minecraft/world/entity/monster/skeleton/AbstractSkeleton", "5835c775475fa5de201235dccd1dcd2a6d5fc2aebb1cb65bef28e1d175ce5b58"},
+                {"net/minecraft/world/entity/monster/skeleton/Skeleton", "cd937e8e1e4c99abf8d632fcc9da42926954ebd1eea5bb20b94faac811e70cca"},
             };
             return pinnedSurface(pins);
         } catch (Throwable unavailable) {
@@ -628,6 +635,21 @@ public final class Carriers {
                     && pinnedClass(set, "6205e8b30b72252515aea66a429f8ec41bbe2ef96e4b9abc9ca2072ed84aec99")
                     && pinnedClass(wood, "4ecc8599c0faecbe550e91f5826b1b548975bec9dd1d10f3ee79de4a5c793060")
                     && pinnedClass(pressure, "68dadf9c1fdd1b45ac6d3bf884014247dab2fd0f4812fc38e6cca270e444ab98");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // The game's two records and Fabric API's builders of them, whose private fields
+    // bridge/wood_builders.rs fills as their constructors and setters do.
+    static boolean isWoodBuilderSurface() {
+        try {
+            String pkg = "net/fabricmc/fabric/api/object/builder/v1/block/type/";
+            var set = load(pkg + "BlockSetTypeBuilder");
+            var wood = load(pkg + "WoodTypeBuilder");
+            return isWoodSurface() && isShim(set) && isShim(wood)
+                    && pinnedClass(set, "8cfe8cee34739d4b9bd554dc7572144a615d5c7efb511f32830f517968a80c0b")
+                    && pinnedClass(wood, "fb31488f17fb3d5c38202c9538a28a411407f80b2996107d86196f4c549f5fb2");
         } catch (Throwable unavailable) {
             return false;
         }

@@ -137,6 +137,15 @@ public final class Bridge {
 
     static native Object vanillaItemKey(Object registry, Object item);
 
+    /** The vanilla item the item registry holds under {@code id}, or null. */
+    static native Object vanillaItem(Object registry, Object id);
+
+    /** The names {@code Ingredient.CODEC} writes for a list of vanilla items, or null. */
+    static native Object[] ingredientKeys(Object ingredient);
+
+    /** The ingredient {@code Ingredient.CODEC} reads from those names, or null. */
+    static native Object ingredientOfKeys(Object[] ids);
+
     private static native boolean setComponentCodec(Object builder, int source);
 
     /**
@@ -286,6 +295,19 @@ public final class Bridge {
                     "(Lnet/minecraft/core/Holder;Ljava/util/Set;)V", site);
         }
     }
+
+    /**
+     * The loot function a {@code BlockBehaviour.Properties} holds, when it is known to be the one its
+     * constructor stores. Null, with nothing counted, when it is not.
+     */
+    public static native Object blockDrops(Object builder);
+
+    /**
+     * {@link decaf.rt.placeholder.BlockItemRows}: keep {@code item} as the item of the mod's own
+     * {@code block}. Whether that block is known to have had no row; an operand the bridge does
+     * not model is refused.
+     */
+    public static native boolean putBlockItemRow(Object block, Object item);
 
     /** False when the call is not modelled for these operands; then nothing was written. */
     private static native boolean recordPoiStates(Object holder, Object states);

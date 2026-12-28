@@ -278,6 +278,12 @@ From javap of 26.3, `BlockItem.registerBlocks(map, item)` is `map.put(getBlock()
 
 Any other call is refused as before: a vanilla block, another item, `BY_BLOCK.put` or `get` called directly.
 
+Fabric API's `BlockItemTracker` makes the same call for every `BlockItem` registered. An item with a `registerBlocks` of its own (Farmer's Delight's tomato seeds, which file a second block) therefore runs that method inside `Registry.register`. When the pinned registry sync is selected and the item meets the conditions above, `block_item_put::write_rows` runs it there too, after the host recorded the registration and with the state released. The map it gets is `placeholder/BlockItemRows`, a placeholder of the field that takes one call: `put` of a mod's own block, which keeps the row. That `put` answers null when no `BlockItem` was built or filed for the block before, and a counted placeholder otherwise. Everything else is refused, and the host then gives up vanilla's rows, as it does for an item it cannot run.
+
+#### `BlockBehaviour.Properties.drops`
+
+The constructor stores a lambda that captures nothing, so every builder starts with the same object. `Tweaks.counted` asks `Bridge.blockDrops` before it counts a tweaker-opened read of the field (Core Lib keeps the function in its own block classes). The answer is that object while the builder has all its rows, saw no `noLootTable`, `overrideLootTable`, `ofFullCopy` or unknown call, was made after the last counted access of a builder's field, and no selected Mixin may store the field. Its class and `get` stay counted.
+
 #### Which calls refused a placement
 
 A `getStateForPlacement` or `updateShape` run that counted a call is refused, even when the mod ignored what the call answered. The reason then names the calls:

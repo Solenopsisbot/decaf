@@ -7032,6 +7032,144 @@ public class JsonFields {{
     assert_eq!(counts[0].1, 1, "{report}");
 }
 
+/// `Ingredient.CODEC` and the item registry's `byNameCodec` write vanilla items as their names and
+/// read those names back. A tag, air and a name that is not vanilla keep the refusal. This test
+/// needs the full pinned surface.
+#[test]
+fn vanilla_items_pass_the_ingredient_and_registry_codecs() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "vanilla-item-codecs";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name: &str, body: &str| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/ItemCodecs.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.Lifecycle;
+import java.util.List;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.crafting.Ingredient;
+public class ItemCodecs {{
+    private static void check(boolean ok, Object what) {{
+        if (!ok) throw new AssertionError(what);
+    }}
+    public void onInitialize() {{
+        var ops = JsonOps.INSTANCE;
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let run = launch(
+        "item_codecs",
+        r#"
+        JsonElement stone = new JsonPrimitive("minecraft:stone");
+        Ingredient one = Ingredient.of(Items.STONE);
+        var written = Ingredient.CODEC.encodeStart(ops, one);
+        check(written.getOrThrow().equals(stone), written);
+        check(written.lifecycle() == Lifecycle.experimental(), written.lifecycle());
+        var read = Ingredient.CODEC.parse(ops, stone);
+        check(read.getOrThrow().equals(one) && read.getOrThrow() != one, "read");
+        check(read.lifecycle() == Lifecycle.experimental(), read.lifecycle());
+        // A list of one is written as its element, a longer one as an array.
+        JsonArray single = new JsonArray();
+        single.add(stone);
+        var short_ = Ingredient.CODEC.parse(ops, single).getOrThrow();
+        check(Ingredient.CODEC.encodeStart(ops, short_).getOrThrow().equals(stone), "single");
+        JsonArray both = new JsonArray();
+        both.add(stone);
+        both.add("minecraft:diamond_pickaxe");
+        var two = Ingredient.CODEC.parse(ops, both).getOrThrow();
+        check(Ingredient.CODEC.encodeStart(ops, two).getOrThrow().equals(both), "two");
+        check(!two.equals(one), "equal");
+        var nested = Ingredient.CODEC.listOf().fieldOf("items").codec();
+        check(nested.encodeStart(ops, List.of(one, two)).getOrThrow().toString()
+                .equals("{\"items\":[\"minecraft:stone\",[\"minecraft:stone\",\"minecraft:diamond_pickaxe\"]]}"), "nested");
+        Codec<Item> items = BuiltInRegistries.ITEM.byNameCodec();
+        var item = items.parse(ops, new JsonPrimitive("stone"));
+        check(item.getOrThrow() == Items.STONE, "item");
+        check(item.lifecycle() == Lifecycle.stable(), item.lifecycle());
+        var malformed = items.parse(ops, new JsonPrimitive("a:b:c"));
+        check(malformed.isError() && malformed.error().get().message()
+                .equals("Not a valid resource location: a:b:c Non [a-z0-9/._-] character in path of location: a:b:c"), malformed);
+        "#,
+    );
+    assert_eq!(run["failed"], serde_json::json!([]), "{run}");
+    assert!(hotspot_counts(&run).is_empty(), "{run}");
+    for (name, body, member) in [
+        (
+            "ingredient_tag",
+            r##"Ingredient.CODEC.parse(ops, new JsonPrimitive("#minecraft:planks"));"##,
+            "HolderSetCodec#decode",
+        ),
+        (
+            "ingredient_air",
+            r#"Ingredient.CODEC.parse(ops, new JsonPrimitive("minecraft:air"));"#,
+            "HolderSetCodec#decode",
+        ),
+        (
+            "ingredient_unknown",
+            r#"Ingredient.CODEC.parse(ops, new JsonPrimitive("demo:gem"));"#,
+            "HolderSetCodec#decode",
+        ),
+        (
+            "ingredient_empty",
+            "Ingredient.CODEC.parse(ops, new JsonArray());",
+            "HolderSetCodec#decode",
+        ),
+        (
+            "item_unknown",
+            r#"BuiltInRegistries.ITEM.byNameCodec().parse(ops, new JsonPrimitive("demo:gem"));"#,
+            "#byNameCodec",
+        ),
+    ] {
+        let report = launch(name, body);
+        assert_eq!(
+            report["failed"].as_array().unwrap().len(),
+            1,
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert!(
+            counts.len() == 1 && counts[0].0.contains(member) && counts[0].1 == 1,
+            "{name}: {report}"
+        );
+    }
+}
+
 /// A static read still counts on every access. Three DFU defaults may wrap
 /// that exact reference, while observations, conversions and shim arguments
 /// keep the original #705 refusal. This test needs the full pinned surface.
@@ -7185,13 +7323,32 @@ public class CodecFields {{
         var validated = net.minecraft.util.ExtraCodecs.nonEmptyList(modifiers).fieldOf("modifiers");
         if (!validated.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("modifiers")))
             throw new AssertionError("registration must not validate data");
+        // The mapping wraps a lazy codec, so neither function nor the supplier runs here.
+        var count = net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders.DIRECT_CODEC
+            .<Object>xmap(v -> { throw new AssertionError(); }, v -> { throw new AssertionError(); }).fieldOf("count");
+        if (!count.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("count")))
+            throw new AssertionError("count key");
+        // Wover maps an array codec over a list of these. DFU puts the list's name into the
+        // mapped codec at once, so the element's name is the dispatch codec's own text.
+        var effects = net.minecraft.world.item.consume_effects.ConsumeEffect.CODEC;
+        var array = effects.listOf().<Object>xmap(v -> { throw new AssertionError(); }, v -> { throw new AssertionError(); });
+        if (!array.toString().matches("ListCodec\\[KeyDispatchCodec\\[.+\\]\\]\\[xmapped\\]")
+                || !array.toString().equals(effects.listOf().xmap(v -> v, v -> v).toString()))
+            throw new AssertionError(array);
+        var foods = net.minecraft.world.food.FoodProperties.DIRECT_CODEC.optionalFieldOf("food");
+        if (!foods.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("food")))
+            throw new AssertionError("food key");
         "#,
         &facts,
     );
     assert_eq!(fields["failed"], serde_json::json!([]), "{fields}");
     let counts = hotspot_counts(&fields);
-    assert_eq!(counts.len(), 6, "{fields}");
+    assert_eq!(counts.len(), 10, "{fields}");
     for (member, expected) in [
+        ("ConsumeEffect#CODEC", 1),
+        ("FoodProperties#DIRECT_CODEC", 1),
+        ("ContextIntProviders#DIRECT_CODEC", 1),
+        ("com/mojang/serialization/Codec#xmap", 1),
         ("LootItemCondition#CODEC", 1),
         ("SoundEvent#DIRECT_CODEC", 5),
         ("FloatProviders#CODEC", 1),
@@ -7279,6 +7436,18 @@ public class CodecFields {{
             "dfu_stack_data",
             r#"net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter").codec().parse(JavaOps.INSTANCE, Map.of("filter", 1));"#,
             "ItemStack#OPTIONAL_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_number_data",
+            r#"net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders.DIRECT_CODEC.fieldOf("count").codec().parse(JavaOps.INSTANCE, Map.of("count", 1));"#,
+            "ContextIntProviders#DIRECT_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_number_holder_mapping",
+            r#"net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders.CODEC.xmap(v -> v, v -> v);"#,
+            "ContextIntProviders#CODEC",
             &facts,
         ),
         (
@@ -9614,6 +9783,754 @@ public class Manipulators {{
     );
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
     assert_eq!(hotspot_counts(&report), [(field, 1)], "{report}");
+}
+
+/// `Block.asItem()` of a vanilla block is the row vanilla gave it, until a mod may have written
+/// another: it built a `BlockItem` for the block, has the map, or registered an item whose class
+/// writes rows of its own.
+#[test]
+fn a_vanilla_block_answers_its_item_until_a_mod_may_have_replaced_it() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "vanilla-as-item";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let as_item = "net/minecraft/world/level/block/Block#asItem";
+    for (name, body, refused) in [
+        (
+            "as_item_rows",
+            r#"
+            same(Blocks.MELON.asItem(), Items.MELON);
+            same(Blocks.STONE.asItem(), Blocks.STONE.asItem());
+            // A wall block shares the item of the standing one, and a block with no row has air.
+            same(Blocks.WALL_TORCH.asItem(), Items.TORCH);
+            same(Blocks.WATER.asItem(), Items.AIR);
+            // An item for a block of the mod's own leaves vanilla's rows.
+            Block block = own();
+            Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath("probe", "own"), block);
+            register("own", new BlockItem(block, item("own")));
+            same(Blocks.MELON.asItem(), Items.MELON);
+            "#,
+            None,
+        ),
+        (
+            "as_item_replaced",
+            r#"
+            new BlockItem(Blocks.MELON, item("melon"));
+            same(Blocks.STONE.asItem(), Items.STONE);
+            saved = Blocks.MELON.asItem().getDescriptionId();
+            "#,
+            Some(as_item),
+        ),
+        (
+            "as_item_wall_replaced",
+            r#"
+            new StandingAndWallBlockItem(own(), Blocks.WALL_TORCH, Direction.DOWN, item("lamp"));
+            same(Blocks.TORCH.asItem(), Items.TORCH);
+            saved = Blocks.WALL_TORCH.asItem().getDescriptionId();
+            "#,
+            Some(as_item),
+        ),
+        (
+            "as_item_map_read",
+            r#"
+            saved = Item.BY_BLOCK;
+            saved = Blocks.MELON.asItem().getDescriptionId();
+            "#,
+            Some(as_item),
+        ),
+        (
+            "as_item_own_rows",
+            r#"
+            register("seeds", new BlockItem(own(), item("seeds")) {
+                @Override public void registerBlocks(java.util.Map<Block, Item> map, Item item) {
+                    map.put(Blocks.MELON, item);
+                }
+            });
+            saved = Blocks.MELON.asItem().getDescriptionId();
+            "#,
+            Some(as_item),
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/AsItem.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.core.Direction;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.*;
+import net.minecraft.resources.*;
+import net.minecraft.world.item.*;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+public class AsItem {{
+    static Object saved;
+    private static void same(Object got, Object want) {{
+        if (got != want) throw new AssertionError(got + " is not " + want);
+    }}
+    private static Block own() {{
+        var key = ResourceKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("probe", "own"));
+        return new Block(BlockBehaviour.Properties.of().setId(key));
+    }}
+    private static Item.Properties item(String name) {{
+        return new Item.Properties().setId(ResourceKey.create(Registries.ITEM,
+            Identifier.fromNamespaceAndPath("probe", name)));
+    }}
+    private static void register(String name, Item item) {{
+        Registry.register(BuiltInRegistries.ITEM, Identifier.fromNamespaceAndPath("probe", name), item);
+    }}
+    public void onInitialize() {{ {body} }}
+}}"#
+            ),
+        );
+        let report = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failures = report["failed"].as_array().unwrap();
+        let Some(call) = refused else {
+            assert!(failures.is_empty(), "{name}: {report}");
+            assert_eq!(hotspot_counts(&report), [], "{name}: {report}");
+            continue;
+        };
+        assert_eq!(failures.len(), 1, "{name}: {report}");
+        assert!(
+            failures[0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("unknown native host call {call}")),
+            "{name}: {report}"
+        );
+    }
+}
+
+/// `defaultMapColor()` of a vanilla block and the two colors of a `DyeColor` are the `MapColor`
+/// constants. A log's color is its state's.
+#[test]
+fn vanilla_map_colors_are_the_constants_objects() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "vanilla-map-colors";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    for (name, body, refused) in [
+        (
+            "map_colors",
+            r#"
+            same(Blocks.STONE.defaultMapColor(), MapColor.STONE);
+            same(Blocks.OAK_PLANKS.defaultMapColor(), MapColor.WOOD);
+            same(Blocks.OAK_STAIRS.defaultMapColor(), Blocks.OAK_PLANKS.defaultMapColor());
+            same(Blocks.WOOL.pick(DyeColor.LIME).defaultMapColor(), MapColor.COLOR_LIGHT_GREEN);
+            same(DyeColor.WHITE.getMapColor(), MapColor.SNOW);
+            same(DyeColor.LIME.getMapColor(), MapColor.COLOR_LIGHT_GREEN);
+            same(DyeColor.BLACK.getTerracottaColor(), MapColor.TERRACOTTA_BLACK);
+            saved = BlockBehaviour.Properties.of().mapColor(Blocks.STONE.defaultMapColor());
+            "#,
+            None,
+        ),
+        (
+            "map_color_by_state",
+            "saved = Blocks.OAK_LOG.defaultMapColor(); if (saved == MapColor.WOOD) saved = null;",
+            Some("net/minecraft/world/level/block/Block#defaultMapColor"),
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/Colors.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.world.item.DyeColor;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.material.MapColor;
+public class Colors {{
+    static Object saved;
+    private static void same(Object got, Object want) {{
+        if (got != want) throw new AssertionError(got + " is not " + want);
+    }}
+    public void onInitialize() {{ {body} }}
+}}"#
+            ),
+        );
+        let report = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failures = report["failed"].as_array().unwrap();
+        let Some(call) = refused else {
+            assert!(failures.is_empty(), "{name}: {report}");
+            assert_eq!(hotspot_counts(&report), [], "{name}: {report}");
+            continue;
+        };
+        assert_eq!(failures.len(), 1, "{name}: {report}");
+        assert!(
+            failures[0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("unknown native host call {call}")),
+            "{name}: {report}"
+        );
+    }
+}
+
+/// A block's builder starts with one loot function, the same object in every builder. Core Lib
+/// reads it through a class tweaker, keeps it and casts it back. A builder that was given another
+/// one, and a call of the function, are counted.
+#[test]
+fn a_block_builders_first_loot_function_is_one_object() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "default-drops";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    let root = s.dir.join(tag);
+    // Compile against the opened signatures only. The launch has the pinned private field and the
+    // access widener below.
+    let api = root.join("compile-only");
+    let resources = "net/minecraft/resources";
+    let sources = [
+        (
+            format!("{resources}/ResourceKey.java"),
+            "package net.minecraft.resources; public class ResourceKey<T> {}",
+        ),
+        (
+            format!("{resources}/DependantName.java"),
+            "package net.minecraft.resources; public interface DependantName<T, V> { V get(ResourceKey<T> id); }",
+        ),
+        (
+            "net/minecraft/world/level/block/state/BlockBehaviour.java".to_owned(),
+            r#"package net.minecraft.world.level.block.state;
+public class BlockBehaviour {
+    public static class Properties {
+        public net.minecraft.resources.DependantName<?, ?> drops;
+        public static native Properties of();
+        public native Properties strength(float value);
+        public native Properties noLootTable();
+        public native Properties overrideDescription(String id);
+    }
+}"#,
+        ),
+    ]
+    .map(|(path, text)| write_file(&api.join(path), text));
+    run(Command::new("javac")
+        .args(["--release", "25", "-d"])
+        .arg(&api)
+        .args(&sources));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    cp.insert(0, api);
+    let facts = dir.join("facts.txt");
+    for (name, body, refused) in [
+        (
+            "drops_kept",
+            r#"
+            Properties first = Properties.of().strength(2.0F);
+            KEPT.set(first.drops);
+            first.overrideDescription("").noLootTable();
+            DependantName<?, ?> kept = (DependantName<?, ?>) KEPT.get();
+            if (kept == null || kept != Properties.of().drops) throw new AssertionError("another object");
+            if (!kept.equals(Properties.of().drops)) throw new AssertionError("not equal");
+            "#,
+            None,
+        ),
+        (
+            "drops_replaced",
+            "KEPT.set(Properties.of().noLootTable().drops); if (KEPT.get() == null) KEPT.remove();",
+            Some("BlockBehaviour$Properties#drops"),
+        ),
+        (
+            "drops_called",
+            "if (Properties.of().drops.get(null) == null) KEPT.remove();",
+            Some("net/minecraft/resources/DependantName#get"),
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &root,
+            name,
+            &cp,
+            "fabric",
+            "probe/Drops.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.resources.DependantName;
+import net.minecraft.world.level.block.state.BlockBehaviour.Properties;
+public class Drops {{
+    private static final ThreadLocal<Object> KEPT = new ThreadLocal<>();
+    public void onInitialize() {{ {body} }}
+}}"#
+            ),
+        );
+        let classes = root.join(format!("mod-{name}/classes"));
+        let id = name.replace('_', "-");
+        write_file(
+            &classes.join("fabric.mod.json"),
+            &format!(
+                r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","accessWidener":"drops.aw","entrypoints":{{"main":["probe.Drops"]}}}}"#
+            ),
+        );
+        write_file(
+            &classes.join("drops.aw"),
+            "accessWidener v2 official\naccessible field net/minecraft/world/level/block/state/BlockBehaviour$Properties drops Lnet/minecraft/resources/DependantName;\n",
+        );
+        run(Command::new("jar")
+            .arg("cf")
+            .arg(&jar)
+            .arg("-C")
+            .arg(&classes)
+            .arg("."));
+        let report = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failures = report["failed"].as_array().unwrap();
+        let Some(call) = refused else {
+            assert!(failures.is_empty(), "{name}: {report}");
+            assert_eq!(hotspot_counts(&report), [], "{name}: {report}");
+            continue;
+        };
+        assert_eq!(failures.len(), 1, "{name}: {report}");
+        assert!(
+            failures[0].as_str().unwrap().contains(call),
+            "{name}: {report}"
+        );
+    }
+}
+
+/// Each `ArmorMaterials` constant is one real record holding what `ArmorMaterials.<clinit>` gave
+/// it: Wover's armor tiers copy the values into materials of their own.
+#[test]
+fn vanilla_armor_materials_are_one_record_each_with_their_values() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "armor-materials";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let jar = build_mod_jar_with_cp(
+        &s.dir.join(tag),
+        "armor_materials",
+        &cp,
+        "fabric",
+        "probe/Materials.java",
+        r#"package probe;
+import java.util.*;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.tags.ItemTags;
+import net.minecraft.world.item.equipment.*;
+public class Materials {
+    private static void check(boolean ok, Object what) {
+        if (!ok) throw new AssertionError(what);
+    }
+    private static void row(ArmorMaterial got, int durability, int enchantment, float toughness,
+            float resistance, int... defense) {
+        check(got.durability() == durability && got.enchantmentValue() == enchantment, durability);
+        check(got.toughness() == toughness && got.knockbackResistance() == resistance, toughness);
+        // makeDefense's order: boots, leggings, chestplate, helmet, body.
+        var types = List.of(ArmorType.BOOTS, ArmorType.LEGGINGS, ArmorType.CHESTPLATE,
+            ArmorType.HELMET, ArmorType.BODY);
+        check(got.defense().getClass() == EnumMap.class && got.defense().size() == 5, "map");
+        for (int i = 0; i < 5; i++) {
+            check(got.defense().get(types.get(i)) == defense[i], types.get(i).name());
+        }
+    }
+    public void onInitialize() throws Exception {
+        row(ArmorMaterials.LEATHER, 5, 15, 0f, 0f, 1, 2, 3, 1, 3);
+        row(ArmorMaterials.COPPER, 11, 8, 0f, 0f, 1, 3, 4, 2, 4);
+        row(ArmorMaterials.CHAINMAIL, 15, 12, 0f, 0f, 1, 4, 5, 2, 4);
+        row(ArmorMaterials.IRON, 15, 9, 0f, 0f, 2, 5, 6, 2, 5);
+        row(ArmorMaterials.GOLD, 7, 25, 0f, 0f, 1, 3, 5, 2, 7);
+        row(ArmorMaterials.DIAMOND, 33, 10, 2f, 0f, 3, 6, 8, 3, 11);
+        row(ArmorMaterials.TURTLE_SCUTE, 25, 9, 0f, 0f, 2, 5, 6, 2, 5);
+        row(ArmorMaterials.NETHERITE, 37, 15, 3f, 0.1f, 3, 6, 8, 3, 19);
+        row(ArmorMaterials.ARMADILLO_SCUTE, 4, 10, 0f, 0f, 3, 6, 8, 3, 11);
+        var iron = ArmorMaterials.IRON;
+        check(iron == ArmorMaterials.IRON && iron != ArmorMaterials.GOLD, "identity");
+        check(iron.defense() == iron.defense(), "one map");
+        check(iron.equipSound() == SoundEvents.ARMOR_EQUIP_IRON, "sound");
+        check(ArmorMaterials.CHAINMAIL.equipSound() == SoundEvents.ARMOR_EQUIP_CHAIN, "chain");
+        check(ArmorMaterials.ARMADILLO_SCUTE.equipSound() == SoundEvents.ARMOR_EQUIP_WOLF, "wolf");
+        check(iron.repairIngredient() == ItemTags.REPAIRS_IRON_ARMOR, "repair");
+        check(ArmorMaterials.TURTLE_SCUTE.repairIngredient() == ItemTags.REPAIRS_TURTLE_HELMET, "turtle");
+        check(iron.assetId() == EquipmentAssets.IRON, "asset");
+        // Wover walks the interface's fields, in declaration order.
+        var walked = new ArrayList<Object>();
+        for (var field : ArmorMaterials.class.getFields()) walked.add(field.get(null));
+        check(walked.equals(List.of(ArmorMaterials.LEATHER, ArmorMaterials.COPPER,
+            ArmorMaterials.CHAINMAIL, iron, ArmorMaterials.GOLD, ArmorMaterials.DIAMOND,
+            ArmorMaterials.TURTLE_SCUTE, ArmorMaterials.NETHERITE,
+            ArmorMaterials.ARMADILLO_SCUTE)), "walk");
+        // The map is the record's own and can be written, as in the game.
+        var copy = new ArmorMaterial(iron.durability(), iron.defense(), 1, iron.equipSound(),
+            iron.toughness(), iron.knockbackResistance(), iron.repairIngredient(), iron.assetId());
+        copy.defense().put(ArmorType.BODY, 9);
+        check(ArmorMaterials.IRON.defense().get(ArmorType.BODY) == 9, "shared map");
+    }
+}"#,
+    );
+    let report = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &jar,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(hotspot_counts(&report), [], "{report}");
+}
+
+/// A mod's set types and wood types, from Fabric API's builders and the game's constructors, are
+/// real records of what the mod gave: Better End and Wover copy a vanilla type under a new name.
+#[test]
+fn mod_made_wood_types_keep_what_the_mod_gave_them() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "wood-types";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name: &str, body: &str| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/Woods.java",
+            &format!(
+                r#"package probe;
+import net.fabricmc.fabric.api.object.builder.v1.block.type.*;
+import net.minecraft.resources.Identifier;
+import net.minecraft.sounds.*;
+import net.minecraft.world.level.block.SoundType;
+import net.minecraft.world.level.block.state.properties.*;
+public class Woods {{
+    private static void check(boolean ok, Object what) {{
+        if (!ok) throw new AssertionError(what);
+    }}
+    private static Identifier id(String path) {{
+        return Identifier.fromNamespaceAndPath("demo", path);
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let report = launch(
+        "wood_types",
+        r#"
+        var iron = BlockSetTypeBuilder.copyOf(BlockSetType.IRON);
+        var made = iron.register(id("ash"));
+        check(made.name().equals("demo:ash") && made != BlockSetType.IRON, made.name());
+        check(!made.canOpenByHand() && made.canOpenByHand() == BlockSetType.IRON.canOpenByHand(), "hand");
+        check(made.canOpenByWindCharge() == BlockSetType.IRON.canOpenByWindCharge(), "wind");
+        check(made.canButtonBeActivatedByArrows() == BlockSetType.IRON.canButtonBeActivatedByArrows(), "arrows");
+        check(made.pressurePlateSensitivity() == BlockSetType.IRON.pressurePlateSensitivity(), "plate");
+        check(made.soundType() == BlockSetType.IRON.soundType(), "sound");
+        check(made.doorClose() == SoundEvents.IRON_DOOR_CLOSE && made.doorOpen() == SoundEvents.IRON_DOOR_OPEN, "door");
+        check(made.buttonClickOn() == BlockSetType.IRON.buttonClickOn(), "button");
+        // A setter returns the builder, and a copy of the builder is its own.
+        var copy = BlockSetTypeBuilder.copyOf(iron);
+        check(iron.soundType(SoundType.CHERRY_WOOD) == iron && copy != iron, "builder");
+        check(iron.build(id("a")).soundType() == SoundType.CHERRY_WOOD, "set");
+        check(copy.build(id("b")).soundType() == BlockSetType.IRON.soundType(), "copied before");
+        check(made.soundType() == BlockSetType.IRON.soundType(), "built before");
+        check(copy.doorOpenSound(null).build(id("c")).doorOpen() == null, "null is kept");
+        // The builder's defaults are the short constructor's.
+        var plain = new BlockSetTypeBuilder().build(id("plain"));
+        var named = BlockSetType.register(new BlockSetType("demo:named"));
+        for (var type : new BlockSetType[] {plain, named}) {
+            check(type.canOpenByHand() && type.canOpenByWindCharge() && type.canButtonBeActivatedByArrows(), "all");
+            check(type.pressurePlateSensitivity() == BlockSetType.PressurePlateSensitivity.EVERYTHING, "every");
+            check(type.soundType() == SoundType.WOOD, "wood");
+            check(type.doorClose() == SoundEvents.WOODEN_DOOR_CLOSE, "doorClose");
+            check(type.trapdoorOpen() == SoundEvents.WOODEN_TRAPDOOR_OPEN, "trapdoorOpen");
+            check(type.pressurePlateClickOff() == SoundEvents.WOODEN_PRESSURE_PLATE_CLICK_OFF, "plateOff");
+            check(type.buttonClickOn() == SoundEvents.WOODEN_BUTTON_CLICK_ON, "buttonOn");
+        }
+        check(BlockSetType.register(made) == made, "register gives its argument");
+        var wood = WoodTypeBuilder.copyOf(WoodType.CRIMSON).fenceGateOpenSound(SoundEvents.IRON_DOOR_OPEN)
+            .register(id("ash"), made);
+        check(wood.name().equals("demo:ash") && wood.setType() == made, "wood");
+        check(wood.soundType() == WoodType.CRIMSON.soundType(), "wood sound");
+        check(wood.hangingSignSoundType() == WoodType.CRIMSON.hangingSignSoundType(), "sign");
+        check(wood.fenceGateClose() == WoodType.CRIMSON.fenceGateClose(), "gate");
+        check(wood.fenceGateOpen() == SoundEvents.IRON_DOOR_OPEN, "gate open");
+        var second = new WoodType("demo:second", named);
+        check(second.setType() == named && second.soundType() == SoundType.WOOD
+            && second.hangingSignSoundType() == SoundType.HANGING_SIGN
+            && second.fenceGateClose() == SoundEvents.FENCE_GATE_CLOSE, "second");
+        check(WoodTypeBuilder.copyOf(second).build(id("third"), null).setType() == null, "third");
+        "#,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(hotspot_counts(&report), [], "{report}");
+    for (name, body, member) in [
+        // What the types map holds is asked of the game.
+        (
+            "values",
+            "BlockSetTypeBuilder.copyOf(BlockSetType.OAK).register(id(\"ash\")); BlockSetType.values().count();",
+            "BlockSetType#values",
+        ),
+        // A sound the host does not know is no setter's argument.
+        (
+            "unknown_sound",
+            "var b = new BlockSetTypeBuilder(); b.doorOpenSound(SoundEvent.createFixedRangeEvent(null, 1f)); b.build(id(\"ash\")).name();",
+            "SoundEvent#createFixedRangeEvent",
+        ),
+        (
+            "unknown_flag",
+            "var b = new BlockSetTypeBuilder(); b.openableByHand(Runtime.getRuntime().maxMemory() == 0); b.build(id(\"ash\")).name();",
+            "BlockSetTypeBuilder#",
+        ),
+        (
+            "no_id",
+            "new WoodTypeBuilder().build(null, BlockSetType.OAK).name();",
+            "WoodTypeBuilder#build",
+        ),
+    ] {
+        let report = launch(name, body);
+        let failed = report["failed"].to_string();
+        assert!(failed.contains(member), "{name}: {report}");
+        assert!(
+            hotspot_counts(&report)
+                .iter()
+                .any(|(key, _)| key.contains(member)),
+            "{name}: {report}"
+        );
+    }
+}
+
+/// The `ColorCollection` constants of `Items` hold the items of the registry, one record each:
+/// Farmer's Delight, Better Nether and Traveler's Backpack read `Items.DYE` while they start.
+#[test]
+fn vanilla_item_colors_are_the_registry_items() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "item-colors";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name: &str, body: &str| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/Dyes.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.item.*;
+import net.minecraft.world.level.block.*;
+public class Dyes {{
+    private static void check(boolean ok, Object what) {{
+        if (!ok) throw new AssertionError(what);
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let report = launch(
+        "item_colors",
+        r#"
+        check(Items.DYE == Items.DYE && Items.DYE != Items.WOOL, "one record each");
+        check(Items.DYE.asList().size() == 16, "size");
+        check(Items.DYE.pick(DyeColor.LIGHT_BLUE) == Items.DYE.lightBlue(), "pick");
+        check(BuiltInRegistries.ITEM.getKey(Items.DYE.red()).toString().equals("minecraft:red_dye"), "red dye");
+        check(BuiltInRegistries.ITEM.getKey(Items.DYED_TERRACOTTA.white()).toString()
+            .equals("minecraft:white_terracotta"), "terracotta");
+        check(Items.WOOL.black() == Blocks.WOOL.black().asItem(), "the block's item");
+        check(DyeColor.byName("light_blue", null) == DyeColor.LIGHT_BLUE, "by name");
+        check(DyeColor.byName("LIGHT_BLUE", DyeColor.RED) == DyeColor.RED, "case matters");
+        check(DyeColor.byName("mauve", null) == null, "no fallback");
+        check(DyeColor.byName(null, DyeColor.LIME) == DyeColor.LIME, "null name");
+        "#,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(hotspot_counts(&report), [], "{report}");
+}
+
+/// `Field.get` of a game constant is the mod's own read of it: the same value, and the same count
+/// and refusal when the value is not known.
+#[test]
+fn a_reflective_read_of_a_game_constant_is_the_direct_read() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "reflected-constants";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let by_block = "net/minecraft/world/item/Item#BY_BLOCKLjava/util/Map;";
+    for (name, body, count, refused) in [
+        (
+            "reflected_known",
+            r#"
+            if (Items.class.getField("STONE").get(null) != Items.STONE) throw new AssertionError("item");
+            if (Items.class.getField("STONE").get("ignored") != Items.STONE) throw new AssertionError("receiver");
+            "#,
+            0,
+            None,
+        ),
+        (
+            "reflected_counted",
+            r#"((java.util.Map<?, ?>) Item.class.getField("BY_BLOCK").get(null)).size();"#,
+            1,
+            Some(by_block),
+        ),
+        // A constant's instance field is not this read.
+        (
+            "reflected_private",
+            r#"
+            var field = ToolMaterial.class.getDeclaredField("durability");
+            saved = field.get(ToolMaterial.IRON);
+            "#,
+            0,
+            Some("net/minecraft/world/item/ToolMaterial#durability"),
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/Reflected.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.world.item.*;
+public class Reflected {{
+    static Object saved;
+    public void onInitialize() throws Exception {{ {body} }}
+}}"#
+            ),
+        );
+        let report = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failures = report["failed"].as_array().unwrap();
+        let counted: Vec<_> = (count > 0)
+            .then(|| (by_block.to_owned(), count))
+            .into_iter()
+            .collect();
+        assert_eq!(hotspot_counts(&report), counted, "{name}: {report}");
+        match refused {
+            None => assert!(failures.is_empty(), "{name}: {report}"),
+            Some(what) => {
+                assert_eq!(failures.len(), 1, "{name}: {report}");
+                assert!(
+                    failures[0].as_str().unwrap().contains(what),
+                    "{name}: {report}"
+                );
+            }
+        }
+    }
 }
 
 /// Wover's marker blocks put their own item in `Item.BY_BLOCK`. The map is a counted read, and
@@ -20005,6 +20922,136 @@ fn counted_compact_lists_only_permit_a_required_field_of_the_processor_codec() {
                 ),
                 surface,
             );
+            assert_registration(name, &report, failure, expected);
+        }
+    });
+}
+
+/// Farmer's Delight's enchantment component: `ConditionalEffect.codec` over
+/// `EnchantmentValueEffect.CODEC`, as a list. The read and the call both count. DFU's three
+/// registration wrappers hold the result, and nothing names it or reads data through it.
+#[test]
+fn a_conditional_effect_codec_is_only_wrapped() {
+    const CODEC: &str = "net.minecraft.world.item.enchantment.ConditionalEffect.codec";
+    const VALUE: &str = "net.minecraft.world.item.enchantment.effects.EnchantmentValueEffect.CODEC";
+    let call = "enchantment/ConditionalEffect#codec(Lcom/mojang/serialization/Codec;)";
+    let leaf = "effects/EnchantmentValueEffect#CODEC";
+    registration_probe("conditional-effect", |launch, facts| {
+        let once = [(leaf, 1), (call, 1)];
+        let other = [("state/BlockState#CODEC", 1), (call, 1)];
+        for (name, element, body, failure, expected) in [
+            (
+                "effect_wrapped",
+                VALUE,
+                r#"effect.listOf(); effect.optionalFieldOf("maybe");
+                   if (!effect.fieldOf("effect").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("effect")))
+                       throw new AssertionError("key");"#,
+                None,
+                &once[..],
+            ),
+            (
+                "effect_name",
+                VALUE,
+                "effect.toString();",
+                Some(call),
+                &once[..],
+            ),
+            (
+                "effect_list_name",
+                VALUE,
+                "effect.listOf().toString();",
+                Some(call),
+                &once[..],
+            ),
+            (
+                "effect_data",
+                VALUE,
+                "effect.listOf().parse(JavaOps.INSTANCE, List.of(1));",
+                Some(call),
+                &once[..],
+            ),
+            (
+                "effect_map",
+                VALUE,
+                "effect.xmap(x -> x, x -> x);",
+                Some(call),
+                &once[..],
+            ),
+            // Another counted codec leaves the ordinary placeholder.
+            (
+                "effect_other",
+                "BlockState.CODEC",
+                "effect.listOf();",
+                Some(call),
+                &other[..],
+            ),
+        ] {
+            let report = launch(
+                name,
+                &format!(
+                    "Codec<Object> effect = (Codec<Object>) (Codec) {CODEC}((Codec<Object>) (Codec) {element}); {body}"
+                ),
+                facts,
+            );
+            assert_registration(name, &report, failure, expected);
+        }
+    });
+}
+
+/// Better Archeology's recipe: `SingleItemRecipe.simpleMapCodec` over a factory of the mod, stored
+/// in a `RecipeSerializer`. The factory does not run, and nothing reads through the codec.
+#[test]
+fn a_simple_recipe_codec_is_only_stored() {
+    const RECIPE: &str = "net.minecraft.world.item.crafting.SingleItemRecipe";
+    let call = "crafting/SingleItemRecipe#simpleMapCodec(";
+    let new = "crafting/RecipeSerializer#<init>";
+    let make = format!(
+        "MapCodec<{RECIPE}> map = {RECIPE}.<{RECIPE}>simpleMapCodec((info, input, result) -> {{ throw new AssertionError(\"eager factory\"); }});"
+    );
+    registration_probe("simple-recipe", |launch, facts| {
+        let once = [(call, 1)];
+        for (name, body, failure, expected) in [
+            (
+                "recipe_stored",
+                format!(
+                    "{make} new net.minecraft.world.item.crafting.RecipeSerializer<{RECIPE}>(map, null);"
+                ),
+                None,
+                &[(call, 1), (new, 1)][..],
+            ),
+            // What the serializer hands back is still the counted codec: nothing reads through it.
+            (
+                "recipe_read_back",
+                format!(
+                    "{make} new net.minecraft.world.item.crafting.RecipeSerializer<{RECIPE}>(map, null).codec().keys(JavaOps.INSTANCE);"
+                ),
+                Some("crafting/RecipeSerializer#codec()"),
+                &[
+                    (call, 1),
+                    (new, 1),
+                    ("crafting/RecipeSerializer#codec()", 1),
+                ][..],
+            ),
+            (
+                "recipe_keys",
+                format!("{make} map.keys(JavaOps.INSTANCE);"),
+                Some(call),
+                &once[..],
+            ),
+            (
+                "recipe_codec",
+                format!("{make} map.codec().parse(JavaOps.INSTANCE, Map.of());"),
+                Some(call),
+                &once[..],
+            ),
+            (
+                "recipe_no_factory",
+                format!("{RECIPE}.simpleMapCodec(null);"),
+                Some(call),
+                &once[..],
+            ),
+        ] {
+            let report = launch(name, &body, facts);
             assert_registration(name, &report, failure, expected);
         }
     });

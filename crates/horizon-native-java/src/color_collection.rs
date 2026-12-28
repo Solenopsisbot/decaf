@@ -38,6 +38,11 @@ const COLORS: [(&str, &str, &str); 16] = [
     ("BLACK", "black", "black"),
 ];
 
+/// Whether `name` is the serialized name of a vanilla `DyeColor`.
+pub(crate) fn is_dye_name(name: &str) -> bool {
+    COLORS.iter().any(|&(_, serialized, _)| serialized == name)
+}
+
 impl<H: Host> Runtime<'_, H> {
     fn color_collection(&mut self, values: Vec<Value>) -> Value {
         // Realpack-r14: numbered from the host session's floor like every other array.
@@ -205,6 +210,11 @@ pub(super) const CAULDRON_LEVEL: &str = "LayeredCauldronBlock.LEVEL";
 /// Every ColorCollection static of 26.3's `Blocks` with its 16 component block ids in record
 /// order (w1220-p1 offline capture; names and ids only).
 const BLOCK_COLOR_COLLECTIONS: &str = include_str!("block_color_collections_26_3.tsv");
+/// Every ColorCollection static of 26.3's `Items`, in the same form: its 16 component item ids.
+/// Captured after bootstrap, offline (`unshare -rn`, Temurin 25.0.4.1+1), with the same checks as
+/// the blocks: each component is the registry's object at that id, and `asList()` and
+/// `pick(DyeColor.values()[i])` give component i.
+const ITEM_COLOR_COLLECTIONS: &str = include_str!("item_color_collections_26_3.tsv");
 const INTEGER_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/IntegerProperty";
 
 impl StdHost {
@@ -267,19 +277,43 @@ impl StdHost {
     /// Like `Blocks.COPPER_CHEST`, a NeoForge surface or an observed registration at any of these
     /// ids leaves the field unanswered (counted).
     pub fn block_colors(&self, value: &Value) -> Option<Vec<Value>> {
+        let ids = self.static_colors(value, "Blocks.", Self::block_color_ids)?;
+        self.color_components("minecraft:block", "game/block/", ids)
+    }
+
+    /// The 16 items of the `Items.<name>` ColorCollection static (`Items.DYE`, `WOOL`, ...), in
+    /// record order, under the rules of [`Self::block_colors`].
+    pub fn item_colors(&self, value: &Value) -> Option<Vec<Value>> {
+        let ids = self.static_colors(value, "Items.", Self::item_color_ids)?;
+        self.color_components("minecraft:item", "game/item/", ids)
+    }
+
+    fn static_colors(
+        &self,
+        value: &Value,
+        owner: &str,
+        ids: fn(&str) -> Option<Vec<&'static str>>,
+    ) -> Option<Vec<&'static str>> {
         let Value::Host(h) = value else {
             return None;
         };
-        let name = h.key().strip_prefix("Blocks.")?;
         if h.kind() != HostKind::ColorCollection || self.is_neoforge_game_classes() {
             return None;
         }
-        let ids = Self::block_color_ids(name)?;
+        ids(h.key().strip_prefix(owner)?)
+    }
+
+    fn color_components(
+        &self,
+        registry: &str,
+        prefix: &str,
+        ids: Vec<&'static str>,
+    ) -> Option<Vec<Value>> {
         ids.into_iter()
             .map(|id| {
-                self.observed_registry_entry("minecraft:block", id)
+                self.observed_registry_entry(registry, id)
                     .is_none()
-                    .then(|| crate::game_object::server_value(format!("game/block/{id}")))
+                    .then(|| crate::game_object::server_value(format!("{prefix}{id}")))
             })
             .collect()
     }
@@ -287,7 +321,17 @@ impl StdHost {
     /// The captured component ids of `Blocks.<name>`, or `None` if 26.3's `Blocks` has no
     /// such ColorCollection field.
     pub fn block_color_ids(name: &str) -> Option<Vec<&'static str>> {
-        BLOCK_COLOR_COLLECTIONS.lines().find_map(|line| {
+        Self::color_ids(BLOCK_COLOR_COLLECTIONS, name)
+    }
+
+    /// The captured component ids of `Items.<name>`, or `None` if 26.3's `Items` has no such
+    /// ColorCollection field.
+    pub fn item_color_ids(name: &str) -> Option<Vec<&'static str>> {
+        Self::color_ids(ITEM_COLOR_COLLECTIONS, name)
+    }
+
+    fn color_ids(table: &'static str, name: &str) -> Option<Vec<&'static str>> {
+        table.lines().find_map(|line| {
             let mut row = line.split('\t');
             (row.next()? == name).then_some(())?;
             let ids: Vec<_> = row.collect();
@@ -488,6 +532,37 @@ mod transfer_tests {
                 field == "EMPTY"
             );
         }
+    }
+
+    /// The 20 captured `Items` ColorCollection statics name vanilla items in record order, a
+    /// registration seen at one of the ids or NeoForge leaves the field unanswered, and a field
+    /// `Items` does not have is none.
+    #[test]
+    fn item_colors_are_the_captured_registry_items() {
+        let host = StdHost::new();
+        assert_eq!(ITEM_COLOR_COLLECTIONS.lines().count(), 20);
+        let root = |name: &str| {
+            Value::Host(HostRef::new(
+                HostKind::ColorCollection,
+                format!("Items.{name}"),
+            ))
+        };
+        for line in ITEM_COLOR_COLLECTIONS.lines() {
+            let name = line.split('\t').next().unwrap();
+            let ids = StdHost::item_color_ids(name).unwrap();
+            for ((_, color, _), id) in COLORS.iter().zip(&ids) {
+                assert!(id.starts_with(&format!("minecraft:{color}_")), "{id}");
+                assert!(crate::vanilla_items::is_vanilla_item_id(id), "{id}");
+            }
+            assert_eq!(host.item_colors(&root(name)).unwrap().len(), 16);
+            if let Some(items) = StdHost::dyed_items(&root(name)) {
+                assert_eq!(host.item_colors(&root(name)), Some(items), "{name}");
+            }
+        }
+        assert_eq!(host.item_colors(&root("WALL_BANNER")), None);
+        assert_eq!(host.block_colors(&root("WOOL")), None);
+        let neoforge = StdHost::new().with_neoforge_game_classes(true);
+        assert_eq!(neoforge.item_colors(&root("DYE")), None);
     }
 
     /// w1220-p1: the 18 captured `Blocks` ColorCollection statics, in record order, as the

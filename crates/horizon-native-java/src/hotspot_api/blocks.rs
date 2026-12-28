@@ -720,9 +720,17 @@ fn properties_argument(ctor: &MethodRef) -> usize {
 /// `BlockStateProperties` must be unmixed: no pack-map Mixin, and no selected Mixin that may
 /// change their statics ([`StdHost::game_class_statics_exact`], the HotSpot launch's
 /// selection, P3's `keeps_declared_statics`).
+///
+/// The class that is read may be mixed when it declares the field itself and its `<clinit>`
+/// copies the `BlockStateProperties` value into it ([`bases::copies_property`]), under
+/// [`StdHost::game_copied_static_kept`]: Subtle Effects' hook in `BeehiveBlock.useItemOn`, too
+/// long to be read to its end, leaves `HONEY_LEVEL` alone.
 pub(crate) fn vanilla_static_alias(host: &StdHost, field: &MethodRef) -> Option<Value> {
     let mixed = |class: &str| {
-        !host.pack_mixin_configs(class).is_empty() || !host.game_class_statics_exact(class)
+        (!host.pack_mixin_configs(class).is_empty() || !host.game_class_statics_exact(class))
+            && !(class == field.owner
+                && bases::copies_property(field)
+                && host.game_copied_static_kept(field))
     };
     bases::alias(host, &mixed, field)
 }

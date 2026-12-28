@@ -6,6 +6,8 @@ use super::*;
 use jni::objects::JValueOwned;
 
 const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorMaterial";
+const MATERIALS: &str = "net/minecraft/world/item/equipment/ArmorMaterials";
+const ARMOR_TYPE: &str = "net/minecraft/world/item/equipment/ArmorType";
 const EQUIP: &str = "net/minecraft/world/item/equipment/Equippable";
 const BUILDER: &str = "net/minecraft/world/item/equipment/Equippable$Builder";
 const SLOT: &str = "Lnet/minecraft/world/entity/EquipmentSlot;";
@@ -37,6 +39,121 @@ const FIELDS: Fields = &[
     ("shearingSound", HOLDER),
 ];
 
+/// What `ArmorMaterials.<clinit>` gives the constructor for one constant (javap of 26.3).
+struct Material {
+    name: &'static str,
+    durability: i32,
+    /// `makeDefense`'s five numbers, by [`DEFENSE_ORDER`].
+    defense: [i32; 5],
+    enchantment: i32,
+    /// The suffix of its `SoundEvents.ARMOR_EQUIP_*` holder.
+    sound: &'static str,
+    toughness: f32,
+    resistance: f32,
+    /// Its `ItemTags` constant.
+    repair: &'static str,
+}
+const DEFENSE_ORDER: [&str; 5] = ["BOOTS", "LEGGINGS", "CHESTPLATE", "HELMET", "BODY"];
+
+#[rustfmt::skip]
+const VANILLA: [Material; 9] = {
+    const fn row(
+        name: &'static str,
+        durability: i32,
+        defense: [i32; 5],
+        enchantment: i32,
+        sound: &'static str,
+        (toughness, resistance): (f32, f32),
+        repair: &'static str,
+    ) -> Material {
+        Material { name, durability, defense, enchantment, sound, toughness, resistance, repair }
+    }
+    [
+        row("LEATHER", 5, [1, 2, 3, 1, 3], 15, "LEATHER", (0.0, 0.0), "REPAIRS_LEATHER_ARMOR"),
+        row("COPPER", 11, [1, 3, 4, 2, 4], 8, "COPPER", (0.0, 0.0), "REPAIRS_COPPER_ARMOR"),
+        row("CHAINMAIL", 15, [1, 4, 5, 2, 4], 12, "CHAIN", (0.0, 0.0), "REPAIRS_CHAIN_ARMOR"),
+        row("IRON", 15, [2, 5, 6, 2, 5], 9, "IRON", (0.0, 0.0), "REPAIRS_IRON_ARMOR"),
+        row("GOLD", 7, [1, 3, 5, 2, 7], 25, "GOLD", (0.0, 0.0), "REPAIRS_GOLD_ARMOR"),
+        row("DIAMOND", 33, [3, 6, 8, 3, 11], 10, "DIAMOND", (2.0, 0.0), "REPAIRS_DIAMOND_ARMOR"),
+        row("TURTLE_SCUTE", 25, [2, 5, 6, 2, 5], 9, "TURTLE", (0.0, 0.0), "REPAIRS_TURTLE_HELMET"),
+        row("NETHERITE", 37, [3, 6, 8, 3, 19], 15, "NETHERITE", (3.0, 0.1), "REPAIRS_NETHERITE_ARMOR"),
+        row("ARMADILLO_SCUTE", 4, [3, 6, 8, 3, 11], 10, "WOLF", (0.0, 0.0), "REPAIRS_WOLF_ARMOR"),
+    ]
+};
+
+/// One `static final` of the game, through its getter: the ordinary static field route.
+fn constant<'l>(
+    env: &mut JNIEnv<'l>,
+    owner: &str,
+    name: &str,
+    ty: &str,
+) -> Result<JObject<'l>, Fail> {
+    let getter = format!("$decaf$get${name}");
+    Ok(env
+        .call_static_method(owner, getter, format!("(){ty}"), &[])?
+        .l()?)
+}
+
+/// `new ArmorMaterial(..)` as `ArmorMaterials.<clinit>` makes the constant `row`. The record is
+/// built by its own constructor route, so it keeps every argument like a mod's.
+fn new_material<'l>(env: &mut JNIEnv<'l>, row: &Material) -> Result<JObject<'l>, Fail> {
+    // makeDefense 0..42: `Maps.newEnumMap(Map.of(BOOTS, a, LEGGINGS, b, ..))`.
+    let entries = env.new_object_array(10, "java/lang/Object", JObject::null())?;
+    for (index, (piece, points)) in (0..).zip(DEFENSE_ORDER.iter().zip(row.defense)) {
+        let piece = env
+            .get_static_field(ARMOR_TYPE, *piece, format!("L{ARMOR_TYPE};"))?
+            .l()?;
+        let points = boxed_int(env, points)?;
+        env.set_object_array_element(&entries, 2 * index, &piece)?;
+        env.set_object_array_element(&entries, 2 * index + 1, &points)?;
+    }
+    let mut operands = Vec::with_capacity(10);
+    for index in 0..10 {
+        operands.push(env.get_object_array_element(&entries, index)?);
+    }
+    let operands: Vec<_> = operands.iter().map(JValue::Object).collect();
+    let map = env
+        .call_static_method(
+            "java/util/Map",
+            "of",
+            format!("({})Ljava/util/Map;", "Ljava/lang/Object;".repeat(10)),
+            &operands,
+        )?
+        .l()?;
+    let defense = env
+        .call_static_method(
+            "com/google/common/collect/Maps",
+            "newEnumMap",
+            "(Ljava/util/Map;)Ljava/util/EnumMap;",
+            &[JValue::Object(&map)],
+        )?
+        .l()?;
+    let sound = format!("ARMOR_EQUIP_{}", row.sound);
+    let sound = constant(env, "net/minecraft/sounds/SoundEvents", &sound, HOLDER)?;
+    let repair = constant(
+        env,
+        "net/minecraft/tags/ItemTags",
+        row.repair,
+        MATERIAL[6].1,
+    )?;
+    let assets = "net/minecraft/world/item/equipment/EquipmentAssets";
+    let asset = constant(env, assets, row.name, KEY)?;
+    Ok(env.new_object(
+        ARMOR,
+        ctor(MATERIAL),
+        &[
+            JValue::Int(row.durability),
+            JValue::Object(&defense),
+            JValue::Int(row.enchantment),
+            JValue::Object(&sound),
+            JValue::Float(row.toughness),
+            JValue::Float(row.resistance),
+            JValue::Object(&repair),
+            JValue::Object(&asset),
+        ],
+    )?)
+}
+
 fn ctor(fields: Fields) -> String {
     let params: String = fields.iter().map(|&(_, ty)| ty).collect();
     format!("({params})V")
@@ -51,6 +168,8 @@ pub(crate) enum Call<'l> {
         session: u64,
     },
     Build(Vec<JValueOwned<'l>>),
+    /// The first read of the `ArmorMaterials` constant at this index of [`VANILLA`].
+    Material(usize),
 }
 
 impl<'l> Call<'l> {
@@ -62,6 +181,28 @@ impl<'l> Call<'l> {
             Self::Build(fields) => {
                 let args: Vec<_> = fields.iter().map(JValueOwned::borrow).collect();
                 Ok(env.new_object(EQUIP, ctor(FIELDS), &args)?)
+            }
+            Self::Material(index) => {
+                let before = item_values::counted_total(env)?;
+                let record = new_material(env, &VANILLA[index])?;
+                // A component the host does not know stands for no constant.
+                if item_values::counted_total(env)? != before {
+                    return Err(Fail::Counted);
+                }
+                retrying(env, |state, env| {
+                    if let Some(first) = state.existing_material(env, index)? {
+                        return Ok(first);
+                    }
+                    let value = state.decode_value(env, &record, &format!("L{ARMOR};"))?;
+                    let id = state
+                        .handles
+                        .id(&value)
+                        .filter(|id| state.handles.equipment(*id))
+                        .ok_or_else(|| Fail::Refuse("unverified armor material".into()))?;
+                    state.pin_for_session(env, id, &record)?;
+                    state.vanilla_materials[index] = Some(id);
+                    Ok(env.new_local_ref(&record)?)
+                })
             }
             Self::Initialize {
                 receiver,
@@ -140,6 +281,62 @@ impl<'l> Call<'l> {
 }
 
 impl State {
+    fn existing_material<'l>(
+        &self,
+        env: &mut JNIEnv<'l>,
+        index: usize,
+    ) -> Result<Option<JObject<'l>>, Fail> {
+        let pin = self.vanilla_materials[index].and_then(|id| self.session_pins.get(&id));
+        Ok(match pin {
+            Some(pin) => Some(env.new_local_ref(pin.as_obj())?),
+            None => None,
+        })
+    }
+
+    /// The nine `ArmorMaterials` constants, each one real record for the session. `None` while a
+    /// selected Mixin may change the fields, the record or `ArmorType`.
+    pub(super) fn vanilla_material_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        if route.kind != RouteKind::StaticField || r.owner != MATERIALS {
+            return Ok(None);
+        }
+        let Some(index) = VANILLA.iter().position(|row| row.name == r.name) else {
+            return Ok(None);
+        };
+        if r.descriptor != format!("L{ARMOR};")
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self
+                .routes
+                .fact_static_field(MATERIALS, &r.name, &r.descriptor)
+            || !env
+                .call_static_method("decaf/rt/Carriers", "isEquipmentSurface", "()Z", &[])?
+                .z()?
+            || !self.selected_mixins_leave(MATERIALS, &r.name, &r.descriptor, &[ARMOR, ARMOR_TYPE])
+            || !self.backend.host().game_method_exact(
+                MATERIALS,
+                "makeDefense",
+                "(IIIII)Ljava/util/Map;",
+            )
+        {
+            return Ok(None);
+        }
+        if !recv.is_null() || args.is_some_and(|a| !a.is_null()) {
+            return Err(Fail::Refuse("malformed ArmorMaterials field read".into()));
+        }
+        self.backend.host_calls += 1;
+        if let Some(record) = self.existing_material(env, index)? {
+            return Ok(Some(Produced::GlobalObject(record)));
+        }
+        Ok(Some(Produced::Equipment(Call::Material(index))))
+    }
+
     fn equipment_operand<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
