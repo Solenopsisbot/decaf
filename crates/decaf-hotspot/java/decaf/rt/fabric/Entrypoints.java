@@ -176,10 +176,13 @@ public final class Entrypoints {
         // A plugin that fails (a refused host answer, an exception) stops the launch like a
         // failed bootstrap: mixinFailure() reports it and no entrypoint runs.
         if (loader.weaving != null) {
+            decaf.rt.sandbox.ModThreads.openSelection();
             try {
                 loader.startWeaving();
             } catch (Throwable t) {
                 // Recorded by the weaver; nothing else to do here.
+            } finally {
+                decaf.rt.sandbox.ModThreads.closeSelection();
             }
             // M1: the host's Mixin index follows the launch's selection before anything asks it
             // (the deferred handlers below, and whatever checks the selection before slot 0).

@@ -1366,7 +1366,19 @@ E3 does not apply to a worker's `Files.createDirectories` without attributes, `F
 with a create-or-truncate option set, or `write`/`flush`/`close` on a stream opened that way, when the
 path is a declared session file, or at or below a declared session folder, and is still known. The call
 must also be answered. Everything else (another path, another member or option, a counted or throwing
-call) keeps E3 and its count.
+call) keeps E3 and its count. A truncating `FileWriter` or `FileOutputStream`, and `Files.newBufferedWriter`
+with a create-or-truncate option set, open like `newOutputStream`. A writer's `flush` and `close` write
+its contents.
+
+**A save that Mixin's selection waits for.** A config plugin may give its file to a pool while Mixin
+selects configs: Night Config's `AsyncFileConfig.save` runs one second later on a pool of daemon threads.
+Real Java orders nothing after that save, so it may run at any point of the launch, and the same launch in
+Decaf would find it before or after the file epoch that ends selection. `Entrypoints.open` therefore waits,
+at the end of selection, for each one-shot task the dispatch thread scheduled during it with a delay of at
+most five seconds (30 seconds for all of them). A main thread that is slow at this point is a schedule real
+Java has too. The wait observes no result and adds no order. Until it ends, those tasks may make ordered
+writes on any path that is still known, while no file epoch is set. A dispatch access of the same file
+that needs the save stays a conflict, before and after the wait. A task that takes longer is under E3.
 
 **Effects.** Two accesses conflict when neither is ordered before the other and one reads what the
 other creates or writes, or both write one file's contents.

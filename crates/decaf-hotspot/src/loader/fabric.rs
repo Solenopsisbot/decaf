@@ -484,19 +484,22 @@ impl Plan {
             && let Some(path) = self.registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
         {
-            let additions: Option<&[&str]> =
-                match root_plan(&self.paths, &self.mixin_rows).as_deref() {
-                    // Fabric API 0.168.0, server.
-                    Some("71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3") => {
-                        Some(&[])
-                    }
-                    // 26.3 settled server. Repurposed Structures 7.8.5 injects at
-                    // BuiltInRegistries.<clinit> RETURN and runs RSConditionsRegistry.
-                    Some("7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e") => {
-                        Some(&["repurposed_structures:json_conditions"])
-                    }
-                    _ => None,
-                };
+            let plan = root_plan(&self.paths, &self.mixin_rows);
+            if horizon_native_java::epoch_ladder::on() {
+                eprintln!("registry root plan={plan:?}");
+            }
+            let additions: Option<&[&str]> = match plan.as_deref() {
+                // Fabric API 0.168.0, server.
+                Some("71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3") => {
+                    Some(&[])
+                }
+                // 26.3 settled server. Repurposed Structures 7.8.5 injects at
+                // BuiltInRegistries.<clinit> RETURN and runs RSConditionsRegistry.
+                Some("7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e") => {
+                    Some(&["repurposed_structures:json_conditions"])
+                }
+                _ => None,
+            };
             crate::bridge::try_with(|s| {
                 s.install_registry_sync(true);
                 s.install_root_walk(additions)

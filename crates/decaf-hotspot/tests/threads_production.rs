@@ -457,6 +457,36 @@ public class Real {
         check(timer.awaitTermination(10, TimeUnit.SECONDS));
         check(new File("missing").listFiles(f -> true) == null);
     }
+    // The JDK's own factory inside a mod's factory, as night-config's lazy save pool has it.
+    static void factories(int mode) throws Exception {
+        if (mode == 18) {
+            // The name counts the JVM's factories, which are not only this launch's.
+            Thread named = Executors.defaultThreadFactory().newThread(() -> {});
+            Throwable caught = null;
+            try { named.getName(); } catch (Throwable e) { caught = e; }
+            check(caught != null && caught.getClass().getName().equals("decaf.rt.Refused"));
+            return;
+        }
+        var made = new java.util.concurrent.atomic.AtomicInteger();
+        ScheduledExecutorService pool = Executors.newScheduledThreadPool(4, body -> {
+            Thread t = Executors.defaultThreadFactory().newThread(body);
+            made.incrementAndGet();
+            check(!t.isDaemon());
+            t.setDaemon(true);
+            return t;
+        });
+        check(made.get() == 0);
+        check("ran".equals(pool.schedule(() -> {
+            check(Thread.currentThread().isDaemon());
+            return "ran";
+        }, 0, TimeUnit.MILLISECONDS).get()) && made.get() >= 1);
+        pool.shutdown();
+        Thread raw = Executors.defaultThreadFactory().newThread(() -> result = "raw");
+        check(raw.getState() == Thread.State.NEW);
+        raw.start();
+        raw.join();
+        check("raw".equals(result));
+    }
     public static void run(int mode, Path jarEntry, Runnable links) throws Exception {
         archive = jarEntry;
         if (mode < 4) files(mode);
@@ -482,6 +512,7 @@ public class Real {
         else if (mode == 13 || mode == 14) moves(mode);
         else if (mode == 15) watches();
         else if (mode == 16) groups();
+        else if (mode == 17 || mode == 18) factories(mode);
         else opening();
     }
 }"#;
@@ -531,7 +562,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 5] {
+            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 5] {
                 let inst = rt::try_install_with_resource("worker.txt", b"A")?;
                 let sid = rt::active_session_id();
                 env.call_static_method(
@@ -559,7 +590,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                     (refused, outside),
                     (
                         match mode {
-                            4 | 8 => 1,
+                            4 | 8 | 18 => 1,
                             9 | 10 | 16 => 2,
                             _ => 0,
                         },
@@ -569,7 +600,11 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                 );
                 assert_eq!(poison.is_some(), mode == 5, "mode {mode}: {poison:?}");
                 match mode {
-                    0 | 12 | 13 | 16 => assert_eq!(count, 0, "{keys:?}"),
+                    0 | 12 | 13 | 16 | 17 => assert_eq!(count, 0, "{keys:?}"),
+                    18 => {
+                        assert_eq!(count, 1, "{keys:?}");
+                        assert!(keys[0].0.contains("Thread#getName"), "{keys:?}");
+                    }
                     14 => {
                         assert_eq!(count, 2, "{keys:?}");
                         for key in ["concurrent file access", "Files#exists"] {
