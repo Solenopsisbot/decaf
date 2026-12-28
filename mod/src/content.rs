@@ -811,6 +811,8 @@ pub(crate) fn declare_items(
     for jar in &mut state.jars {
         let fuels = jar.host.declared_item_fuels();
         jar.row.item_fuels.proven(fuels.len());
+        let names = jar.host.declared_item_names();
+        jar.row.item_names.proven(jar.host.stated_item_names());
         for declaration in runtime::content::declarations(jar.host.registrations()) {
             let runtime::content::ContentDeclaration::Item(declaration) = declaration else {
                 continue;
@@ -851,6 +853,9 @@ pub(crate) fn declare_items(
             let fuel = fuels.get(&id);
             item.components
                 .extend(fuel.map(|fuel| crate::item_fuels::component(fuel)));
+            let name = names.get(&id);
+            item.components
+                .extend(name.map(|name| crate::item_names::component(name)));
             if let Err(error) = event.register(item) {
                 log::warn!("{LOG}: {}: item {id} refused by game: {error}", jar.row.id);
                 continue;
@@ -860,6 +865,9 @@ pub(crate) fn declare_items(
             if fuel.is_some() {
                 accepted.item_fuels.push(id.clone());
                 jar.row.item_fuels.delivered();
+            }
+            if name.is_some() {
+                jar.row.item_names.delivered();
             }
             let speed = runtime::measured_mining_speed(jar.host.registrations(), &id);
             let defaults = tool_components(&jar.row.id, &declaration, speed, &tags);

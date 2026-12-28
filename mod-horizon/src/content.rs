@@ -376,6 +376,13 @@ pub(crate) fn declare_items(
                     jar.row.id
                 );
             }
+            if declaration.components.contains_key("minecraft:item_name") {
+                // The runtime does not count a name its declaration states.
+                log::warn!(
+                    "{LOG}: {}: item {id} keeps its default name; the jar gave it another",
+                    jar.row.id
+                );
+            }
             event
                 .items
                 .push(item_entry(&declaration, &id, !owns_assets(context, &id)));

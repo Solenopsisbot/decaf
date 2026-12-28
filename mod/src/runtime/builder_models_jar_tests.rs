@@ -701,8 +701,9 @@ fn r18_builder_models_through_a_jar_body() {
             );
         }
     }
-    // Round 19 (review18 L3): `useBlockDescriptionPrefix()` is counted on `desc_block` only;
-    // `desc_item` put the default description id back.
+    // Round 19 (review18 L3): `useBlockDescriptionPrefix()` names `desc_block` only, and its
+    // declaration states that name (`item_description.rs`); `desc_item` put the default
+    // description id back. Neither is counted.
     let description = u::KEYS
         .iter()
         .find(|(kind, _)| *kind == u::DESCRIPTION)
@@ -716,7 +717,17 @@ fn r18_builder_models_through_a_jar_body() {
         None,
         "{calls:?}"
     );
-    assert!(declaration("desc_item").is_some());
+    let name = |id: &str| match declaration(id) {
+        Some(RegistryDeclaration::Item { properties, .. }) => {
+            properties.get("component:minecraft:item_name").cloned()
+        }
+        other => panic!("{id}: {other:?}"),
+    };
+    assert_eq!(
+        name("desc_block").as_deref(),
+        Some(r#"{"translate":"block.z.desc_block"}"#)
+    );
+    assert_eq!(name("desc_item"), None);
     // The snack is still declared (with its stack size) and its food counted.
     assert_eq!(
         declaration("snack"),

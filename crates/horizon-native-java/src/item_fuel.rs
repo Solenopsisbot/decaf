@@ -146,23 +146,13 @@ const FLOAT_REFERENCE: &str =
 const FLOAT_PROVIDERS: &str =
     "net/minecraft/world/level/storage/loot/providers/number/floats/ContextFloatProviders";
 
-/// Every method between the setter's argument and the item's component map, as 26.3 runs them.
+/// Every method between the setter's argument and the fuel, as 26.3 runs them. What takes a
+/// component on to the item is [`COMPONENT_METHODS`].
 const METHODS: &[(&str, &str, &str)] = &[
-    (ITEM_PROPERTIES_CLASS, "<init>", "()V"),
     (
         ITEM_PROPERTIES_CLASS,
         "cookingFuel",
         "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;",
-    ),
-    (
-        ITEM_PROPERTIES_CLASS,
-        "component",
-        "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/world/item/Item$Properties;",
-    ),
-    (
-        ITEM_PROPERTIES_CLASS,
-        "finalizeInitializer",
-        "(Lnet/minecraft/network/chat/Component;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/core/component/DataComponentInitializers$Initializer;",
     ),
     (
         FUEL,
@@ -205,6 +195,20 @@ const METHODS: &[(&str, &str, &str)] = &[
         "(Lnet/minecraft/resources/ResourceKey;)V",
     ),
     (
+        ITEM_PROPERTIES_CLASS,
+        "component",
+        "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/world/item/Item$Properties;",
+    ),
+];
+
+/// Every method that takes the components of an `Item$Properties` to the item built from it.
+pub(crate) const COMPONENT_METHODS: &[(&str, &str, &str)] = &[
+    (
+        ITEM_PROPERTIES_CLASS,
+        "finalizeInitializer",
+        "(Lnet/minecraft/network/chat/Component;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/core/component/DataComponentInitializers$Initializer;",
+    ),
+    (
         INITIALIZER,
         "add",
         "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/core/component/DataComponentInitializers$Initializer;",
@@ -231,13 +235,8 @@ const METHODS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The fields that hold the value on the way.
+/// The fields that hold the fuel on the way.
 const FIELDS: &[(&str, &str, &str)] = &[
-    (
-        ITEM_PROPERTIES_CLASS,
-        "componentInitializer",
-        INITIALIZER_DESC,
-    ),
     (
         COMPONENTS,
         "COOKING_FUEL",
@@ -254,6 +253,13 @@ const FIELDS: &[(&str, &str, &str)] = &[
         "Lnet/minecraft/world/level/storage/loot/providers/number/floats/ResolvableFloat;",
     ),
 ];
+
+/// The field that holds a builder's components.
+const COMPONENT_FIELD: (&str, &str, &str) = (
+    ITEM_PROPERTIES_CLASS,
+    "componentInitializer",
+    INITIALIZER_DESC,
+);
 
 /// The class files whose `Item.<init>` handler was read and leaves the item's components alone:
 /// both run at `RETURN`, after the initializer was handed over, and neither reads or writes it.
@@ -289,16 +295,22 @@ pub(crate) fn constructor_file_read(mixin: &str, file: &ClassFile) -> bool {
 }
 
 impl StdHost {
-    /// Whether `item` has the fuel its builder's record holds, as far as the launch's Mixins go:
-    /// no selected Mixin may have code in or in place of one of [`METHODS`] or of `Item.<init>`,
-    /// change the speed multiplier's key, nor open one of [`FIELDS`] for a later store. The
-    /// constructor handlers of [`CONSTRUCTOR_READ`] and [`OWN_ITEMS_ONLY`] are known by the class
-    /// file the launch gives real Mixin. Fabric API's has a Decaf shim of the same name on the
-    /// parent class path, so the loader has no one answer for it: it is known by the file in the
-    /// mods' jars, the one real Fabric weaves ([`Self::item_constructor_read`]).
+    /// Whether `item` has the component its builder's record holds, as far as the launch's Mixins
+    /// go: no selected Mixin may have code in or in place of one of `methods`, of
+    /// [`COMPONENT_METHODS`] or of `Item.<init>`, nor open one of `fields` or
+    /// [`COMPONENT_FIELD`] for a later store. The constructor handlers of [`CONSTRUCTOR_READ`]
+    /// and [`OWN_ITEMS_ONLY`] are known by the class file the launch gives real Mixin. Fabric
+    /// API's has a Decaf shim of the same name on the parent class path, so the loader has no one
+    /// answer for it: it is known by the file in the mods' jars, the one real Fabric weaves
+    /// ([`Self::item_constructor_read`]).
     ///
     /// `false` while the selection is pending, incomplete or changed since it was read.
-    fn item_fuel_kept(&self, item: &Value) -> bool {
+    pub(crate) fn item_component_kept(
+        &self,
+        item: &Value,
+        methods: &[(&str, &str, &str)],
+        fields: &[(&str, &str, &str)],
+    ) -> bool {
         let none = |_: &str| false;
         let is = |(name, hex): (&str, &str), mixin: &str| {
             name == mixin
@@ -314,18 +326,28 @@ impl StdHost {
                 || vanilla_class && is(OWN_ITEMS_ONLY, mixin)
         };
         !self.is_neoforge_game_classes()
-            && METHODS.iter().all(|(owner, name, descriptor)| {
-                self.game_method_untouched(owner, name, descriptor, &none)
-            })
+            && methods
+                .iter()
+                .chain(COMPONENT_METHODS)
+                .all(|(owner, name, descriptor)| {
+                    self.game_method_untouched(owner, name, descriptor, &none)
+                })
             && self.game_method_untouched(
                 ITEM_CLASS,
                 "<init>",
                 "(Lnet/minecraft/world/item/Item$Properties;)V",
                 &constructor,
             )
-            && FIELDS
+            && fields
                 .iter()
+                .chain([&COMPONENT_FIELD])
                 .all(|(owner, name, descriptor)| self.game_field_untouched(owner, name, descriptor))
+    }
+
+    /// Whether `item` has the fuel its builder's record holds ([`Self::item_component_kept`]), at
+    /// the vanilla speed multiplier.
+    fn item_fuel_kept(&self, item: &Value) -> bool {
+        self.item_component_kept(item, METHODS, FIELDS)
             && self.game_static_exact(FLOAT_PROVIDERS, "COOKING_DEFAULT_SPEED_MULTIPLIER", KEY)
     }
 
@@ -372,7 +394,7 @@ fn burn_time(text: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::builder_settings::uncarried;
     use crate::hotspot_api::blocks::selected::{LaunchClasses, MixinInterfaces};
@@ -383,9 +405,9 @@ mod tests {
     const TYPE_AND_VALUE: &str =
         "Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;";
     const WOOD: &str = "minecraft:cooking/time_wood_blocks";
-    const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
+    pub(crate) const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
 
-    fn properties(name: &str, params: &str) -> MethodRef {
+    pub(crate) fn properties(name: &str, params: &str) -> MethodRef {
         MethodRef {
             owner: ITEM_PROPERTIES_CLASS.into(),
             name: name.into(),
@@ -397,11 +419,17 @@ mod tests {
         host_ids::resource_key_named(INT_PROVIDER, id)
     }
 
-    fn component_type(id: &str) -> Value {
+    pub(crate) fn component_type(id: &str) -> Value {
         game_object::server_value(format!("game/data-component-type/{id}"))
     }
 
-    fn set(host: &mut StdHost, builder: &Value, name: &str, params: &str, args: &[Value]) {
+    pub(crate) fn set(
+        host: &mut StdHost,
+        builder: &Value,
+        name: &str,
+        params: &str,
+        args: &[Value],
+    ) {
         host.invoke_instance(&properties(name, params), builder, args)
             .unwrap();
     }
@@ -410,7 +438,7 @@ mod tests {
         set(host, builder, "cookingFuel", KEY, &[provider(id)]);
     }
 
-    fn builder(host: &mut StdHost, id: &str, serial: usize) -> Value {
+    pub(crate) fn builder(host: &mut StdHost, id: &str, serial: usize) -> Value {
         let builder = Value::Host(HostRef::new(
             HostKind::JarObject,
             format!("{ITEM_PROPERTIES_CLASS}#{serial}"),
@@ -427,7 +455,7 @@ mod tests {
     }
 
     /// An item of `class` built from `builder`, not registered yet.
-    fn item(host: &mut StdHost, builder: &Value, class: &str, serial: usize) -> Value {
+    pub(crate) fn item(host: &mut StdHost, builder: &Value, class: &str, serial: usize) -> Value {
         let item = Value::Host(HostRef::new(
             HostKind::JarObject,
             format!("{class}#{serial}"),
@@ -442,7 +470,7 @@ mod tests {
         item
     }
 
-    fn register(host: &mut StdHost, id: &str, item: &Value) {
+    pub(crate) fn register(host: &mut StdHost, id: &str, item: &Value) {
         let registry = host
             .get_static(&MethodRef {
                 owner: "net/minecraft/core/registries/BuiltInRegistries".into(),
@@ -758,7 +786,10 @@ mod tests {
         declared
     }
 
-    fn selection(classes: &BTreeMap<String, ClassFile>, rows: &[(&str, &str)]) -> Selection {
+    pub(crate) fn selection(
+        classes: &BTreeMap<String, ClassFile>,
+        rows: &[(&str, &str)],
+    ) -> Selection {
         let rows: BTreeMap<String, BTreeSet<String>> = rows
             .iter()
             .map(|(mixin, target)| ((*mixin).to_owned(), [(*target).to_owned()].into()))
@@ -783,6 +814,7 @@ mod tests {
         assert!(declares_wood(selected(unread(level)), BLOCK_ITEM));
         let owners: BTreeSet<&str> = METHODS
             .iter()
+            .chain(COMPONENT_METHODS)
             .chain(FIELDS)
             .map(|(owner, ..)| *owner)
             .chain([ITEM_CLASS, FLOAT_PROVIDERS])
@@ -816,7 +848,12 @@ mod tests {
 
     /// `name`, compiled with `body` as the one Mixin on `target`, with `found` as the digest the
     /// launch has for its file. `None` without a javac.
-    fn one_mixin(name: &str, target: &str, body: &str, found: Option<&str>) -> Option<GameMixins> {
+    pub(crate) fn one_mixin(
+        name: &str,
+        target: &str,
+        body: &str,
+        found: Option<&str>,
+    ) -> Option<GameMixins> {
         let (package, simple) = name.rsplit_once('/').unwrap();
         let path = format!("{name}.java");
         let source = format!(

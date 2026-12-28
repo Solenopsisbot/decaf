@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use crate::runtime::Value;
 use crate::runtime::block_gameplay::Recorded;
+use crate::runtime::item_description::Description;
 
 /// Settings kept per builder. Builders in the wild set a handful; past this a new setting is
 /// dropped rather than growing host state, and the call that set it is counted.
@@ -366,6 +367,8 @@ pub(crate) struct BuilderSettings {
     pub(crate) gameplay: Recorded,
     /// The `ContextIntProviders` id the last `cookingFuel` proved (`item_fuel.rs`).
     cooking_fuel: Option<&'static str>,
+    /// What the item builder's `descriptionId` gives (`item_description.rs`).
+    pub(crate) description: Description,
     /// One-based serial of the original block factory builder, preserved by
     /// copy-on-write. `ofLegacyCopy` reads the source block's live properties.
     /// An ordinary registration still sees only the constructor snapshot.
@@ -517,6 +520,10 @@ impl BuilderSettings {
                     owned + text.capacity()
                 })
                 .sum::<usize>()
+            + match &self.description {
+                Description::Fixed(text) => text.len(),
+                Description::Unstated | Description::Block => 0,
+            }
     }
 
     fn find(&self, setting: &str) -> Result<usize, usize> {

@@ -417,6 +417,7 @@ mod game_hooks;
 #[cfg(decaf_hotspot)]
 mod hotspot;
 mod item_fuels;
+mod item_names;
 mod item_parts;
 mod level_random;
 mod live_menu;
@@ -4332,6 +4333,8 @@ struct JarRow {
     map_colors: map_colors::Tally,
     /// Item fuels the game accepted (`item_fuels.rs`).
     item_fuels: item_fuels::Tally,
+    /// Item names the declarations state, and those the game accepted (`item_names.rs`).
+    item_names: item_fuels::Tally,
     /// The blocks whose Java placement and shape updates run on HotSpot, and what they answered
     /// (`placement.rs`).
     /// Once, on the pack's primary row; `None` for a pack without any such jar.
@@ -4397,6 +4400,7 @@ impl JarRow {
             counted_since_start: BTreeMap::new(),
             map_colors: map_colors::Tally::default(),
             item_fuels: item_fuels::Tally::default(),
+            item_names: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
             #[cfg(decaf_hotspot)]
@@ -4502,6 +4506,7 @@ impl JarRow {
                 "items": self.accepted.items.len(),
                 "map_colors": self.map_colors.json(&self.counted_at_start),
                 "item_fuels": self.item_fuels.json(),
+                "item_names": self.item_names.json(),
                 "skipped": self.content_skipped.iter().map(|(namespace, (blocks, items))| {
                     json!({ "namespace": namespace, "blocks": blocks, "items": items })
                 }).collect::<Vec<_>>(),
@@ -4788,6 +4793,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             counted_since_start: BTreeMap::new(),
             map_colors: map_colors::Tally::default(),
             item_fuels: item_fuels::Tally::default(),
+            item_names: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
             #[cfg(decaf_hotspot)]
@@ -4829,6 +4835,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             counted_since_start: BTreeMap::new(),
             map_colors: map_colors::Tally::default(),
             item_fuels: item_fuels::Tally::default(),
+            item_names: item_fuels::Tally::default(),
             #[cfg(decaf_hotspot)]
             placement: None,
             #[cfg(decaf_hotspot)]

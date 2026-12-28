@@ -305,6 +305,7 @@ mod client_item_parts;
 pub use client_item_parts::{
     ClientItemOutcome, ItemModelHolder, TooltipComponentSize, TooltipImage,
 };
+pub mod item_description;
 pub mod item_fuel;
 mod item_parts;
 pub use item_parts::ItemStackRequest;
@@ -9923,6 +9924,7 @@ impl StdHost {
                     tool_inputs::declare(builder, &mut properties);
                     // The registration counts the component either way.
                     self.declare_item_fuel(value, &mut properties);
+                    self.declare_item_description(value, &mut properties);
                     RegistryDeclaration::Item {
                         template: INFERRED_ITEM_TEMPLATE.to_owned(),
                         properties,
@@ -10507,6 +10509,9 @@ impl StdHost {
         let mut kinds = builder.uncarried();
         if tool_inputs::carries_max_damage(builder, properties) {
             kinds &= !uncarried::MAX_DAMAGE;
+        }
+        if properties.contains_key(item_description::PROPERTY) {
+            kinds &= !uncarried::DESCRIPTION;
         }
         // `Item$Properties.<init>` sets `FeatureFlags.VANILLA_SET`; anything else (a mod's flag,
         // or one the host could not read) gates the item in a way the declaration cannot say.
@@ -11113,6 +11118,7 @@ impl StdHost {
                 self.apply_builder_effect(item, marker, effect, uncarried, r)?;
                 self.note_block_setting(marker, r, &args);
                 self.note_item_fuel(marker, r, &args);
+                self.note_item_description(marker, r, &args);
                 // `useItemDescriptionPrefix()` puts 26.3's default description id back (round 19,
                 // review18 L3): an earlier `overrideDescription` / `useBlockDescriptionPrefix`
                 // no longer stands.
@@ -74604,7 +74610,9 @@ mandatory = true
                 "{key}"
             );
             assert_eq!(host.unknown_host_calls(), direct.unknown_host_calls());
-            assert_eq!(host.declaration_omission_count(), 2, "{key}: fuel, title");
+            // The fuel is counted. The title is stated.
+            assert!(properties.contains_key("component:minecraft:item_name"));
+            assert_eq!(host.declaration_omission_count(), 1, "{key}: fuel");
             assert!(Host::declaration_omissions_only(&host, &register, before));
             assert!(r17_declaration(&host, "minecraft:block", "post").is_none());
             let Value::Host(holder) = &holder else {
