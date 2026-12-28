@@ -459,6 +459,7 @@ mod vanilla_item_data;
 mod vanilla_items;
 mod vanilla_poi_types;
 mod vanilla_registries;
+mod vanilla_map_colors;
 mod vanilla_registry_keys;
 mod vanilla_static;
 mod vanilla_values;
@@ -7424,6 +7425,9 @@ impl StdHost {
     fn item_like_call(&mut self, r: &MethodRef, receiver: &Value, args: &[Value]) -> Option<Value> {
         if let Some(item) = self.vanilla_as_item(r, receiver) {
             return Some(item);
+        }
+        if let Some(color) = self.vanilla_map_color(r, receiver) {
+            return Some(color);
         }
         // Only objects the runtime actually allocated can be recorded as a
         // mod's Item/Block.  Game handles (the P16 representation of

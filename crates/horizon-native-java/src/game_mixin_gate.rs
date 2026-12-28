@@ -2565,6 +2565,95 @@ fn leaves_block_properties(m: &SelectedMixin, class: &str) -> bool {
         })
 }
 
+/// Whether `member` is a handler that is given a `ServerLevel`: no level exists before the last
+/// entrypoint has returned, so it has not run while one does.
+fn needs_server_level(member: &MemberSummary) -> bool {
+    matches!(member.role, Role::Injector(_))
+        && member
+            .descriptor
+            .contains("Lnet/minecraft/server/level/ServerLevel;")
+}
+
+/// Whether `member` is given a `Level`: none exists before the last entrypoint has returned, so
+/// the member has not run while an entrypoint does.
+fn needs_level(member: &MemberSummary) -> bool {
+    member.descriptor.split(')').next().is_some_and(|params| {
+        params.contains("Lnet/minecraft/server/level/ServerLevel;")
+            || params.contains("Lnet/minecraft/world/level/Level;")
+    })
+}
+
+/// Why `m`, on a block class, may give a block's stored builder another map color, or `None`: no
+/// member that can run before a level exists both gets at such a builder (it reads the field, is
+/// handed one, or was not followed to the end) and sets a color, and none stores a builder.
+/// Code that only colors builders of its own (Snow! Real Magic!'s blocks) is no reason.
+fn recolors_builders(m: &SelectedMixin) -> Option<String> {
+    const SETTERS: [&str; 4] = ["mapColor", "of", "ofFullCopy", "ofLegacyCopy"];
+    let s = &*m.summary;
+    if let (Some(reason), false) = (&s.opaque, m.empty_mixin_chain) {
+        return Some(reason.clone());
+    }
+    let builder = |owner: &Owner| match owner {
+        Owner::Target => s
+            .targets
+            .iter()
+            .any(|target| target == crate::BLOCK_PROPERTIES_CLASS),
+        Owner::Class(owner) => owner == crate::BLOCK_PROPERTIES_CLASS,
+    };
+    // A static method of a mod's own that was followed shows what it does in the same sets
+    // (Farmer's Delight's `ModBlocks.feastProperties()`), so its result is no way to a block's.
+    let followed = |e: &mixin_handlers::Effects, c: &CallKey| {
+        const INVOKESTATIC: u8 = 184;
+        matches!(&c.owner, Owner::Class(owner)
+            if c.opcode == INVOKESTATIC
+                && !owner.starts_with("net/minecraft/")
+                && !e.opaque.iter().any(|why| why.contains(owner.as_str())))
+    };
+    let got = |e: &mixin_handlers::Effects| {
+        e.reads
+            .iter()
+            .any(|f| f.descriptor == crate::BLOCK_PROPERTIES_DESC)
+            || e.calls.iter().any(|c| {
+                c.descriptor
+                    .rsplit_once(')')
+                    .is_some_and(|(_, result)| result == crate::BLOCK_PROPERTIES_DESC)
+                    && !builder(&c.owner)
+                    && !followed(e, c)
+            })
+    };
+    s.members.iter().find_map(|member| {
+        let e = &member.effects;
+        let names = |names: &[&str]| {
+            member
+                .selectors
+                .iter()
+                .any(|s| names.iter().any(|name| s.may_select(name)))
+        };
+        let recolors = match member.role {
+            Role::Shadow | Role::Invoker => false,
+            Role::Accessor => {
+                member.descriptor.ends_with(")V") && names(&["mapColor", "properties"])
+            }
+            _ if needs_level(member) => false,
+            _ => {
+                let handed = member.descriptor.contains(crate::BLOCK_PROPERTIES_DESC)
+                    || names(&["<init>", "properties"]);
+                let colors = e
+                    .calls
+                    .iter()
+                    .any(|c| builder(&c.owner) && SETTERS.contains(&c.name.as_str()))
+                    || e.writes.iter().any(|f| builder(&f.owner));
+                e.cut
+                    || e.writes
+                        .iter()
+                        .any(|f| f.descriptor == crate::BLOCK_PROPERTIES_DESC)
+                    || colors && (handed || got(e))
+            }
+        };
+        recolors.then(|| format!("{:?} {}", member.role, member.name))
+    })
+}
+
 /// Whether `member` may have code in, or in place of, `owner.name(descriptor)`
 /// ([`StdHost::game_method_unselected`]).
 fn may_run_in(member: &MemberSummary, owner: &str, name: &str, descriptor: &str) -> bool {
@@ -4309,10 +4398,7 @@ impl StdHost {
                     member.role == Role::Accessor
                         && member.selectors.iter().any(|s| s.may_select("BY_BLOCK"))
                         && m.summary.targets.iter().any(|target| target == ITEM)
-                        || (!matches!(member.role, Role::Injector(_))
-                            || !member
-                                .descriptor
-                                .contains("Lnet/minecraft/server/level/ServerLevel;"))
+                        || !needs_server_level(member)
                             && member.effects.reads.iter().any(|f| f.name == "BY_BLOCK")
                 })
                 .map(|member| format!("{} reads the map", member.name))
@@ -4336,9 +4422,8 @@ impl StdHost {
             ),
         ]
         .into_iter()
-        .all(|(owner, name, descriptor)| {
-            self.game_method_untouched(owner, name, descriptor, &none)
-        }) && self.game_static_final_kept(ITEM, "BY_BLOCK", "Ljava/util/Map;")
+        .all(|(owner, name, descriptor)| self.game_method_untouched(owner, name, descriptor, &none))
+            && self.game_static_final_kept(ITEM, "BY_BLOCK", "Ljava/util/Map;")
             && self.game_member_untouched("net/minecraft/world/item/Items", "<clinit>()V", &|_| {
                 Some("a Mixin on it".to_owned())
             })
@@ -4347,7 +4432,9 @@ impl StdHost {
                     .members
                     .iter()
                     .find(|member| {
-                        member.effects.may_write("item", "Lnet/minecraft/world/item/Item;")
+                        member
+                            .effects
+                            .may_write("item", "Lnet/minecraft/world/item/Item;")
                             || member.role == Role::Accessor
                                 && member.descriptor.ends_with(")V")
                                 && member.selectors.iter().any(|s| s.may_select("item"))
@@ -4365,20 +4452,129 @@ impl StdHost {
                 .flatten()
                 .all(|m| match names_map(m) {
                     Some(why) => {
-                        let mixin = &m.summary.mixin;
-                        let first = selection
-                            .refused
-                            .lock()
-                            .is_ok_and(|mut refused| refused.insert(format!("BY_BLOCK {mixin}")));
-                        if first {
-                            eprintln!(
-                                "decaf: game mixin gate: {ITEM}.BY_BLOCK counted under {mixin}: {why}"
-                            );
-                        }
+                        let map = format!("{ITEM}.BY_BLOCK");
+                        self.note_refused(selection, &map, &m.summary.mixin, &why);
                         false
                     }
                     None => true,
                 })
+    }
+
+    /// Whether every selected Mixin leaves `defaultMapColor()` of the vanilla block `id` the color
+    /// its builder was given in `Blocks.<clinit>` (`vanilla_map_colors.rs`).
+    ///
+    /// The color is set by the `mapColor` methods of the block's builder or copied from another
+    /// block's (`ofFullCopy`, `X.defaultMapColor()`), so no handler in `Blocks` may choose one for
+    /// any block, and every other one there must leave this block's registration alone
+    /// ([`keeps_block_class`]). No Mixin on a block class may name a color of a builder, store a
+    /// builder or give the class its own answer, none may change the builder's own methods, and
+    /// the constants are vanilla's. `Absent`: true; `Pending`: false.
+    pub(crate) fn vanilla_map_color_kept(&self, id: &str) -> bool {
+        use crate::vanilla_map_colors::{DEFAULT_MAP_COLOR, MAP_COLOR};
+        const BLOCK_CLASSES: &str = "net/minecraft/world/level/block/";
+        const HELPERS: [&str; 3] = [
+            "waterloggedMapColor",
+            "logProperties",
+            "netherStemProperties",
+        ];
+        let selection = match &*self.game_mixins {
+            GameMixins::Absent => return !self.linked_classes.contains_key(BLOCKS_CLASS),
+            GameMixins::Pending => return false,
+            GameMixins::Selected(selection) => selection,
+        };
+        // The blocks of a color collection have no constant of their own. No handler may then
+        // name anything but another constant.
+        let field = crate::vanilla_blocks::id_field(id).unwrap_or_default();
+        let none = |_: &str| false;
+        let builder = |params: &str| format!("({params}){}", crate::BLOCK_PROPERTIES_DESC);
+        !self.linked_classes.contains_key(BLOCKS_CLASS)
+            && selection.complete(BLOCKS_CLASS)
+            && selection.on(BLOCKS_CLASS).iter().all(|m| {
+                keeps_block_class(m, field)
+                    && m.summary.members.iter().all(|member| {
+                        !reaches_block_properties(&m.summary, member, false)
+                            && !member
+                                .selectors
+                                .iter()
+                                .any(|s| HELPERS.iter().any(|name| s.may_select(name)))
+                    })
+            })
+            && selection
+                .by_target
+                .iter()
+                .filter(|(target, _)| target.starts_with(BLOCK_CLASSES))
+                .all(|(target, mixins)| {
+                    selection.complete(target)
+                        && self.game_method_untouched(
+                            target,
+                            DEFAULT_MAP_COLOR.0,
+                            DEFAULT_MAP_COLOR.1,
+                            &none,
+                        )
+                        && mixins.iter().all(|m| {
+                            let why = recolors_builders(m);
+                            if let Some(why) = &why {
+                                self.note_refused(
+                                    selection,
+                                    &format!("{target}.defaultMapColor"),
+                                    &m.summary.mixin,
+                                    why,
+                                );
+                            }
+                            why.is_none()
+                        })
+                })
+            && [
+                ("mapColor", builder("Lnet/minecraft/world/item/DyeColor;")),
+                ("mapColor", builder(&format!("L{MAP_COLOR};"))),
+                ("mapColor", builder("Ljava/util/function/Function;")),
+                (
+                    "ofFullCopy",
+                    builder(crate::block_map_color::BEHAVIOUR_DESC),
+                ),
+                (
+                    "ofLegacyCopy",
+                    builder(crate::block_map_color::BEHAVIOUR_DESC),
+                ),
+            ]
+            .iter()
+            .all(|(name, descriptor)| {
+                self.game_method_untouched(crate::BLOCK_PROPERTIES_CLASS, name, descriptor, &none)
+            })
+            && self.game_field_untouched(
+                crate::block_map_color::BEHAVIOUR,
+                "properties",
+                crate::BLOCK_PROPERTIES_DESC,
+            )
+            && self.game_field_untouched(
+                crate::BLOCK_PROPERTIES_CLASS,
+                "mapColor",
+                "Ljava/util/function/Function;",
+            )
+            && self.map_colors_kept()
+    }
+
+    /// Whether each `MapColor` constant is vanilla's: no selected Mixin on the class may change a
+    /// static. `Absent`: true; `Pending`: false.
+    pub(crate) fn map_colors_kept(&self) -> bool {
+        use crate::vanilla_map_colors::MAP_COLOR;
+        self.pack_mixin_configs(MAP_COLOR).is_empty()
+            && match &*self.game_mixins {
+                GameMixins::Absent => true,
+                GameMixins::Pending => false,
+                GameMixins::Selected(selection) => selection.complete(MAP_COLOR),
+            }
+    }
+
+    /// Say once per launch why `what` is counted under `mixin`.
+    fn note_refused(&self, selection: &Selection, what: &str, mixin: &str, why: &str) {
+        let first = selection
+            .refused
+            .lock()
+            .is_ok_and(|mut refused| refused.insert(format!("{what} {mixin}")));
+        if first {
+            eprintln!("decaf: game mixin gate: {what} counted under {mixin}: {why}");
+        }
     }
 
     /// Whether the launch gives real Mixin exactly the class file `digest` (SHA-256) for `mixin`.
@@ -7705,6 +7901,117 @@ mod tests {
         assert!(host.vanilla_block_items_kept());
         host.install_game_mixins(GameMixins::Pending);
         assert!(!host.vanilla_block_items_kept());
+    }
+
+    /// Which Mixins leave `Blocks.STONE.defaultMapColor()` the color `Blocks.<clinit>` gave it.
+    #[test]
+    fn a_vanilla_map_color_survives_mixins_off_the_builder() {
+        const BLOCKS: &str = "net.minecraft.world.level.block.Blocks";
+        const BLOCK: &str = "net.minecraft.world.level.block.Block";
+        const FENCE: &str = "net.minecraft.world.level.block.FenceBlock";
+        const BEHAVIOUR: &str = "net.minecraft.world.level.block.state.BlockBehaviour";
+        const PROPERTIES: &str = "net.minecraft.world.level.block.state.BlockBehaviour$Properties";
+        const COLOR: &str = "net.minecraft.world.level.material.MapColor";
+        const PROPS: &str = "BlockBehaviour.Properties";
+        let head = |method: &str, args: &str, code: &str| {
+            format!(
+                "public class NAME {{ @Shadow protected {PROPS} properties; @Inject(method = \"{method}\", at = @At(\"HEAD\")) private void hook({args}CallbackInfo ci) {{ {code} }} }}"
+            )
+        };
+        let register = |id: &str| {
+            format!(
+                "public class NAME {{ @ModifyArg(method = \"<clinit>\", at = @At(value = \"FIELD\", target = \"Lnet/minecraft/references/BlockItemIds;{id}:Lnet/minecraft/references/BlockItemId;\")) private static {PROPS} hook({PROPS} old) {{ return old.strength(1f); }} }}"
+            )
+        };
+        let recolor = "properties.mapColor(null);";
+        let rows: Vec<(&str, &str, String, bool)> = vec![
+            ("ColorQuiet", FENCE, head("connectsTo", "", ""), true),
+            // Reading a builder, and coloring one of the mod's own, are both fine alone.
+            ("ColorRead", BEHAVIOUR, head("getSoundType", "", "properties.strength(1f);"), true),
+            (
+                "ColorOwn",
+                FENCE,
+                head("connectsTo", "", &format!("new {PROPS}().mapColor(null);"))
+                    .replace(&format!("@Shadow protected {PROPS} properties;"), ""),
+                true,
+            ),
+            (
+                "ColorLevel",
+                BLOCK,
+                head("stepOn", "net.minecraft.world.level.Level level, ", recolor),
+                true,
+            ),
+            ("ColorOther", BLOCKS, register("DIRT"), true),
+            ("ColorSet", BLOCK, head("popResource", "", recolor), false),
+            ("ColorInit", FENCE, head("<init>", "", recolor), false),
+            (
+                "ColorSwap",
+                BEHAVIOUR,
+                head("getSoundType", "", "properties = null;")
+                    .replace("@Shadow", "@Shadow @Final @Mutable"),
+                false,
+            ),
+            ("ColorThis", BLOCKS, register("STONE"), false),
+            (
+                "ColorAnswer",
+                FENCE,
+                format!("public class NAME {{ public {COLOR} defaultMapColor() {{ return null; }} }}"),
+                false,
+            ),
+            (
+                "ColorBuilder",
+                PROPERTIES,
+                "public class NAME { @Inject(method = \"mapColor\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {} }".into(),
+                false,
+            ),
+            (
+                "ColorConstant",
+                COLOR,
+                "public class NAME { @Shadow @Mutable @Final public static Object STONE; }".into(),
+                false,
+            ),
+        ];
+        let mut sources: Vec<(String, String)> = [
+            (
+                "net/minecraft/world/level/block/state/BlockBehaviour.java",
+                "package net.minecraft.world.level.block.state; public class BlockBehaviour { public static class Properties {\n\
+                 public Properties mapColor(net.minecraft.world.level.material.MapColor c) { return this; } public Properties strength(float f) { return this; } } }",
+            ),
+            (
+                "net/minecraft/world/level/material/MapColor.java",
+                "package net.minecraft.world.level.material; public class MapColor {}",
+            ),
+            (
+                "net/minecraft/world/level/Level.java",
+                "package net.minecraft.world.level; public class Level {}",
+            ),
+        ]
+        .map(|(path, text)| (path.to_owned(), text.to_owned()))
+        .into();
+        sources.extend(rows.iter().map(|(name, target, body, _)| {
+            let body = body
+                .replace("NAME", name)
+                .replace(PROPS, &format!("{BEHAVIOUR}.Properties"));
+            mixin(name, target, &body)
+        }));
+        let Some(classes) = classes(&sources) else {
+            return;
+        };
+        for (name, target, _, kept) in rows {
+            let host = host(
+                &classes,
+                &[(&format!("demo/{name}"), &target.replace('.', "/"))],
+            );
+            assert_eq!(
+                host.vanilla_map_color_kept("minecraft:stone"),
+                kept,
+                "{name}"
+            );
+        }
+        let mut host = StdHost::new();
+        assert!(host.vanilla_map_color_kept("minecraft:stone"));
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.vanilla_map_color_kept("minecraft:stone"));
     }
 
     /// Without pinned bytes `StructurePoolElement.CODEC` gets the class-level rule alone.

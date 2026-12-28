@@ -212,6 +212,24 @@ impl State {
                 };
                 boxed_int(env, id)?
             }
+            // `aload_0; getfield mapColor` (and `terracottaColor`), stored once from the `MapColor`
+            // constant `<clinit>` passes fifth and sixth.
+            (
+                RouteKind::Virtual,
+                DYE,
+                "getMapColor" | "getTerracottaColor",
+                "()Lnet/minecraft/world/level/material/MapColor;",
+                0,
+            ) if self.backend.host().game_class_exact(DYE) => {
+                let Some(name) = self.block_enum_name(env, recv, DYE)? else {
+                    return Ok(None);
+                };
+                let terracotta = r.name == "getTerracottaColor";
+                let Some(color) = self.backend.host().dye_map_color(&name, terracotta) else {
+                    return Ok(None);
+                };
+                self.encode_value(env, color, "Lnet/minecraft/world/level/material/MapColor;")?
+            }
             // The body is `aload_0; getfield directory; areturn`. The constructor's 6..8 is the
             // only store of that final field, from the literal <clinit> passes third (`ldc
             // "assets"` at 7, `ldc "data"` at 22). A selected Mixin that may change any of that,

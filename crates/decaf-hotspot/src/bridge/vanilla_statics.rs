@@ -66,6 +66,9 @@ impl State {
         if let Some(answer) = self.tag_hash_answer(env, route, receiver, args)? {
             return Ok(Some(answer));
         }
+        if let Some(answer) = self.vanilla_material_answer(env, route, recv, args)? {
+            return Ok(Some(answer));
+        }
         let r = &route.member;
         if route.kind != RouteKind::StaticField
             || r.owner != BLOCKS

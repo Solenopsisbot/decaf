@@ -9910,6 +9910,273 @@ public class AsItem {{
     }
 }
 
+/// `defaultMapColor()` of a vanilla block and the two colors of a `DyeColor` are the `MapColor`
+/// constants. A log's color is its state's.
+#[test]
+fn vanilla_map_colors_are_the_constants_objects() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "vanilla-map-colors";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    for (name, body, refused) in [
+        (
+            "map_colors",
+            r#"
+            same(Blocks.STONE.defaultMapColor(), MapColor.STONE);
+            same(Blocks.OAK_PLANKS.defaultMapColor(), MapColor.WOOD);
+            same(Blocks.OAK_STAIRS.defaultMapColor(), Blocks.OAK_PLANKS.defaultMapColor());
+            same(Blocks.WOOL.pick(DyeColor.LIME).defaultMapColor(), MapColor.COLOR_LIGHT_GREEN);
+            same(DyeColor.WHITE.getMapColor(), MapColor.SNOW);
+            same(DyeColor.LIME.getMapColor(), MapColor.COLOR_LIGHT_GREEN);
+            same(DyeColor.BLACK.getTerracottaColor(), MapColor.TERRACOTTA_BLACK);
+            saved = BlockBehaviour.Properties.of().mapColor(Blocks.STONE.defaultMapColor());
+            "#,
+            None,
+        ),
+        (
+            "map_color_by_state",
+            "saved = Blocks.OAK_LOG.defaultMapColor(); if (saved == MapColor.WOOD) saved = null;",
+            Some("net/minecraft/world/level/block/Block#defaultMapColor"),
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/Colors.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.world.item.DyeColor;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.material.MapColor;
+public class Colors {{
+    static Object saved;
+    private static void same(Object got, Object want) {{
+        if (got != want) throw new AssertionError(got + " is not " + want);
+    }}
+    public void onInitialize() {{ {body} }}
+}}"#
+            ),
+        );
+        let report = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failures = report["failed"].as_array().unwrap();
+        let Some(call) = refused else {
+            assert!(failures.is_empty(), "{name}: {report}");
+            assert_eq!(hotspot_counts(&report), [], "{name}: {report}");
+            continue;
+        };
+        assert_eq!(failures.len(), 1, "{name}: {report}");
+        assert!(
+            failures[0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("unknown native host call {call}")),
+            "{name}: {report}"
+        );
+    }
+}
+
+/// Each `ArmorMaterials` constant is one real record holding what `ArmorMaterials.<clinit>` gave
+/// it: Wover's armor tiers copy the values into materials of their own.
+#[test]
+fn vanilla_armor_materials_are_one_record_each_with_their_values() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "armor-materials";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let jar = build_mod_jar_with_cp(
+        &s.dir.join(tag),
+        "armor_materials",
+        &cp,
+        "fabric",
+        "probe/Materials.java",
+        r#"package probe;
+import java.util.*;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.tags.ItemTags;
+import net.minecraft.world.item.equipment.*;
+public class Materials {
+    private static void check(boolean ok, Object what) {
+        if (!ok) throw new AssertionError(what);
+    }
+    private static void row(ArmorMaterial got, int durability, int enchantment, float toughness,
+            float resistance, int... defense) {
+        check(got.durability() == durability && got.enchantmentValue() == enchantment, durability);
+        check(got.toughness() == toughness && got.knockbackResistance() == resistance, toughness);
+        // makeDefense's order: boots, leggings, chestplate, helmet, body.
+        var types = List.of(ArmorType.BOOTS, ArmorType.LEGGINGS, ArmorType.CHESTPLATE,
+            ArmorType.HELMET, ArmorType.BODY);
+        check(got.defense().getClass() == EnumMap.class && got.defense().size() == 5, "map");
+        for (int i = 0; i < 5; i++) {
+            check(got.defense().get(types.get(i)) == defense[i], types.get(i).name());
+        }
+    }
+    public void onInitialize() throws Exception {
+        row(ArmorMaterials.LEATHER, 5, 15, 0f, 0f, 1, 2, 3, 1, 3);
+        row(ArmorMaterials.COPPER, 11, 8, 0f, 0f, 1, 3, 4, 2, 4);
+        row(ArmorMaterials.CHAINMAIL, 15, 12, 0f, 0f, 1, 4, 5, 2, 4);
+        row(ArmorMaterials.IRON, 15, 9, 0f, 0f, 2, 5, 6, 2, 5);
+        row(ArmorMaterials.GOLD, 7, 25, 0f, 0f, 1, 3, 5, 2, 7);
+        row(ArmorMaterials.DIAMOND, 33, 10, 2f, 0f, 3, 6, 8, 3, 11);
+        row(ArmorMaterials.TURTLE_SCUTE, 25, 9, 0f, 0f, 2, 5, 6, 2, 5);
+        row(ArmorMaterials.NETHERITE, 37, 15, 3f, 0.1f, 3, 6, 8, 3, 19);
+        row(ArmorMaterials.ARMADILLO_SCUTE, 4, 10, 0f, 0f, 3, 6, 8, 3, 11);
+        var iron = ArmorMaterials.IRON;
+        check(iron == ArmorMaterials.IRON && iron != ArmorMaterials.GOLD, "identity");
+        check(iron.defense() == iron.defense(), "one map");
+        check(iron.equipSound() == SoundEvents.ARMOR_EQUIP_IRON, "sound");
+        check(ArmorMaterials.CHAINMAIL.equipSound() == SoundEvents.ARMOR_EQUIP_CHAIN, "chain");
+        check(ArmorMaterials.ARMADILLO_SCUTE.equipSound() == SoundEvents.ARMOR_EQUIP_WOLF, "wolf");
+        check(iron.repairIngredient() == ItemTags.REPAIRS_IRON_ARMOR, "repair");
+        check(ArmorMaterials.TURTLE_SCUTE.repairIngredient() == ItemTags.REPAIRS_TURTLE_HELMET, "turtle");
+        check(iron.assetId() == EquipmentAssets.IRON, "asset");
+        // Wover walks the interface's fields, in declaration order.
+        var walked = new ArrayList<Object>();
+        for (var field : ArmorMaterials.class.getFields()) walked.add(field.get(null));
+        check(walked.equals(List.of(ArmorMaterials.LEATHER, ArmorMaterials.COPPER,
+            ArmorMaterials.CHAINMAIL, iron, ArmorMaterials.GOLD, ArmorMaterials.DIAMOND,
+            ArmorMaterials.TURTLE_SCUTE, ArmorMaterials.NETHERITE,
+            ArmorMaterials.ARMADILLO_SCUTE)), "walk");
+        // The map is the record's own and can be written, as in the game.
+        var copy = new ArmorMaterial(iron.durability(), iron.defense(), 1, iron.equipSound(),
+            iron.toughness(), iron.knockbackResistance(), iron.repairIngredient(), iron.assetId());
+        copy.defense().put(ArmorType.BODY, 9);
+        check(ArmorMaterials.IRON.defense().get(ArmorType.BODY) == 9, "shared map");
+    }
+}"#,
+    );
+    let report = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &jar,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(hotspot_counts(&report), [], "{report}");
+}
+
+/// `Field.get` of a game constant is the mod's own read of it: the same value, and the same count
+/// and refusal when the value is not known.
+#[test]
+fn a_reflective_read_of_a_game_constant_is_the_direct_read() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "reflected-constants";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let by_block = "net/minecraft/world/item/Item#BY_BLOCKLjava/util/Map;";
+    for (name, body, count, refused) in [
+        (
+            "reflected_known",
+            r#"
+            if (Items.class.getField("STONE").get(null) != Items.STONE) throw new AssertionError("item");
+            if (Items.class.getField("STONE").get("ignored") != Items.STONE) throw new AssertionError("receiver");
+            "#,
+            0,
+            None,
+        ),
+        (
+            "reflected_counted",
+            r#"((java.util.Map<?, ?>) Item.class.getField("BY_BLOCK").get(null)).size();"#,
+            1,
+            Some(by_block),
+        ),
+        // A constant's instance field is not this read.
+        (
+            "reflected_private",
+            r#"
+            var field = ToolMaterial.class.getDeclaredField("durability");
+            saved = field.get(ToolMaterial.IRON);
+            "#,
+            0,
+            Some("net/minecraft/world/item/ToolMaterial#durability"),
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/Reflected.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.world.item.*;
+public class Reflected {{
+    static Object saved;
+    public void onInitialize() throws Exception {{ {body} }}
+}}"#
+            ),
+        );
+        let report = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failures = report["failed"].as_array().unwrap();
+        let counted: Vec<_> = (count > 0)
+            .then(|| (by_block.to_owned(), count))
+            .into_iter()
+            .collect();
+        assert_eq!(hotspot_counts(&report), counted, "{name}: {report}");
+        match refused {
+            None => assert!(failures.is_empty(), "{name}: {report}"),
+            Some(what) => {
+                assert_eq!(failures.len(), 1, "{name}: {report}");
+                assert!(
+                    failures[0].as_str().unwrap().contains(what),
+                    "{name}: {report}"
+                );
+            }
+        }
+    }
+}
+
 /// Wover's marker blocks put their own item in `Item.BY_BLOCK`. The map is a counted read, and
 /// only a mod's own row can be written to it.
 #[test]
