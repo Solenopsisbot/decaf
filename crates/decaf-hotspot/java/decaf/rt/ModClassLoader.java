@@ -109,8 +109,11 @@ public class ModClassLoader extends URLClassLoader {
      */
     private final TweakSites tweaks;
     private final RewriteCache rewriteCache;
-    /** Classes whose defined bytes are not their jar's: Mixin changed them. */
-    private final Set<String> wovenClasses = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** The defined bytes of the classes that are not made again from their jar: Mixin wrote or
+     *  changed them, or its selection was open. */
+    private final Map<String, byte[]> ownBytes = new java.util.concurrent.ConcurrentHashMap<>();
+    /** What the other classes were defined from, as a checksum: {@link #definedBytes} makes them again. */
+    private final Map<String, Long> definedSums = new java.util.concurrent.ConcurrentHashMap<>();
     /** Same resource snapshot for a subclass rewrite decision and its cache key. */
     protected final boolean cacheResourceVisible;
     private final ClassFile plainClassFile = ClassFile.of();
@@ -514,22 +517,33 @@ public class ModClassLoader extends URLClassLoader {
 
     /**
      * The bytes this loader defined {@code name} from, for reading a frame's bytecode index, or
-     * null when they are not at hand: Mixin changed the class, or its selection is open.
+     * null when they are not at hand.
      */
     public byte[] definedBytes(String name) {
+        byte[] own = ownBytes.get(name);
+        if (own != null) return own;
         URL url = findResource(name.replace('.', '/') + ".class");
-        if (url == null || wovenClasses.contains(name)) return null;
+        if (url == null) return null;
         try (InputStream in = openResource(url)) {
             byte[] bytes = in.readAllBytes();
-            // While a cached rewrite would not be this class's own, neither is one made now.
-            if (!inputs.cacheable()) return null;
+            Long sum = definedSums.get(name);
+            if (sum == null) return null;
+            // After a late config the cache is another selection's.
             String key = RewriteCache.key(url, null);
-            var cache = rewriteCache.forClass(key);
+            var cache = inputs.cacheable() ? rewriteCache.forClass(key) : null;
             byte[] kept = cache == null ? null : cache.lookup(key, bytes);
-            return kept != null ? kept : rewriteClass(bytes);
+            if (kept == null) kept = rewriteClass(bytes);
+            // A rewrite made now can read what a later weave changed. It is then not this class's.
+            return sum == sum(kept) ? kept : null;
         } catch (IOException e) {
             return null;
         }
+    }
+
+    private static long sum(byte[] bytes) {
+        var sum = new java.util.zip.CRC32C();
+        sum.update(bytes);
+        return (long) bytes.length << 32 | sum.getValue();
     }
 
     private Class<?> find(String name) throws ClassNotFoundException {
@@ -541,6 +555,7 @@ public class ModClassLoader extends URLClassLoader {
             if (rawGen == null) throw new ClassNotFoundException(name);
             byte[] generated = timedTransform(rawGen);
             refuseUntweakedDefinition(generated);
+            ownBytes.put(name, generated);
             return timedDefine(name, generated, generated != rawGen, null);
         }
         byte[] bytes;
@@ -588,7 +603,6 @@ public class ModClassLoader extends URLClassLoader {
                 if (mixin != null) merged.put(methodKey(method), mixin);
             }
             String internal = name.replace('.', '/');
-            wovenClasses.add(name);
             key += "\nmixin " + ClassInputs.digest(woven);
             // H7: H6's hierarchy queries read the woven class, mixin-added supertypes included.
             inputs.woven(internal, woven);
@@ -605,6 +619,8 @@ public class ModClassLoader extends URLClassLoader {
         }
         recordTransformNanos(System.nanoTime() - t0);
         refuseUntweakedDefinition(bytes);
+        if (!unchanged || !inputs.cacheable()) ownBytes.put(name, bytes);
+        else definedSums.put(name, sum(bytes));
         Class<?> defined = timedDefine(name, bytes, bytes != woven, url);
         rememberCodecName(defined, bytes);
         integerBounds.record(defined, bytes);
@@ -629,6 +645,7 @@ public class ModClassLoader extends URLClassLoader {
         if (runtime != null) throw Bridge.refuse(source.replace('.', '/') + " references Decaf's runtime class " + runtime);
         byte[] rewritten = timedTransform(bytes);
         refuseUntweakedDefinition(rewritten);
+        ownBytes.put(name, rewritten);
         Class<?> defined = timedDefine(name, rewritten, rewritten != bytes, null);
         ModThreads.recordClassOwner(defined, url.toString());
         return defined;
