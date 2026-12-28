@@ -106,6 +106,8 @@ public class ModClassLoader extends URLClassLoader {
      */
     private final TweakSites tweaks;
     private final RewriteCache rewriteCache;
+    /** Classes whose defined bytes are not their jar's: Mixin changed them. */
+    private final Set<String> wovenClasses = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** Same resource snapshot for a subclass rewrite decision and its cache key. */
     protected final boolean cacheResourceVisible;
     private final ClassFile plainClassFile = ClassFile.of();
@@ -507,6 +509,26 @@ public class ModClassLoader extends URLClassLoader {
         }
     }
 
+    /**
+     * The bytes this loader defined {@code name} from, for reading a frame's bytecode index, or
+     * null when they are not at hand: Mixin changed the class, or its selection is open.
+     */
+    public byte[] definedBytes(String name) {
+        URL url = findResource(name.replace('.', '/') + ".class");
+        if (url == null || wovenClasses.contains(name)) return null;
+        try (InputStream in = openResource(url)) {
+            byte[] bytes = in.readAllBytes();
+            // While a cached rewrite would not be this class's own, neither is one made now.
+            if (!inputs.cacheable()) return null;
+            String key = RewriteCache.key(url, null);
+            var cache = rewriteCache.forClass(key);
+            byte[] kept = cache == null ? null : cache.lookup(key, bytes);
+            return kept != null ? kept : rewriteClass(bytes);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     private Class<?> find(String name) throws ClassNotFoundException {
         String path = name.replace('.', '/') + ".class";
         URL url = findResource(path);
@@ -563,6 +585,7 @@ public class ModClassLoader extends URLClassLoader {
                 if (mixin != null) merged.put(methodKey(method), mixin);
             }
             String internal = name.replace('.', '/');
+            wovenClasses.add(name);
             key += "\nmixin " + ClassInputs.digest(woven);
             // H7: H6's hierarchy queries read the woven class, mixin-added supertypes included.
             inputs.woven(internal, woven);
