@@ -2574,6 +2574,25 @@ fn needs_server_level(member: &MemberSummary) -> bool {
             .contains("Lnet/minecraft/server/level/ServerLevel;")
 }
 
+/// Whether `member` is a handler that is given the builder of the client's built-in block models.
+/// Its constructor is private, and only `createBlockModels(BlockColors)` calls it (javap of 26.3).
+/// `Minecraft.<init>` makes the block colors, and the model manager that uses them, long after
+/// Fabric's hook has run the entrypoints. So the handler has not run while one does, unless a mod
+/// calls `createBlockModels` itself ([`BLOCK_MODELS`]).
+fn needs_block_models(member: &MemberSummary) -> bool {
+    matches!(member.role, Role::Injector(_))
+        && member
+            .descriptor
+            .contains("Lnet/minecraft/client/renderer/block/BuiltInBlockModels$Builder;")
+}
+
+/// The call that makes the builder of [`needs_block_models`].
+const BLOCK_MODELS: (&str, &str, &str) = (
+    "net/minecraft/client/renderer/block/BuiltInBlockModels",
+    "createBlockModels",
+    "(Lnet/minecraft/client/color/block/BlockColors;)Ljava/util/Map;",
+);
+
 /// Whether `member` is given a `Level`: none exists before the last entrypoint has returned, so
 /// the member has not run while an entrypoint does.
 fn needs_level(member: &MemberSummary) -> bool {
@@ -4465,7 +4484,8 @@ impl StdHost {
     /// field `item`. The rows are the ones `Items.<clinit>` puts with `BlockItem.registerBlocks`.
     /// So no Mixin may have code in one of these methods or in `Items`, store the field, or name
     /// the map, and none may give a block class its own `asItem`. A handler that is given a
-    /// `ServerLevel` may name the map: no level exists before the last entrypoint has returned.
+    /// `ServerLevel` may name the map: no level exists before the last entrypoint has returned. So
+    /// may one that is given the client's block model builder, until a mod asks for those models.
     /// What a mod's own code puts in the map is not asked here (`vanilla_block_item.rs`).
     /// `Absent`: true; `Pending`: false.
     pub(crate) fn vanilla_block_items_kept(&self) -> bool {
@@ -4480,6 +4500,15 @@ impl StdHost {
             GameMixins::Selected(selection) => selection,
         };
         let none = |_: &str| false;
+        let (owner, name, descriptor) = BLOCK_MODELS;
+        let models_asked = crate::Host::counted_unknown_method_calls(
+            self,
+            &MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            },
+        ) != 0;
         let names_map = |m: &SelectedMixin| {
             m.summary
                 .members
@@ -4489,6 +4518,7 @@ impl StdHost {
                         && member.selectors.iter().any(|s| s.may_select("BY_BLOCK"))
                         && m.summary.targets.iter().any(|target| target == ITEM)
                         || !needs_server_level(member)
+                            && !(needs_block_models(member) && !models_asked)
                             && member.effects.reads.iter().any(|f| f.name == "BY_BLOCK")
                 })
                 .map(|member| format!("{} reads the map", member.name))
@@ -7988,6 +8018,7 @@ mod tests {
         const ITEM: &str = "net.minecraft.world.item.Item";
         const BLOCK: &str = "net.minecraft.world.level.block.Block";
         const LEVEL: &str = "net.minecraft.server.level.ServerLevel";
+        const MODELS: &str = "net.minecraft.client.renderer.block.BuiltInBlockModels";
         let map = "@Shadow @Final public static java.util.Map BY_BLOCK;";
         let head = |method: &str| {
             format!(
@@ -8011,6 +8042,22 @@ mod tests {
                 ITEM,
                 format!(
                     "public class NAME {{ {map} @Inject(method = \"use\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {{ BY_BLOCK.clear(); }} }}"
+                ),
+                false,
+            ),
+            (
+                "RowsModels",
+                MODELS,
+                format!(
+                    "public class NAME {{ @Inject(method = \"addDefaults\", at = @At(\"TAIL\")) private static void hook({MODELS}.Builder builder, CallbackInfo ci) {{ {ITEM}.BY_BLOCK.clear(); }} }}"
+                ),
+                true,
+            ),
+            (
+                "RowsModelsRead",
+                MODELS,
+                format!(
+                    "public class NAME {{ @Inject(method = \"addDefaults\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) {{ {ITEM}.BY_BLOCK.clear(); }} }}"
                 ),
                 false,
             ),
@@ -8050,7 +8097,13 @@ mod tests {
         )];
         sources.push((
             "net/minecraft/world/item/Item.java".to_owned(),
-            "package net.minecraft.world.item; public class Item {}".to_owned(),
+            "package net.minecraft.world.item; public class Item { public static java.util.Map BY_BLOCK; }"
+                .to_owned(),
+        ));
+        sources.push((
+            "net/minecraft/client/renderer/block/BuiltInBlockModels.java".to_owned(),
+            "package net.minecraft.client.renderer.block; public class BuiltInBlockModels { public static class Builder {} }"
+                .to_owned(),
         ));
         sources.extend(
             rows.iter()
@@ -8065,6 +8118,21 @@ mod tests {
             let mut host = StdHost::new();
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
             assert_eq!(host.vanilla_block_items_kept(), kept, "{name}");
+            // A mod that builds the client's block models itself runs their handlers.
+            let (owner, method, descriptor) = BLOCK_MODELS;
+            let models = MethodRef {
+                owner: owner.into(),
+                name: method.into(),
+                descriptor: descriptor.into(),
+            };
+            crate::Host::invoke(&mut host, &models, &[Value::Ref(None)]).unwrap();
+            assert_eq!(crate::Host::counted_unknown_method_calls(&host, &models), 1);
+            let kept = kept && name != "RowsModels";
+            assert_eq!(
+                host.vanilla_block_items_kept(),
+                kept,
+                "{name} after its models"
+            );
         }
         let mut host = StdHost::new();
         assert!(host.vanilla_block_items_kept());
