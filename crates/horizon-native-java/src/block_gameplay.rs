@@ -15,8 +15,11 @@
 //! the piston's push facts, the block's sound row and its light row. Its exported tables give all
 //! 35,723 states of the real 26.3 game the same values as the game's own getters.
 //!
+//! `lightLevel` always takes a function; one whose whole body is a constant is a constant too
+//! ([`StdHost::constant_light`]).
+//!
 //! What is not known keeps the registration's omission count: a function of the state
-//! (`mapColor(Function)`, `lightLevel`), a dye, a mod's own `SoundType`, a counted read's
+//! (`mapColor(Function)`, any other `lightLevel`), a dye, a mod's own `SoundType`, a counted read's
 //! placeholder, a copy of a block the host cannot read, a field written directly, a NeoForge
 //! surface, and a value the launch's Mixins may change on its way ([`StdHost::block_setting_kept`]).
 use std::collections::BTreeMap;
@@ -28,9 +31,9 @@ use crate::block_map_color::{
 };
 use crate::builder_settings::BuilderSettings;
 use crate::{
-    BLOCK_CLASS, BLOCK_PROPERTIES_CLASS, BLOCK_PROPERTIES_DESC, Host, HostKind, MethodRef, StdHost,
-    Value, block_map_color, bootstrap_constants, builder_row_mut, expect_ref, game_enum_constants,
-    jar_object, vanilla_block_use_methods,
+    BLOCK_CLASS, BLOCK_PROPERTIES_CLASS, BLOCK_PROPERTIES_DESC, GameMixins, Host, HostKind,
+    MethodRef, StdHost, Value, block_map_color, bootstrap_constants, builder_row_mut,
+    callback_marker, expect_ref, game_enum_constants, jar_object, vanilla_block_use_methods,
 };
 
 /// `SoundType` constant and the vanilla block of 26.3 whose states all have it, from a boot of the
@@ -313,10 +316,53 @@ impl StdHost {
         let Some((setting, mut value)) = written(setter, args) else {
             return;
         };
+        if setting == Setting::Light {
+            value.light = self.constant_light(args);
+        }
         if self.is_neoforge_game_classes() {
             value = Recorded::UNKNOWN;
         }
         self.record_block_setting(marker, setting, &value);
+    }
+
+    /// Whether no Mixin of the pack targets the mod class `class`, so that its methods are its
+    /// jar's. The gate for game classes does not list Mixins on a mod's class: the launch's own
+    /// answers do ([`Self::launch_mixin_decisions`]), or the pack map where there is no launch.
+    fn mod_class_unmixed(&self, class: &str) -> bool {
+        self.pack_mixin_configs(class).is_empty()
+            && match self.launch_mixin_decisions() {
+                Some(launch) => launch.complete(class) && launch.mixins_targeting(class).is_empty(),
+                None => matches!(self.game_mixins(), GameMixins::Absent),
+            }
+    }
+
+    /// The light of every state when the function `lightLevel` was given is a lambda whose whole
+    /// body returns one constant, 0 to 15 (`state -> 15`). One that reads the state, captures a
+    /// value, or stands in a class a Mixin of the pack targets gives none.
+    fn constant_light(&self, args: &[Value]) -> Option<u8> {
+        const SAM: &str = "java/util/function/ToIntFunction";
+        const BODY: &str = "(Lnet/minecraft/world/level/block/state/BlockState;)I";
+        let [function] = args else {
+            return None;
+        };
+        let lambda = callback_marker::lambda_of(function)?;
+        let target = &lambda.target;
+        if lambda.sam != SAM || !lambda.captures.is_empty() || target.descriptor != BODY {
+            return None;
+        }
+        let file = self.linked_classes.get(&target.owner)?;
+        if !self.mod_class_unmixed(&target.owner) {
+            return None;
+        }
+        let method = file.method(&target.name, BODY)?;
+        let level = match method.code.as_deref()? {
+            // iconst_0 to iconst_5, then ireturn.
+            &[constant @ 0x03..=0x08, 0xac] => constant - 0x03,
+            // bipush, then ireturn.
+            &[0x10, level, 0xac] => level,
+            _ => return None,
+        };
+        (method.is_static() && level <= 15).then_some(level)
     }
 
     /// Record `setting` of `marker`'s builder as `value` has it. A call that changes nothing
@@ -429,7 +475,7 @@ impl StdHost {
             {
                 return Some(false);
             }
-            if !self.pack_mixin_configs(class).is_empty() {
+            if !self.mod_class_unmixed(class) {
                 return None;
             }
             class = &file.super_name;
@@ -596,7 +642,7 @@ mod tests {
     use crate::builder_settings::uncarried;
     use crate::content::{ContentDeclaration, declarations};
     use crate::mixin_handlers::testing::javac;
-    use crate::{ClassFile, GameMixins, HostRef, RegistryDeclaration, Selection};
+    use crate::{ClassFile, HostRef, LaunchMixinDecisions, RegistryDeclaration, Selection};
 
     /// `new Block(builder)`, of exactly that class.
     fn block(host: &mut StdHost, builder: &Value, id: &str, serial: usize) -> Value {
@@ -792,6 +838,111 @@ mod tests {
                 "{setting:?} {args:?}"
             );
         }
+    }
+
+    fn launch_with(host: &mut StdHost, row: &str) {
+        host.set_launch_mixin_decisions(LaunchMixinDecisions::parse(&[row.to_owned()]).unwrap());
+    }
+
+    /// The launch's Mixins on a mod's block class may give it a `getSoundType` of its own.
+    #[test]
+    fn a_mixin_on_the_mods_own_class_withholds_its_sounds() {
+        let Some(classes) = sources(&[(
+            "demo/Quiet",
+            "public class Quiet extends net.minecraft.world.level.block.Block {}".into(),
+        )]) else {
+            return;
+        };
+        for (row, known) in [
+            ("demo.OtherMixin\t1\tdemo.Other", true),
+            ("demo.QuietMixin\t1\tdemo.Quiet", false),
+            ("demo.QuietMixin\t0\tdemo.Quiet", false),
+            ("?\tdemo.Quiet", false),
+            ("*\tglobal", false),
+        ] {
+            let mut host = StdHost::new();
+            host.link_classes("fixture", [classes["demo/Quiet"].clone()])
+                .unwrap();
+            launch_with(&mut host, row);
+            own_class(&mut host, "demo/Quiet", true);
+            let (stated, counted) = stated(&host);
+            assert_eq!(stated.contains_key("sounds"), known, "{row}");
+            assert_eq!(
+                counted.contains(&key(Setting::Sound).to_owned()),
+                !known,
+                "{row}"
+            );
+        }
+    }
+
+    /// `state -> 15` is one value for every state. A body that does anything else is not.
+    #[test]
+    fn a_constant_light_function_is_declared() {
+        let state = "net.minecraft.world.level.block.state.BlockState";
+        let bodies = [
+            ("dark", "return 0;", Some("0")),
+            ("dim", "return 5;", Some("5")),
+            ("full", "return 15;", Some("15")),
+            ("over", "return 16;", None),
+            ("under", "return -1;", None),
+            ("reads", "return s.hashCode();", None),
+            ("branches", "return s == null ? 0 : 15;", None),
+        ];
+        let methods: String = bodies
+            .iter()
+            .map(|(name, body, _)| format!("static int {name}({state} s) {{ {body} }} "))
+            .collect();
+        let classes = [
+            (
+                "demo/Lights",
+                format!("public class Lights {{ {methods} }}"),
+            ),
+            (
+                "demo/Mixed",
+                format!("public class Mixed {{ static int full({state} s) {{ return 15; }} }}"),
+            ),
+        ];
+        let Some(classes) = sources(&classes) else {
+            return;
+        };
+        let light = |owner: &str, method: &str, captures: &str, link: bool| {
+            let mut host = StdHost::new();
+            launch_with(&mut host, "demo.LampMixin\t1\tdemo.Mixed");
+            if link {
+                host.link_classes("fixture", [classes[owner].clone()])
+                    .unwrap();
+            }
+            let props = builder(&mut host);
+            let function = callback_marker::lambda_from_text(
+                "demo/Lights#<clinit>",
+                0,
+                "java/util/function/ToIntFunction",
+                &format!("{owner}#{method}(Lnet/minecraft/world/level/block/state/BlockState;)I"),
+                captures,
+            );
+            set(&mut host, &props, "lightLevel", LIGHT, &[function]);
+            let built = block(&mut host, &props, "lamp", 1);
+            register(&mut host, "lamp", &built);
+            let (stated, counted) = stated(&host);
+            let light = stated.get("light").cloned();
+            let expected: Vec<String> = light
+                .is_none()
+                .then(|| key(Setting::Light).to_owned())
+                .into_iter()
+                .collect();
+            assert_eq!(counted, expected, "{owner} {method}");
+            light
+        };
+        for (method, _, expected) in bodies {
+            assert_eq!(
+                light("demo/Lights", method, "", true).as_deref(),
+                expected,
+                "{method}"
+            );
+        }
+        assert_eq!(light("demo/Lights", "full", "i1", true), None);
+        assert_eq!(light("demo/Lights", "full", "", false), None);
+        assert_eq!(light("demo/Mixed", "full", "", true), None);
     }
 
     /// Two setters the host does not model may have written any of them.

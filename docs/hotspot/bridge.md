@@ -812,7 +812,8 @@ Seven settings reach the game (`block_gameplay.rs`): map color, sounds, light,
 piston reaction, note block instrument, lava ignition and `replaceable`. When a
 builder was given a constant, or nothing at all, every state has that one value,
 and the declaration states it as Sunrise's `BlockProperties` field of the same
-name. It is not counted then. The sounds are stated as a vanilla block that has
+name. It is not counted then. A `lightLevel` function is one when its whole body
+returns a constant (`state -> 15`). The sounds are stated as a vanilla block that has
 the same `SoundType` constant (`sound_blocks_26_3.tsv`), and only when no class
 of the block overrides `getSoundType`. Counted as before: a function of the
 state, a dye, a mod's own `SoundType`, a placeholder, a value copied from a block
