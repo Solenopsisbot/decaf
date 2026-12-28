@@ -112,7 +112,10 @@ public final class HashOrder {
 
         /** Whether {@code walk} is this loop, still running. Its order may have been looked up once. */
         boolean is(Walk walk) {
-            if (cursor != null || walk.cursor != null) return cursor != null && cursor.refersTo(walk.cursor);
+            if (cursor != null || walk.cursor != null) {
+                // A collected iterator refers to null, which is not the iterator of a loop that has none.
+                return cursor != null && walk.cursor != null && cursor.refersTo(walk.cursor);
+            }
             return table.refersTo(walk.table) && frame.equals(walk.frame) && same(below, walk.below)
                     && !back(at, walk.at);
         }

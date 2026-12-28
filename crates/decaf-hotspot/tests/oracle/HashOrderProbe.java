@@ -221,6 +221,12 @@ public class HashOrderProbe {
                 register(name);
             }
         });
+        // The first loop's iterator is gone, and the second has none.
+        steps("after a collection", "identity hash", "000111", new int[] {0, 1, 2, 0, 1, 2}, () -> {
+            each(kinds);
+            System.gc();
+            own.forEach((k, v) -> register(k));
+        });
         steps("removing in a step", "identity hash", "000000", new int[] {0, 0, 1, 1, 2, 2}, () -> {
             var copy = new HashSet<>(kinds);
             for (var it = copy.iterator(); it.hasNext();) { register(it.next()); it.remove(); register("x"); }
