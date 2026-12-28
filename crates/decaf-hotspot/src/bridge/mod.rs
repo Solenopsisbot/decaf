@@ -54,6 +54,7 @@ mod player_identity;
 mod poi_types;
 mod registration_effects;
 mod registration_lookup;
+pub(crate) mod registration_order;
 mod registry_keys;
 mod reload_listeners;
 mod root_stream;
@@ -212,6 +213,8 @@ pub struct State {
     /// None without pinned registry sync. Some(true) only while inside
     /// a server-side Fabric main initializer.
     registry_initialization: Option<bool>,
+    /// The registrations made in a loop whose order Java does not fix (`registration_order.rs`).
+    registration_order: registration_order::Open,
     /// The pinned registry sync archive delays the registry freeze on this launch. Unlike
     /// `registry_initialization`, this also covers a client.
     delayed_freeze: bool,
@@ -1661,7 +1664,9 @@ pub(crate) fn worker_boundary<'l, T: Copy>(
         {
             return fallback;
         }
-        body(env)
+        let out = body(env);
+        registration_order::observe(env);
+        out
     })
 }
 
@@ -2207,7 +2212,11 @@ fn borrow_active_state<const CHARGE: bool, R>(
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let b = state.unknown_count();
                     before = Some(b);
+                    let rows = state.backend.host().registrations().len();
                     let answer = f(&mut *state);
+                    if state.backend.session.is_some() {
+                        registration_order::added(rows, state.backend.host().registrations().len());
+                    }
                     let delta = if CHARGE {
                         state.unknown_count().saturating_sub(b) as u64
                     } else {
@@ -2586,6 +2595,7 @@ impl State {
             loader_exact,
             empty_server_arguments: false,
             registry_initialization: None,
+            registration_order: Default::default(),
             delayed_freeze: false,
             before_freeze: false,
             entity_types: entity_freeze::Window::default(),

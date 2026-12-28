@@ -290,6 +290,21 @@ impl Runtime {
         opts: &str,
         args: &[&str],
     ) -> (Value, String, String) {
+        self.run_output_with(cwd, jars, stage, parent, opts, args, &[])
+    }
+
+    /// [`Self::run_output`] with these variables added to the driver's environment.
+    #[allow(clippy::too_many_arguments)]
+    fn run_output_with(
+        &self,
+        cwd: &Path,
+        jars: &[&Path],
+        stage: &str,
+        parent: &[&Path],
+        opts: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Value, String, String) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
         if let Some(dir) = &self.selection_cache {
             cmd.env("DECAF_CACHE_DIR", dir)
@@ -304,6 +319,7 @@ impl Runtime {
             .arg("--facts")
             .arg(&self.facts)
             .env("DECAF_SPIKE_FACTS", "1")
+            .envs(env.iter().copied())
             .args(args)
             .args(jars)
             .output()
@@ -1850,10 +1866,168 @@ public class Early {
     }
 }
 
-/// A client's config plugin asks Netty for the OS and the VM while Mixin selects, as C2ME's does.
-/// With the pinned client the real answers count but leave the files known, whatever `TMPDIR`
-/// says. The queue C2ME asks for next,
-/// another thread, an entrypoint, a changed temporary directory and a
+/// XaeroPlus makes two temporary files and moves one onto the other to see whether the disk can.
+/// The names are random, so making them counts. The move does not depend on the names. Once
+/// anything may have touched the files, or where the directory is another one, the old rule holds:
+/// a counted `File` cannot be used.
+#[test]
+fn two_new_temporary_files_move_onto_each_other() {
+    let work = work("temp-files");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.io.File;
+import java.nio.file.*;
+import static java.nio.file.StandardCopyOption.*;
+public class Main {
+    static File make() throws Exception {
+        File made = File.createTempFile("move-test", "end");
+        made.deleteOnExit();
+        return made;
+    }
+    static void move(File from, File to, CopyOption... options) throws Exception {
+        Path source = from.toPath(), target = to.toPath();
+        if (Files.move(source, target, options) != target) throw new AssertionError("target");
+    }
+    public static void run() throws Exception {
+        Path known = Path.of("config/probe.txt");
+        Files.writeString(known, "known");
+        File one = make(), two = make();
+        if (!one.getPath().matches("/tmp/move-test[0-9]+end") || one.equals(two))
+            throw new AssertionError("name " + one);
+        if (!File.createTempFile("abc", null).getName().matches("abc[0-9]+\\.tmp"))
+            throw new AssertionError("default suffix");
+        move(one, two, ATOMIC_MOVE, REPLACE_EXISTING);
+        move(two, make(), REPLACE_EXISTING, ATOMIC_MOVE);
+        throw new AssertionError("OBSERVED " + Files.readString(known));
+    }
+    // The source is gone after the first move.
+    public static void twice() throws Exception {
+        File one = make(), two = make();
+        move(one, two, ATOMIC_MOVE);
+        move(one, two, ATOMIC_MOVE);
+    }
+    // This one copies when the disk cannot rename.
+    public static void plain() throws Exception { move(make(), make(), REPLACE_EXISTING); }
+    public static void itself() throws Exception { File one = make(); move(one, one, ATOMIC_MOVE); }
+    public static void deleted() throws Exception {
+        File one = make(), two = make();
+        one.delete();
+        move(one, two, ATOMIC_MOVE);
+    }
+    public static void counted() throws Exception {
+        File one = make(), two = make();
+        Runtime.getRuntime().freeMemory();
+        move(one, two, ATOMIC_MOVE);
+    }
+    public static void other() throws Exception {
+        move(make(), new File("/tmp/move-test1end"), ATOMIC_MOVE);
+    }
+    public static void shortPrefix() throws Exception { File.createTempFile("ab", "end"); }
+    public static void nested() throws Exception { File.createTempFile("a/b/move", "end"); }
+    public static void directory() throws Exception {
+        File.createTempFile("move-test", "end", new File("config"));
+    }
+    public static void property() throws Exception {
+        try { System.setProperty("java.io.tmpdir", "config"); } catch (Error refused) {}
+        make();
+    }
+    public static void worker() throws Exception {
+        Thread t = new Thread(() -> { try { make(); } catch (Exception e) { throw new Error(e); } });
+        t.start(); t.join();
+    }
+    public static void exit() { new File("config/probe.txt").deleteOnExit(); }
+}"#,
+    )]);
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let launch = |method: &str, opts: &str, args: &[&str]| {
+        let jar = rt.jar(
+            "temp.jar",
+            json!({"schemaVersion":1,"id":"temp","version":"1",
+            "entrypoints":{"main":[format!("demo.Main::{method}")]}}),
+            &["demo/Main"],
+            vec![],
+        );
+        // Spelled out, because an inherited JAVA_TOOL_OPTIONS can name another directory. The last
+        // -D wins, so `opts` can still change it.
+        let opts = format!("-Djava.io.tmpdir=/tmp {opts}");
+        rt.run_output(&rt.work, &[&jar], "fabric", &parent, &opts, args)
+            .0
+    };
+    const CREATE: &str =
+        "java/io/File#createTempFile(Ljava/lang/String;Ljava/lang/String;)Ljava/io/File;";
+    const MOVE: &str = "java/nio/file/Files#move(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;";
+    let calls = |report: &Value| -> Vec<String> {
+        report["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[0].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let unknown =
+        |report: &Value| report["fabric_boot"]["after_entrypoints"]["root_unknown"].clone();
+
+    let before: std::collections::BTreeSet<_> = temporary("move-test");
+    let good = launch("run", "", &[]);
+    assert_eq!(observed(&good), "known", "{good}");
+    assert_eq!(good["unknown_host_calls"], json!([[CREATE, 4]]), "{good}");
+    assert_eq!(unknown(&good), false, "{good}");
+    // Nothing is made on this machine.
+    assert_eq!(temporary("move-test"), before);
+
+    for method in ["twice", "plain", "itself", "deleted", "counted", "other"] {
+        let report = launch(method, "", &[]);
+        assert!(
+            calls(&report).iter().any(|c| c == MOVE),
+            "{method}: {report}"
+        );
+        assert_eq!(unknown(&report), true, "{method}: {report}");
+    }
+    for (method, opts, args) in [
+        ("shortPrefix", "", &[][..]),
+        ("nested", "", &[]),
+        ("directory", "", &[]),
+        ("property", "", &[]),
+        ("worker", "", &[]),
+        (
+            "run",
+            "-Djava.io.tmpdir=/tmp/../tmp",
+            &["--fabric-undeclared"],
+        ),
+    ] {
+        let report = launch(method, opts, args);
+        assert_eq!(unknown(&report), true, "{method}: {report}");
+        assert!(
+            report
+                .to_string()
+                .contains("unknown value from counted host call java/io/File#createTempFile"),
+            "{method}: {report}"
+        );
+    }
+    let exit = launch("exit", "", &[]);
+    assert_eq!(calls(&exit), ["java/io/File#deleteOnExit()V"], "{exit}");
+}
+
+/// The names in `/tmp` that start with `prefix`.
+fn temporary(prefix: &str) -> std::collections::BTreeSet<std::ffi::OsString> {
+    fs::read_dir("/tmp")
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().starts_with(prefix))
+        .collect()
+}
+
+/// A client's config plugin asks Netty for the OS, the VM and a queue while Mixin selects, as
+/// C2ME's does. With the pinned client the real members answer, uncounted, whatever `TMPDIR`
+/// says: the reference is real Fabric in a JVM with this one's options and environment. Another
+/// member, another thread, an entrypoint, a changed temporary directory, options only the `java`
+/// command reads and a
 /// launch whose loader has no version file keep the ordinary mark. The loader gets that file only
 /// beside IMBlocker 7.3.4, so `reader` stands in for it: the three metadata values that check
 /// reads and no code. The real plugin's version lookup would mark the files itself.
@@ -1880,7 +2054,6 @@ fn a_client_plugin_asking_for_windows_keeps_the_files_known() {
     );
     let mut parent = vec![rt.classes.as_path(), shims.as_path()];
     parent.extend(libs.iter().map(PathBuf::as_path));
-    let windows = "io/netty/util/internal/PlatformDependent#isWindows()Z";
     let reader = rt.jar(
         "reader.jar",
         json!({"schemaVersion":1,"id":"imblocker","version":"7.3.4",
@@ -1891,7 +2064,7 @@ fn a_client_plugin_asking_for_windows_keeps_the_files_known() {
             br#"{"required":true,"package":"reader.mixin"}"#.to_vec(),
         )],
     );
-    let launch = |on_load: &str, main: &str, opts: &str, version: bool, reads: bool| {
+    let launch_in = |on_load: &str, main: &str, opts: &str, version, reads, env: &[_]| {
         let on_load = format!(
             "try {{ {on_load} }} catch (Exception e) {{ throw new IllegalStateException(e); }}"
         );
@@ -1935,28 +2108,70 @@ public class Main {{
         // spelled out because an inherited JAVA_TOOL_OPTIONS can name another directory. The last
         // -D wins, so `opts` can still change it.
         let opts = format!("-Djava.io.tmpdir=/tmp {opts}");
-        rt.run_output(&rt.work, &jars, "fabric-client", &parent, &opts, &args)
+        rt.run_output_with(&rt.work, &jars, "fabric-client", &parent, &opts, &args, env)
             .0
+    };
+    let launch = |on_load: &str, main: &str, opts: &str, version: bool, reads: bool| {
+        launch_in(on_load, main, opts, version, reads, &[])
     };
     let ask = r#"java.nio.file.Path p = java.nio.file.Path.of("config", "probe.txt");
         java.nio.file.Files.writeString(p, "known");
         boolean windows = io.netty.util.internal.PlatformDependent.isWindows();
         Main.seen = windows + " " + java.nio.file.Files.readString(p);"#;
-    let counted = |report: &Value| report["unknown_host_calls"].to_string().contains(windows);
-
     for opts in ["", "-Dio.netty.native.workdir=missing"] {
         let report = launch(ask, "", opts, true, true);
         assert_eq!(observed(&report), "false known", "{report}");
         let calls = &report["unknown_host_calls"];
-        assert_eq!(calls, &json!([[windows, 1]]), "{report}");
+        assert_eq!(calls, &json!([]), "{report}");
         let boot = &report["fabric_boot"];
         assert_eq!(boot["after_open"]["root_unknown"], false, "{report}");
         assert_eq!(boot["after_entrypoints"]["root_unknown"], false, "{report}");
         assert!(report.get("fabric_declared_launch").is_none(), "{report}");
     }
 
+    // The queue is the class a plain JVM with these options and this environment makes.
+    let queue = "newMpscQueue()Ljava/util/Queue;";
+    let ask_queue = r#"java.util.Queue<Object> q =
+            io.netty.util.internal.PlatformDependent.newMpscQueue();
+        q.add("first"); q.add("second");
+        Main.seen = q.getClass().getName() + " " + q.poll() + " " + q.poll() + " " + q.poll();"#;
+    let plain = work.0.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(
+        plain.join("Ask.java"),
+        r#"public class Ask { public static void main(String[] a) {
+            System.out.print(io.netty.util.internal.PlatformDependent.newMpscQueue()
+                .getClass().getName()); } }"#,
+    )
+    .unwrap();
+    let java = Command::new("java")
+        .arg("-Djava.io.tmpdir=/tmp")
+        .env("TMPDIR", &work.0)
+        .env_remove("JDK_JAVA_OPTIONS")
+        .arg("-cp")
+        .arg(std::env::join_paths(&libs).unwrap())
+        .arg(plain.join("Ask.java"))
+        .output()
+        .unwrap();
+    assert!(java.status.success(), "{java:?}");
+    let class = String::from_utf8(java.stdout).unwrap();
+    let report = launch(ask_queue, "", "", true, true);
+    assert_eq!(
+        observed(&report),
+        format!("{class} first second null"),
+        "{report}"
+    );
+    let after = &report["fabric_boot"]["after_open"];
+    assert_eq!(after["root_unknown"], false, "{report}");
+    assert!(
+        report["mixin"]["plugin_decisions"]["counted"]
+            .get("demo.Plug")
+            .is_none(),
+        "{report}"
+    );
+
     // The VM question alone, and after the OS one. It agrees with the property it reads. The JVM
-    // counts each question once. The interpreter's own copy of `onLoad` counts `isJ9Jvm` once more
+    // counts neither. The interpreter's own copy of `onLoad` counts `isJ9Jvm` once
     // (docs/hotspot/mixin.md, "Plugin `onLoad` before the first mod class"): it models `isWindows`
     // but not this member. The plugin's window holds the JVM's counts alone.
     let j9 = "io/netty/util/internal/PlatformDependent#isJ9Jvm()Z";
@@ -1964,34 +2179,27 @@ public class Main {{
         String vm = System.getProperty("java.vm.name");
         Main.seen = j9 + " " + (vm.regionMatches(true, 0, "ibm j9", 0, 6)
             || vm.regionMatches(true, 0, "eclipse openj9", 0, 14));"#;
-    for (first, asked, expected) in [
-        ("", 1, json!([[j9, 2]])),
-        (
-            "io.netty.util.internal.PlatformDependent.isWindows();",
-            2,
-            json!([[j9, 2], [windows, 1]]),
-        ),
-    ] {
+    for first in ["", "io.netty.util.internal.PlatformDependent.isWindows();"] {
         let report = launch(&format!("{first} {ask_j9}"), "", "", true, true);
         assert_eq!(observed(&report), "false false", "{report}");
-        assert_eq!(report["unknown_host_calls"], expected, "{report}");
-        assert_eq!(counted(&report), asked == 2, "{report}");
-        assert_eq!(report["unknown_host_call_count"], asked + 1, "{report}");
+        assert_eq!(report["unknown_host_calls"], json!([[j9, 1]]), "{report}");
+        assert_eq!(report["unknown_host_call_count"], 1, "{report}");
         let in_jvm = &report["mixin"]["plugin_decisions"]["counted"];
-        assert_eq!(in_jvm, &json!({"demo.Plug": asked}), "{report}");
+        assert!(in_jvm.get("demo.Plug").is_none(), "{report}");
         let after = &report["fabric_boot"]["after_open"];
         assert_eq!(after["root_unknown"], false, "{report}");
     }
 
     let direct = "io.netty.util.internal.PlatformDependent.isWindows();";
     let worker = format!("Thread t = new Thread(() -> {{ {direct} }}); t.start(); t.join();");
-    let next = format!("{direct} io.netty.util.internal.PlatformDependent.newMpscQueue();");
+    let sized = "io.netty.util.internal.PlatformDependent.newMpscQueue(4096);";
+    let made = "io.netty.util.internal.PlatformDependent.newMpscQueue();";
+    let queue_worker = format!("Thread t = new Thread(() -> {{ {made} }}); t.start(); t.join();");
     let vm = "io.netty.util.internal.PlatformDependent.isJ9Jvm();";
     let vm_worker = format!("Thread t = new Thread(() -> {{ {vm} }}); t.start(); t.join();");
     let vm_name = format!(
         r#"try {{ System.setProperty("java.vm.name", "Eclipse OpenJ9"); }} catch (Error refused) {{}} {vm}"#
     );
-    let queue = "newMpscQueue()Ljava/util/Queue;";
     let tmp = "-Djava.io.tmpdir=/tmp/../tmp";
     for (on_load, opts, version, reads, member) in [
         (direct, "", false, true, "isWindows()Z"),
@@ -2006,7 +2214,12 @@ public class Main {{
         (direct, tmp, true, true, "isWindows()Z"),
         (direct, "-Dos.name=Other", true, true, "isWindows()Z"),
         (worker.as_str(), "", true, true, "isWindows()Z"),
-        (next.as_str(), "", true, true, queue),
+        (sized, "", true, true, "newMpscQueue(I)Ljava/util/Queue;"),
+        (made, "", false, true, queue),
+        (made, "", true, false, queue),
+        (made, tmp, true, true, queue),
+        (made, "-Dio.netty.tmpdir=config", true, true, queue),
+        (queue_worker.as_str(), "", true, true, queue),
         (vm, "", false, true, "isJ9Jvm()Z"),
         (vm, "", true, false, "isJ9Jvm()Z"),
         (vm, "-Dio.netty.tmpdir=config", true, true, "isJ9Jvm()Z"),
@@ -2026,6 +2239,15 @@ public class Main {{
             "{on_load} {opts}: {report}"
         );
     }
+    // The `java` command alone reads this one, so the real launch would have options this JVM lacks.
+    let command = [("JDK_JAVA_OPTIONS", "-Dio.netty.noUnsafe=true")];
+    let report = launch_in(made, "", "", true, true, &command);
+    let after = &report["fabric_boot"]["after_open"];
+    assert_eq!(
+        after["cause"]["member"],
+        format!("io/netty/util/internal/PlatformDependent#{queue}"),
+        "{report}"
+    );
     // The write marks the files first, so only the count shows that the answer was not given.
     let written = launch(&vm_name, "", "", true, true);
     assert!(
@@ -2034,7 +2256,7 @@ public class Main {{
     );
     let after = &written["fabric_boot"]["after_open"];
     assert_eq!(after["root_unknown"], true, "{written}");
-    for member in ["isWindows", "isJ9Jvm"] {
+    for member in ["isWindows", "isJ9Jvm", "newMpscQueue"] {
         let late = launch(
             "",
             &format!("PlatformDependent.{member}();"),
@@ -5848,6 +6070,52 @@ fn plugin_decision_from_a_counted_call_counts_the_targets() {
         "{report}"
     );
     assert!(counted(&report, "demo/Target"), "{report}");
+}
+
+/// A plugin that shares its jar with a counted one is not trusted, and the report names the jar.
+/// The jar is read from a folder of this process, which must not make two launches differ.
+#[test]
+fn a_shared_jar_is_reported_the_same_by_every_launch() {
+    let work = work("shared-jar");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        ("demo/Plug.java", &plugin("", "return Math.random() != 0;")),
+        (
+            "demo/Quiet.java",
+            &plugin("", "return true;").replace("class Plug", "class Quiet"),
+        ),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ]);
+    let jar = rt.jar(
+        "cp.jar",
+        json!({"schemaVersion":1,"id":"cp","version":"1","mixins":["cp.mixins.json","quiet.mixins.json"],
+               "entrypoints":{"main":["demo.Observe::run"]}}),
+        &["demo/Target", "demo/Observe", "demo/Plug", "demo/Quiet", "demo/mixin/OnlyMixin"],
+        vec![
+            (
+                "cp.mixins.json",
+                br#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin"]}"#
+                    .to_vec(),
+            ),
+            (
+                "quiet.mixins.json",
+                br#"{"required":true,"package":"demo.quiet","plugin":"demo.Quiet"}"#.to_vec(),
+            ),
+        ],
+    );
+    let [first, second] = [(); 2].map(|()| rt.launch(&[&jar], "main", true, ""));
+    let why = first["mixin"]["plugin_decisions"]["verdicts"]["demo.Quiet"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{first}"));
+    assert!(
+        why.starts_with("shares ") && why.contains(".jar with a counted") && !why.contains('/'),
+        "{why}"
+    );
+    assert_eq!(first["mixin"], second["mixin"]);
 }
 
 /// A plugin's `shouldApplyMixin` reads a counted reference call: `Integer.getInteger` answers

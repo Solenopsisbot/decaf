@@ -22404,3 +22404,139 @@ fn the_empty_bees_record_is_the_same_across_repeated_reads() {
         );
     });
 }
+
+/// Two launches of one mod that registers in a loop. `draws` identity hashes are taken first, as
+/// a launch that has to rewrite its classes takes more than one that finds them cached.
+fn loop_registrations(name: &str, draws: usize, body: &str) -> Value {
+    let s = surface();
+    let body = format!(
+        r#"class Kind {{ final String id; Kind(String id) {{ this.id = id; }} }}
+        Consumer<String> register = id -> {{
+            Identifier key = Identifier.fromNamespaceAndPath("demo", id);
+            Registry.register(BuiltInRegistries.CUSTOM_STAT, key, key);
+        }};
+        String[] ids = {{ "m", "c", "k", "a", "z", "f", "q", "b", "x", "e" }};
+        for (int i = 0; i < {draws}; i++) System.identityHashCode(new Object());
+        {body}"#
+    );
+    let report = hotspot(s, &mod_jar(s, &format!("{name}_{draws}"), "1.0.0", &body));
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    report
+}
+
+fn registered(report: &Value) -> Vec<&str> {
+    let rows = report["registrations"].as_array().unwrap();
+    rows.iter().map(|row| row["id"].as_str().unwrap()).collect()
+}
+
+/// Waystones registers its variants from `Collectors.toSet()` of a class with no `hashCode`, then
+/// their items from a `HashMap` of the same keys. The order is that of HotSpot's identity hashes:
+/// it moved between a cold and a warm launch, and the report gave one of them as the order.
+#[test]
+fn registrations_in_identity_hash_order_have_no_one_place() {
+    let body = r#"
+        register.accept("zz_first");
+        Set<Kind> kinds = Arrays.stream(ids).map(Kind::new).collect(java.util.stream.Collectors.toSet());
+        for (Kind kind : kinds) register.accept(kind.id);
+        register.accept("a_between");
+        Map<Kind, String> items = new HashMap<>();
+        for (Kind kind : kinds) items.put(kind, "item_" + kind.id);
+        items.forEach((kind, item) -> register.accept(item));
+        register.accept("a_last");"#;
+    let reports: Vec<_> = [0, 1, 7]
+        .map(|draws| loop_registrations("identity_loop", draws, body))
+        .into();
+    let mut ids = ["m", "c", "k", "a", "z", "f", "q", "b", "x", "e"];
+    ids.sort_unstable();
+    let mut expected = vec!["demo:zz_first".to_owned()];
+    expected.extend(ids.map(|id| format!("demo:{id}")));
+    expected.push("demo:a_between".into());
+    expected.extend(ids.map(|id| format!("demo:item_{id}")));
+    expected.push("demo:a_last".into());
+    for report in &reports {
+        assert_eq!(registered(report), expected, "{report}");
+        // Listed by id, and said to be: the first, the one between and the last keep their place.
+        let runs = report["registration_order_unknown"].as_array().unwrap();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        for (run, first) in runs.iter().zip([1, 12]) {
+            assert_eq!((&run["first"], &run["count"]), (&first.into(), &10.into()));
+            let reason = run["reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with("identity hash of probe.Mod$1Kind"),
+                "{reason}"
+            );
+        }
+    }
+}
+
+/// Lithostitched registers its codecs from `Map.ofEntries(...).entrySet()`. The keys are strings,
+/// but `ImmutableCollections` salts the order from `System.nanoTime()` in every JVM.
+#[test]
+fn registrations_in_salted_order_have_no_one_place() {
+    let body = r#"
+        Map<String, Integer> salted = Map.ofEntries(Map.entry("m", 1), Map.entry("c", 2),
+            Map.entry("k", 3), Map.entry("a", 4), Map.entry("z", 5), Map.entry("f", 6));
+        for (Map.Entry<String, Integer> entry : salted.entrySet()) register.accept(entry.getKey());"#;
+    for draws in [0, 1] {
+        let report = loop_registrations("salted_loop", draws, body);
+        assert_eq!(
+            registered(&report),
+            ["demo:a", "demo:c", "demo:f", "demo:k", "demo:m", "demo:z"]
+        );
+        let runs = &report["registration_order_unknown"];
+        assert_eq!(
+            *runs,
+            serde_json::json!([{"first": 0, "count": 6, "reason": "java.util.Map.of: salted per JVM"}])
+        );
+    }
+}
+
+/// A loop with one order keeps the mod's own: a list, a linked set of the same keys, and a hash
+/// table of strings, whose hashes are the same in every JVM.
+#[test]
+fn registrations_in_a_fixed_order_keep_it() {
+    let body = r#"
+        for (String id : ids) register.accept(id);
+        for (Kind kind : new LinkedHashSet<>(Arrays.stream(ids).map(Kind::new).toList()))
+            register.accept("linked_" + kind.id);
+        for (String id : new HashSet<>(Arrays.asList(ids))) register.accept("hashed_" + id);"#;
+    let ids = ["m", "c", "k", "a", "z", "f", "q", "b", "x", "e"];
+    // `HashSet` of ten one-character strings: 16 buckets by character code, then insertion.
+    let mut hashed = ids;
+    hashed.sort_by_key(|id| id.as_bytes()[0] % 16);
+    let mut expected: Vec<_> = ids.iter().map(|id| format!("demo:{id}")).collect();
+    expected.extend(ids.iter().map(|id| format!("demo:linked_{id}")));
+    expected.extend(hashed.iter().map(|id| format!("demo:hashed_{id}")));
+    for draws in [0, 5] {
+        let report = loop_registrations("fixed_loop", draws, body);
+        assert_eq!(registered(&report), expected);
+        assert_eq!(report["registration_order_unknown"], serde_json::json!([]));
+    }
+}
+
+/// `decaf.rt.sandbox.HashOrder` itself, interpreted and compiled: a compiled frame drops the locals
+/// it no longer needs, and an interpreted one keeps the iterator of a loop it has left.
+#[test]
+fn hash_order_reads_live_loops_in_every_tier() {
+    let s = surface();
+    let runtime = s.dir.join("runtime");
+    let classes = s.dir.join("hash-order");
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp"])
+        .arg(&runtime)
+        .arg("-d")
+        .arg(&classes)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/HashOrderProbe.java")));
+    let cp = std::env::join_paths([&runtime, &classes]).unwrap();
+    for mode in [&["-Xint"][..], &["-Xcomp", "-XX:TieredStopAtLevel=1"], &[]] {
+        run(Command::new("java")
+            .args(mode)
+            .args([
+                "--add-opens",
+                "java.base/java.lang.invoke=ALL-UNNAMED",
+                "-cp",
+            ])
+            .arg(&cp)
+            .arg("HashOrderProbe"));
+    }
+}

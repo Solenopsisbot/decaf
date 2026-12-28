@@ -1,0 +1,88 @@
+package decaf.rt.sandbox;
+
+import java.io.File;
+import java.nio.file.CopyOption;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Set;
+
+/**
+ * {@code File.createTempFile(prefix, suffix)} in the launch's temporary directory, and what follows
+ * from the new files being there (docs/hotspot/sandbox.md, "Temporary files").
+ *
+ * <p>JDK 25 names the file {@code prefix}, an unsigned random {@code long}, {@code suffix}, and makes
+ * it with {@code O_EXCL}. The name is random on the real launch too, so the call stays counted and
+ * answers a name drawn the same way. No file is made on the host. The game folder and the declared
+ * files are elsewhere, so the count leaves the file model alone.
+ *
+ * <p>That the files exist, are empty, and are two different entries of one directory does not depend
+ * on their names. While nothing else was counted or refused since, renaming one onto the other is
+ * known to succeed. Every other use of such a path stays with the file model, which counts every
+ * path outside the game folder.
+ */
+final class TempFiles {
+    private TempFiles() {}
+
+    private static final String CREATE = "(Ljava/lang/String;Ljava/lang/String;)Ljava/io/File;";
+    private static final int LIMIT = 64;
+
+    /** The paths known to be there. */
+    private static final Set<String> FRESH = new HashSet<>();
+    /** {@link Boundary#sessionSkips} when {@link #FRESH} was last known to hold. */
+    private static long skips;
+
+    /** Whether {@link #answer} replaces the ordinary count of this {@code java.io.File} call. */
+    static synchronized boolean answers(ClassLoader loader, String owner, String name, String desc, Object[] args) {
+        if (!owner.equals("java/io/File") || !ModThreads.onDispatch()) return false;
+        if (name.equals("deleteOnExit")) {
+            // It only adds the path to the list the JVM's exit reads.
+            return args[0] != null && args[0].getClass() == File.class && fresh(((File) args[0]).getPath());
+        }
+        return name.equals("createTempFile") && desc.equals(CREATE)
+                && args[0] instanceof String prefix && prefix.length() >= 3 && plain(prefix)
+                && (args[1] == null || args[1] instanceof String suffix && plain(suffix))
+                && NettyTemp.temporaryDirectory(loader);
+    }
+
+    static synchronized Object answer(String name, String desc, Object[] args) {
+        if (name.equals("deleteOnExit")) return null;
+        look();
+        Boundary.countInert("java/io/File", name, desc);
+        String random = Long.toUnsignedString(java.util.concurrent.ThreadLocalRandom.current().nextLong());
+        File made = new File("/tmp", args[0] + random + (args[1] == null ? ".tmp" : args[1]));
+        if (FRESH.size() < LIMIT) FRESH.add(made.getPath());
+        // The count above is the creation itself.
+        skips = Boundary.sessionSkips();
+        return made;
+    }
+
+    /**
+     * {@code Files.move} with {@code ATOMIC_MOVE}, alone or with {@code REPLACE_EXISTING}: one
+     * {@code rename(2)}, which replaces the target.
+     */
+    static synchronized boolean moved(String source, String target, CopyOption[] options) {
+        if (!ModThreads.onDispatch() || Models.atomicMoveOptions(options) == null || source.equals(target)
+                || !fresh(source) || !fresh(target)) return false;
+        FRESH.remove(source);
+        return true;
+    }
+
+    private static boolean fresh(String path) {
+        look();
+        return FRESH.contains(path);
+    }
+
+    /** A call Decaf did not run, on any thread, may have removed the files, so forget them after one. */
+    private static void look() {
+        long now = Boundary.sessionSkips();
+        if (now < 0 || now != skips) FRESH.clear();
+        skips = now;
+    }
+
+    /** Text the JDK puts in the name as it is, well below the longest name. */
+    private static boolean plain(String text) {
+        return text.length() <= 32 && text.chars().allMatch(c -> c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+                || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.');
+    }
+}
