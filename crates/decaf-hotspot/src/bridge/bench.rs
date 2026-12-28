@@ -858,6 +858,9 @@ mod tests {
             | "vanilla_entity_type_identity"
             | "vanilla_entity_type_selection_at_set_construction"
             | "registry_keys_answer_only_a_registered_id"
+            | "block_registry_views_hold_every_block"
+            | "fabrics_simple_particles_are_objects_of_its_class"
+            | "the_empty_stack_field_is_one_object"
             | "the_dispenser_map_answers_only_the_vanilla_brush"
             | "identifier_registration_dispatches_once"
             | "resource_key_sessions"
@@ -884,6 +887,9 @@ mod tests {
                 | "review_w1220_p4_define_id_on_an_interface_is_not_answered"
                 | "voxel_shape_for_all_boxes"
                 | "registry_keys_answer_only_a_registered_id"
+                | "block_registry_views_hold_every_block"
+                | "fabrics_simple_particles_are_objects_of_its_class"
+                | "the_empty_stack_field_is_one_object"
                 | "equipment_damage_literals"
         ) {
             let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
@@ -911,6 +917,12 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/entitydata/EntityDataProbe.java"));
             } else if test == "registry_keys_answer_only_a_registered_id" {
                 javac.arg(crate_dir.join("tests/fixtures/registration/RegistryKeysProbe.java"));
+            } else if test == "block_registry_views_hold_every_block" {
+                javac.arg(crate_dir.join("tests/fixtures/registration/RegistryViewsProbe.java"));
+            } else if test == "the_empty_stack_field_is_one_object" {
+                javac.arg(crate_dir.join("tests/fixtures/registration/EmptyStackProbe.java"));
+            } else if test == "fabrics_simple_particles_are_objects_of_its_class" {
+                javac.arg(crate_dir.join("tests/fixtures/registration/FabricParticleProbe.java"));
             } else if test == "equipment_damage_literals" {
                 javac.arg(crate_dir.join("tests/fixtures/items/EquipmentLiteralsProbe.java"));
             } else if test == "voxel_shape_for_all_boxes" {
@@ -3982,6 +3994,320 @@ mod tests {
             )
             .map_err(|_| crate::java_error(env))?;
             refused(env, &late, &id, "an unread Mixin");
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: no active session or attached thread remains.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Walks of the block registry, and `getOptional` of an id it lacks, over the pinned shims.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn block_registry_views_hold_every_block() {
+        const PROBE: &str = "fixture/registry/RegistryViewsProbe";
+        const OBJECT: &str = "Ljava/lang/Object;";
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("block_registry_views_hold_every_block", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: every local reference remains inside this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let mut host = StdHost::with_counted_history();
+            let lamp = std::fs::read(out.join(format!("{PROBE}$Lamp.class"))).unwrap();
+            host.link_classes(
+                "fixture",
+                [horizon_native_java::ClassFile::parse(&lamp).unwrap()],
+            )
+            .unwrap();
+            let _session = install(State::try_new(host, facts)?);
+            with(|state| state.open_entity_types_for_test());
+
+            /// `name(text)`, for the probe's methods that take one string.
+            fn named<'l>(
+                env: &mut JNIEnv<'l>,
+                name: &str,
+                result: &str,
+                text: &str,
+            ) -> Result<jni::objects::JValueOwned<'l>, String> {
+                let text = env.new_string(text).unwrap();
+                env.call_static_method(
+                    PROBE,
+                    name,
+                    format!("(Ljava/lang/String;){result}"),
+                    &[JValue::Object(&text)],
+                )
+                .map_err(|_| crate::java_error(env))
+            }
+            fn made<'l>(
+                env: &mut JNIEnv<'l>,
+                name: &str,
+                text: &str,
+            ) -> Result<JObject<'l>, String> {
+                Ok(named(env, name, OBJECT, text)?.l().unwrap())
+            }
+            fn register(env: &mut JNIEnv, text: &str, block: &JObject) -> Result<(), String> {
+                let text = env.new_string(text).unwrap();
+                env.call_static_method(
+                    PROBE,
+                    "register",
+                    format!("(Ljava/lang/String;{OBJECT})V"),
+                    &[JValue::Object(&text), JValue::Object(block)],
+                )
+                .map(|_| ())
+                .map_err(|_| crate::java_error(env))
+            }
+            /// Every view. A walk of the entries is noted, and the test goes on without it.
+            fn walk(env: &mut JNIEnv, lamps: &[&JObject]) -> Result<(), String> {
+                with(|state| state.trust_block_registry());
+                let array = env
+                    .new_object_array(lamps.len() as i32, "java/lang/Object", JObject::null())
+                    .unwrap();
+                for (index, lamp) in lamps.iter().enumerate() {
+                    env.set_object_array_element(&array, index as i32, lamp)
+                        .unwrap();
+                }
+                env.call_static_method(
+                    PROBE,
+                    "walk",
+                    format!("([{OBJECT})V"),
+                    &[JValue::Object(&array)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+                with(|state| {
+                    let walks = super::super::registration_order::walks(state);
+                    assert_eq!(walks.len(), 1, "{walks:?}");
+                    assert!(walks[0].starts_with("entrySet of minecraft:block"));
+                    state.registration_order.forget_walks();
+                });
+                Ok(())
+            }
+            fn using(env: &mut JNIEnv, view: &JObject) -> Result<(), String> {
+                env.call_static_method(
+                    PROBE,
+                    "use",
+                    format!("({OBJECT})V"),
+                    &[JValue::Object(view)],
+                )
+                .map(|_| ())
+                .map_err(|_| crate::java_error(env))
+            }
+            let total = || with(|state| state.backend.host().unknown_host_call_count());
+            let views = ["iterator", "stream", "entrySet"];
+
+            let first = made(env, "lamp", "demo:lamp")?;
+            let second = made(env, "lamp", "demo:bench")?;
+            named(env, "absent", "V", "demo:lamp")?;
+            register(env, "demo:lamp", &first)?;
+            let before = total();
+            walk(env, &[&first])?;
+            named(env, "absent", "V", "demo:bench")?;
+            named(env, "absent", "V", "minecraft:not_a_block")?;
+            let found = made(env, "present", "demo:lamp")?;
+            assert!(env.is_same_object(&found, &first).unwrap());
+            assert_eq!(total(), before, "nothing was counted");
+
+            // A view that was made before a write is over. The game's would show the new entry.
+            let old = views.map(|what| made(env, "view", what).unwrap());
+            register(env, "demo:bench", &second)?;
+            for (view, what) in old.iter().zip(views) {
+                let refusal = using(env, view).expect_err(what);
+                assert!(
+                    refusal.contains("written during a walk"),
+                    "{what}: {refusal}"
+                );
+            }
+            let before = total();
+            walk(env, &[&first, &second])?;
+            assert_eq!(total(), before);
+
+            // Once a mod walks the entries, the order it saw is this launch's alone, and so is that
+            // of what it registers next. Their number is the same in every launch.
+            let entries = made(env, "view", "entrySet")?;
+            let ordered = || with(|state| state.registry_order_known("minecraft:block"));
+            assert_eq!(
+                env.call_method(&entries, "size", "()I", &[])
+                    .unwrap()
+                    .i()
+                    .unwrap(),
+                1288
+            );
+            assert!(ordered());
+            using(env, &entries)?;
+            assert!(!ordered());
+            let unordered = |env: &mut JNIEnv, why: &str| {
+                for what in ["iterator", "stream"] {
+                    let before = total();
+                    let view = made(env, "view", what).unwrap();
+                    assert!(total() > before, "{why}: {what}");
+                    assert!(using(env, &view).is_err(), "{why}: {what}");
+                    // That refusal alone ends the answers.
+                    with(|state| state.trust_block_registry());
+                }
+                let before = total();
+                let entries = made(env, "view", "entrySet").unwrap();
+                using(env, &entries).unwrap();
+                named(env, "absent", "V", "demo:none").unwrap();
+                assert_eq!(total(), before, "{why}");
+            };
+            unordered(env, "after a walk of the entries");
+            with(|state| state.registration_order.forget_walks());
+            walk(env, &[&first, &second])?;
+
+            // Each of these leaves the calls counted, and the ordinary placeholder refuses.
+            let counted = |env: &mut JNIEnv, why: &str| {
+                for what in views {
+                    let before = total();
+                    let view = made(env, "view", what).unwrap();
+                    assert!(total() > before, "{why}: {what}");
+                    assert!(using(env, &view).is_err(), "{why}: {what}");
+                    if why != "a refusal" {
+                        with(|state| state.trust_block_registry());
+                    }
+                }
+                let before = total();
+                assert!(named(env, "absent", "V", "demo:none").is_err(), "{why}");
+                assert!(total() > before, "{why}");
+            };
+            with(|state| state.set_entity_type_phase(Some("preLaunch")));
+            counted(env, "phase");
+            with(|state| state.open_entity_types_for_test());
+            let mixins = |mixins| with(|state| state.backend.host().install_game_mixins(mixins));
+            mixins(horizon_native_java::GameMixins::Pending);
+            counted(env, "pending Mixins");
+            mixins(horizon_native_java::GameMixins::Absent);
+            with(|state| state.backend.registry_keys_exposed = true);
+            counted(env, "an entry may be gone");
+            with(|state| state.backend.registry_keys_exposed = false);
+            walk(env, &[&first, &second])?;
+
+            // A row that was registered in a loop over a hash set.
+            with(|state| {
+                state.registration_order.mark(0..1, 0, "loop".into());
+            });
+            unordered(env, "a row with no known place");
+            with(|state| state.registration_order = Default::default());
+            walk(env, &[&first, &second])?;
+
+            // An alias changes what a lookup finds, and no walk.
+            with(|state| state.backend.registry_writes.alias_added());
+            let before = total();
+            assert!(named(env, "absent", "V", "demo:none").is_err());
+            assert!(total() > before);
+            walk(env, &[&first, &second])?;
+
+            // The mod that was refused, or failed, may have had a block to register. A view that is
+            // held by then is over too.
+            let held = views.map(|what| made(env, "view", what).unwrap());
+            with(|state| state.note_launch_failures(&["main demo.Mod: thrown".into()]));
+            for (view, what) in held.iter().zip(views) {
+                assert!(using(env, view).is_err(), "{what}");
+            }
+            counted(env, "a refusal");
+            walk(env, &[&first, &second])?;
+
+            // The game throws for a second id of one block, so what it holds is not known.
+            register(env, "demo:again", &first)?;
+            counted(env, "one block twice");
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: no active session or attached thread remains.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// `FabricParticleTypes.simple` makes and registers objects of Fabric's class on a server.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn fabrics_simple_particles_are_objects_of_its_class() {
+        const PROBE: &str = "fixture/registry/FabricParticleProbe";
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims(
+            "fabrics_simple_particles_are_objects_of_its_class",
+            Some(&dir),
+        ) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: every local reference remains inside this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let host = StdHost::with_counted_history().with_environment_type("SERVER");
+            let _session = install(State::try_new(host, facts)?);
+            let total = || with(|state| state.backend.host().unknown_host_call_count());
+            let before = total();
+            env.call_static_method(PROBE, "made", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(total(), before, "nothing was counted");
+
+            // A Mixin selection that is not read yet may hold one on the constructor.
+            with(|state| {
+                let mixins = horizon_native_java::GameMixins::Pending;
+                state.backend.host().install_game_mixins(mixins);
+            });
+            let _ = env
+                .call_static_method(PROBE, "one", "()Ljava/lang/Object;", &[])
+                .map_err(|_| crate::java_error(env));
+            assert!(total() > before, "pending Mixins");
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: no active session or attached thread remains.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// `ItemStack.EMPTY` is one Java object, and no other empty stack crosses as it.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn the_empty_stack_field_is_one_object() {
+        const PROBE: &str = "fixture/registry/EmptyStackProbe";
+        const STACK: &str = "Lnet/minecraft/world/item/ItemStack;";
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("the_empty_stack_field_is_one_object", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: every local reference remains inside this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let host = StdHost::with_counted_history().with_environment_type("SERVER");
+            let _session = install(State::try_new(host, facts)?);
+            let other = |env: &mut JNIEnv| {
+                with(|state| {
+                    let empty = HostRef::new(HostKind::GameValue, "client/stack/empty");
+                    state.encode_value(env, Value::Host(empty), STACK).err()
+                })
+            };
+            assert!(other(env).is_some(), "before the field was read");
+            env.call_static_method(PROBE, "field", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(
+                with(|state| state.backend.host().unknown_host_call_count()),
+                0
+            );
+            // A model's empty stack, say a slot's, need not be the field's object.
+            let refused = other(env).expect("another empty stack");
+            assert!(format!("{refused:?}").contains("may not be ItemStack.EMPTY"));
+            env.call_static_method(PROBE, "field", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
             Ok(())
         })
         .unwrap();

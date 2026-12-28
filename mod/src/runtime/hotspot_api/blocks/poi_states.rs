@@ -43,7 +43,8 @@
 //! `Registry.register(registry, key, type)`, `registerBlockStates(registry.getOrThrow(key),
 //! states)`, and returns `type`. Fabric API's `PoiHelper.register(id, tickets, range, blocks...)`
 //! calls it with the blocks' possible states in one Guava set, the built-in registry and
-//! `ResourceKey.create(Registries.POINT_OF_INTEREST_TYPE, id)`. The bridge runs the same steps
+//! `ResourceKey.create(Registries.POINT_OF_INTEREST_TYPE, id)`, and `register(id, tickets, range,
+//! Iterable)` with the given states in such a set. The bridge runs the same steps
 //! while [`StdHost::jvm_poi_writes_exact`] holds. Of the Mixins read whole only Friends and Foes'
 //! runs in `register`: at each load of `type` it hands back that very object unless `key` is
 //! `PoiTypes.BEEHIVE`, which [`StdHost::jvm_poi_registration`] never lets through.

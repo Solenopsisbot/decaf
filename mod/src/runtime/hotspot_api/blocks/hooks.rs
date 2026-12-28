@@ -5276,7 +5276,13 @@ mod tests {
 
         // `AirBlock`, `Block` itself and a deeper chain.
         let mut session = launch(&|_| ());
-        for id in [AIR, "minecraft:stone", "minecraft:oak_fence"] {
+        for id in [
+            AIR,
+            "minecraft:stone",
+            "minecraft:oak_fence",
+            // No constant of `Blocks` holds it. Its class is in `vanilla_block_order.rs`.
+            "minecraft:white_wool",
+        ] {
             assert_eq!(ask(&mut session, id, ROOF), EXACT, "{id}");
         }
         // An added interface is still found, and a cast is still counted.
@@ -5293,7 +5299,6 @@ mod tests {
             assert_eq!(ctx.host().unknown_host_call_count() - before, 1);
         }
         for (id, wanted, why) in [
-            ("minecraft:white_wool", ROOF, "a block of no known class"),
             (AIR, "demo/Layers", "an interface no Mixin is known to add"),
             (AIR, "demo/Probe", "a Mixin class"),
             (AIR, "demo/Missing", "a class no jar holds"),
@@ -5350,6 +5355,90 @@ mod tests {
         for (edit, expected, why) in cases {
             assert_eq!(ask(&mut launch(edit), AIR, ROOF), expected, "{why}");
         }
+        let wool = ask(
+            &mut launch(&incomplete(
+                "net/minecraft/world/level/block/ColorCollection",
+            )),
+            "minecraft:white_wool",
+            ROOF,
+        );
+        assert_eq!(wool, COUNTED, "unseen Mixins on what makes the wools");
+
+        // With every type above the block known, the answer is known for a type of the game, of
+        // the JDK or of a jar. The caller knows that no Mixin adds it.
+        let is = |session: &mut HostSession, id: &str, wanted: &str, injected: Option<&str>| {
+            let block = Value::Host(HostRef::new(
+                HostKind::GameRegistryObject,
+                format!("game/block/{id}"),
+            ));
+            let mut ctx = session.enter();
+            let before = ctx.host().unknown_host_call_count();
+            let in_game = wanted == "net/minecraft/world/item/Item";
+            let answer = ctx
+                .carrier_block_instance(&block, wanted, injected, in_game)
+                .unwrap();
+            assert_eq!(ctx.host().unknown_host_call_count(), before);
+            answer
+        };
+        const FENCE: &str = "minecraft:oak_fence";
+        const LAYERS: &str = "demo/Layers";
+        const LIKE: &str = "net/minecraft/world/level/ItemLike";
+        let mut session = launch(&|_| ());
+        for (id, wanted, answer) in [
+            (FENCE, "net/minecraft/world/level/block/FenceBlock", true),
+            (
+                FENCE,
+                "net/minecraft/world/level/block/CrossCollisionBlock",
+                true,
+            ),
+            (FENCE, "net/minecraft/world/level/block/BucketPickup", true),
+            (FENCE, LIKE, true),
+            (FENCE, "net/minecraft/world/level/block/WallBlock", false),
+            (FENCE, "net/minecraft/world/level/block/EntityBlock", false),
+            (AIR, "net/minecraft/world/level/block/FenceBlock", false),
+            (
+                "minecraft:white_wool",
+                "net/minecraft/world/level/block/FenceBlock",
+                false,
+            ),
+            (AIR, "net/minecraft/world/item/Item", false),
+            (AIR, "java/lang/Comparable", false),
+            (AIR, LAYERS, false),
+            (AIR, ROOF, false),
+        ] {
+            assert_eq!(
+                is(&mut session, id, wanted, None),
+                Some(answer),
+                "{id} {wanted}"
+            );
+        }
+        for (wanted, injected, why) in [
+            ("demo/Probe", None, "a Mixin class"),
+            ("demo/Missing", None, "a class no jar holds"),
+            ("net/minecraft/client/Minecraft", None, "not in this game"),
+            (
+                LAYERS,
+                Some(";net.minecraft.world.level.block.Block;"),
+                "a tweak adds it",
+            ),
+        ] {
+            assert_eq!(is(&mut session, AIR, wanted, injected), None, "{why}");
+        }
+        let elsewhere = Some(";net.minecraft.world.level.block.FenceBlock;");
+        assert_eq!(is(&mut session, AIR, LAYERS, elsewhere), Some(false));
+        assert_eq!(is(&mut session, "demo:lamp", LAYERS, None), None);
+        for (edit, why) in [
+            (edited, "a plugin may edit Block"),
+            (&incomplete(LIKE), "unseen Mixins on an interface"),
+            (&incomplete(BLOCKS), "unseen Mixins on Blocks"),
+        ] {
+            for wanted in [LAYERS, AIR_CLASS] {
+                assert_eq!(is(&mut launch(edit), AIR, wanted, None), None, "{why}");
+            }
+        }
+        let mut session = launch(&|_| ());
+        session.host_mut().note_late_selection();
+        assert_eq!(is(&mut session, AIR, LAYERS, None), None, "a late config");
 
         // The launch itself: not handed over, changed since, or NeoForge's classes.
         for mixins in [GameMixins::Pending, GameMixins::Absent] {

@@ -77,7 +77,15 @@ public final class Bridge {
     }
 
     /** Answer {@code operand instanceof targetInternal} for an {@link UnknownClassCarrier}. */
-    public static native boolean carrierInstanceOf(Object operand, String targetInternal);
+    public static boolean carrierInstanceOf(Object operand, String targetInternal) {
+        // Read here: the loader may open class files, and the native holds the bridge's state.
+        ModClassLoader loader = Driver.loader;
+        return carrierInstanceOf(operand, targetInternal,
+                loader == null ? null : loader.missingInjection(targetInternal));
+    }
+
+    /** {@code injected}: {@link ModClassLoader#missingInjection} of the target. */
+    private static native boolean carrierInstanceOf(Object operand, String targetInternal, String injected);
 
     /** Check {@code (targetInternal) operand} for an {@link UnknownClassCarrier}. */
     public static native void carrierCheckCast(Object operand, String targetInternal);
@@ -339,6 +347,18 @@ public final class Bridge {
      * nothing can have taken it out. False says only that it does not know, never that it is absent.
      */
     public static native boolean registryKeyPresent(long session, Object registry, Object key);
+
+    /** A number that changes whenever a mod may have written a registry ({@link RegistryViews}). */
+    static native long registryWrites();
+
+    /** Whether the block registry still has the {@code rows} entries of mods {@code session} saw. */
+    static native boolean registryViewCurrent(long session, int rows);
+
+    /**
+     * A mod begins to walk the entries of the block registry, whose order is that of identity hashes.
+     * Another launch has another one, and the report says so. False when {@code session} is over.
+     */
+    static native boolean registryWalkUnordered(long session);
 
     /** The game goes on to use a Mixin that can take ids out of a registry unseen. Never throws. */
     static native void exposeRegistryKeys();

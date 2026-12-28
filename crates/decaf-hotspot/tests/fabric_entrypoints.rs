@@ -378,6 +378,108 @@ public class Early implements PreLaunchEntrypoint {
     assert!(failures[1].as_str().unwrap().contains("loadLibrary"));
 }
 
+/// An entrypoint that fails inside another jar's code leaves that code half done, and the other jar's
+/// own entrypoint can return for that reason alone. The report says which entrypoints those are.
+#[test]
+fn an_entrypoint_behind_unfinished_code_of_its_jar_is_marked() {
+    let work = work("unfinished");
+    let rt = runtime(&work);
+    let source = write(
+        &work.0.join("Users.java"),
+        r#"public class Users {
+    public static void load() { Loader.load(); }
+    public static void touch() { Broken.touch(); }
+    public static void own() { throw new AssertionError("its own"); }
+}
+class Loader {
+    static boolean started;
+    static void load() {
+        if (started) return;
+        started = true;
+        throw new AssertionError("half done");
+    }
+}
+class Broken {
+    static int value = Integer.parseInt("x");
+    static void touch() {}
+}
+class Library2 { public static void main() {} }
+class Apart { public static void main() {} }"#,
+    );
+    let library = write(
+        &work.0.join("Library.java"),
+        r#"public class Library implements net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint {
+    public void onPreLaunch() {}
+    public static void main() { Loader.load(); }
+}"#,
+    );
+    javac(
+        &["-cp", rt.classes.to_str().unwrap()],
+        &[source, library],
+        &rt.fixture,
+    );
+    let file = |name: &'static str| (name, class(&rt.fixture, name));
+    let write_jar = |name: &str, metadata: Value, files| {
+        let path = work.0.join(format!("{name}.jar"));
+        fs::write(&path, jar(metadata, files)).unwrap();
+        path
+    };
+    let users = write_jar(
+        "users",
+        json!({"schemaVersion":1,"id":"a_users","version":"1",
+               "entrypoints":{"main":["Users::load","Users::touch","Users::own"]}}),
+        vec![file("Users.class")],
+    );
+    let library = write_jar(
+        "library",
+        json!({"schemaVersion":1,"id":"b_library","version":"1",
+               "entrypoints":{"preLaunch":["Library"],"main":["Library::main"]}}),
+        vec![
+            file("Library.class"),
+            file("Loader.class"),
+            file("Broken.class"),
+        ],
+    );
+    let apart = write_jar(
+        "apart",
+        json!({"schemaVersion":1,"id":"c_apart","version":"1",
+               "entrypoints":{"main":["Apart::main","Library2::main"]}}),
+        vec![file("Apart.class"), file("Library2.class")],
+    );
+    let report = launch(&rt, &[&users, &library, &apart], "preLaunch,main", false);
+    let rows = report["entrypoint_results"].as_array().unwrap();
+    let row = |stage: &str, class: &str| {
+        let mut found = rows
+            .iter()
+            .filter(|row| row["stage"] == stage && row["class"] == class);
+        found.next().unwrap_or_else(|| panic!("{class}: {report}"))
+    };
+    let users: Vec<_> = rows.iter().filter(|row| row["class"] == "Users").collect();
+    assert_eq!(users.len(), 3, "{report}");
+    assert!(users.iter().all(|row| row["returned"] == false), "{report}");
+    let at = |wanted: &Value| rows.iter().position(|row| std::ptr::eq(row, wanted));
+    let (load, touch) = (at(users[0]).unwrap(), at(users[1]).unwrap());
+    let library = row("main", "Library");
+    assert_eq!(library["returned"], true, "{report}");
+    assert!(at(library) > Some(touch), "{report}");
+    assert_eq!(library["jar_left_unfinished_by"], json!([load, touch]));
+    // Their own jar was on the stack as well.
+    assert_eq!(users[2]["jar_left_unfinished_by"], json!([load, touch]));
+    for (stage, class) in [
+        ("preLaunch", "Library"),
+        ("main", "Apart"),
+        ("main", "Library2"),
+    ] {
+        let row = row(stage, class);
+        assert_eq!(row["returned"], true, "{class}: {report}");
+        assert_eq!(row["jar_left_unfinished_by"], Value::Null, "{class}");
+    }
+    assert_eq!(users[0]["jar_left_unfinished_by"], Value::Null);
+    // The first failure is also where walks of the block registry stop being known.
+    let why = report["block_registry_unknown"].as_str().unwrap();
+    assert!(why.contains("half done"), "{why}");
+}
+
 /// NewEntry.getOrCreate synchronizes on the individual entry. Two constructors
 /// for distinct entries can rendezvous, even when the class is the same.
 #[test]

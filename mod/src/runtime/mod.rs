@@ -91,6 +91,7 @@ pub mod client_frame;
 mod client_reload;
 pub mod client_surface;
 mod client_values;
+mod closed_registry;
 mod collection_base;
 mod collection_callback;
 mod collection_store;
@@ -101,8 +102,8 @@ mod commons_lang;
 mod commons_pair;
 mod concurrent_sync;
 pub mod content;
-mod declarations_content;
 mod data_fix_references;
+mod declarations_content;
 mod default_language;
 pub mod dependencies;
 mod description_id;
@@ -448,9 +449,11 @@ mod tree_map;
 mod type_switch;
 mod value_class;
 mod vanilla_block_items;
+mod vanilla_block_order;
 mod vanilla_block_shapes;
 mod vanilla_block_state_definers;
 mod vanilla_block_state_properties;
+mod vanilla_block_types;
 mod vanilla_block_use_methods;
 mod vanilla_blocks;
 mod vanilla_copy_sources;
@@ -5269,7 +5272,11 @@ pub struct StdHost {
     /// handed to Java (`RegistryEntryAddedCallback.event` / `allEntries`). Any listener may
     /// have been registered on it since, and real Fabric runs those listeners inside every
     /// later `Registry.register` of that registry. Static registry ids, no heap value.
-    registry_add_hooks: BTreeSet<String>,
+    /// Each has the length of `registrations` when its event first escaped.
+    registry_add_hooks: BTreeMap<String, usize>,
+    /// The first call that may have run a mod's code inside the game where no row shows what it
+    /// registered (`closed_registry.rs`).
+    unseen_registrar: Option<String>,
     /// w1220 P5: how many of `unknown_host_calls` were declaration omissions counted by
     /// [`Self::registry_register`] after it had modelled the registration: a value the typed
     /// declaration exported to the loader cannot carry, or a builder record whose declared
@@ -5832,7 +5839,8 @@ impl StdHost {
             root_add_hooks_exposed: false,
             root_registry_open: None,
             unaccounted_root_build: false,
-            registry_add_hooks: BTreeSet::new(),
+            registry_add_hooks: BTreeMap::new(),
+            unseen_registrar: None,
             declaration_omissions: 0,
             registration_effects_enforced: false,
             last_registration_counts: None,
@@ -6464,6 +6472,7 @@ impl StdHost {
         if let Some(attempts) = &mut self.registry_attempts {
             attempts.count(r, self.unknown_host_calls.total());
         }
+        self.note_unseen_registrar(r, false);
         if hotspot_api::resource_key_create(r) {
             // The game made a key. Its name is not known here.
             self.note_unnamed_resource_key();
@@ -7563,6 +7572,11 @@ impl StdHost {
         self.environment_type = environment_type.into();
         self.neoforge_bus.server = self.environment_type == "SERVER";
         self
+    }
+
+    /// Whether the launch is a dedicated server's ([`Self::with_environment_type`]).
+    pub fn is_dedicated_server(&self) -> bool {
+        self.environment_type == "SERVER"
     }
 
     /// Decaf-on-HotSpot: the run's Fabric mods are exactly the set the real Fabric Loader
@@ -15810,6 +15824,7 @@ impl Host for StdHost {
             && r.name == "isEmpty"
             && r.descriptor == "()Z"
             && crate::runtime::game_object::handle_key(receiver) == Some("client/stack/empty")
+            && recipe_models::empty_stack_member_exact(self, r)
         {
             return Ok(Value::Int(1));
         }
@@ -37047,18 +37062,30 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         }
         self.calls += 1;
         self.host.unknown_operand_call(r)?;
-        // A caller can discard the counted fluent result and still use the
-        // original receiver. Its old codec can no longer answer a later build.
+        // 26.3's two setters are one field store and `return this` (javap), whatever the codec is.
+        // So the codec is counted and forgotten, and the call answers its receiver, unless a Mixin
+        // may be in it. Only a bridge site's receiver is known to be the real builder.
+        // The old codec can no longer answer a later build.
+        let mut fluent = false;
         if ContentBuilderEvent::is_codec_setter(r)
             && let Some(Value::Host(handle)) = receiver
             && handle.kind() == HostKind::JarObject
             && handle.class() == Some(r.owner.as_str())
         {
+            let present = args
+                .first()
+                .and_then(unknown_value_call)
+                .is_some_and(|source| ContentBuilderEvent::present_codec(&source));
             self.host
                 .note_content_builder(ContentBuilderEvent::CountedCodec {
                     builder: handle.key().to_owned(),
                     network: r.name == "networkSynchronized",
+                    present,
                 });
+            fluent = prepared_site
+                && !self.classes.contains_key(&r.owner)
+                && !self.linked.contains_key(&r.owner)
+                && !self.mixed_for_proof(&r.owner);
         }
         if matches!(
             r.owner.as_str(),
@@ -37079,7 +37106,9 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         if self.io_refuses_counted_primitive(r, receiver) {
             return Err(NativeError::UnknownValueUsed { call: r.clone() });
         }
-        if return_desc(&r.descriptor) != "V" {
+        if fluent && let Some(receiver) = receiver {
+            stack.push(receiver.clone());
+        } else if return_desc(&r.descriptor) != "V" {
             stack.push(if return_desc(&r.descriptor).starts_with(['L', '[']) {
                 reachable_taint::with_builder_alias(unknown_value(r), alias)
             } else {
@@ -74854,7 +74883,7 @@ mandatory = true
         );
         fabric
             .registry_add_hooks
-            .insert("minecraft:sound_event".into());
+            .insert("minecraft:sound_event".into(), 0);
         assert!(record(&mut fabric, "minecraft:sound_event", &sound));
         fabric.root_add_hooks_exposed = true;
         assert!(record(&mut fabric, "minecraft:root", &sound));
@@ -75277,6 +75306,8 @@ mod vendored_game_rules_oracle_tsv;
 mod vendored_generated_nested_real_java25_txt;
 #[path = "graph_mixins_26_3.tsv.rs"]
 mod vendored_graph_mixins_26_3_tsv;
+#[path = "item_stack_members_26_3.tsv.rs"]
+mod vendored_item_stack_members_26_3_tsv;
 #[path = "jarjar_version_java25.txt.rs"]
 mod vendored_jarjar_version_java25_txt;
 #[path = "jdk_interface_methods_25.tsv.rs"]
@@ -75307,6 +75338,10 @@ mod vendored_sound_types_26_3_tsv;
 mod vendored_tag_keys_26_3_tsv;
 #[path = "vanilla_block_items_java25.tsv.rs"]
 mod vendored_vanilla_block_items_java25_tsv;
+#[path = "vanilla_block_order_26_3.tsv.rs"]
+mod vendored_vanilla_block_order_26_3_tsv;
+#[path = "vanilla_block_types_26_3.tsv.rs"]
+mod vendored_vanilla_block_types_26_3_tsv;
 #[path = "vanilla_can_fit_inside_container_items_java25.txt.rs"]
 mod vendored_vanilla_can_fit_inside_container_items_java25_txt;
 #[path = "vanilla_entity_data_subclass.txt.rs"]

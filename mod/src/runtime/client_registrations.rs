@@ -656,6 +656,24 @@ fn particle_unit_codec(particle_key: &str, declared: &str, name: &str) -> Value 
     ))
 }
 
+/// A new object of `FabricParticleTypes.simple(limiter)`.
+pub(crate) fn simple_particle(state: &mut State, limiter: bool) -> Value {
+    let key = format!(
+        "simple/{}/{}/",
+        state.next_particle_type,
+        i32::from(limiter)
+    );
+    state.next_particle_type = state.next_particle_type.saturating_add(1);
+    state.particle_codecs.insert(
+        key.clone(),
+        (
+            particle_unit_codec(&key, MAP_CODEC, "codec"),
+            particle_unit_codec(&key, STREAM_CODEC, "streamCodec"),
+        ),
+    );
+    Value::Host(HostRef::new(HostKind::ParticleType, key))
+}
+
 /// Static factories and registration-only static APIs.
 pub(crate) fn invoke(
     state: &mut State,
@@ -674,24 +692,7 @@ pub(crate) fn invoke(
                 }
                 _ => return None,
             };
-            let key = state.next_particle_type;
-            state.next_particle_type = state.next_particle_type.saturating_add(1);
-            let particle = Value::Host(HostRef::new(
-                HostKind::ParticleType,
-                format!("simple/{key}/{}/", i32::from(limiter)),
-            ));
-            let particle_key = match &particle {
-                Value::Host(handle) => handle.key().to_owned(),
-                _ => unreachable!(),
-            };
-            state.particle_codecs.insert(
-                particle_key.clone(),
-                (
-                    particle_unit_codec(&particle_key, MAP_CODEC, "codec"),
-                    particle_unit_codec(&particle_key, STREAM_CODEC, "streamCodec"),
-                ),
-            );
-            Some(Ok(particle))
+            Some(Ok(simple_particle(state, limiter)))
         }
         (PARTICLE_TYPES, "complex") => {
             let limiter = match (r.descriptor.as_str(), args.len()) {
