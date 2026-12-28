@@ -459,6 +459,16 @@ before later plugins make file state unknown. Later listings still count and
 can refuse. The original 200-jar manifest includes Krypton and Just Enough
 Breeding, which were already outside the settled 198.
 
+The first argument is a workaround, not part of a real launch. With it real
+Fabric fails four `main` entrypoints of this pack (Iceberg's older NightConfig
+lacks `WritingMode.REPLACE_ATOMIC`) and never starts the server. Without it
+all 238 return. `realpack.py fabric-198-args --no-load-late` leaves it out, and
+NightConfig 3.8.4 then saves its files from its own scheduler, inside Mixin's
+selection ("Threads", 7.2) and later through an atomic move. The launch settles
+in another Mixin order, so the server's registry root check
+(`loader/fabric.rs`, `root_additions`) has a reviewed digest for each order.
+The `${pack[1]}` export below belongs to the launch with the property.
+
 `--fabric-load-late` models Fabric Loader 0.20.1's `fabric.debug.loadLate`
 property on the Fabric `run` and `ticks` CLI. Following resolution, each exact
 comma-separated mod ID moves to the end in turn. Case and whitespace matter.
