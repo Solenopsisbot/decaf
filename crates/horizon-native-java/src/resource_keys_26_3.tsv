@@ -169,3 +169,16 @@ net/minecraft/world/level/storage/loot/providers/number/ints/ContextIntProviders
 net/minecraft/world/level/storage/loot/providers/number/ints/ContextIntProviders	COOKING_NORMAL_BURN_TIME_REDUCTION_FACTOR	minecraft:context_int_provider	minecraft:cooking/normal_burn_time_reduction_factor
 net/minecraft/world/level/storage/loot/providers/number/ints/ContextIntProviders	COOKING_FAST_BURN_TIME_REDUCTION_FACTOR	minecraft:context_int_provider	minecraft:cooking/fast_burn_time_reduction_factor
 net/minecraft/world/level/storage/loot/providers/number/ints/ContextIntProviders	BREWING_DEFAULT_USES	minecraft:context_int_provider	minecraft:brewing/uses_default
+net/minecraft/world/item/equipment/EquipmentAssets	LEATHER	minecraft:equipment_asset	minecraft:leather
+net/minecraft/world/item/equipment/EquipmentAssets	COPPER	minecraft:equipment_asset	minecraft:copper
+net/minecraft/world/item/equipment/EquipmentAssets	CHAINMAIL	minecraft:equipment_asset	minecraft:chainmail
+net/minecraft/world/item/equipment/EquipmentAssets	IRON	minecraft:equipment_asset	minecraft:iron
+net/minecraft/world/item/equipment/EquipmentAssets	GOLD	minecraft:equipment_asset	minecraft:gold
+net/minecraft/world/item/equipment/EquipmentAssets	DIAMOND	minecraft:equipment_asset	minecraft:diamond
+net/minecraft/world/item/equipment/EquipmentAssets	TURTLE_SCUTE	minecraft:equipment_asset	minecraft:turtle_scute
+net/minecraft/world/item/equipment/EquipmentAssets	NETHERITE	minecraft:equipment_asset	minecraft:netherite
+net/minecraft/world/item/equipment/EquipmentAssets	ARMADILLO_SCUTE	minecraft:equipment_asset	minecraft:armadillo_scute
+net/minecraft/world/item/equipment/EquipmentAssets	ELYTRA	minecraft:equipment_asset	minecraft:elytra
+net/minecraft/world/item/equipment/EquipmentAssets	SADDLE	minecraft:equipment_asset	minecraft:saddle
+net/minecraft/world/item/equipment/EquipmentAssets	TRADER_LLAMA	minecraft:equipment_asset	minecraft:trader_llama
+net/minecraft/world/item/equipment/EquipmentAssets	TRADER_LLAMA_BABY	minecraft:equipment_asset	minecraft:trader_llama_baby

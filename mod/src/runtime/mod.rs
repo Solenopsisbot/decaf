@@ -118,6 +118,7 @@ mod entrypoint_role;
 mod enum_collections;
 mod enum_universes_263;
 mod enum_value_of;
+mod equipment_assets;
 pub mod events;
 mod executors;
 mod fabric_api_slice2;
@@ -14058,6 +14059,9 @@ impl Host for StdHost {
             return Ok(value);
         }
         if let Some(value) = self.block_item_id_static(r, args) {
+            return value;
+        }
+        if let Some(value) = self.equipment_asset_static(r, args) {
             return value;
         }
         if let Some(value) = self.networking_register(r, args) {

@@ -13,6 +13,10 @@
 //!   `Mob.createMobAttributes().add(Attributes.TEMPT_RANGE, 10.0)`.
 //! - `AbstractHorse.createBaseHorseAttributes()` is `Animal.createAnimalAttributes()` and the six
 //!   `add(holder, base)` of [`Factory::adds`]. `SkeletonHorse` inherits it.
+//! - `AbstractCow.createAttributes()` is `Animal.createAnimalAttributes()` and two
+//!   `add(holder, base)`.
+//! - A static method is inherited, so a mod's subclass of `TamableAnimal`, `Skeleton` or
+//!   `AbstractChestedHorse` reaches the factory of `Mob`, `Monster` or `AbstractHorse` through it.
 //! - `Builder.add` makes an `AttributeInstance`, whose constructor reads
 //!   `holder.value().getDefaultValue()`, and puts it in a Guava map builder. It returns `this`.
 //!
@@ -33,6 +37,13 @@ const MONSTER: &str = "net/minecraft/world/entity/monster/Monster";
 const ANIMAL: &str = "net/minecraft/world/entity/animal/Animal";
 const ABSTRACT_HORSE: &str = "net/minecraft/world/entity/animal/equine/AbstractHorse";
 const SKELETON_HORSE: &str = "net/minecraft/world/entity/animal/equine/SkeletonHorse";
+const PATHFINDER: &str = "net/minecraft/world/entity/PathfinderMob";
+const AGEABLE: &str = "net/minecraft/world/entity/AgeableMob";
+const TAMABLE: &str = "net/minecraft/world/entity/TamableAnimal";
+const COW: &str = "net/minecraft/world/entity/animal/cow/AbstractCow";
+const CHESTED_HORSE: &str = "net/minecraft/world/entity/animal/equine/AbstractChestedHorse";
+const SKELETON: &str = "net/minecraft/world/entity/monster/skeleton/Skeleton";
+const ABSTRACT_SKELETON: &str = "net/minecraft/world/entity/monster/skeleton/AbstractSkeleton";
 const SUPPLIER: &str = "net/minecraft/world/entity/ai/attributes/AttributeSupplier";
 const BUILDER: &str = "net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder";
 const INSTANCE: &str = "net/minecraft/world/entity/ai/attributes/AttributeInstance";
@@ -85,20 +96,33 @@ pub enum Factory {
     /// of `SkeletonHorse`. That class declares no such method in 26.3 and extends `AbstractHorse`
     /// directly, so the inherited body runs unless a Mixin adds one to `SkeletonHorse`.
     SkeletonHorse,
+    /// The same for `AbstractHorse`'s factory called through `AbstractChestedHorse`, which
+    /// extends it directly. Its own factory has another name.
+    ChestedHorse,
+    /// `AbstractCow.createAttributes()`.
+    Cow,
+    /// `Mob`'s factory called through `TamableAnimal` ([`Factory::passes`]).
+    TamableMob,
+    /// `Monster`'s factory called through `Skeleton` ([`Factory::passes`]).
+    SkeletonMonster,
 }
 
 impl Factory {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 10] = [
         Self::Living,
         Self::Mob,
         Self::Monster,
         Self::Animal,
         Self::BaseHorse,
         Self::SkeletonHorse,
+        Self::ChestedHorse,
+        Self::Cow,
+        Self::TamableMob,
+        Self::SkeletonMonster,
     ];
 
     /// The factory a call names by its owner. Any other subclass
-    /// (`Skeleton.createMonsterAttributes`) is not known.
+    /// (`Zombie.createMonsterAttributes`) is not known.
     pub fn of(owner: &str, name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
@@ -114,6 +138,21 @@ impl Factory {
             Self::Animal => (ANIMAL, "createAnimalAttributes"),
             Self::BaseHorse => (ABSTRACT_HORSE, "createBaseHorseAttributes"),
             Self::SkeletonHorse => (SKELETON_HORSE, "createBaseHorseAttributes"),
+            Self::ChestedHorse => (CHESTED_HORSE, "createBaseHorseAttributes"),
+            Self::Cow => (COW, "createAttributes"),
+            Self::TamableMob => (TAMABLE, "createMobAttributes"),
+            Self::SkeletonMonster => (SKELETON, "createMonsterAttributes"),
+        }
+    }
+
+    /// The superclasses, after the class the call names, that the JVM looks in before it finds
+    /// an inherited factory (JVMS 5.4.3.3). None declares it in 26.3. A Mixin that added one to
+    /// any of them would answer the call instead.
+    fn passes(self) -> &'static [&'static str] {
+        match self {
+            Self::TamableMob => &[ANIMAL, AGEABLE, PATHFINDER],
+            Self::SkeletonMonster => &[ABSTRACT_SKELETON],
+            _ => &[],
         }
     }
 
@@ -132,6 +171,21 @@ impl Factory {
                 Self::BaseHorse,
                 Self::SkeletonHorse,
             ],
+            Self::ChestedHorse => &[
+                Self::Living,
+                Self::Mob,
+                Self::Animal,
+                Self::BaseHorse,
+                Self::ChestedHorse,
+            ],
+            Self::Cow => &[Self::Living, Self::Mob, Self::Animal, Self::Cow],
+            Self::TamableMob => &[Self::Living, Self::Mob, Self::TamableMob],
+            Self::SkeletonMonster => &[
+                Self::Living,
+                Self::Mob,
+                Self::Monster,
+                Self::SkeletonMonster,
+            ],
         }
     }
 
@@ -140,7 +194,11 @@ impl Factory {
     /// other factory; its own are [`LIVING_ATTRIBUTES`].
     pub fn adds(self) -> &'static [(&'static str, Option<f64>)] {
         match self {
-            Self::Living | Self::SkeletonHorse => &[],
+            Self::Living
+            | Self::SkeletonHorse
+            | Self::ChestedHorse
+            | Self::TamableMob
+            | Self::SkeletonMonster => &[],
             Self::Mob => &[("FOLLOW_RANGE", Some(16.0))],
             Self::Monster => &[("ATTACK_DAMAGE", None)],
             Self::Animal => &[("TEMPT_RANGE", Some(10.0))],
@@ -152,6 +210,11 @@ impl Factory {
                 ("STEP_HEIGHT", Some(1.0)),
                 ("SAFE_FALL_DISTANCE", Some(6.0)),
                 ("FALL_DAMAGE_MULTIPLIER", Some(0.5)),
+            ],
+            Self::Cow => &[
+                ("MAX_HEALTH", Some(10.0)),
+                // The float 0.2 widened to a double.
+                ("MOVEMENT_SPEED", Some(0.20000000298023224)),
             ],
         }
     }
@@ -208,7 +271,10 @@ impl StdHost {
                 let (owner, name) = step.method();
                 self.game_method_untouched(owner, name, CREATE, &|mixin| {
                     *step == Factory::Living && self.better_end_attributes_known(mixin)
-                })
+                }) && step
+                    .passes()
+                    .iter()
+                    .all(|passed| self.game_method_untouched(passed, name, CREATE, &none))
             })
         {
             return None;
@@ -358,17 +424,34 @@ mod tests {
                 "createBaseHorseAttributes",
                 Factory::SkeletonHorse,
             ),
+            (
+                CHESTED_HORSE,
+                "createBaseHorseAttributes",
+                Factory::ChestedHorse,
+            ),
+            (COW, "createAttributes", Factory::Cow),
+            (TAMABLE, "createMobAttributes", Factory::TamableMob),
+            (
+                SKELETON,
+                "createMonsterAttributes",
+                Factory::SkeletonMonster,
+            ),
         ] {
             assert_eq!(Factory::of(owner, name), Some(factory), "{owner}.{name}");
         }
         for (owner, name) in [
             (
-                "net/minecraft/world/entity/monster/skeleton/Skeleton",
+                "net/minecraft/world/entity/monster/zombie/Zombie",
                 "createMonsterAttributes",
             ),
+            (ABSTRACT_SKELETON, "createMonsterAttributes"),
+            // Each of these has a body of its own.
+            (CHESTED_HORSE, "createBaseChestedHorseAttributes"),
+            (SKELETON, "createAttributes"),
             (MONSTER, "createMobAttributes"),
             (MOB, "createMonsterAttributes"),
             // Inherited too, but no proof covers these owners.
+            (TAMABLE, "createAnimalAttributes"),
             (ABSTRACT_HORSE, "createAnimalAttributes"),
             (SKELETON_HORSE, "createAnimalAttributes"),
             (
@@ -414,6 +497,18 @@ mod tests {
         let horse: Vec<_> = animal.into_iter().chain(horse).collect();
         assert_eq!(added(Factory::BaseHorse), horse);
         assert_eq!(added(Factory::SkeletonHorse), horse);
+        assert_eq!(added(Factory::ChestedHorse), horse);
+        assert_eq!(added(Factory::TamableMob), [mob]);
+        assert_eq!(
+            added(Factory::SkeletonMonster),
+            [mob, ("ATTACK_DAMAGE", None)]
+        );
+        let cow = [
+            ("MAX_HEALTH", Some(0x4024_0000_0000_0000)),
+            ("MOVEMENT_SPEED", Some(0x3fc9_9999_a000_0000)),
+        ];
+        let cow: Vec<_> = animal.into_iter().chain(cow).collect();
+        assert_eq!(added(Factory::Cow), cow);
     }
 
     #[test]
@@ -507,7 +602,53 @@ mod tests {
                 "setBaseValue",
                 Some(Factory::Living),
             ),
+            (
+                "OnChestedHorse",
+                CHESTED_HORSE,
+                "createBaseHorseAttributes",
+                Some(Factory::ChestedHorse),
+            ),
+            ("OnCow", COW, "createAttributes", Some(Factory::Cow)),
+            (
+                "OnTamable",
+                TAMABLE,
+                "createMobAttributes",
+                Some(Factory::TamableMob),
+            ),
+            // The JVM looks in each of these before it finds the inherited factory.
+            (
+                "OnAnimalMob",
+                ANIMAL,
+                "createMobAttributes",
+                Some(Factory::TamableMob),
+            ),
+            (
+                "OnAgeable",
+                AGEABLE,
+                "createMobAttributes",
+                Some(Factory::TamableMob),
+            ),
+            (
+                "OnPathfinder",
+                PATHFINDER,
+                "createMobAttributes",
+                Some(Factory::TamableMob),
+            ),
+            (
+                "OnSkeleton",
+                SKELETON,
+                "createMonsterAttributes",
+                Some(Factory::SkeletonMonster),
+            ),
+            (
+                "OnAbstractSkeleton",
+                ABSTRACT_SKELETON,
+                "createMonsterAttributes",
+                Some(Factory::SkeletonMonster),
+            ),
             // One elsewhere on the class changes nothing.
+            ("ElsewhereOnTamable", TAMABLE, "tick", None),
+            ("ElsewhereOnPathfinder", PATHFINDER, "tick", None),
             ("Elsewhere", LIVING, "tick", None),
             ("ElsewhereOnMonster", MONSTER, "aiStep", None),
             ("ElsewhereOnAnimal", ANIMAL, "aiStep", None),
