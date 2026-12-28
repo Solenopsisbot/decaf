@@ -177,6 +177,54 @@ pub(crate) fn declare(row: &BuilderSettings, properties: &mut BTreeMap<String, S
     }
 }
 
+/// Every method and field between `durability(int)` and the item's components, beside those that
+/// take the components on ([`StdHost::item_component_kept`]).
+const DURABILITY_METHODS: &[(&str, &str, &str)] = &[
+    (
+        ITEM_PROPERTIES_CLASS,
+        "durability",
+        "(I)Lnet/minecraft/world/item/Item$Properties;",
+    ),
+    (
+        ITEM_PROPERTIES_CLASS,
+        "component",
+        "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/world/item/Item$Properties;",
+    ),
+];
+const COMPONENT_TYPES: &str = "net/minecraft/core/component/DataComponents";
+const COMPONENT_TYPE_DESC: &str = "Lnet/minecraft/core/component/DataComponentType;";
+const DURABILITY_FIELDS: &[(&str, &str, &str)] = &[
+    (COMPONENT_TYPES, "MAX_DAMAGE", COMPONENT_TYPE_DESC),
+    (COMPONENT_TYPES, "MAX_STACK_SIZE", COMPONENT_TYPE_DESC),
+    (COMPONENT_TYPES, "DAMAGE", COMPONENT_TYPE_DESC),
+];
+
+impl StdHost {
+    /// Add the maximum damage and the damage `row` holds without a tool material's record: what
+    /// `durability(int)` writes beside the stack size the declaration has a key for. 26.3
+    /// rejects a maximum damage under 1.
+    pub(crate) fn declare_item_durability(
+        &self,
+        item: &Value,
+        row: &BuilderSettings,
+        properties: &mut BTreeMap<String, String>,
+    ) {
+        let number = |setting: &str| row.get(setting)?.parse::<i32>().ok();
+        if row.unknown(facet::MAX_DAMAGE | facet::DAMAGE)
+            || properties.contains_key(MAX_DAMAGE_PROPERTY)
+        {
+            return;
+        }
+        if let Some(most) = number("durability").filter(|most| *most > 0)
+            && let Some(damage) = number("damage")
+            && self.item_component_kept(item, DURABILITY_METHODS, DURABILITY_FIELDS)
+        {
+            properties.insert(MAX_DAMAGE_PROPERTY.to_owned(), most.to_string());
+            properties.insert("component:minecraft:damage".to_owned(), damage.to_string());
+        }
+    }
+}
+
 /// Whether a declaration with `properties` holds all that `row` set of the
 /// [`uncarried::MAX_DAMAGE`] kind: `UNBREAKABLE` is of that kind too, and is not carried.
 pub(crate) fn carries_max_damage(
@@ -686,5 +734,71 @@ mod tests {
         host.offer_tool_material(&axe, netherite_diamond());
         tool(&mut host, "pickaxe", None);
         assert!(declared(&host).0.is_empty());
+    }
+
+    /// A constant `durability(int)` is two components and a stack size, all of them stated. One
+    /// that may be a counted call's number, one 26.3 rejects, one an `UNBREAKABLE` joined and one
+    /// a Mixin may change are counted.
+    #[test]
+    fn a_constant_durability_is_carried() {
+        use crate::item_fuel::tests as items;
+        let durability = MethodRef {
+            owner: ITEM_PROPERTIES_CLASS.into(),
+            name: "durability".into(),
+            descriptor: format!("(I){PROPS_DESC}"),
+        };
+        let hook = "@Inject(method = \"durability\", at = @At(\"HEAD\"), cancellable = true) \
+                    private void h(CallbackInfo ci) {}";
+        for (case, most, carried) in [
+            ("plain", 250, true),
+            ("proven", 250, true),
+            ("doubted", 0, false),
+            ("doubted", 250, false),
+            ("rejected", 0, false),
+            ("unbreakable", 250, false),
+            ("late hook", 250, false),
+        ] {
+            let mut host = StdHost::new();
+            let builder = items::builder(&mut host, "worn", 1);
+            if matches!(case, "proven" | "doubted") {
+                host.mark_counted_numeric_for_test();
+                assert!(host.wants_item_number_proof(&durability));
+            }
+            if case == "proven" {
+                host.prove_block_numbers(&durability);
+            }
+            items::set(&mut host, &builder, "durability", "I", &[Value::Int(most)]);
+            host.clear_block_number_proof();
+            if case == "unbreakable" {
+                let params = "Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;";
+                let kind = items::component_type("minecraft:unbreakable");
+                let unit = Value::Host(HostRef::new(HostKind::JarObject, "demo/Unit#9"));
+                items::set(&mut host, &builder, "component", params, &[kind, unit]);
+            }
+            let item = items::item(&mut host, &builder, ITEM_CLASS, 1);
+            if case == "late hook" {
+                let Some(mixins) = items::one_mixin("demo/Hook", ITEM_PROPERTIES_CLASS, hook, None)
+                else {
+                    return;
+                };
+                host.install_game_mixins(mixins);
+            }
+            items::register(&mut host, "worn", &item);
+            let counted = host
+                .unknown_host_calls()
+                .iter()
+                .any(|(call, _)| call == &format!("{COUNTED}max_damage"));
+            assert_eq!(counted, !carried, "{case} {most}");
+            let Some(RegistryDeclaration::Item { properties, .. }) =
+                &host.registrations()[0].declaration
+            else {
+                panic!("{case}: no declaration");
+            };
+            assert_eq!(properties["max_stack_size"], "1");
+            if carried {
+                assert_eq!(properties[MAX_DAMAGE_PROPERTY], "250");
+                assert_eq!(properties["component:minecraft:damage"], "0");
+            }
+        }
     }
 }

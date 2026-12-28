@@ -777,18 +777,19 @@ impl State {
         Ok(known)
     }
 
-    /// After a counted number, a food, consumable or status effect records its numbers and
-    /// booleans only when the mod's own call instruction pushes them as constants
+    /// After a counted number, an item's stack size or durability, a food, a consumable and a
+    /// status effect record their numbers and booleans only when the mod's own call instruction pushes them as constants
     /// (`decaf.rt.ToolNumbers`). For the call dispatched next only: the caller clears it.
-    pub(super) fn prove_food_numbers(
+    pub(super) fn prove_item_numbers(
         &mut self,
         env: &mut JNIEnv,
         route: &Route,
         raw: Option<&JObjectArray>,
     ) -> Result<(), Fail> {
         if let Some(raw) = raw.filter(|array| !array.is_null())
-            && route.food_declaration
-            && self.backend.host().wants_food_number_proof(&route.member)
+            && (route.food_declaration
+                || route.member.owner == "net/minecraft/world/item/Item$Properties")
+            && self.backend.host().wants_item_number_proof(&route.member)
             && self.pinned_fabric_surface()
             && self.tool_numbers_known(env, &route.member, raw)?
         {

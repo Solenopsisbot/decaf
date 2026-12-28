@@ -798,7 +798,7 @@ mod tests {
             assert!(
                 !ctx.runtime
                     .host
-                    .is_retained_exact_kind(&Value::Ref(Some(from.into())))
+                    .is_retained_exact_kind(&Value::Ref(Some(from)))
             );
         }
     }

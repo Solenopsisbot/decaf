@@ -650,12 +650,16 @@ fn r18_builder_models_through_a_jar_body() {
     for id in ["mystery", "tuned", "ruby_direct", "many", "f3", "no_id"] {
         assert_eq!(declaration(id), None, "{id}");
     }
-    // A tool on a vanilla material is declared with its stack size.
+    // A tool on a vanilla material is declared with its stack size and durability.
     assert_eq!(
         declaration("direct"),
         Some(RegistryDeclaration::Item {
             template: "minecraft:brick".into(),
-            properties: BTreeMap::from([("max_stack_size".into(), "1".into())]),
+            properties: BTreeMap::from([
+                ("component:minecraft:damage".into(), "0".into()),
+                ("component:minecraft:max_damage".into(), "250".into()),
+                ("max_stack_size".into(), "1".into()),
+            ]),
         })
     );
 

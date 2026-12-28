@@ -355,9 +355,10 @@ impl StdHost {
     }
 
     /// Whether the call of `r` is one the bridge should look for a proof of the numbers of
-    /// ([`Self::prove_block_numbers`]): each is stored in a food, a consumable or an effect.
+    /// ([`Self::prove_block_numbers`]): each is stored in an item's
+    /// builder, a food, a consumable or an effect.
     #[doc(hidden)]
-    pub fn wants_food_number_proof(&self, r: &MethodRef) -> bool {
+    pub fn wants_item_number_proof(&self, r: &MethodRef) -> bool {
         self.counted_numeric_answered
             && matches!(
                 (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),
@@ -370,6 +371,11 @@ impl StdHost {
                     "saturationModifier",
                     "(F)Lnet/minecraft/world/food/FoodProperties$Builder;"
                 ) | (CONSUMABLE_BUILDER, "consumeSeconds", CONSUME_SECONDS)
+                    | (
+                        ITEM_PROPERTIES_CLASS,
+                        "stacksTo" | "durability",
+                        "(I)Lnet/minecraft/world/item/Item$Properties;"
+                    )
                     | (
                         MOB,
                         "<init>",

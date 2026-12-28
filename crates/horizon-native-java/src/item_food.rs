@@ -661,9 +661,9 @@ mod tests {
         let mut m = Mod::new();
         m.host.counted_numeric_answered = true;
         let setter = member(FOOD_BUILDER, "nutrition", &format!("(I)L{FOOD_BUILDER};"));
-        assert!(m.host.wants_food_number_proof(&setter));
+        assert!(m.host.wants_item_number_proof(&setter));
         let build = member(FOOD_BUILDER, "build", &format!("()L{FOODS};"));
-        assert!(!m.host.wants_food_number_proof(&build));
+        assert!(!m.host.wants_item_number_proof(&build));
         m.host.prove_block_numbers(&member(
             FOOD_BUILDER,
             "saturationModifier",

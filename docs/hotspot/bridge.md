@@ -859,6 +859,11 @@ name. It stays counted when the item's class overrides one of the methods that
 eat it, and when the builder was given another component of the kind.
 `content.item_foods` says how many the game accepted.
 
+`durability(int)` is `minecraft:max_damage`, `minecraft:damage` 0 and a stack
+size of 1, all three stated. Its number and that of `stacksTo(int)` need a
+`ToolNumbers` proof after a counted number, as a food's do. Without one the item
+has no declaration.
+
 The inferred block declaration omits the other settings, so the native SDK
 uses the template values. Each successful inference counts each affected
 kind once, even after repeated writes. A copy retains possible omissions

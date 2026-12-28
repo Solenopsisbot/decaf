@@ -30,8 +30,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Literal numbers given to {@code new ToolMaterial(..)}, to an {@code Item.Properties} tool setter
- * and to the calls that make a food, a consumable or its status effect
+ * Literal numbers given to {@code new ToolMaterial(..)}, to an {@code Item.Properties} tool setter,
+ * {@code stacksTo} or {@code durability} and to the calls that make a food, a consumable or its status effect
  * ({@code State::tool_numbers_known}), in the exact bytes passed to defineClass.
  *
  * <p>The rule is {@link BlockNumbers}'s: after a counted 0 or false no number is known, unless the
@@ -74,8 +74,9 @@ final class ToolNumbers {
     static boolean target(String owner, String name, String type) {
         return switch (owner) {
             case MATERIAL -> name.equals("<init>") && type.equals(MATERIAL_INIT);
-            case PROPERTIES -> type.equals(SETTER) && switch (name) {
-                case "pickaxe", "axe", "hoe", "shovel", "sword" -> true;
+            case PROPERTIES -> switch (name) {
+                case "pickaxe", "axe", "hoe", "shovel", "sword" -> type.equals(SETTER);
+                case "stacksTo", "durability" -> type.equals("(I)L" + PROPERTIES + ";");
                 default -> false;
             };
             case FOOD -> name.equals("nutrition") && type.equals("(I)L" + FOOD + ";")

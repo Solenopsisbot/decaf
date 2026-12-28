@@ -9935,6 +9935,7 @@ impl StdHost {
                         properties.insert("component:minecraft:lore".to_owned(), lore);
                     }
                     tool_inputs::declare(builder, &mut properties);
+                    self.declare_item_durability(value, builder, &mut properties);
                     // The registration counts the component either way.
                     self.declare_item_fuel(value, &mut properties);
                     self.declare_item_description(value, &mut properties);
@@ -73278,7 +73279,11 @@ mandatory = true
                 r17_declaration(&host, "minecraft:item", id),
                 Some(&RegistryDeclaration::Item {
                     template: "minecraft:brick".into(),
-                    properties: BTreeMap::from([("max_stack_size".into(), "1".into())]),
+                    properties: BTreeMap::from([
+                        ("component:minecraft:damage".into(), "0".into()),
+                        ("component:minecraft:max_damage".into(), "250".into()),
+                        ("max_stack_size".into(), "1".into()),
+                    ]),
                 })
             );
         }
@@ -73344,7 +73349,11 @@ mandatory = true
             r17_declaration(&host, "minecraft:item", "then_durability"),
             Some(&RegistryDeclaration::Item {
                 template: "minecraft:brick".into(),
-                properties: BTreeMap::from([("max_stack_size".into(), "1".into())]),
+                properties: BTreeMap::from([
+                    ("component:minecraft:damage".into(), "0".into()),
+                    ("component:minecraft:max_damage".into(), "250".into()),
+                    ("max_stack_size".into(), "1".into()),
+                ]),
             })
         );
 
@@ -74430,7 +74439,6 @@ mandatory = true
                 "Lnet/minecraft/world/entity/EquipmentSlot;",
                 uncarried::EQUIPPABLE,
             ),
-            ("worn", "durability", "I", uncarried::MAX_DAMAGE),
         ] {
             let mut host = StdHost::new();
             let args = match name {
@@ -74449,7 +74457,6 @@ mandatory = true
                     )
                     .unwrap(),
                 ],
-                "durability" => vec![Value::Int(32)],
                 _ => vec![],
             };
             r17_item(&mut host, 1, id, &[(name, params, args)]);
@@ -74730,7 +74737,14 @@ mandatory = true
                 &mut host,
                 1,
                 "worn",
-                &[("durability", "I", vec![Value::Int(32)])],
+                &[(
+                    "food",
+                    "Lnet/minecraft/world/food/FoodProperties;",
+                    vec![Value::Host(HostRef::new(
+                        HostKind::JarObject,
+                        "demo/Foods#1",
+                    ))],
+                )],
             );
             host
         };
