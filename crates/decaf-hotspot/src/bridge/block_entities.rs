@@ -1297,42 +1297,33 @@ fn verify_audited_target_mixins(
         }
     }
 
-    let audit_map = match env
-        .get_field(&configs, "auditMixins", "Ljava/util/Map;")
-        .and_then(|v| v.l())
-    {
-        Ok(m) if !m.is_null() => m,
-        _ => {
-            clear_pending_exception(env);
-            return false;
-        }
-    };
-    let key_set = match env
-        .call_method(&audit_map, "keySet", "()Ljava/util/Set;", &[])
-        .and_then(|v| v.l())
-    {
-        Ok(s) if !s.is_null() => s,
-        _ => {
-            clear_pending_exception(env);
-            return false;
-        }
-    };
-    let Some(mixin_keys) = jni_collection_to_vec(env, &key_set) else {
+    // One call walks every listed mixin. A JNI walk of the list costs several calls and local
+    // references for each mixin of the pack, and one factory needs many audits.
+    let Some((mixin_keys, planned)) =
+        audit_targets(env, &configs, &mappers, target_internal, dependencies)
+    else {
         return false;
     };
 
-    let target_dotted = target_internal.replace('/', ".");
     let mut entries = Vec::with_capacity(mixin_keys.len());
     for mixin_obj in &mixin_keys {
         let Some(mixin_raw) = jni_string(env, mixin_obj) else {
             return false;
         };
-        let possible_obj = match env
+        let mixin_dotted = mixin_raw.replace('/', ".");
+        let mut declaring_configs = Vec::new();
+        // Both directions matter: neither raw-only declarations nor an
+        // unexamined runtime edit can justify this exception.
+        if !expected.remove(&mixin_dotted) {
+            return false;
+        }
+        let actual_sha256 = loader_resource_sha256(env, session, &mixin_dotted);
+        let decl_set = match env
             .call_method(
                 &configs,
-                "possibleTargets",
-                "(Ljava/lang/String;Ljava/util/Map;)Ljava/util/Set;",
-                &[JValue::Object(mixin_obj), JValue::Object(&mappers)],
+                "declaring",
+                "(Ljava/lang/String;)Ljava/util/Set;",
+                &[JValue::Object(mixin_obj)],
             )
             .and_then(|v| v.l())
         {
@@ -1342,170 +1333,126 @@ fn verify_audited_target_mixins(
                 return false;
             }
         };
-        let Some(target_objs) = jni_collection_to_vec(env, &possible_obj) else {
+        let Some(decl_objs) = jni_collection_to_vec(env, &decl_set) else {
             return false;
         };
-        let mut possible_targets = Vec::with_capacity(target_objs.len());
-        let mut targets_ours = false;
-        for t_obj in &target_objs {
-            let Some(t) = jni_string(env, t_obj) else {
+        for cfg_name_obj in &decl_objs {
+            let Some(cfg_name) = jni_string(env, cfg_name_obj) else {
                 return false;
             };
-            // This may be a mod interface, outside the game target map.
-            if !dependencies.is_empty() && dependencies.contains(&t.replace('.', "/").as_str()) {
+            let Some(cfg_obj) = selected_by_name.get(&cfg_name) else {
+                return false;
+            };
+            let refmap = match votes {
+                Votes::Open { refmaps, .. } => refmaps
+                    .iter()
+                    .find(|(mixin, _)| *mixin == mixin_dotted)
+                    .map(|&(_, refmap)| refmap),
+                Votes::Settled => None,
+            };
+            let config_known = match refmap {
+                None => env
+                    .call_method(
+                        &weaver,
+                        "entityConfigKnown",
+                        "(Lorg/spongepowered/asm/mixin/extensibility/IMixinConfig;)Z",
+                        &[JValue::Object(cfg_obj)],
+                    )
+                    .and_then(|v| v.z())
+                    .unwrap_or_else(|_| {
+                        clear_pending_exception(env);
+                        false
+                    }),
+                Some((file, sha256)) => {
+                    config_uses_refmap(env, &weaver, cfg_obj, file)
+                        && loader_file_sha256(env, session, file.to_owned()).as_deref()
+                            == Some(sha256)
+                }
+            };
+            if !config_known {
                 return false;
             }
-            if t == target_internal || t.replace('/', ".") == target_dotted {
-                targets_ours = true;
-            }
-            possible_targets.push(t);
-        }
-        let mixin_dotted = mixin_raw.replace('/', ".");
-        let mut actual_sha256 = None;
-        let mut declaring_configs = Vec::new();
-        if targets_ours {
-            // Both directions matter: neither raw-only declarations nor an
-            // unexamined runtime edit can justify this exception.
-            if !expected.remove(&mixin_dotted) {
-                return false;
-            }
-            actual_sha256 = loader_resource_sha256(env, session, &mixin_dotted);
-            let decl_set = match env
+            let mapper_obj = match env
                 .call_method(
-                    &configs,
-                    "declaring",
-                    "(Ljava/lang/String;)Ljava/util/Set;",
-                    &[JValue::Object(mixin_obj)],
+                    &mappers,
+                    "get",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(cfg_name_obj)],
                 )
                 .and_then(|v| v.l())
             {
-                Ok(s) if !s.is_null() => s,
+                Ok(m) if !m.is_null() => m,
                 _ => {
                     clear_pending_exception(env);
                     return false;
                 }
             };
-            let Some(decl_objs) = jni_collection_to_vec(env, &decl_set) else {
-                return false;
-            };
-            for cfg_name_obj in &decl_objs {
-                let Some(cfg_name) = jni_string(env, cfg_name_obj) else {
-                    return false;
-                };
-                let Some(cfg_obj) = selected_by_name.get(&cfg_name) else {
-                    return false;
-                };
-                let refmap = match votes {
-                    Votes::Open { refmaps, .. } => refmaps
-                        .iter()
-                        .find(|(mixin, _)| *mixin == mixin_dotted)
-                        .map(|&(_, refmap)| refmap),
-                    Votes::Settled => None,
-                };
-                let config_known = match refmap {
-                    None => env
-                        .call_method(
-                            &weaver,
-                            "entityConfigKnown",
-                            "(Lorg/spongepowered/asm/mixin/extensibility/IMixinConfig;)Z",
-                            &[JValue::Object(cfg_obj)],
-                        )
-                        .and_then(|v| v.z())
-                        .unwrap_or_else(|_| {
-                            clear_pending_exception(env);
-                            false
-                        }),
-                    Some((file, sha256)) => {
-                        config_uses_refmap(env, &weaver, cfg_obj, file)
-                            && loader_file_sha256(env, session, file.to_owned()).as_deref()
-                                == Some(sha256)
-                    }
-                };
-                if !config_known {
+            // A pinned refmap is as good as none: the proof has read what it maps.
+            let refmap_is_default = refmap.is_some()
+                || env
+                    .call_method(&mapper_obj, "isDefault", "()Z", &[])
+                    .and_then(|v| v.z())
+                    .unwrap_or_else(|_| {
+                        clear_pending_exception(env);
+                        false
+                    });
+            let plugin_obj = match env
+                .call_method(
+                    cfg_obj,
+                    "getPlugin",
+                    "()Lorg/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+            {
+                Ok(p) => p,
+                Err(_) => {
+                    clear_pending_exception(env);
                     return false;
                 }
-                let mapper_obj = match env
-                    .call_method(
-                        &mappers,
-                        "get",
-                        "(Ljava/lang/Object;)Ljava/lang/Object;",
-                        &[JValue::Object(cfg_name_obj)],
-                    )
+            };
+            let plugin = if plugin_obj.is_null() {
+                None
+            } else {
+                let Ok(p_cls) = env.get_object_class(&plugin_obj) else {
+                    clear_pending_exception(env);
+                    return false;
+                };
+                let Ok(p_loader) = env
+                    .call_method(&p_cls, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
                     .and_then(|v| v.l())
-                {
-                    Ok(m) if !m.is_null() => m,
-                    _ => {
-                        clear_pending_exception(env);
-                        return false;
-                    }
+                else {
+                    clear_pending_exception(env);
+                    return false;
                 };
-                // A pinned refmap is as good as none: the proof has read what it maps.
-                let refmap_is_default = refmap.is_some()
-                    || env
-                        .call_method(&mapper_obj, "isDefault", "()Z", &[])
-                        .and_then(|v| v.z())
-                        .unwrap_or_else(|_| {
-                            clear_pending_exception(env);
-                            false
-                        });
-                let plugin_obj = match env
-                    .call_method(
-                        cfg_obj,
-                        "getPlugin",
-                        "()Lorg/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin;",
-                        &[],
-                    )
+                let loader_matches = env
+                    .is_same_object(&p_loader, &service_loader)
+                    .unwrap_or(false);
+                let Ok(p_name_obj) = env
+                    .call_method(&p_cls, "getName", "()Ljava/lang/String;", &[])
                     .and_then(|v| v.l())
-                {
-                    Ok(p) => p,
-                    Err(_) => {
-                        clear_pending_exception(env);
-                        return false;
-                    }
+                else {
+                    clear_pending_exception(env);
+                    return false;
                 };
-                let plugin = if plugin_obj.is_null() {
-                    None
-                } else {
-                    let Ok(p_cls) = env.get_object_class(&plugin_obj) else {
-                        clear_pending_exception(env);
-                        return false;
-                    };
-                    let Ok(p_loader) = env
-                        .call_method(&p_cls, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
-                        .and_then(|v| v.l())
-                    else {
-                        clear_pending_exception(env);
-                        return false;
-                    };
-                    let loader_matches = env
-                        .is_same_object(&p_loader, &service_loader)
-                        .unwrap_or(false);
-                    let Ok(p_name_obj) = env
-                        .call_method(&p_cls, "getName", "()Ljava/lang/String;", &[])
-                        .and_then(|v| v.l())
-                    else {
-                        clear_pending_exception(env);
-                        return false;
-                    };
-                    let Some(p_name) = jni_string(env, &p_name_obj) else {
-                        return false;
-                    };
-                    let actual_plugin_sha = loader_resource_sha256(env, session, &p_name);
-                    Some(PluginAudit {
-                        class_name: p_name,
-                        loader_matches,
-                        actual_sha256: actual_plugin_sha,
-                    })
+                let Some(p_name) = jni_string(env, &p_name_obj) else {
+                    return false;
                 };
-                declaring_configs.push(DeclaringConfigAudit {
-                    refmap_is_default,
-                    plugin,
-                });
-            }
+                let actual_plugin_sha = loader_resource_sha256(env, session, &p_name);
+                Some(PluginAudit {
+                    class_name: p_name,
+                    loader_matches,
+                    actual_sha256: actual_plugin_sha,
+                })
+            };
+            declaring_configs.push(DeclaringConfigAudit {
+                refmap_is_default,
+                plugin,
+            });
         }
         entries.push(MixinAuditEntry {
             mixin_dotted,
-            possible_targets,
+            possible_targets: vec![target_internal.to_owned()],
             declaring_configs,
             actual_sha256,
         });
@@ -1533,10 +1480,73 @@ fn verify_audited_target_mixins(
         allowed_mixins,
         allowed_plugins,
         |name| {
+            // The entries only have the target. `planned` has what every other mixin may target.
             let owner = name.replace('.', "/");
-            !host.entity_owner_hooked(&owner) && owner_known(env, &owner)
+            !audit_plans(env, &planned, name)
+                && !host.entity_owner_hooked(&owner)
+                && owner_known(env, &owner)
         },
     )
+}
+
+/// `Configs.auditTargets`: the mixins that may target `target`, in listing order, and the set of
+/// binary names that any listed mixin may target. It reads the live lists on every call. `None`
+/// when a mixin's targets are not known, or when one may target a class in `dependencies`.
+fn audit_targets<'l>(
+    env: &mut JNIEnv<'l>,
+    configs: &JObject,
+    mappers: &JObject,
+    target: &str,
+    dependencies: &[&str],
+) -> Option<(Vec<JObject<'l>>, JObject<'l>)> {
+    let mut walk = || -> jni::errors::Result<Option<(JObject<'l>, JObject<'l>)>> {
+        let target = env.new_string(target)?;
+        // No class name has a semicolon.
+        let dependencies = env.new_string(dependencies.join(";"))?;
+        let found = env
+            .call_method(
+                configs,
+                "auditTargets",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;)[Ljava/util/Collection;",
+                &[
+                    JValue::Object(&target),
+                    JValue::Object(&dependencies),
+                    JValue::Object(mappers),
+                ],
+            )?
+            .l()?;
+        if found.is_null() {
+            return Ok(None);
+        }
+        let found = JObjectArray::from(found);
+        Ok(Some((
+            env.get_object_array_element(&found, 0)?,
+            env.get_object_array_element(&found, 1)?,
+        )))
+    };
+    let (mixins, planned) = walk().unwrap_or_else(|_| {
+        clear_pending_exception(env);
+        None
+    })?;
+    Some((jni_collection_to_vec(env, &mixins)?, planned))
+}
+
+/// Whether the set of [`audit_targets`] has `name`. A failed query answers yes, which refuses.
+fn audit_plans(env: &mut JNIEnv, planned: &JObject, name: &str) -> bool {
+    let mut query = || -> jni::errors::Result<bool> {
+        let name = env.new_string(name)?;
+        env.call_method(
+            planned,
+            "contains",
+            "(Ljava/lang/Object;)Z",
+            &[JValue::Object(&name)],
+        )?
+        .z()
+    };
+    query().unwrap_or_else(|_| {
+        clear_pending_exception(env);
+        true
+    })
 }
 
 /// Whether `config` maps names with the refmap `file`, read without a wrapper.
