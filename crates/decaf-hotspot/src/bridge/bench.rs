@@ -5769,7 +5769,8 @@ mod tests {
                 name: "missing".into(),
                 descriptor: format!("(){ty}"),
             });
-            let missing = retrying(env, |s, env| s.encode_value(env, missing.clone(), &ty))?;
+            let missing = retrying(env, |s, env| s.encode_value(env, missing.clone(), &ty))
+                .expect("encode the counted holder");
             assert!(is_placeholder(env, &missing));
             env.call_static_method(
                 probe,
