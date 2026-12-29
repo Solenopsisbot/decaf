@@ -223,6 +223,8 @@ pub struct Selection {
     pub(crate) graph: crate::runtime::graph_mixins::GraphVerdicts,
     /// Effective Mixin bytes and interface facts, revalidated by the loader on a hit.
     pub(crate) launch_classes: Option<crate::runtime::hotspot_api::blocks::selected::LaunchClasses>,
+    /// Whether its Mixins leave a server player's UUID alone, once asked (`facade_uuid.rs`).
+    pub(crate) player_uuid_kept: std::sync::OnceLock<bool>,
     /// Methods [`StdHost::game_method_exact`] refused, each logged once with its Mixin.
     refused: std::sync::Mutex<BTreeSet<String>>,
 }
@@ -741,6 +743,7 @@ impl Selection {
             reviewed_key_mixins: crate::runtime::client_surface::reviewed_key_mixins(selected, lookup),
             launch_classes: None,
             graph: Default::default(),
+            player_uuid_kept: Default::default(),
             refused: Default::default(),
         }
     }
@@ -839,6 +842,13 @@ impl Selection {
     /// Whether the selected rows cover all possible Mixins for this target.
     pub fn complete(&self, target: &str) -> bool {
         !self.incomplete.contains(target)
+    }
+
+    /// Whether no Mixin the launch applied to one of `classes` can be missing here.
+    pub(crate) fn covers(&self, classes: &[&str]) -> bool {
+        self.unlisted.is_empty()
+            && !self.late.load(Ordering::Relaxed)
+            && classes.iter().all(|class| self.complete(class))
     }
 
     /// The selected Mixins that target `class`.
@@ -13952,6 +13962,7 @@ mod codec {
             category_sort_verified,
             reviewed_key_mixins,
             launch_classes,
+            player_uuid_kept: Default::default(),
             refused: Default::default(),
             graph,
             unlisted,

@@ -3279,7 +3279,9 @@ impl StdHost {
                 // has already removed (`Hooks::player_logged_out`). Reading a
                 // name still needs the listed record, and a dimension is not
                 // part of `PlayerRef` at the pinned mod API (`sunrise-org/sunrise#2747`).
+                // A Mixin that may change the identity refuses it (`facade_uuid.rs`).
                 match (name, returns) {
+                    ("getUUID" | "getStringUUID", _) if !self.player_uuid_kept() => return None,
                     ("getUUID", _) => return uuid_value(&uuid_text(*uuid)).ok(),
                     ("getStringUUID", _) => return Some(marker(uuid_text(*uuid))),
                     _ => {}
@@ -3333,6 +3335,7 @@ impl StdHost {
                 let original = context.original.as_ref().filter(|o| o.uuid == *uuid)?;
                 let axis = |i: usize| original.position.map(|p| Value::Float(p[i]));
                 match (name, returns) {
+                    ("getUUID" | "getStringUUID", _) if !self.player_uuid_kept() => None,
                     ("getUUID", _) => uuid_value(&uuid_text(*uuid)).ok(),
                     ("getStringUUID", _) => Some(marker(uuid_text(*uuid))),
                     ("getScoreboardName" | "getPlainTextName", _) => {

@@ -161,6 +161,7 @@ mod facade_server;
 mod facade_stance;
 mod facade_tags;
 mod facade_text;
+mod facade_uuid;
 mod facade_visibility;
 mod facade_world;
 mod fdlibm;
