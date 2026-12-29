@@ -11,6 +11,12 @@ on:
 jobs:
   gates:
     runs-on: ubuntu-latest
+    # Each integration test links its own copy of the runtime. Full DWARF for all
+    # of them exhausted the hosted runner's disk. Keep debug assertions and the
+    # entire suite, but omit debug symbols and incremental build state here.
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     # The full test suite now takes up to 44 minutes on hosted runners: 45 cancelled #585 twice while its
     # last test files were running, with no failure. 75 leaves headroom without hiding a real hang.
     timeout-minutes: 75
