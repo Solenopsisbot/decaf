@@ -384,6 +384,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 public class Views implements ModInitializer {
     public static int clicks, empty, items, members;
+    public static net.minecraft.world.item.ItemStack retained;
     private static final net.minecraft.tags.TagKey TOOLS = net.minecraft.tags.TagKey.create(
         net.minecraft.core.registries.Registries.ITEM,
         net.minecraft.resources.Identifier.fromNamespaceAndPath("tick-w", "tools"));
@@ -392,6 +393,7 @@ public class Views implements ModInitializer {
             var held = player.getItemInHand(hand);
             var direct = hand == InteractionHand.MAIN_HAND ? player.getMainHandItem() : player.getOffhandItem();
             if (held != direct) throw new AssertionError("different hand stacks");
+            if (retained == null) retained = held;
             if (held.is(TOOLS)) members++;
             if (held.isEmpty()) empty++;
             else items += held.getCount();
@@ -761,8 +763,11 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
             item: "minecraft:stick".into(),
             count: 2,
         });
-        // The host knows the clicked slot is empty, but the JVM bridge cannot prove
-        // identity with ItemStack.EMPTY. Refuse to encode it, and charge the loss.
+        let with_item = |id: &str| {
+            let mut other = hands.clone();
+            other.main_hand.as_mut().unwrap().item = id.into();
+            Some(other)
+        };
         let tags = |member| {
             Some(Arc::new(std::collections::BTreeMap::from([(
                 "tick-w:tools".to_owned(),
@@ -770,13 +775,41 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
             )])))
         };
         let unbound = Some(Arc::new(std::collections::BTreeMap::new()));
-        // The Java key stays the same. Replacing the binding must change the answer,
-        // and removing it must fail the listener rather than becoming a negative.
+        // Java keeps the first stack. On a later click the same item could be
+        // held in that very stack or a new one. Require the identity refusal
+        // independently of GC. Use different items to reach the same Java tag
+        // key with both bindings and with the binding removed.
         for (off, held, clicked_item_tags, clicks, items, members, failure) in [
             (false, Some(hands.clone()), tags(false), 1, 3, 0, None),
             (true, Some(filled), tags(true), 2, 5, 1, None),
-            (false, Some(hands.clone()), tags(true), 3, 8, 2, None),
-            (false, Some(hands.clone()), unbound, 3, 8, 2, Some("#is(")),
+            (
+                false,
+                Some(hands.clone()),
+                tags(true),
+                2,
+                5,
+                1,
+                Some("unresolved host identity"),
+            ),
+            (
+                false,
+                with_item("minecraft:apple"),
+                tags(true),
+                3,
+                8,
+                2,
+                None,
+            ),
+            (
+                false,
+                with_item("minecraft:carrot"),
+                unbound,
+                3,
+                8,
+                2,
+                Some("#is("),
+            ),
+            // An empty hand cannot prove identity with ItemStack.EMPTY.
             (true, Some(hands), None, 3, 8, 2, Some("no shim class")),
             (false, None, None, 3, 8, 2, Some("getItemInHand")),
         ] {
