@@ -215,6 +215,7 @@ impl State {
         &mut self,
         env: &mut JNIEnv,
         route: &Arc<Route>,
+        receiver: Option<&Value>,
         args: &[Value],
         lanes: Option<&[i64]>,
         answer: &Value,
@@ -222,7 +223,7 @@ impl State {
         if super::placeholder_call(answer).is_some() {
             return Ok(None);
         }
-        self.retain_registered_product(env, route, args, lanes, answer)?;
+        self.retain_registered_value(env, route, receiver, args, lanes, answer)?;
         if !self.pinned_fabric_surface() {
             return Ok(None);
         }
@@ -231,7 +232,9 @@ impl State {
             && matches!(answer, Value::Host(h) if h.kind() == super::HostKind::RegistryHolder);
         if let [registry, argument, object] = args {
             let key = if holder || route.returns_object_for_identifier(answer, args) {
-                hotspot_api::registration_key(registry, argument)
+                self.backend
+                    .host()
+                    .registration_key(registry, argument)
                     .map(|key| self.backend.host().bind_resource_key(key, None, argument))
             } else if route.kind == RouteKind::Static {
                 self.backend
@@ -259,26 +262,39 @@ impl State {
         Ok(None)
     }
 
-    /// `Registry.register` returns the product, and the built-in registry holds that Java
-    /// object from then on. The caller may drop it and read it back later, as Architectury's
-    /// `RegistrySupplier` does. Root the exact allocation the host just recorded.
-    /// Holder-returning registrations do the same in `downgrade_unshimmed_answer`.
-    fn retain_registered_product(
+    /// `MappedRegistry` keeps every registered value (`byId`, `byValue` and the holder) for as
+    /// long as it lives, and the static registries and the ones a mod put in the root live for
+    /// the run. The caller may drop the value and read it back later, as Architectury's
+    /// `RegistrySupplier` does, or walk the registry. The host keeps only an id and the handle is
+    /// weak, so without this root the answer depended on when Java collected: a refusal, or for a
+    /// `String` another object. Root the very object the host just recorded, whatever its class:
+    /// many registries hold functional interfaces (`StructureType`), so a value may be a lambda.
+    /// A registration that was counted, refused or thrown recorded nothing and roots nothing. The
+    /// session drops the root with every other one of [`State`]'s.
+    fn retain_registered_value(
         &mut self,
         env: &mut JNIEnv,
         route: &Route,
+        receiver: Option<&Value>,
         args: &[Value],
         lanes: Option<&[i64]>,
         answer: &Value,
     ) -> Result<(), Fail> {
-        let [registry, _, object @ Value::Host(product)] = args else {
+        // `Registry.register*(registry, key, value)`, or `MappedRegistry#register(key, value, info)`.
+        let (registry, index) = match (route.kind, receiver) {
+            (RouteKind::Static, None) => (args.first(), 2),
+            (RouteKind::Virtual, Some(registry)) => (Some(registry), 1),
+            _ => return Ok(()),
+        };
+        let (Some(registry), Some(object), 3) = (registry, args.get(index), args.len()) else {
             return Ok(());
         };
-        if route.kind != RouteKind::Static
-            || route.member.name != "register"
-            || route.member.owner != "net/minecraft/core/Registry"
-            || !super::java_allocated(object)
-            || !matches!(answer, Value::Host(h) if h.origin() == product.origin())
+        let answered = match (answer, object) {
+            (Value::Host(answer), _) if answer.kind() == super::HostKind::RegistryHolder => true,
+            (Value::Host(answer), Value::Host(object)) => answer.origin() == object.origin(),
+            _ => answer == object,
+        };
+        if !answered
             || !self
                 .backend
                 .host()
@@ -287,12 +303,13 @@ impl State {
             return Ok(());
         }
         let id = match lanes {
-            Some(&[_, _, id]) => id,
-            _ => self.handles.id(object).unwrap_or(0),
+            Some(ids) => ids.get(index).copied(),
+            None => self.handles.id(object),
         };
-        if id == 0 || !self.handles.java_origin(id) || self.session_pins.contains_key(&id) {
+        // A boxed primitive has no handle, and the host makes its box again by value.
+        let Some(id) = id.filter(|id| *id != 0 && !self.session_pins.contains_key(id)) else {
             return Ok(());
-        }
+        };
         let local = self.object_for(env, id)?;
         if local.is_null() {
             return Err(Fail::Refuse("collected registered object".into()));

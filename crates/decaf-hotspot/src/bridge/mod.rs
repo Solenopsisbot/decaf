@@ -8524,7 +8524,7 @@ impl State {
         }
         if registration_effects::registration_route(&route)
             && let Some(registration) =
-                self.retain_registration(env, &route, &args, None, &answer)?
+                self.retain_registration(env, &route, receiver.as_ref(), &args, None, &answer)?
         {
             return Ok(Produced::Registration(registration, answer));
         }
@@ -16535,6 +16535,8 @@ mod option_tests;
 mod player_tests;
 #[cfg(test)]
 mod predicate_tests;
+#[cfg(test)]
+mod registry_pin_tests;
 #[cfg(test)]
 mod registry_tests;
 #[cfg(test)]

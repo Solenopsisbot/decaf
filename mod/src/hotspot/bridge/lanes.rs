@@ -403,7 +403,8 @@ macro_rules! lane {
                         for (&code, &raw) in route.param_codes.iter().zip(&args) {
                             inputs.push(value(&s.handles, code, raw)?);
                         }
-                        if let Some(registration) = s.retain_registration(env, &route, &inputs, Some(&args), &answer)? {
+                        let receiver = if recv == 0 { None } else { Some(handle(&s.handles, recv)?.clone()) };
+                        if let Some(registration) = s.retain_registration(env, &route, receiver.as_ref(), &inputs, Some(&args), &answer)? {
                             return Ok(Produced::Registration(registration, answer));
                         }
                     }
