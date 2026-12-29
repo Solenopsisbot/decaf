@@ -10359,7 +10359,7 @@ mod tests {
             ),
         ];
         let edits = targets.map(|(name, target, method, _)| {
-            mixin(name, &target.replace('/', "."), &format!(r#"public class {name} {{ @Inject(method = "{method}", at = @At("RETURN")) private static void edit(CallbackInfo ci) {{ }} }}"#))
+            mixin(name, &target.replace('/', "."), &format!(r#"public class {name} {{ @Inject(method = "{method}", at = @At("RETURN")) private static void edit(CallbackInfo ci) {{ demo.Absent.call(); }} }}"#))
         });
         let Some(classes) = classes(&edits) else {
             return;
