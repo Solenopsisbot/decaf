@@ -1,4 +1,4 @@
-//! The Java call site of a file mark, for a client's `--fabric-epoch-ladder`.
+//! The Java call site of a file mark, for `--fabric-epoch-ladder`.
 //!
 //! Every native Java calls returns through [`crate::native::boundary`]. With the cause list on
 //! (`horizon_native_java::epoch_ladder::enable_causes`) and a mark noted inside the call, [`leave`]

@@ -102,14 +102,13 @@ fn epoch_ladder_json(
                 .collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     });
-    // Absent on a server, whose ladder has no such list.
     if let Some(causes) = causes {
         report["causes"] = causes;
     }
     report
 }
 
-/// A client ladder's `causes`: every distinct reason the files are unknown, hidden ones included.
+/// The ladder's `causes`: every distinct reason the files are unknown, hidden ones included.
 fn causes_json(causes: &horizon_native_java::epoch_ladder::Causes) -> serde_json::Value {
     use horizon_native_java::epoch_ladder::{CAUSES, DETAILED_CAUSES, SITES, Site};
     json!({
@@ -1388,7 +1387,7 @@ mod epoch_ladder_tests {
         );
         assert!(
             report.get("causes").is_none(),
-            "a server's report is as it was"
+            "no cause list was requested"
         );
     }
 

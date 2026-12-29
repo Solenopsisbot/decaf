@@ -277,10 +277,11 @@ declaration cannot carry (a counted omission) no longer marks the root by itself
 root, by slot (`open`, the entrypoint index as in `entrypoint_results`, `end`), the first transition,
 and per-slot member counts. It changes no answer and no cache key.
 
-`run --kind fabric-client` takes the flag too. The ladder declares nothing about the launch, so
-`fabric_declared_launch` stays absent without `--fabric-tmpdir`, and it needs none of the server's flags. Its ladder has one
-more field, `causes`: every distinct reason the files are unknown, including those an earlier mark
-hides. To keep the root known, every row with `discarded: false` and a `source` other than
+Both Fabric servers and clients include `causes` when this flag is set. It lists each distinct
+reason the files are unknown, including those an earlier mark hides. On a client the flag
+declares nothing about the launch, so `fabric_declared_launch` stays absent without
+`--fabric-tmpdir`. It needs none of the server's flags.
+To keep the root known, every row with `discarded: false` and a `source` other than
 `path_mark` has to go.
 
 | Field | Meaning |
@@ -1633,7 +1634,7 @@ H8's 70-jar parity tool, run before and after these three rules on the same base
 
 The interpreter library passed 764 tests with 6 ignored. Its CLI passed 11. All 424 integration binaries finished under `--no-fail-fast`, with 1,400 passed, zero failed and 12 ignored. Workspace and HotSpot formatting, mod formatting, both Clippy gates, vendor consistency and the fast interpreter/JVM build passed. The H3 Java/JNI shim fixture passed against the real interpreter. Python discovery ran 357 tests with four skipped. The dedicated real-mod suites ran 27 with one skipped.
 
-### Counted file reads in the client diagnostic
+### Counted file reads in the Fabric diagnostic
 
 With `--fabric-epoch-ladder`, `causes.counted_reads` lists the first 1,024 counted
 `Files.readString`, `newBufferedReader` and `newInputStream` calls seen by the two

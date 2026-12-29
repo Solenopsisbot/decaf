@@ -651,7 +651,7 @@ pub(crate) fn trace_epoch(cause: &MethodRef, tier: OperandTier) {
 ///   transition.
 /// - Rows carry the label of the slot that was current ([`ladder::slot`]): `open`, an
 ///   entrypoint index, `end`.
-/// - [`ladder::enable_causes`] (a client launch) also keeps each distinct cause with its rule,
+/// - [`ladder::enable_causes`] also keeps each distinct cause with its rule,
 ///   stage, paths and Java call site, the ones an earlier mark hides included: an answer or a
 ///   direct mark that finds the root already unknown makes no attempt, but is a cause.
 /// - The first [`ladder::ROWS`] attempts are kept in order, and every transition (known to

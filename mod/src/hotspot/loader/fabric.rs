@@ -1980,10 +1980,7 @@ fn resolve(
     if config.epoch_ladder {
         crate::runtime::epoch_ladder::enable("bootstrap");
         host.record_registry_attempts("bootstrap");
-        // The server's ladder stays as it is. A client's also lists every cause.
-        if client {
-            crate::runtime::epoch_ladder::enable_causes("bootstrap callbacks");
-        }
+        crate::runtime::epoch_ladder::enable_causes("bootstrap callbacks");
     }
     let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {

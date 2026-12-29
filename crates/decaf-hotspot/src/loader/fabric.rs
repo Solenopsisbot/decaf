@@ -1980,10 +1980,7 @@ fn resolve(
     if config.epoch_ladder {
         horizon_native_java::epoch_ladder::enable("bootstrap");
         host.record_registry_attempts("bootstrap");
-        // The server's ladder stays as it is. A client's also lists every cause.
-        if client {
-            horizon_native_java::epoch_ladder::enable_causes("bootstrap callbacks");
-        }
+        horizon_native_java::epoch_ladder::enable_causes("bootstrap callbacks");
     }
     let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {

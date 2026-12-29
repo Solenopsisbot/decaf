@@ -20451,12 +20451,22 @@ fn launch_main_publication_runs_in_the_embedded_start() {
     assert_eq!(start.ran, 1);
 }
 
-/// The client's ladder names every cause, not the first alone, and changes nothing else. One
+/// The ladder names every cause, not the first alone, and changes nothing else. One
 /// config plugin counts `System.gc()`, which hides an undelivered bootstrap callback and what
-/// the client entrypoint counts at two lines of its own.
+/// the entrypoint counts at two lines of its own.
 #[test]
 fn a_clients_epoch_ladder_lists_every_cause_and_changes_no_answer() {
-    let work = work("client-ladder");
+    check_epoch_ladder("client-ladder", "fabric-client", "client");
+}
+
+#[test]
+fn a_servers_epoch_ladder_lists_every_cause_and_changes_no_answer() {
+    check_epoch_ladder("server-ladder", "fabric", "main");
+}
+
+fn check_epoch_ladder(name: &str, kind: &str, stage: &str) {
+    let work = work(name);
+    let entry = format!("{stage} demo.Main");
     let Some(rt) = Runtime::new(&work) else {
         return;
     };
@@ -20495,7 +20505,7 @@ public class Main {
     let jar = rt.jar(
         "ladder.jar",
         json!({"schemaVersion":1,"id":"ladder","version":"1","mixins":["ladder.mixins.json"],
-               "entrypoints":{"client":["demo.Main::run"]}}),
+               "entrypoints":{(stage):["demo.Main::run"]}}),
         &["demo/Main", "demo/Plug", "demo/mixin/Boot"],
         vec![(
             "ladder.mixins.json",
@@ -20505,10 +20515,7 @@ public class Main {
     );
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
-    let launch = |args: &[&str]| {
-        rt.run_output(&rt.work, &[&jar], "fabric-client", &parent, "", args)
-            .0
-    };
+    let launch = |args: &[&str]| rt.run_output(&rt.work, &[&jar], kind, &parent, "", args).0;
     let (plain, with) = (launch(&[]), launch(&["--fabric-epoch-ladder"]));
     for field in [
         "status",
@@ -20535,12 +20542,17 @@ public class Main {
         with["fabric_registry_attempts"]["rows"].is_array(),
         "{with}"
     );
-    // The ladder declares no input for a client.
-    assert!(with.get("fabric_declared_launch").is_none(), "{with}");
-    assert!(with.get("fabric_tmpdir").is_none(), "{with}");
+    for field in ["fabric_declared_launch", "fabric_tmpdir"] {
+        assert_eq!(plain.get(field), with.get(field), "{field}");
+        if stage == "client" {
+            assert!(with.get(field).is_none(), "{with}");
+        }
+    }
 
     let causes = &with["fabric_epoch_ladder"]["causes"];
-    let rows = causes["rows"].as_array().unwrap();
+    let rows = causes["rows"]
+        .as_array()
+        .expect("missing diagnostic cause list");
     assert_eq!(causes["attempts_dropped"], 0, "{causes}");
     fn find<'a>(rows: &'a [Value], slot: &str, member: &str) -> Vec<&'a Value> {
         rows.iter()
@@ -20582,7 +20594,7 @@ public class Main {
     assert_eq!(reads.len(), 2, "{reads:?}");
     for (index, name) in ["probe.json", "second.toml"].iter().enumerate() {
         assert_eq!(reads[index]["path"], format!("/horizon/game/config/{name}"));
-        assert_eq!(reads[index]["stage"], "client demo.Main");
+        assert_eq!(reads[index]["stage"], entry);
         assert_eq!(reads[index]["slot"], "0");
         assert_eq!(reads[index]["worker"], false);
         assert_eq!(reads[index]["discarded"], false);
@@ -20591,7 +20603,7 @@ public class Main {
     assert!(find(rows, "0", "Files#newInputStream").is_empty());
     let write = find(rows, "0", "Files#writeString");
     assert!(
-        write.iter().any(|row| row["stage"] == "client demo.Main"
+        write.iter().any(|row| row["stage"] == entry
             && row["paths"].to_string().contains("config/late.toml")
             && row["site"][0] == "demo.Main.run(Main.java:7)"),
         "{causes}"
