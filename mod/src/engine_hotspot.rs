@@ -4211,6 +4211,44 @@ mod tests {
         assert!(member.row(&row).json().get("listener_omissions").is_none());
     }
 
+    /// `LEAVE` is kept to run. The other fields of a login and a logout stay withheld, each under
+    /// its own source and still charged once.
+    #[test]
+    fn only_the_leave_field_leaves_the_omissions() {
+        let field = |source: &str| {
+            GameListener::fabric_source_in_jvm(source, runtime::Value::Int(0)).unwrap()
+        };
+        let leave = field("ServerPlayerEvents.LEAVE");
+        let mut registered = runtime::events::GameListeners {
+            listeners: vec![
+                field("ServerPlayConnectionEvents.DISCONNECT"),
+                leave.clone(),
+                field("ServerPlayConnectionEvents.JOIN"),
+                field("ServerPlayerEvents.JOIN"),
+            ],
+            ..Default::default()
+        };
+        let mut withheld = Vec::new();
+        let omissions = filter_listeners(&mut registered, &mut withheld);
+        assert_eq!(registered.listeners, [leave]);
+        assert_eq!(
+            withheld,
+            [
+                "listener for player_leave not dispatched",
+                "listener for player_join not dispatched",
+                "listener for player_join not dispatched"
+            ]
+        );
+        assert_eq!(
+            omissions["withheld"],
+            serde_json::json!([
+                {"event":"player_join", "source":"ServerPlayConnectionEvents.JOIN", "registrations":1},
+                {"event":"player_join", "source":"ServerPlayerEvents.JOIN", "registrations":1},
+                {"event":"player_leave", "source":"ServerPlayConnectionEvents.DISCONNECT", "registrations":1}
+            ])
+        );
+    }
+
     fn firing(event: GameEvent, server_ticks: Option<bool>) -> EventFiring {
         EventFiring::new(
             event,

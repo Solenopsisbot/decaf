@@ -95,9 +95,9 @@ use mod_api::{
     LivingIncomingDamageEvent, PlayerChangedDimensionEvent, PlayerCloneEvent,
     PlayerDestroyedBlockEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerRef,
     PlayerRespawnedEvent, PlayerTickPostEvent, PlayerTickPreEvent, RegisterCommandsEvent,
-    Registrar, RegistrationContext, RightClickBlockEvent, RightClickItemEvent,
-    ServerAboutToStartEvent, ServerHost, ServerStartedEvent, ServerStartingEvent,
-    ServerStoppedEvent, ServerStoppingEvent, ServerTickEvent, ServerTickPhase,
+    RegisterConfigurationTasksEvent, Registrar, RegistrationContext, RightClickBlockEvent,
+    RightClickItemEvent, ServerAboutToStartEvent, ServerHost, ServerStartedEvent,
+    ServerStartingEvent, ServerStoppedEvent, ServerStoppingEvent, ServerTickEvent, ServerTickPhase,
     StateForPlacementEvent, Text,
 };
 use runtime::brigadier::{
@@ -423,6 +423,7 @@ mod level_random;
 mod live_menu;
 #[cfg(test)]
 mod live_menu_tests;
+mod logins;
 mod map_colors;
 #[cfg(test)]
 mod menu_screen_tests;
@@ -476,6 +477,10 @@ pub struct HorizonJava {
 /// (`HorizonJava::respawned_life`).
 const CLONE_MISSED: &str = "sunrise#player_clone:missed_before_respawn";
 
+/// The count a login whose logout was never told leaves for each `ServerPlayerEvents.LEAVE`
+/// listener ([`State::count_untold_logouts`]).
+const LOGOUT_UNTOLD: &str = "sunrise#player_logged_out:not_told";
+
 #[derive(Default)]
 struct State {
     /// Defaults for the tool items accepted by the registration hook. Retain JSON booleans
@@ -508,6 +513,9 @@ struct State {
     /// object by them (`FacadePlayer::session`/`life`, #156 P16b). A dimension change keeps the
     /// object, and the counts.
     lives: BTreeMap<u128, (u32, u32)>,
+    /// The logins of this server whose logout was not told yet: which one a logout ends
+    /// (`EventContext::leaver`). `lives` keeps its count after the logout, so it can't say.
+    logins: logins::Logins,
     /// Players whose respawn's clone moment (`player_clone`, the new `ServerPlayer`'s
     /// `restoreFrom`) was heard and whose `player_respawned` has not come yet. Sunrise fires the
     /// two in that order on its one respawn path (`place_cloned_player`), so a respawn with no
@@ -1019,6 +1027,8 @@ impl Hooks for HorizonJava {
         };
         state.dedicated = event.dedicated;
         state.stopping_told = false;
+        // The last server's, if it never told its stop, while its counts are still its own.
+        state.count_untold_logouts();
         state.players.clear();
         state.players_unordered = false;
         state.levels.clear();
@@ -1130,6 +1140,7 @@ impl Hooks for HorizonJava {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.lock().begin_stopped(event.dedicated);
             self.count_untold_stopping();
+            self.lock().count_untold_logouts();
             self.fire_bridged(
                 Some(&mut *host),
                 Lifecycle::None,
@@ -1529,6 +1540,17 @@ impl Hooks for HorizonJava {
         );
     }
 
+    /// A connecting profile is being configured. Decaf adds no task: a login of that player still
+    /// open here (a return from play to configuration, a relog) can't be told apart at its
+    /// logout (`logins.rs`).
+    fn register_configuration_tasks(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut RegisterConfigurationTasksEvent<'_>,
+    ) {
+        self.lock().logins.configured(event.player);
+    }
+
     /// A player joined (Fabric's `ServerPlayConnectionEvents.JOIN` and
     /// `ServerPlayerEvents.JOIN`, NeoForge's `PlayerLoggedInEvent`).
     fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
@@ -1580,6 +1602,13 @@ impl Hooks for HorizonJava {
         // The hook names the joining player; the host knows every player's level and entity id.
         // A level it cannot name stays `None`, never a guessed overworld.
         self.refresh_players(host);
+        {
+            let mut state = self.lock();
+            let state = &mut *state;
+            let session = state.lives.get(&event.player).map_or(0, |&(s, _)| s);
+            let placed = state.players.iter().find(|p| p.uuid == event.player);
+            state.logins.login(event.player, session, placed);
+        }
         let context = EventContext {
             player: Some(event.player),
             ..EventContext::default()
@@ -1650,14 +1679,18 @@ impl Hooks for HorizonJava {
             leaving
         };
         self.refresh_players(host);
-        {
+        let leaver = {
             let mut state = self.lock();
+            let state = &mut *state;
             // The leaver's entry is the firing's now, whether or not the refresh dropped them.
             state.forget_leaver(event.player);
             state.departed = leaving;
-        }
+            let listed = state.players.iter().find(|p| p.uuid == event.player);
+            state.logins.logout(event.player, listed)
+        };
         let context = EventContext {
             player: Some(event.player),
+            leaver: Some(leaver),
             ..EventContext::default()
         };
         self.fire_bridged(
@@ -4191,6 +4224,35 @@ impl State {
                 self.leavers.push(gone);
             }
         }
+    }
+
+    /// Fabric fires `LEAVE` for every player removed, so each login still open when its server is
+    /// gone is a firing the pack missed: counted once per `LEAVE` listener HotSpot would have
+    /// run, and logged, since a dedicated server writes no report after its stop.
+    fn count_untold_logouts(&mut self) {
+        let lost = self.logins.close();
+        if lost == 0 {
+            return;
+        }
+        let mut calls = 0;
+        for jar in &mut self.jars {
+            if engine::runs_on_interpreter(&jar.row.file) {
+                continue;
+            }
+            let listeners = (jar.listeners.iter())
+                .filter(|listener| {
+                    listener.loader == runtime::events::EventLoader::Fabric
+                        && listener.source == "ServerPlayerEvents.LEAVE"
+                })
+                .count();
+            for _ in 0..listeners * lost {
+                jar.host.note_unknown_game_hook(LOGOUT_UNTOLD);
+            }
+            calls += listeners * lost;
+        }
+        log::warn!(
+            "{LOG}: {lost} login(s) ended with their server and no logout: {calls} ServerPlayerEvents.LEAVE call(s) missed"
+        );
     }
 
     /// The leaving player `uuid`'s last entry: from the online list, or kept since a refresh

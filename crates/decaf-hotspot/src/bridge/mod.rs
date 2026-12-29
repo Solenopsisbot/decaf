@@ -17320,6 +17320,8 @@ mod game_rule_tests;
 #[cfg(test)]
 mod gson_read_tests;
 #[cfg(test)]
+mod leave_tests;
+#[cfg(test)]
 mod level_hash_tests;
 #[cfg(test)]
 mod list_tag_tests;

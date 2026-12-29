@@ -896,13 +896,28 @@ pub const DECIDING_EVENTS: [GameEvent; 6] = [
     GameEvent::BlockBreakBefore,
 ];
 
+/// Whether `listener` is on Fabric's `ServerPlayerEvents.LEAVE`, the one field of a login or a
+/// logout that is run: Fabric fires it at `PlayerList.remove` HEAD, where Sunrise tells
+/// `player_logged_out`. The event alone does not say: `ServerPlayConnectionEvents.DISCONNECT` is
+/// a `PlayerLeave` too, and Fabric fires it from the connection, at another time.
+fn fabric_leave(listener: &GameListener) -> bool {
+    listener.loader == EventLoader::Fabric
+        && listener.event == GameEvent::PlayerLeave
+        && listener.source == "ServerPlayerEvents.LEAVE"
+        && listener.fabric_interface_method()
+            == Some(("onLeave", "(Lnet/minecraft/server/level/ServerPlayer;)V"))
+}
+
 /// Whether [`run_listeners`] runs `listener`: a Fabric listener of one of
-/// [`DISPATCHED_EVENTS`] that returns nothing and is handed the server or one level, or a
+/// [`DISPATCHED_EVENTS`] that returns nothing and is handed the server or one level, one of
+/// `ServerPlayerEvents.LEAVE` (each firing must still prove its leaver,
+/// `EventFiring::unproven_leaver`), or a
 /// Fabric listener of one of [`DECIDING_EVENTS`] whose callback answers a `boolean` or an
 /// `InteractionResult`. An embedder counts every other listener the start recorded as not
 /// dispatched.
 pub fn dispatched(listener: &GameListener) -> bool {
     (listener.fabric_void_server_or_level() && DISPATCHED_EVENTS.contains(&listener.event))
+        || fabric_leave(listener)
         || (listener.loader == EventLoader::Fabric
             && listener.event == GameEvent::RegisterCommands
             && answer_of(listener) == Some(Answer::Nothing))
@@ -1154,6 +1169,16 @@ fn run_batch<'a>(
             if !dispatched(listener) {
                 return Err(count(format!(
                     "listener for {} not dispatched (not an event Decaf runs on HotSpot)",
+                    listener.source
+                )));
+            }
+            // A logout whose player may be another login's reaches no Java, counted for each
+            // listener that would have had it.
+            if fabric_leave(listener)
+                && let Some(why) = firing.unproven_leaver()
+            {
+                return Err(count(format!(
+                    "listener for {} not dispatched: {why}",
                     listener.source
                 )));
             }

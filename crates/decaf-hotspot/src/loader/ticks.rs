@@ -32,7 +32,8 @@
 //! P11: carryon's `END_SERVER_TICK` reads its Fabric attachment on each player). `--respawn
 //! death@T` or `alive@T` clones them into a new life before tick `T` (a death, or the End exit)
 //! and hands the clone to the bridge as the mod's engine does (`ServerBoundary::PlayerCloned`);
-//! `--leave T` logs them out before tick `T` (`ServerBoundary::PlayerLeft`), and `--join T`
+//! `--leave T` logs them out before tick `T` (the pack's `ServerPlayerEvents.LEAVE` listeners,
+//! then `ServerBoundary::PlayerLeft`), and `--join T`
 //! logs them in again before tick `T`: a new session, so a new `ServerPlayer` at life 0 (as the
 //! mod's `next_life` counts a login), with nothing carried over from the last one.
 //!
@@ -324,6 +325,13 @@ impl Firings {
             context.off_hand = Some(false);
             context.clicked = self.clicked.clone();
         }
+        if event == GameEvent::PlayerLeave
+            && let Some(player) = &self.player
+        {
+            context.player = Some(player.uuid);
+            // `first_life` and `--join` are its logins.
+            context.leaver = player.entity_id.map(|entity| Ok((player.session, entity)));
+        }
         let mut firing = EventFiring::new(event, Arc::new(facade), context);
         self.swap(env, session)?;
         let listeners = self
@@ -515,6 +523,18 @@ fn ticks(
                     if death { "death" } else { "End exit" }
                 ));
             }
+        }
+        // Still listed, as at `PlayerList.remove` entry. A pack with no such listener fires
+        // nothing, so its report stays as it was.
+        if args.leave == Some(tick)
+            && run.player.is_some()
+            && run.by_event.contains_key(&GameEvent::PlayerLeave)
+        {
+            let one = run.fire(env, session, GameEvent::PlayerLeave, None, tick)?;
+            add(
+                lifecycle.entry(GameEvent::PlayerLeave.name()).or_default(),
+                &one,
+            );
         }
         if args.leave == Some(tick)
             && let Some(left) = run.player.take()

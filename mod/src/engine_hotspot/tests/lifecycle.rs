@@ -272,6 +272,19 @@ impl mod_api::Hooks for Hooks {
     fn server_stopping(&self, h: &mut dyn ServerHost, e: &mut mod_api::ServerStoppingEvent) {
         mod_api::Hooks::server_stopping(&*self.0, h, e);
     }
+    fn register_configuration_tasks(
+        &self,
+        h: &mut dyn ServerHost,
+        e: &mut mod_api::RegisterConfigurationTasksEvent<'_>,
+    ) {
+        mod_api::Hooks::register_configuration_tasks(&*self.0, h, e);
+    }
+    fn player_logged_in(&self, h: &mut dyn ServerHost, e: &mut mod_api::PlayerLoggedInEvent<'_>) {
+        mod_api::Hooks::player_logged_in(&*self.0, h, e);
+    }
+    fn player_logged_out(&self, h: &mut dyn ServerHost, e: &mut mod_api::PlayerLoggedOutEvent<'_>) {
+        mod_api::Hooks::player_logged_out(&*self.0, h, e);
+    }
     fn level_load(&self, h: &mut dyn ServerHost, e: &mut mod_api::LevelLoadEvent<'_>) {
         mod_api::Hooks::level_load(&*self.0, h, e);
     }
@@ -1066,6 +1079,144 @@ fn each_sdk_retirement_without_an_observed_start_is_a_new_failed_attempt() {
             ]
         );
     }
+}
+
+/// Through Sunrise's own dispatch: each logout carries the login it ends or the reason it can't,
+/// before the player's roots go; and a login whose logout is never told is counted once per
+/// `LEAVE` listener, at the stop or, without one, at the next start.
+#[test]
+fn a_logout_carries_its_login_until_the_server_stops() {
+    use crate::live_menu_tests::{ListedHost as _, UUID as ALEX, listed_host};
+    use crate::logins::{CHANGED, CONFIGURED, NO_LOGIN, OVERLAP, UNLISTED};
+    use embed::ServerBoundary;
+    let _serial = serial();
+    let leave = || {
+        GameListener::fabric_source_in_jvm("ServerPlayerEvents.LEAVE", runtime::Value::Int(0))
+            .unwrap()
+    };
+    let listeners = vec![
+        leave(),
+        listener(GameEvent::ServerStopping),
+        listener(GameEvent::ServerStopped),
+        leave(),
+    ];
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let events = Arc::clone(&seen);
+    let log = install_mock_observed(listeners.clone(), usize::MAX, false, false, move |fire| {
+        let line = match &fire.boundary {
+            Some(ServerBoundary::PlayerLeft(uuid)) => {
+                assert_eq!(*uuid, ALEX);
+                "left".to_owned()
+            }
+            Some(_) => return,
+            None if fire.slots.is_empty() => return,
+            None if fire.firing.event == GameEvent::PlayerLeave => {
+                let leaver = fire.firing.context.leaver.unwrap();
+                assert_eq!(fire.firing.unproven_leaver(), leaver.err());
+                match leaver {
+                    Ok((session, entity)) => format!("login {session} entity {entity}"),
+                    Err(why) => why.to_owned(),
+                }
+            }
+            None => fire.firing.event.name().to_owned(),
+        };
+        // The pack's listeners can cross in one window or several.
+        let mut events = events.lock().unwrap();
+        if events.last() != Some(&line) {
+            events.push(line);
+        }
+    });
+    exercise_mock(listeners, log, |host, java| {
+        let mut game = listed_host();
+        let log_in = |game: &mut dyn ServerHost| {
+            mod_api::dispatch_player_logged_in(game, ALEX, "Alex");
+        };
+        let log_out = |game: &mut dyn ServerHost| {
+            mod_api::dispatch_player_logged_out(game, ALEX, "Alex");
+            std::mem::take(&mut *seen.lock().unwrap())
+        };
+        let configure = |game: &mut dyn ServerHost| {
+            let mut tasks = mod_api::__private::ConfigurationTaskRegistration::default();
+            mod_api::dispatch_register_configuration_tasks(
+                game,
+                mod_api::__private::configuration_connection(1, 1),
+                ALEX,
+                "Alex",
+                &mut tasks,
+            );
+            assert!(tasks.into_tasks().is_empty());
+        };
+        let untold = || {
+            let state = java.state.lock().unwrap();
+            counted(
+                &state.jars[0].host,
+                &format!("bridge: {}", crate::LOGOUT_UNTOLD),
+            )
+        };
+        mod_api::dispatch_server_about_to_start(host, false);
+
+        // A login, and a relog: another session and another body.
+        for (session, id) in [(1, 21), (2, 22)] {
+            game.list(Some(id));
+            configure(&mut game);
+            log_in(&mut game);
+            let ended = format!("login {session} entity {id}");
+            assert_eq!(log_out(&mut game), [ended.as_str(), "left"]);
+        }
+        // Told again, or for a kicked fake player.
+        assert_eq!(log_out(&mut game), [NO_LOGIN, "left"]);
+
+        // Login 3, login 4, then login 3's late logout: the list has login 4's player.
+        game.list(Some(23));
+        log_in(&mut game);
+        game.list(Some(24));
+        log_in(&mut game);
+        assert_eq!(log_out(&mut game), [OVERLAP, "left"]);
+        assert_eq!(log_out(&mut game), [OVERLAP, "left"]);
+        game.list(Some(25));
+        log_in(&mut game);
+        assert_eq!(log_out(&mut game), ["login 5 entity 25", "left"]);
+
+        // Back to configuration with no logout told, then another body, then not listed.
+        game.list(Some(26));
+        log_in(&mut game);
+        configure(&mut game);
+        assert_eq!(log_out(&mut game), [CONFIGURED, "left"]);
+        log_in(&mut game);
+        game.list(Some(27));
+        assert_eq!(log_out(&mut game), [CHANGED, "left"]);
+        log_in(&mut game);
+        game.list(None);
+        assert_eq!(log_out(&mut game), [UNLISTED, "left"]);
+
+        // The server stops with them online.
+        game.list(Some(29));
+        log_in(&mut game);
+        mod_api::dispatch_server_stopping(host, false);
+        let expected = ["server_stopping", "login 9 entity 29", "left"];
+        assert_eq!(log_out(&mut game), expected);
+        mod_api::dispatch_server_stopped(host, false);
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            ["server_stopped"]
+        );
+        assert_eq!(untold(), 0);
+
+        // Two logins never logged out, for two listeners.
+        mod_api::dispatch_server_about_to_start(host, false);
+        log_in(&mut game);
+        log_in(&mut game);
+        mod_api::dispatch_server_stopped(host, false);
+        assert_eq!(untold(), 4);
+        // They are not the next server's. One whose stop is not told is counted at the next start.
+        mod_api::dispatch_server_about_to_start(host, false);
+        assert_eq!(untold(), 4);
+        log_in(&mut game);
+        mod_api::dispatch_server_about_to_start(host, false);
+        assert_eq!(untold(), 6);
+        seen.lock().unwrap().clear();
+        assert_eq!(log_out(&mut game), [NO_LOGIN, "left"]);
+    });
 }
 
 fn populate_attempt(state: &mut State, tick: i32, count: i32) {
