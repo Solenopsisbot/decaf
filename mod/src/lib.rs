@@ -434,6 +434,7 @@ mod server_views;
 mod sound;
 mod sunrise_compat;
 mod weapon_data_pack;
+mod weapon_snapshot;
 use sunrise_compat::{entity_id, player_entity};
 
 #[cfg(test)]
