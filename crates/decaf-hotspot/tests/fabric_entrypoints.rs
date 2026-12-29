@@ -7078,7 +7078,15 @@ fn mezz_configs_watcher_starts_and_polls() {
         );
         classpath.push(jar);
     }
-    rt.classes = std::env::join_paths(classpath).unwrap().into();
+    let cp = std::env::join_paths(classpath).unwrap();
+    let binding =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt/logging/impl/Log4jBinding.java");
+    javac(
+        &["--release", "25", "-nowarn", "-cp", cp.to_str().unwrap()],
+        &[binding],
+        &rt.classes,
+    );
+    rt.classes = cp.into();
     let main = write(
         &work.0.join("n/Watch.java"),
         r#"package n;
