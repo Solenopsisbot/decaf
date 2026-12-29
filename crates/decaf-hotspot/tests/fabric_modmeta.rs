@@ -673,19 +673,45 @@ public class Probe implements ModInitializer {{
             throw new AssertionError("mod getCustomValues() accepted put");
         }} catch (UnsupportedOperationException expected) {{
         }}
-        // `getAuthors()`: one unmodifiable JDK collection per metadata over `SimplePerson`s.
+        // `getAuthors()`: one unmodifiable JDK collection per metadata, one person per entry.
         var authors = fullMeta.getAuthors();
-        var author = authors.iterator().next();
+        var people = authors.iterator();
+        var author = people.next();
+        var contact = people.next();
+        var twin = people.next();
         var none = FabricLoader.getInstance().getModContainer("modmeta_min").get().getMetadata().getAuthors();
-        if (authors != fullMeta.getAuthors() || authors.size() != 1
+        if (authors != fullMeta.getAuthors() || authors.size() != 3
                 || (Object) authors.getClass() != java.util.Collections.unmodifiableCollection(new java.util.ArrayList<>()).getClass()
                 || !author.getClass().getName().equals("net.fabricmc.loader.impl.metadata.SimplePerson")
                 || author != authors.iterator().next() || !author.getName().equals("A")
+                || !contact.getClass().getName().equals("net.fabricmc.loader.impl.metadata.ContactInfoBackedPerson")
+                || !contact.getName().equals("B") || !twin.getName().equals("A")
+                // An equal name is still its own person, and a person's name is one stored `String`.
+                || twin == author || twin.equals(author) || twin.getName() == author.getName()
+                || author.getName() != author.getName() || contact.getName() != contact.getName()
                 || !none.isEmpty() || (Object) none.getClass() != authors.getClass() || none == authors)
             throw new AssertionError("getAuthors() " + authors.getClass());
         try {{
             authors.clear();
             throw new AssertionError("getAuthors() accepted clear");
+        }} catch (UnsupportedOperationException expected) {{
+        }}
+        // `getLicense()`: the same JDK class over the `license` strings, one per metadata and not
+        // the `provides` collection.
+        var license = fullMeta.getLicense();
+        var minMeta = FabricLoader.getInstance().getModContainer("modmeta_min").get().getMetadata();
+        var unlicensed = minMeta.getLicense();
+        if (license != fullMeta.getLicense() || license.size() != 1
+                || (Object) license.getClass() != authors.getClass()
+                || !String.join(" \n", license).equals("MIT")
+                || license.iterator().next() != license.iterator().next()
+                || !unlicensed.isEmpty() || (Object) unlicensed.getClass() != authors.getClass()
+                || unlicensed != minMeta.getLicense() || unlicensed == license
+                || (Object) unlicensed == (Object) minMeta.getProvides())
+            throw new AssertionError("getLicense() " + license.getClass());
+        try {{
+            license.clear();
+            throw new AssertionError("getLicense() accepted clear");
         }} catch (UnsupportedOperationException expected) {{
         }}
         var modmenuObj = fullMeta.getCustomValue("modmenu").getAsObject();
@@ -2110,6 +2136,17 @@ public class FieldEntry implements ModInitializer {
                 || jv.getType() != "builtin" || jv.getDescription() != ""
                 || jv.getEnvironment() != ModEnvironment.UNIVERSAL)
             throw new AssertionError("java meta fields: " + jvC);
+        Object[] fields = { mc.getAuthors(), mc.getLicense(), jv.getAuthors(), jv.getLicense() };
+        var distinct = new java.util.IdentityHashMap<Object, Boolean>();
+        for (Object field : fields) {
+            if (!((java.util.Collection<?>) field).isEmpty()
+                    || field.getClass() != java.util.Collections.unmodifiableCollection(new java.util.ArrayList<>()).getClass()
+                    || distinct.put(field, true) != null)
+                throw new AssertionError("built-in metadata collections");
+        }
+        if (mc.getAuthors() != fields[0] || mc.getLicense() != fields[1]
+                || jv.getAuthors() != fields[2] || jv.getLicense() != fields[3])
+            throw new AssertionError("built-in collection identity");
 
         // 2. FabricLoader#getRawGameVersion (API + legacy).
         @SuppressWarnings("deprecation")
