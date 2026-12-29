@@ -3269,6 +3269,22 @@ mod tests {
     }
 
     #[test]
+    fn changed_block_rows_stop_recipe_holder_resolution() {
+        let mut host = StdHost::new();
+        let block = holder(
+            crate::host_ids::registry_key_of("minecraft:block"),
+            crate::host_ids::identifier("minecraft", "stone"),
+            crate::game_object::server_value("game/block/minecraft:stone".into()),
+            true,
+            true,
+        );
+        let id = crate::recipe_models::resolve_item_id;
+        assert_eq!(id(&host, &block).as_deref(), Some("minecraft:stone"));
+        host.note_block_item_map_replaced();
+        assert_eq!(id(&host, &block), None);
+    }
+
+    #[test]
     fn a_bound_reference_answers_value_and_prints_it() {
         let mut host = StdHost::new();
         let bound = holder(

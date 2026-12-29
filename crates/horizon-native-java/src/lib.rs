@@ -6358,7 +6358,9 @@ impl StdHost {
     }
 
     pub(crate) fn block_item_for_block_key(&self, key: &str) -> Option<&Value> {
-        self.block_items.get(key)
+        self.block_items
+            .get(key)
+            .filter(|_| !self.block_item_map_replaced())
     }
 
     pub(crate) fn item_properties_for_marker(&self, marker: &str) -> Option<&BuilderSettings> {
@@ -7522,11 +7524,7 @@ impl StdHost {
             // A jar-owned block with no observed BlockItem registration has
             // unknown mapping state. Vanilla would fall back to AIR, but the
             // bounded host must count rather than invent that answer.
-            return self
-                .block_items
-                .get(&marker)
-                .filter(|_| !self.block_item_map_replaced())
-                .cloned();
+            return self.block_item_for_block_key(&marker).cloned();
         }
         None
     }
@@ -8553,17 +8551,11 @@ impl StdHost {
                 return Some(value.clone());
             }
             if let Some(block_id) = key.strip_prefix("game/block/") {
-                if self.vanilla_row_replaced(block_id) {
-                    return None;
-                }
-                let item_id = vanilla_block_items::item_id(block_id)?;
+                let item_id = self.vanilla_block_item_id(block_id)?;
                 return Some(game_object::server_value(format!("game/item/{item_id}")));
             }
             if let Some(block_id) = key.strip_prefix("client/block/") {
-                if self.vanilla_row_replaced(block_id) {
-                    return None;
-                }
-                let item_id = vanilla_block_items::item_id(block_id)?;
+                let item_id = self.vanilla_block_item_id(block_id)?;
                 return Some(game_object::client_value(format!("client/item/{item_id}")));
             }
         }
@@ -8574,11 +8566,7 @@ impl StdHost {
             return Some(value.clone());
         }
         if self.constructed_blocks.contains(marker) {
-            return self
-                .block_items
-                .get(marker)
-                .filter(|_| !self.block_item_map_replaced())
-                .cloned();
+            return self.block_item_for_block_key(marker).cloned();
         }
         None
     }

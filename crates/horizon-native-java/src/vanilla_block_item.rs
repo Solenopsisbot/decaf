@@ -126,6 +126,16 @@ impl StdHost {
         self.vanilla_rows_written() || self.vanilla_rows.replaced.contains(block)
     }
 
+    /// A recipe, client frame or direct call must stop using the captured row as soon as
+    /// a constructor or map write could have replaced it. Callers still check their own
+    /// receiver and launch evidence.
+    pub(crate) fn vanilla_block_item_id(&self, block: &str) -> Option<&'static str> {
+        if self.vanilla_row_replaced(block) {
+            return None;
+        }
+        vanilla_block_items::item_id(block)
+    }
+
     /// Note that a mod has the map when `field` is it, or that it replaced the map.
     ///
     /// The map is a public static final field, so a read of it goes through the shim and is spelled
@@ -156,12 +166,11 @@ impl StdHost {
             return None;
         }
         let block = vanilla_block(receiver)?;
-        let item = vanilla_block_items::item_id(block)?;
+        let item = self.vanilla_block_item_id(block)?;
         // An entry of a mod's own under one of the two names.
-        let kept = !self.vanilla_row_replaced(block)
-            && self
-                .observed_registry_entry("minecraft:block", block)
-                .is_none()
+        let kept = self
+            .observed_registry_entry("minecraft:block", block)
+            .is_none()
             && self
                 .observed_registry_entry("minecraft:item", item)
                 .is_none()
@@ -193,6 +202,28 @@ mod tests {
             descriptor: "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V".into(),
         };
         host.note_block_item_blocks(&init, &[block, Value::Ref(None)]);
+    }
+
+    #[test]
+    fn changed_block_rows_stop_recipe_item_resolution() {
+        let mut host = StdHost::new();
+        let stone = game_object::server_value("game/block/minecraft:stone".into());
+        let torch = game_object::client_value("client/block/minecraft:wall_torch".into());
+        let own = Value::Host(HostRef::new(HostKind::JarObject, "demo/Block#1".to_owned()));
+        let item = game_object::server_value("game/item/minecraft:apple".into());
+        host.block_items
+            .insert("demo/Block#1".to_owned(), item.clone());
+        let id = crate::recipe_models::resolve_item_id;
+        assert_eq!(id(&host, &stone).as_deref(), Some("minecraft:stone"));
+        assert_eq!(id(&host, &torch).as_deref(), Some("minecraft:torch"));
+        assert_eq!(id(&host, &own).as_deref(), Some("minecraft:apple"));
+        block_item(&mut host, stone.clone());
+        assert_eq!(id(&host, &stone), None);
+        assert_eq!(id(&host, &torch).as_deref(), Some("minecraft:torch"));
+        host.note_block_item_map_replaced();
+        assert_eq!(id(&host, &torch), None);
+        assert_eq!(id(&host, &own), None);
+        assert_eq!(id(&host, &item).as_deref(), Some("minecraft:apple"));
     }
 
     #[test]

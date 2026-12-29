@@ -936,7 +936,7 @@ pub(crate) fn resolve_item_id(host: &StdHost, value: &Value) -> Option<String> {
                 .strip_prefix("game/block/")
                 .or_else(|| handle.key().strip_prefix("client/block/"))
             {
-                return crate::runtime::vanilla_block_items::item_id(block_id).map(str::to_owned);
+                return host.vanilla_block_item_id(block_id).map(str::to_owned);
             }
             None
         }
@@ -950,7 +950,7 @@ pub(crate) fn resolve_item_id(host: &StdHost, value: &Value) -> Option<String> {
             if reg == "minecraft:item" {
                 Some(id)
             } else if reg == "minecraft:block" {
-                crate::runtime::vanilla_block_items::item_id(&id).map(str::to_owned)
+                host.vanilla_block_item_id(&id).map(str::to_owned)
             } else {
                 None
             }
