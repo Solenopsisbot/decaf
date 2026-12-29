@@ -11347,9 +11347,7 @@ impl StdHost {
                     self.item_required_features
                         .insert(marker.to_owned(), features);
                 }
-                self.count_invalid_item_components(&properties);
-                self.item_property_builders
-                    .insert(marker.to_owned(), properties);
+                self.record_item_properties(marker, properties);
                 Ok(Some(Value::Void))
             }
             owner
@@ -11439,9 +11437,7 @@ impl StdHost {
                     self.block_property_builders
                         .insert(marker.to_owned(), properties);
                 } else {
-                    self.count_invalid_item_components(&properties);
-                    self.item_property_builders
-                        .insert(marker.to_owned(), properties);
+                    self.record_item_properties(marker, properties);
                 }
                 Ok(Some(Value::Void))
             }

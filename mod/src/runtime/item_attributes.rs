@@ -184,7 +184,7 @@ impl StdHost {
         if let Some(json) = builder.item_attributes()
             && self.game_method_untouched(ITEM_PROPERTIES_CLASS, NAME, DESCRIPTOR, &|_| false)
             && self.item_attribute_type_known()
-            && self.item_components_kept(item)
+            && self.item_components_kept_for(item, builder.attributes_outside_core_lib)
         {
             properties.insert(PROPERTY.to_owned(), json.to_owned());
         }

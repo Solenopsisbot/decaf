@@ -689,6 +689,21 @@ impl StdHost {
         });
     }
 
+    /// Carry the receiver check past construction for this item's attribute declaration.
+    /// Never attach it to the original builder, which can be used for a different subclass.
+    pub(crate) fn record_item_properties(&mut self, marker: &str, mut row: crate::BuilderRow) {
+        self.count_invalid_item_components(&row);
+        let outside = row.item_attributes().is_some()
+            && self
+                .item_under_construction
+                .as_ref()
+                .is_some_and(|item| item.marker == marker && !item.own_item);
+        if row.attributes_outside_core_lib != outside {
+            std::sync::Arc::make_mut(&mut row).attributes_outside_core_lib = outside;
+        }
+        self.item_property_builders.insert(marker.to_owned(), row);
+    }
+
     /// Whether the constructor of the vanilla item class `owner`, called on the item `marker`,
     /// leaves in it what 26.3 does, as far as the launch's Mixins go (module docs). `false` while
     /// the selection is pending, incomplete or changed since it was read, and for a class
@@ -1659,6 +1674,93 @@ mod tests {
                     answered(&host, owner, class),
                     kept && known,
                     "{owner} {class} {offer:?} {known}"
+                );
+            }
+        }
+    }
+
+    /// Core Lib's conditional call to DataComponentInitializers.add depends on the
+    /// receiver. Two items made from one builder must not inherit one another's proof.
+    #[test]
+    fn core_lib_receiver_proof_follows_only_the_constructed_attribute_list() {
+        use crate::hotspot_api::blocks::selected::{LaunchClasses, MixinInterfaces};
+        let (name, digest) = item_fuel::OWN_ITEMS_ONLY;
+        let body = hook("<init>");
+        let Some(classes) = compiled(&[(name, ITEM_CLASS, body.as_str())]) else {
+            return;
+        };
+        for owner in [BLOCK_ITEM, ITEM_CLASS] {
+            for genuine in [true, false] {
+                let mut selection = select(&classes, &[(name, ITEM_CLASS)]);
+                as_pinned(&mut selection, true);
+                let mut launch = LaunchClasses::default();
+                launch.mixins.insert(
+                    name.into(),
+                    (
+                        if genuine {
+                            crate::graph_mixins::digest(digest).unwrap()
+                        } else {
+                            [0; 32]
+                        },
+                        MixinInterfaces {
+                            is_interface: false,
+                            accessor: false,
+                            declared: vec![],
+                            soft: vec![],
+                        },
+                    ),
+                );
+                selection.launch_classes = Some(launch);
+                let mut host = StdHost::new();
+                let builder = builder(&mut host);
+                let key = expect_ref(&builder).unwrap();
+                crate::builder_row_mut(&mut host.item_property_builders, key)
+                    .unwrap()
+                    .set_item_attributes(Some("[]".into()));
+                host.install_game_mixins(GameMixins::Selected(selection.into()));
+                let class = "demo/OtherItem";
+                let item = object(class);
+                let mut chain = vec![class.to_owned()];
+                if owner == BLOCK_ITEM {
+                    chain.push(BLOCK_ITEM.to_owned());
+                }
+                chain.push(ITEM_CLASS.to_owned());
+                host.offer_item_classes(&item, &chain, false);
+                construct(&mut host, builder.clone(), owner, class, false);
+                assert!(answered(&host, owner, class));
+                let row = &host.item_property_builders[expect_ref(&item).unwrap()];
+                assert!(row.attributes_outside_core_lib);
+                assert!(!host.item_property_builders[key].attributes_outside_core_lib);
+                assert!(
+                    !host.item_components_kept(&item),
+                    "fuel must still be withheld"
+                );
+                let mut properties = std::collections::BTreeMap::new();
+                host.declare_item_attributes(&item, row, &mut properties);
+                assert_eq!(
+                    properties
+                        .get("component:minecraft:attribute_modifiers")
+                        .map(String::as_str),
+                    genuine.then_some("[]")
+                );
+                // Still offering the first receiver, then explicitly Core Lib's own class.
+                let second = "demo/SecondItem";
+                construct(&mut host, builder.clone(), owner, second, false);
+                assert!(!answered(&host, owner, second));
+                host.offer_item_classes(
+                    &object(second),
+                    &[
+                        second.to_owned(),
+                        item_fuel::OWN_ITEMS[1].to_owned(),
+                        ITEM_CLASS.to_owned(),
+                    ],
+                    false,
+                );
+                construct(&mut host, builder.clone(), owner, second, false);
+                assert!(
+                    !host
+                        .item_property_builders
+                        .contains_key(expect_ref(&object(second)).unwrap())
                 );
             }
         }
