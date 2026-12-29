@@ -59,7 +59,7 @@ final class IntegerBounds {
                 tags |= TagLiterals.relevant(ref);
                 equipment |= EquipmentLiterals.relevant(ref);
                 states |= StateLiterals.relevant(ref);
-                turns |= ShapeTurns.relevant(ref);
+                turns |= ShapeTurns.relevant(ref) || ShapeTurns.makesCounter(ref);
                 writes |= tracing && ShapeTurns.writeMark(ref);
             }
             if (bounds) {

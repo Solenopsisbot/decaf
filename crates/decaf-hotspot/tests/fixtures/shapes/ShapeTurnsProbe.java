@@ -1,5 +1,6 @@
 package decaf.rt;
 
+import com.lunazstudios.cobblefurnies.util.block.ConnectedCounterShapes;
 import com.lunazstudios.cobblefurnies.util.block.ShapeUtil;
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
@@ -38,6 +39,37 @@ public final class ShapeTurnsProbe {
                 Block.box(1, 2, 3, 4, 5, 6), Block.box(2, 2, 3, 4, 5, 6), Block.box(3, 2, 3, 4, 5, 6));
         static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
         static final VoxelShape[] ALL = {NORTH, EAST};
+    }
+
+    // The sink's form: the shape goes to a constructor that turns it.
+    static class Counter {
+        static final VoxelShape NORTH = Shapes.or(Block.box(0, 11, 0, 16, 16, 16),
+                Block.box(1, 2, 3, 4, 5, 6), Block.box(2, 2, 3, 4, 5, 6));
+        static final ConnectedCounterShapes ALL = new ConnectedCounterShapes(NORTH);
+    }
+    static class CounterMade {
+        static final VoxelShape NORTH = Block.box(0, 11, 0, 16, made, 16);
+        static final ConnectedCounterShapes ALL = new ConnectedCounterShapes(NORTH);
+    }
+    /** One proved call does not prove the next. */
+    static class CounterMixed {
+        static final VoxelShape NORTH = Block.box(0, 11, 0, 16, 16, 16);
+        static final ConnectedCounterShapes FIRST = new ConnectedCounterShapes(NORTH);
+        static final ConnectedCounterShapes SECOND = new ConnectedCounterShapes(Block.box(0, 0, 0, 16, made, 16));
+    }
+    static class CounterOther {
+        static final ConnectedCounterShapes ALL = new ConnectedCounterShapes(other);
+    }
+    static class CounterInMethod {
+        static ConnectedCounterShapes literal() {
+            return new ConnectedCounterShapes(Block.box(0, 11, 0, 16, 16, 16));
+        }
+    }
+    /** Another class's {@code new} still ends the walk. */
+    static class AfterNew {
+        static final Object BEFORE = new Object();
+        static final VoxelShape NORTH = Block.box(0, 0, 6, 16, 16, 16);
+        static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
     }
 
     static class MadeSide {
@@ -123,7 +155,7 @@ public final class ShapeTurnsProbe {
         var turns = new ShapeTurns();
         for (String name : new String[] {"One", "Joined", "Several", "MadeSide", "MadeSecond", "MadeElement",
                 "SharedArray", "OtherShape", "OtherDirection", "OpenField", "Chosen", "ChosenCall", "TurnedTwice",
-                "InMethod"}) {
+                "InMethod", "Counter", "CounterMade", "CounterOther", "CounterInMethod", "AfterNew"}) {
             Class<?> type;
             try {
                 type = Class.forName("decaf.rt.ShapeTurnsProbe$" + name, false, ShapeTurnsProbe.class.getClassLoader());
@@ -139,13 +171,14 @@ public final class ShapeTurnsProbe {
         }
         var expected = List.of(
                 "count\tproof\tasked\t1",
-                "count\tcaller\tend\t11",
-                "count\tcaller\tno_initializer\t1",
+                "count\tcaller\tend\t14",
+                "count\tcaller\tno_initializer\t2",
+                "count\tcaller\tstopped_at_new_object\t1",
                 "count\tcaller\tstopped_at_operator\t2",
                 "count\trefused\tno_loader\t1",
                 "count\tsite\tdirection_unknown\t1",
-                "count\tsite\tproved\t4",
-                "count\tsite\tshape_unknown\t8",
+                "count\tsite\tproved\t5",
+                "count\tsite\tshape_unknown\t10",
                 "count\twrite\tadded_method_call\t1",
                 "count\twrite\tadded_method_reference\t1",
                 "count\twrite\tfield_store\t1",
@@ -160,8 +193,11 @@ public final class ShapeTurnsProbe {
         expected.put("One", 2);
         expected.put("Joined", 1);
         expected.put("Several", 1);
+        expected.put("Counter", 1);
+        expected.put("CounterMixed", 1);
         for (String none : new String[] {"MadeSide", "MadeSecond", "MadeElement", "SharedArray", "OtherShape",
-                "OtherDirection", "OpenField", "Chosen", "ChosenCall", "TurnedTwice", "InMethod"}) {
+                "OtherDirection", "OpenField", "Chosen", "ChosenCall", "TurnedTwice", "InMethod",
+                "CounterMade", "CounterOther", "CounterInMethod", "AfterNew"}) {
             expected.put(none, 0);
         }
         var found = new TreeMap<String, Integer>();
@@ -181,7 +217,7 @@ public final class ShapeTurnsProbe {
                         }
                     }));
                     int count = ShapeTurns.sites(cf.parse(bytes)).size();
-                    int want = name.equals("Several") && owner.equals("other.Placeholders") ? 0 : expected.get(name);
+                    int want = (name.equals("Several") || name.equals("Counter")) && owner.equals("other.Placeholders") ? 0 : expected.get(name);
                     if (count != want) throw new AssertionError(name + " " + owner + " " + count);
                 }
             }
