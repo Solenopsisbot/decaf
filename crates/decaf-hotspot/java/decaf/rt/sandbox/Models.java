@@ -684,13 +684,8 @@ final class Models {
         if (name.equals("getResource")) {
             Object receiver = type == null ? args[0] : type.getClassLoader();
             if (receiver instanceof ModClassLoader mod && mod.fabricSources() != null) {
-                // Class.resolveName strips one leading slash or prefixes the package.
                 // A ClassLoader request already names an absolute resource.
-                if (type != null) {
-                    if (path.startsWith("/")) path = path.substring(1);
-                    else if (!type.getPackageName().isEmpty())
-                        path = type.getPackageName().replace('.', '/') + "/" + path;
-                }
+                if (type != null) path = absolute(type, path);
                 URL found = mod.fabricSources().resource(mod, path);
                 if (found != null) return found;
                 if (type != null && path.equals(type.getName().replace('.', '/') + ".class"))
@@ -700,6 +695,7 @@ final class Models {
         if (name.equals("getResourceAsStream") || name.equals("getSystemResourceAsStream")) {
             byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
                     "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});
+            if (bytes == null && name.equals("getResourceAsStream")) bytes = modClassFile(type, args[0], path);
             if (bytes == null) return null;
             // An absolute flat Class resource uses the host key verbatim after
             // stripping '/'. Never infer a package-relative lookup for a copy.
@@ -720,6 +716,25 @@ final class Models {
             }
             default -> url;
         };
+    }
+
+    /**
+     * The class file a mod's jar has at {@code path}, or null when none has it. The host's resources
+     * leave class files out, but Knot's loader opens one as any other entry. A config plugin that
+     * reads its own Mixins this way decides by them.
+     */
+    private static byte[] modClassFile(Class<?> type, Object receiver, String path) {
+        if (path == null || !path.endsWith(".class")) return null;
+        Object loader = type == null ? receiver : type.getClassLoader();
+        if (!(loader instanceof ModClassLoader mod) || mod.fabricSources() == null) return null;
+        return mod.fabricSources().bytes(mod, type == null ? path : absolute(type, path));
+    }
+
+    /** {@code Class.resolveName}: strips one leading slash or prefixes the package. */
+    private static String absolute(Class<?> type, String path) {
+        if (path.startsWith("/")) return path.substring(1);
+        String base = DecafNames.element(type).getPackageName();
+        return base.isEmpty() ? path : base.replace('.', '/') + "/" + path;
     }
 
     private static URL url(URI uri, String marker) {

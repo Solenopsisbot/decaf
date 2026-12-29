@@ -46,6 +46,14 @@ public final class SourceRoutes {
         URL loaderVirtual = (URL) lookup.findVirtual(ClassLoader.class, "getResource",
                 MethodType.methodType(URL.class, String.class)).invokeExact(owner.getClassLoader(), "probe/" + name);
         check(text.equals(loaderVirtual.toString()));
+        // Knot opens a class file as the jar has it, and finds none that no jar has.
+        for (var opened : new java.io.InputStream[] {owner.getResourceAsStream(name),
+                owner.getResourceAsStream("/probe/" + name), owner.getClassLoader().getResourceAsStream("probe/" + name)}) {
+            byte[] bytes = opened.readAllBytes();
+            check(new java.io.DataInputStream(new java.io.ByteArrayInputStream(bytes)).readInt() == 0xCAFEBABE);
+            check(new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1).contains(owner.getName().replace('.', '/')));
+        }
+        check(owner.getClassLoader().getResourceAsStream("probe/Absent.class") == null);
         java.util.function.Function<String, URL> ref = owner::getResource;
         check(text.equals(ref.apply(name).toString()));
         String prefix = text.substring(0, text.indexOf('!'));

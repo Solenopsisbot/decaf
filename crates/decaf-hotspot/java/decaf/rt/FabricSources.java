@@ -253,25 +253,44 @@ public final class FabricSources {
      * Only the outer archive URL changes. Each lookup produces a fresh URL. */
     public URL resource(ModClassLoader loader, String path) {
         try {
-            var matches = loader.findResources(path);
-            Source winner = null;
-            URL selected = null;
-            while (matches.hasMoreElements()) {
-                URL candidate = matches.nextElement();
-                Source source = source(candidate);
-                if (source == null || source.code == null)
-                    throw Bridge.refuse("unmapped Fabric resource " + path);
-                if (winner == null || source.rank < winner.rank) {
-                    winner = source;
-                    selected = candidate;
-                }
-            }
-            if (winner == null) return null;
+            URL selected = selected(loader, path);
+            if (selected == null) return null;
             String file = selected.getFile();
             String entry = file.substring(file.indexOf("!/"));
-            return URI.create("jar:" + winner.code.getLocation() + entry).toURL();
+            return URI.create("jar:" + source(selected).code.getLocation() + entry).toURL();
         } catch (IOException | IllegalArgumentException e) {
             throw Bridge.refuse("unrepresentable Fabric resource URL for " + path);
         }
+    }
+
+    /** The bytes behind {@link #resource}, or null: Knot opens the entry as the jar has it, for a
+     * class file too, before any transformation. */
+    public byte[] bytes(ModClassLoader loader, String path) {
+        try {
+            URL selected = selected(loader, path);
+            if (selected == null) return null;
+            try (var in = loader.openResource(selected)) {
+                return in.readAllBytes();
+            }
+        } catch (IOException e) {
+            throw Bridge.refuse("unreadable Fabric resource " + path);
+        }
+    }
+
+    private URL selected(ModClassLoader loader, String path) throws IOException {
+        var matches = loader.findResources(path);
+        Source winner = null;
+        URL selected = null;
+        while (matches.hasMoreElements()) {
+            URL candidate = matches.nextElement();
+            Source source = source(candidate);
+            if (source == null || source.code == null)
+                throw Bridge.refuse("unmapped Fabric resource " + path);
+            if (winner == null || source.rank < winner.rank) {
+                winner = source;
+                selected = candidate;
+            }
+        }
+        return selected;
     }
 }
