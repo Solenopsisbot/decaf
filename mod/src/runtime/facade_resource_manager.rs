@@ -26,15 +26,20 @@
 //! - **Launch.** Only an exact Fabric launch of 26.3 with the reviewed resource loader module.
 //! - **Mixins.** None may change the getter, store one of the fields on the way, replace what the
 //!   constructors are given, or give the manager's class another type or `Object` method.
-//!   Fabric's own `MultiPackResourceManagerMixin` adds one interface of its implementation
-//!   package, which is admitted by name.
+//!   Four Mixins the rules cannot clear were read whole ([`PINS`]). Each is known by its file and
+//!   those its code runs, and is excused from the one question it was read for. One of them is
+//!   Fabric's `MultiPackResourceManagerMixin`, the only one that may add an interface.
 //!
 //! Every other case refuses (`UnknownHostCall`, counted), and so does every member of the manager.
 
 use crate::runtime::events::{EventFiring, GameEvent};
 use crate::runtime::game_mixin_gate::{SelectedMixin, may_run_in};
-use crate::runtime::mixin_handlers::{MemberSummary, Role};
-use crate::runtime::{GameMixins, HostKind, MethodRef, StdHost, Value};
+use crate::runtime::graph_mixins::digest;
+use crate::runtime::helper_mixins::Pin;
+use crate::runtime::hotspot_api::blocks::sha256::sha256;
+use crate::runtime::mixin_handlers::{MemberSummary, MixinSummary, Role};
+use crate::runtime::{ClassFile, GameMixins, HostKind, MethodRef, StdHost, Value};
+use std::collections::BTreeSet;
 
 /// The first resource manager of the running server.
 pub(crate) const KEY: &str = "game/server-owned/resource-manager";
@@ -111,6 +116,174 @@ const MODULE: &str = "fabric-resource-loader-v1";
 const MODULE_VERSION: &str = "3.1.2+5d24f3835d";
 /// What that module's Mixin adds to the manager's class. Its one method is Fabric's own.
 const FABRIC_MANAGER: &str = "net/fabricmc/fabric/impl/resource/FabricMultiPackResourceManager";
+
+/// What the two ModernFix 5.27.21 handlers run: a getter and the logger of `ModernFix`, whose
+/// initializer asks the config for an option and may make a thread pool. Its plugin is here too.
+const MODERNFIX: &[(&str, &str)] = &[
+    (
+        "org/embeddedt/modernfix/ModernFix",
+        "ce1ab42580f241357ef3f345ffc7d47ab89be966954e2ceac37bf0de1503c38b",
+    ),
+    (
+        "org/embeddedt/modernfix/resources/ReloadExecutor",
+        "cee1ac7ed0b3f56f059e1c2b755952805c25574de0433cfc975550989ef167ba",
+    ),
+    (
+        "org/embeddedt/modernfix/resources/ReloadExecutor$1",
+        "3c722865078e53ef55378cc4a1785f9bf520cee0ab17e93e6d6a7367b161ed88",
+    ),
+    (
+        "org/embeddedt/modernfix/core/ModernFixMixinPlugin",
+        "06001ab49517d67716a3c6815475fb01c2b20bd48f0cc9dcf538096181f8cf12",
+    ),
+    (
+        "org/embeddedt/modernfix/core/config/ModernFixEarlyConfig",
+        "237c54f6883c0c7511a42119152062e88b52c3111ef9b860b7da9a3ece0cc7f0",
+    ),
+    (
+        "org/embeddedt/modernfix/core/config/Option",
+        "f62bcbb9f08b2f68f47193a5a1b793c425989ed57f62d687c9747937b3b83c7e",
+    ),
+    (
+        "org/embeddedt/modernfix/core/config/OptionType",
+        "68dc5eaacea48cdbc5827af9f2b1c77d3df731daa14599e37bb44f8daa2cef7c",
+    ),
+    (
+        "org/embeddedt/modernfix/core/config/OptionType$1",
+        "b8e388b09bec472f6fcbcf0e1f7ae3cd7a45327986e4061f650008b33c4135ad",
+    ),
+    (
+        "org/embeddedt/modernfix/core/config/OptionType$2",
+        "8e22177b8a11f6aca9062d631d4e12ce7b3e0935bfd3680680d341c7b7e09ba1",
+    ),
+    (
+        "org/embeddedt/modernfix/platform/ModernFixPlatformHooks",
+        "36d906c36bb18541d78be8edf91e888fe8a65dd678aee7506e3be993db5e7eec",
+    ),
+    (
+        "org/embeddedt/modernfix/platform/PlatformHookLoader",
+        "5eba522e5c0f3f95af4e70a51202f28a5610576fd293f8024062c129500c8a9e",
+    ),
+    (
+        "org/embeddedt/modernfix/platform/fabric/ModernFixPlatformHooksImpl",
+        "4f1549a5d597c552ee1f9add097ed90bf8f220f81fb224d4b5e212b254656275",
+    ),
+];
+
+/// The Mixins that were read whole (javap), as the rules below refuse a harmless one or, for the
+/// last, cannot tell its interface from another of that name. A pin excuses its Mixin from one
+/// question alone ([`StdHost::first_manager_kept`], [`StdHost::manager_class_kept`]); every other
+/// rule still reads the Mixin's summary.
+const PINS: &[Pin] = &[
+    // `@ModifyArg` in any method, on argument 6 (an `Executor`) of
+    // `ReloadableServerResources.loadResources`. `getResourceManager` makes no such call.
+    Pin {
+        target: SERVER,
+        mixin: "org/embeddedt/modernfix/common/mixin/perf/dedicated_reload_executor/MinecraftServerMixin",
+        sha256: "ec0922e787090ba7245eb1f5db653c882ab5dc4f7432cbcdb85dc4cfcf8d71a6",
+        declared: &[],
+        used: MODERNFIX,
+        refmap: None,
+        opened: None,
+    },
+    // Starts a stopwatch as `load` begins and returns `whenComplete` of its future, which completes
+    // with the same result or fails. The `LocalRef` is a `@Share` of this Mixin, no local of `load`.
+    Pin {
+        target: LOADER,
+        mixin: "org/embeddedt/modernfix/common/mixin/feature/measure_time/WorldLoaderMixin",
+        sha256: "d21a964631bbee43cf51befa979a28a7bffe72062236edb28249fbe3ceb80d36",
+        declared: &[],
+        used: MODERNFIX,
+        refmap: None,
+        opened: None,
+    },
+    // Fabric registry sync 8.0.7. Is given the `WorldStem` by value, reads its registries and returns
+    // a `Lifecycle`. The other handler makes the backup screen with the callbacks it was given.
+    Pin {
+        target: OPEN_FLOWS,
+        mixin: "net/fabricmc/fabric/mixin/registry/sync/client/WorldOpenFlowsMixin",
+        sha256: "c408f8c72b8dd7138c704f48e8e8380ff2378fe1d4c7c7f9d4d2dc5a84ab8993",
+        declared: &[],
+        used: &[
+            (
+                "net/fabricmc/fabric/impl/registry/sync/validate/RegistryCustomContentState",
+                "4d7ef9992d313e4b36c1e1d5a399452e130f6be752f0baa99d6689be09e68844",
+            ),
+            (
+                "net/fabricmc/fabric/impl/registry/sync/validate/RegistryCustomContentState$Missing",
+                "22d2e3f0e408b3877c7e0a5194ce56b1682aa2fad0221d0a787d86ad8baf05a9",
+            ),
+            (
+                "net/fabricmc/fabric/impl/registry/sync/validate/RegistryCustomContentState$Status",
+                "d0a14f3b8e3b66bd10f62fc1d8472f1e4357937bb2a72cb2343a0cfec4570d55",
+            ),
+            (
+                "net/fabricmc/fabric/impl/client/registry/sync/validate/DetailedBackupConfirmScreen",
+                "8c8fea4ab62ae66337292bf34b1e1bc7c9b1543a4f5862a9f80e9133b8396a40",
+            ),
+        ],
+        refmap: None,
+        opened: None,
+    },
+    // Keeps the constructor's `PackType` in a field of its own and adds [`FABRIC_MANAGER`], one
+    // abstract method.
+    Pin {
+        target: MANAGER,
+        mixin: "net/fabricmc/fabric/mixin/resource/MultiPackResourceManagerMixin",
+        sha256: "e6d7848ecc38b949fcf99553b6776306f4c3a884cacaeab6edaaea985aa6cca6",
+        declared: &[],
+        used: &[(
+            FABRIC_MANAGER,
+            "506bd4959d2e484e0db88dc6fceecd3e0cdf7c40adb52335f832c2c6f34e12e2",
+        )],
+        refmap: None,
+        opened: None,
+    },
+];
+
+/// Whether the Mixin of `summary`, selected on `targets`, is one of [`PINS`] on that target alone,
+/// and `lookup`, the mods' own classes, answers all the pin names with the files that were read.
+pub(crate) fn pinned<'a>(
+    summary: &MixinSummary,
+    targets: &BTreeSet<&str>,
+    lookup: &dyn Fn(&str) -> Option<&'a ClassFile>,
+) -> bool {
+    pinned_in(PINS, summary, targets, lookup)
+}
+
+fn pinned_in<'a>(
+    pins: &[Pin],
+    summary: &MixinSummary,
+    targets: &BTreeSet<&str>,
+    lookup: &dyn Fn(&str) -> Option<&'a ClassFile>,
+) -> bool {
+    pins.iter()
+        .find(|pin| pin.mixin == summary.mixin)
+        .is_some_and(|pin| {
+            targets.len() == 1
+                && targets.contains(pin.target)
+                && summary.targets == [pin.target]
+                && std::iter::once((pin.mixin, pin.sha256))
+                    .chain(pin.used.iter().copied())
+                    .all(|(name, hex)| {
+                        lookup(name).is_some_and(|file| {
+                            file.name.as_str() == name && digest(hex) == Some(sha256(&file.raw))
+                        })
+                    })
+        })
+}
+
+/// Feed what a stored selection depends on into a cache key.
+pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
+    for pin in PINS {
+        sink(pin.target.as_bytes());
+        for (name, hex) in std::iter::once((pin.mixin, pin.sha256)).chain(pin.used.iter().copied())
+        {
+            sink(name.as_bytes());
+            sink(hex.as_bytes());
+        }
+    }
+}
 
 /// Whether `r` is `MinecraftServer.getResourceManager()`, as a listener's bytecode names it.
 pub(crate) fn is_getter(r: &MethodRef) -> bool {
@@ -227,6 +400,23 @@ impl StdHost {
                 == Some(MODULE_VERSION)
     }
 
+    /// Whether `m`, on `owner`, is one of [`PINS`] there as it was read: no plugin may edit the
+    /// class under it, no refmap gives its names another meaning, and no Mixin is on what it runs.
+    fn read_whole(&self, owner: &str, m: &SelectedMixin) -> bool {
+        m.first_manager
+            && m.summary.opaque.is_none()
+            && PINS
+                .iter()
+                .find(|pin| pin.target == owner && pin.mixin == m.summary.mixin)
+                .is_some_and(|pin| {
+                    self.mixin_unmapped(pin.mixin)
+                        && pin.used.iter().all(|&(class, _)| {
+                            !self.entity_owner_hooked(class)
+                                && self.pack_mixin_configs(class).is_empty()
+                        })
+                })
+    }
+
     /// Whether every selected Mixin leaves a starting server the manager 26.3 gives it, and that
     /// manager the class and identity 26.3 gives it. `Absent`: true; `Pending`: false.
     fn first_manager_kept(&self, dedicated: bool) -> bool {
@@ -238,17 +428,23 @@ impl StdHost {
         let getter = |owner: &str, method: (&str, &str)| {
             self.game_member_untouched(owner, &format!("{}{}", method.0, method.1), &|m| {
                 changes_getter(m, owner, method)
+                    .filter(|_| method != GETTER || !self.read_whole(owner, m))
             })
         };
         let passes = |owner: &str, method: (&str, &str)| {
             self.game_member_untouched(
                 owner,
                 &format!("manager in {}{}", method.0, method.1),
-                &|m| changes_passage(m, owner, method),
+                &|m| {
+                    changes_passage(m, owner, method)
+                        .filter(|_| method != LOAD || !self.read_whole(owner, m))
+                },
             )
         };
         let lambdas = |owner: &str| {
-            self.game_member_untouched(owner, "manager in any method", &swaps_anywhere)
+            self.game_member_untouched(owner, "manager in any method", &|m| {
+                swaps_anywhere(m).filter(|_| !self.read_whole(owner, m))
+            })
         };
         getter(SERVER, GETTER)
             && getter(server, GETTER)
@@ -276,7 +472,7 @@ impl StdHost {
     }
 
     /// Whether the manager still has the types and the `Object` methods of 26.3's class, but for
-    /// the interface Fabric's reviewed module adds.
+    /// the interface Fabric's pinned Mixin adds.
     fn manager_class_kept(&self) -> bool {
         let soft = |mixin: &str| match self.game_mixins() {
             GameMixins::Selected(selection) => selection
@@ -286,17 +482,17 @@ impl StdHost {
                 .is_some_and(|(_, edges)| !edges.soft.is_empty()),
             _ => false,
         };
-        let types = |m: &SelectedMixin| {
+        let types = |owner: &str, m: &SelectedMixin| {
             let s = &*m.summary;
             s.interfaces
                 .iter()
-                .find(|added| *added != FABRIC_MANAGER)
+                .find(|added| *added != FABRIC_MANAGER || !self.read_whole(owner, m))
                 .map(|added| format!("it adds {added}"))
                 .or_else(|| soft(&s.mixin).then(|| "it adds an interface".to_owned()))
         };
         [MANAGER, CLOSEABLE, RESOURCE_MANAGER, PROVIDER]
             .into_iter()
-            .all(|owner| self.game_member_untouched(owner, "<types>", &types))
+            .all(|owner| self.game_member_untouched(owner, "<types>", &|m| types(owner, m)))
             && [
                 ("equals", "(Ljava/lang/Object;)Z"),
                 ("hashCode", "()I"),
@@ -344,10 +540,12 @@ pub(crate) fn may_reload(r: &MethodRef) -> bool {
 mod tests {
     use super::*;
     use crate::runtime::events::{EventContext, EventFacade, GameListener, ListenerCall};
+    use crate::runtime::helper_mixins::tests::{hex, launch_with, pack_files, row};
     use crate::runtime::hotspot_api::blocks::selected::{LaunchClasses, MixinInterfaces};
     use crate::runtime::mixin_handlers::testing::javac;
-    use crate::runtime::{ClassFile, FabricExactMod, Host, HostRef, NativeError, Selection};
+    use crate::runtime::{FabricExactMod, Host, HostRef, MixinConfig, NativeError, Selection};
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     fn method(owner: &str, (name, descriptor): (&str, &str)) -> MethodRef {
         MethodRef {
@@ -844,14 +1042,15 @@ mod tests {
             "public int hashCode() { return 1; }",
             false,
         ),
-        // What leaves it alone, the shapes of Fabric API's own Mixins first.
+        // The interface alone admits no Mixin ([`PINS`]).
         (
             "Fabric",
             MANAGER,
             "implements net.fabricmc.fabric.impl.resource.FabricMultiPackResourceManager",
             r#"private Object packType; @Inject(method="<init>",at=@At("TAIL")) private void init(CallbackInfo ci) { packType = null; }"#,
-            true,
+            false,
         ),
+        // What leaves it alone, the shape of one of Fabric API's own Mixins first.
         (
             "Entries",
             LOADER,
@@ -933,6 +1132,321 @@ mod tests {
                 .insert("demo/Listing".into(), ([1; 32], edges));
             selected.launch_classes = Some(launch);
             assert_eq!(under_selection(selected, true), expected);
+        }
+    }
+
+    /// Fixtures under the pins' own names, with the shapes of the real handlers. `{EXTRA}` is code
+    /// at the head of the one on the server.
+    const READ: &[(&str, &str)] = &[
+        (
+            "org/embeddedt/modernfix/ModernFix.java",
+            "package org.embeddedt.modernfix; public class ModernFix { public static java.util.concurrent.Executor resourceReloadExecutor() { return null; } }",
+        ),
+        (
+            "net/fabricmc/fabric/impl/registry/sync/validate/RegistryCustomContentState.java",
+            "package net.fabricmc.fabric.impl.registry.sync.validate; public class RegistryCustomContentState {}",
+        ),
+        (
+            "com/llamalad7/mixinextras/injector/ModifyReturnValue.java",
+            "package com.llamalad7.mixinextras.injector; public @interface ModifyReturnValue { String[] method(); org.spongepowered.asm.mixin.injection.At[] at(); }",
+        ),
+        (
+            "com/llamalad7/mixinextras/injector/ModifyExpressionValue.java",
+            "package com.llamalad7.mixinextras.injector; public @interface ModifyExpressionValue { String[] method(); org.spongepowered.asm.mixin.injection.At[] at(); }",
+        ),
+        (
+            "org/embeddedt/modernfix/common/mixin/perf/dedicated_reload_executor/MinecraftServerMixin.java",
+            r#"package org.embeddedt.modernfix.common.mixin.perf.dedicated_reload_executor;
+            import java.util.concurrent.Executor;
+            import org.spongepowered.asm.mixin.*;
+            import org.spongepowered.asm.mixin.injection.*;
+            @Mixin(targets="net.minecraft.server.MinecraftServer") public class MinecraftServerMixin {
+                @Shadow private net.minecraft.server.MinecraftServer.ReloadableResources resources;
+                @ModifyArg(method="*", at=@At(value="INVOKE", target="Lnet/minecraft/server/ReloadableServerResources;loadResources()V"))
+                private Executor getReloadExecutor(Executor e) { {EXTRA} return org.embeddedt.modernfix.ModernFix.resourceReloadExecutor(); }
+            }"#,
+        ),
+        (
+            "org/embeddedt/modernfix/common/mixin/feature/measure_time/WorldLoaderMixin.java",
+            r#"package org.embeddedt.modernfix.common.mixin.feature.measure_time;
+            import com.llamalad7.mixinextras.sugar.ref.LocalRef;
+            import java.util.concurrent.CompletableFuture;
+            import org.spongepowered.asm.mixin.*;
+            import org.spongepowered.asm.mixin.injection.*;
+            import org.spongepowered.asm.mixin.injection.callback.*;
+            @Mixin(targets="net.minecraft.server.WorldLoader") public class WorldLoaderMixin {
+                @Inject(method="load", at=@At("HEAD"))
+                private static void startStopwatch(CallbackInfo ci, LocalRef<Object> watch) { watch.set("on"); }
+                @com.llamalad7.mixinextras.injector.ModifyReturnValue(method="load", at=@At("RETURN"))
+                private static CompletableFuture<?> finishStopwatch(CompletableFuture<?> f, LocalRef<Object> watch) { return f; }
+            }"#,
+        ),
+        (
+            "net/fabricmc/fabric/mixin/registry/sync/client/WorldOpenFlowsMixin.java",
+            r#"package net.fabricmc.fabric.mixin.registry.sync.client;
+            import org.spongepowered.asm.mixin.*;
+            import org.spongepowered.asm.mixin.injection.*;
+            @Mixin(targets="net.minecraft.client.gui.screens.worldselection.WorldOpenFlows") public class WorldOpenFlowsMixin {
+                @com.llamalad7.mixinextras.injector.ModifyExpressionValue(method="openWorldCheckWorldStemCompatibility", at=@At("INVOKE"))
+                private String injectHereForCustomScreen(String original, net.minecraft.server.WorldStem stem) { return original; }
+            }"#,
+        ),
+        (
+            "net/fabricmc/fabric/mixin/resource/MultiPackResourceManagerMixin.java",
+            r#"package net.fabricmc.fabric.mixin.resource;
+            import org.spongepowered.asm.mixin.*;
+            import org.spongepowered.asm.mixin.injection.*;
+            import org.spongepowered.asm.mixin.injection.callback.*;
+            @Mixin(targets="net.minecraft.server.packs.resources.MultiPackResourceManager")
+            public class MultiPackResourceManagerMixin implements net.fabricmc.fabric.impl.resource.FabricMultiPackResourceManager {
+                private Object packType;
+                @Inject(method="<init>", at=@At("TAIL")) private void init(CallbackInfo ci) { packType = null; }
+            }"#,
+        ),
+        (
+            "demo/Others.java",
+            r#"package demo;
+            import org.spongepowered.asm.mixin.*;
+            import org.spongepowered.asm.mixin.injection.*;
+            import org.spongepowered.asm.mixin.injection.callback.*;
+            @Mixin(targets="net.minecraft.server.MinecraftServer") class Any {
+                @ModifyArg(method="*", at=@At("INVOKE")) private String any(String s) { return s; }
+            }
+            @Mixin(targets="net.minecraft.server.WorldLoader") class Local {
+                @Inject(method="load", at=@At("HEAD"))
+                private static void local(CallbackInfo ci, com.llamalad7.mixinextras.sugar.ref.LocalRef<Object> r) {}
+            }
+            @Mixin(targets="net.minecraft.client.gui.screens.worldselection.WorldOpenFlows") class Stem {
+                @com.llamalad7.mixinextras.injector.ModifyExpressionValue(method="openWorldCheckWorldStemCompatibility", at=@At("INVOKE"))
+                private String stem(String s, net.minecraft.server.WorldStem stem) { return s; }
+            }
+            @Mixin(targets="net.minecraft.server.packs.resources.MultiPackResourceManager")
+            abstract class Same implements net.fabricmc.fabric.impl.resource.FabricMultiPackResourceManager {}
+            @Mixin(targets="org.embeddedt.modernfix.ModernFix") class InHelper {}"#,
+        ),
+    ];
+
+    type Files = BTreeMap<String, Vec<u8>>;
+    type Edit = (&'static str, &'static str);
+
+    fn read_fixtures(name: &str, extra: &str) -> Option<Files> {
+        let bodies: Vec<_> = READ
+            .iter()
+            .map(|(path, body)| (*path, body.replace("{EXTRA}", extra)))
+            .collect();
+        let mut sources = STUBS.to_vec();
+        sources.extend(bodies.iter().map(|(path, body)| (*path, body.as_str())));
+        javac(name, &sources)
+    }
+
+    fn read_edits() -> Vec<Edit> {
+        PINS.iter().map(|pin| (pin.mixin, pin.target)).collect()
+    }
+
+    fn config(mixin: &str, refmap: Option<&str>) -> Option<MixinConfig> {
+        let (package, _) = mixin.rsplit_once('/').unwrap();
+        Some(MixinConfig {
+            path: format!("{package}.json"),
+            package: Some(package.replace('/', ".")),
+            mixins: vec![],
+            client: vec![],
+            server: vec![],
+            required: true,
+            priority: None,
+            mixin_priority: None,
+            plugin: None,
+            refmap: refmap.map(str::to_owned),
+        })
+    }
+
+    /// The pinned launch with `selected` from `files`, after `edit`, read back from its cache form.
+    fn launched(files: &Files, selected: &[Edit], edit: impl FnOnce(&mut Selection)) -> StdHost {
+        let rows: Vec<_> = selected.iter().map(|&edit| row("0", edit)).collect();
+        let mut host = launch_with(files, selected, &rows, |selection| {
+            selection.graph.configs = selected.iter().map(|(m, _)| config(m, None)).collect();
+            edit(selection);
+            *selection = Selection::from_bytes(&selection.to_bytes()).unwrap();
+        });
+        host.set_exact_fabric_mods(module(MODULE_VERSION));
+        host.set_exact_fabric_builtins(game(GAME_VERSION));
+        host.start_server_views();
+        host
+    }
+
+    /// As if the bytes of every Mixin were those of a pin.
+    fn admit(selection: &mut Selection) {
+        selection.replace_mixins(|_, m| {
+            let mut copy = (**m).clone();
+            copy.first_manager = true;
+            Some(Arc::new(copy))
+        });
+    }
+
+    fn on_side(mut host: StdHost, dedicated: bool) -> bool {
+        let event = firing(GameEvent::ServerStarting, Some(2), dedicated);
+        answers(&mut host, event)
+    }
+
+    #[test]
+    fn the_four_mixins_that_were_read_leave_the_manager() {
+        let Some(files) = read_fixtures("first-manager-read", "") else {
+            return;
+        };
+        let all = read_edits();
+        for &edit in &all {
+            let bare = launched(&files, &[edit], |selection| {
+                assert!(selection.on(edit.1).iter().all(|m| !m.first_manager));
+            });
+            assert!(!on_side(bare, false), "a name alone pins nothing: {edit:?}");
+            for dedicated in [true, false] {
+                assert!(
+                    on_side(launched(&files, &[edit], admit), dedicated),
+                    "{edit:?}"
+                );
+            }
+        }
+        for dedicated in [true, false] {
+            assert!(on_side(launched(&files, &all, admit), dedicated));
+        }
+    }
+
+    #[test]
+    fn a_read_mixin_the_launch_may_change_refuses() {
+        let Some(files) = read_fixtures("first-manager-refusals", "") else {
+            return;
+        };
+        let all = read_edits();
+        let refuses = |what: &str, edit: &dyn Fn(&mut Selection)| {
+            let host = launched(&files, &all, |selection| {
+                admit(selection);
+                edit(selection);
+            });
+            assert!(!on_side(host, false), "{what}");
+        };
+        for (at, &(mixin, target)) in all.iter().enumerate() {
+            refuses(mixin, &|selection| {
+                selection.replace_mixins(|_, m| {
+                    (m.summary.mixin == mixin)
+                        .then(|| Arc::new(m.opaque("its plugin may edit it".into())))
+                });
+            });
+            refuses(target, &|selection| {
+                selection.mark_incomplete(&[target.to_owned()].into());
+            });
+            refuses("a refmap", &|selection| {
+                selection.graph.configs[at] = config(mixin, Some("demo.refmap.json"));
+            });
+            refuses("an unowned Mixin", &|selection| {
+                selection.graph.configs.remove(at);
+            });
+        }
+        refuses("an unknown config", &|selection| {
+            selection.graph.configs.push(None)
+        });
+
+        // The same shapes under other names, though marked too, and a Mixin on what a handler runs.
+        for beside in [
+            ("demo/Any", SERVER),
+            ("demo/Local", LOADER),
+            ("demo/Stem", OPEN_FLOWS),
+            ("demo/Same", MANAGER),
+            ("demo/InHelper", "org/embeddedt/modernfix/ModernFix"),
+            ("demo/InHelper", PINS[2].used[0].0),
+            ("demo/InHelper", FABRIC_MANAGER),
+        ] {
+            let mut selected = all.clone();
+            selected.push(beside);
+            assert!(
+                !on_side(launched(&files, &selected, admit), false),
+                "{beside:?}"
+            );
+        }
+
+        // A pin answers one question. The other rules still read the summary.
+        let stores = read_fixtures("first-manager-store", "resources = null;").unwrap();
+        assert!(!on_side(launched(&stores, &all[..1], admit), true));
+    }
+
+    #[test]
+    fn a_pin_needs_every_file_and_its_one_target() {
+        let Some(files) = read_fixtures("first-manager-files", "") else {
+            return;
+        };
+        const HELPER: &str = "org/embeddedt/modernfix/ModernFix";
+        let mixin = PINS[0].mixin;
+        let hash = |name: &str| -> &'static str { hex(&files[name]).leak() };
+        let pins = [Pin {
+            target: SERVER,
+            mixin,
+            sha256: hash(mixin),
+            declared: &[],
+            used: vec![(HELPER, hash(HELPER))].leak(),
+            refmap: None,
+            opened: None,
+        }];
+        let holds = |files: &Files, targets: &[&str], own: &[&str]| {
+            let classes: BTreeMap<_, _> = files
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), ClassFile::parse(bytes).unwrap()))
+                .collect();
+            let lookup = |name: &str| classes.get(name);
+            let mut summary = (*crate::runtime::mixin_handlers::summarize(mixin, &lookup)).clone();
+            if !own.is_empty() {
+                summary.targets = own.iter().map(ToString::to_string).collect();
+            }
+            pinned_in(&pins, &summary, &targets.iter().copied().collect(), &lookup)
+        };
+        assert!(holds(&files, &[SERVER], &[]));
+        assert!(!holds(&files, &[LOADER], &[]));
+        assert!(!holds(&files, &[SERVER, LOADER], &[]));
+        assert!(!holds(&files, &[SERVER], &[SERVER, LOADER]));
+        for name in [mixin, HELPER] {
+            let mut changed = files.clone();
+            alter(changed.get_mut(name).unwrap());
+            assert!(!holds(&changed, &[SERVER], &[]), "{name} changed");
+            // Another class's file under the name.
+            let mut other = files.clone();
+            other.insert(name.to_owned(), files["demo/Any"].clone());
+            assert!(!holds(&other, &[SERVER], &[SERVER]), "{name} is another");
+        }
+        let mut lost = files.clone();
+        lost.remove(HELPER);
+        assert!(!holds(&lost, &[SERVER], &[]));
+
+        for pin in PINS {
+            assert_eq!(PINS.iter().filter(|p| p.mixin == pin.mixin).count(), 1);
+            let mut hashes = pin.used.iter().map(|(_, hex)| *hex).chain([pin.sha256]);
+            assert!(hashes.all(|hex| digest(hex).is_some()), "{}", pin.mixin);
+        }
+    }
+
+    /// Change the text of the `SourceFile` attribute alone.
+    fn alter(class: &mut [u8]) {
+        let at = class.windows(5).position(|w| w == b".java").unwrap();
+        class[at + 1] = b'J';
+    }
+
+    /// The pack's own files, read by the rules as a launch reads them.
+    #[test]
+    #[ignore = "requires the Fabric 198 mod jars in DECAF_FACTORY_HELPER_JARS"]
+    fn the_packs_four_mixins_leave_the_manager_and_no_changed_file_does() {
+        let files = pack_files(PINS);
+        let all = read_edits();
+        for dedicated in [true, false] {
+            let host = launched(&files, &all, |selection| {
+                for (_, target) in &all {
+                    assert!(
+                        selection.on(target).iter().all(|m| m.first_manager),
+                        "{target}"
+                    );
+                }
+            });
+            assert!(on_side(host, dedicated));
+        }
+        for name in files.keys() {
+            let mut changed = files.clone();
+            alter(changed.get_mut(name).unwrap());
+            assert!(!on_side(launched(&changed, &all, |_| {}), false), "{name}");
         }
     }
 }
