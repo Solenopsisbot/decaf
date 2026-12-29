@@ -747,7 +747,7 @@ mod tests {
             (ITEMS, setter("POTION"), false),
             (ITEMS, "@Shadow static net.minecraft.world.item.Item POTION; static { POTION = null; }".into(), false),
             (ITEMS, r#"@Shadow static net.minecraft.world.item.Item POTION; @Inject(method="other",at=@At("HEAD")) private static void change(CallbackInfo ci) { POTION = null; }"#.into(), false),
-            (ITEMS, "@Unique static net.minecraft.world.item.Item own; static { own = null; }".into(), true),
+            (ITEMS, "private static net.minecraft.world.item.Item own; static { own = null; }".into(), true),
             (
                 ITEM_PROPERTIES_CLASS,
                 "Object own = make(); @Shadow abstract Object craftRemainder(Object o); \
