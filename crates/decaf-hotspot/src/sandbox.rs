@@ -1,6 +1,7 @@
 //! JNI entry points for rewritten JDK sites. Reuse the interpreter's host and
 //! virtual filesystem, including its count keys and persistent file state.
 
+use crate::bridge::prelaunch_hold;
 use crate::{bridge, facts::split_method, game_init_trace};
 use decaf_hotspot::native;
 use horizon_native_java::{
@@ -1037,9 +1038,16 @@ fn counted<'l>(
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = bridge::worker_boundary(&mut env, 0, |env| {
         let Ok(call) = member(env, owner, name, desc) else {
+            // Nothing says what was skipped.
+            prelaunch_hold::touch(|| "a counted call without a name".into());
             return 0;
         };
-        let answer = match bridge::try_with_context_model(|s| {
+        let tier = match &effect {
+            FileEffect::Classify(tier) => Some(*tier),
+            FileEffect::Inert => None,
+        };
+        let permit = prelaunch_hold::counted(env, &call, tier);
+        let body = |s: &mut bridge::State| {
             // A failed receiver lookup must not bypass the normal count or its effects.
             let compared = s.host().compared_numbers();
             let preparation = before(s, env, &call);
@@ -1058,8 +1066,9 @@ fn counted<'l>(
             // Realpack-r20: a counted property writer disables the audited Fabric API entries.
             s.fabric_api_audit.note_counted(&call.owner, &call.name);
             preparation.map(|()| answer)
-        })
-        .and_then(|counted| counted)
+        };
+        let answer = match bridge::try_with_context_model(|s| s.with_held_effects(permit, body))
+            .and_then(|counted| counted)
         {
             Ok(answer) => answer,
             // Boundary.LATE_COUNT. No placeholder is available after seal.
@@ -1133,7 +1142,10 @@ extern "system" fn count_audited<'l>(
             }
             Some(rows)
         })();
+        // The audit is about files. The entrypoint it skips may still have used the game.
+        let permit = prelaunch_hold::counted(env, &call, None);
         let Some((answer, verdict)) = with_model(env, |s| {
+            s.with_held_effects(permit, |_| ());
             let digest = s.facts_digest().map(str::to_owned);
             let verdict = crate::fabric_api_audit::decide(
                 &mut s.fabric_api_audit,
@@ -1202,7 +1214,8 @@ extern "system" fn model<'l>(
             let sample = (files && !pure_path_call(&call))
                 .then(|| game_init_trace::file_operation(env, &call, off_dispatch()))
                 .flatten();
-            let Some(answer) = with_worker_model(env, |s| {
+            let permit = prelaunch_hold::file(env, &call);
+            let body = |s: &mut bridge::State| {
                 let access = (files && !pure_path_call(&call)).then(|| {
                     let ctx = s.model_context();
                     let paths: Vec<String> = path_operands(&call, &values)
@@ -1279,7 +1292,8 @@ extern "system" fn model<'l>(
                     s.file_commit(plan, counted, answer.is_ok(), None);
                 }
                 answer
-            }) else {
+            };
+            let Some(answer) = with_worker_model(env, |s| s.with_held_effects(permit, body)) else {
                 return Ok(JObject::null());
             };
             match answer {
@@ -1540,8 +1554,8 @@ extern "system" fn io<'l>(
                 }
             };
             let sample = game_init_trace::file_operation(env, &call, off_dispatch());
-            // A poisoned session refuses (lazyjars): the streams answer from its model.
-            let Some(outcome) = with_worker_model(env, |s| {
+            let permit = prelaunch_hold::file(env, &call);
+            let body = |s: &mut bridge::State| {
                 // `<session>|<marker>`: a marker from another session names nothing here.
                 let session = s.stream_session;
                 let ours = |text: &str| {
@@ -1641,7 +1655,10 @@ extern "system" fn io<'l>(
                     };
                     (answer, copies)
                 })
-            }) else {
+            };
+            // A poisoned session refuses (lazyjars): the streams answer from its model.
+            let Some(outcome) = with_worker_model(env, |s| s.with_held_effects(permit, body))
+            else {
                 return Ok(JObject::null());
             };
             match outcome {

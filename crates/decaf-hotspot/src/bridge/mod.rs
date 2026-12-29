@@ -56,6 +56,7 @@ mod place_settings;
 pub(crate) mod placement;
 mod player_identity;
 mod poi_types;
+pub(crate) mod prelaunch_hold;
 mod registration_effects;
 mod registration_lookup;
 pub(crate) mod registration_order;
@@ -598,6 +599,8 @@ pub struct Backend {
     pub neoforge_jar: Option<Arc<NativeJar>>,
     host_only: bool,
     pub(crate) game_effects: crate::game_file_effects::Active,
+    /// The bootstrap pass's file effects, while they wait for the end of `preLaunch`.
+    hold: prelaunch_hold::Hold,
     /// Java-created builder identities admitted at the constructor's own linkage.
     /// No Java references are retained here. Releasing a handle removes its key.
     raw_component_builders: HashSet<String>,
@@ -1496,6 +1499,7 @@ pub fn record_attributed_count(
     file_inert: bool,
 ) {
     let key = format!("{owner}#{name}{descriptor}");
+    prelaunch_hold::touch(|| format!("worker count of {owner}#{name}"));
     if is_lifecycle_active() && context_matches(session_id) {
         let recorded = with_active_state(|state| {
             if state.session_id != session_id {
@@ -1772,6 +1776,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
     KEY_CALL_MISSED.store(false, Ordering::Release);
     worker_answers::install(&state);
     registration_effects::FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
+    prelaunch_hold::reset();
     SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     let session_id = state.session_id;
     let ledger = Arc::clone(&state.ledger);
@@ -1940,6 +1945,8 @@ pub const COLLECTION_POINT_FAILED: &str =
 /// [`SessionLedger`] (Stage 1, B1''', B2, B3, B8), never dropping post-close refusals and
 /// never leaking into another session.
 pub fn log_refusal(text: String) {
+    // What the refused code would have gone on to do is not known.
+    prelaunch_hold::touch(|| format!("refusal: {text}"));
     let recorded = ALREADY_COUNTED.replace(false);
     log_diagnostic(text, recorded, !recorded);
 }
@@ -2099,6 +2106,7 @@ impl Drop for StateCall<'_> {
 /// use, `decaf.rt.Refused.alreadyCounted`): stage guards see it, the verdict does not
 /// count it twice. H2 + Stage 1 B8.
 pub fn log_raised(text: String) {
+    prelaunch_hold::touch(|| format!("refusal: {text}"));
     log_diagnostic(text, true, true);
 }
 
@@ -2618,6 +2626,7 @@ impl State {
         let routes = Routes::from_facts(Arc::clone(&facts))?;
         let mut backend = Backend {
             game_effects: Default::default(),
+            hold: Default::default(),
             host_calls: 0,
             next_object: 1,
             session: None,
@@ -9425,7 +9434,10 @@ impl Backend {
     fn finish(&mut self) {
         // After a poisoning (`State::poison`) storing the model's state may meet what the
         // panic left; it must not unwind out of the session's close either.
-        let finished = decaf_hotspot::native::catch(|| self.session.take().map(|s| s.finish()));
+        let finished = decaf_hotspot::native::catch(|| {
+            self.release_held_effects("the session ended");
+            self.session.take().map(|s| s.finish())
+        });
         match finished {
             Some(Some(Err(error))) => {
                 eprintln!("Decaf: model session did not store its last state: {error}")
@@ -13638,6 +13650,8 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
         Fail::Reentrant => ("reentrant bridge call", true, false),
         _ => return None,
     };
+    // The state may be out of reach here, and a refused worker call can be a game member's.
+    prelaunch_hold::touch(|| message.to_owned());
     if let Some((tag_sid, mod_ids, stage, thread_name)) = off_dispatch_origin() {
         // Stage 1 (B1''', B2, B3, B8): route strictly to the tagged session's durable ledger,
         // never to whatever session happens to be CURRENT_LEDGER.
@@ -13715,6 +13729,7 @@ extern "system" fn call<'l>(
     args: JObjectArray<'l>,
 ) -> jobject {
     game_init_trace::crossing(Crossing::Call, id);
+    prelaunch_hold::touch(|| format!("bridge call {id}"));
     // Run 26.3's pure callback helpers in Java, with no bridge state borrowed.
     // A method reference can need a live JVM receiver such as an annotation proxy.
     //
@@ -14813,6 +14828,7 @@ extern "system" fn carrier_get_class<'l>(
 
 extern "system" fn get_static<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, id: jint) -> jobject {
     game_init_trace::crossing(Crossing::StaticRead, id);
+    prelaunch_hold::touch(|| format!("bridge static read {id}"));
     native_object(
         &mut env,
         |s| s.member_text(id),
@@ -14835,6 +14851,7 @@ extern "system" fn get_field<'l>(
     recv: JObject<'l>,
 ) -> jobject {
     game_init_trace::crossing(Crossing::FieldRead, id);
+    prelaunch_hold::touch(|| format!("bridge field read {id}"));
     native_object(
         &mut env,
         |s| s.member_text(id),
@@ -14915,6 +14932,7 @@ extern "system" fn count_and_refuse<'l>(
     desc: JString<'l>,
     site: JString<'l>,
 ) -> jobject {
+    prelaunch_hold::touch(|| "a counted and refused member".into());
     worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         let text = retrying(env, |s, env| {
             let owner: String = env.get_string(&owner)?.into();
@@ -15078,6 +15096,7 @@ extern "system" fn refuse_constructor(
     id: jint,
     parent: JString,
 ) -> jobject {
+    prelaunch_hold::touch(|| format!("refused constructor {id}"));
     worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         // The count is taken under the borrow. The exception is built after it,
         // since its constructor logs the refusal through a native.

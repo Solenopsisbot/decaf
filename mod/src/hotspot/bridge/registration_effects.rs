@@ -200,6 +200,7 @@ impl Backend {
     /// the same Mixin changes and pins, so the counted rule decides it, as at the tail note.
     /// Once the root is unknown this is one lookup.
     pub(super) fn note_hooked_route_entry(&mut self, route: &Route) {
+        self.release_held_effects("a routed member");
         self.note_poi_map_exposed(&route.member);
         self.note_holder_rebinding(&route.member, false);
         if field_read(route) {
@@ -250,6 +251,8 @@ impl Backend {
     /// enters ([`Self::note_hooked_route_entry`]). An active game-file proof permits it.
     pub(super) fn note_hooked_member(&mut self, member: &MethodRef) {
         use crate::runtime::Host;
+        // Before this member's own mark, whether or not a Mixin hooks it.
+        self.release_held_effects("an answered game member");
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -275,8 +278,10 @@ impl Backend {
     }
 
     /// Before anything can observe the session's files: the file epoch for a registration
-    /// recorded on a path no dispatch accounted (module docs).
+    /// recorded on a path no dispatch accounted (module docs). Bootstrap effects still held
+    /// (`prelaunch_hold.rs`) are applied first, unless the caller asked whether they may wait.
     pub(super) fn settle_registration_effects(&mut self) {
+        self.release_unless_kept();
         if let Some(session) = self.session.as_mut() {
             session.enter().account_pending_registration_effects();
         }

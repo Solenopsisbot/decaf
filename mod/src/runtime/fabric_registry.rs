@@ -581,6 +581,12 @@ impl StdHost {
             && self.game_mixin_free()
     }
 
+    /// Whether a registry build waits for its listener verdict. It leaves no row in
+    /// [`Self::registrations`].
+    pub fn root_build_unaccounted(&self) -> bool {
+        self.unaccounted_root_build
+    }
+
     /// w1220 P5: whether any registration recorded since the last answer has listener effects
     /// nobody proved file-inert. Answers each registration once; `false` on a host whose
     /// embedder does not enforce registration effects, which has no such rule.

@@ -73,6 +73,11 @@ fn first_game_requests_keep_their_stage_across_threads() {
     run_probe("sandbox", "GameTouchProbe", "passed");
 }
 
+#[test]
+fn possible_game_use_is_sticky_and_needs_no_trace() {
+    run_probe("sandbox", "GamePossibleProbe", "passed");
+}
+
 fn run_probe(package: &str, probe: &str, expected: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let java = root.join("java");

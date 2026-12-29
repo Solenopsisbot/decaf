@@ -178,6 +178,12 @@ fn parse_args() -> Args {
                 }
                 a.fabric_config.epoch_ladder = true;
             }
+            "--fabric-hold-bootstrap-effects" => {
+                if a.fabric_config.hold_bootstrap_effects {
+                    a.config_error = Some("duplicate --fabric-hold-bootstrap-effects".into());
+                }
+                a.fabric_config.hold_bootstrap_effects = true;
+            }
             "--fabric-undeclared" => {
                 if a.fabric_config.undeclared {
                     a.config_error = Some("duplicate --fabric-undeclared".into());
@@ -335,6 +341,16 @@ fn parse_args() -> Args {
     {
         a.config_error = Some(
             "--fabric-epoch-ladder requires run --kind fabric, preLaunch,main,server or fabric-client without --facts-json"
+                .into(),
+        );
+    }
+    if a.fabric_config.hold_bootstrap_effects
+        && (!matches!(a.cmd.as_str(), "run" | "ticks")
+            || !(declared_launch::server_launch(&a.kind) || a.kind == "fabric-client")
+            || a.facts_json)
+    {
+        a.config_error = Some(
+            "--fabric-hold-bootstrap-effects requires a Fabric run or ticks without --facts-json"
                 .into(),
         );
     }

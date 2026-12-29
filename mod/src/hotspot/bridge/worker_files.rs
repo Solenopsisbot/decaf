@@ -953,6 +953,8 @@ impl State {
     /// The host leaves this session, whose order goes with it. Make unknown what no reader
     /// after it may rely on. Nothing is counted: a later read of such a path counts itself.
     pub(crate) fn settle_file_order(&mut self) {
+        self.backend
+            .release_held_effects("the host left the session");
         let paths = self.file_order.unordered();
         if !paths.is_empty() {
             let mut ctx = self.model_context();

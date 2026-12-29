@@ -231,6 +231,9 @@ pub(crate) struct FabricConfig {
     /// `--fabric-epoch-ladder`: the opt-in first-mark diagnostic (`fabric_epoch_ladder`).
     /// Changes no answer, so it is neither part of [`Self::is_empty`] nor of the cache key.
     pub epoch_ladder: bool,
+    /// `--fabric-hold-bootstrap-effects` (`bridge/prelaunch_hold.rs`). Not part of
+    /// [`Self::is_empty`]: it must not turn a plain launch into a declared one.
+    pub hold_bootstrap_effects: bool,
     pub game_effects: Option<crate::hotspot::game_file_effects::Proofs>,
     pub production_client: bool,
     /// Also declare the four Fabric data generation and game test inputs absent.
@@ -482,6 +485,11 @@ impl FabricConfig {
             };
             let manifest = if self.game_effects.is_some() {
                 json!({"game_file_effects": crate::hotspot::game_file_effects::identity(), "config": manifest})
+            } else {
+                manifest
+            };
+            let manifest = if self.hold_bootstrap_effects {
+                json!({"hold_bootstrap_effects": true, "config": manifest})
             } else {
                 manifest
             };

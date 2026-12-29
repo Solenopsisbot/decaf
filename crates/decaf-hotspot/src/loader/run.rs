@@ -1,4 +1,5 @@
 use super::{fabric, real};
+use crate::bridge::prelaunch_hold::{self, Permit};
 use crate::{
     Args, bridge, crossings, extract_nested, facts,
     game_init_trace::{self, Phase},
@@ -634,14 +635,10 @@ pub(crate) fn run<'vm>(
             // w1220 P5 review (P1-1, P1-2): selection is done (or failed). What the bootstrap
             // pass did before it, which real Fabric's `Bootstrap.bootStrap()` does after it, is
             // accounted now, before slot 0: the file epoch it set (`loader/fabric.rs` held it)
-            // and its registrations' listener verdicts, against the hooks just settled.
+            // and its registrations' listener verdicts, against the hooks just settled. With
+            // `--fabric-hold-bootstrap-effects` they may wait through `preLaunch`.
             horizon_native_java::epoch_ladder::stage("bootstrap effects after Mixin selection");
-            bridge::try_with(|s| {
-                let mut context = s.backend.model_context();
-                context.apply_deferred_file_epoch();
-                context.account_pending_registration_effects();
-            })
-            .map_err(|e| format!("{e:?}"))?;
+            prelaunch_hold::settle(env, plan.bootstrap_pass, opened.is_ok())?;
             opened?;
             if let Some(proofs) = &args.fabric_config.game_effects {
                 let selection = crate::game_file_effects::selection();
@@ -658,7 +655,8 @@ pub(crate) fn run<'vm>(
                 fabric_boot = bridge::try_with(|s| {
                     json!({
                         "before_open": before_open,
-                        "after_open": file_epoch(s),
+                        // The report's own look decides no file.
+                        "after_open": s.with_held_effects(Permit::Keep, file_epoch),
                         "first_open_refusal": s.context_refusal_at(dispatch, index),
                         "selection_failure": plan.bootstrap_failures.get(prior_failures),
                     })
@@ -743,6 +741,9 @@ pub(crate) fn run<'vm>(
                 s.next_entrypoint();
                 s.note_launch_failures(&failures);
             });
+            if !failures.is_empty() {
+                prelaunch_hold::release("an entrypoint that did not finish")?;
+            }
             if args.fabric_config.epoch_ladder {
                 diagnostic_slot(&index.to_string());
                 horizon_native_java::epoch_ladder::stage(&format!("{kind} {}", entry.class));
@@ -791,6 +792,8 @@ pub(crate) fn run<'vm>(
                 Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
             }
         }
+        // Also after a `break`, and for a launch that never booted.
+        prelaunch_hold::release("the end of the entrypoints")?;
         if booted && fabric.is_some() {
             for kind in fabric::stages(&args.kind).1 {
                 // A stage no mod declares has no place in the loop above.
@@ -1025,6 +1028,10 @@ pub(crate) fn run<'vm>(
             if plan.empty_server_arguments {
                 report["fabric_argument_source"] = json!("resolver");
             }
+            if args.fabric_config.hold_bootstrap_effects {
+                report["fabric_bootstrap_hold"] =
+                    bridge::try_with(|s| s.backend.hold_report()).map_err(|e| format!("{e:?}"))?;
+            }
             if args.fabric_config.epoch_ladder {
                 report["fabric_epoch_ladder"] =
                     epoch_ladder_json(horizon_native_java::epoch_ladder::take());
@@ -1137,6 +1144,7 @@ fn run_launch_main(
     pre_launch: &mut bool,
     report: &mut Option<fabric::LaunchMain>,
 ) -> Result<Option<String>, String> {
+    prelaunch_hold::release("the end of preLaunch")?;
     game_init_trace::close(env);
     let hooks = report.insert(fabric::launch_main_hooks(env)?);
     if !hooks.ready() {

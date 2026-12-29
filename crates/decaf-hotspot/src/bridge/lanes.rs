@@ -194,12 +194,14 @@ pub(super) fn invoke<const N: usize>(
 macro_rules! lane {
     ($scalar:ident, $object:ident; $($arg:ident),*) => {
         extern "system" fn $scalar(mut env: JNIEnv, _class: JClass, id: jint, recv: jlong, $($arg: jlong),*) -> jlong {
+            super::prelaunch_hold::touch(|| format!("bridge lane {id}"));
             native_call(&mut env, 0, |s| s.member_text(id), |s, env| {
                 invoke(s, Some(env), id, recv, [$($arg),*])
             })
         }
 
         extern "system" fn $object(mut env: JNIEnv, _class: JClass, id: jint, recv: jlong, $($arg: jlong),*) -> jobject {
+            super::prelaunch_hold::touch(|| format!("bridge object lane {id}"));
             native_object(&mut env, |s| s.member_text(id), |s, env| {
                 // Binds models, checks the route and notes it (w1220 P5 re-check, R-P1-2).
                 let route = s.enter_object_lane(id)?;

@@ -6,9 +6,17 @@ import java.util.HashMap;
 import java.util.List;
 
 /**
- * Opt-in diagnostic: the game classes a launch asked for by name, in order, each with the launch
- * stage of its first request. Report only. No answer, count or refusal reads anything here, and
- * nothing is recorded before {@link #start}.
+ * Two separate things about the game classes a launch may use.
+ *
+ * <p><b>The signal</b>, {@link #possible}: whether anything so far could have made a real launch
+ * initialize a game class. It needs no switch, starts with the JVM and never goes back to false.
+ * It is an upper bound. False means that no hook here saw a cause. True does not mean that one
+ * was initialized. A second launch in the same JVM inherits it.
+ *
+ * <p><b>The trace</b>, {@link #start} to {@link #rows}: an opt-in diagnostic with the names a launch
+ * asked for, in order, each with the launch stage of its first request. Report only. No answer,
+ * count or refusal reads it, and nothing is recorded before {@link #start}. The rest of this
+ * comment is about it.
  *
  * <p>A row is a <em>candidate</em>: its class may have been resolved, and so may be initialized
  * later. It proves neither. A class literal, a verifier's load, a refused load and a name nothing
@@ -45,6 +53,17 @@ public final class GameTouch {
         "net/neoforged/", "com/llamalad7/mixinextras/MixinExtrasBootstrap"
     };
     private static final int[] PREFIX_KINDS = {0, 1, 2, 3, 3, 4, 4};
+
+    /** Whose classes the signal is about: the game's, and Fabric's code that runs or reaches it. */
+    private static final String[] GAME = {
+        "net/minecraft/", "com/mojang/", "net/fabricmc/fabric/", "net/fabricmc/loader/impl/game/"
+    };
+
+    /**
+     * What set {@link #possible}, or null. One field, so no thread can see the signal without its
+     * cause. Nothing writes null to it. Two threads may both find it null; either cause will do.
+     */
+    private static volatile String cause;
 
     private static final class Touch {
         final int seq;
@@ -95,8 +114,8 @@ public final class GameTouch {
     private static long unread;
 
     /**
-     * Forget any earlier launch and record from here on, in {@code stage}. Call it on the dispatch
-     * thread before the mod loader exists.
+     * Forget any earlier launch's rows and record from here on, in {@code stage}. Call it on the
+     * dispatch thread before the mod loader exists. {@link #possible} keeps its answer.
      */
     public static void start(String stage) {
         synchronized (LOCK) {
@@ -178,24 +197,119 @@ public final class GameTouch {
         return rows.toArray(String[]::new);
     }
 
-    /** Whether a caller has to look for names at all. */
-    static boolean on() {
-        return on;
+    /**
+     * Whether a game class may have been initialized by now, in this JVM or in the real launch it
+     * stands for. Once true, always true. A plain volatile read, for any thread.
+     *
+     * <p>Each hook sets it before the request, count or refusal it describes goes on, so a thread
+     * that learned of the class through synchronization also sees the signal.
+     */
+    public static boolean possible() {
+        return cause != null;
+    }
+
+    /** What set {@link #possible} first, for a report, or null. No decision may read the text. */
+    public static String cause() {
+        return cause;
+    }
+
+    /** Whether a call's names still matter to the signal or the trace. */
+    static boolean watching() {
+        return on || cause == null;
+    }
+
+    private static void set(String door, String what) {
+        if (cause == null) cause = bounded(door + " " + what);
+    }
+
+    /** Whether {@code requested}, a binary or internal name or an array's, names a class of {@link #GAME}. */
+    static boolean game(String requested) {
+        String name = DecafNames.element(requested).replace('.', '/');
+        // As Boundary.gameClassLookup reads a name. An ordinary one has nothing to normalize.
+        if (name.startsWith("/") || name.indexOf('\\') >= 0 || name.contains("//")) name = DecafNames.normalized(name);
+        for (String prefix : GAME) {
+            if (name.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
+    /** {@code what} reaches a game member without asking a hooked loader for its class. */
+    public static void member(String what) {
+        set("member", what);
+    }
+
+    /**
+     * A refusal ran nothing, and its text does not prove what the refused code would have done.
+     * {@code Refused} calls this as it is made, whoever makes it.
+     */
+    public static void refused(String what) {
+        set("refused", String.valueOf(what));
+    }
+
+    /**
+     * A counted call with operands of {@code Boundary}'s {@code tier} (0 pure, 1 JDK data, 2 anything).
+     * Its real body did not run, so it sets the signal unless {@link #reviewed} knows that body.
+     */
+    static void counted(String owner, String name, String desc, int tier) {
+        if (cause == null && !reviewed(owner, name, desc, tier)) set("counted", owner + "#" + name + desc);
+    }
+
+    /**
+     * Counted bodies that run no mod code and load no class by name. Being file-inert is not enough.
+     * A member that finds a provider ({@code probeContentType}, {@code Charset.forName}) or takes a
+     * callback is not here, nor is any member nobody has looked at.
+     */
+    private static boolean reviewed(String owner, String name, String desc, int tier) {
+        return switch (owner) {
+            // On JDK data these reach only the file system. A mod's Path, filter or option is no JDK data.
+            case "java/io/File", "java/nio/file/Files" -> tier <= 1 && !name.equals("probeContentType");
+            case "java/nio/file/Path" -> tier <= 1 && (name.equals("toRealPath") || name.equals("toUri"));
+            case "java/lang/Math", "java/lang/StrictMath" -> tier == 0;
+            case "java/lang/Runtime" -> name.equals("maxMemory") && desc.equals("()J") && tier <= 1;
+            // Mixin is up before any mod code, so this is a field read (io_epoch.rs, entry F).
+            case "org/spongepowered/asm/service/MixinService" -> name.equals("getService")
+                    && desc.equals("()Lorg/spongepowered/asm/service/IMixinService;") && tier == 0;
+            // The JDK's own accessors of a thread. A mod's override is called directly, not counted.
+            case "java/lang/Thread" -> switch (name) {
+                case "getId", "threadId", "getName", "setName", "isDaemon", "setDaemon", "currentThread",
+                        "getContextClassLoader" -> true;
+                default -> false;
+            };
+            default -> false;
+        };
+    }
+
+    /**
+     * A count that its caller argued file-inert. These are mostly calls that ran, or class-byte and
+     * reflection queries, which initialize nothing. The names in them have their own hooks. An owner
+     * that is not listed sets the signal.
+     */
+    static void countedInert(String owner, String name) {
+        if (cause != null) return;
+        if (!game(owner) && (owner.startsWith("java/") || owner.startsWith("org/spongepowered/asm/")
+                || owner.startsWith("net/fabricmc/loader/")
+                || owner.equals("com/sun/jna/Platform") || owner.equals("io/netty/util/internal/PlatformDependent"))) return;
+        set("counted", owner + "#" + name);
+    }
+
+    /** A library call that answers no class was given {@code text}. It may still load what that names. */
+    static void mentioned(String door, String text) {
+        if (cause == null && game(text)) set(door, text);
     }
 
     /** The mod loader was asked for {@code name}. Call it before anything can decide the request. */
     public static void loading(String name) {
-        if (on) note("loader", null, name);
+        if (watching()) note("loader", null, name);
     }
 
     /** {@code caller}'s call of {@code door} names {@code name}: a binary or internal name, or an array's. */
     static void named(String door, Class<?> caller, String name) {
-        if (on) note(door, caller, name);
+        if (watching()) note(door, caller, name);
     }
 
     /** {@link #named} for each class a method or field descriptor names. */
     static void described(String door, Class<?> caller, String descriptor) {
-        if (!on || descriptor == null) return;
+        if (!watching() || descriptor == null) return;
         for (int i = descriptor.indexOf('L'); i >= 0; i = descriptor.indexOf('L', i + 1)) {
             int end = descriptor.indexOf(';', i);
             if (end < 0) return;
@@ -206,6 +320,7 @@ public final class GameTouch {
 
     /** A by-name call whose names could not be read without running mod code. */
     static void unread() {
+        set("names", "that could not be read");
         if (!on) return;
         synchronized (LOCK) {
             if (on) unread++;
@@ -229,6 +344,8 @@ public final class GameTouch {
     private static void note(String door, Class<?> caller, String requested) {
         // The caller's own null check still answers for a null name.
         if (requested == null) return;
+        if (cause == null && game(requested)) set(door, requested);
+        if (!on) return;
         String name = DecafNames.element(requested).replace('.', '/');
         int kind = kind(name);
         if (kind < 0) return;

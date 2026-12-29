@@ -94,6 +94,7 @@ public final class Boundary {
     private static int count(String owner, String name, String desc, int tier, String[] paths) {
         // M1: the weaver attributes a count during Mixin selection to its plugin (PluginCalls).
         PluginCalls.counted(owner + "#" + name + desc);
+        GameTouch.counted(owner, name, desc, tier);
         int shape = countNative(owner, name, desc, tier, paths);
         if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
         return shape;
@@ -112,6 +113,7 @@ public final class Boundary {
      */
     static void countBuilderWrite(Object builder, Object value, String owner, String name, String desc) {
         PluginCalls.counted(owner + "#" + name + desc);
+        GameTouch.member(owner + "#" + name);
         // A null write fails at the next dereference. A placeholder proves neither outcome.
         int present = value == null ? 0 : decaf.rt.Placeholders.isPlaceholder(value) ? -1 : 1;
         // The call site already rejected a null receiver. A placeholder can alias
@@ -305,6 +307,7 @@ public final class Boundary {
      * unknown. Null when the entry applied, else why not.
      */
     public static String countAuditedTrusted(String owner, String name, String desc, int slot, String[] mixins) {
+        GameTouch.member(owner + "#" + name);
         boolean dump = Models.propertyPresent(SystemProperties.DUMP_KEY);
         return countAudited(owner, name, desc, slot, dump, mixins);
     }
@@ -1653,7 +1656,7 @@ public final class Boundary {
             if (!isStatic && decaf.rt.Placeholders.isPlaceholder(args[0])) {
                 throw decaf.rt.Placeholders.used(args[0], owner + "#" + name + desc);
             }
-            if (GameTouch.on()) noteNames(args);
+            if (GameTouch.watching()) noteNames(args);
             // realpack-r16 (AsyncFiles): a deferred nightconfig write handler runs at the first
             // mod call site where this thread holds nothing it could need; `Object.wait()` on its
             // own guard runs it as the real wait would (released, notified), and its own
@@ -1743,8 +1746,8 @@ public final class Boundary {
         }
 
         /**
-         * Diagnostic only ({@link GameTouch}): the classes this call names, before its plan answers,
-         * counts or refuses it. Through a parent loader such a call never asks the mod loader. It
+         * For {@link GameTouch} only: the classes this call names, before its plan answers, counts or
+         * refuses it. Through a parent loader such a call never asks the mod loader. It
          * reads strings and JDK values and runs no mod code.
          */
         private void noteNames(Object[] args) {
@@ -1768,6 +1771,14 @@ public final class Boundary {
                     } else if (bulk && args[i] != null) {
                         noteNames(door, caller, args[i]);
                     }
+                }
+                // Guava's scan result holds the name itself. Asking it would run library code here.
+                if (owner.startsWith("com/google/common/reflect/ClassPath")) GameTouch.unread();
+            } else if (!Policy.jdk(owner) && !owner.startsWith("org/spongepowered/") && !owner.startsWith("org/objectweb/")) {
+                // A library can load a class and answer an instance of it (Log4j's LoaderUtil).
+                // Mixin's and ASM's other members read class bytes, which initializes nothing.
+                for (Object arg : args) {
+                    if (arg instanceof String text) GameTouch.mentioned(door, text);
                 }
             }
         }
@@ -3827,6 +3838,7 @@ public final class Boundary {
      */
     static int countInert(String owner, String name, String desc) {
         PluginCalls.counted(owner + "#" + name + desc);
+        GameTouch.countedInert(owner, name);
         int shape = countFileInert(owner, name, desc);
         if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
         return shape;
@@ -3839,6 +3851,7 @@ public final class Boundary {
      */
     static long countValue(String owner, String name, String desc) {
         PluginCalls.counted(owner + "#" + name + desc);
+        GameTouch.countedInert(owner, name);
         long before = countValueNative(owner, name, desc);
         if (before == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
         return before;
@@ -3853,6 +3866,7 @@ public final class Boundary {
 
     /** {@link #counted(String, String, String, Class)} through {@link #countFileInert}. */
     static Object countedFileInert(String owner, String name, String desc, Class<?> result) {
+        GameTouch.countedInert(owner, name);
         int shape = countFileInert(owner, name, desc);
         if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
         return neutral(shape, owner, name, desc, result);

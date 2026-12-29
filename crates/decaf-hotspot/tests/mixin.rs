@@ -20738,6 +20738,141 @@ public class Main {
     }
 }
 
+/// One counted `<clinit>` callback on `Difficulty` that would write `config/first.toml`, and a
+/// `preLaunch` entrypoint that runs `body` and then asks whether that file exists. Answers the
+/// report under `--fabric-hold-bootstrap-effects` and how many `Files.exists` were counted.
+fn launch_with_held_effects(rt: &Runtime, name: &str, body: &str) -> (Value, u64) {
+    let shims = rt.work.join("held-shims");
+    let difficulty = write(
+        &shims.join("net/minecraft/world/Difficulty.java"),
+        "package net.minecraft.world; public enum Difficulty { EASY, HARD }",
+    );
+    let early = write(
+        &shims.join("PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    javac(&[], &[difficulty, early], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x4031 net/minecraft/world/Difficulty java/lang/Enum\n\
+        E net/minecraft/world/Difficulty EASY 0\n\
+        E net/minecraft/world/Difficulty HARD 1\n\
+        F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n",
+    )
+    .unwrap();
+    let main = r#"package demo;
+import java.nio.file.*;
+public class Main {
+    public static void run() throws Exception {
+        BODY
+        Files.exists(Path.of("config/first.toml"));
+    }
+    public static void later() { Files.exists(Path.of("config/first.toml")); }
+}"#
+    .replace("BODY", body);
+    rt.compile_with(
+        &[
+            (
+                "demo/mixin/Boot.java",
+                r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = "net.minecraft.world.Difficulty")
+public class Boot {
+    @Inject(method = "<clinit>", at = @At("HEAD"), remap = false)
+    private static void write(CallbackInfo ci) throws Exception {
+        java.nio.file.Files.writeString(java.nio.file.Path.of("config/first.toml"), "set");
+    }
+}"#,
+            ),
+            ("demo/Main.java", &main),
+        ],
+        std::slice::from_ref(&rt.classes),
+    );
+    let jar = rt.jar(
+        &format!("{name}.jar"),
+        json!({"schemaVersion":1,"id":"held","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.Main::run"],"main":["demo.Main::later"]}}),
+        &["demo/Main", "demo/mixin/Boot"],
+        vec![(
+            "boot.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","mixins":["Boot"]}"#.to_vec(),
+        )],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    // No ladder: the hold must not depend on a diagnostic being on.
+    let report = rt
+        .run_output(
+            &rt.work,
+            &[&jar],
+            "preLaunch,main,server",
+            &parent,
+            "",
+            &["--fabric-hold-bootstrap-effects"],
+        )
+        .0;
+    let counted = report["unknown_host_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|call| call[0].as_str().unwrap().contains("Files#exists("))
+        .map(|call| call[1].as_u64().unwrap())
+        .sum();
+    (report, counted)
+}
+
+/// `--fabric-hold-bootstrap-effects` never lets a file question past a silent game use, whether
+/// Java has `GameTouch.possible()` (the effects are released) or not (they were never held).
+#[test]
+fn held_bootstrap_effects_are_in_force_after_a_silent_game_use() {
+    let work = work("prelaunch-held-touch");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    for (name, body) in [
+        (
+            "enum",
+            "if (net.minecraft.world.Difficulty.EASY == null) throw new AssertionError();",
+        ),
+        (
+            "by-name",
+            r#"Class.forName("net.minecraft.world.Difficulty");"#,
+        ),
+        (
+            "worker",
+            "try { Thread t = new Thread(() -> net.minecraft.world.Difficulty.EASY.name()); t.start(); t.join(); } catch (Throwable refused) {}",
+        ),
+    ] {
+        let (report, counted) = launch_with_held_effects(&rt, name, body);
+        assert_eq!(counted, 2, "{name}: {report}");
+        assert_eq!(
+            report["fabric_boot"]["after_entrypoints"]["root_unknown"], true,
+            "{name}: {report}"
+        );
+        assert!(report["fabric_bootstrap_hold"].is_object(), "{report}");
+    }
+}
+
+/// Without a game use, `preLaunch` reads the files as they were before the bootstrap, and `main`
+/// does not.
+#[test]
+fn held_bootstrap_effects_wait_for_the_end_of_prelaunch() {
+    let work = work("prelaunch-held-clean");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let (report, counted) = launch_with_held_effects(&rt, "clean", "");
+    assert_eq!(counted, 1, "only main's question: {report}");
+    let hold = &report["fabric_bootstrap_hold"];
+    assert_eq!(hold["held"], true, "{report}");
+    assert_eq!(hold["released_by"], "the end of preLaunch", "{report}");
+    let boot = &report["fabric_boot"];
+    assert_eq!(boot["after_open"]["root_unknown"], false, "{report}");
+    assert_eq!(boot["after_entrypoints"]["root_unknown"], true, "{report}");
+}
+
 /// `fabric_game_initialization` places a silent game initializer between two writes, and changes
 /// nothing: both writes stay counted under the held effect, with the flag and without it.
 #[test]

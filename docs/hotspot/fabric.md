@@ -315,7 +315,7 @@ paths, with no further Java stack collection. These calls can share a row across
 The same flag adds `fabric_game_initialization`: which game classes the JVM had initialized, by JVMTI,
 up to the end of `preLaunch` (`crates/decaf-hotspot/src/game_init_trace.rs`). A shim's `<clinit>` does not
 cross the bridge, so the ladder cannot see one that an enum constant or a mod subclass starts. It is
-report only: the held bootstrap effects are applied where they always were.
+report only and does not decide when the held bootstrap effects are applied.
 
 | Field | Meaning |
 |---|---|
@@ -353,6 +353,23 @@ An operand is `registry`, `id`, `key`, `placeholder` (the counted call that made
 `unnamed` (its kind only) or `too_long`. The value being registered is never listed. An answered call
 has no row, so the list is not a full log of writes. The first 512 rows are kept. `attempts`,
 `counted`, `refused` and `threw` count every call.
+
+#### Holding bootstrap effects
+
+`--fabric-hold-bootstrap-effects` (`run` and `ticks`, off by default) keeps the bootstrap pass's root
+mark and registration verdicts waiting through `preLaunch`. Both are applied, in that order, at the
+first of: a file decision after the game may have been used, a routed game member, an entrypoint
+that did not finish, the launch class's `main`, the end of the entrypoints, or the session's end.
+They are applied right after selection, as without the flag, if selection failed, the game may
+already have been used, the pass changed any file, a registration is not the pass's own, or the
+files are unknown anyway. `crates/decaf-hotspot/src/bridge/prelaunch_hold.rs` has the rule.
+
+It needs `decaf.rt.sandbox.GameTouch.possible()`. Without that method nothing is held.
+`run` reports `fabric_bootstrap_hold`: `held`, `not_held` (why not), `released_by`, and
+`first_possible_game_use`, the first one Rust saw.
+
+It stays off until a real launch shows no class load by name that `possible()` misses. A counted
+JDK call still answers with a made-up value, so the mod may take another branch than on real Fabric.
 
 ### Declaring a client (experiment)
 

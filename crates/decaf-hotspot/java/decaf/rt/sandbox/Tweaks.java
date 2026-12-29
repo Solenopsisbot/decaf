@@ -399,6 +399,8 @@ public final class Tweaks {
      */
     public static CallSite counted(MethodHandles.Lookup caller, String ignored, MethodType type,
             String owner, String name, String desc, int instance) {
+        // The site names its class as text. Linking precedes its first run, answered or counted.
+        GameTouch.member(owner + "#" + name);
         Class<?> result = type.returnType();
         if (instance != 0 && result == void.class && ((name + desc).equals("mapColor:Ljava/util/function/Function;")
                 || owner.equals("net/minecraft/world/entity/EntityType$Builder")
@@ -454,6 +456,7 @@ public final class Tweaks {
      * when the bridge cannot keep a put now.
      */
     public static Map<?, ?> poiMapReceiver() {
+        GameTouch.member(PoiMapWrites.OWNER + "#" + PoiMapWrites.FIELD);
         Object map = PoiMapWrites.receiver(Rewrite.GUARDED);
         return (Map<?, ?>) (map != null ? map
                 : answer(PoiMapWrites.OWNER, PoiMapWrites.FIELD, PoiMapWrites.DESC, Map.class));

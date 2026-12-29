@@ -120,6 +120,9 @@ pub struct Plan {
     /// interpreter's pass counted instead of running ([`left_at_bootstrap_tail`]): the only ones
     /// [`BootstrapTail`] may run.
     pub bootstrap_left: Vec<(String, String)>,
+    /// What the bootstrap pass left, when its file effects may wait through `preLaunch`
+    /// (`--fabric-hold-bootstrap-effects`).
+    pub(crate) bootstrap_pass: Option<crate::hotspot::bridge::prelaunch_hold::BootstrapPass>,
     pub entry_failures: BTreeMap<usize, String>,
     /// Resolve's steps, timed (`timing.resolve_steps` in the report).
     pub steps: crate::hotspot::scale::Steps,
@@ -288,6 +291,7 @@ impl Plan {
             nested_entrypoints: self.nested_entrypoints,
             bootstrap_failures: self.bootstrap_failures.to_vec(),
             bootstrap_left: self.bootstrap_left.to_vec(),
+            bootstrap_pass: self.bootstrap_pass,
             entry_failures: self
                 .entry_failures
                 .iter()
@@ -1992,7 +1996,8 @@ fn resolve(
         host.record_registry_attempts("bootstrap");
         crate::runtime::epoch_ladder::enable_causes("bootstrap callbacks");
     }
-    let files_before_bootstrap = config.epoch_ladder.then(|| host.files_snapshot());
+    let files_before_bootstrap =
+        (config.epoch_ladder || config.hold_bootstrap_effects).then(|| host.files_snapshot());
     let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {
             runner: primary,
@@ -2001,9 +2006,18 @@ fn resolve(
         }],
         &ExecutionBudget::UNBOUNDED,
     );
+    let mut bootstrap_pass = None;
     if let Some(before) = files_before_bootstrap {
         // Before the epoch is held below: the root mark the pass made is one of its changes.
-        crate::hotspot::game_init_trace::bootstrap_changed(before.changed_since(&host.files_snapshot()));
+        let change = before.changed_since(&host.files_snapshot());
+        if config.hold_bootstrap_effects {
+            bootstrap_pass = Some(crate::hotspot::bridge::prelaunch_hold::BootstrapPass::of(
+                &host, &change,
+            ));
+        }
+        if config.epoch_ladder {
+            crate::hotspot::game_init_trace::bootstrap_changed(change);
+        }
     }
     let bootstrap_left = left_at_bootstrap_tail(host.bootstrap_callbacks_left());
     // H7: static state that exists before the entrypoint checks came from bootstrap. What
@@ -2110,6 +2124,7 @@ fn resolve(
             nested_entrypoints,
             bootstrap_failures,
             bootstrap_left,
+            bootstrap_pass,
             entry_failures,
             steps,
             dormant,

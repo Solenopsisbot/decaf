@@ -302,6 +302,8 @@ public final class Bridge {
      * the bridge does not model are counted and refused, like any other static invoker's.
      */
     public static void registerPoiStates(Object holder, Object states, String site) {
+        // The site named its class as text, so no loader was asked for it.
+        decaf.rt.sandbox.GameTouch.member("net/minecraft/world/entity/ai/village/poi/PoiTypes#registerBlockStates");
         if (!recordPoiStates(holder, states)) {
             throw countAndRefuse("net/minecraft/world/entity/ai/village/poi/PoiTypes", "registerBlockStates",
                     "(Lnet/minecraft/core/Holder;Ljava/util/Set;)V", site);

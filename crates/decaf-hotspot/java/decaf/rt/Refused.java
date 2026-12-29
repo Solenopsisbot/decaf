@@ -1,6 +1,7 @@
 package decaf.rt;
 
 import decaf.rt.sandbox.Boundary;
+import decaf.rt.sandbox.GameTouch;
 
 /**
  * Thrown when the bridge cannot translate a value exactly (an array argument, a host value
@@ -14,6 +15,8 @@ public final class Refused extends Error {
 
     private Refused(String what, boolean log) {
         super(what);
+        // Every refusal is made here, from Java or JNI. The skipped code might have used the game.
+        GameTouch.refused(what);
         if (log) Boundary.logRefusal(what);
         else Boundary.logRaised(what);
     }

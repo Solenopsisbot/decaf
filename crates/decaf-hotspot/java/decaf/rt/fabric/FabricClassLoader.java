@@ -1073,7 +1073,8 @@ final class FabricClassLoader extends ModClassLoader {
     }
 
     private Class<?> lookUp(String name, boolean resolve) throws ClassNotFoundException {
-        // Diagnostic only. It precedes every outcome: a refused or absent name is a request too.
+        // For the possible-game signal, on in every launch, and the optional trace. It precedes
+        // every outcome: a refused or absent name is a request too.
         decaf.rt.sandbox.GameTouch.loading(name);
         Integer index = refused.get(name);
         // H7: with the real Mixin running, a mixin package is Mixin's to enforce, as on Knot.

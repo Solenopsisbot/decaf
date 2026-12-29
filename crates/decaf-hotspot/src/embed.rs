@@ -30,6 +30,7 @@
 //! **H7.** Mixin's launch handshake is inside `Plan::open`, and a failed open or selection
 //! arrives in `bootstrap_failures`, which [`start_prepared`] already honours.
 
+use crate::bridge::prelaunch_hold;
 use crate::{bridge, facts, loader::fabric};
 use horizon_native_java::events::{EventFiring, EventLoader, GameEvent, GameListener};
 use horizon_native_java::{NativeJar, StdHost};
@@ -559,13 +560,8 @@ pub fn start_prepared(
         let opened = plan.open(env, &jfacts);
         // w1220 P5 review (P1-1), as `loader::run`: the bootstrap pass's file epoch and
         // registrations, held across selection, are accounted now (this path settles no Mixin
-        // hooks, so every game member stays hooked).
-        bridge::try_with(|s| {
-            let mut context = s.backend.model_context();
-            context.apply_deferred_file_epoch();
-            context.account_pending_registration_effects();
-        })
-        .map_err(|e| format!("{e:?}"))?;
+        // hooks, so every game member stays hooked), or wait through `preLaunch`.
+        prelaunch_hold::settle(env, plan.bootstrap_pass, opened.is_ok())?;
         opened?;
 
         let mut ran = 0;
@@ -579,6 +575,7 @@ pub fn start_prepared(
         for (index, (kind, entry)) in entries.iter().enumerate().filter(|_| booted) {
             progress.set(entrypoint_stage(kind), index, entries.len());
             if kind != "preLaunch" && !std::mem::replace(&mut launched, true) {
+                prelaunch_hold::release("the end of preLaunch")?;
                 let before = marks();
                 if let Some(text) = fabric::launch_main_hooks(env)?.run(env)? {
                     causes.push(failure_cause(hook_exception(&text), before));
@@ -597,6 +594,9 @@ pub fn start_prepared(
             }
             bridge::try_with(|s| s.note_launch_failures(&failures))
                 .map_err(|e| format!("{e:?}"))?;
+            if !failures.is_empty() {
+                prelaunch_hold::release("an entrypoint that did not finish")?;
+            }
             if let Some(reason) = plan.entry_failures.get(&index) {
                 failures.push(format!("{kind} {}: {reason}", entry.class));
                 causes.push(FailureCause::NotRun);
@@ -628,6 +628,7 @@ pub fn start_prepared(
             causes.push(failure_cause(&text, before));
             failures.push(format!("{kind} {}: {text}", entry.class));
         }
+        prelaunch_hold::release("the end of the entrypoints")?;
         progress.set("finishing", completed, entries.len());
         // The game freezes its registries here, as in `loader::run`.
         let (unregistered, counted) = bridge::try_with(|s| {
