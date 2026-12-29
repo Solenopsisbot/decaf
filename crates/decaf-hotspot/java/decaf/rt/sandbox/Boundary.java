@@ -1714,6 +1714,8 @@ public final class Boundary {
                     if (result == void.class && memberType.returnType() != void.class) {
                         answer = memberType.returnType();
                     }
+                    // The skipped call may have moved a channel the model still answers.
+                    FileChannels.skipped(isStatic, name, desc, args);
                     yield countedWithOperands(owner, name, desc, answer, args);
                 }
                 case REFUSE -> {
@@ -1722,6 +1724,7 @@ public final class Boundary {
                             && JnaPlatform.exact(lookup.lookupClass(), name, desc)) {
                         yield JnaPlatform.answer(name, desc);
                     }
+                    FileChannels.skipped(isStatic, name, desc, args);
                     throw Bridge.refuse(owner + "#" + name + desc);
                 }
                 // H10 in-game round 4: a read of the game command dispatcher's tree is counted;
@@ -1739,7 +1742,17 @@ public final class Boundary {
                         : CommonsFiles.modeled(owner, name, desc)
                         ? CommonsFiles.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, result, args)
                         : Models.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args);
-                case GUARD -> guarded(args);
+                case GUARD -> {
+                    // A channel among a reflective call's own operands. The call either ran, or
+                    // was counted or refused. (A channel it is made on is poisoned.)
+                    if (!owner.startsWith("java/lang/reflect/") || !FileChannels.holds(args)) yield guarded(args);
+                    long before = sessionSkips();
+                    try {
+                        yield guarded(args);
+                    } finally {
+                        if (before < 0 || sessionSkips() != before) FileChannels.lose(args);
+                    }
+                }
                 case PASS, INIT, SELECT -> throw new AssertionError("unclassified sandbox site");
             };
         }
@@ -3731,6 +3744,14 @@ public final class Boundary {
                 && name.equals("write") && desc.startsWith("(Ljava/io/File;")) {
             paths = Models.plainPaths(args, 0, 1);
         }
+        return countedAt(owner, name, desc, result, args, paths);
+    }
+
+    /**
+     * Counted, naming the only {@code paths} the call could have changed. The caller proved that
+     * from its operands. {@code null}: it could not, and every declared file is unknown.
+     */
+    static Object countedAt(String owner, String name, String desc, Class<?> result, Object[] args, String[] paths) {
         int shape = count(owner, name, desc, operandTier(owner, name, desc, args), paths);
         return neutral(shape, owner, name, desc, result);
     }

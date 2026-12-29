@@ -3618,6 +3618,426 @@ public class Backup {
     assert!(!cwd.join("config").exists());
 }
 
+/// ServerCore opens `config/servercore/config.yml` with `FileChannel.open` once the root is
+/// unknown. The open is counted and refused, and it can only change that file. What it may have
+/// reached, by the path, a parent or a later move, is unknown, and an open whose operands could be
+/// a mod's code or an alias leaves nothing known. Neither does a counted write through a channel.
+#[test]
+fn session_config_survives_a_counted_channel_open_of_another_file() {
+    let work = work("session-channel");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Opens.java",
+        r#"package demo;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.Set;
+public class Opens {
+    public static class Mine implements OpenOption {
+        static boolean ran;
+        @Override public int hashCode() { ran = true; return 1; }
+        @Override public boolean equals(Object other) { ran = true; return this == other; }
+        @Override public String toString() { ran = true; return "mine"; }
+    }
+    static Path file(String name) { return Path.of("config", name); }
+    static void check(String name) throws Exception {
+        if (!"before".equals(Files.readString(file(name)).trim())) throw new AssertionError(name);
+    }
+    static void open(Path path, OpenOption... options) {
+        try { FileChannel.open(path, options); } catch (Throwable refused) { return; }
+        throw new AssertionError("opened " + path);
+    }
+    public static void mark() { System.gc(); }
+    public static void servercore() throws Exception {
+        Files.createDirectories(file("servercore"));
+        open(file("servercore").resolve("config.yml"), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+    }
+    public static void checkAll() throws Exception {
+        for (String name : new String[] {"dir/inner.toml", "moved.toml", "named.toml", "safe.toml"}) check(name);
+    }
+    public static void named() throws Exception {
+        open(file("named.toml"), StandardOpenOption.APPEND);
+        check("safe.toml");
+    }
+    public static void above() throws Exception {
+        open(file("dir"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        check("safe.toml");
+    }
+    public static void moved() throws Exception {
+        open(file("temp"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        check("moved.toml");
+        try {
+            Files.move(file("temp"), file("moved.toml"), StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE);
+        } catch (Throwable ignored) {}
+        check("safe.toml");
+    }
+    public static void checkSafe() throws Exception { check("safe.toml"); }
+    public static void checkMine() {
+        if (Mine.ran) throw new AssertionError("option method called");
+    }
+    public static void checkNamed() throws Exception { check("named.toml"); }
+    public static void checkInner() throws Exception { check("dir/inner.toml"); }
+    public static void checkMoved() throws Exception { check("moved.toml"); }
+    public static void option() {
+        open(file("other"), StandardOpenOption.WRITE, new Mine());
+        if (Mine.ran) throw new AssertionError("the mod's option ran");
+    }
+    public static void missingOption() { open(file("other"), StandardOpenOption.WRITE, null); }
+    public static void set() {
+        try { FileChannel.open(file("other"), Set.of(StandardOpenOption.WRITE)); } catch (Throwable ignored) {}
+    }
+    public static void dotted() {
+        open(Path.of("config", "dir", "..", "other"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+    }
+    public static void outside() {
+        open(Path.of("/proc/self/cwd/config/other"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+    }
+    public static void linked() {
+        try { Files.createSymbolicLink(file("link"), Path.of("safe.toml")); } catch (Throwable ignored) {}
+        open(file("link"), StandardOpenOption.APPEND);
+    }
+    public static void truncated() throws Exception {
+        FileChannel channel = FileChannel.open(file("safe.toml"), StandardOpenOption.WRITE,
+            StandardOpenOption.TRUNCATE_EXISTING);
+        channel.write(ByteBuffer.wrap("after".getBytes(StandardCharsets.UTF_8)));
+        try { channel.truncate(1); } catch (Throwable ignored) {}
+        channel.close();
+    }
+    public static void wrapped() throws Exception {
+        java.io.OutputStream out = Files.newOutputStream(file("safe.toml"));
+        try {
+            java.nio.channels.Channels.newChannel(out)
+                .write(ByteBuffer.wrap("after".getBytes(StandardCharsets.UTF_8)));
+        } catch (Throwable ignored) {}
+        out.close();
+    }
+}"#,
+    )]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    // The report and the names of the declared files that are still known at its end.
+    let launch = |methods: &[&str]| {
+        let main: Vec<_> = methods.iter().map(|m| format!("demo.Opens::{m}")).collect();
+        let jar = rt.jar(
+            &format!("opens-{}.jar", methods[methods.len() - 1]),
+            json!({"schemaVersion":1,"id":"opens","version":"1","entrypoints":{"main":main}}),
+            &["demo/Opens", "demo/Opens$Mine"],
+            vec![],
+        );
+        let args = [
+            "--fabric-session-config",
+            "dir/inner.toml=before",
+            "--fabric-session-config",
+            "moved.toml=before",
+            "--fabric-session-config",
+            "named.toml=before",
+            "--fabric-session-config",
+            "safe.toml=before",
+        ];
+        let opts = "-Ddecaf.rewrite.cache=off";
+        let rep = rt.run_output(&cwd, &[&jar], "main", &parent, opts, &args).0;
+        let files = rep["fabric_boot"]["after_entrypoints"]["session_files"]
+            .as_array()
+            .unwrap();
+        assert_eq!(files.len(), 4, "{rep}");
+        let known: Vec<String> = files
+            .iter()
+            .filter(|file| !file["bytes"].is_null())
+            .map(|file| file["path"].as_str().unwrap().to_owned())
+            .collect();
+        (rep, known)
+    };
+
+    let (rep, known) = launch(&[
+        "mark",
+        "servercore",
+        "checkAll",
+        "named",
+        "above",
+        "moved",
+        "checkNamed",
+        "checkInner",
+        "checkMoved",
+        "checkSafe",
+    ]);
+    // A caught refusal still fails its entrypoint. Observe the contents from fresh entries.
+    for index in 0..10 {
+        let returned = matches!(index, 0 | 2 | 9);
+        assert_eq!(
+            rep["entrypoint_results"][index]["returned"], returned,
+            "entry {index}, {rep}"
+        );
+    }
+    let failed = rep["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 7, "{rep}");
+    for (i, failure) in failed.iter().enumerate() {
+        let member = if i < 4 {
+            "FileChannel#open("
+        } else {
+            "Files#readString("
+        };
+        assert!(failure.as_str().unwrap().contains(member), "{rep}");
+    }
+    assert_eq!(known, ["/horizon/game/config/safe.toml"], "{rep}");
+    assert_eq!(
+        rep["fabric_boot"]["after_entrypoints"]["root_unknown"], true,
+        "{rep}"
+    );
+    let open = "java/nio/channels/FileChannel#open(";
+    assert!(
+        rep["unknown_host_calls"].to_string().contains(open),
+        "{rep}"
+    );
+
+    for method in [
+        "option",
+        "missingOption",
+        "set",
+        "dotted",
+        "outside",
+        "linked",
+    ] {
+        let (rep, known) = launch(&["mark", method, "checkMine"]);
+        assert_eq!(
+            rep["entrypoint_results"][2]["returned"], true,
+            "{method}, {rep}"
+        );
+        assert!(known.is_empty(), "{method}, {known:?}");
+        assert!(
+            rep["unknown_host_calls"].to_string().contains(open),
+            "{method}, {rep}"
+        );
+    }
+
+    // No earlier mark, so the open is answered. The skipped truncate is what loses the file.
+    let (rep, known) = launch(&["truncated"]);
+    assert_eq!(rep["entrypoint_results"][0]["returned"], false, "{rep}");
+    assert!(known.is_empty(), "{known:?}");
+    let counted = rep["unknown_host_calls"].to_string();
+    assert!(
+        counted.contains("FileChannel#truncate(") && !counted.contains(open),
+        "{rep}"
+    );
+
+    // The channel over an answered stream is a placeholder, so its write is refused before it
+    // is counted. Making the channel is what loses the file, not left empty by the open.
+    let (rep, known) = launch(&["wrapped"]);
+    assert_eq!(rep["entrypoint_results"][0]["returned"], false, "{rep}");
+    assert!(known.is_empty(), "{known:?}");
+    assert!(
+        rep["unknown_host_calls"]
+            .to_string()
+            .contains("java/nio/channels/Channels#newChannel("),
+        "{rep}"
+    );
+    assert!(!cwd.join("config").exists());
+}
+
+/// A skipped read leaves a declared file known, but on JDK 25 it moves the channel. What the model
+/// would then answer at its old offset is counted. A call that leaves the position alone changes
+/// nothing, and neither does a loss on another channel.
+#[test]
+fn a_skipped_channel_call_leaves_only_that_position_unknown() {
+    let work = work("channel-position");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Cursor.java",
+        r#"package demo;
+import java.io.Reader;
+import java.nio.ByteBuffer;
+import java.nio.channels.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+public class Cursor {
+    interface Step { void run(FileChannel channel) throws Throwable; }
+    static FileChannel open(OpenOption... options) throws Exception {
+        return FileChannel.open(Path.of("config", "safe.toml"), options);
+    }
+    static FileChannel other() throws Exception { return FileChannel.open(Path.of("config", "other.toml")); }
+    static ByteBuffer bytes(String text) { return ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8)); }
+    static void next(FileChannel channel, String expected, long end) throws Exception {
+        ByteBuffer into = ByteBuffer.allocate(2);
+        int n = channel.read(into);
+        String text = new String(into.array(), StandardCharsets.UTF_8);
+        if (n != 2 || !text.equals(expected) || channel.position() != end) {
+            throw new AssertionError(n + " " + text + " " + channel.position());
+        }
+    }
+    // The model stands at 2 after the first read. The JDK is elsewhere once `step` has run.
+    static boolean caught;
+    public static void checkRefused() {
+        if (!caught) throw new AssertionError("read did not refuse");
+    }
+    static void lost(Step step) throws Exception {
+        try (FileChannel channel = open(StandardOpenOption.READ)) {
+            next(channel, "be", 2);
+            try { step.run(channel); } catch (Throwable ignored) {}
+            if (channel.position() == 2) throw new AssertionError("old position");
+            if (channel.read(ByteBuffer.allocate(0)) != 0) throw new AssertionError("empty buffer");
+            int n;
+            try { n = channel.read(ByteBuffer.allocate(2)); } catch (Throwable refused) { caught = true; return; }
+            throw new AssertionError("read " + n);
+        }
+    }
+    public static void scattered() throws Exception {
+        lost(channel -> channel.read(new ByteBuffer[] {ByteBuffer.allocate(2)}));
+    }
+    public static void range() throws Exception {
+        lost(channel -> channel.read(new ByteBuffer[] {ByteBuffer.allocate(2)}, 0, 1));
+    }
+    public static void readable() throws Exception {
+        lost(channel -> ((ReadableByteChannel) channel).read(ByteBuffer.allocate(2)));
+    }
+    public static void seekable() throws Exception {
+        lost(channel -> ((SeekableByteChannel) channel).read(ByteBuffer.allocate(2)));
+    }
+    public static void wrapped() throws Exception {
+        lost(channel -> Channels.newInputStream(channel).read());
+    }
+    // The decoder must not ask again for ever.
+    public static void decoded() throws Exception {
+        try (FileChannel channel = open()) {
+            Reader reader = Channels.newReader(channel, StandardCharsets.UTF_8);
+            channel.read(new ByteBuffer[] {ByteBuffer.allocate(2)});
+            int c;
+            try { c = reader.read(); } catch (Throwable refused) { caught = true; return; }
+            throw new AssertionError("decoded " + c);
+        }
+    }
+    public static void kept() throws Exception {
+        try (FileChannel channel = open(StandardOpenOption.READ)) {
+            next(channel, "be", 2);
+            channel.size();
+            channel.force(false);
+            channel.read(ByteBuffer.allocate(1), 5L);
+            ((SeekableByteChannel) channel).position();
+            next(channel, "fo", 4);
+        }
+    }
+    public static void beside() throws Exception {
+        try (FileChannel channel = open(); FileChannel other = other()) {
+            next(other, "be", 2);
+            channel.read(new ByteBuffer[] {ByteBuffer.allocate(2)});
+            next(other, "fo", 4);
+        }
+    }
+    public static void positioned() throws Exception { lost(channel -> channel.position(4L)); }
+    public static void reflected() throws Exception {
+        lost(channel -> FileChannel.class.getMethod("read", ByteBuffer.class)
+            .invoke(channel, ByteBuffer.allocate(2)));
+    }
+    public static void operand() throws Exception {
+        lost(channel -> Channels.class.getMethod("newInputStream", ReadableByteChannel.class)
+            .invoke(null, channel));
+    }
+    public static void gathered() throws Exception {
+        try (FileChannel channel = open(StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            if (channel.write(bytes("ab")) != 2 || channel.position() != 2) throw new AssertionError("first");
+            channel.write(new ByteBuffer[] {bytes("cd")});
+            ByteBuffer last = bytes("ef");
+            if (channel.write(last) != 2 || last.hasRemaining()) throw new AssertionError("last");
+            long position = channel.position();
+            if (position == 2 || position == 4) throw new AssertionError("old position " + position);
+        }
+    }
+}"#,
+    )]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    // The counted calls, and whether `safe.toml` is still known at the end. One entrypoint a
+    // launch: the first skipped call makes the root unknown, and a later open would be counted.
+    let launch = |method: &str| {
+        let expects_refusal = !matches!(method, "kept" | "beside" | "gathered");
+        let mut entries = vec![format!("demo.Cursor::{method}")];
+        if expects_refusal {
+            entries.push("demo.Cursor::checkRefused".to_owned());
+        }
+        let jar = rt.jar(
+            &format!("cursor-{method}.jar"),
+            json!({"schemaVersion":1,"id":"cursor","version":"1","entrypoints":{"main":entries}}),
+            &["demo/Cursor", "demo/Cursor$Step"],
+            vec![],
+        );
+        let args = [
+            "--fabric-session-config",
+            "safe.toml=before",
+            "--fabric-session-config",
+            "other.toml=before",
+        ];
+        let opts = "-Ddecaf.rewrite.cache=off";
+        let rep = rt.run_output(&cwd, &[&jar], "main", &parent, opts, &args).0;
+        assert_eq!(
+            rep["entrypoint_results"][0]["returned"], !expects_refusal,
+            "{method}, {rep}"
+        );
+        if expects_refusal {
+            assert_eq!(
+                rep["entrypoint_results"][1]["returned"], true,
+                "{method}, {rep}"
+            );
+        }
+        let files = &rep["fabric_boot"]["after_entrypoints"]["session_files"];
+        let safe = files
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"].as_str().unwrap().ends_with("/safe.toml"))
+            .unwrap();
+        (
+            rep["unknown_host_calls"].to_string(),
+            !safe["bytes"].is_null(),
+        )
+    };
+    let read = "java/nio/channels/FileChannel#read(Ljava/nio/ByteBuffer;)I";
+    let write = "java/nio/channels/FileChannel#write(Ljava/nio/ByteBuffer;)I";
+    let position = "java/nio/channels/FileChannel#position()J";
+
+    // The file outlives a skipped read, so only the channel can keep the next one from answering.
+    for method in ["scattered", "range", "readable", "seekable", "wrapped"] {
+        let (counted, known) = launch(method);
+        assert!(known, "{method}, {counted}");
+        assert!(
+            counted.contains(read) && counted.contains(position),
+            "{method}, {counted}"
+        );
+    }
+    let (counted, known) = launch("decoded");
+    assert!(known && counted.contains(read), "{counted}");
+    // None of the answered reads or positions is counted here.
+    for method in ["kept", "beside"] {
+        let (counted, known) = launch(method);
+        assert!(known, "{method}, {counted}");
+        assert!(
+            !counted.contains(read) && !counted.contains(position),
+            "{method}, {counted}"
+        );
+    }
+
+    // These lose the file as well, so the old position is what shows the gap.
+    for method in ["positioned", "reflected", "operand"] {
+        let (counted, _) = launch(method);
+        assert!(counted.contains(position), "{method}, {counted}");
+    }
+    let (counted, known) = launch("gathered");
+    assert!(!known, "{counted}");
+    assert!(
+        counted.contains(write) && counted.contains(position),
+        "{counted}"
+    );
+    assert!(!cwd.join("config").exists());
+}
+
 /// A config read is answered from the file state, not from whether the launch supplied the file.
 /// `sparse` is Sparse Structures' loader and `missing` is Cardinal Components': together they
 /// separate the four states behind the Fabric 198 refusals that name `Files.newInputStream` and

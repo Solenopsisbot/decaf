@@ -40889,16 +40889,8 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     }
 
     fn io_path_rule(&mut self, raw: &str, missing_ancestors: bool) -> bool {
-        const NAME_MAX: usize = 255;
         const PATH_MAX: usize = 4095;
-        if raw.is_empty() || raw.contains(['\0', '\u{fffd}']) || raw.len() > PATH_MAX {
-            return false;
-        }
-        let body = raw.strip_prefix('/').unwrap_or(raw);
-        if body
-            .split('/')
-            .any(|segment| matches!(segment, "" | "." | "..") || segment.len() > NAME_MAX)
-        {
+        if !host_path::strictly_spelled(raw) {
             return false;
         }
         let canonical = host_path::sandbox_canonical(raw);

@@ -5685,6 +5685,7 @@ impl State {
             "net/minecraft/world/level/storage/loot/predicates/LootItemCondition";
         const LOOT_ALIAS: &str =
             "net/minecraft/world/level/storage/loot/entries/SingleEntryContainerBase";
+        const TRUNK: &str = "net/minecraft/world/level/levelgen/feature/trunkplacers/TrunkPlacer";
         const STRUCTURE: &str = "net/minecraft/world/level/levelgen/structure/Structure";
         const INSTANCE: &str = "com/mojang/serialization/codecs/RecordCodecBuilder$Instance";
         let member = &route.member;
@@ -5710,6 +5711,34 @@ impl State {
                 "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P4;",
                 "makeUniformFields",
             ),
+            // 26.3 groups three intRange fields. No alias or changed helper
+            // can borrow the product shape from the vanilla declaration.
+            (TRUNK, "trunkPlacerParts")
+                if [
+                    TRUNK,
+                    "com/mojang/serialization/Codec",
+                    "com/mojang/serialization/MapCodec",
+                    "com/mojang/serialization/codecs/RecordCodecBuilder",
+                    INSTANCE,
+                    "com/mojang/datafixers/kinds/App",
+                    "com/mojang/datafixers/kinds/Applicative",
+                    "com/mojang/datafixers/Products$P3",
+                    "com/mojang/datafixers/kinds/Kind1",
+                ]
+                .iter()
+                .all(|owner| {
+                    self.backend
+                        .host()
+                        .entity_mixins(owner)
+                        .is_some_and(|rows| rows.is_empty())
+                }) =>
+            {
+                (
+                    TRUNK,
+                    "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P3;",
+                    "makeTrunkFields",
+                )
+            }
             (STRUCTURE, "settingsCodec") => (
                 STRUCTURE,
                 "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
@@ -8974,7 +9003,7 @@ impl State {
         }
         if matches!(
             route.member.name.as_str(),
-            "uniformFields" | "commonFields" | "settingsCodec"
+            "uniformFields" | "commonFields" | "settingsCodec" | "trunkPlacerParts"
         ) && recv.is_null()
             && let Some(original) = boxed.filter(|args| !args.is_null())
             && env.get_array_length(original)? == 1

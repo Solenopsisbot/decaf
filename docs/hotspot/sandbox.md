@@ -921,6 +921,40 @@ the probe rows are HotSpot-only.
   DELETE_ON_CLOSE)`, `(APPEND, CREATE)` and `(WRITE, APPEND, CREATE)` of a missing file, all counted.
   A looser write-only test would answer each as a create-or-truncate open (review r19 M1).
 
+**Declared files.** A counted `open(Path, OpenOption...)` used to make every `--fabric-session-config`
+file and session folder unknown. It now names its path when it could reach nothing else:
+- the path is an exact default path, spelled without empty, `.` or `..` segments, in the game folder;
+- every option is a `StandardOpenOption`. `DELETE_ON_CLOSE` too: it deletes that file.
+
+Then only what is at, above or below the path becomes unknown. The call is still counted, refused and
+sets the epoch. A mod's option, a null one, the `Set` overload, another spelling, a path outside the
+game folder and another file system leave every declared file unknown, as before.
+
+Decaf refuses the open before the mod gets a channel. A later counted `Files.move` marks its target
+unknown. A counted `File.renameTo`, `createLink`, `createSymbolicLink` or reflective operation
+with no path makes every declared file unknown.
+
+This guarantee covers only calls the session reaches. For example, if a mod catches the refusal of
+a temporary file open and skips a subsequent move over a declared file, Decaf retains the declared
+bytes. A reference launch that completed the move could read different bytes. A run with supplied
+session files remains partial even if the mod handles the refusal.
+
+A counted operation through an open channel can change its file or affect where the next write lands.
+`write`, `truncate`, `map`, `position(long)`, `transferFrom` and `transferTo` make every declared
+file unknown. The same applies to counted `Channels.newWriter`, `Channels.newOutputStream` and
+`Channels.newChannel(OutputStream)` wrappers that could hide writes.
+
+**Position after a skipped operation.** A skipped read can leave a file's bytes known while
+its channel offset is unknown. A scattering read, a read through a channel interface, a gathering
+write, an untracked position change or passing the channel directly to unmodelled code can
+invalidate the offset. Decaf tracks this for each open channel.
+
+While the offset is unknown, a nonempty relative read counts and refuses. A nonempty relative
+write consumes the buffer and counts, making declared files unknown. Reading the position also
+counts. The offset stays unknown until close. Absolute reads and writes, size, force, locks and
+mapping do not themselves move the offset. An operation on a channel hidden inside another
+object can escape this check.
+
 ### Asynchronous file writes (realpack-r16)
 
 nightconfig 3.6's `WriteAsyncFileConfig`, the default `FileConfig` its builders make, saves through
