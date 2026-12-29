@@ -943,6 +943,11 @@ mod tests {
         let selection = GameMixins::Selected(Selection::default().into());
         session.host_mut().install_game_mixins(selection);
         assert_eq!(ask(&mut session), (true, 13), "late selection");
+
+        // Rebuilding the runtime must discard the old proofs even with the same selection.
+        session.collection_point().unwrap();
+        assert_eq!(ask(&mut session), (true, 1), "new runtime");
+        assert_eq!(ask(&mut session), (true, 1), "new runtime: kept");
     }
 
     const T: bool = true;

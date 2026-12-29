@@ -12,8 +12,9 @@
 //! its own shape compared (`voxel_shape::mixin_compared`). Nothing is kept while the selection is
 //! pending, or for a host whose class precedence is not known.
 //!
-//! The verdicts must not come to depend on state that changes inside one selection. They do not
-//! read `Selection::late`; before reading it, add its value to [`Inputs`].
+//! The identity checks in [`Inputs`] detect replacement. If a future proof reads a selection,
+//! decision or index field that can change in place, include that field's value in the key.
+//! For example, the current proofs do not read `Selection::late`.
 //!
 //! In this crate's unit tests every kept answer is proved again and compared.
 
