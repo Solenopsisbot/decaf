@@ -39,9 +39,10 @@ const KEY_CLASSES: [&str; 4] = [
     "net/minecraft/world/level/block/state/BlockBehaviour",
 ];
 /// Packages and classes that reach a private field of any class.
-const REFLECTION: [&str; 5] = [
+const REFLECTION: [&str; 6] = [
     "java/lang/reflect/",
     "java/lang/invoke/",
+    "kotlin/reflect/",
     "org/apache/commons/lang3/reflect/",
     "sun/misc/Unsafe",
     "jdk/internal/misc/Unsafe",

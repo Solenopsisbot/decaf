@@ -4839,21 +4839,16 @@ fn accesses_of_another_type_count_and_leave_the_beehive_set_known() {
 #[test]
 #[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
 fn the_beehive_set_is_not_answered_once_it_may_have_changed_unseen() {
+    // An unsupported add throws. Catch it so the following field read is
+    // actually exercised. The count below also checks that the add ran.
+    const ADD: &str =
+        "try { type.addValidBlock(new BeehiveBlock(props)); } catch (Error refused) {}";
+    let read_then_add = format!("type.validBlocks.size(); {ADD}");
     // The setup, and what it and the read after it count.
     for (before, fabric, hook, counts) in [
-        (
-            "type.addValidBlock(new BeehiveBlock(props));",
-            true,
-            false,
-            [1, 0, 0, 1],
-        ),
+        (ADD, true, false, [1, 0, 0, 1]),
         // An answered read does not outlive an unseen change either.
-        (
-            "type.validBlocks.size(); type.addValidBlock(new BeehiveBlock(props));",
-            true,
-            false,
-            [1, 1, 0, 1],
-        ),
+        (read_then_add.as_str(), true, false, [1, 1, 0, 1]),
         ("type.validBlocks = null;", true, false, [2, 0, 0, 0]),
         (
             "type.validBlocks = java.util.Set.of();",
@@ -4884,8 +4879,9 @@ fn the_beehive_set_is_not_answered_once_it_may_have_changed_unseen() {
         assert_eq!(
             beehive_counts(&r),
             counts,
-            "{before}: {}",
-            r["unknown_host_calls"]
+            "{before}: {} {:?}",
+            r["unknown_host_calls"],
+            r["failed"]
         );
         assert_eq!(probe_results(&r), [false], "{before}");
         assert!(
