@@ -394,6 +394,7 @@ mod vec2;
 #[doc(hidden)]
 pub use callback_marker::test_token as callback_test_token;
 mod dispenser_brush;
+mod potion_remainder;
 mod sound_event;
 mod source_silent;
 mod unmodifiable_sublist;
@@ -468,6 +469,7 @@ mod vanilla_entity_types;
 mod vanilla_holders;
 mod vanilla_holders_table;
 mod vanilla_item_data;
+mod vanilla_item_remainders;
 mod vanilla_items;
 mod vanilla_map_colors;
 mod vanilla_poi_types;
@@ -75472,6 +75474,8 @@ mod vendored_vanilla_entity_data_subclass_txt;
 mod vendored_vanilla_host_methods_tsv;
 #[path = "vanilla_item_ids_java25.txt.rs"]
 mod vendored_vanilla_item_ids_java25_txt;
+#[path = "vanilla_item_remainders_26_3.tsv.rs"]
+mod vendored_vanilla_item_remainders_26_3_tsv;
 #[path = "vanilla_map_colors_26_3.tsv.rs"]
 mod vendored_vanilla_map_colors_26_3_tsv;
 #[path = "vanilla_sound_events_26_3.tsv.rs"]

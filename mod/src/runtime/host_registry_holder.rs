@@ -813,6 +813,7 @@ fn vanilla_value_id<'a>(registry: &str, value: &'a Value) -> Option<&'a str> {
 }
 
 const BLOCK: &str = "minecraft:block";
+const ITEM: &str = "minecraft:item";
 const BLOCK_HOLDER_DESC: &str = "Lnet/minecraft/core/Holder$Reference;";
 
 impl StdHost {
@@ -853,43 +854,79 @@ impl StdHost {
     /// `false` while the selection is pending, incomplete or changed since it was read. Handlers on
     /// `MappedRegistry.register` are not asked about, as `Registry.get` does not ask either.
     fn block_holder_kept(&self) -> bool {
+        self.intrusive_holder_kept(
+            crate::runtime::BLOCK_CLASS,
+            "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V",
+            &|_| false,
+        )
+    }
+
+    /// [`Self::block_holder_kept`] for `Item`. 26.3's `Item.<init>` stores
+    /// `BuiltInRegistries.ITEM.createIntrusiveHolder(this)` in the final field of the same name,
+    /// and `builtInRegistryHolder()` returns it. The constructor handlers `item_constructors.rs`
+    /// pins, each with every class it runs, leave that field alone.
+    pub(crate) fn item_holder_kept(&self) -> bool {
+        self.intrusive_holder_kept(
+            crate::runtime::ITEM_CLASS,
+            "(Lnet/minecraft/world/item/Item$Properties;)V",
+            &|mixin| self.item_constructor_pinned(crate::runtime::ITEM_CLASS, mixin),
+        )
+    }
+
+    /// Whether `id` is one of the game's own items and this run saw nothing registered as it.
+    pub(crate) fn vanilla_item_unreplaced(&self, id: &str) -> bool {
+        vanilla_block_or_item(ITEM, id) && self.observed_registry_entry(ITEM, id).is_none()
+    }
+
+    /// Whether [`item_holder_for_id`] of `id`, the id `item` was resolved to, is the reference
+    /// `item.builtInRegistryHolder()` answers on Fabric: `item` is one of the game's own items, or
+    /// the very object this run registered last under `id`, and no Mixin changes the field.
+    pub(crate) fn item_holder_known(&self, item: &Value, id: &str) -> bool {
+        let registered = || {
+            let key = crate::runtime::jar_object::object_key(item);
+            key.is_some()
+                && self
+                    .observed_registry_entry(ITEM, id)
+                    .is_some_and(|entry| crate::runtime::jar_object::object_key(&entry.value) == key)
+        };
+        (self.vanilla_item_unreplaced(id) || registered()) && self.item_holder_kept()
+    }
+
+    /// `constructor` is `owner`'s only constructor. `read` names the Mixins whose code there was
+    /// read and leaves the field alone.
+    fn intrusive_holder_kept(
+        &self,
+        owner: &str,
+        constructor: &str,
+        read: &dyn Fn(&str) -> bool,
+    ) -> bool {
         const CREATE: &str = "(Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;";
         let none = |_: &str| false;
-        [
-            (
-                crate::runtime::BLOCK_CLASS,
-                "builtInRegistryHolder",
-                "()Lnet/minecraft/core/Holder$Reference;",
-            ),
-            (
-                crate::runtime::BLOCK_CLASS,
-                "<init>",
-                "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V",
-            ),
-            (
-                "net/minecraft/core/MappedRegistry",
-                "createIntrusiveHolder",
-                CREATE,
-            ),
-            // The registry's own class: a method merged here overrides `MappedRegistry`'s.
-            (
-                "net/minecraft/core/DefaultedMappedRegistry",
-                "createIntrusiveHolder",
-                CREATE,
-            ),
-        ]
-        .iter()
-        .all(|(owner, name, descriptor)| self.game_method_untouched(owner, name, descriptor, &none))
-            && self.game_field_untouched(
-                crate::runtime::BLOCK_CLASS,
-                "builtInRegistryHolder",
-                BLOCK_HOLDER_DESC,
-            )
-            && self.game_initializers_leave(
-                crate::runtime::BLOCK_CLASS,
-                "builtInRegistryHolder",
-                BLOCK_HOLDER_DESC,
-            )
+        self.game_method_untouched(owner, "<init>", constructor, read)
+            && [
+                (
+                    owner,
+                    "builtInRegistryHolder",
+                    "()Lnet/minecraft/core/Holder$Reference;",
+                ),
+                (
+                    "net/minecraft/core/MappedRegistry",
+                    "createIntrusiveHolder",
+                    CREATE,
+                ),
+                // The registry's own class: a method merged here overrides `MappedRegistry`'s.
+                (
+                    "net/minecraft/core/DefaultedMappedRegistry",
+                    "createIntrusiveHolder",
+                    CREATE,
+                ),
+            ]
+            .iter()
+            .all(|(owner, name, descriptor)| {
+                self.game_method_untouched(owner, name, descriptor, &none)
+            })
+            && self.game_field_untouched(owner, "builtInRegistryHolder", BLOCK_HOLDER_DESC)
+            && self.game_initializers_leave(owner, "builtInRegistryHolder", BLOCK_HOLDER_DESC)
     }
 
     /// 26.3 BlockItemIds.<clinit> uses create(String) for all 752 shared

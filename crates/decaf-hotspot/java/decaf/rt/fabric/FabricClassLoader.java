@@ -191,6 +191,8 @@ final class FabricClassLoader extends ModClassLoader {
     private boolean kuma;
     /** {@link VoicePacks}'s classes are the selected ones, and no Mixin changed the lowered one. */
     private volatile boolean voicePacks;
+    /** {@link ItemRemainders}'s files are the selected ones, and no Mixin changed the lowered class. */
+    private volatile boolean itemRemainders;
     /** Classes whose woven bytes {@link ClientKeyAccessor#stateUser} accepted. */
     private final Set<String> kumaStateUsers = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final boolean clientMods;
@@ -386,6 +388,12 @@ final class FabricClassLoader extends ModClassLoader {
                 && owner(VoicePacks.REPOSITORY.replace('/', '.')) == Weaving.PARENT
                 && owner(VoicePacks.MANAGER.replace('/', '.')) == Weaving.MOD
                 && VoicePacks.selected(this, mixinRows);
+        itemRemainders = (clientMods || serverMaps)
+                && isShim(ItemRemainders.ITEM) && isShim(ItemRemainders.TEMPLATE)
+                && owner(ItemRemainders.ITEM.replace('/', '.')) == Weaving.PARENT
+                && owner(ItemRemainders.TEMPLATE.replace('/', '.')) == Weaving.PARENT
+                && owner(ItemRemainders.CALLER.replace('/', '.')) == Weaving.MOD
+                && ItemRemainders.selected(this, mixinRows);
         int total = 0;
         for (String[] list : lists) total += list.length;
         counts = new AtomicIntegerArray(total);
@@ -583,6 +591,17 @@ final class FabricClassLoader extends ModClassLoader {
         return voicePacks && mixinsOn(VoicePacks.REPOSITORY).contains(VoicePacks.MIXIN.replace('/', '.'));
     }
 
+    /**
+     * Whether {@link ItemRemainders} applies, and the finished selection has its Mixin on the item.
+     * A tweak on the field lets a mod write it past the bridge, so it does not apply then. The
+     * bridge decides about the other mixins on the item.
+     */
+    boolean addsItemRemainders() {
+        return itemRemainders && !reselected
+                && !fieldOpened(ItemRemainders.FIELD) && !fieldMutable(ItemRemainders.FIELD)
+                && mixinsOn(ItemRemainders.ITEM).contains(ItemRemainders.ACCESSOR.replace('/', '.'));
+    }
+
     /** Whether a mod's access widener makes {@code owner#name:descriptor} accessible. */
     boolean fieldOpened(String field) {
         return (gameFileTweaks.fields().getOrDefault(field, 0) & 1) != 0;
@@ -636,6 +655,10 @@ final class FabricClassLoader extends ModClassLoader {
         // The offsets belong to the original class. Leave any other to the ordinary refusal.
         if (voicePacks && name.equals(VoicePacks.MANAGER.replace('/', '.')) && !VoicePacks.unwoven(result)) {
             voicePacks = false;
+        }
+        if (itemRemainders && name.equals(ItemRemainders.CALLER.replace('/', '.'))
+                && !ItemRemainders.unwoven(result)) {
+            itemRemainders = false;
         }
         if (lattice && LatticeVersion.PLUGIN.equals(name)
                 && !LatticeVersion.DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
@@ -911,6 +934,7 @@ final class FabricClassLoader extends ModClassLoader {
     protected boolean needsCustomRewrite(CodeElement element) {
         if (kuma && ClientKeyAccessor.relevant(element)) return true;
         if (voicePacks && VoicePacks.relevant(element)) return true;
+        if (itemRemainders && ItemRemainders.relevant(element)) return true;
         if (languageAdapterRead(element)) return true;
         if (!(element instanceof InvokeInstruction call)) return false;
         return (!accessors.isEmpty() && ClientMapAccessor.proxyCall(call))
@@ -929,6 +953,7 @@ final class FabricClassLoader extends ModClassLoader {
         if (kuma && ClientKeyAccessor.rewrite(code, element, source, siteOffset,
                 kumaStateUsers.contains(source.substring(0, source.lastIndexOf('#'))))) return;
         if (voicePacks && VoicePacks.rewrite(code, element, source, siteOffset)) return;
+        if (itemRemainders && ItemRemainders.rewrite(code, element, source, siteOffset)) return;
         if (lattice && LatticeVersion.rewrite(code, source, siteOffset, element)) return;
         if (element instanceof InvokeInstruction call) {
             if (siteOffset == 0 && !accessors.isEmpty() && ClientMapAccessor.proxyCall(call)) {

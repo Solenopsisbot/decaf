@@ -212,6 +212,9 @@ pub struct Selection {
     /// Nothing in the pack can write the brush's dispenser behavior by name
     /// ([`PackScan::brush_unwritten`]). Unproved until a scan of the pack says so.
     pub(crate) brush_unwritten: bool,
+    /// Nothing in the pack but BCLib itself can store the potion's crafting remainder by name
+    /// ([`PackScan::potion_remainder_unwritten`]). Unproved until a scan of the pack says so.
+    pub(crate) potion_remainder_unwritten: bool,
     /// Both original category ordering classes in the selected Fabric module match.
     pub(crate) category_sort_verified: bool,
     /// The selected Mixins of `client_surface::KEY_MIXINS` whose original files match.
@@ -733,6 +736,7 @@ impl Selection {
             source_silent_unstored: false,
             language_uninjected: false,
             brush_unwritten: false,
+            potion_remainder_unwritten: false,
             category_sort_verified: crate::client_surface::category_sort_verified(selected, lookup),
             reviewed_key_mixins: crate::client_surface::reviewed_key_mixins(selected, lookup),
             launch_classes: None,
@@ -777,6 +781,7 @@ impl Selection {
         self.source_silent_unstored = scan.source_silent_unstored().is_ok();
         self.language_uninjected = scan.language_uninjected().is_ok();
         self.brush_unwritten = scan.brush_unwritten().is_ok();
+        self.potion_remainder_unwritten = scan.potion_remainder_unwritten().is_ok();
         let mut unproved = Vec::new();
         for accessor in self.array_accessors() {
             match scan.never_stored(&accessor) {
@@ -794,10 +799,11 @@ impl Selection {
     pub fn prove_bootstrap(&mut self, scan: &PackScan) -> Result<(), String> {
         let proof = scan.bootstrap_once();
         self.bootstrap_once = proof.is_ok();
-        // The same scan answers these three, and a launch may ask for either proof alone.
+        // The same scan answers these four, and a launch may ask for either proof alone.
         self.source_silent_unstored = scan.source_silent_unstored().is_ok();
         self.language_uninjected = scan.language_uninjected().is_ok();
         self.brush_unwritten = scan.brush_unwritten().is_ok();
+        self.potion_remainder_unwritten = scan.potion_remainder_unwritten().is_ok();
         proof
     }
 
@@ -942,7 +948,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v33");
+        sink(b"game-mixin-selection-v34");
         crate::inert_initializers::feed_cache_schema(&mut sink);
         crate::item_constructors::feed_cache_schema(&mut sink);
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
@@ -1002,6 +1008,7 @@ impl Selection {
         crate::source_silent::feed_cache_schema(&mut sink);
         crate::default_language::feed_cache_schema(&mut sink);
         crate::dispenser_brush::feed_cache_schema(&mut sink);
+        crate::potion_remainder::feed_cache_schema(&mut sink);
         crate::plugin_edits::feed_cache_schema(&mut sink);
     }
 
@@ -12237,6 +12244,7 @@ mod tests {
         original.source_silent_unstored = true;
         original.language_uninjected = true;
         original.brush_unwritten = true;
+        original.potion_remainder_unwritten = true;
         original.arrays_kept.insert(ArrayAccessor {
             mixin: "demo/KeysAccess".into(),
             name: "keys".into(),
@@ -12290,6 +12298,7 @@ mod tests {
         assert!(decoded.source_silent_unstored);
         assert!(decoded.language_uninjected);
         assert!(decoded.brush_unwritten);
+        assert!(decoded.potion_remainder_unwritten);
         // Review P2-1: explicit cache-invariant opacity queries match cold vs decoded.
         for (target, mixin_name, want_opaque, want_harmless) in [
             (BLOCK_POS, "demo/Shared", true, false),
@@ -12428,8 +12437,14 @@ mod tests {
         let mut v32 = valid.clone();
         v32[..8].copy_from_slice(b"DCGM0032");
         assert!(Selection::from_bytes(&v32).is_none());
-        // Earlier summaries lack the reviewed beehive handler closure.
-        for old in [b"DCGM0034", b"DCGM0035", b"DCGM0036", b"DCGM0037"] {
+        // Earlier summaries lack the beehive handler closure or the potion write audit.
+        for old in [
+            b"DCGM0034",
+            b"DCGM0035",
+            b"DCGM0036",
+            b"DCGM0037",
+            b"DCGM0038",
+        ] {
             let mut stale = valid.clone();
             stale[..8].copy_from_slice(old);
             assert!(Selection::from_bytes(&stale).is_none());
@@ -12464,7 +12479,8 @@ mod codec {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const MAGIC: &[u8; 8] = b"DCGM0038";
+    // Other builds wrote v35 and v36 with other fields. This layout has a number of its own.
+    const MAGIC: &[u8; 8] = b"DCGM0039";
 
     struct Encoder {
         intern: HashMap<String, u32>,
@@ -12884,6 +12900,7 @@ mod codec {
         enc.bool(selection.source_silent_unstored);
         enc.bool(selection.language_uninjected);
         enc.bool(selection.brush_unwritten);
+        enc.bool(selection.potion_remainder_unwritten);
         enc.bool(selection.category_sort_verified);
         enc.strings(&selection.reviewed_key_mixins);
         enc.finish()
@@ -13427,6 +13444,7 @@ mod codec {
         let source_silent_unstored = dec.bool()?;
         let language_uninjected = dec.bool()?;
         let brush_unwritten = dec.bool()?;
+        let potion_remainder_unwritten = dec.bool()?;
         let category_sort_verified = dec.bool()?;
         let reviewed_key_mixins = dec.string_set()?;
         if dec.pos != dec.bytes.len() {
@@ -13442,6 +13460,7 @@ mod codec {
             source_silent_unstored,
             language_uninjected,
             brush_unwritten,
+            potion_remainder_unwritten,
             category_sort_verified,
             reviewed_key_mixins,
             launch_classes,

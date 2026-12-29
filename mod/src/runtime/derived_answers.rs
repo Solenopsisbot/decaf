@@ -34,14 +34,17 @@ pub enum Derived {
     Ingredients,
     /// `Block.defaultMapColor()`.
     Builders,
+    /// The potion's `Item.craftingRemainingItem`, for BCLib's accessor.
+    PotionRemainder,
 }
 
 impl Derived {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::BlockItems,
         Self::ItemEntries,
         Self::Ingredients,
         Self::Builders,
+        Self::PotionRemainder,
     ];
 
     fn bit(self) -> u8 {
@@ -80,6 +83,17 @@ const ITEMS: &str = "net/minecraft/world/item/Items";
 const USED_BLOCK_ITEM_MAP: &str = "unknown value from counted host call net/minecraft/world/item/Item#BY_BLOCKLjava/util/Map; was used";
 
 const ROWS: &[(Derived, &[Member])] = &[
+    (
+        Derived::PotionRemainder,
+        &[
+            // BCLib's own two calls are counted by the accessor's names, not by the field's: the
+            // bridge keeps what they do (`potion_remainder.rs`). A refused use of the accessor by
+            // anyone else is an access of the field (`note_mixin_access`).
+            // The builder's own field of the name is read once, by the item's constructor.
+            Member::FieldNotOf(ITEM_PROPERTIES_CLASS, "craftingRemainingItem"),
+            Member::FieldOf(ITEMS, "POTION"),
+        ],
+    ),
     (
         Derived::BlockItems,
         &[
@@ -475,6 +489,38 @@ mod tests {
         assert!(ended(&member(ITEM_CLASS, "BY_BLOCK", "Ljava/util/Map;")).is_empty());
         let other = member("net/minecraft/world/item/ItemStack", "getCount", "()I");
         assert!(ended(&other).is_empty());
+    }
+
+    /// The setter BCLib's lowered call counts is not an access of the field: the bridge has the
+    /// value it stored.
+    #[test]
+    fn an_access_of_the_remainder_ends_it_and_bclibs_counted_setter_does_not() {
+        const TEMPLATE: &str = "Lnet/minecraft/world/item/ItemStackTemplate;";
+        for (owner, name, descriptor) in [
+            (ITEM_CLASS, "craftingRemainingItem", TEMPLATE.to_owned()),
+            (
+                "demo/MyItem",
+                "craftingRemainingItem",
+                format!(":{TEMPLATE}"),
+            ),
+            (
+                ITEMS,
+                "POTION",
+                ":Lnet/minecraft/world/item/Item;".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                ended(&member(owner, name, &descriptor)),
+                [Derived::PotionRemainder],
+                "{owner}#{name}"
+            );
+        }
+        let set = format!("({TEMPLATE})V");
+        assert!(ended(&member(ITEM_CLASS, "bcl_setCraftingRemainingItem", &set)).is_empty());
+        let get = format!("(){TEMPLATE}");
+        assert!(ended(&member(ITEM_CLASS, "getCraftingRemainder", &get)).is_empty());
+        let builder = member(ITEM_PROPERTIES_CLASS, "craftingRemainingItem", TEMPLATE);
+        assert!(ended(&builder).is_empty());
     }
 
     #[test]

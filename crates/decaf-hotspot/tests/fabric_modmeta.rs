@@ -5858,6 +5858,83 @@ fn place_settings_refuse_what_the_counted_calls_did_not_keep() {
     }
 }
 
+/// The counted calls that concern `new ItemStackTemplate(Item)` and its readers.
+fn template_counts(report: &Value) -> BTreeMap<String, u64> {
+    counted(report)
+        .into_iter()
+        .filter(|(call, _)| {
+            [
+                "world/item/ItemStackTemplate#",
+                "component/DataComponentPatch#",
+                "world/item/Items#",
+                "#builtInRegistryHolder(",
+            ]
+            .iter()
+            .any(|member| call.contains(member))
+        })
+        .collect()
+}
+
+/// BCLib's `new ItemStackTemplate(Items.GLASS_BOTTLE)` on the pinned surface: the item's own
+/// holder, one, and `DataComponentPatch.EMPTY` itself. Its remainder accessor is not in this test.
+#[test]
+fn a_mods_glass_bottle_template_keeps_its_parts() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let body = r#"
+        var bottle = net.minecraft.world.item.Items.GLASS_BOTTLE;
+        var holder = bottle.builtInRegistryHolder();
+        var empty = net.minecraft.core.component.DataComponentPatch.EMPTY;
+        var made = new net.minecraft.world.item.ItemStackTemplate(bottle);
+        var other = new net.minecraft.world.item.ItemStackTemplate(bottle);
+        if (made == other) throw new AssertionError("two templates became one");
+        for (var template : List.of(made, other, made)) {
+            if (template.item() != holder) throw new AssertionError("another item holder");
+            if (template.typeHolder() != holder) throw new AssertionError("another type holder");
+            if (template.count() != 1) throw new AssertionError("count " + template.count());
+            if (template.components() != empty) throw new AssertionError("another patch");
+        }
+        String thrown = null;
+        try {
+            new net.minecraft.world.item.ItemStackTemplate(net.minecraft.world.item.Items.AIR);
+        } catch (IllegalStateException e) {
+            thrown = e.getMessage();
+        }
+        if (!"Item must be non-empty".equals(thrown)) throw new AssertionError("air: " + thrown);
+    "#;
+    let rep = vec3_probe(&inputs, "template", "", body, &Vec3Probe::default());
+    assert_eq!(rep["failed"], serde_json::json!([]), "{rep}");
+    assert_eq!(template_counts(&rep), BTreeMap::new(), "{rep}");
+}
+
+/// A Mixin on the record that nobody read leaves its constructor counted.
+#[test]
+fn a_mixin_on_the_template_leaves_its_constructor_counted() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let mixins = [(
+        "Named",
+        "@Mixin(net.minecraft.world.item.ItemStackTemplate.class) public interface Named {
+            @Accessor(\"count\") int readCount(); }",
+    )];
+    let with = Vec3Probe {
+        mixins: &mixins,
+        ..Default::default()
+    };
+    let body = "new net.minecraft.world.item.ItemStackTemplate(
+        net.minecraft.world.item.Items.GLASS_BOTTLE);";
+    let rep = vec3_probe(&inputs, "template-mixin", "", body, &with);
+    let constructor =
+        "net/minecraft/world/item/ItemStackTemplate#<init>(Lnet/minecraft/world/item/Item;)V";
+    assert_eq!(
+        template_counts(&rep),
+        BTreeMap::from([(constructor.to_owned(), 1)]),
+        "{rep}"
+    );
+}
+
 /// Architectury's `RegistrarImpl.register` drops what `Registry.register` returns and its
 /// supplier reads the entry back with `getValue`. The registry alone keeps the object.
 #[test]

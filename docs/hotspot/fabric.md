@@ -1377,6 +1377,27 @@ adds a `RepositorySource` to the game's pack repository through `IPackRepository
 - **Nothing delivers the source.** `PackRepository#voicechat$addSource` counts once for each call, and Decaf never runs
   the source. The game does not see the packs.
 
+### BCLib's potion remainder
+
+BCLib 26.302.2 gives the potion a glass bottle as its crafting remainder in `BCLib.onInitialize`. It reads and writes
+the private `Item.craftingRemainingItem` through `ItemAccessor`, an interface its own Mixin puts on `Item`.
+
+- The shim of `Item` has no `ItemAccessor`. `ItemRemainders.java` replaces the two casts, the getter and the setter in
+  that method, on both sides, with the pinned bytes of the config, the Mixin and `BCLib`. The Mixin must be among the
+  selected ones, no other Mixin may have changed `BCLib`, and no class tweaker may open the field.
+- Every other cast, `instanceof` or reflective question about `ItemAccessor` is refused as before.
+- `Bridge.craftingRemainder` answers the getter and `Bridge.recordCraftingRemainder` keeps the setter's template. Each
+  refuses an item, a template or a Mixin selection the bridge does not know. After a refused write the value is
+  unknown, not the one from before.
+- The first read answers `null` because 26.3 never gives the potion a remainder, no selected Mixin comes between its
+  builder and the field, and no class of the pack that was not read can store the field or replace `Items.POTION`
+  (`potion_remainder.rs`, `PackScan`). A counted or refused access that may have stored either one ends the answer
+  (`derived_answers.rs`).
+- On a client `BCLib.onInitialize` also reads the system property `fabric-api.datagen` after the setter. Only a launch
+  declared with `--fabric-play-client` answers that read. Without it the entrypoint still fails there.
+- **Nothing delivers the write.** `Item#bcl_setCraftingRemainingItem` counts once for each call. Later reads in the same
+  session see the template. The game's recipes do not.
+
 ### Flammable blocks (wave-1220 P2)
 
 Read from the bytecode of `fabric-content-registries-v0` 15.0.9+74ed1ea55d in Fabric API 0.168.0+26.3:

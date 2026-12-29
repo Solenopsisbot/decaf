@@ -391,6 +391,7 @@ mod vec2;
 #[doc(hidden)]
 pub use callback_marker::test_token as callback_test_token;
 mod dispenser_brush;
+mod potion_remainder;
 mod sound_event;
 mod source_silent;
 mod unmodifiable_sublist;
@@ -465,6 +466,7 @@ mod vanilla_entity_types;
 mod vanilla_holders;
 mod vanilla_holders_table;
 mod vanilla_item_data;
+mod vanilla_item_remainders;
 mod vanilla_items;
 mod vanilla_map_colors;
 mod vanilla_poi_types;

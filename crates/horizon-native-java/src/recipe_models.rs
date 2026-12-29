@@ -233,6 +233,9 @@ pub(crate) struct TemplateData {
     /// handle per call broke `components() == components()` and `== passedPatch`). `patch`
     /// keeps the decoded contents for `get`/`apply`.
     pub(crate) patch_object: Option<Value>,
+    /// `new ItemStackTemplate(Item)` of one of the game's own items made this row, on Fabric.
+    /// Read by [`StdHost::constructed_item_template`].
+    pub(crate) vanilla_item: bool,
 }
 
 impl TemplateData {
@@ -242,6 +245,7 @@ impl TemplateData {
             count,
             patch,
             patch_object: None,
+            vanilla_item: false,
         }
     }
 }
