@@ -486,6 +486,11 @@ public final class AsyncFiles {
         return QUEUED.get() != 0;
     }
 
+    /** Whether this thread has a handler queued: a write it made that has not finished for the mod. */
+    static boolean queuedHere() {
+        return !QUEUE.get().isEmpty();
+    }
+
     /**
      * At a mod call site: run this thread's queued handlers if it holds nothing a handler could
      * need (see the class comment), else leave them queued.

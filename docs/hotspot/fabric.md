@@ -408,6 +408,26 @@ always count as a possible game use. In `fabric_hold_causes` a proven crossing h
 not answered as said has the row it would have had without the proof, and a class initializer
 other than Loader's inside a crossing has the door `initializer`.
 
+One supervised count need not mean that the game was used: that of a delayed task which Mixin's
+selection waited for (`threads.md` §7.2). The task's body runs for real, so whatever it does sets the
+usual latches. The count is still made and reported. It closes the hold unless all of this is known at
+the end of selection:
+
+- the dispatch thread scheduled it once, on exactly a `ScheduledThreadPoolExecutor`;
+- its future answered normally in time: not failed, cancelled, timed out or interrupted;
+- a worker of that pool ran the body to its published end;
+- the body registered no thread, timer, submission or dependent stage, and left no write handler queued;
+- no dependent stage registered in the session is unfinished, as the body may have started it;
+- no mod registered a dependent on a future Decaf does not track, unless it was done and the dependent
+  not async;
+- each worker of the pool is a plain `Thread` with none of its factory's code around the pool's loop.
+
+A periodic task, a `Timer`, a task from a worker, one scheduled outside selection or with a delay over
+five seconds, and the single-thread executor's JDK wrapper all close the hold as before. The proof does
+not cover work the body hands to a thread that was already running, or its file effects, which keep their
+own rules. With `--fabric-epoch-ladder`, `fabric_first_game_touch.outcomes` has a `delayed task's count`
+row: `proven_complete` or `not_proven`. A proven count has no row in `fabric_hold_causes`.
+
 It needs `decaf.rt.sandbox.GameTouch.possible()`. Without that method nothing is held.
 That signal sees a class only when something names it. A mod can also walk a class's method
 signatures to a game class and initialize it, for example with `Class#getEnumConstants`. So while

@@ -23,6 +23,11 @@
 //!   walk its signatures to a game class without naming it, and `Class#getEnumConstants` then
 //!   initializes that class. JVMTI reports it. The answer sets [`TOUCHED`].
 //!
+//! One count can wait before it sets the first: that of a delayed task Mixin's selection waits for.
+//! Its body runs for real, under both latches, so only a body that has not ended is unknown. Until
+//! `ModThreads.closeSelection` proves its end ([`settle_awaited`]) it is as good as a touch, and
+//! without a proof it becomes one. The count itself, and all the body does, stay as they are.
+//!
 //! Both latches are sticky from before the mod loader exists and work without `--fabric-epoch-ladder`.
 //! The file native asks before it borrows the state. A thread that learned of another's game use
 //! through any synchronization asks after it, so it sees the latch. Without synchronization
@@ -44,6 +49,7 @@ use jni::objects::{JObject, JObjectArray, JString, JValue};
 use jni::sys::jobject;
 use serde_json::{Value, json};
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -61,6 +67,33 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// This thread is inside a crossing [`exact_call`] permitted.
     static EXACT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The count of a delayed or periodic task: owner, name, descriptor.
+pub(super) const DELAYED_TASK: [&str; 3] = ["hotspot", "scheduled delayed/periodic task", "()V"];
+
+/// The counts that wait.
+static AWAITED: Mutex<Awaited> = Mutex::new(Awaited(BTreeSet::new()));
+
+/// Tasks whose counts wait for a proof.
+struct Awaited(BTreeSet<u64>);
+
+impl Awaited {
+    /// False if `task` waits already, which proves nothing about either count.
+    fn add(&mut self, task: u64) -> bool {
+        self.0.insert(task)
+    }
+
+    /// Whether the count of `task` is accounted for. `unproven` runs before the task leaves, so
+    /// nobody finds the list empty and [`TOUCHED`] clear in between.
+    fn settle(&mut self, task: u64, proven: bool, unproven: impl FnOnce()) -> bool {
+        let accounted = proven && self.0.contains(&task);
+        if !accounted {
+            unproven();
+        }
+        self.0.remove(&task);
+        accounted
+    }
 }
 
 /// What the session holds.
@@ -115,6 +148,7 @@ impl BootstrapPass {
 pub(super) fn reset() {
     ACTIVE.store(false, Ordering::Release);
     ARMED.store(false, Ordering::Release);
+    awaited().0.clear();
     FIRST.lock().unwrap_or_else(|e| e.into_inner()).take();
     TOUCHED.store(false, Ordering::Release);
 }
@@ -346,9 +380,48 @@ pub(super) fn exact_call<'l>(
     Some(answer)
 }
 
+/// Whether a proof about an awaited task would be used.
+pub(crate) fn asks_awaited() -> bool {
+    ARMED.load(Ordering::Acquire)
+}
+
+fn awaited() -> std::sync::MutexGuard<'static, Awaited> {
+    AWAITED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Let the count of `task` wait. False if it may not: count it as any other.
+pub(super) fn await_task(task: u64) -> bool {
+    asks_awaited() && awaited().add(task)
+}
+
+/// Java's word on a count that waits: whether its task ended, alone and for certain.
+pub(crate) fn settle_awaited(task: u64, proven: bool) {
+    awaited().settle(task, proven, unproven);
+}
+
+/// Whether a count waits, and the latch's first cause, for `threads_test_support`.
+pub(crate) fn state_for_tests() -> (bool, Option<String>) {
+    let waiting = !awaited().0.is_empty();
+    (
+        waiting,
+        FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+    )
+}
+
+/// The count sets the latch after all.
+fn unproven() {
+    let [owner, name, descriptor] = DELAYED_TASK;
+    super::thread_count_touches(owner, name, descriptor, true);
+}
+
 /// Whether neither latch nor the JVM reports a possible game use. Never call it with the state
 /// borrowed. It lists every loaded class, so ask only while something is or may be held.
 fn untouched(env: &mut JNIEnv) -> bool {
+    // Before the latch: a count without a proof sets it, and only then leaves the list.
+    if !awaited().0.is_empty() {
+        unproven();
+        return false;
+    }
     if TOUCHED.load(Ordering::Acquire) {
         return false;
     }
@@ -912,6 +985,25 @@ mod tests {
         let mut state = held();
         state.with_held_effects(Permit::Release, |s| assert!(!s.backend.hold.active));
         assert_eq!(epoch(&mut state), pass_mark());
+    }
+
+    #[test]
+    fn an_awaited_count_is_a_touch_until_its_own_proof_comes() {
+        let settle = |list: &mut Awaited, task, proven| {
+            let mut touched = false;
+            let accounted = list.settle(task, proven, || touched = true);
+            assert_ne!(accounted, touched, "one or the other");
+            accounted
+        };
+        let mut list = Awaited(BTreeSet::new());
+        assert!(list.add(1) && list.add(2));
+        assert!(!list.add(1), "one task has one count");
+        assert!(settle(&mut list, 1, true));
+        assert!(!list.0.is_empty(), "the other still waits");
+        assert!(!settle(&mut list, 1, true), "a proof is used once");
+        assert!(!settle(&mut list, 3, true), "a task nobody counted");
+        assert!(!settle(&mut list, 2, false));
+        assert!(list.0.is_empty());
     }
 
     #[test]

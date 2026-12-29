@@ -303,6 +303,21 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: mt_file_awaited as *mut c_void,
             },
             NativeMethod {
+                name: "holdAsksAwaitedNative".into(),
+                sig: "()Z".into(),
+                fn_ptr: mt_hold_asks_awaited as *mut c_void,
+            },
+            NativeMethod {
+                name: "recordAwaitedCountNative".into(),
+                sig: "(J[Ljava/lang/String;J)V".into(),
+                fn_ptr: mt_record_awaited_count as *mut c_void,
+            },
+            NativeMethod {
+                name: "settleAwaitedCountNative".into(),
+                sig: "(JZ)V".into(),
+                fn_ptr: mt_settle_awaited_count as *mut c_void,
+            },
+            NativeMethod {
                 name: "waitInFlightWorkerNatives".into(),
                 sig: "(J)Z".into(),
                 fn_ptr: mt_wait_in_flight_worker_natives as *mut c_void,
@@ -664,6 +679,40 @@ extern "system" fn mt_file_awaited<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, task:
         if task.is_none() {
             game_init_trace::stage(env, game_init_trace::Phase::Open, "selection closed");
         }
+    });
+}
+
+/// Whether the launch may hold its bootstrap effects (`bridge/prelaunch_hold.rs`).
+extern "system" fn mt_hold_asks_awaited<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jni::sys::jboolean {
+    native::boundary(&mut env, 0, |_| prelaunch_hold::asks_awaited().into())
+}
+
+/// The count of a delayed task that Mixin's selection waits for.
+extern "system" fn mt_record_awaited_count<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    session_id: i64,
+    mod_ids: JObjectArray<'l>,
+    task: i64,
+) {
+    native::boundary(&mut env, (), |env| {
+        let mods = read_string_array(env, &mod_ids);
+        bridge::record_awaited_count(session_id as u64, mods, task as u64);
+    });
+}
+
+/// Whether that task ended, alone and for certain.
+extern "system" fn mt_settle_awaited_count<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    task: i64,
+    proven: jni::sys::jboolean,
+) {
+    native::boundary(&mut env, (), |_| {
+        prelaunch_hold::settle_awaited(task as u64, proven != 0);
     });
 }
 

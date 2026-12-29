@@ -58,6 +58,16 @@ pub fn unordered_files() -> Result<Vec<String>, String> {
     bridge::try_with(|state| state.unordered_files()).map_err(|fail| format!("order: {fail:?}"))
 }
 
+/// Ask for the bootstrap hold, as a launch with `--fabric-hold-bootstrap-effects` does.
+pub fn ask_hold(asked: bool) {
+    bridge::prelaunch_hold::arm(asked);
+}
+
+/// Whether a count still waits for its proof, and what set the Rust latch in this session.
+pub fn hold_state() -> (bool, Option<String>) {
+    bridge::prelaunch_hold::state_for_tests()
+}
+
 pub fn finish_window(env: &mut JNIEnv<'_>) -> Result<Option<String>, String> {
     bridge::finish_window(env)
 }

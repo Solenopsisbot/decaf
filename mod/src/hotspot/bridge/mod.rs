@@ -1500,10 +1500,51 @@ pub fn record_attributed_count(
     descriptor: String,
     file_inert: bool,
 ) {
-    let key = format!("{owner}#{name}{descriptor}");
-    game_init_trace::count_signal(|| format!("worker inert={file_inert} {key}"));
+    let seen = thread_count_touches(&owner, &name, &descriptor, file_inert);
+    record_thread_count(
+        session_id, mod_ids, owner, name, descriptor, file_inert, seen,
+    );
+}
+
+/// The same count for a delayed task that Mixin's selection waits for. Only what it says about the
+/// game waits, for [`prelaunch_hold::settle_awaited`].
+pub(crate) fn record_awaited_count(session_id: u64, mod_ids: Vec<String>, task: u64) {
+    let [owner, name, descriptor] = prelaunch_hold::DELAYED_TASK.map(str::to_owned);
+    if !prelaunch_hold::await_task(task) {
+        record_attributed_count(session_id, mod_ids, owner, name, descriptor, true);
+        return;
+    }
+    let seen = hold_causes::Seen::default();
+    if !record_thread_count(session_id, mod_ids, owner, name, descriptor, true, seen) {
+        prelaunch_hold::settle_awaited(task, false);
+    }
+}
+
+/// A thread count may stand for game code.
+fn thread_count_touches(
+    owner: &str,
+    name: &str,
+    descriptor: &str,
+    file_inert: bool,
+) -> hold_causes::Seen {
+    game_init_trace::count_signal(|| {
+        format!("worker inert={file_inert} {owner}#{name}{descriptor}")
+    });
     prelaunch_hold::touch(|| format!("worker count of {owner}#{name}"));
-    let seen = hold_causes::thread_count(&owner, &name, &descriptor, file_inert);
+    hold_causes::thread_count(owner, name, descriptor, file_inert)
+}
+
+/// Whether the active session took the count.
+fn record_thread_count(
+    session_id: u64,
+    mod_ids: Vec<String>,
+    owner: String,
+    name: String,
+    descriptor: String,
+    file_inert: bool,
+    seen: hold_causes::Seen,
+) -> bool {
+    let key = format!("{owner}#{name}{descriptor}");
     if is_lifecycle_active() && context_matches(session_id) {
         let recorded = with_active_state(|state| {
             if state.session_id != session_id {
@@ -1537,11 +1578,12 @@ pub fn record_attributed_count(
                     "failed"
                 },
             );
-            return;
+            return recorded.is_ok();
         }
     }
     let late = record_late_count(session_id, mod_ids, key);
     hold_causes::outcome(seen, if late { "late_count" } else { "no_session" });
+    false
 }
 
 /// The activity probe in Java is only advisory. If sealing wins admission

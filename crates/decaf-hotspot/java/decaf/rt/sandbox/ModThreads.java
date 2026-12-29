@@ -114,6 +114,12 @@ public final class ModThreads {
     private static native void filePoolEdgeNative(long pool, long task, boolean started);
     /** Mixin's selection waits for {@code task}, or has ended (0). */
     private static native void fileAwaitedNative(long task);
+    /** Whether this launch may hold its bootstrap effects, so that an awaited count's proof matters. */
+    private static native boolean holdAsksAwaitedNative();
+    /** {@link #recordAttributedCountNative} for a delayed task whose proof {@link #closeSelection} brings. */
+    private static native void recordAwaitedCountNative(long sessionId, String[] modIds, long taskId);
+    /** The proof for {@code taskId}'s count. False means that there is none. */
+    private static native void settleAwaitedCountNative(long taskId, boolean proven);
 
     // ---- Constants & budgets ----------------------------------------------------------------
 
@@ -214,7 +220,11 @@ public final class ModThreads {
     private static final List<TrackedTask> SESSION_TASKS = new ArrayList<>();
     private static final List<TrackedScheduledTask> SESSION_SCHEDULED_TASKS = new ArrayList<>();
     /** The tasks {@link #closeSelection} waits for, or null outside Mixin's selection. */
-    private static List<Future<?>> selectionTasks;
+    private static List<AwaitedTask> selectionTasks;
+    /** Whether {@link #closeSelection} proves the counts of such tasks. Only then is any of it recorded. */
+    private static volatile boolean selectionProves;
+    /** A stage on a future Decaf does not track may still run: no proof holds in this session. */
+    private static volatile boolean untrackedStage;
 
     /** Future/CompletableFuture -> TrackedTask metadata (identity-keyed). */
     private static final WeakIdentityMap<Object, TrackedTask> FUTURE_TASKS = new WeakIdentityMap<>();
@@ -314,6 +324,8 @@ public final class ModThreads {
         volatile boolean poolWorker;
         volatile boolean rawStarted;
         int startCalls; // guarded by this tag, never by the mod-visible Thread
+        /** Set only while {@link #selectionProves}: this pool worker runs nothing but its pool's own loop. */
+        volatile boolean bare;
         volatile WorkerExit exit;
 
         ThreadTag(long sessionId, long threadKey, Origin origin) {
@@ -350,6 +362,8 @@ public final class ModThreads {
 
         final int dispatchDepth = DISPATCH_CONTEXT.get().size();
         final Dispatch dispatch;
+        /** The task, if its count waits for {@link #provenComplete}. */
+        TrackedTask proving;
 
         TaskFrame(long sessionId, long taskId, Origin origin) {
             this.dispatch = Dispatch.capture(origin, false);
@@ -446,6 +460,12 @@ public final class ModThreads {
         volatile Thread rawThread;
         /** Optional associated threadKey (for raw supervised threads). */
         volatile long rawThreadKey;
+        /** Its count waits for {@link #provenComplete}. Set before the pool sees it. */
+        volatile boolean proving;
+        /** For a {@link #proving} task: the worker that ran the body, or null for any other thread. */
+        volatile ThreadTag ranOn;
+        /** For a {@link #proving} task: the body handed over work that its own end does not cover. */
+        volatile boolean leftWork;
 
         TrackedTask(long sessionId, long taskId, Origin origin,
                     List<Upstream> upstreams, boolean observesUpstreams) {
@@ -478,6 +498,11 @@ public final class ModThreads {
             this.task = task;
         }
     }
+
+    /**
+     * A task {@link #closeSelection} waits for. {@code pool} is null unless its count waits for the proof.
+     */
+    private record AwaitedTask(Future<?> future, TrackedTask task, SupervisedPool pool) {}
 
     static final class TrackedScheduledTask {
         final long sessionId;
@@ -646,6 +671,8 @@ public final class ModThreads {
             SESSION_TASKS.clear();
             SESSION_SCHEDULED_TASKS.clear();
             selectionTasks = null;
+            selectionProves = false;
+            untrackedStage = false;
             FUTURE_TASKS.clear();
             THREAD_RECORDS.clear();
             LATCH_TASKS.clear();
@@ -1842,6 +1869,7 @@ public final class ModThreads {
                         actualTag = THREAD_TAGS.get(Thread.currentThread());
                     }
                     if (actualTag != tag) throw new Refused("pool command outside its factory worker");
+                    if (selectionProves) tag.bare = bareWorker();
                     ensureWorkerBound(tag);
                     r.run();
                     tag.exit = WorkerExit.snapshot(tag);
@@ -1976,7 +2004,12 @@ public final class ModThreads {
             }
             if (tag != null) ensureWorkerBound(tag);
             Deque<TaskFrame> stack = JAVA_TASK_WINDOWS.get();
-            stack.push(new TaskFrame(task.sessionId, task.taskId, task.origin));
+            TaskFrame frame = new TaskFrame(task.sessionId, task.taskId, task.origin);
+            if (task.proving) {
+                task.ranOn = tag;
+                frame.proving = task;
+            }
+            stack.push(frame);
             try {
                 enterTaskWindowNative(task.sessionId, task.taskId,
                         task.origin.modIdsArray(), task.origin.stage(), cur.getName());
@@ -1986,6 +2019,8 @@ public final class ModThreads {
                         filePoolEdgeNative(pool.orderedId, taskContextId(task.taskId), true);
                     return body.call();
                 } finally {
+                    // Such a handler is the mod's, and nothing says when it runs on this thread.
+                    if (task.proving && AsyncFiles.queuedHere()) task.leftWork = true;
                     Object[] raw = exitTaskWindowNative(task.sessionId, task.taskId);
                     task.publishOutcome(new TaskOutcome(task.taskId, taskContextId(task.taskId), raw));
                 }
@@ -2081,6 +2116,11 @@ public final class ModThreads {
     private static TrackedTask newTrackedTask(
             Origin origin, List<Upstream> upstreams, boolean observesUpstreams, boolean hasBody) {
         requireOrigin(origin);
+        // Every thread, timer, submission and dependent stage is registered here, on the thread that
+        // makes it. The end of the task that made it says nothing about it.
+        for (TaskFrame frame : JAVA_TASK_WINDOWS.get()) {
+            if (frame.proving != null) frame.proving.leftWork = true;
+        }
         long taskId = NEXT_TASK_ID.getAndIncrement();
         TrackedTask task = new TrackedTask(currentSessionId, taskId, origin, upstreams, observesUpstreams);
         inheritObservations(taskContextId(taskId));
@@ -3106,8 +3146,11 @@ public final class ModThreads {
 
     /** Mixin selects its configs from here on: {@link #closeSelection} waits for what it schedules. */
     public static void openSelection() {
+        boolean proves = holdAsksAwaitedNative();
         synchronized (STATE_LOCK) {
-            if (Thread.currentThread() == dispatchThread) selectionTasks = new ArrayList<>();
+            if (Thread.currentThread() != dispatchThread) return;
+            selectionTasks = new ArrayList<>();
+            selectionProves = proves;
         }
     }
 
@@ -3118,23 +3161,31 @@ public final class ModThreads {
      * the file saved before or after the file epoch that ends selection. The wait observes no
      * result and orders nothing ({@code docs/hotspot/threads.md} §7.2). A task that is not done in
      * time falls back to rule E3.
+     *
+     * <p>If the launch may hold its bootstrap effects, this also says which delayed tasks ended for
+     * certain ({@link #provenComplete}). The rest close the hold, as every delayed task's count does
+     * without a proof.
      */
     public static void closeSelection() {
         long deadline = System.nanoTime() + SELECTION_WAIT_NANOS;
         boolean interrupted = false;
+        var completed = new ArrayList<AwaitedTask>();
+        List<AwaitedTask> waited;
         for (int next = 0;; next++) {
-            Future<?> future;
+            AwaitedTask awaited;
             synchronized (STATE_LOCK) {
                 if (selectionTasks == null || Thread.currentThread() != dispatchThread) return;
                 if (next == selectionTasks.size()) {
+                    waited = selectionTasks;
                     selectionTasks = null;
                     break;
                 }
-                future = selectionTasks.get(next);
+                awaited = selectionTasks.get(next);
             }
             String outcome = "completed";
             try {
-                future.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                awaited.future.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                completed.add(awaited);
             } catch (InterruptedException e) {
                 outcome = "interrupted";
                 interrupted = true;
@@ -3147,6 +3198,13 @@ public final class ModThreads {
             }
             GameTouch.outcome("task awaited by selection", null, outcome);
         }
+        for (AwaitedTask awaited : waited) {
+            if (awaited.pool == null) continue;
+            boolean proven = completed.contains(awaited) && provenComplete(awaited);
+            settleAwaitedCountNative(awaited.task.taskId, proven);
+            GameTouch.outcome("delayed task's count", null, proven ? "proven_complete" : "not_proven");
+        }
+        selectionProves = false;
         fileAwaitedNative(0);
         GameTouch.stage("selection closed");
         if (interrupted) Thread.currentThread().interrupt();
@@ -3160,6 +3218,51 @@ public final class ModThreads {
         }
         fileAwaitedNative(taskContextId(task.taskId));
         return true;
+    }
+
+    /**
+     * Whether {@code awaited}, whose future answered normally, left nothing that can still run. Its
+     * count stands for nothing else: the body really ran, under the hooks that watch every body, so a
+     * game use in it is on record already (docs/hotspot/fabric.md, "Holding bootstrap effects").
+     *
+     * <p>The body must have been published by one of the pool's own workers. Every worker of the pool
+     * must be {@link #bareWorker bare}, as a factory's code around one is no part of any task. A
+     * worker still on its way there is not known to be.
+     */
+    private static boolean provenComplete(AwaitedTask awaited) {
+        TrackedTask task = awaited.task;
+        ThreadTag ranOn = task.ranOn;
+        if (ranOn == null || untrackedStage || task.leftWork || task.externallyCompleted
+                || task.body.get() != Body.PUBLISHED || task.outcome.get() == null) return false;
+        boolean own = false;
+        synchronized (STATE_LOCK) {
+            if (task.sessionId != currentSessionId) return false;
+            for (PoolWorker worker : awaited.pool.workers) {
+                if (!worker.tag.bare) return false;
+                own |= worker.tag == ranOn;
+            }
+            // A stage registered elsewhere may be waiting for this body, or have been started by it.
+            for (TrackedTask other : SESSION_TASKS) {
+                if (!other.upstreams.isEmpty() && other.epilogueDone.getCount() != 0) return false;
+            }
+        }
+        return own;
+    }
+
+    /**
+     * Whether the current thread, at the start of its pool command, is a plain {@code Thread} with
+     * nothing but {@code Thread#run} and Decaf's wrapper below. A factory can wrap the command or
+     * override {@code run}. Hidden frames are asked for: a method reference leaves no other.
+     */
+    private static boolean bareWorker() {
+        if (Thread.currentThread().getClass() != Thread.class) return false;
+        String self = ModThreads.class.getName();
+        return StackWalker.getInstance(Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE,
+                StackWalker.Option.SHOW_HIDDEN_FRAMES)).walk(frames -> frames.allMatch(frame -> {
+            Class<?> owner = frame.getDeclaringClass();
+            return owner == Thread.class || owner.getClassLoader() == ModThreads.class.getClassLoader()
+                    && (owner == ModThreads.class || owner.getName().startsWith(self + "$"));
+        }));
     }
 
     static ScheduledFuture<?> schedule(ScheduledExecutorService pool, String name, String desc, Object[] args) {
@@ -3176,6 +3279,9 @@ public final class ModThreads {
         try {
             ScheduledFuture<?> future;
             boolean awaited = !periodic && awaitedBySelection(task, unit.toNanos((long) args[2]));
+            // Exactly the JDK's pool: a subclass may replace the future or run code around the task.
+            task.proving = awaited && delayed && selectionProves && onDispatch()
+                    && sp != null && sp.pool == pool && pool.getClass() == ScheduledThreadPoolExecutor.class;
             if (periodic) {
                 Runnable body = (Runnable) args[1];
                 // JDK guarantees no overlap between iterations. A periodic
@@ -3201,10 +3307,11 @@ public final class ModThreads {
             }
             registerFutureTask(future, task);
             if (awaited) synchronized (STATE_LOCK) {
-                if (selectionTasks != null) selectionTasks.add(future);
+                if (selectionTasks != null) selectionTasks.add(new AwaitedTask(future, task, task.proving ? sp : null));
             }
             if (periodic || delayed) {
-                recordAttributedCountNative(task.sessionId, task.origin.modIdsArray(), "hotspot",
+                if (task.proving) recordAwaitedCountNative(task.sessionId, task.origin.modIdsArray(), task.taskId);
+                else recordAttributedCountNative(task.sessionId, task.origin.modIdsArray(), "hotspot",
                         "scheduled delayed/periodic task", "()V", true);
                 synchronized (STATE_LOCK) {
                     SESSION_SCHEDULED_TASKS.add(new TrackedScheduledTask(
@@ -3284,7 +3391,10 @@ public final class ModThreads {
             return (Object) original.invokeExact(args);
         }
         TrackedTask task = lookupFutureTask(args[0]);
-        if (task == null) return (Object) original.invokeExact(args);
+        if (task == null) {
+            noteUntrackedStage(name, args);
+            return (Object) original.invokeExact(args);
+        }
         switch (name) {
             case "get":
                 if (args.length == 1) return awaitResult((Future<?>) args[0]);
@@ -3303,6 +3413,27 @@ public final class ModThreads {
                 return dependent(owner, name, desc, original, args, task);
         }
         return (Object) original.invokeExact(args);
+    }
+
+    /**
+     * A dependent of an untracked future is not wrapped and has no task, so nothing shows when it
+     * has run: whoever completes the future starts it, a task's body included. An async one is
+     * handed to an executor even when the future is done.
+     */
+    private static void noteUntrackedStage(String name, Object[] args) {
+        if (!(name.startsWith("then") || name.startsWith("whenComplete") || name.startsWith("handle")
+                || name.startsWith("runAfter") || name.startsWith("applyToEither")
+                || name.startsWith("acceptEither") || name.startsWith("exceptionally"))) return;
+        boolean done = !name.endsWith("Async");
+        // The second argument is another source for thenCombine and the like.
+        for (int i = 0; done && i < Math.min(2, args.length); i++) {
+            if (args[i] instanceof CompletionStage<?>) {
+                // Exactly the JDK's class: another isDone could run mod code here.
+                done = args[i].getClass() == CompletableFuture.class
+                        && ((CompletableFuture<?>) args[i]).isDone();
+            }
+        }
+        if (!done) untrackedStage = true;
     }
 
     // Wrap the user's function. The JDK can run it on the completer or

@@ -1384,6 +1384,8 @@ most five seconds (30 seconds for all of them). A main thread that is slow at th
 Java has too. The wait observes no result and adds no order. Until it ends, those tasks may make ordered
 writes on any path that is still known, while no file epoch is set. A dispatch access of the same file
 that needs the save stays a conflict, before and after the wait. A task that takes longer is under E3.
+Under `--fabric-hold-bootstrap-effects` the wait can also show that the task ended, so that its count
+does not close the hold (`fabric.md`, "Holding bootstrap effects"). The count is made either way.
 
 **Effects.** Two accesses conflict when neither is ordered before the other and one reads what the
 other creates or writes, or both write one file's contents.
