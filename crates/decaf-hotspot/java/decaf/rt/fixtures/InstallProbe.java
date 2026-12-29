@@ -274,7 +274,13 @@ public final class InstallProbe {
     private static void listings() throws Exception {
         String sha = "0".repeat(64);
         String good = FabricInstall.HEADER + "\ndir .\ndir mods\n";
-        new FabricInstall(text(good), new String[0], new String[0]);
+        var install = new FabricInstall(text(good), new String[0], new String[0]);
+        for (String path : new String[] {"libraries", "libraries/foo.jar", "versions", "versions/a/b.jar"}) {
+            URL url = java.net.URI.create("file:/horizon/game/" + path).toURL();
+            if (install.absent(url, true) || !install.absent(url, false)) throw new AssertionError(path);
+        }
+        if (!install.absent(java.net.URI.create("file:/horizon/game/libraries2/a.jar").toURL(), true))
+            throw new AssertionError("unrelated folder");
         for (String bad : new String[] {
                 "", "\n", FabricInstall.HEADER, FabricInstall.HEADER + "\n", good.replace(" 1\n", " 2\n"),
                 good.substring(0, good.length() - 1), good.replace("\n", "\r\n"), good.replace("dir .\n", ""),

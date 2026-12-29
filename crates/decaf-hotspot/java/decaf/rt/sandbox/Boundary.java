@@ -1816,6 +1816,8 @@ public final class Boundary {
             Object receiver = isStatic ? null : args[0];
             // For the report only: a counted class-node request, which runs as written below.
             boolean countedNode = false;
+            // The same request, when its count waits for how it ends (KsyxisLookups).
+            boolean awaitedNode = false;
             if (owner.equals("java/util/Timer") && receiver instanceof java.util.Timer timer)
                 return ModThreads.timerCall(timer, name, originalArray, args);
             if (owner.equals("java/lang/Thread") && receiver instanceof Thread t) {
@@ -2426,7 +2428,16 @@ public final class Boundary {
                         && args.length > 1 && args[1] instanceof String className
                         && !DecafNames.isDecafName(className) && !DecafNames.unsupportedMixinBytes(className)
                         && gameOrShimBytes(lookup.lookupClass().getClassLoader(), className)) {
-                    countInert(owner, name, desc);
+                    try {
+                        awaitedNode = ModThreads.holdAsked() && PluginCalls.inWindow() && !InlineExecutor.inTask()
+                                && decaf.rt.fabric.KsyxisLookups.asks(lookup.lookupClass(), owner, name, desc, args)
+                                && decaf.rt.fabric.KsyxisLookups.supplied(className);
+                    } catch (Throwable failedProof) {
+                        countInert(owner, name, desc);
+                        throw failedProof;
+                    }
+                    if (awaitedNode) countLookup(owner, name, desc);
+                    else countInert(owner, name, desc);
                     countedNode = true;
                 }
             } else if (owner.equals("org/apache/commons/lang3/SystemUtils")) {
@@ -2682,6 +2693,10 @@ public final class Boundary {
             try {
                 answer = (Object) originalArray.invokeExact(args);
             } catch (Throwable thrown) {
+                // Before the plugin sees the outcome. Without this the count stays unproven.
+                if (awaitedNode) {
+                    settleLookupNative(decaf.rt.fabric.KsyxisLookups.answered((String) args[1], null, thrown));
+                }
                 if (countedNode) {
                     GameTouch.outcome(owner + "#" + name, receiver.getClass(),
                             thrown instanceof ClassNotFoundException ? "class_not_found"
@@ -2689,6 +2704,9 @@ public final class Boundary {
                             : thrown instanceof java.io.IOException ? "io_exception" : "other_throwable");
                 }
                 throw thrown;
+            }
+            if (awaitedNode) {
+                settleLookupNative(decaf.rt.fabric.KsyxisLookups.answered((String) args[1], answer, null));
             }
             if (countedNode) {
                 GameTouch.outcome(owner + "#" + name, receiver.getClass(), answer == null ? "null" : "class_node");
@@ -3860,6 +3878,24 @@ public final class Boundary {
         if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
         return shape;
     }
+
+    /**
+     * {@link #countInert} for a class-file lookup {@link decaf.rt.fabric.KsyxisLookups} knows. The
+     * count is the same. Whether it stands for a possible game use waits for {@link
+     * #settleLookupNative}, and until then it does (prelaunch_hold.rs).
+     */
+    static void countLookup(String owner, String name, String desc) {
+        PluginCalls.counted(owner + "#" + name + desc);
+        GameTouch.countedInert(owner, name);
+        if (countLookupNative(owner, name, desc) == LATE_COUNT) {
+            throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
+        }
+    }
+
+    private static native int countLookupNative(String owner, String name, String desc);
+
+    /** The lookup last counted by {@link #countLookup} ended, as reviewed ({@code proven}) or not. */
+    static native void settleLookupNative(boolean proven);
 
     /**
      * {@link #countInert} for a call whose answer the caller makes itself: a value the mod can use,

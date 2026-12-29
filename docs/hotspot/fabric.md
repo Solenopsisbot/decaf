@@ -438,6 +438,30 @@ not cover work the body hands to a thread that was already running, or its file 
 own rules. With `--fabric-epoch-ladder`, `fabric_first_game_touch.outcomes` has a `delayed task's count`
 row: `proven_complete` or `not_proven`. A proven count has no row in `fabric_hold_causes`.
 
+The other count that can wait is a class-file lookup by Ksyxis 1.4.6's config plugin. It calls
+`getClassNode(target, false, 7)` for each target of its mixins and uses only whether that found a
+class. `KsyxisLookups.java` lists its 21 server targets: 4 are in the 26.3 server jar, 17 are not.
+Each lookup is still counted, and the plugin's decisions stay as uncertain as before. It closes the
+hold unless all of this holds:
+
+- the caller is that release's `KPlugin`, by the SHA-256 of its unwoven class, in a plugin window on the
+  dispatch thread, before anything is held;
+- the receiver is Decaf's own service, and the name, flag and reader flags are exactly the listed ones;
+- the launch is the pinned 26.3 dedicated server;
+- the listed class is a shim and no mod's, or neither a shim nor in any selected jar;
+- no jar's `Class-Path` can add another jar (`FabricSources.classPathGap`);
+- the lookup ended as listed: with a node, or with exactly `ClassNotFoundException`.
+
+Any other end closes the hold before the plugin sees it. A pack whose jars have `Class-Path` links
+needs an install view to show them absent. Only a declared standalone dedicated server
+can use this proof. The [reference search path](ksyxis-server.sha256) lists the reviewed
+bundle, inner game, bundled libraries (in bundle index order, numbered from zero),
+Loader, its libraries and nested MixinExtras, and the two reference instrumentation jars.
+None adds a manifest link or supplies any of the 17 missing names. These are assumptions
+about the reference, since Decaf runs with shims and cannot inspect the reference server
+at runtime. Recheck the list when changing that launch. A proven lookup keeps its `count_signals` entry and has no row in
+`fabric_hold_causes`.
+
 It needs `decaf.rt.sandbox.GameTouch.possible()`. Without that method nothing is held.
 That signal sees a class only when something names it. A mod can also walk a class's method
 signatures to a game class and initialize it, for example with `Class#getEnumConstants`. So while
@@ -878,8 +902,10 @@ must be told what the folder holds. List it while the game is not running:
 python3 crates/decaf-hotspot/scripts/fabric_install_view.py "$GAME_DIR" > install.txt
 ```
 
-Add `--fabric-install-view install.txt` beside `--fabric-client-version-jar`,
-which it requires. `mods` must hold the jars given to this launch and no
+Add `--fabric-install-view install.txt` to a client with `--fabric-client-version-jar`
+or a declared dedicated server `run` with `--kind fabric` or `--kind preLaunch,main,server`.
+Take the listing before launch. The server bundler can create files under `libraries` and
+`versions`, so neither tree proves a link absent. Session folders remain client-only. `mods` must hold the jars given to this launch and no
 others. Make a new list whenever the folder changes.
 
 The list is UTF-8 text. Every line ends in a newline, and a folder's line

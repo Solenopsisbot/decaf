@@ -60,7 +60,11 @@ pub fn unordered_files() -> Result<Vec<String>, String> {
 
 /// Ask for the bootstrap hold, as a launch with `--fabric-hold-bootstrap-effects` does.
 pub fn ask_hold(asked: bool) {
-    bridge::prelaunch_hold::arm(asked);
+    bridge::prelaunch_hold::arm(asked, false);
+}
+
+pub fn ask_declared_server_hold() {
+    bridge::prelaunch_hold::arm(true, true);
 }
 
 /// Whether a count still waits for its proof, and what set the Rust latch in this session.

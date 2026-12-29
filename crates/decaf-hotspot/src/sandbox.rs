@@ -176,6 +176,16 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: count_file_inert as *mut c_void,
             },
             NativeMethod {
+                name: "countLookupNative".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
+                fn_ptr: count_lookup as *mut c_void,
+            },
+            NativeMethod {
+                name: "settleLookupNative".into(),
+                sig: "(Z)V".into(),
+                fn_ptr: settle_lookup as *mut c_void,
+            },
+            NativeMethod {
                 name: "countValueNative".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J".into(),
                 fn_ptr: count_value as *mut c_void,
@@ -1035,6 +1045,29 @@ extern "system" fn count_file_inert<'l>(
     counted(env, owner, name, desc, FileEffect::Inert, |_, _, _| Ok(()))
 }
 
+/// `Boundary.countLookup`: [`count_file_inert`] for a class-file lookup whose end Java reports to
+/// [`settle_lookup`]. Only what the count says about the game waits (`prelaunch_hold.rs`).
+extern "system" fn count_lookup<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+) -> i32 {
+    counted(env, owner, name, desc, FileEffect::Lookup, |_, _, _| Ok(()))
+}
+
+/// Whether that lookup ended as the reviewed launch's does.
+extern "system" fn settle_lookup<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    proven: jni::sys::jboolean,
+) {
+    native::boundary(&mut env, (), |_| {
+        prelaunch_hold::settle_lookup(proven != 0);
+    });
+}
+
 /// `Boundary.countValue`: [`count_file_inert`] for a call that then hands the mod a value of its
 /// own making (`StdHost::note_counted_value`). Answers `Boundary.sessionSkips` as it was right
 /// before this count, read under the same borrow, so that nothing another thread did can fall in
@@ -1075,6 +1108,8 @@ extern "system" fn count_compared<'l>(
 enum FileEffect {
     Classify(OperandTier),
     Inert,
+    /// [`FileEffect::Inert`], by [`count_lookup`].
+    Lookup,
 }
 
 fn counted<'l>(
@@ -1087,6 +1122,7 @@ fn counted<'l>(
 ) -> i32 {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let seen = std::cell::Cell::new(hold_causes::Seen::default());
+    let waits = std::cell::Cell::new(false);
     let out = bridge::worker_boundary(&mut env, 0, |env| {
         let Ok(call) = member(env, owner, name, desc) else {
             // Nothing says what was skipped.
@@ -1096,10 +1132,17 @@ fn counted<'l>(
         };
         let tier = match &effect {
             FileEffect::Classify(tier) => Some(*tier),
-            FileEffect::Inert => None,
+            FileEffect::Inert | FileEffect::Lookup => None,
         };
-        let permit = prelaunch_hold::counted(env, &call, tier);
-        seen.set(prelaunch_hold::count_seen(&call, tier));
+        waits.set(matches!(effect, FileEffect::Lookup) && prelaunch_hold::await_lookup(&call));
+        let permit = if waits.get() {
+            // Nothing is held yet, so there is nothing to keep.
+            prelaunch_hold::Permit::Release
+        } else {
+            let permit = prelaunch_hold::counted(env, &call, tier);
+            seen.set(prelaunch_hold::count_seen(&call, tier));
+            permit
+        };
         let body = |s: &mut bridge::State| {
             // A failed receiver lookup must not bypass the normal count or its effects.
             let compared = s.host().compared_numbers();
@@ -1114,7 +1157,7 @@ fn counted<'l>(
             bridge::attribute_member(s, &call);
             match effect {
                 FileEffect::Classify(tier) => s.model_context().note_counted_call(&call, tier),
-                FileEffect::Inert => {}
+                FileEffect::Inert | FileEffect::Lookup => {}
             }
             // Realpack-r20: a counted property writer disables the audited Fabric API entries.
             s.fabric_api_audit.note_counted(&call.owner, &call.name);
@@ -1155,6 +1198,10 @@ fn counted<'l>(
             }
         }
     });
+    if waits.get() && (out == -2 || env.exception_check().unwrap_or(true)) {
+        // The lookup will not run, so Java has no end to report.
+        prelaunch_hold::settle_lookup(false);
+    }
     hold_causes::count_shape(&env, seen.get(), out);
     if let Some(t0) = t0 {
         crate::scale::bridge_prof::record_sandbox_count(t0.elapsed().as_nanos() as u64);

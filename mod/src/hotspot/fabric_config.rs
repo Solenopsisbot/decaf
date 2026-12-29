@@ -352,6 +352,14 @@ impl FabricConfig {
         Ok(())
     }
 
+    pub fn declared_server(&self) -> bool {
+        self.declared_tmpdir && self.use_server_arguments && self.client_version.is_none()
+    }
+
+    pub fn has_session_folders(&self) -> bool {
+        !self.session_folders.is_empty()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
             && self.session_folders.is_empty()

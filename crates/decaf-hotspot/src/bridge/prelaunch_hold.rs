@@ -28,6 +28,11 @@
 //! `ModThreads.closeSelection` proves its end ([`settle_awaited`]) it is as good as a touch, and
 //! without a proof it becomes one. The count itself, and all the body does, stay as they are.
 //!
+//! The other count that can wait is that of a class-file lookup whose caller uses only whether the
+//! file exists (`KsyxisLookups.java` proves the caller, the name and what supplies it). It waits
+//! only while the lookup runs. [`settle_lookup`] then says whether it ended as in the real game,
+//! before the caller sees the outcome.
+//!
 //! Both latches are sticky from before the mod loader exists and work without `--fabric-epoch-ladder`.
 //! The file native asks before it borrows the state. A thread that learned of another's game use
 //! through any synchronization asks after it, so it sees the latch. Without synchronization
@@ -63,6 +68,8 @@ static FIRST: Mutex<Option<String>> = Mutex::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// This launch asked for the hold, so [`exact_call`] may prove a crossing. Never set otherwise.
 static ARMED: AtomicBool = AtomicBool::new(false);
+// Only a declared standalone server has the reference class path for Ksyxis.
+static DECLARED_SERVER: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// This thread is inside a crossing [`exact_call`] permitted.
@@ -71,6 +78,35 @@ thread_local! {
 
 /// The count of a delayed or periodic task: owner, name, descriptor.
 pub(super) const DELAYED_TASK: [&str; 3] = ["hotspot", "scheduled delayed/periodic task", "()V"];
+
+/// The lookup whose count can wait: owner, name, descriptor.
+const LOOKUP: [&str; 3] = [
+    "org/spongepowered/asm/service/IClassBytecodeProvider",
+    "getClassNode",
+    "(Ljava/lang/String;ZI)Lorg/objectweb/asm/tree/ClassNode;",
+];
+
+/// The one lookup that waits. The dispatch thread runs it to its end before anything else.
+static LOOKING: Mutex<Lookup> = Mutex::new(Lookup(false));
+
+/// Whether a lookup was counted and has not ended.
+struct Lookup(bool);
+
+impl Lookup {
+    /// False if one waits already, which must then have been lost.
+    fn begin(&mut self) -> bool {
+        !std::mem::replace(&mut self.0, true)
+    }
+
+    /// `unproven` runs before the lookup leaves, as in [`Awaited::settle`]. With none waiting there
+    /// is nothing to prove: such a count was a touch when it was made.
+    fn settle(&mut self, proven: bool, unproven: impl FnOnce()) {
+        if self.0 && !proven {
+            unproven();
+        }
+        self.0 = false;
+    }
+}
 
 /// The counts that wait.
 static AWAITED: Mutex<Awaited> = Mutex::new(Awaited(BTreeSet::new()));
@@ -148,7 +184,9 @@ impl BootstrapPass {
 pub(super) fn reset() {
     ACTIVE.store(false, Ordering::Release);
     ARMED.store(false, Ordering::Release);
+    DECLARED_SERVER.store(false, Ordering::Release);
     awaited().0.clear();
+    looking().0 = false;
     FIRST.lock().unwrap_or_else(|e| e.into_inner()).take();
     TOUCHED.store(false, Ordering::Release);
 }
@@ -170,7 +208,8 @@ fn first_touch(why: String) {
 }
 
 /// Say, before the loader opens, whether this launch asked for the hold.
-pub(crate) fn arm(asked: bool) {
+pub(crate) fn arm(asked: bool, declared_server: bool) {
+    DECLARED_SERVER.store(asked && declared_server, Ordering::Release);
     ARMED.store(asked, Ordering::Release);
 }
 
@@ -399,9 +438,49 @@ pub(crate) fn settle_awaited(task: u64, proven: bool) {
     awaited().settle(task, proven, unproven);
 }
 
+fn looking() -> std::sync::MutexGuard<'static, Lookup> {
+    LOOKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_lookup(call: &MethodRef) -> bool {
+    [&call.owner, &call.name, &call.descriptor]
+        .into_iter()
+        .eq(LOOKUP)
+}
+
+/// Let the count of the lookup `call`, which is about to run, wait for its end. False if it may
+/// not: count it as any other. Like every proof here it is the dispatch thread's alone, and it
+/// comes during selection, when nothing is held.
+pub(crate) fn await_lookup(call: &MethodRef) -> bool {
+    let waits = ARMED.load(Ordering::Acquire)
+        && DECLARED_SERVER.load(Ordering::Acquire)
+        && !ACTIVE.load(Ordering::Acquire)
+        && !super::in_task_window()
+        && super::THREAD_CONTEXT.get() == ThreadContext::Ready
+        && is_lookup(call)
+        && looking().begin();
+    if waits {
+        signal(call, None);
+    }
+    waits
+}
+
+/// Java's word on the lookup that waits: whether it ended as in the real game.
+pub(crate) fn settle_lookup(proven: bool) {
+    looking().settle(proven, || {
+        let call = MethodRef {
+            owner: LOOKUP[0].into(),
+            name: LOOKUP[1].into(),
+            descriptor: LOOKUP[2].into(),
+        };
+        touch(|| format!("count of {}#{}", call.owner, call.name));
+        hold_causes::count(&call, None);
+    });
+}
+
 /// Whether a count waits, and the latch's first cause, for `threads_test_support`.
 pub(crate) fn state_for_tests() -> (bool, Option<String>) {
-    let waiting = !awaited().0.is_empty();
+    let waiting = !awaited().0.is_empty() || looking().0;
     (
         waiting,
         FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -420,6 +499,10 @@ fn untouched(env: &mut JNIEnv) -> bool {
     // Before the latch: a count without a proof sets it, and only then leaves the list.
     if !awaited().0.is_empty() {
         unproven();
+        return false;
+    }
+    if looking().0 {
+        settle_lookup(false);
         return false;
     }
     if TOUCHED.load(Ordering::Acquire) {
@@ -522,12 +605,17 @@ pub(crate) fn file(env: &mut JNIEnv, call: &MethodRef) -> Permit {
     keep_if_untouched(env)
 }
 
+/// The report's row for a count that is not harmless, whether or not it can wait.
+fn signal(call: &MethodRef, tier: Option<OperandTier>) {
+    crate::game_init_trace::count_signal(|| {
+        format!("{tier:?} {}#{}{}", call.owner, call.name, call.descriptor)
+    });
+}
+
 /// The permit for a counted call. Ask before borrowing the state.
 pub(crate) fn counted(env: &mut JNIEnv, call: &MethodRef, tier: Option<OperandTier>) -> Permit {
     if !harmless_count(call, tier) {
-        crate::game_init_trace::count_signal(|| {
-            format!("{tier:?} {}#{}{}", call.owner, call.name, call.descriptor)
-        });
+        signal(call, tier);
         touch(|| format!("count of {}#{}", call.owner, call.name));
     }
     keep_if_untouched(env)
@@ -1004,6 +1092,45 @@ mod tests {
         assert!(!settle(&mut list, 3, true), "a task nobody counted");
         assert!(!settle(&mut list, 2, false));
         assert!(list.0.is_empty());
+    }
+
+    #[test]
+    fn a_lookup_is_a_touch_unless_it_ended_as_reviewed() {
+        let settle = |lookup: &mut Lookup, proven| {
+            let mut touched = false;
+            lookup.settle(proven, || touched = true);
+            assert!(!lookup.0, "it has ended");
+            touched
+        };
+        let mut lookup = Lookup(false);
+        assert!(lookup.begin());
+        assert!(!settle(&mut lookup, true));
+        assert!(lookup.begin());
+        assert!(settle(&mut lookup, false));
+        // A second one that begins before the first ended is a touch where it is counted.
+        assert!(lookup.begin() && !lookup.begin());
+        assert!(settle(&mut lookup, false));
+        assert!(!settle(&mut lookup, false), "none waits");
+        // Its cause in the report is an ordinary count's, and no other member can wait.
+        let [owner, name, descriptor] = LOOKUP;
+        let call = loader_ref(owner, name, descriptor);
+        assert!(is_lookup(&call));
+        assert!(
+            !harmless_count(&call, None),
+            "the member alone proves nothing"
+        );
+        let two = "(Ljava/lang/String;Z)Lorg/objectweb/asm/tree/ClassNode;";
+        for other in [
+            loader_ref(owner, name, two),
+            loader_ref(owner, "getClassBytes", descriptor),
+            loader_ref(
+                "net/fabricmc/loader/impl/launch/knot/MixinServiceKnot",
+                name,
+                descriptor,
+            ),
+        ] {
+            assert!(!is_lookup(&other), "{other:?}");
+        }
     }
 
     #[test]

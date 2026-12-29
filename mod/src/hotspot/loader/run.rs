@@ -615,7 +615,10 @@ pub(crate) fn run<'vm>(
                 crate::hotspot::first_touch::start(env, "before open");
                 game_init_trace::stage(env, Phase::Open, "before open");
             }
-            prelaunch_hold::arm(plan.bootstrap_pass.is_some());
+            prelaunch_hold::arm(
+                plan.bootstrap_pass.is_some(),
+                args.fabric_config.declared_server(),
+            );
             let opened = plan.open(env, &jfacts).and_then(|()| {
                 if args.fabric_config.declared_tmpdir {
                     verify_tmpdir(env, args.fabric_config.launch.get(), client)?;

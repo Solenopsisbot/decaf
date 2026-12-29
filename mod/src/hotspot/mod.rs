@@ -295,12 +295,6 @@ fn parse_args() -> Args {
         a.config_error =
             Some("--fabric-config and --fabric-load-late require Fabric run or ticks without --facts-json".into());
     }
-    if a.fabric_config.install_view.is_some() && a.fabric_config.client_version.is_none() {
-        // A bad client jar has its own error.
-        a.config_error.get_or_insert_with(|| {
-            "--fabric-install-view requires --fabric-client-version-jar".into()
-        });
-    }
     if let Err(error) = a.fabric_config.check_session_folders() {
         // A list that could not be read has its own error.
         a.config_error.get_or_insert(error);
@@ -395,6 +389,17 @@ fn parse_args() -> Args {
         a.fabric_config.undeclared_reason = a.fabric_config.use_server_arguments.then_some(reason);
     } else {
         a.fabric_config.declared_tmpdir = true;
+    }
+    if a.fabric_config.install_view.is_some() && a.fabric_config.client_version.is_none() {
+        if a.cmd != "run" || !a.fabric_config.declared_server() {
+            a.config_error.get_or_insert_with(|| {
+                "--fabric-install-view requires --fabric-client-version-jar or a declared Fabric server run".into()
+            });
+        } else if a.fabric_config.has_session_folders() {
+            a.config_error.get_or_insert_with(|| {
+                "--fabric-session-folder requires --fabric-client-version-jar".into()
+            });
+        }
     }
     a
 }

@@ -160,12 +160,15 @@ final class FabricInstall {
      * Fabric Loader starts. Only a plain path in the game folder can be shown absent: the JDK
      * decodes an escape after it resolves the URL, so an escaped name is another file.
      */
-    boolean absent(URL url) {
+    boolean absent(URL url, boolean bundledServer) {
         String authority = url.getAuthority();
         String path = url.getPath();
         if (!url.getProtocol().equals("file") || authority != null && !authority.isEmpty()
                 || url.getQuery() != null || url.getRef() != null || !path.startsWith(GAME)) return false;
         path = path.substring(GAME.length());
+        // The server bundler writes below these roots after the listing is taken.
+        if (bundledServer && (path.equals("libraries") || path.startsWith("libraries/")
+                || path.equals("versions") || path.startsWith("versions/"))) return false;
         if (!plain(path) || !path.chars().allMatch(c -> c > ' ' && c < 0x7f && c != '%' && c != '\\')
                 || placed.contains(path)) return false;
         for (int slash = path.indexOf('/');; slash = path.indexOf('/', slash + 1)) {

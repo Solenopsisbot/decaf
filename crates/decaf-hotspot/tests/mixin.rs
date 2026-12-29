@@ -16005,6 +16005,85 @@ public class ThingMixin {
     );
 }
 
+/// The hold's rule for Ksyxis' lookups goes by the plugin's bytes, not its name. A class of that
+/// name that asks the same question is any other plugin: the lookup closes the hold, and every
+/// count and decision is what it is without the option.
+#[test]
+fn a_plugin_that_only_has_ksyxis_name_closes_the_hold() {
+    let work = work("ksyxis-name");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let mc = write(
+        &work
+            .0
+            .join("shims/net/minecraft/server/MinecraftServer.java"),
+        "package net.minecraft.server; public class MinecraftServer {}",
+    );
+    javac(&[], &[mc], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x0021 net/minecraft/server/MinecraftServer java/lang/Object\n",
+    )
+    .unwrap();
+    let plug = plugin(
+        "",
+        r#"try { org.spongepowered.asm.service.MixinService.getService().getBytecodeProvider()
+                   .getClassNode("net.minecraft.server.MinecraftServer", false, 7); return true; }
+           catch (ClassNotFoundException e) { return false; }
+           catch (Exception e) { throw new RuntimeException(e); }"#,
+    )
+    .replace("package demo;", "package ru.vidtu.ksyxis.platform;")
+    .replace("class Plug ", "class KPlugin ");
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+        ("demo/Observe.java", OBSERVE),
+        ("ru/vidtu/ksyxis/platform/KPlugin.java", &plug),
+    ]);
+    let jar = rt.jar(
+        "named.jar",
+        json!({"schemaVersion":1,"id":"ksyxis","version":"1.4.6","mixins":["k.mixins.json"],
+               "entrypoints":{"main":["demo.Observe::run"]}}),
+        &[
+            "demo/Target",
+            "demo/mixin/OnlyMixin",
+            "demo/Observe",
+            "ru/vidtu/ksyxis/platform/KPlugin",
+        ],
+        vec![(
+            "k.mixins.json",
+            br#"{"package":"demo.mixin","plugin":"ru.vidtu.ksyxis.platform.KPlugin","mixins":["OnlyMixin"]}"#.to_vec(),
+        )],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let launch = |hold: &[&str]| {
+        let mut args = vec!["--fabric-epoch-ladder"];
+        args.extend(hold);
+        let stage = "preLaunch,main,server";
+        rt.run_output(&work.0, &[&jar], stage, &parent, "", &args).0
+    };
+    let (plain, held) = (launch(&[]), launch(&["--fabric-hold-bootstrap-effects"]));
+    let member = "org/spongepowered/asm/service/IClassBytecodeProvider\
+        #getClassNode(Ljava/lang/String;ZI)Lorg/objectweb/asm/tree/ClassNode;";
+    let causes = |report: &Value| -> u64 {
+        let rows = report["fabric_hold_causes"]["rust"].as_array().unwrap();
+        rows.iter()
+            .filter(|row| row["door"] == "count" && row["member"] == member)
+            .map(|row| row["count"].as_u64().unwrap())
+            .sum()
+    };
+    assert!(causes(&held) > 0, "{held}");
+    assert_eq!(causes(&held), causes(&plain), "{held}");
+    assert_eq!(held["fabric_bootstrap_hold"]["held"], false, "{held}");
+    assert_eq!(held["unknown_host_calls"], plain["unknown_host_calls"]);
+    assert_eq!(
+        held["mixin"]["plugin_decisions"],
+        plain["mixin"]["plugin_decisions"]
+    );
+}
+
 /// P2-3(b): a plugin looking up a game class via `Class.forName`, `IClassProvider.findClass`, or
 /// `ClassLoader.loadClass` when answered from a shim or missing must be counted and taint only
 /// that plugin, while `net.fabricmc.api.EnvType` and mod classes stay uncounted.

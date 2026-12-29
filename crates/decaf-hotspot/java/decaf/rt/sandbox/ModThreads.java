@@ -116,6 +116,7 @@ public final class ModThreads {
     private static native void fileAwaitedNative(long task);
     /** Whether this launch may hold its bootstrap effects, so that an awaited count's proof matters. */
     private static native boolean holdAsksAwaitedNative();
+    static boolean holdAsked() { return holdAsksAwaitedNative(); }
     /** {@link #recordAttributedCountNative} for a delayed task whose proof {@link #closeSelection} brings. */
     private static native void recordAwaitedCountNative(long sessionId, String[] modIds, long taskId);
     /** The proof for {@code taskId}'s count. False means that there is none. */

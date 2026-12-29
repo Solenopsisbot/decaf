@@ -78,6 +78,11 @@ fn possible_game_use_is_sticky_and_needs_no_trace() {
     run_probe("sandbox", "GamePossibleProbe", "passed");
 }
 
+#[test]
+fn only_the_reviewed_ksyxis_lookups_are_known() {
+    run_probe("fabric", "KsyxisLookupsProbe", "passed");
+}
+
 fn run_probe(package: &str, probe: &str, expected: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let java = root.join("java");

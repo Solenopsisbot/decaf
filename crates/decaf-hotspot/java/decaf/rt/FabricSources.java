@@ -162,6 +162,10 @@ public final class FabricSources {
      * {@code mixinRows} are the launch's selected configs ({@code Weaving.open}).
      */
     public String classPathGap(ModClassLoader loader, String[] mixinRows) {
+        return classPathGap(loader, mixinRows, false);
+    }
+
+    public String classPathGap(ModClassLoader loader, String[] mixinRows, boolean bundledServer) {
         URL[] urls = loader.getURLs();
         if (urls.length != sources.size()) return "unmapped jar";
         var locations = new HashSet<String>();
@@ -196,7 +200,7 @@ public final class FabricSources {
                     return "relocated link in " + shown.getPath();
                 }
                 if (target != null) continue;
-                if (install == null || !install.absent(presented.get(i))) return "unproven link in " + shown.getPath();
+                if (install == null || !install.absent(presented.get(i), bundledServer)) return "unproven link in " + shown.getPath();
                 absent++;
             }
             if (absent == 0) continue;
