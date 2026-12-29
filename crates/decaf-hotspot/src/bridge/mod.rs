@@ -8901,6 +8901,15 @@ impl State {
             self.backend.host().clear_block_number_proof();
             return Err(error);
         }
+        if let Err(error) =
+            self.offer_item_attributes(env, &route, receiver.as_ref(), raw_arguments, &args)
+        {
+            self.backend.host().clear_non_block_items();
+            self.backend.host().clear_block_number_proof();
+            self.backend.host().clear_tool_material();
+            self.backend.host().clear_item_attributes();
+            return Err(error);
+        }
         // Either answer, `Err` included, reaches the clear below before `?` leaves.
         let answer: Result<Value, Fail> = 'answer: {
             if route.simple_registry_factory() {
@@ -8926,6 +8935,7 @@ impl State {
         self.backend.host().clear_non_block_items();
         self.backend.host().clear_block_number_proof();
         self.backend.host().clear_tool_material();
+        self.backend.host().clear_item_attributes();
         self.backend.account_registration_effects(&route);
         let answer = answer?;
         self.translation_made(env, &route, raw_arguments, &answer)?;

@@ -165,6 +165,22 @@ impl StdHost {
         }
     }
 
+    /// `ToolMaterial.<name>.attackDamageBonus()` where 26.3's value is known and `constant` is
+    /// that very constant ([`Self::is_tool_material_constant`]). `None` for anything else, another
+    /// vanilla constant included.
+    pub fn tool_material_constant_attack_bonus(
+        &self,
+        constant: &HostRef,
+        name: &str,
+    ) -> Option<f32> {
+        if !self.is_tool_material_constant(constant)
+            || constant_name(&self.tool_material, &Value::Host(constant.clone())) != Some(name)
+        {
+            return None;
+        }
+        row(name).map(|row| row.attack as f32)
+    }
+
     /// `incorrectBlocksForDrops()` and `repairItems()` of a vanilla constant: the very key its
     /// `BlockTags` or `ItemTags` field holds, which `<clinit>` read to make the constant. `None`
     /// (so the call is counted) for a jar's own material, or when a selected game Mixin may
@@ -327,6 +343,16 @@ mod tests {
         set_constant_for_test(&mut host.tool_material, "GOLD", gold.clone());
         assert!(host.is_tool_material_constant(handle(&iron)));
         assert!(!host.is_tool_material_constant(handle(&own)));
+        let bonus = |host: &StdHost, value: &Value, name: &str| {
+            host.tool_material_constant_attack_bonus(handle(value), name)
+        };
+        assert_eq!(bonus(&host, &iron, "IRON"), Some(2.0));
+        assert_eq!(bonus(&host, &gold, "GOLD"), Some(0.0));
+        // The code named one constant and the object is another, or is none.
+        assert_eq!(bonus(&host, &gold, "IRON"), None);
+        assert_eq!(bonus(&host, &iron, "DIAMOND"), None);
+        assert_eq!(bonus(&host, &iron, "MINE"), None);
+        assert_eq!(bonus(&host, &own, "IRON"), None);
         let equals =
             |host: &StdHost, a: &Value, b: &Value| host.tool_material_constant_equals(handle(a), b);
         assert_eq!(equals(&host, &iron, &iron), Some(true));
@@ -339,6 +365,7 @@ mod tests {
         assert_eq!(host.unknown_host_call_count(), 1);
         host.install_game_mixins(crate::runtime::GameMixins::Pending);
         assert!(!host.is_tool_material_constant(handle(&iron)));
+        assert_eq!(bonus(&host, &iron, "IRON"), None);
         assert_eq!(equals(&host, &iron, &iron), None);
         host.invoke_instance(&repair, &iron, &[]).unwrap();
         assert_eq!(host.unknown_host_call_count(), 2);

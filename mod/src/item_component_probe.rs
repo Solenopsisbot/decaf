@@ -16,6 +16,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
+use mod_api::serde_json::Value;
 use mod_api::{Identifier, ServerHost, Tag};
 
 use crate::LOG;
@@ -36,8 +37,9 @@ const CANARIES: [&str; 14] = [
     "minecraft:respawn_anchor",
     "minecraft:stick",
     "minecraft:air",
-    "farmersdelight:skillet",
+    SKILLET,
 ];
+const SKILLET: &str = "farmersdelight:skillet";
 
 const MODIFIERS: &str = "minecraft:attribute_modifiers";
 /// Every item should have this one, so its absence means the item's defaults are not readable.
@@ -119,11 +121,13 @@ pub(crate) fn at_server_start(
     host: &dyn ServerHost,
     first_server: bool,
     server_data: &Reading,
+    declared: impl FnOnce(&str) -> Option<Value>,
 ) -> Option<Items> {
     if !wanted(first_server, server_data) {
         return None;
     }
-    let (items, took) = read(host);
+    let (items, took, status) = read(host, declared(SKILLET).as_ref());
+    log::info!("{LOG}: {SKILLET} modifier comparison at server start: {status}");
     log::info!(
         "{LOG}: item defaults at server start ({} us): {}",
         took.as_micros(),
@@ -133,7 +137,12 @@ pub(crate) fn at_server_start(
 }
 
 /// The reading at the first server's first level load, logged beside the one at its start.
-pub(crate) fn at_first_level(host: &dyn ServerHost, server_data: &Reading, start: Option<&Items>) {
+pub(crate) fn at_first_level(
+    host: &dyn ServerHost,
+    server_data: &Reading,
+    start: Option<&Items>,
+    declared: impl FnOnce(&str) -> Option<Value>,
+) {
     if !wanted(true, server_data) {
         if start.is_some() {
             log::info!(
@@ -142,7 +151,8 @@ pub(crate) fn at_first_level(host: &dyn ServerHost, server_data: &Reading, start
         }
         return;
     }
-    let (items, took) = read(host);
+    let (items, took, status) = read(host, declared(SKILLET).as_ref());
+    log::info!("{LOG}: {SKILLET} modifier comparison at first level load: {status}");
     log::info!(
         "{LOG}: item defaults at first level load ({} us): {}",
         took.as_micros(),
@@ -150,19 +160,89 @@ pub(crate) fn at_first_level(host: &dyn ServerHost, server_data: &Reading, start
     );
 }
 
-fn read(host: &dyn ServerHost) -> (Items, Duration) {
+/// Compare the SDK's default with the list we actually submitted, never with a table of stats.
+/// Differences can also come from another mod, or from a codec normalizing the representation.
+fn compare_declaration(
+    expected: Option<&Value>,
+    control: Control,
+    value: Option<&Tag>,
+) -> &'static str {
+    let Some(Value::Array(entries)) = expected else {
+        return "no declared list";
+    };
+    if control != Control::Present {
+        return "no reliable control";
+    }
+    let Some(Tag::List(live)) = value else {
+        return "no live list";
+    };
+    if live.len() != entries.len() {
+        return "different lengths";
+    }
+    if live.len() > ENTRY_LIMIT {
+        return "above comparison limit";
+    }
+    if live.is_empty() {
+        return "both empty";
+    }
+    for (entry, tag) in entries.iter().zip(live) {
+        let (Value::Object(fields), Tag::Compound(compound)) = (entry, tag) else {
+            return "unexpected entry";
+        };
+        if fields.len() != 5 || compound.len() != 5 {
+            return "unexpected fields";
+        }
+        for key in ["type", "id", "operation", "slot"] {
+            let Some(Value::String(text)) = fields.get(key) else {
+                return "unexpected fields";
+            };
+            if tag.get(key) != Some(&Tag::String(text.as_str().into())) {
+                return "different fields or order";
+            }
+        }
+        let Some(amount) = fields
+            .get("amount")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite())
+        else {
+            return "invalid declared amount";
+        };
+        let actual = match tag.get("amount") {
+            Some(Tag::Double(bits)) => f64::from_bits(*bits),
+            Some(Tag::Float(bits)) => f64::from(f32::from_bits(*bits)),
+            Some(Tag::Byte(n)) => f64::from(*n),
+            Some(Tag::Short(n)) => f64::from(*n),
+            Some(Tag::Int(n)) => f64::from(*n),
+            Some(Tag::Long(n)) if n.unsigned_abs() <= 1 << 53 => *n as f64,
+            _ => return "uncomparable amount",
+        };
+        if actual.to_bits() != amount.to_bits() {
+            return "different amount";
+        }
+    }
+    "ordered fields and amounts match"
+}
+
+fn read(host: &dyn ServerHost, expected: Option<&Value>) -> (Items, Duration, &'static str) {
     let started = Instant::now();
+    let mut status = "not measured";
     let items = read_with(
+        |id, control, value| {
+            if id == SKILLET {
+                status = compare_declaration(expected, control, value);
+            }
+        },
         |id| host.item_key(id),
         |item, component| host.item_default_component(item, component),
         || started.elapsed(),
     );
-    (items, started.elapsed())
+    (items, started.elapsed(), status)
 }
 
 /// At most three host reads for each canary. The first panic ends the reading: a host that lacks
 /// these reads would otherwise print one panic message per item.
 fn read_with<K: Copy>(
+    mut observe: impl FnMut(&str, Control, Option<&Tag>),
     find: impl Fn(&Identifier) -> Option<K>,
     component: impl Fn(K, &str) -> Option<Tag>,
     spent: impl Fn() -> Duration,
@@ -187,6 +267,7 @@ fn read_with<K: Copy>(
             };
             stage = "attribute modifiers";
             let value = component(key, MODIFIERS);
+            observe(name, control, value.as_ref());
             let mut hasher = DefaultHasher::new();
             value.hash(&mut hasher);
             Item::Read {
@@ -465,6 +546,7 @@ mod tests {
     fn game(values: &[(&'static str, Option<Tag>)]) -> Items {
         let values: BTreeMap<_, _> = values.iter().cloned().collect();
         read_with(
+            |_, _, _| {},
             |id| {
                 values
                     .keys()
@@ -653,6 +735,7 @@ mod tests {
             (Some(Tag::Long(1024)), "no value"),
         ] {
             let items = read_with(
+                |_, _, _| {},
                 |_| Some(()),
                 |(), component| (component == CONTROL).then(|| control.clone()).flatten(),
                 || Duration::ZERO,
@@ -665,6 +748,7 @@ mod tests {
     fn the_first_panic_ends_the_reading() {
         let reads = Cell::new(0);
         let items = read_with(
+            |_, _, _| {},
             |id| Some(id.as_str() == AXE),
             |is_axe, _| {
                 reads.set(reads.get() + 1);
@@ -685,6 +769,7 @@ mod tests {
     fn no_item_is_started_past_the_budget() {
         let found = Cell::new(0);
         let items = read_with(
+            |_, _, _| {},
             |_| {
                 found.set(found.get() + 1);
                 None::<()>
@@ -736,12 +821,66 @@ mod tests {
 
     #[test]
     fn a_host_without_the_reads_is_a_status_and_a_closed_gate_reads_nothing() {
-        let (items, _) = read(&NoReads);
+        let (items, _, status) = read(&NoReads, None);
+        assert_eq!(status, "not measured");
         assert_eq!(items.0[0], Item::Panicked("item lookup"));
         assert!(items.0[1..].iter().all(|item| *item == Item::NotRead));
         assert_eq!(
-            at_server_start(&NoReads, true, &Ok(Counts::default())),
+            at_server_start(&NoReads, true, &Ok(Counts::default()), |_| panic!(
+                "closed gate consulted declaration"
+            )),
             None
+        );
+    }
+
+    fn declared_weapon() -> Value {
+        mod_api::serde_json::json!([
+            {"type":"minecraft:attack_damage","id":"private_pack:secret_id","amount":8.0,
+             "operation":"add_value","slot":"mainhand"},
+            {"type":"minecraft:attack_speed","id":"private_pack:secret_id","amount":-3.1,
+             "operation":"add_value","slot":"mainhand"}
+        ])
+    }
+
+    #[test]
+    fn declaration_comparison_checks_order_control_and_exact_amounts() {
+        let declared = declared_weapon();
+        let compare =
+            |live: &Tag| compare_declaration(Some(&declared), Control::Present, Some(live));
+        assert_eq!(compare(&weapon(8.0)), "ordered fields and amounts match");
+        assert_eq!(compare(&weapon(8.0_f64.next_up())), "different amount");
+        let Tag::List(mut rows) = weapon(8.0) else {
+            unreachable!()
+        };
+        rows.reverse();
+        assert_eq!(
+            compare(&Tag::List(rows.clone())),
+            "different fields or order"
+        );
+        rows.pop();
+        assert_eq!(compare(&Tag::List(rows)), "different lengths");
+        assert_eq!(
+            compare_declaration(None, Control::Present, Some(&weapon(8.0))),
+            "no declared list"
+        );
+        assert_eq!(
+            compare_declaration(Some(&declared), Control::Absent, Some(&weapon(8.0))),
+            "no reliable control"
+        );
+        assert_eq!(
+            compare_declaration(Some(&declared), Control::Present, None),
+            "no live list"
+        );
+        let mut wrong = declared.clone();
+        wrong[0]["id"] = Value::from("private_pack:other");
+        assert_eq!(
+            compare_declaration(Some(&wrong), Control::Present, Some(&weapon(8.0))),
+            "different fields or order"
+        );
+        let empty = Value::Array(vec![]);
+        assert_eq!(
+            compare_declaration(Some(&empty), Control::Present, Some(&Tag::List(vec![]))),
+            "both empty"
         );
     }
 
@@ -750,15 +889,21 @@ mod tests {
     fn the_public_reads_are_used() {
         let mut host = mod_api::testing::FakeHost::new();
         host.registries
-            .resolve_items([AXE, WAXED].map(|id| Identifier::parse(id).unwrap()))
+            .resolve_items([AXE, WAXED, SKILLET].map(|id| Identifier::parse(id).unwrap()))
             .expect("resolve test items");
         host.registries
             .item_component(AXE, MODIFIERS, weapon(8.0))
-            .item_component(WAXED, MODIFIERS, Tag::List(vec![]));
-        let (items, _) = read(&host);
+            .item_component(WAXED, MODIFIERS, Tag::List(vec![]))
+            .item_component(SKILLET, MODIFIERS, weapon(8.0));
+        let (items, _, status) = read(&host, Some(&declared_weapon()));
+        assert_eq!(status, "ordered fields and amounts match");
         assert_eq!(
             items,
-            game(&[(AXE, Some(weapon(8.0))), (WAXED, Some(Tag::List(vec![])))])
+            game(&[
+                (AXE, Some(weapon(8.0))),
+                (WAXED, Some(Tag::List(vec![]))),
+                (SKILLET, Some(weapon(8.0)))
+            ])
         );
     }
 }

@@ -3997,6 +3997,8 @@ mod tests {
             "clean_primitive_args",
             // The next tool helper's material fields (`tool_inputs.rs`), cleared when it returns.
             "tool_inputs",
+            // The next `attributes` call's exact list (`item_attributes.rs`), cleared the same way.
+            "item_attributes",
             "counted_sites",
             "counted_sites_overflowed",
             // Round 20: class names and Mixin config paths, no objects.

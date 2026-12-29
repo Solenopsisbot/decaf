@@ -20,6 +20,18 @@
 use super::*;
 use jni::objects::{GlobalRef, JValueOwned};
 
+#[cfg(test)]
+mod farmers_delight;
+
+// The SDK mirror excludes crate test modules, even in its own tests. Install the
+// observer only for the real-jar test on the thread dispatching its entrypoints.
+#[cfg(test)]
+type ListObserver = fn(&mut JNIEnv, Option<&JObject>) -> Result<(), Fail>;
+#[cfg(test)]
+thread_local! {
+    static OBSERVER: std::cell::Cell<Option<ListObserver>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) const MODIFIER: &str = "net/minecraft/world/entity/ai/attributes/AttributeModifier";
 const OPERATION: &str = "net/minecraft/world/entity/ai/attributes/AttributeModifier$Operation";
 const ATTRIBUTES: &str = "net/minecraft/world/entity/ai/attributes/Attributes";
@@ -241,11 +253,13 @@ pub(crate) enum Call<'l> {
     /// `Builder.add(...)`: `entries.add(new Entry(...)); return this` (offsets 0..19 / 0..21).
     Add {
         receiver: JObject<'l>,
+        id: i64,
         entry: &'static str,
         operands: Vec<JObject<'l>>,
     },
-    /// `Builder.build()`: `new ItemAttributeModifiers(entries.build())`.
-    Build { receiver: JObject<'l> },
+    /// `Builder.build()`: `new ItemAttributeModifiers(entries.build())`. `whole`: the mod's code
+    /// shows every `add` ([`State::list_whole`]).
+    Build { receiver: JObject<'l>, whole: bool },
     /// `Entry.<init>(holder, modifier, slot)`: `this(holder, modifier, slot,
     /// Display.attributeModifiers())`.
     DefaultEntry {
@@ -279,6 +293,36 @@ pub(super) fn counted_total(env: &mut JNIEnv) -> Result<usize, Fail> {
     })
 }
 
+/// `Builder.add`'s `entries.add(new Entry(...))`.
+fn add_entry(
+    env: &mut JNIEnv,
+    builder: &JObject,
+    entry: &str,
+    operands: &[JObject],
+) -> Result<(), Fail> {
+    let args: Vec<_> = operands.iter().map(JValue::Object).collect();
+    // The entry's own constructor route answers or refuses its operands; a counted one would
+    // leave a field-less entry in the list.
+    let before = counted_total(env)?;
+    let made = env.new_object(ENTRY, entry, &args)?;
+    if counted_total(env)? != before {
+        return Err(Fail::Refuse("attribute modifier entry was counted".into()));
+    }
+    let entries = env.get_field(builder, "entries", LIST_BUILDER_DESC)?.l()?;
+    if entries.is_null() {
+        return Err(Fail::Refuse(
+            "attribute modifier builder lost its entries".into(),
+        ));
+    }
+    env.call_method(
+        &entries,
+        "add",
+        format!("(Ljava/lang/Object;){LIST_BUILDER_DESC}"),
+        &[JValue::Object(&made)],
+    )?;
+    Ok(())
+}
+
 /// `createAttributes` once one of its steps was counted: that step's value may stand in the
 /// record, so the answer is the counted call's placeholder, as for any host call that counted a
 /// reference-producing call while it ran (or a counted opaque result when none produced one).
@@ -295,7 +339,13 @@ fn counted_answer<'l>(env: &mut JNIEnv<'l>, before: usize) -> Result<JObject<'l>
 impl<'l> Call<'l> {
     pub(super) fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
         match self {
-            Self::NewBuilder => Ok(env.new_object(IAM_BUILDER, "()V", &[])?),
+            Self::NewBuilder => {
+                #[cfg(test)]
+                if let Some(observe) = OBSERVER.get() {
+                    observe(env, None)?;
+                }
+                Ok(env.new_object(IAM_BUILDER, "()V", &[])?)
+            }
             Self::InitBuilder {
                 receiver,
                 id,
@@ -328,34 +378,22 @@ impl<'l> Call<'l> {
             }
             Self::Add {
                 receiver,
+                id,
                 entry,
                 operands,
             } => {
-                let args: Vec<_> = operands.iter().map(JValue::Object).collect();
-                // The entry's own constructor route answers or refuses its operands; a counted
-                // one would leave a field-less entry in the list.
-                let before = counted_total(env)?;
-                let made = env.new_object(ENTRY, entry, &args)?;
-                if counted_total(env)? != before {
-                    return Err(Fail::Refuse("attribute modifier entry was counted".into()));
+                let added = add_entry(env, &receiver, entry, &operands);
+                if added.is_err() {
+                    // A mod that catches the refusal must not build a list without this entry.
+                    // A Java exception may be pending, so this makes no JNI call.
+                    access(|state| {
+                        state.handles.mark_record(id, 0);
+                        Ok(())
+                    })?;
                 }
-                let entries = env
-                    .get_field(&receiver, "entries", LIST_BUILDER_DESC)?
-                    .l()?;
-                if entries.is_null() {
-                    return Err(Fail::Refuse(
-                        "attribute modifier builder lost its entries".into(),
-                    ));
-                }
-                env.call_method(
-                    &entries,
-                    "add",
-                    format!("(Ljava/lang/Object;){LIST_BUILDER_DESC}"),
-                    &[JValue::Object(&made)],
-                )?;
-                Ok(receiver)
+                added.map(|()| receiver)
             }
-            Self::Build { receiver } => {
+            Self::Build { receiver, whole } => {
                 let entries = env
                     .get_field(&receiver, "entries", LIST_BUILDER_DESC)?
                     .l()?;
@@ -378,6 +416,18 @@ impl<'l> Call<'l> {
                     return Err(Fail::Refuse(
                         "attribute modifiers record was counted".into(),
                     ));
+                }
+                if whole {
+                    retrying(env, |state, env| {
+                        if let Some(id) = state.made_record(env, &built, IAM, kind::IAM)? {
+                            state.handles.mark_known_numbers(id);
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[cfg(test)]
+                if let Some(observe) = OBSERVER.get() {
+                    observe(env, Some(&built))?;
                 }
                 Ok(built)
             }
@@ -618,6 +668,21 @@ const CREATE_ATTRIBUTES_TABLES: [&str; 3] = [
     "net/minecraft/world/entity/EquipmentSlotGroup$1",
 ];
 
+/// The game classes whose 26.3 bytecode [`State::known_attribute_list`] reads a list through.
+#[cfg_attr(not(test), allow(dead_code))]
+const ATTRIBUTE_LIST_CLASSES: [&str; 8] = [
+    IAM,
+    IAM_BUILDER,
+    ENTRY,
+    MODIFIER,
+    OPERATION,
+    DISPLAY,
+    DISPLAY_DEFAULT,
+    GROUP,
+];
+
+use horizon_native_java::ItemAttributeModifier as KnownAttribute;
+
 /// The other game classes whose 26.3 bytecode a tool helper's recorded components stand for
 /// (`horizon_native_java`'s `tool_inputs.rs`), besides `Item.Properties` itself, whose hooked
 /// answers the dispatch notes.
@@ -783,6 +848,230 @@ impl State {
         env.delete_local_ref(name)?;
         env.delete_local_ref(descriptor)?;
         Ok(known)
+    }
+
+    /// Whether the `amount` of the `new AttributeModifier(..)` being answered, with `raw`, comes
+    /// from no counted call: none has answered a number in the session, or the mod's code pushes
+    /// it as a constant, or it is a constant plus the bonus of the vanilla `ToolMaterial` that a
+    /// mod's `static final` field is given by name (`decaf.rt.AttributeNumbers`). The object in the
+    /// field must be the constant of that name, and the sum, made again here from the host's own
+    /// bonus, must be the amount that arrived, bit for bit.
+    fn modifier_amount_known(
+        &mut self,
+        env: &mut JNIEnv,
+        raw: &JObjectArray,
+        amount: f64,
+    ) -> Result<bool, Fail> {
+        if !self.backend.host().is_counted_numeric_answered() {
+            return Ok(true);
+        }
+        let shown = env
+            .call_static_method(
+                "decaf/rt/AttributeNumbers",
+                "evidence",
+                "([Ljava/lang/Object;)[Ljava/lang/Object;",
+                &[JValue::Object(raw)],
+            )?
+            .l()?;
+        if shown.is_null() {
+            return Ok(false);
+        }
+        let shown = JObjectArray::from(shown);
+        if env.get_array_length(&shown)? == 1 {
+            return Ok(true);
+        }
+        let constant = env.get_object_array_element(&shown, 0)?;
+        let constant = env.call_method(&constant, "floatValue", "()F", &[])?.f()?;
+        // The mod's own read of the field has initialized its class.
+        let class = JClass::from(env.get_object_array_element(&shown, 1)?);
+        let field = JString::from(env.get_object_array_element(&shown, 2)?);
+        let field = String::from(env.get_string(&field)?);
+        let name = JString::from(env.get_object_array_element(&shown, 3)?);
+        let name = String::from(env.get_string(&name)?);
+        let ty = format!("L{TOOL_MATERIAL};");
+        let material = env.get_static_field(&class, field, &ty)?.l()?;
+        let Value::Host(material) = self.decode_value(env, &material, &ty)? else {
+            return Ok(false);
+        };
+        Ok(self
+            .backend
+            .host()
+            .tool_material_constant_attack_bonus(&material, &name)
+            .is_some_and(|bonus| f64::from(constant + bonus).to_bits() == amount.to_bits()))
+    }
+
+    /// Whether the mod's code shows every `add` of the list whose `build()` is being answered
+    /// (`decaf.rt.AttributeNumbers`). Not asked while no counted call has answered a number or a
+    /// boolean: the record's constructor marks such a list.
+    fn list_whole(&mut self, env: &mut JNIEnv) -> Result<bool, Fail> {
+        Ok(self.backend.host().is_counted_numeric_answered()
+            && env
+                .call_static_method("decaf/rt/AttributeNumbers", "built", "()Z", &[])?
+                .z()?)
+    }
+
+    /// Pass one builder its complete list for the next dispatch. An absent offer
+    /// still lets the setter withdraw an earlier list. Neither case changes counts.
+    pub(super) fn offer_item_attributes(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        receiver: Option<&Value>,
+        raw: Option<&JObjectArray>,
+        args: &[Value],
+    ) -> Result<(), Fail> {
+        if route.kind != RouteKind::Virtual || !StdHost::takes_item_attributes(&route.member) {
+            return Ok(());
+        }
+        let (Some(receiver), Some(raw), [value]) = (receiver, raw, args) else {
+            return Ok(());
+        };
+        if !java_allocated(receiver) || raw.is_null() || env.get_array_length(raw)? != 1 {
+            return Ok(());
+        }
+        let list = env.get_object_array_element(raw, 0)?;
+        if !list.is_null()
+            && (!self.backend.host().is_counted_numeric_answered()
+                || env
+                    .call_static_method("decaf/rt/AttributeNumbers", "submitted", "()Z", &[])?
+                    .z()?)
+            && let Some(entries) = self.known_attribute_list(env, &list)?
+        {
+            self.backend
+                .host()
+                .offer_item_attributes(&route.member, receiver, value, &entries);
+        }
+        Ok(())
+    }
+
+    /// The entries of `list`, an `ItemAttributeModifiers` these models built, in order, when every
+    /// part of every one is known, and so is that no counted answer left one out
+    /// ([`Self::list_whole`]). `None` otherwise: never a shorter list. An empty list is `Some` of
+    /// none. It reads fields, so it runs no code of a mod and counts nothing.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn known_attribute_list(
+        &mut self,
+        env: &mut JNIEnv,
+        list: &JObject,
+    ) -> Result<Option<Vec<KnownAttribute>>, Fail> {
+        if !self.pinned_fabric_surface()
+            || !self.item_value_surface(env)?
+            || !block_entities::selection_complete(env)
+            || self.mixin_targeted(env, &ATTRIBUTE_LIST_CLASSES)?
+            || !self
+                .made_record(env, list, IAM, kind::IAM)?
+                .is_some_and(|id| self.handles.known_numbers(id))
+        {
+            return Ok(None);
+        }
+        let entries = env.get_field(list, "modifiers", "Ljava/util/List;")?.l()?;
+        // The record's constructor takes any list, and a mod's own would run its code here.
+        if entries.is_null()
+            || !(self.is_instance_of(
+                env,
+                &entries,
+                "com/google/common/collect/RegularImmutableList",
+            )? || self.is_instance_of(
+                env,
+                &entries,
+                "com/google/common/collect/SingletonImmutableList",
+            )?)
+        {
+            return Ok(None);
+        }
+        let size = env.call_method(&entries, "size", "()I", &[])?.i()?;
+        if !(0..=KnownAttribute::MAX_ENTRIES).contains(&size) {
+            return Ok(None);
+        }
+        let mut known = Vec::with_capacity(size as usize);
+        for index in 0..size {
+            let Some(entry) = env.with_local_frame(32, |env| {
+                let entry = env
+                    .call_method(
+                        &entries,
+                        "get",
+                        "(I)Ljava/lang/Object;",
+                        &[JValue::Int(index)],
+                    )?
+                    .l()?;
+                self.known_attribute(env, &entry)
+            })?
+            else {
+                return Ok(None);
+            };
+            known.push(entry);
+        }
+        Ok(Some(known))
+    }
+
+    /// One entry of [`Self::known_attribute_list`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn known_attribute(
+        &mut self,
+        env: &mut JNIEnv,
+        entry: &JObject,
+    ) -> Result<Option<KnownAttribute>, Fail> {
+        if self.made_record(env, entry, ENTRY, kind::ENTRY)?.is_none() {
+            return Ok(None);
+        }
+        let display = env.get_field(entry, "display", DISPLAY_DESC)?.l()?;
+        let default = match &self.item_values.display {
+            Some(shared) => env.is_same_object(&display, shared.as_obj())?,
+            None => false,
+        };
+        let modifier = env.get_field(entry, "modifier", MODIFIER_DESC)?.l()?;
+        let made = self.made_record(env, &modifier, MODIFIER, kind::MODIFIER)?;
+        if !default || !made.is_some_and(|id| self.handles.known_numbers(id)) {
+            return Ok(None);
+        }
+        let amount = env.get_field(&modifier, "amount", "D")?.d()?;
+        let attribute = env.get_field(entry, "attribute", HOLDER_DESC)?.l()?;
+        let attribute = self.decode_value(env, &attribute, HOLDER_DESC)?;
+        let id = env.get_field(&modifier, "id", IDENTIFIER_DESC)?.l()?;
+        let id = self.decode_value(env, &id, IDENTIFIER_DESC)?;
+        // A mod's own holder or identifier object is not one the host knows.
+        let unknown = |value: &Value| {
+            matches!(value, Value::Ref(None))
+                || placeholder_call(value).is_some()
+                || java_allocated(value)
+        };
+        if !amount.is_finite() || unknown(&attribute) || unknown(&id) {
+            return Ok(None);
+        }
+        let operation = env.get_field(&modifier, "operation", OPERATION_DESC)?.l()?;
+        let slot = env.get_field(entry, "slot", GROUP_DESC)?.l()?;
+        let (Some(operation), Some(slot)) = (
+            enum_constant_name(env, &operation)?,
+            enum_constant_name(env, &slot)?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(KnownAttribute {
+            attribute,
+            id,
+            amount,
+            operation,
+            slot,
+        }))
+    }
+
+    /// The handle of `object` when it is the `class` record of `kind` these models filled.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn made_record(
+        &mut self,
+        env: &mut JNIEnv,
+        object: &JObject,
+        class: &str,
+        kind: u8,
+    ) -> Result<Option<i64>, Fail> {
+        if object.is_null() || !self.is_instance_of(env, object, class)? {
+            return Ok(None);
+        }
+        let value = self.decode_value(env, object, &format!("L{class};"))?;
+        Ok(self
+            .handles
+            .id(&value)
+            .filter(|&id| self.handles.record(id) == kind))
     }
 
     /// Give the host the fields of a mod's own `ToolMaterial` for the tool helper of
@@ -1071,6 +1360,15 @@ impl State {
                 if owner == TOOL_MATERIAL && self.tool_numbers_known(env, r, args.unwrap())? {
                     self.handles.mark_known_numbers(id);
                 }
+                if owner == IAM && !self.backend.host().is_counted_numeric_answered() {
+                    self.handles.mark_known_numbers(id);
+                }
+                if owner == MODIFIER {
+                    let amount = values[1].borrow().d()?;
+                    if self.modifier_amount_known(env, args.unwrap(), amount)? {
+                        self.handles.mark_known_numbers(id);
+                    }
+                }
                 Produced::Value(Value::Void, Arc::clone(&route.result))
             } else {
                 return Ok(None);
@@ -1084,11 +1382,13 @@ impl State {
                 let entry = if arity == 3 { ENTRY3 } else { ENTRY4 };
                 Produced::ItemValue(Call::Add {
                     receiver: env.new_local_ref(recv)?,
+                    id,
                     entry,
                     operands,
                 })
             } else if name == "build" && desc == format!("()L{IAM};") && arity == 0 {
                 Produced::ItemValue(Call::Build {
+                    whole: self.list_whole(env)?,
                     receiver: env.new_local_ref(recv)?,
                 })
             } else {
@@ -1113,6 +1413,19 @@ impl State {
 }
 
 const ENTRY4: &str = "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;Lnet/minecraft/world/entity/EquipmentSlotGroup;Lnet/minecraft/world/item/component/ItemAttributeModifiers$Display;)V";
+
+/// `Enum.name()`, final in `java.lang.Enum`; `None` for `null`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn enum_constant_name(env: &mut JNIEnv, constant: &JObject) -> Result<Option<String>, Fail> {
+    if constant.is_null() {
+        return Ok(None);
+    }
+    let name: JString = env
+        .call_method(constant, "name", "()Ljava/lang/String;", &[])?
+        .l()?
+        .into();
+    Ok(Some(String::from(env.get_string(&name)?)))
+}
 
 /// A record component read back from the JVM field: the stored reference itself, or the
 /// primitive as the host's value.

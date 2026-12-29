@@ -869,6 +869,7 @@ mod tests {
             | "cooking_fuel_records"
             | "w1220_entity_data_accessor_identity"
             | "equipment_damage_literals"
+            | "attribute_modifier_numbers"
             | "review_w1220_p4_define_id_on_an_interface_is_not_answered" => {}
             _ => java_sources(&crate_dir.join("src/bridge/fixtures"), &mut sources),
         }
@@ -891,6 +892,7 @@ mod tests {
                 | "fabrics_simple_particles_are_objects_of_its_class"
                 | "the_empty_stack_field_is_one_object"
                 | "equipment_damage_literals"
+                | "attribute_modifier_numbers"
         ) {
             let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
                 std::env::split_paths(&std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap()),
@@ -925,6 +927,10 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/registration/FabricParticleProbe.java"));
             } else if test == "equipment_damage_literals" {
                 javac.arg(crate_dir.join("tests/fixtures/items/EquipmentLiteralsProbe.java"));
+            } else if test == "attribute_modifier_numbers" {
+                javac.arg(crate_dir.join("tests/fixtures/items/AttributeNumbersProbe.java"));
+                javac.arg(crate_dir.join("tests/fixtures/items/AttributeTestLoader.java"));
+                javac.arg(crate_dir.join("tests/fixtures/items/SkilletShapes.java"));
             } else if test == "voxel_shape_for_all_boxes" {
                 javac.arg(crate_dir.join("tests/fixtures/shapes/BoxCollector.java"));
             }
@@ -958,19 +964,21 @@ mod tests {
         } else if let Some(dir) = shims {
             cp.push(dir.join("shims.jar"));
             let libs = std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap();
-            // This isolated loader test compiles no logging/impl (see
-            // java_sources). Give it only its API dependencies. A partial
+            // These isolated loader tests compile no logging/impl (see
+            // java_sources). Give them only their API dependencies. A partial
             // logging stack is correctly rejected by GameLogging.ensure.
             cp.extend(std::env::split_paths(&libs).filter(|path| {
-                test != "game_rule_literal_sites"
-                    || path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            ["brigadier-", "datafixerupper-", "fastutil-", "guava-"]
-                                .iter()
-                                .any(|prefix| name.starts_with(prefix))
-                        })
+                !matches!(
+                    test,
+                    "game_rule_literal_sites" | "attribute_modifier_numbers"
+                ) || path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        ["brigadier-", "datafixerupper-", "fastutil-", "guava-"]
+                            .iter()
+                            .any(|prefix| name.starts_with(prefix))
+                    })
             }));
         }
         if test == "voxel_shape_for_all_boxes" {
@@ -5654,6 +5662,224 @@ mod tests {
             let before = count();
             assert!(run(env, "literal", &head, &iron, true).is_err());
             assert!(count() > before);
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Farmer's Delight's `SkilletItem.createAttributes(material, damage, speed)`, through the real
+    /// `ModClassLoader`: after a counted number the list is still known, because each amount is
+    /// shown to be a constant, or a constant plus the bonus of a vanilla material that the code
+    /// names. One amount that is not shown leaves the whole list unknown.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn attribute_modifier_numbers() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("attribute_modifier_numbers", Some(&dir))
+        else {
+            // The parent already required a successful child with exactly one pass.
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let path = dir.join("facts.txt");
+            let facts = Facts::read(path.to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let probe = "decaf/rt/AttributeNumbersProbe";
+            let holder = "net/minecraft/core/Holder";
+            let ident = "net/minecraft/resources/Identifier";
+            let attributes = "net/minecraft/world/entity/ai/attributes/Attributes";
+            let item = "net/minecraft/world/item/Item";
+            env.call_static_method(probe, "verify", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            let path = env.new_string(path.to_str().unwrap()).unwrap();
+            env.call_static_method(
+                probe,
+                "open",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&path)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+
+            let count = || with(|s| s.unknown_count());
+            let list = |env: &mut JNIEnv, method: &str| {
+                let name = env.new_string(method).unwrap();
+                let built = env
+                    .call_static_method(
+                        probe,
+                        "run",
+                        "(Ljava/lang/String;)Ljava/lang/Object;",
+                        &[JValue::Object(&name)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))
+                    .unwrap_or_else(|error| panic!("{method}: {error}"));
+                assert!(!built.is_null(), "{method}");
+                with(|s| s.known_attribute_list(env, &built)).unwrap()
+            };
+            let amounts = |env: &mut JNIEnv, method: &str| {
+                list(env, method).map(|entries| {
+                    entries
+                        .iter()
+                        .map(|entry| entry.amount.to_bits())
+                        .collect::<Vec<_>>()
+                })
+            };
+            let bits =
+                |amounts: [f64; 3]| Some(amounts.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+            let skillet = bits([7.0, f64::from(-3.1f32), 1.0]);
+            let gold = bits([f64::from(0.1f32), f64::from(-2.0f32), 1.0]);
+
+            // No counted number or boolean yet: every amount is the mod's own.
+            for method in [
+                "skillet",
+                "picked",
+                "copied",
+                "cast",
+                "own",
+                "changed",
+                "chosen",
+                "branched",
+                "reflected",
+            ] {
+                assert_eq!(amounts(env, method), skillet, "{method}");
+            }
+            assert_eq!(amounts(env, "gold"), gold);
+            assert_eq!(
+                amounts(env, "damageUnknown"),
+                bits([2.0, f64::from(-3.1f32), 1.0])
+            );
+            let one = || Some(vec![1.0f64.to_bits()]);
+            assert_eq!(amounts(env, "skipped"), one());
+            assert_eq!(amounts(env, "skippedAll"), Some(vec![]));
+            assert_eq!(amounts(env, "skippedElsewhere"), one());
+
+            // An entry the bridge refused, before any counted number: the mod catches that and
+            // builds the rest, which is not the game's list.
+            let ty = format!("L{holder};");
+            let missing = super::super::placeholder_value(&MethodRef {
+                owner: "demo/Attributes".into(),
+                name: "missing".into(),
+                descriptor: format!("(){ty}"),
+            });
+            let missing = retrying(env, |s, env| s.encode_value(env, missing.clone(), &ty))
+                .expect("encode the counted holder");
+            assert!(is_placeholder(env, &missing));
+            env.call_static_method(
+                probe,
+                "attribute",
+                "(Ljava/lang/Object;)V",
+                &[JValue::Object(&missing)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            let name = env.new_string("refused").unwrap();
+            // The later calls are counted: they give a placeholder or throw.
+            match env.call_static_method(
+                probe,
+                "run",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&name)],
+            ) {
+                Ok(built) => {
+                    let built = built.l().unwrap();
+                    let known = with(|s| s.known_attribute_list(env, &built)).unwrap();
+                    assert_eq!(known, None);
+                }
+                Err(_) => drop(crate::java_error(env)),
+            }
+
+            with(|s| s.backend.host().mark_counted_numeric_for_test());
+            let before = count();
+            let entries = list(env, "skillet").expect("the skillet's list is known");
+            assert_eq!(count(), before, "building or reading it counted a call");
+            // The numbers and the constant are the code's, not a table's.
+            assert_eq!(amounts(env, "gold"), gold);
+            // Present and empty is not unknown.
+            assert!(list(env, "empty").is_some_and(|entries| entries.is_empty()));
+
+            assert_eq!(entries.len(), 3);
+            let knockback = env
+                .call_static_method(probe, "knockbackId", "()Ljava/lang/Object;", &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            for (entry, (attribute, id, amount)) in entries.iter().zip([
+                ("ATTACK_DAMAGE", Some("BASE_ATTACK_DAMAGE_ID"), 7.0),
+                (
+                    "ATTACK_SPEED",
+                    Some("BASE_ATTACK_SPEED_ID"),
+                    f64::from(-3.1f32),
+                ),
+                ("ATTACK_KNOCKBACK", None, 1.0),
+            ]) {
+                let mut read = |owner: &str, field: &str, ty: &str| {
+                    env.call_static_method(
+                        owner,
+                        format!("$decaf$get${field}"),
+                        format!("()L{ty};"),
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))
+                };
+                let want_attribute = read(attributes, attribute, holder)?;
+                let want_id = match id {
+                    Some(field) => read(item, field, ident)?,
+                    None => env.new_local_ref(&knockback).unwrap(),
+                };
+                let (want_attribute, want_id) = with(|s| {
+                    Ok::<_, Fail>((
+                        s.decode_value(env, &want_attribute, &format!("L{holder};"))?,
+                        s.decode_value(env, &want_id, &format!("L{ident};"))?,
+                    ))
+                })
+                .unwrap();
+                assert_eq!(entry.amount.to_bits(), amount.to_bits(), "{attribute}");
+                assert_eq!(entry.attribute, want_attribute, "{attribute}");
+                assert_eq!(entry.id, want_id, "{attribute}");
+                assert_eq!(entry.operation, "ADD_VALUE", "{attribute}");
+                assert_eq!(entry.slot, "MAINHAND", "{attribute}");
+            }
+
+            for method in [
+                // The field holds IRON, but a method's branch, another field or a supplier gave it.
+                "picked",
+                "copied",
+                "cast",
+                "own",
+                "changed",
+                "chosen",
+                "branched",
+                "damageUnknown",
+                "speedUnknown",
+                // Reflection is other code between the call and its method.
+                "reflected",
+                // Each amount is known, and a false may have left an entry out.
+                "skipped",
+                "skippedAll",
+                "skippedElsewhere",
+            ] {
+                assert!(list(env, method).is_none(), "{method}");
+            }
+
+            // A selected Mixin on a class the list is read through.
+            let target = env
+                .new_string("net/minecraft/world/entity/EquipmentSlotGroup")
+                .unwrap();
+            env.call_static_method(
+                "decaf/rt/GameMixins",
+                "markTargeted",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&target)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            assert!(list(env, "skillet").is_none());
             Ok(())
         })
         .unwrap();

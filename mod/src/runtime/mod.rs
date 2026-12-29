@@ -317,9 +317,11 @@ pub use client_item_parts::{
     ClientItemOutcome, ItemModelHolder, TooltipComponentSize, TooltipImage,
 };
 mod inert_initializers;
+mod item_attributes;
 pub mod item_constructors;
 pub mod item_fuel;
 mod item_parts;
+pub use item_attributes::ItemAttributeModifier;
 pub use item_parts::ItemStackRequest;
 pub use item_parts::{
     CountedDrawStop, GAME_PROTOTYPE_COMPONENTS, ItemBarOutcome, ItemCallReport, ItemClick,
@@ -5235,6 +5237,9 @@ pub struct StdHost {
     /// The fields of a mod's own `ToolMaterial` given to the tool helper the bridge dispatches
     /// next (`tool_inputs.rs`). Taken by the call.
     tool_inputs: Option<(MethodRef, ToolMaterialInputs)>,
+    /// The exact list given to the `Item$Properties.attributes` call the bridge dispatches next
+    /// (`item_attributes.rs`). Taken by the call.
+    item_attributes: Option<item_attributes::Offer>,
     /// Interpreter call sites, as (frame id, invoke pc), at which a call counted something
     /// (`primitive_origin.rs`): a result of one may be a placeholder. Kept for the session up to
     /// [`MAX_COUNTED_SITES`]; past it every call site reads as counted.
@@ -5870,6 +5875,7 @@ impl StdHost {
             derived_ended: Default::default(),
             clean_primitive_args: None,
             tool_inputs: None,
+            item_attributes: None,
             counted_sites: std::collections::HashSet::new(),
             counted_sites_overflowed: false,
             pack_mixin_targets: Default::default(),
@@ -10037,6 +10043,8 @@ impl StdHost {
                         properties.insert("component:minecraft:lore".to_owned(), lore);
                     }
                     tool_inputs::declare(builder, &mut properties);
+                    // Never beside a tool's: each of the two calls drops the other's record.
+                    self.declare_item_attributes(value, builder, &mut properties);
                     // The registration counts the component either way.
                     self.declare_item_fuel(value, &mut properties);
                     RegistryDeclaration::Item {
@@ -10351,10 +10359,14 @@ impl StdHost {
         };
         // The components a tool helper recorded stand only while no later setter may write one.
         let stale = item && !tool_inputs::keeps(&r.name);
+        // Every call of this kind replaces the exact modifiers. What this one was offered is
+        // noted after it (`note_item_attributes`).
+        let modifiers = item && uncarried & uncarried::ATTRIBUTES != 0;
         // A call that changes nothing leaves the record shared.
         let changes = builders.get(marker).is_some_and(|row| {
             !writes.is_empty()
                 || stale && row.contains_key(tool_inputs::SETTING)
+                || modifiers && row.item_attributes().is_some()
                 || unknown & !row.unknown_bits() != 0
                 || uncarried & !row.uncarried() != 0
         });
@@ -10362,6 +10374,9 @@ impl StdHost {
         if changes && let Some(row) = builder_row_mut(builders, marker) {
             if stale {
                 row.remove(tool_inputs::SETTING);
+            }
+            if modifiers {
+                row.set_item_attributes(None);
             }
             for (setting, text) in writes {
                 dropped |= !row.insert(setting, text);
@@ -11234,6 +11249,7 @@ impl StdHost {
                 self.apply_builder_effect(item, marker, effect, uncarried, r)?;
                 self.note_block_map_color(marker, r, &args);
                 self.note_item_fuel(marker, r, &args);
+                self.note_item_attributes(marker, r, receiver, &args);
                 // `useItemDescriptionPrefix()` puts 26.3's default description id back (round 19,
                 // review18 L3): an earlier `overrideDescription` / `useBlockDescriptionPrefix`
                 // no longer stands.
