@@ -4844,6 +4844,7 @@ fn the_beehive_set_is_not_answered_once_it_may_have_changed_unseen() {
     const ADD: &str =
         "try { type.addValidBlock(new BeehiveBlock(props)); } catch (Error refused) {}";
     let read_then_add = format!("type.validBlocks.size(); {ADD}");
+    let mut failures = Vec::new();
     // The setup, and what it and the read after it count.
     for (before, fabric, hook, counts) in [
         (ADD, true, false, [1, 0, 0, 1]),
@@ -4876,22 +4877,21 @@ fn the_beehive_set_is_not_answered_once_it_may_have_changed_unseen() {
         ("", false, false, [1, 0, 0, 0]),
     ] {
         let r = beehive_probe(&format!("{before}\ntype.validBlocks.size();"), fabric, hook);
-        assert_eq!(
-            beehive_counts(&r),
-            counts,
-            "{before}: {} {:?}",
-            r["unknown_host_calls"],
-            r["failed"]
-        );
-        assert_eq!(probe_results(&r), [false], "{before}");
-        assert!(
-            r["failed"]
-                .to_string()
-                .contains("BlockEntityType#validBlocks"),
-            "{before}: {}",
-            r["failed"]
-        );
+        // The entrypoint reports its first refusal, which may be the add.
+        // The bridge records the following attempt to use the set as well.
+        let refused = &r["bridge_refusals"];
+        let actual = beehive_counts(&r);
+        if actual != counts
+            || probe_results(&r) != [false]
+            || !refused.to_string().contains(VALID_BLOCKS)
+        {
+            failures.push(format!(
+                "{before} fabric={fabric} hook={hook}: {actual:?} expected {counts:?}, {}, {refused}",
+                r["failed"]
+            ));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
