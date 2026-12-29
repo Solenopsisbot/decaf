@@ -5573,6 +5573,82 @@ public final class ConnectedCounterShapes {
     }
 }
 
+/// Which check refuses a counter. A launch that refuses for want of any proved call would not show
+/// that the digest, the offset or the caller is looked at.
+#[test]
+fn the_ladder_names_the_check_that_refuses_a_cobblefurnies_counter() {
+    let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
+        return;
+    };
+    let touch = [(
+        "Touch",
+        "@Mixin(com.lunazstudios.cobblefurnies.util.block.ConnectedCounterShapes.class)
+         public abstract class Touch { @Unique private static int touched; }",
+    )];
+    let two = |second: &str| {
+        format!(
+            "static double made = java.lang.Runtime.getRuntime().maxMemory() + 8.0;
+             static class Counter {{
+                 static final VoxelShape NORTH = {TANK};
+                 static final {COBBLE_COUNTER} FIRST = new {COBBLE_COUNTER}(NORTH);
+                 static final {COBBLE_COUNTER} ALL = {second};
+                 static {COBBLE_COUNTER} make(VoxelShape shape) {{
+                     return new {COBBLE_COUNTER}(shape);
+                 }}
+             }}"
+        )
+    };
+    let no_mixins: &[(&str, &str)] = &[];
+    for (tag, members, mixins, check, detail) in [
+        (
+            "counter-woven",
+            counter(TANK),
+            touch.as_slice(),
+            "counter_digest",
+            Some("changed_by_a_mixin"),
+        ),
+        (
+            "counter-second-made",
+            two(&format!(
+                "new {COBBLE_COUNTER}(Block.box(0, 0, 0, 16, made, 16))"
+            )),
+            no_mixins,
+            "caller_site",
+            Some("shape_unknown"),
+        ),
+        (
+            "counter-second-in-a-method",
+            two("make(NORTH)"),
+            no_mixins,
+            "caller_not_an_initializer",
+            None,
+        ),
+    ] {
+        let corners = traced_vec3_probe(
+            &inputs,
+            tag,
+            &members,
+            "throw new AssertionError(\"leaked \" + Counter.ALL);",
+            &Vec3Probe {
+                classes: &classes,
+                mixins,
+                ..Default::default()
+            },
+        );
+        let rows = corners["rows"].as_array().unwrap();
+        let made = rows
+            .iter()
+            .find(|row| row["member"] == "constructor")
+            .unwrap_or_else(|| panic!("{tag}: {corners}"));
+        assert_eq!(made["proof"]["check"], check, "{tag}: {corners}");
+        assert_eq!(made["proof"]["detail"].as_str(), detail, "{tag}: {corners}");
+        assert_eq!(
+            corners["shape_turns"]["site"]["proved"], 1,
+            "{tag}: {corners}"
+        );
+    }
+}
+
 /// The source of `ShapeUtil`, but for its switch: the turn is always east.
 const COBBLE_COPY: &str = r#"package com.lunazstudios.cobblefurnies.util.block;
 import java.util.concurrent.atomic.AtomicReference;

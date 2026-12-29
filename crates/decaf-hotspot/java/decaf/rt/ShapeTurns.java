@@ -57,7 +57,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * it gave ({@code bridge/block_enums.rs}), so no other direction reaches a turn.
  *
  * <p>The box itself is the host's answer: {@code forAllBoxes} runs its consumer only for a shape
- * the host knows. Everything else, a shape that is a parameter included, proves nothing.
+ * the host knows. Other parameters and shapes with unverified inputs prove nothing.
  */
 public final class ShapeTurns {
     private static final String UTIL = "com.lunazstudios.cobblefurnies.util.block.ShapeUtil";

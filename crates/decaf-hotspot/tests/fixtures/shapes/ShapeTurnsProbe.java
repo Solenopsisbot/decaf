@@ -51,6 +51,12 @@ public final class ShapeTurnsProbe {
         static final VoxelShape NORTH = Block.box(0, 11, 0, 16, made, 16);
         static final ConnectedCounterShapes ALL = new ConnectedCounterShapes(NORTH);
     }
+    /** One proved call does not prove the next. */
+    static class CounterMixed {
+        static final VoxelShape NORTH = Block.box(0, 11, 0, 16, 16, 16);
+        static final ConnectedCounterShapes FIRST = new ConnectedCounterShapes(NORTH);
+        static final ConnectedCounterShapes SECOND = new ConnectedCounterShapes(Block.box(0, 0, 0, 16, made, 16));
+    }
     static class CounterOther {
         static final ConnectedCounterShapes ALL = new ConnectedCounterShapes(other);
     }
@@ -188,6 +194,7 @@ public final class ShapeTurnsProbe {
         expected.put("Joined", 1);
         expected.put("Several", 1);
         expected.put("Counter", 1);
+        expected.put("CounterMixed", 1);
         for (String none : new String[] {"MadeSide", "MadeSecond", "MadeElement", "SharedArray", "OtherShape",
                 "OtherDirection", "OpenField", "Chosen", "ChosenCall", "TurnedTwice", "InMethod",
                 "CounterMade", "CounterOther", "CounterInMethod", "AfterNew"}) {
