@@ -9,6 +9,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
+/// Better Combat's own jar on the runtime's own classes, with no stand-in.
+#[path = "weapon_real_tests.rs"]
+mod real;
+
 const STARTING: GameEvent = GameEvent::ServerStarting;
 
 fn two_files() -> WeaponFiles {
