@@ -86,14 +86,17 @@ fn a_reload_listeners_own_java_fields_answer_its_registration() {
              null-dependency=NullPointerException: The first listener identifier should not be null.\n\
              null-dependencies=NullPointerException: Cannot invoke \"java.util.Collection.forEach(java.util.function.Consumer)\" because the return value of \"net.fabricmc.fabric.api.resource.IdentifiableResourceReloadListener.getFabricDependencies()\" is null\n\
              null-id=NullPointerException: The listener identifier should not be null.\n\
-             threw=true\n"
+             threw=true\n\
+             models=true true false minecraft:models\n\
+             models-dependency=none [id, dependencies, id]\n\
+             models-self=IllegalArgumentException: Tried to add a phase that depends on itself.\n"
         );
-        // Six listeners were recorded: one, the client's one, and the four with dependencies
+        // Eight listeners were recorded: one, the client's one, and the six with dependencies
         // (Fabric records a listener before it reads them). None of them runs, and that is all
         // that is counted.
         assert_eq!(
             with(|s| s.backend.host().unknown_host_calls()),
-            vec![(format!("bridge: {}", reload_listeners::NOT_RUN), 6)]
+            vec![(format!("bridge: {}", reload_listeners::NOT_RUN), 8)]
         );
         assert!(with(|s| s.raised.is_empty()));
         Ok(())
