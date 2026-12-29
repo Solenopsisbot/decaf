@@ -173,6 +173,8 @@ final class FabricClassLoader extends ModClassLoader {
     volatile Boolean modEventMixins;
     /** {@link PackFiles}'s classes and shims are the selected ones. */
     private final boolean packFiles;
+    /** {@link BuiltinPacks}'s classes and shim are the selected ones, and so are {@link PackFiles}'s. */
+    private final boolean builtinPacks;
     /** The handler Fusion's mixin put into the pack class, set as that class is woven. */
     volatile String packRoots;
 
@@ -363,7 +365,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (clientVersion == null ? "" : "\nimblocker-protocol-v1-" + IMBlockerVersion.DIGEST)
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
                         + (transfer && blockEntities ? "\nobject-builder-24.1.15" : "")
-                        + (transfer ? "\npack-files-3.1.2-v2" : "")
+                        + (transfer ? "\npack-files-3.1.2-v3\nbuiltin-packs-v1" : "")
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table,
                 versionReader ? "version.json" : null);
         clientMods = "CLIENT".equals(side) && hasSurface(FABRIC_26_3);
@@ -390,6 +392,7 @@ final class FabricClassLoader extends ModClassLoader {
         verifiedBlockEntities = this.blockEntities && transferEpoch > 0 && BlockEntityBuilders.verify(this);
         modEvents = transferEpoch > 0 && ModEvents.verify(this);
         packFiles = transferEpoch > 0 && PackFiles.verify(this);
+        builtinPacks = packFiles && BuiltinPacks.verify(this);
         voicePacks = clientMods && isShim(VoicePacks.REPOSITORY)
                 && owner(VoicePacks.REPOSITORY.replace('/', '.')) == Weaving.PARENT
                 && owner(VoicePacks.MANAGER.replace('/', '.')) == Weaving.MOD
@@ -606,6 +609,22 @@ final class FabricClassLoader extends ModClassLoader {
         String kept = weaving.keptTargets().get(owner.replace('/', '.'));
         return !mixins.isEmpty() && decaf.rt.sandbox.ClassInputs.digest(String.join("\n", mixins)
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8)).equals(kept) ? mixins : null;
+    }
+
+    boolean followsBuiltinPacks() { return builtinPacks; }
+
+    /**
+     * As {@link #knownMixins} for a type the host has, whose mixins Decaf never gives to Mixin.
+     * {@code GameMixins} marks such a type, so this goes by the finished selection alone.
+     */
+    List<String> hostTypeMixins(String owner) {
+        if (unchangedType(owner)) return List.of();
+        if (reselected || gameFileTweaks.enums().containsKey(owner)
+                || gameFileTweaks.injected().containsKey(owner)
+                || weaving == null || weaving.selectionUncertain(owner)
+                || !weaving.selectionBounded()) return null;
+        List<String> mixins = mixinsOn(owner);
+        return mixins.isEmpty() ? null : mixins;
     }
 
     /** For a refusal: the mixins known to be on {@code owner}, or nothing. */
@@ -982,6 +1001,7 @@ final class FabricClassLoader extends ModClassLoader {
                 || (beaconAccessor && BeaconAccessor.proxyCall(call))
                 || (giftAccessor && GiftAccessor.proxyCall(call))
                 || launchArgumentsQuery(call)
+                || builtinPacks && BuiltinPacks.relevant(call)
                 || entrypointQuery(call, "getEntrypoints")
                 || entrypointQuery(call, "getEntrypointContainers")
                 || invokeEntrypointsQuery(call)
@@ -1013,6 +1033,11 @@ final class FabricClassLoader extends ModClassLoader {
                     invoker.emit(code, source);
                     return;
                 }
+            }
+            if (builtinPacks && BuiltinPacks.relevant(call)
+                    && tweakPlan(source.substring(0, source.lastIndexOf('#')), call) == null) {
+                BuiltinPacks.emit(code, source);
+                return;
             }
             String container;
             if (launchArgumentsQuery(call) && tweakPlan(source.substring(0, source.lastIndexOf('#')), call) == null) {

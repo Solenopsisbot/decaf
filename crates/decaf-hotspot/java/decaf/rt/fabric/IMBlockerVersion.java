@@ -183,7 +183,7 @@ public final class IMBlockerVersion {
 
     // A parent-first Gson is only a match if the mod path doesn't shadow a collaborator
     // on Knot and the actual parent serves every class from the same pinned 2.14.0 jar.
-    private static boolean pinnedGson(FabricClassLoader loader) {
+    static boolean pinnedGson(FabricClassLoader loader) {
         var parent = loader.getParent();
         try {
             var gson = Class.forName("com.google.gson.Gson", false, parent);

@@ -1379,13 +1379,38 @@ bytes. Otherwise the call is counted as before.
   names the mixins known to be on it. One on `FileUtil` refuses only `getRootResource`.
 - Two mixins on `ModNioPackResources` are followed, only with their pinned bytes and a certain selection: Fusion 1.3.17's
   `ModNioPackResourcesMixin` and CreativeCore 2.14.25's `ModNioResourcePackAccessor`. The class keeps the interface and
-  the methods Mixin made. Fusion's handler runs where Mixin calls it, on the mod's root paths. It returns them unchanged
-  when no root has a `pack.mcmeta`. Otherwise it reads the game's `ResourceMetadata`, which has no answer, and `create`
-  fails. Any other difference between the woven and the pinned class refuses it.
+  the methods Mixin made. Fusion's handler runs where Mixin calls it, on the mod's root paths. Any other difference between
+  the woven and the pinned class refuses it.
+- Fusion's handler reads each root's `pack.mcmeta` with `ResourceMetadata.fromJsonStream` and asks for Fusion's section.
+  `PackMetadataGson` runs the two 26.3 bodies for these two calls alone: one strict JSON value, read with the game's own
+  Gson, and the stream closed after it. The exceptions are the game's, and Fusion catches them or not. Without a `fusion`
+  key the answer is `Optional.empty()`, as the game never asks for the codec then, and the roots stay unchanged.
+- A `fusion` key counts and refuses at `getSection`, also when its value is null: the game would run Fusion's codec. So
+  does, at `fromJsonStream` and before the read, a Mixin on `ResourceMetadata`, `MetadataSectionType`, `GsonHelper` or
+  Fusion's section class, other bytes of that class, another Gson, or a stream that is not from a mod's root.
+- Fusion's section class is initialized as on Fabric. Its `new MetadataSectionType` still counts, once.
 - **Nothing delivers the pack.** The game's pack repository never sees it, so `create` still counts once for each pack it
   answers. A `null` answer has nothing to deliver and does not count.
 - `location()` counts and refuses: the `PackLocationInfo` is not built. `getMetadataSection` and the default icon and
   metadata still reach counted Fabric or game calls.
+
+### Built-in packs on a sub-path
+
+PuzzlesLib 26.3.19 registers a mod's data pack with `ResourceLoader.registerBuiltinPack(id, subPath, container, name,
+activation)`. Resource Loader 3.1.2 has this method and 3.0.4, which the pinned shims come from, does not. The call would
+be a `NoSuchMethodError`. `BuiltinPacks.java` replaces such a direct call when the module's three classes and the shim
+of `ResourceLoader` have their pinned bytes. Any other call to it, and the overload without a name, stay as they were.
+
+- The answer is whether Fabric's own `ModNioPackResources.create` makes a client or a server pack ("Pack folders" above),
+  asked in Fabric's order. What it throws or refuses reaches the mod. Finding a namespace in the folder first would not be enough.
+- With Fusion, a mod whose root has a `pack.mcmeta` is answered when that file has no `fusion` key ("Pack folders" above).
+  Enchanting Infuser is one. What the handler throws comes before Fabric's answer, and reaches the mod.
+- **Nothing delivers the pack.** The call counts once for each pack made, besides `create`'s own count. `false` has nothing to
+  deliver.
+- It counts and refuses for a null, a mod's own container, roots which are not a jar's, and any name but an unstyled
+  literal: Fabric's set takes the name's hash, which can run a mod's code.
+- So does a Mixin or class tweaker on `ResourceLoader`, its entry record or the literal's classes. On `ResourceLoaderImpl`
+  only CristelLib 3.1.13's mixin passes, with its pinned bytes: it hooks the end of `registerBuiltinResourcePacks`.
 
 ### Voice Chat's pack source
 

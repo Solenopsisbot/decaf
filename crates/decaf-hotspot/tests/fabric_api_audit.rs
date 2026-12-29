@@ -9897,6 +9897,32 @@ const ACCESSOR_PACK: &str = "team.creative.creativecore.mixin.ModNioResourcePack
 /// `edit` changes Fusion's mixin, `third` puts one more mixin there, and `more` adds files to the
 /// probe's jar.
 fn pack_mixins(edit: bool, third: bool, more: &[(&str, &str)]) -> Value {
+    let probe = (
+        "fx/PackMixinsProbe.java",
+        include_str!("fixtures/PackMixinsProbe.java"),
+    );
+    pack_mixins_probe(
+        edit.then_some(FUSION_MIXIN_EDIT),
+        third.then_some(PACK),
+        more,
+        probe,
+        "fx.PackMixinsProbe",
+    )
+}
+
+/// Fusion's mixin then looks for another file. Its name, shape and target stay the same.
+const FUSION_MIXIN_EDIT: (&str, &str) = ("/ModNioPackResourcesMixin.class", "pack.mcmeta");
+
+/// [`pack_mixins`] with the entrypoint `entry` of another probe. It is compiled against the real
+/// Resource Loader module, which has members the shims lack. `edit` changes the first letter of a
+/// text in one class of Fusion, and `third` puts one more mixin on that type.
+fn pack_mixins_probe(
+    edit: Option<(&str, &str)>,
+    third: Option<&str>,
+    more: &[(&str, &str)],
+    source: (&str, &str),
+    entry: &str,
+) -> Value {
     let mut i = inputs();
     let w = tempfile::tempdir().unwrap();
     let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
@@ -9942,10 +9968,8 @@ fn pack_mixins(edit: bool, third: bool, more: &[(&str, &str)]) -> Value {
             }
             let mut bytes = Vec::new();
             entry.read_to_end(&mut bytes).unwrap();
-            if edit && name.ends_with("/ModNioPackResourcesMixin.class") {
-                // It then looks for another file. Its name, shape and target stay the same.
-                let text = b"pack.mcmeta";
-                let at = bytes.windows(text.len()).position(|v| v == text);
+            if let Some((_, text)) = edit.filter(|(class, _)| name.ends_with(class)) {
+                let at = bytes.windows(text.len()).position(|v| v == text.as_bytes());
                 bytes[at.unwrap()] = b'X';
             }
             files.push((name, bytes));
@@ -9956,17 +9980,15 @@ fn pack_mixins(edit: bool, third: bool, more: &[(&str, &str)]) -> Value {
         i.cp.push_str(&format!(":{}", path.display()));
         mods.push(path);
     }
-    let plugin = format!("mixin {}", PACK.replace('/', "."));
+    let plugin = third.map(|target| format!("mixin {}", target.replace('/', ".")));
+    i.cp = format!("{}:{}", resource_loader(&i, w.path()).display(), i.cp);
     let probe = fixture_mod(
         w.path(),
         &i,
         "packfixture",
-        third.then_some(plugin.as_str()),
-        Some((
-            "fx/PackMixinsProbe.java",
-            include_str!("fixtures/PackMixinsProbe.java"),
-        )),
-        json!({"main":["fx.PackMixinsProbe"]}),
+        plugin.as_deref(),
+        Some(source),
+        json!({"main":[entry]}),
     );
     i.cp = runtime;
     add_pack(&probe, more);
@@ -10064,8 +10086,9 @@ fn a_packs_two_pinned_mixins_stay_applied() {
     assert_eq!(r["mixin"]["failed_transformations"], 0);
 }
 
-/// Fusion's own handler runs: with a `pack.mcmeta` in the mod's root it goes on to read the
-/// game's `ResourceMetadata`, which has no answer here. An unapplied handler would make the pack.
+/// Fusion's own handler runs: with a `pack.mcmeta` in the mod's root it asks the game's
+/// `ResourceMetadata` for its section. The game would run Fusion's codec on one, which has no
+/// answer here. An unapplied handler would make the pack.
 #[test]
 #[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
 fn fusions_pack_handler_runs_and_its_metadata_read_is_not_guessed() {
@@ -10079,15 +10102,12 @@ fn fusions_pack_handler_runs_and_its_metadata_read_is_not_guessed() {
     );
     let (failed, counted) = pack_rows(&r);
     assert_eq!(failed.len(), 1, "{failed:?}");
-    let named = [
-        &r["failed"],
-        &r["unknown_host_calls"],
-        &r["bridge_refusals"],
-    ]
-    .iter()
-    .any(|rows| rows.to_string().contains("ResourceMetadata#fromJsonStream"));
-    assert!(named, "{failed:?} {}", r["unknown_host_calls"]);
-    assert!(!failed[0].contains("may change"), "{failed:?}");
+    assert!(
+        failed[0].contains("ResourceMetadata#getSection: a fusion section"),
+        "{failed:?}"
+    );
+    assert_eq!(sign_count(&r, METADATA_SECTION), 1);
+    assert_eq!(sign_count(&r, METADATA_READ), 0);
     assert!(counted.is_empty(), "{counted:?}");
 }
 
@@ -10136,6 +10156,359 @@ fn a_mixin_on_the_pack_files_refuses_them() {
             l.report["failed"]
         );
         assert_eq!(l.counted(PACK_CREATE), 0, "{label}");
+    }
+}
+
+const BUILTIN_PACK: &str = "net/fabricmc/fabric/api/resource/v1/ResourceLoader#registerBuiltinPack(Lnet/minecraft/resources/Identifier;Ljava/lang/String;Lnet/fabricmc/loader/api/ModContainer;Lnet/minecraft/network/chat/Component;Lnet/fabricmc/fabric/api/resource/v1/pack/PackActivationType;)Z";
+const BUILTIN_PROBE: (&str, &str) = (
+    "fx/BuiltinPacksProbe.java",
+    include_str!("fixtures/BuiltinPacksProbe.java"),
+);
+/// The probe's folders. The first is Enchanting Infuser's shape.
+const BUILTIN_FOLDERS: [(&str, &str); 6] = [
+    (
+        "data/packfixture/datapacks/treasure/pack.mcmeta",
+        "{\"pack\":1}",
+    ),
+    (
+        "data/packfixture/datapacks/treasure/data/ns/tags/enchantment/a.json",
+        "{}",
+    ),
+    ("packs/assets/assets/ns/a.json", "{}"),
+    ("packs/both/assets/ns/a.json", "{}"),
+    ("packs/both/data/ns/a.json", "{}"),
+    ("packs/empty/pack.mcmeta", "{\"pack\":1}"),
+];
+
+/// Fabric API's own Resource Loader module, out of the pinned jar.
+fn resource_loader(i: &Inputs, work: &Path) -> PathBuf {
+    let mut bytes = Vec::new();
+    ZipArchive::new(fs::File::open(&i.api).unwrap())
+        .unwrap()
+        .by_name("META-INF/jars/fabric-resource-loader-v1-3.1.2+5d24f3835d.jar")
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let path = work.join("resource-loader.jar");
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// The entrypoints `entries` of the built-in pack probe, maybe with a Mixin on `target` or with
+/// another copy of the class file `shadow` in the probe's jar.
+fn builtin_packs(
+    label: &str,
+    entries: &[&str],
+    target: Option<&str>,
+    shadow: Option<&str>,
+) -> Launch {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let runtime = i.cp.clone();
+    let module = resource_loader(&i, w.path());
+    i.cp = format!("{}:{runtime}", module.display());
+    let plugin = target.map(|target| format!("mixin {}", target.replace('/', ".")));
+    let entries: Vec<String> = entries
+        .iter()
+        .map(|entry| format!("fx.BuiltinPacksProbe::{entry}"))
+        .collect();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "packfixture",
+        plugin.as_deref(),
+        Some(BUILTIN_PROBE),
+        json!({"main":entries}),
+    );
+    i.cp = runtime;
+    add_pack(&jar, &BUILTIN_FOLDERS);
+    if let Some(shadow) = shadow {
+        let name = format!("{shadow}.class");
+        let mut bytes = Vec::new();
+        ZipArchive::new(fs::File::open(&module).unwrap())
+            .unwrap()
+            .by_name(&name)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes.push(0);
+        let mut files = Vec::new();
+        {
+            let mut archive = ZipArchive::new(fs::File::open(&jar).unwrap()).unwrap();
+            for n in 0..archive.len() {
+                let mut entry = archive.by_index(n).unwrap();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                files.push((entry.name().unwrap().into_owned(), data));
+            }
+        }
+        files.push((name, bytes));
+        fs::write(&jar, zip(files)).unwrap();
+    }
+    launch_report(&i, w.path(), label, &i.api, &jar, "fabric")
+}
+
+/// The built-in pack probe's failure rows.
+fn builtin_failures(r: &Value) -> Vec<&str> {
+    let failed = r["failed"].as_array().unwrap().iter();
+    failed
+        .filter_map(Value::as_str)
+        .filter(|row| row.contains("fx.BuiltinPacksProbe"))
+        .collect()
+}
+
+/// Fabric's answers, with one count for each pack that the game's repository never gets.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_sub_path_pack_is_answered_and_each_pack_counts() {
+    for (label, entries, packs) in [
+        ("builtindata", &["data"][..], 1),
+        ("builtinnone", &["none"][..], 0),
+        ("builtinall", &["data", "more", "none"][..], 4),
+    ] {
+        let l = builtin_packs(label, entries, None, None);
+        let failed = builtin_failures(&l.report);
+        assert!(failed.is_empty(), "{label}: {failed:?}");
+        assert_eq!(l.counted(BUILTIN_PACK), packs, "{label}");
+        assert_eq!(l.counted(PACK_CREATE), packs, "{label}");
+    }
+}
+
+/// None of these is answered, and none runs the mod's own container or name.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_sub_path_pack_with_other_operands_is_refused() {
+    for (entry, why, counts) in [
+        ("nullPath", "a null argument", 1),
+        ("nullName", "a null argument", 1),
+        // The host counts the text it cannot print before this refuses.
+        ("styledName", "MutableComponent#toString", 0),
+        ("ownName", "BuiltinPacksProbe$Name argument", 1),
+        ("ownContainer", "a mod's own ModContainer", 1),
+    ] {
+        let l = builtin_packs(&format!("builtin{entry}"), &[entry], None, None);
+        let failed = builtin_failures(&l.report);
+        assert!(
+            failed.len() == 1 && failed[0].contains(why),
+            "{entry}: {failed:?}"
+        );
+        assert_eq!(l.counted(BUILTIN_PACK), counts, "{entry}");
+        assert_eq!(l.counted(PACK_CREATE), 0, "{entry}");
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_mixin_on_a_sub_path_packs_call_refuses_it() {
+    for (label, target) in [
+        (
+            "builtinapi",
+            "net/fabricmc/fabric/api/resource/v1/ResourceLoader",
+        ),
+        (
+            "builtinimpl",
+            "net/fabricmc/fabric/impl/resource/ResourceLoaderImpl",
+        ),
+        ("builtinname", "net/minecraft/network/chat/MutableComponent"),
+        ("builtinpack", PACK),
+    ] {
+        let l = builtin_packs(label, &["data"], Some(target), None);
+        let failed = builtin_failures(&l.report);
+        assert!(
+            failed.len() == 1 && failed[0].contains(&format!("may change {target}")),
+            "{label}: {failed:?}"
+        );
+        assert_eq!(l.counted(PACK_CREATE), 0, "{label}");
+    }
+}
+
+/// With another module class selected the call is left alone, so the missing shim member shows. This
+/// is also what the call did before it was followed.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_sub_path_pack_of_another_module_does_not_link() {
+    let l = builtin_packs(
+        "builtinshadow",
+        &["data"],
+        None,
+        Some("net/fabricmc/fabric/impl/resource/ResourceLoaderImpl"),
+    );
+    let failed = builtin_failures(&l.report);
+    assert!(
+        failed.len() == 1 && failed[0].contains("NoSuchMethodError"),
+        "{failed:?}"
+    );
+    assert_eq!(l.counted(BUILTIN_PACK), 0);
+    assert_eq!(l.counted(PACK_CREATE), 0);
+}
+
+const METADATA_READ: &str = "net/minecraft/server/packs/resources/ResourceMetadata#fromJsonStream(Ljava/io/InputStream;)Lnet/minecraft/server/packs/resources/ResourceMetadata;";
+const METADATA_SECTION: &str = "net/minecraft/server/packs/resources/ResourceMetadata#getSection(Lnet/minecraft/server/packs/metadata/MetadataSectionType;)Ljava/util/Optional;";
+const SECTION_TYPE_INIT: &str = "net/minecraft/server/packs/metadata/MetadataSectionType#<init>(Ljava/lang/String;Lcom/mojang/serialization/Codec;)V";
+/// Enchanting Infuser 26.3.1's own `pack.mcmeta`.
+const INFUSER_META: &str = "{\n  \"pack\": {\n    \"description\": \"Resources for Enchanting Infuser\",\n    \"max_format\": 121,\n    \"min_format\": 121\n  }\n}";
+
+/// The built-in pack probe beside Fusion, with `meta` as the `pack.mcmeta` in its mod's root.
+fn fusion_metadata(meta: &str, edit: Option<(&str, &str)>, third: Option<&str>) -> Value {
+    let mut files = BUILTIN_FOLDERS.to_vec();
+    files.push(("pack.mcmeta", meta));
+    let entry = "fx.BuiltinPacksProbe::data";
+    pack_mixins_probe(edit, third, &files, BUILTIN_PROBE, entry)
+}
+
+/// Fusion's handler runs before the answer, on each of the two `create` calls. It reads a root
+/// `pack.mcmeta` as the game does, and one without a section for Fusion changes nothing.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+fn fusions_handler_decides_a_sub_path_pack() {
+    let entry = "fx.BuiltinPacksProbe::data";
+    let r = pack_mixins_probe(None, None, &BUILTIN_FOLDERS, BUILTIN_PROBE, entry);
+    let failed = builtin_failures(&r);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(sign_count(&r, BUILTIN_PACK), 1);
+    assert_eq!(sign_count(&r, PACK_CREATE), 1);
+    assert_eq!(sign_count(&r, SECTION_TYPE_INIT), 0);
+
+    let r = fusion_metadata(INFUSER_META, None, None);
+    let failed = builtin_failures(&r);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(sign_count(&r, BUILTIN_PACK), 1);
+    assert_eq!(sign_count(&r, PACK_CREATE), 1);
+    assert_eq!(sign_count(&r, METADATA_READ), 0);
+    assert_eq!(sign_count(&r, METADATA_SECTION), 0);
+    // Fusion's own class made its section type, once. That constructor stays counted.
+    assert_eq!(sign_count(&r, SECTION_TYPE_INIT), 1);
+
+    // Fusion's mixin with other bytes, then a third mixin beside the pinned two.
+    for (edit, third) in [(Some(FUSION_MIXIN_EDIT), None), (None, Some(PACK))] {
+        let r = pack_mixins_probe(edit, third, &BUILTIN_FOLDERS, BUILTIN_PROBE, entry);
+        let failed = builtin_failures(&r);
+        assert!(
+            failed.len() == 1 && failed[0].contains(&format!("may change {PACK}")),
+            "{edit:?} {third:?}: {failed:?}"
+        );
+        assert_eq!(sign_count(&r, BUILTIN_PACK), 0, "{edit:?} {third:?}");
+    }
+}
+
+/// The game parses one strict JSON value and does not look past it. Fusion catches the game's
+/// parse exceptions itself. A section for Fusion is never guessed, a null one included.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+fn a_root_pack_metadata_is_parsed_as_the_game_parses_it() {
+    for (meta, answered) in [
+        ("", true),
+        ("[]", true),
+        ("null", true),
+        // Gson's default strictness would take this literal and go on to the section.
+        ("{\"pack\":TRUE,\"fusion\":{}}", true),
+        ("{\"pack\":true,\"fusion\":{}}", false),
+        ("{\"fusion\":null}", false),
+        ("{\"fusion\":{}} trailing", false),
+    ] {
+        let r = fusion_metadata(meta, None, None);
+        let failed = builtin_failures(&r);
+        assert_eq!(sign_count(&r, METADATA_READ), 0, "{meta}");
+        if answered {
+            assert!(failed.is_empty(), "{meta}: {failed:?}");
+        } else {
+            assert!(
+                failed.len() == 1 && failed[0].contains("ResourceMetadata#getSection"),
+                "{meta}: {failed:?}"
+            );
+        }
+        let packs = u64::from(answered);
+        assert_eq!(sign_count(&r, METADATA_SECTION), 1 - packs, "{meta}");
+        assert_eq!(sign_count(&r, BUILTIN_PACK), packs, "{meta}");
+        assert_eq!(sign_count(&r, PACK_CREATE), packs, "{meta}");
+    }
+}
+
+/// Another section class, or a Mixin on a type the read follows, refuses it before it starts.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+fn a_changed_pack_metadata_read_is_refused() {
+    const SECTION: &str = "com/supermartijn642/fusion/resources/FusionPackMetadataSection";
+    let edit = ("/FusionPackMetadataSection.class", "minimum_version");
+    let mut cases = vec![(Some(edit), None, "another section or shim".to_owned())];
+    for target in [
+        "net/minecraft/util/GsonHelper",
+        "net/minecraft/server/packs/metadata/MetadataSectionType",
+        SECTION,
+    ] {
+        cases.push((None, Some(target), format!("may change {target}")));
+    }
+    for (edit, third, why) in cases {
+        let r = fusion_metadata(INFUSER_META, edit, third);
+        let failed = builtin_failures(&r);
+        assert!(
+            failed.len() == 1 && failed[0].contains(&why),
+            "{why}: {failed:?}"
+        );
+        assert_eq!(sign_count(&r, METADATA_READ), 1, "{why}");
+        assert_eq!(sign_count(&r, BUILTIN_PACK), 0, "{why}");
+        assert_eq!(sign_count(&r, PACK_CREATE), 0, "{why}");
+    }
+}
+
+/// CristelLib's mixin on `ResourceLoaderImpl` hooks another method. Only its pinned bytes pass.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+fn cristellibs_pinned_mixin_leaves_a_sub_path_pack_alone() {
+    const MIXIN: &str = "de/cristelknight/cristellib/mixin/ResourceLoaderImplMixin.class";
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    for edit in [false, true] {
+        let mut i = inputs();
+        let w = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        ZipArchive::new(fs::File::open(dir.join("cristellib-fabric-26.3-3.1.13.jar")).unwrap())
+            .unwrap()
+            .by_name(MIXIN)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        if edit {
+            // It then hooks the head of the same method.
+            let at = bytes.windows(4).position(|v| v == b"TAIL").unwrap();
+            bytes[at..at + 4].copy_from_slice(b"HEAD");
+        }
+        let config = "cristellib.fabric.mixins.json";
+        let meta = json!({"schemaVersion":1, "id":"cristellib", "version":"1", "mixins":[config]});
+        let body = json!({"required":true, "package":"de.cristelknight.cristellib.mixin",
+            "compatibilityLevel":"JAVA_25", "minVersion":"0.8",
+            "mixins":["ResourceLoaderImplMixin"], "injectors":{"defaultRequire":1}});
+        let cristel = w.path().join("cristellib.jar");
+        let files = vec![
+            ("fabric.mod.json".to_owned(), meta.to_string().into_bytes()),
+            (config.to_owned(), body.to_string().into_bytes()),
+            (MIXIN.to_owned(), bytes),
+        ];
+        fs::write(&cristel, zip(files)).unwrap();
+        let runtime = i.cp.clone();
+        i.cp = format!("{}:{runtime}", resource_loader(&i, w.path()).display());
+        let probe = fixture_mod(
+            w.path(),
+            &i,
+            "packfixture",
+            None,
+            Some(BUILTIN_PROBE),
+            json!({"main":["fx.BuiltinPacksProbe::data"]}),
+        );
+        i.cp = runtime;
+        add_pack(&probe, &BUILTIN_FOLDERS);
+        let r = client_report(&i, w.path(), &[&cristel, &probe]);
+        let failed = builtin_failures(&r);
+        if edit {
+            assert!(
+                failed.len() == 1 && failed[0].contains("may change net/fabricmc/fabric/impl"),
+                "{failed:?}"
+            );
+            assert_eq!(sign_count(&r, PACK_CREATE), 0);
+        } else {
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(sign_count(&r, BUILTIN_PACK), 1);
+            assert_eq!(sign_count(&r, PACK_CREATE), 1);
+        }
     }
 }
 
