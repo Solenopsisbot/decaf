@@ -48,12 +48,14 @@ use crate::java_regex::stack;
 
 /// Stack a new jar frame needs left below its call before it may start.
 ///
-/// The survey sweep measured at most 353 KiB used below the deepest frame
-/// entry of any jar unoptimised (that frame included) and 24 KiB optimised;
-/// the floor keeps a margin above both. Optimised, it also leaves the regex
-/// matcher room above its own 128 KiB reserve.
+/// The survey measured 353 KiB below the deepest unoptimised frame entry,
+/// but the deep regex fixture can need more. On x86-64 Linux with rustc
+/// 1.99.1 the old 512 KiB floor admitted a frame with 545,735 bytes left.
+/// Only 215,415 remained at matcher entry and the thread overflowed. Keep
+/// an extra 128 KiB for this path, including the work after a counted match.
+/// The optimised survey measured 24 KiB and keeps its existing margin.
 #[cfg(debug_assertions)]
-pub(crate) const FRAME_STACK_FLOOR: usize = 512 << 10;
+pub(crate) const FRAME_STACK_FLOOR: usize = 640 << 10;
 #[cfg(not(debug_assertions))]
 pub(crate) const FRAME_STACK_FLOOR: usize = 256 << 10;
 
