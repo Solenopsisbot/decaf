@@ -8470,7 +8470,7 @@ mod tests {
                 ),
             ),
             effects(
-                "Expression",
+                "CategoryExpression",
                 &format!(
                     "@ModifyExpressionValue({AT}) private static MobEffectCategory c(MobEffectCategory c) {{ return MobEffectCategory.HARMFUL; }}"
                 ),
@@ -8515,7 +8515,11 @@ mod tests {
         assert_eq!(kept(select(&[])), [true, true]);
         assert_eq!(kept(select(&[own])), [true, false]);
         assert_eq!(
-            kept(select(&[own, on("demo/Argument"), on("demo/Expression")])),
+            kept(select(&[
+                own,
+                on("demo/Argument"),
+                on("demo/CategoryExpression")
+            ])),
             [true, false]
         );
         assert_eq!(
