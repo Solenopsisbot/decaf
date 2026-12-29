@@ -4876,17 +4876,24 @@ fn the_beehive_set_is_not_answered_once_it_may_have_changed_unseen() {
         ("", true, true, [1, 0, 0, 0]),
         ("", false, false, [1, 0, 0, 0]),
     ] {
-        let r = beehive_probe(&format!("{before}\ntype.validBlocks.size();"), fabric, hook);
-        // The entrypoint reports its first refusal, which may be the add.
-        // The bridge records the following attempt to use the set as well.
-        let refused = &r["bridge_refusals"];
+        // The report retains the first refusal, which may be the add or
+        // reflection. Only issue a second read if the first one produced
+        // a placeholder and its use failed at the expected site.
+        let after = r#"
+            try { type.validBlocks.size(); }
+            catch (Error e) {
+                if (e.getMessage() != null && e.getMessage().contains("BlockEntityType#validBlocks")) {
+                    type.validBlocks.size();
+                }
+                throw e;
+            }"#;
+        let r = beehive_probe(&format!("{before}\n{after}"), fabric, hook);
+        let mut expected = counts;
+        expected[0] += 1;
         let actual = beehive_counts(&r);
-        if actual != counts
-            || probe_results(&r) != [false]
-            || !refused.to_string().contains(VALID_BLOCKS)
-        {
+        if actual != expected || probe_results(&r) != [false] {
             failures.push(format!(
-                "{before} fabric={fabric} hook={hook}: {actual:?} expected {counts:?}, {}, {refused}",
+                "{before} fabric={fabric} hook={hook}: {actual:?} expected {expected:?}, {}",
                 r["failed"]
             ));
         }
