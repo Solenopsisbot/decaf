@@ -358,6 +358,34 @@ public final class Bridge {
     private static native boolean keepBeaconEffects(Object effects, boolean valid);
 
     /**
+     * What {@code GiveGiftToHero.GIFTS} holds, for the pinned accessor of
+     * {@code fabric.GiftAccessor}: the same object on each read, or a counted read's placeholder
+     * when the field may have changed unseen.
+     */
+    public static Object villagerGifts() {
+        Object map = readVillagerGifts();
+        return map != null ? map : decaf.rt.sandbox.Boundary.countedField(
+                "net/minecraft/world/entity/ai/behavior/GiveGiftToHero", "GIFTS", "Ljava/util/Map;");
+    }
+
+    /**
+     * The write of the same accessor's proxy {@code site}. One that is not kept is counted and
+     * refused, because the game would have stored it.
+     */
+    public static void putVillagerGifts(Object gifts, String site) {
+        if (Placeholders.isPlaceholder(gifts) || !keepVillagerGifts(gifts)) {
+            throw countAndRefuse("net/minecraft/world/entity/ai/behavior/GiveGiftToHero", "GIFTS",
+                    ":Ljava/util/Map;", site);
+        }
+    }
+
+    /** Null, with nothing counted, when the map is not known. */
+    private static native Object readVillagerGifts();
+
+    /** False when the write is not kept. No later access is answered then. */
+    private static native boolean keepVillagerGifts(Object gifts);
+
+    /**
      * {@link decaf.rt.placeholder.BlockItemRows}: keep {@code item} as the item of the mod's own
      * {@code block}. Whether that block is known to have had no row; an operand the bridge does
      * not model is refused.

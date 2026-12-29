@@ -167,6 +167,192 @@ fn virtual_files_persist_between_callbacks_but_not_fresh_hosts() {
     assert_eq!(fixture.text_on(&mut fresh, "missing"), "missing");
 }
 
+const WORLD_PROBE: &str = r#"package demo;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+public final class Probe {
+    private static String watch(String directory) {
+        try {
+            var service = java.nio.file.FileSystems.getDefault().newWatchService();
+            Path.of(directory).register(service, java.nio.file.StandardWatchEventKinds.ENTRY_MODIFY);
+            service.poll();
+            service.close();
+            return "asked";
+        } catch (IOException error) {
+            return "threw";
+        }
+    }
+
+    public static String watchWorld() { return watch("/horizon/game/saves/B5/serverconfig"); }
+    public static String watchDot() { return watch("/horizon/game/saves/B5/./serverconfig"); }
+    public static String watchConfig() { return watch("/horizon/game/config"); }
+
+    public static String watchModified() throws InterruptedException {
+        try {
+            var service = java.nio.file.FileSystems.getDefault().newWatchService();
+            var modifier = new java.nio.file.WatchEvent.Modifier() {
+                public String name() { return "probe"; }
+            };
+            Path.of("/horizon/game/saves/B5/serverconfig").register(service,
+                new java.nio.file.WatchEvent.Kind<?>[] {java.nio.file.StandardWatchEventKinds.ENTRY_MODIFY},
+                modifier);
+            service.poll();
+            service.poll(1, java.util.concurrent.TimeUnit.MILLISECONDS);
+            service.take();
+            service.close();
+            return "asked";
+        } catch (IOException error) {
+            return "threw";
+        }
+    }
+
+    public static String watchBeforeWrite() throws IOException {
+        try (var service = java.nio.file.FileSystems.getDefault().newWatchService()) {
+            var key = Path.of("/horizon/game/config").register(service,
+                java.nio.file.StandardWatchEventKinds.ENTRY_CREATE);
+            write();
+            service.poll();
+            key.pollEvents();
+            return "asked";
+        }
+    }
+
+    public static String stat() {
+        Files.exists(Path.of("/horizon/game/saves/B5/serverconfig"));
+        Files.exists(Path.of("/horizon/game/saves"));
+        return "asked";
+    }
+
+    public static String list() {
+        new File("/horizon/game/saves").list();
+        return "asked";
+    }
+
+    public static String others() {
+        try {
+            return Files.exists(Path.of("/horizon/game/saves/B52")) + "|"
+                + Files.readString(Path.of("/horizon/game/config/a.toml"));
+        } catch (IOException error) {
+            return "others-failed";
+        }
+    }
+
+    public static String write() {
+        try {
+            Files.writeString(Path.of("/horizon/game/saves/B5/new.txt"), "x");
+            return "asked";
+        } catch (IOException error) {
+            return "write-failed";
+        }
+    }
+}
+"#;
+
+/// A reopened world's files are on the player's disk and were never given to the model: its
+/// folder is not answered as missing, and other files keep their answers.
+#[test]
+fn a_withheld_world_folder_is_counted_and_other_files_still_answer() {
+    const EXISTS: &str =
+        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z";
+    const LIST: &str = "java/io/File#list()[Ljava/lang/String;";
+    let fixture = Fixture::build(
+        "file-model-withheld-world",
+        &[("demo/Probe.java", WORLD_PROBE)],
+    );
+    let host = || {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        host.seed_fabric_files(
+            &BTreeMap::from([("a.toml".to_owned(), "a=1".to_owned())]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        host
+    };
+    // Without the statement the model answers for the folder, as for any other.
+    let mut unaware = host();
+    assert_eq!(fixture.text_on(&mut unaware, "stat"), "asked");
+    assert_eq!(fixture.text_on(&mut unaware, "list"), "asked");
+    assert_eq!(unaware.unknown_host_calls(), vec![]);
+
+    assert_eq!(fixture.text_on(&mut unaware, "watchWorld"), "threw");
+    assert_eq!(unaware.unknown_host_call_count(), 0);
+    for method in ["watchWorld", "watchDot"] {
+        let mut watching = host();
+        watching.withhold_folder("/horizon/game/saves/B5");
+        assert_eq!(fixture.text_on(&mut watching, "watchConfig"), "asked");
+        assert_eq!(watching.unknown_host_call_count(), 0);
+        assert_eq!(fixture.text_on(&mut watching, method), "asked");
+        let calls = watching.unknown_host_calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(
+            calls[0].0.starts_with("java/nio/file/Path#register("),
+            "{calls:?}"
+        );
+        assert!(
+            calls[1].0.starts_with("java/nio/file/WatchService#poll("),
+            "{calls:?}"
+        );
+        assert_eq!(watching.unknown_host_call_count(), 2);
+    }
+
+    // Modifiers are not modelled, so what such a registration reports is unknown too.
+    let mut modified = host();
+    modified.withhold_folder("/horizon/game/saves/B5");
+    assert_eq!(fixture.text_on(&mut modified, "watchModified"), "asked");
+    let calls = modified.unknown_host_calls();
+    for method in ["poll()", "poll(J", "take()"] {
+        assert!(
+            calls
+                .iter()
+                .any(|(call, _)| call.starts_with(&format!("java/nio/file/WatchService#{method}"))),
+            "{calls:?}"
+        );
+    }
+
+    // A counted write outside config marks the whole tree. Check services
+    // created both before and after that mark.
+    let mut epoch = host();
+    epoch.withhold_folder("/horizon/game/saves/B5");
+    assert_eq!(fixture.text_on(&mut epoch, "watchBeforeWrite"), "asked");
+    assert_eq!(fixture.text_on(&mut epoch, "watchConfig"), "asked");
+    let calls = epoch.unknown_host_calls();
+    for (method, count) in [
+        ("Path#register(", 1),
+        ("WatchService#poll(", 2),
+        ("WatchKey#pollEvents(", 1),
+    ] {
+        assert!(
+            calls.iter().any(
+                |(call, n)| call.starts_with(&format!("java/nio/file/{method}")) && *n == count
+            ),
+            "{calls:?}"
+        );
+    }
+
+    let mut host = host();
+    host.withhold_folder("/horizon/game/saves/B5");
+    assert_eq!(fixture.text_on(&mut host, "stat"), "asked");
+    assert_eq!(fixture.text_on(&mut host, "list"), "asked");
+    let counted = vec![(LIST.to_owned(), 1), (EXISTS.to_owned(), 2)];
+    assert_eq!(host.unknown_host_calls(), counted);
+    assert_eq!(fixture.text_on(&mut host, "others"), "false|a=1");
+    assert_eq!(host.unknown_host_calls(), counted);
+
+    // A write there is not performed on a virtual copy.
+    fixture.text_on(&mut host, "write");
+    assert_eq!(host.unknown_host_call_count(), 4);
+    assert!(
+        !host
+            .persistent_io_state()
+            .1
+            .contains_key("/horizon/game/saves/B5/new.txt")
+    );
+}
+
 #[test]
 fn canonical_paths_are_lexical_and_unclosed_writers_open_files() {
     let fixture = Fixture::build(

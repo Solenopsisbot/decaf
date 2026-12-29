@@ -212,7 +212,7 @@ impl Backend {
     /// `block_enums.rs`: so does one that writes `BlockFamilies`' map. `registry_keys.rs`: and one
     /// that may take an id out of a registry, `registry_views.rs`: or put one in. `dispenser.rs`: and one that may register the brush.
     /// `valid_blocks.rs`: and one that may change BEEHIVE's set. `beacon_effects.rs`: and one that
-    /// may change the beacon's effect tables.
+    /// may change the beacon's effect tables. `villager_gifts.rs`: or the villagers' gifts.
     pub(super) fn note_poi_map_exposed(&mut self, member: &MethodRef) {
         if super::poi_types::exposes(member) {
             self.poi_map_exposed = true;
@@ -237,6 +237,9 @@ impl Backend {
         }
         if super::beacon_effects::changes(member) {
             self.beacon_effects_unseen = true;
+        }
+        if super::villager_gifts::changes(member) {
+            self.villager_gifts_unseen = true;
         }
     }
 

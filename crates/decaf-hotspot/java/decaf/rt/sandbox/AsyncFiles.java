@@ -105,7 +105,7 @@ public final class AsyncFiles {
                 || decaf.rt.MiningSpeeds.watched(binaryName)
                 || decaf.rt.StackCallbacks.watched(binaryName) || binaryName.equals(KIWI_COMMAND)
                 || decaf.rt.GlitchEvents.watched(binaryName)
-                || KiwiMetadata.watched(binaryName) || decaf.rt.ShapeTurns.watched(binaryName);
+                || KiwiMetadata.watched(binaryName) || WatchServices.watched(binaryName) || decaf.rt.ShapeTurns.watched(binaryName);
     }
 
     /** The SHA-256 of a watched class's bytes as read from its jar, before any weave. */

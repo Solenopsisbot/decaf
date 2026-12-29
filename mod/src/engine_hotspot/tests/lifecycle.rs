@@ -25,6 +25,9 @@ struct TestHost {
     dir: PathBuf,
     levels: Vec<LevelRef>,
     finish: Finish,
+    world: Option<PathBuf>,
+    /// The server-data stack is there: it holds every file opened and two weapon files.
+    server_data: bool,
 }
 
 impl TestHost {
@@ -34,6 +37,8 @@ impl TestHost {
             dir: private_folder().unwrap(),
             levels: vec![],
             finish: Finish::Complete,
+            world: None,
+            server_data: false,
         }
     }
     fn report(&self) -> serde_json::Value {
@@ -92,7 +97,37 @@ impl mod_api::prelude::KeysHost for TestHost {
         vec![]
     }
 }
-mod_api::impl_host_areas!(TestHost, except(config, keys));
+impl mod_api::prelude::ResourcesHost for TestHost {
+    fn open_resource(
+        &self,
+        _: mod_api::PackType,
+        _: &mod_api::Identifier,
+    ) -> Result<Option<Box<dyn std::io::Read + '_>>, mod_api::ResourceOpenError> {
+        Ok(self
+            .server_data
+            .then(|| Box::new(&b"{}"[..]) as Box<dyn std::io::Read>))
+    }
+    fn list_resources(
+        &self,
+        _: mod_api::PackType,
+        folder: &str,
+        _: &str,
+    ) -> Vec<mod_api::Identifier> {
+        let ids: &[&str] = match folder {
+            _ if !self.server_data => &[],
+            "damage_type" => &["minecraft:damage_type/generic.json"],
+            "weapon_attributes" => &[
+                "bettercombat:weapon_attributes/axe.json",
+                "minecraft:weapon_attributes/iron_sword.json",
+            ],
+            _ => &[],
+        };
+        ids.iter()
+            .map(|id| mod_api::Identifier::parse(id).unwrap())
+            .collect()
+    }
+}
+mod_api::impl_host_areas!(TestHost, except(config, keys, resources));
 impl ServerHost for TestHost {
     fn backend_mut(&mut self) -> Option<mod_api::BackendMutRef<'_>> {
         None
@@ -124,7 +159,7 @@ impl ServerHost for TestHost {
 }
 impl mod_api::prelude::ConfigServerHost for TestHost {
     fn world_dir(&self) -> Option<PathBuf> {
-        None
+        self.world.clone()
     }
 }
 impl mod_api::prelude::ServicesServerHost for TestHost {
@@ -195,6 +230,9 @@ impl mod_api::Hooks for Hooks {
     }
     fn server_stopping(&self, h: &mut dyn ServerHost, e: &mut mod_api::ServerStoppingEvent) {
         mod_api::Hooks::server_stopping(&*self.0, h, e);
+    }
+    fn level_load(&self, h: &mut dyn ServerHost, e: &mut mod_api::LevelLoadEvent<'_>) {
+        mod_api::Hooks::level_load(&*self.0, h, e);
     }
     fn level_unload(&self, h: &mut dyn ServerHost, e: &mut mod_api::LevelUnloadEvent<'_>) {
         mod_api::Hooks::level_unload(&*self.0, h, e);
@@ -312,6 +350,90 @@ fn the_start_report_counts_only_later_worlds_even_without_a_stop_or_listeners() 
             assert_eq!(trace, expected);
         }
     }
+}
+
+/// Sunrise names the world's folder at level load, not at the start. From then on its files are
+/// unknown to the jars' hosts, and stay so when another world opens. No folder is guessed.
+#[test]
+fn a_worlds_folder_is_withheld_once_known_and_never_guessed() {
+    let _serial = serial();
+    exercise(vec![listener(GameEvent::ServerStarting)], |host, java| {
+        let check = |expected: [bool; 2]| {
+            let state = java.state.lock().unwrap();
+            let unknown = |path: &str| state.jars[0].host.io_file_unknown(path);
+            let worlds = ["/horizon/game/first", "/horizon/game/second"];
+            assert_eq!(worlds.map(unknown), expected);
+            assert_eq!(
+                worlds.map(|world| unknown(&format!("{world}/serverconfig/a.toml"))),
+                expected
+            );
+            assert!(!unknown("/horizon/game/first2"));
+            assert!(!unknown("/horizon/game/config/a.toml"));
+        };
+        report_start(host, false, false);
+        assert_eq!(java.state.lock().unwrap().server.world_dir, None);
+        check([false, false]);
+        host.world = Some(host.dir.join("first"));
+        mod_api::dispatch_level_load(host, OVER);
+        assert_eq!(
+            java.state.lock().unwrap().server.world_dir.as_deref(),
+            Some("/horizon/game/first")
+        );
+        check([true, false]);
+        mod_api::dispatch_server_stopped(host, false);
+        host.world = None;
+        report_start(host, false, true);
+        assert_eq!(java.state.lock().unwrap().server.world_dir, None);
+        check([true, false]);
+        mod_api::dispatch_server_stopped(host, false);
+        // A host that names it at the start is followed at once.
+        host.world = Some(host.dir.join("second"));
+        report_start(host, false, true);
+        check([true, true]);
+    });
+}
+
+/// The server-data diagnostic reads at the start and at level loads until one is ready, starts
+/// over with the next server, and changes no fact and no firing.
+#[test]
+fn server_data_is_read_at_the_start_and_until_a_level_load_finds_it() {
+    use crate::server_data_probe::{Counts, NotProven, Readings};
+    let _serial = serial();
+    let absent = Some(Err(NotProven::CanaryAbsent));
+    let ready = Some(Ok(Counts {
+        listed: 2,
+        json: 2,
+        bettercombat: 1,
+        minecraft: 1,
+    }));
+    let run = |diagnosed: bool| {
+        exercise(vec![listener(GameEvent::ServerStarting)], |host, java| {
+            let check = |start, level| {
+                if diagnosed {
+                    let state = java.state.lock().unwrap();
+                    assert_eq!(state.server_data, Readings { start, level });
+                }
+            };
+            report_start(host, false, false);
+            check(absent, None);
+            let facts = java.state.lock().unwrap().server.clone();
+            mod_api::dispatch_level_load(host, OVER);
+            check(absent, absent);
+            host.server_data = diagnosed;
+            mod_api::dispatch_level_load(host, NETHER);
+            check(absent, ready);
+            // Not read again once ready.
+            host.server_data = false;
+            mod_api::dispatch_level_load(host, END);
+            check(absent, ready);
+            assert!(Arc::ptr_eq(&facts, &java.state.lock().unwrap().server));
+            mod_api::dispatch_server_stopped(host, false);
+            host.server_data = diagnosed;
+            report_start(host, false, true);
+            check(ready, None);
+        })
+    };
+    assert_eq!(run(true), run(false));
 }
 
 #[test]

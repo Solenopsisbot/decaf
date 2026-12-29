@@ -1030,9 +1030,11 @@ public final class Placeholders {
                 && !decaf.rt.sandbox.ModThreads.inTaskWindow() && DfuCodecs.admittedCodecField(self, false)) {
             boolean pair = switch (callOf(self)) {
                 case "net/minecraft/core/component/DataComponentMap#CODECLcom/mojang/serialization/Codec;" ->
-                    DfuCodecs.optionalDefault(self, fallback, true);
+                    DfuCodecs.optionalDefault(self, fallback, DfuCodecs.DEFAULT_COMPONENTS);
                 case "net/minecraft/world/level/saveddata/maps/MapDecorationType#CODECLcom/mojang/serialization/Codec;" ->
-                    DfuCodecs.optionalDefault(self, fallback, false);
+                    DfuCodecs.optionalDefault(self, fallback, DfuCodecs.DEFAULT_TARGET_X);
+                case "net/minecraft/world/item/crafting/display/SlotDisplay#CODECLcom/mojang/serialization/Codec;" ->
+                    DfuCodecs.optionalDefault(self, fallback, DfuCodecs.DEFAULT_ANY_FUEL);
                 default -> false;
             };
             // The pinned DFU constructor only captures the default. Keep

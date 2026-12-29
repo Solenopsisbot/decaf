@@ -505,6 +505,16 @@ marked unknown in the default model, so calls on them are counted. See
    `createDirectories` returns the same object. A create or open that would fail is counted.
    Files, open streams and thread conflicts are keyed by the path without the `.`.
    `newInputStream` and every other member still count this spelling.
+   In the game, saved worlds are withheld (`StdHost::withhold_folder`). Their files are on the
+   player's disk, Decaf is given none of them and opens none. A path at or below a withheld
+   folder is unknown, as are a listing above one and a parent the model does not hold, so a
+   reopened world's `serverconfig` is counted and never answered as missing.
+   `/horizon/game/saves` is withheld from the start of every jar. The open world's own folder
+   follows once Sunrise names it, which covers a dedicated server's `<level-name>`. Until then
+   that folder is not guessed. A withheld folder stays withheld when another world opens. Only
+   session files and session folders declared strictly below one stay known. The list is on the
+   host and not among the marks, because an open session keeps its own copy of the marks. The
+   CLI withholds nothing: it opens no saved world.
 3. **Creates and writes** (`Files` members but the read-only ones, `File`'s changing members,
    opens for writing) are answered only when the parent is a known directory (rule 2), the
    target is a known regular file or missing (never a directory; a directory create answers
@@ -1100,6 +1110,34 @@ Central, pinned by SHA-256; their classes are byte-identical to Iceberg 1.4.3.1'
 `DECAF_REQUIRE_MIXIN=1` or `DECAF_REQUIRE_NIGHTCONFIG=1`, an unset jar fails the test instead of
 skipping it. CI has no decaf-hotspot test job (its inputs live in agentbox storage), so these run
 in the gates, as `RUNES_JAR` and the modmeta tests do.
+
+### Watch services without a key
+
+JEI's `main` entrypoint registers a server config through MezzConfig 0.7.1. That starts its daemon
+`FileWatcherThread`, whose constructor calls `FileSystems.getDefault().newWatchService()` and whose
+loop calls `poll(timeout, unit)`. No path is registered before a server starts:
+`ServerConfigPathResolver` maps `ServerConfigRuntime.worldConfigRoot`, which is null until then.
+
+`WatchServices` answers that much and no more.
+
+- `FileSystems.getDefault` is answered for that class alone, by the SHA-256 of its unwoven bytes.
+  Every other caller is counted, as before.
+- `newWatchService` on that answer is **answered and counted** (file-inert). On Linux the real call
+  opens an inotify instance and can fail when the host has none left, which MezzConfig catches. No
+  instance is opened here.
+- `poll(timeout, unit)` waits, then returns null. A JDK watch service only queues keys registered
+  with it, so this holds whatever happens to any file. `close`, a poll on a closed service and an
+  interrupt behave as `sun.nio.fs.AbstractWatchService` in JDK 25.
+- `Path.register` stays counted and marks the service it names. Every later poll of that service is
+  counted too, one already waiting included. No event is ever delivered.
+
+The thread itself is an ordinary supervised raw thread. It never ends, so it still counts as
+outliving the session and still blocks JVM reuse.
+
+Tests, in `tests/fabric_entrypoints.rs`: `an_empty_watch_service_answers_as_the_jdks` compares it
+with the JDK's own and checks that `register` ends the answers, `a_watcher_named_as_mezz_configs_but_not_its_bytes_is_counted` checks the pin, and
+`mezz_configs_watcher_starts_and_polls` runs the released classes from
+`DECAF_MEZZ_CONFIG_JAR` (skipped when unset).
 
 ## File streams
 

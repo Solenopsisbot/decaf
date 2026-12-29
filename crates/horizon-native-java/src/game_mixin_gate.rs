@@ -281,6 +281,9 @@ pub struct SelectedMixin {
     /// It is Fabric API's `Ingredient` Mixin, from the mods' own jars
     /// ([`INGREDIENT_CODEC_FILES`]). Only [`StdHost::game_ingredient_codec_kept`] reads it.
     ingredient_codec: bool,
+    /// It is Fabric API's Mixin that makes `GiveGiftToHero.GIFTS` a `HashMap`, from the mods' own
+    /// jars ([`GIFT_MAP_FILES`]). Only [`StdHost::game_villager_gifts_kept`] reads it.
+    gift_map: bool,
     /// It targets `Item` and its file, from the mods' own jars, is one of
     /// `item_fuel::CONSTRUCTOR_READ`. Only [`StdHost::item_constructor_read`] reads it.
     pub(crate) item_constructor_read: bool,
@@ -690,6 +693,9 @@ impl Selection {
                 ingredient_codec: targets.contains(INGREDIENT_CLASS)
                     && mixin == INGREDIENT_CODEC_FILES[0].0
                     && files_pinned(&INGREDIENT_CODEC_FILES, lookup),
+                gift_map: targets.contains(GIFT_CLASS)
+                    && mixin == GIFT_MAP_FILES[0].0
+                    && files_pinned(&GIFT_MAP_FILES, lookup),
                 item_constructor_read: targets.contains(crate::ITEM_CLASS)
                     && lookup(mixin)
                         .is_some_and(|file| crate::item_fuel::constructor_file_read(mixin, file)),
@@ -958,7 +964,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v34");
+        sink(b"game-mixin-selection-v35");
         crate::inert_initializers::feed_cache_schema(&mut sink);
         crate::item_constructors::feed_cache_schema(&mut sink);
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
@@ -975,6 +981,7 @@ impl Selection {
             .into_iter()
             .chain(LOCKED_POOL_CODEC_FILES)
             .chain(INGREDIENT_CODEC_FILES)
+            .chain(GIFT_MAP_FILES)
         {
             sink(name.as_bytes());
             sink(&digest);
@@ -1457,6 +1464,18 @@ pub(crate) const INGREDIENT_CODEC_FILES: [(&str, [u8; 32]); 1] = [(
     ],
 )];
 pub(crate) const INGREDIENT_CLASS: &str = "net/minecraft/world/item/crafting/Ingredient";
+
+/// Fabric API 0.168.0's `GiveGiftToHeroMixin` (`fabric-content-registries-v0` 15.0.9), by its
+/// SHA-256. Its one handler runs at the end of `<clinit>` and is `GIFTS = new HashMap<>(GIFTS)`
+/// (javap).
+const GIFT_MAP_FILES: [(&str, [u8; 32]); 1] = [(
+    "net/fabricmc/fabric/mixin/content/registry/GiveGiftToHeroMixin",
+    [
+        0x14, 0x9f, 0x8b, 0x33, 0x9b, 0xe9, 0x61, 0x4a, 0x39, 0x76, 0xc8, 0x44, 0x17, 0xe8, 0xda,
+        0x31, 0x9b, 0x50, 0x32, 0x3a, 0x4d, 0xfc, 0xa7, 0xe2, 0xcf, 0x7f, 0xe3, 0xce, 0x5c, 0x4a,
+        0x39, 0x2a,
+    ],
+)];
 
 const LOCKED_POOL_CODEC_MIXIN: &str =
     "com/ishland/c2me/fixes/chunkio/threading_issues/mixin/MixinStructurePoolElement";
@@ -1944,6 +1963,57 @@ fn beacon_accessor(m: &SelectedMixin) -> bool {
                 && matches!(member.selectors.as_slice(),
                     [Selector::Exact { name, .. }] if table(name))
         })
+}
+
+/// The target of [`gift_accessor`].
+const GIFT_CLASS: &str = "net/minecraft/world/entity/ai/behavior/GiveGiftToHero";
+const GIFT_FIELD: &str = "GIFTS";
+/// The owners of the keys in the map, each a plain `ResourceKey.create` in `<clinit>`.
+const GIFT_KEY_CLASSES: [&str; 2] = [
+    "net/minecraft/world/entity/npc/villager/VillagerProfession",
+    "net/minecraft/world/level/storage/loot/BuiltInLootTables",
+];
+/// Friends & Foes' getter and setter of the map.
+const GIFT_ACCESSOR: &str = "com/faboslav/friendsandfoes/common/mixin/GiveGiftToHeroAccessor";
+/// Fabric API's getter of it, for `VillagerInteractionRegistries.registerGiftLootTable`.
+const FABRIC_GIFT_ACCESSOR: &str =
+    "net/fabricmc/fabric/mixin/content/registry/GiveGiftToHeroAccessor";
+/// AdventureZ's `@Inject` at the head of `isHero`, which lets its own effect count as the hero's.
+const GIFT_HERO_MIXIN: &str = "net/adventurez/mixin/GiveGiftsToHeroTaskMixin";
+
+/// Whether `m` is [`GIFT_ACCESSOR`] or [`FABRIC_GIFT_ACCESSOR`] and holds only static accessors of
+/// the map, the second no setter. They add no code to `<clinit>`. What a mod does through them is
+/// the caller's to follow.
+fn gift_accessor(m: &SelectedMixin) -> bool {
+    let s = &*m.summary;
+    let setter = s.mixin == GIFT_ACCESSOR;
+    (setter || s.mixin == FABRIC_GIFT_ACCESSOR)
+        && s.opaque.is_none()
+        && s.targets.iter().all(|target| target == GIFT_CLASS)
+        && s.interfaces.is_empty()
+        && s.added_fields.is_empty()
+        && s.mutable
+            .iter()
+            .all(|(name, _)| setter && name == GIFT_FIELD)
+        && s.members.iter().all(|member| {
+            member.role == Role::Accessor
+                && member.access & 0x0008 != 0
+                && (setter || member.descriptor == "()Ljava/util/Map;")
+                && matches!(member.selectors.as_slice(),
+                    [Selector::Exact { name, .. }] if name == GIFT_FIELD)
+        })
+}
+
+/// Whether `m` is [`GIFT_HERO_MIXIN`] and has code in `isHero` alone, which no entrypoint runs.
+fn gift_hero_handler(m: &SelectedMixin) -> bool {
+    m.summary.mixin == GIFT_HERO_MIXIN
+        && class_safe_beside(m, Some("isHero"))
+        && m.summary.interfaces.is_empty()
+        && m.summary.added_fields.is_empty()
+        && m.summary
+            .members
+            .iter()
+            .all(|member| member.role != Role::Accessor)
 }
 
 /// Whether `m` leaves every `Holder` that `MobEffects.<clinit>` stores the one the registry
@@ -3587,6 +3657,31 @@ impl StdHost {
                 .all(|m| keeps_effect_holders(m))
     }
 
+    /// Whether `GiveGiftToHero.<clinit>` still leaves in `GIFTS` a `HashMap` of vanilla's rows:
+    /// Fabric API's pinned Mixin made it one ([`GIFT_MAP_FILES`]), and besides it only the two
+    /// accessors and AdventureZ's `isHero` handler are on the class. The caller sees every call of
+    /// the accessors. False without Fabric's Mixin, for the field then holds an `ImmutableMap`: so
+    /// also for `Absent` and `Pending`. That Fabric's Mixin surely applies is the caller's to ask.
+    pub fn game_villager_gifts_kept(&self) -> bool {
+        let GameMixins::Selected(selection) = &*self.game_mixins else {
+            return false;
+        };
+        let known =
+            |class: &str| selection.complete(class) && !self.linked_classes.contains_key(class);
+        let hook = |m: &SelectedMixin| m.gift_map && m.summary.opaque.is_none();
+        let on = selection.on(GIFT_CLASS);
+        selection.unlisted.is_empty()
+            && !selection.late.load(Ordering::Relaxed)
+            && known(GIFT_CLASS)
+            && on.iter().filter(|m| hook(m)).count() == 1
+            && on
+                .iter()
+                .all(|m| hook(m) || gift_accessor(m) || gift_hero_handler(m))
+            && GIFT_KEY_CLASSES
+                .iter()
+                .all(|class| known(class) && selection.on(class).is_empty())
+    }
+
     /// Whether `Biome.CODEC` or `Biome.LIST_CODEC` is still the non-null `RegistryFileCodec` or
     /// `HolderSetCodec` that `RegistryCodecs` makes, so DFU's registration defaults may capture
     /// it. Weaker than [`Self::game_static_exact`], and no evidence for its name or data: one
@@ -4160,20 +4255,80 @@ impl StdHost {
     /// `Absent`: true; `Pending`: false.
     pub fn heightmap_codec_kept(&self) -> bool {
         const TYPES: &str = "net/minecraft/world/level/levelgen/Heightmap$Types";
-        const NAMES: &str = "net/minecraft/util/StringRepresentable";
         self.game_static_final_kept(TYPES, "CODEC", "Lcom/mojang/serialization/Codec;")
+            && self.enum_codec_defaults_kept()
+    }
+
+    /// Whether `CraftingBookCategory.CODEC` still holds a non-null codec whose registration
+    /// defaults are DFU's own. In 26.3 (javap) `<clinit>` 70..78 stores the `EnumCodec` that
+    /// `StringRepresentable.fromEnum` makes. The class has no pinned dataflow, so
+    /// [`Self::game_static_exact`] refuses every Mixin with code in its initializer.
+    /// `Absent`: true; `Pending`: false.
+    pub fn crafting_category_codec_kept(&self) -> bool {
+        const CATEGORY: &str = "net/minecraft/world/item/crafting/CraftingBookCategory";
+        self.game_static_exact(CATEGORY, "CODEC", "Lcom/mojang/serialization/Codec;")
+            && self.enum_codec_defaults_kept()
+    }
+
+    /// Whether `SlotDisplay.CODEC` still holds a codec whose `optionalFieldOf(String, Object)` is
+    /// DFU's own and `SlotDisplay$AnyFuel.INSTANCE` the object its class makes, so that default
+    /// may capture the two. In 26.3 (javap) `SlotDisplay.<clinit>` 0..23 stores
+    /// `byNameCodec().dispatch(..)`: DFU builds a `KeyDispatchCodec` and its `codec()` a
+    /// `MapCodecCodec`, which declares no `optionalFieldOf`. `AnyFuel.<clinit>` 0..7 stores a new
+    /// `AnyFuel`. This says nothing about the slot's names or data. Neither class has pinned
+    /// dataflow. `Absent`: true; `Pending`: false.
+    pub fn fuel_slot_default_kept(&self) -> bool {
+        const SLOT: &str = "net/minecraft/world/item/crafting/display/SlotDisplay";
+        const FUEL: &str = "net/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel";
+        self.game_static_exact(SLOT, "CODEC", "Lcom/mojang/serialization/Codec;")
+            && self.game_static_exact(
+                FUEL,
+                "INSTANCE",
+                "Lnet/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel;",
+            )
+            // BuiltInRegistries registers SLOT_DISPLAY with registerSimple. The concrete
+            // MappedRegistry implements WritableRegistry, which inherits Registry.byNameCodec.
+            // Check the whole dispatch path and the private factory used by that default.
             && [
-                (
-                    "fromEnum",
-                    "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
-                ),
-                (
-                    "fromEnumWithMapping",
-                    "(Ljava/util/function/Supplier;Ljava/util/function/Function;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
-                ),
+                "net/minecraft/core/MappedRegistry",
+                "net/minecraft/core/WritableRegistry",
+                "net/minecraft/core/Registry",
             ]
             .into_iter()
-            .all(|(name, descriptor)| self.game_method_unselected(NAMES, name, descriptor))
+            .all(|owner| self.game_method_unselected(owner, "byNameCodec", "()Lcom/mojang/serialization/Codec;"))
+            && self.game_method_unselected(
+                "net/minecraft/core/Registry",
+                "referenceHolderWithLifecycle",
+                "()Lcom/mojang/serialization/Codec;",
+            )
+            // A merged method or an added interface could replace the default.
+            && [
+                "com/mojang/serialization/Codec",
+                "com/mojang/serialization/MapCodec",
+                "com/mojang/serialization/MapCodec$MapCodecCodec",
+                "com/mojang/serialization/codecs/KeyDispatchCodec",
+            ]
+            .into_iter()
+            .all(|class| self.game_class_untargeted(class))
+    }
+
+    /// Whether `StringRepresentable.fromEnum` still makes an `EnumCodec` with DFU's own defaults:
+    /// no selected game Mixin has code in the two factory methods or targets the codec's classes.
+    /// `Absent`: true; `Pending`: false.
+    fn enum_codec_defaults_kept(&self) -> bool {
+        const NAMES: &str = "net/minecraft/util/StringRepresentable";
+        [
+            (
+                "fromEnum",
+                "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
+            ),
+            (
+                "fromEnumWithMapping",
+                "(Ljava/util/function/Supplier;Ljava/util/function/Function;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
+            ),
+        ]
+        .into_iter()
+        .all(|(name, descriptor)| self.game_method_unselected(NAMES, name, descriptor))
             // A merged method or an added interface could replace the default.
             && [
                 "net/minecraft/util/StringRepresentable$EnumCodec",
@@ -6265,6 +6420,7 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
+                gift_map: false,
                 item_constructor_read: false,
                 item_constructor_pinned: false,
                 initializers: Default::default(),
@@ -6346,6 +6502,7 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
+                gift_map: false,
                 item_constructor_pinned: false,
                 initializers: Default::default(),
                 item_constructor_read: false,
@@ -6433,6 +6590,7 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
+                gift_map: false,
                 item_constructor_read: false,
                 item_constructor_pinned: false,
                 initializers: Default::default(),
@@ -6651,6 +6809,7 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
+                gift_map: false,
                 item_constructor_read: false,
                 item_constructor_pinned: false,
                 initializers: Default::default(),
@@ -8639,6 +8798,141 @@ mod tests {
         assert!(!host.game_beacon_effects_kept(true));
     }
 
+    /// The villagers' gifts beside Fabric's pinned hook, the two accessors and AdventureZ's
+    /// handler. Without the hook, or with anything else on the class, they are not answered.
+    #[test]
+    fn villager_gifts_need_the_pinned_hook_and_admit_the_listed_mixins_alone() {
+        const HOOK: &str = GIFT_MAP_FILES[0].0;
+        const MUTABLE: &str = "@Mutable @Accessor(\"GIFTS\") static void set(java.util.Map v) { throw new AssertionError(); }";
+        const GETTER: &str =
+            "@Accessor(\"GIFTS\") static java.util.Map get() { throw new AssertionError(); }";
+        const HANDLER: &str =
+            "at = @At(\"HEAD\"), cancellable = true) private void hero(CallbackInfo ci) {}";
+        let source = |mixin: &str, target: &str, kind: &str, body: &str| {
+            let (package, name) = mixin.rsplit_once('/').unwrap();
+            (
+                format!("{mixin}.java"),
+                format!(
+                    "package {}; import org.spongepowered.asm.mixin.*; \
+                     import org.spongepowered.asm.mixin.gen.*; \
+                     import org.spongepowered.asm.mixin.injection.*; \
+                     import org.spongepowered.asm.mixin.injection.callback.*; \
+                     @Mixin(targets = \"{}\") public {kind} {name} {{ {body} }}",
+                    package.replace('/', "."),
+                    target.replace('/', ".")
+                ),
+            )
+        };
+        let store = "@Shadow @Mutable @Final private static java.util.Map GIFTS; \
+             @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) { GIFTS = new java.util.HashMap(GIFTS); }";
+        let hero = format!("@Inject(method = \"isHero\", {HANDLER}");
+        let compile = |setter_in_fabric: bool, hero_body: &str| {
+            let fabric = if setter_in_fabric {
+                format!("{GETTER} {MUTABLE}")
+            } else {
+                GETTER.to_owned()
+            };
+            classes(&[
+                source(HOOK, GIFT_CLASS, "class", store),
+                source(
+                    GIFT_ACCESSOR,
+                    GIFT_CLASS,
+                    "interface",
+                    &format!("{GETTER} {MUTABLE}"),
+                ),
+                source(FABRIC_GIFT_ACCESSOR, GIFT_CLASS, "interface", &fabric),
+                source(GIFT_HERO_MIXIN, GIFT_CLASS, "class", hero_body),
+                source("demo/OtherStore", GIFT_CLASS, "class", store),
+                source("demo/OtherGetter", GIFT_CLASS, "interface", GETTER),
+                source("demo/OtherHero", GIFT_CLASS, "class", &hero),
+                source("demo/Empty", GIFT_CLASS, "class", ""),
+                source("demo/Profession", GIFT_KEY_CLASSES[0], "class", ""),
+                source("demo/Tables", GIFT_KEY_CLASSES[1], "class", ""),
+            ])
+        };
+        let Some(files) = compile(false, &hero) else {
+            return;
+        };
+        let select = |files: &BTreeMap<String, ClassFile>, mixins: &[(&str, &str)]| {
+            let selected: BTreeMap<String, BTreeSet<String>> = mixins
+                .iter()
+                .map(|(mixin, target)| ((*mixin).to_owned(), [(*target).to_owned()].into()))
+                .collect();
+            let mut selection = Selection::build(&selected, Vec::new(), &|name| files.get(name));
+            assert!(
+                selection.on(GIFT_CLASS).iter().all(|m| !m.gift_map),
+                "a name alone pins nothing"
+            );
+            // As if the bytes were the pinned ones.
+            selection.replace_mixins(|_, m| {
+                (m.summary.mixin == HOOK).then(|| {
+                    let mut copy = (**m).clone();
+                    copy.gift_map = true;
+                    Arc::new(copy)
+                })
+            });
+            selection
+        };
+        let answered = |selection: Selection| {
+            let cached = Selection::from_bytes(&selection.to_bytes()).unwrap();
+            let [built, cached] = [selection, cached].map(|selection| {
+                let mut host = StdHost::new();
+                host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+                host.game_villager_gifts_kept()
+            });
+            assert_eq!(built, cached);
+            built
+        };
+        let on = |mixin: &'static str| (mixin, GIFT_CLASS);
+        let pack = [
+            on(HOOK),
+            on(GIFT_ACCESSOR),
+            on(FABRIC_GIFT_ACCESSOR),
+            on(GIFT_HERO_MIXIN),
+        ];
+        assert!(answered(select(&files, &pack)));
+        assert!(answered(select(&files, &pack[..1])));
+        // The field holds an `ImmutableMap` then.
+        assert!(!answered(select(&files, &[])));
+        assert!(!answered(select(&files, &pack[1..])));
+        for beside in [
+            on("demo/OtherStore"),
+            on("demo/OtherGetter"),
+            on("demo/OtherHero"),
+            on("demo/Empty"),
+            ("demo/Profession", GIFT_KEY_CLASSES[0]),
+            ("demo/Tables", GIFT_KEY_CLASSES[1]),
+        ] {
+            let mut mixins = pack.to_vec();
+            mixins.push(beside);
+            assert!(!answered(select(&files, &mixins)), "{beside:?}");
+        }
+        // The listed names with other members.
+        let changed = compile(true, &hero).unwrap();
+        assert!(!answered(select(&changed, &pack)));
+        assert!(answered(select(&changed, &[pack[0], pack[1], pack[3]])));
+        let elsewhere = compile(false, &format!("@Inject(method = \"tick\", {HANDLER}")).unwrap();
+        assert!(!answered(select(&elsewhere, &pack)));
+
+        for target in [GIFT_CLASS, GIFT_KEY_CLASSES[0], GIFT_KEY_CLASSES[1]] {
+            let mut selection = select(&files, &pack);
+            selection.mark_incomplete(&[target.to_owned()].into());
+            assert!(!answered(selection), "{target}");
+        }
+        for (mixin, _) in pack {
+            let mut selection = select(&files, &pack);
+            selection.replace_mixins(|_, m| {
+                (m.summary.mixin == mixin)
+                    .then(|| Arc::new(m.opaque("its plugin may edit it".into())))
+            });
+            assert!(!answered(selection), "{mixin}");
+        }
+        let mut host = StdHost::new();
+        assert!(!host.game_villager_gifts_kept());
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.game_villager_gifts_kept());
+    }
+
     /// `Ingredient.CODEC` beside Fabric API's own Mixin, which stores it anew: kept by that
     /// Mixin's bytes alone, and not with any other Mixin that stores it or one on the codec inside.
     #[test]
@@ -9175,6 +9469,212 @@ mod tests {
         let mut unseen = StdHost::new();
         unseen.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
         assert!(!exact(&unseen));
+    }
+
+    /// `CraftingBookCategory.CODEC` keeps DFU's defaults while no Mixin could store another codec,
+    /// change the factory or give the codec's classes their own method, and none may be unseen.
+    #[test]
+    fn crafting_category_codec_survives_only_mixins_off_its_factory() {
+        const CATEGORY: &str = "net/minecraft/world/item/crafting/CraftingBookCategory";
+        const NAMES: &str = "net/minecraft/util/StringRepresentable";
+        const ENUM: &str = "net/minecraft/util/StringRepresentable$EnumCodec";
+        const BASE: &str = "net/minecraft/util/StringRepresentable$StringRepresentableCodec";
+        const CODEC: &str = "com/mojang/serialization/Codec";
+        let on = |name: &str, target: &str, body: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!("public class {name} {body}"),
+            )
+        };
+        let hook = |name: &str, method: &str| {
+            on(
+                name,
+                NAMES,
+                &format!(
+                    "{{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        };
+        let own = "{ public Object fieldOf(String name) { return null; } }";
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            mixin(
+                "CategoryReader",
+                &CATEGORY.replace('/', "."),
+                "public interface CategoryReader { @Accessor(\"STREAM_CODEC\") Object demo$get(); }",
+            ),
+            mixin(
+                "CategorySetter",
+                &CATEGORY.replace('/', "."),
+                "public interface CategorySetter { @Mutable @Accessor(\"CODEC\") static void demo$set(com.mojang.serialization.Codec codec) { throw new AssertionError(); } }",
+            ),
+            on(
+                "CategoryMutable",
+                CATEGORY,
+                "{ @Shadow @Mutable @Final public static com.mojang.serialization.Codec CODEC; }",
+            ),
+            on(
+                "CategoryStore",
+                CATEGORY,
+                "{ @Shadow public static com.mojang.serialization.Codec CODEC;\n\
+                 @Inject(method = \"<clinit>\", at = @At(\"RETURN\")) private static void hook(CallbackInfo ci) { CODEC = null; } }",
+            ),
+            hook("CategoryFactory", "fromEnum"),
+            hook("CategoryMapping", "fromEnumWithMapping"),
+            hook("CategoryLookup", "createNameLookup"),
+            on("CategoryEnumOwn", ENUM, own),
+            on("CategoryBaseOwn", BASE, own),
+            on("CategoryCodecOwn", CODEC, own),
+        ]) else {
+            return;
+        };
+        for (name, target, kept) in [
+            ("CategoryReader", CATEGORY, true),
+            ("CategorySetter", CATEGORY, false),
+            ("CategoryMutable", CATEGORY, false),
+            ("CategoryStore", CATEGORY, false),
+            ("CategoryFactory", NAMES, false),
+            ("CategoryMapping", NAMES, false),
+            // It runs in the factory, but cannot change which class the factory makes.
+            ("CategoryLookup", NAMES, true),
+            ("CategoryEnumOwn", ENUM, false),
+            ("CategoryBaseOwn", BASE, false),
+            ("CategoryCodecOwn", CODEC, false),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.crafting_category_codec_kept(), kept, "{name}");
+        }
+        // Every selected Mixin has to pass, not one of them.
+        assert!(
+            !host(
+                &classes,
+                &[
+                    ("demo/CategoryReader", CATEGORY),
+                    ("demo/CategoryEnumOwn", ENUM)
+                ],
+            )
+            .crafting_category_codec_kept()
+        );
+        assert!(StdHost::new().crafting_category_codec_kept());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.crafting_category_codec_kept());
+        for unseen in [CATEGORY, NAMES, ENUM, BASE, CODEC] {
+            let mut selection =
+                Selection::build(&BTreeMap::new(), Vec::new(), &|name| classes.get(name));
+            selection.mark_incomplete(&[unseen.to_owned()].into());
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            assert!(!host.crafting_category_codec_kept(), "{unseen}");
+        }
+    }
+
+    /// The fuel default needs both fields as vanilla stores them, and the classes that decide the
+    /// codec's `optionalFieldOf(String, Object)` free of Mixins. None may be unseen.
+    #[test]
+    fn fuel_slot_default_survives_only_mixins_off_the_pair() {
+        const SLOT: &str = "net/minecraft/world/item/crafting/display/SlotDisplay";
+        const FUEL: &str = "net/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel";
+        const REGISTRY: &str = "net/minecraft/core/Registry";
+        const MAPPED: &str = "net/minecraft/core/MappedRegistry";
+        const WRITABLE: &str = "net/minecraft/core/WritableRegistry";
+        const CODECS: [&str; 4] = [
+            "com/mojang/serialization/Codec",
+            "com/mojang/serialization/MapCodec",
+            "com/mojang/serialization/MapCodec$MapCodecCodec",
+            "com/mojang/serialization/codecs/KeyDispatchCodec",
+        ];
+        let on = |name: &str, target: &str, kind: &str, body: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!("public {kind} {name} {{ {body} }}"),
+            )
+        };
+        const FUEL_TYPE: &str = "net.minecraft.world.item.crafting.display.SlotDisplay.AnyFuel";
+        let store = |ty: &str, field: &str| {
+            format!(
+                "@Shadow public static {ty} {field};\n\
+                 @Inject(method = \"<clinit>\", at = @At(\"RETURN\")) private static void hook(CallbackInfo ci) {{ {field} = null; }}"
+            )
+        };
+        let hook = |method: &str| {
+            format!(
+                "@Inject(method = \"{method}\", at = @At(\"TAIL\")) private void hook(CallbackInfo ci) {{ demo.Absent.call(); }}"
+            )
+        };
+        let own = "public Object optionalFieldOf(String name, Object value) { return null; }";
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            (
+                format!("{SLOT}.java"),
+                "package net.minecraft.world.item.crafting.display; public interface SlotDisplay { class AnyFuel {} }".into(),
+            ),
+            on(
+                "FuelReader",
+                FUEL,
+                "interface",
+                "@Accessor(\"TYPE\") Object demo$get();",
+            ),
+            on(
+                "FuelSetter",
+                FUEL,
+                "interface",
+                &format!(
+                    "@Mutable @Accessor(\"INSTANCE\") static void demo$set({FUEL_TYPE} fuel) {{ throw new AssertionError(); }}"
+                ),
+            ),
+            on("FuelStore", FUEL, "class", &store(FUEL_TYPE, "INSTANCE")),
+            on("FuelSlotStore", SLOT, "class", &store("com.mojang.serialization.Codec", "CODEC")),
+            on("FuelByName", REGISTRY, "class", &hook("byNameCodec")),
+            on("FuelLifecycle", REGISTRY, "class", &hook("referenceHolderWithLifecycle")),
+            on("FuelOverride", MAPPED, "class", "public com.mojang.serialization.Codec byNameCodec() { return null; }"),
+            on("FuelWritable", WRITABLE, "interface", "default com.mojang.serialization.Codec byNameCodec() { return null; }"),
+            on("FuelRegistry", REGISTRY, "class", &hook("getId")),
+            on("FuelOwn", CODECS[0], "class", own),
+        ]) else {
+            return;
+        };
+        for (name, target, kept) in [
+            ("FuelReader", FUEL, true),
+            ("FuelSetter", FUEL, false),
+            ("FuelStore", FUEL, false),
+            ("FuelSlotStore", SLOT, false),
+            ("FuelByName", REGISTRY, false),
+            ("FuelLifecycle", REGISTRY, false),
+            ("FuelOverride", MAPPED, false),
+            ("FuelWritable", WRITABLE, false),
+            ("FuelRegistry", REGISTRY, true),
+            ("FuelOwn", CODECS[0], false),
+            ("FuelOwn", CODECS[1], false),
+            ("FuelOwn", CODECS[2], false),
+            ("FuelOwn", CODECS[3], false),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.fuel_slot_default_kept(), kept, "{name} on {target}");
+        }
+        assert!(StdHost::new().fuel_slot_default_kept());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.fuel_slot_default_kept());
+        for unseen in [SLOT, FUEL, REGISTRY, MAPPED, WRITABLE]
+            .into_iter()
+            .chain(CODECS)
+        {
+            let mut selection =
+                Selection::build(&BTreeMap::new(), Vec::new(), &|name| classes.get(name));
+            selection.mark_incomplete(&[unseen.to_owned()].into());
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            assert!(!host.fuel_slot_default_kept(), "{unseen}");
+        }
     }
 
     /// C2ME's Mixin replaces the field and passes by its bytes alone, never by its name, and only
@@ -12851,6 +13351,7 @@ mod tests {
                 assert_eq!(before.lazy_biome_codec, after.lazy_biome_codec);
                 assert_eq!(before.locked_pool_codec, after.locked_pool_codec);
                 assert_eq!(before.ingredient_codec, after.ingredient_codec);
+                assert_eq!(before.gift_map, after.gift_map);
                 assert_eq!(before.item_constructor_read, after.item_constructor_read);
                 assert_eq!(
                     before.item_constructor_pinned,
@@ -13271,6 +13772,7 @@ mod codec {
             self.bool(m.lazy_biome_codec);
             self.bool(m.locked_pool_codec);
             self.bool(m.ingredient_codec);
+            self.bool(m.gift_map);
             self.bool(m.item_constructor_read);
             self.bool(m.item_constructor_pinned);
             for stores in [&m.initializers.instance, &m.initializers.class] {
@@ -13735,6 +14237,7 @@ mod codec {
             let lazy_biome_codec = self.bool()?;
             let locked_pool_codec = self.bool()?;
             let ingredient_codec = self.bool()?;
+            let gift_map = self.bool()?;
             let item_constructor_read = self.bool()?;
             let item_constructor_pinned = self.bool()?;
             let mut stores = || {
@@ -13876,6 +14379,7 @@ mod codec {
                 lazy_biome_codec,
                 locked_pool_codec,
                 ingredient_codec,
+                gift_map,
                 item_constructor_read,
                 item_constructor_pinned,
                 initializers,

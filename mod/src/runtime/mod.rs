@@ -4287,6 +4287,17 @@ pub trait Host {
         self.session_config_file(path) || self.session_folder_of(path).is_some()
     }
 
+    /// Whether `path` (canonical) is in a folder whose files the embedder withheld
+    /// ([`StdHost::withhold_folder`]).
+    fn folder_withheld(&self, _path: &str) -> bool {
+        false
+    }
+
+    /// Whether a withheld folder lies strictly below `folder` (canonical).
+    fn withheld_below(&self, _folder: &str) -> bool {
+        false
+    }
+
     /// Observe the counted call that first made the entire file namespace uncertain.
     /// Diagnostic only. Direct path marks need not have a corresponding call.
     fn observe_file_epoch(&mut self, _cause: &MethodRef, _tier: OperandTier) {}
@@ -5119,6 +5130,8 @@ pub struct StdHost {
     // Launch policy is immutable across plugin rollback. Only the file bytes roll back.
     session_config_files: BTreeSet<String>,
     session_folders: BTreeSet<String>,
+    // The embedder's statement about the install, so no rollback or session store drops it.
+    withheld_folders: BTreeSet<String>,
     // Follows the files across plugin rollback, separate from mod-visible paths.
     io_epoch_cause: Option<Arc<(MethodRef, OperandTier)>>,
     // One exact game member and both count baselines, never part of a snapshot.
@@ -5827,6 +5840,7 @@ impl StdHost {
             io_epoch_cause: None,
             session_config_files: BTreeSet::new(),
             session_folders: BTreeSet::new(),
+            withheld_folders: BTreeSet::new(),
             game_file_proof: None,
             io_file_bytes: Default::default(),
             io_dirs: Default::default(),
@@ -6188,6 +6202,9 @@ impl StdHost {
         let canonical = host_path::sandbox_canonical(path);
         let trimmed = canonical.trim_end_matches('/');
         let mut at = if trimmed.is_empty() { "/" } else { trimmed };
+        if self.folder_withheld(at) {
+            return true;
+        }
         loop {
             if at == "/" && self.session_owned(trimmed) {
                 return self.io_paths.contains_key("?unknown-file:/");
@@ -7046,6 +7063,27 @@ impl StdHost {
         self.unknown_host_calls
             .count("hotspot#session folders (only executed Decaf writes are applied)()V");
         Ok(())
+    }
+
+    /// The game keeps files at or below `path` (absolute) that this host was never given: a
+    /// saved world. Their names and contents are unknown, so every call naming the folder or
+    /// something in it is counted, as is a listing above it. Nothing is opened to learn more.
+    ///
+    /// Kept on the host, not as an `io_paths` mark: an open HotSpot session has its own copy of
+    /// those, and the embedder learns the world's folder long after it opened. A folder stays
+    /// withheld for good, since its files stay where they are when another world opens. Files
+    /// and folders the launch declared for the session strictly below `path` stay known.
+    pub fn withhold_folder(&mut self, path: &str) {
+        if !self.withheld_folders.contains(path) {
+            self.withheld_folders
+                .insert(host_path::sandbox_canonical(path));
+        }
+    }
+
+    /// [`Self::withhold_folder`], for a host being built.
+    pub fn with_withheld_folder(mut self, path: &str) -> Self {
+        self.withhold_folder(path);
+        self
     }
 
     /// Loader order uses the launch value even if a mod edits the live table later.
@@ -20663,6 +20701,29 @@ impl Host for StdHost {
 
     fn session_folder_paths(&self) -> Option<&BTreeSet<String>> {
         (!self.session_folders.is_empty()).then_some(&self.session_folders)
+    }
+
+    fn folder_withheld(&self, path: &str) -> bool {
+        let within = |path: &str, folder: &str| {
+            path.strip_prefix(folder)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        self.withheld_folders.iter().any(|folder| {
+            let declared = path != folder
+                && (self.session_config_file(path)
+                    || self
+                        .session_folders
+                        .iter()
+                        .any(|own| own != folder && within(own, folder) && within(path, own)));
+            within(path, folder) && !declared
+        })
+    }
+
+    fn withheld_below(&self, folder: &str) -> bool {
+        let below = format!("{}/", folder.trim_end_matches('/'));
+        self.withheld_folders
+            .iter()
+            .any(|withheld| withheld.starts_with(&below))
     }
 
     fn observe_file_epoch(&mut self, cause: &MethodRef, tier: OperandTier) {
@@ -40217,10 +40278,14 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         format!("?unknown-path:{path}")
     }
 
-    /// Whether `path` or an ancestor of it carries a mark of either kind.
+    /// Whether `path` or an ancestor of it carries a mark of either kind, or is in a folder
+    /// the embedder withheld ([`StdHost::withhold_folder`]).
     fn io_marked_at_or_above(&self, path: &str) -> bool {
         let path = path.trim_end_matches('/');
         let path = if path.is_empty() { "/" } else { path };
+        if self.host.folder_withheld(path) {
+            return true;
+        }
         let mut at = path;
         loop {
             // As in StdHost::io_file_unknown, only the global comparison mark is
@@ -40708,20 +40773,24 @@ impl<'jar, H: Host> Runtime<'jar, H> {
             .insert(Self::io_unknown_path_key(path), path.to_owned());
     }
 
-    /// Whether any virtual path carries a mark of either kind.
+    /// Whether any virtual path carries a mark of either kind, or any folder is withheld.
     fn io_any_file_unknown(&self) -> bool {
         use std::ops::Bound;
-        ["?unknown-file:", "?unknown-path:"].iter().any(|prefix| {
-            self.io_paths
-                .range::<str, _>((Bound::Included(*prefix), Bound::Unbounded))
-                .next()
-                .is_some_and(|(key, _)| key.starts_with(prefix))
-        })
+        self.host.withheld_below("/")
+            || ["?unknown-file:", "?unknown-path:"].iter().any(|prefix| {
+                self.io_paths
+                    .range::<str, _>((Bound::Included(*prefix), Bound::Unbounded))
+                    .next()
+                    .is_some_and(|(key, _)| key.starts_with(prefix))
+            })
     }
 
-    /// Whether a mark of either kind lies strictly below directory `path` (a listing of
-    /// `path` names what a counted call may have created or removed).
+    /// Whether a mark of either kind or a withheld folder lies strictly below directory `path`
+    /// (a listing of `path` names what a counted call may have created or removed).
     fn io_unknown_below(&self, path: &str) -> bool {
+        if self.host.withheld_below(path) {
+            return true;
+        }
         let below = format!("{}/", path.trim_end_matches('/'));
         self.io_paths.iter().any(|(key, value)| {
             key.starts_with('?')
@@ -41512,11 +41581,18 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         {
             return counted(self);
         }
-        // 5. Unknown paths.
-        if !self.io_any_file_unknown()
-            || !entries
-                .iter()
-                .any(|entry| self.io_file_unknown(&entry.canonical))
+        // 5. Unknown paths. A folder above a withheld one exists in the game even where the
+        //    model has none (a dedicated server's `level-name=worlds/main`), so it is not
+        //    answered as missing either.
+        let above_withheld = entries.iter().any(|entry| {
+            self.host.withheld_below(&entry.canonical)
+                && self.file_kind(&entry.canonical) == file_attributes::FileKind::Missing
+        });
+        if !above_withheld
+            && (!self.io_any_file_unknown()
+                || !entries
+                    .iter()
+                    .any(|entry| self.io_file_unknown(&entry.canonical)))
         {
             return Ok(None);
         }

@@ -20872,6 +20872,203 @@ fn slot_display_codec_admits_only_its_lazy_declarations() {
     });
 }
 
+/// JEI's `JeiSmeltingRecipe.MAP_CODEC`: `SlotDisplay.CODEC` as an optional field that defaults to
+/// `AnyFuel.INSTANCE` (JEI's ingredient and result codecs are left out). Both reads and the call
+/// count. The result only allows `forGetter`. Another default or another codec refuses. No Mixin is
+/// selected here.
+#[test]
+fn slot_display_optional_defaults_only_to_any_fuel() {
+    const SLOT: &str = "net.minecraft.world.item.crafting.display.SlotDisplay";
+    let codec = "crafting/display/SlotDisplay#CODEC";
+    let fuel = "crafting/display/SlotDisplay$AnyFuel#INSTANCE";
+    let optional = "com/mojang/serialization/Codec#optionalFieldOf(";
+    registration_probe("fuel-default", |launch, facts| {
+        let dir = surface().dir.join("fuel-default");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let result = launch(
+            "fuel_record",
+            &format!(
+                r#"
+            record Smelting({SLOT} fuel, float experience, int cookingTime) {{
+                Smelting {{ if (true) throw new AssertionError("eager record"); }}
+            }}
+            MapCodec<Smelting> smelting = RecordCodecBuilder.mapCodec(i -> i.group(
+                    {SLOT}.CODEC.optionalFieldOf("fuel", {SLOT}.AnyFuel.INSTANCE).forGetter(Smelting::fuel),
+                    Codec.FLOAT.optionalFieldOf("experience", 0f).forGetter(Smelting::experience),
+                    Codec.INT.optionalFieldOf("cookingtime", 200).forGetter(Smelting::cookingTime))
+                    .apply(i, Smelting::new));
+            if (smelting == null) throw new AssertionError("record");"#
+            ),
+            facts,
+        );
+        assert_registration(
+            "fuel_record",
+            &result,
+            None,
+            &[(codec, 1), (fuel, 1), (optional, 1)],
+        );
+        let read = format!("Codec<Object> codec = (Codec<Object>) (Codec) {SLOT}.CODEC;");
+        let pair = format!("codec.optionalFieldOf(\"fuel\", {SLOT}.AnyFuel.INSTANCE)");
+        // The result holds an unknown default, so even an empty record refuses.
+        for (name, code) in [
+            (
+                "absent",
+                format!("{pair}.codec().parse(JavaOps.INSTANCE, Map.of());"),
+            ),
+            ("keys", format!("{pair}.keys(JavaOps.INSTANCE);")),
+            ("name", format!("{pair}.toString();")),
+        ] {
+            let name = format!("fuel_{name}");
+            let report = launch(&name, &format!("{read} {code}"), facts);
+            assert_registration(
+                &name,
+                &report,
+                Some(optional),
+                &[(codec, 1), (fuel, 1), (optional, 1)],
+            );
+        }
+        let report = launch(
+            "fuel_unpinned",
+            &format!("{read} {pair};"),
+            changed.as_path(),
+        );
+        assert_registration(
+            "fuel_unpinned",
+            &report,
+            Some(codec),
+            &[(codec, 1), (fuel, 1)],
+        );
+        let report = launch(
+            "fuel_other_default",
+            &format!("{read} codec.optionalFieldOf(\"fuel\", {SLOT}.Empty.INSTANCE);"),
+            facts,
+        );
+        assert_registration(
+            "fuel_other_default",
+            &report,
+            Some(codec),
+            &[
+                (codec, 1),
+                ("crafting/display/SlotDisplay$Empty#INSTANCE", 1),
+            ],
+        );
+        // Both defaults participate in this route, but belong to different codec fields.
+        let report = launch(
+            "fuel_cross_pair",
+            &format!(
+                "{read} codec.optionalFieldOf(\"fuel\", net.minecraft.core.component.DataComponentMap.EMPTY);"
+            ),
+            facts,
+        );
+        assert_registration(
+            "fuel_cross_pair",
+            &report,
+            Some(codec),
+            &[(codec, 1), ("DataComponentMap#EMPTY", 1)],
+        );
+        let category = "crafting/CraftingBookCategory#CODEC";
+        let report = launch(
+            "fuel_other_codec",
+            &format!(
+                "((Codec) net.minecraft.world.item.crafting.CraftingBookCategory.CODEC).optionalFieldOf(\"fuel\", {SLOT}.AnyFuel.INSTANCE);"
+            ),
+            facts,
+        );
+        assert_registration(
+            "fuel_other_codec",
+            &report,
+            Some(category),
+            &[(category, 1), (fuel, 1)],
+        );
+    });
+}
+
+/// JEI's `JeiShapedRecipe.CODEC`: `CraftingBookCategory.CODEC` as a field that defaults to `MISC`,
+/// beside the counted pattern and display codecs (JEI's result codec is left out). Each read
+/// counts, and only DFU's lazy constructors can hold the unknown codec. No Mixin is selected here.
+#[test]
+fn crafting_category_codec_admits_only_its_lazy_declarations() {
+    const CATEGORY: &str = "net.minecraft.world.item.crafting.CraftingBookCategory";
+    const PATTERN: &str = "net.minecraft.world.item.crafting.ShapedRecipePattern";
+    const SLOT: &str = "net.minecraft.world.item.crafting.display.SlotDisplay";
+    let member = "crafting/CraftingBookCategory#CODEC";
+    registration_probe("crafting-category", |launch, facts| {
+        let dir = surface().dir.join("crafting-category");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let read = format!("Codec<Object> codec = (Codec<Object>) (Codec) {CATEGORY}.CODEC;");
+        let result = launch(
+            "category_record",
+            &format!(
+                r#"
+            record Shaped(String group, {CATEGORY} category, {PATTERN} pattern, List<{SLOT}> displays) {{
+                Shaped {{ if (true) throw new AssertionError("eager record"); }}
+            }}
+            MapCodec<Shaped> shaped = RecordCodecBuilder.mapCodec(i -> i.group(
+                    Codec.STRING.optionalFieldOf("group", "").forGetter(Shaped::group),
+                    {CATEGORY}.CODEC.fieldOf("category").orElse({CATEGORY}.MISC).forGetter(Shaped::category),
+                    {PATTERN}.MAP_CODEC.forGetter(Shaped::pattern),
+                    Codec.list({SLOT}.CODEC).fieldOf("display").forGetter(Shaped::displays))
+                    .apply(i, Shaped::new));
+            if (shaped == null) throw new AssertionError("record");
+            MapCodec<{CATEGORY}> category = {CATEGORY}.CODEC.fieldOf("category").orElse({CATEGORY}.MISC);
+            // DFU 10.0.21 concatenates the field encoder and decoder keys.
+            if (!category.keys(JavaOps.INSTANCE).toList().equals(List.of("category", "category")))
+                throw new AssertionError("keys");
+            // DFU answers an absent field without reading the element codec.
+            if (category.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != {CATEGORY}.MISC)
+                throw new AssertionError("absent");"#
+            ),
+            facts,
+        );
+        assert_registration(
+            "category_record",
+            &result,
+            None,
+            &[
+                (member, 2),
+                ("crafting/ShapedRecipePattern#MAP_CODEC", 1),
+                ("crafting/display/SlotDisplay#CODEC", 1),
+            ],
+        );
+        for (name, code, surface) in [
+            ("name", "codec.toString();", facts),
+            ("decode", "codec.parse(JavaOps.INSTANCE, \"misc\");", facts),
+            (
+                "encode",
+                "codec.encodeStart(JavaOps.INSTANCE, null);",
+                facts,
+            ),
+            // `orElse` replaces an error, never the refusal of a present value.
+            (
+                "present",
+                "codec.fieldOf(\"m\").orElse(null).codec().parse(JavaOps.INSTANCE, Map.of(\"m\", \"misc\"));",
+                facts,
+            ),
+            (
+                "element",
+                "codec.listOf().parse(JavaOps.INSTANCE, List.of(\"misc\"));",
+                facts,
+            ),
+            ("map", "codec.xmap(x -> x, x -> x);", facts),
+            ("default", "codec.optionalFieldOf(\"m\", 1);", facts),
+            ("or_else", "codec.orElse(1);", facts),
+            ("unpinned", "codec.fieldOf(\"m\");", changed.as_path()),
+        ] {
+            let name = format!("category_{name}");
+            let report = launch(&name, &format!("{read} {code}"), surface);
+            assert_registration(&name, &report, Some(member), &[(member, 1)]);
+        }
+    });
+}
+
 /// Lithostitched's modifiers from `RemoveStructureSetEntriesModifier` on: records over six more
 /// game codecs. Each read counts, and only DFU's lazy constructors can hold the unknown codec.
 /// `Codec.list` and `Codec.dispatchedMap` store theirs, so those two fields need no permission.

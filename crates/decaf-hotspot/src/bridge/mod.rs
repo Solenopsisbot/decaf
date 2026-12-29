@@ -78,6 +78,7 @@ mod transfer;
 mod valid_blocks;
 mod vanilla_statics;
 mod vec3_values;
+mod villager_gifts;
 mod voxel_shapes;
 mod wood_builders;
 mod worker_answers;
@@ -206,6 +207,8 @@ pub struct State {
     beehive_valid_blocks: Option<GlobalRef>,
     /// What the beacon's two effect tables hold, once a mod read or stored one (`beacon_effects.rs`).
     beacon_effects: beacon_effects::Tables,
+    /// What `GiveGiftToHero.GIFTS` holds, once a mod read or stored it (`villager_gifts.rs`).
+    villager_gifts: Option<GlobalRef>,
     /// How many lambdas have crossed into the host.
     lambdas_crossed: usize,
     /// The key of each crossed lambda whose handle is still live, by handle.
@@ -636,6 +639,8 @@ pub struct Backend {
     /// Something may have changed the beacon's effect tables unseen (`beacon_effects.rs`). Never
     /// cleared.
     beacon_effects_unseen: bool,
+    /// Something may have changed the villagers' gifts unseen (`villager_gifts.rs`). Never cleared.
+    villager_gifts_unseen: bool,
     /// The boxed call being answered is an `addValidBlock`, and its receiver is not known to be
     /// another type (`State::boxed_answer`).
     valid_block_add_open: bool,
@@ -1989,6 +1994,11 @@ impl Refusal {
         {
             state.backend.beacon_effects_unseen = true;
         }
+        if villager_gifts::refusal_hides(&self.text)
+            || stored.as_ref().is_some_and(villager_gifts::changes)
+        {
+            state.backend.villager_gifts_unseen = true;
+        }
         // A mod that reached for an interface only a woven Mixin gives has asked for a change
         // the host must know of (`StdHost::note_unwoven_interface`). It counts nothing.
         if let Some(session) = state.backend.session.as_mut()
@@ -2657,6 +2667,7 @@ impl State {
             brush_register_open: false,
             valid_blocks_unseen: false,
             beacon_effects_unseen: false,
+            villager_gifts_unseen: false,
             valid_block_add_open: false,
             block_family_added: false,
             facts: Arc::clone(&facts),
@@ -2685,6 +2696,7 @@ impl State {
             potion_remainder: item_templates::Remainder::Initial,
             beehive_valid_blocks: None,
             beacon_effects: Default::default(),
+            villager_gifts: None,
             lambdas_crossed: 0,
             live_lambdas: HashMap::new(),
             attachment_handlers: HashMap::new(),
@@ -7113,7 +7125,22 @@ impl State {
                 "TARGET_X",
                 "Lnet/minecraft/core/Holder;",
             );
-        if (map_default || target_default)
+        // SlotDisplay$AnyFuel.<clinit> 0..7 constructs INSTANCE. JEI's JeiSmeltingRecipe
+        // passes it as the default of an optional field on SlotDisplay.CODEC. The
+        // gate covers that codec too, since only the pair is ever admitted.
+        let fuel_default = (field.owner, field.name, field.desc) == ANY_FUEL_INSTANCE
+            && self.backend.host().fuel_slot_default_kept();
+        // DfuCodecs.DEFAULT_*.
+        let default_kind = if map_default {
+            Some(1)
+        } else if target_default {
+            Some(0)
+        } else if fuel_default {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(kind) = default_kind
             && self
                 .handles
                 .id(value)
@@ -7122,11 +7149,11 @@ impl State {
             env.call_static_method(
                 "decaf/rt/DfuCodecs",
                 "admitOptionalDefault",
-                "(Ljava/lang/Object;JZ)V",
+                "(Ljava/lang/Object;JI)V",
                 &[
                     JValue::Object(obj),
                     JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
-                    JValue::Bool(map_default.into()),
+                    JValue::Int(kind),
                 ],
             )?;
         }
@@ -7378,10 +7405,16 @@ impl State {
         let pool_element = field.owner
             == "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement"
             && field.name == "CODEC";
+        // CraftingBookCategory 70..78 stores fromEnum's EnumCodec. JEI's
+        // JeiShapedRecipe wraps it as a field and defaults that field itself.
+        let crafting_category = field.owner
+            == "net/minecraft/world/item/crafting/CraftingBookCategory"
+            && field.name == "CODEC";
         // The other two are RegistryCodecs.holder and holderSet over DIRECT_CODEC
         // (11..32): a RegistryFileCodec and a HolderSetCodec, as in Biome.
         let declaration = biome
             || pool_element
+            || crafting_category
             || number_providers && matches!(field.name, "DIRECT_CODEC" | "CODEC" | "LIST_CODEC")
             || matches!(
                 (field.owner, field.name),
@@ -7467,6 +7500,10 @@ impl State {
         } else if pool_element {
             // The same holds with C2ME's lock around the codec and without it.
             self.backend.host().game_pool_element_codec_kept()
+        } else if crafting_category {
+            // The field, the factory and the codec's classes, for a Mixin on
+            // any of them could bring another codec or an override.
+            self.backend.host().crafting_category_codec_kept()
         } else {
             (declaration || compound || unit)
                 && self
@@ -10649,11 +10686,14 @@ fn produced<'l>(
             "Lcom/mojang/serialization/Codec;"
                 | "Lnet/minecraft/core/Holder;"
                 | "Lnet/minecraft/core/component/DataComponentMap;"
-        ) || (
-            route.member.owner.as_str(),
-            route.member.name.as_str(),
-            route.member.descriptor.as_str(),
-        ) == MANIPULATORS)
+        ) || matches!(
+            (
+                route.member.owner.as_str(),
+                route.member.name.as_str(),
+                route.member.descriptor.as_str(),
+            ),
+            MANIPULATORS | ANY_FUEL_INSTANCE
+        ))
         && matches!(&answer, Value::Host(h) if h.kind() == HostKind::UnknownValue
             && h.key() == placeholder_key(&route.member))
     {
@@ -13619,6 +13659,14 @@ const MANIPULATORS: (&str, &str, &str) = (
     "Ljava/util/Map;",
 );
 
+/// The counted default paired with SlotDisplay.CODEC. Route only this field
+/// through the post-encoding identity check in admit_counted_static_field.
+const ANY_FUEL_INSTANCE: (&str, &str, &str) = (
+    "net/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel",
+    "INSTANCE",
+    "Lnet/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel;",
+);
+
 fn placeholder_key(call: &MethodRef) -> String {
     serde_json::to_string(&[&call.owner, &call.name, &call.descriptor])
         .expect("a placeholder key is three strings")
@@ -15848,6 +15896,16 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "keepBeaconEffects",
             "(Ljava/lang/Object;Z)Z",
             beacon_effects::keep as *mut std::ffi::c_void,
+        ),
+        native(
+            "readVillagerGifts",
+            "()Ljava/lang/Object;",
+            villager_gifts::read as *mut std::ffi::c_void,
+        ),
+        native(
+            "keepVillagerGifts",
+            "(Ljava/lang/Object;)Z",
+            villager_gifts::keep as *mut std::ffi::c_void,
         ),
         native(
             "putBlockItemRow",

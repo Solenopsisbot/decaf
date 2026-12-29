@@ -10163,39 +10163,6 @@ fn beacon_counts(r: &Value) -> [u64; 7] {
 /// `body` in an entrypoint beside a jar with the original accessor of Friends & Foes 5.0.6 alone.
 /// `changed` makes its bytes other than the pinned ones. `hook` adds a Mixin on the block entity.
 fn beacon_probe(body: &str, client: bool, changed: bool, hook: bool) -> Value {
-    let mut i = inputs();
-    let w = tempfile::tempdir().unwrap();
-    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
-    let mut bytes = Vec::new();
-    ZipArchive::new(fs::File::open(dir.join("friendsandfoes-fabric-5.0.6+mc26.3.jar")).unwrap())
-        .unwrap()
-        .by_name(BEACON_ACCESSOR)
-        .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    let config = "friendsandfoes-common.mixins.json";
-    let jar = |bytes: Vec<u8>| {
-        zip(vec![
-            (
-                "fabric.mod.json".to_owned(),
-                json!({"schemaVersion":1, "id":"friendsandfoes", "version":"1", "mixins":[config]})
-                    .to_string()
-                    .into_bytes(),
-            ),
-            (
-                config.to_owned(),
-                json!({"required":true, "package":"com.faboslav.friendsandfoes.common.mixin",
-                    "compatibilityLevel":"JAVA_25", "mixins":["BeaconBlockEntityAccessor"]})
-                .to_string()
-                .into_bytes(),
-            ),
-            (BEACON_ACCESSOR.to_owned(), bytes),
-        ])
-    };
-    let owner = w.path().join("friendsandfoes.jar");
-    fs::write(&owner, jar(bytes.clone())).unwrap();
-    let runtime = i.cp.clone();
-    i.cp.push_str(&format!(":{}", owner.display()));
     let source = r#"package fx;
 import com.faboslav.friendsandfoes.common.mixin.BeaconBlockEntityAccessor;
 import java.util.*;
@@ -10213,17 +10180,72 @@ public class Beacon {
     }
 }"#
     .replace("BODY", body);
+    accessor_probe(
+        BEACON_ACCESSOR,
+        ("fx/Beacon.java", &source),
+        "fx.Beacon::run",
+        client,
+        changed.then_some("beaconEffects"),
+        hook.then_some("mixin net.minecraft.world.level.block.entity.BeaconBlockEntity"),
+    )
+}
+
+/// The probe `source` with its entrypoint `entry`, beside a jar that holds the class file `accessor`
+/// of Friends & Foes 5.0.6 alone. `changed` names a constant whose first byte is replaced. `hook` is
+/// [`fixture_mod`]'s plugin.
+fn accessor_probe(
+    accessor: &str,
+    source: (&str, &str),
+    entry: &str,
+    client: bool,
+    changed: Option<&str>,
+    hook: Option<&str>,
+) -> Value {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let mut bytes = Vec::new();
+    ZipArchive::new(fs::File::open(dir.join("friendsandfoes-fabric-5.0.6+mc26.3.jar")).unwrap())
+        .unwrap()
+        .by_name(accessor)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let config = "friendsandfoes-common.mixins.json";
+    let jar = |bytes: Vec<u8>| {
+        zip(vec![
+            (
+                "fabric.mod.json".to_owned(),
+                json!({"schemaVersion":1, "id":"friendsandfoes", "version":"1", "mixins":[config]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                config.to_owned(),
+                json!({"required":true, "package":"com.faboslav.friendsandfoes.common.mixin",
+                    "compatibilityLevel":"JAVA_25",
+                    "mixins":[Path::new(accessor).file_stem().unwrap().to_str().unwrap()]})
+                .to_string()
+                .into_bytes(),
+            ),
+            (accessor.to_owned(), bytes),
+        ])
+    };
+    let owner = w.path().join("friendsandfoes.jar");
+    fs::write(&owner, jar(bytes.clone())).unwrap();
+    let runtime = i.cp.clone();
+    i.cp.push_str(&format!(":{}", owner.display()));
     let probe = fixture_mod(
         w.path(),
         &i,
         "beaconprobe",
-        hook.then_some("mixin net.minecraft.world.level.block.entity.BeaconBlockEntity"),
-        Some(("fx/Beacon.java", source.as_str())),
-        json!({"main":["fx.Beacon::run"]}),
+        hook,
+        Some(source),
+        json!({"main":[entry]}),
     );
     i.cp = runtime;
-    if changed {
-        let text = b"beaconEffects";
+    if let Some(text) = changed {
+        let text = text.as_bytes();
         let at = bytes.windows(text.len()).position(|v| v == text).unwrap();
         bytes[at] = b'x';
         fs::write(&owner, jar(bytes)).unwrap();
@@ -10374,6 +10396,147 @@ fn the_beacon_effect_tables_are_not_answered_once_they_may_have_changed_unseen()
     ] {
         let r = beacon_probe(body, false, changed, hook);
         let actual = beacon_counts(&r);
+        if actual != counts || probe_results(&r) != [false] {
+            failures.push(format!(
+                "{body} changed={changed} hook={hook}: {actual:?} expected {counts:?}, {}",
+                r["failed"]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+const GIFT_ACCESSOR: &str = "com/faboslav/friendsandfoes/common/mixin/GiveGiftToHeroAccessor.class";
+
+/// The rows a probe of the villagers' gifts may count: a read that is not answered, the kept
+/// writes, the answered reads, and the writes that were not kept.
+fn gift_counts(r: &Value) -> [u64; 4] {
+    [
+        "net/minecraft/world/entity/ai/behavior/GiveGiftToHero#GIFTSLjava/util/Map;",
+        "decaf/GiveGiftToHero#<gifts not delivered>()V",
+        "decaf/GiveGiftToHero#<gifts exposed>()V",
+        "net/minecraft/world/entity/ai/behavior/GiveGiftToHero#GIFTS:Ljava/util/Map;",
+    ]
+    .map(|row| sign_count(r, row))
+}
+
+/// As [`beacon_probe`], for the accessor of `GiveGiftToHero.GIFTS`.
+fn gift_probe(body: &str, client: bool, changed: bool, hook: bool) -> Value {
+    let source = r#"package fx;
+import com.faboslav.friendsandfoes.common.mixin.GiveGiftToHeroAccessor;
+import java.util.*;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.*;
+import net.minecraft.world.entity.npc.villager.VillagerProfession;
+import net.minecraft.world.level.storage.loot.LootTable;
+public class Gifts {
+    static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
+    static ResourceKey<VillagerProfession> profession(Identifier id) {
+        return ResourceKey.create(Registries.VILLAGER_PROFESSION, id);
+    }
+    static ResourceKey<LootTable> table(Identifier id) {
+        return ResourceKey.create(Registries.LOOT_TABLE, id);
+    }
+    static Identifier mine(String path) { return Identifier.fromNamespaceAndPath("giftprobe", path); }
+    static Identifier vanilla(String path) { return Identifier.withDefaultNamespace(path); }
+    public static void run() {
+        BODY
+    }
+}"#
+    .replace("BODY", body);
+    accessor_probe(
+        GIFT_ACCESSOR,
+        ("fx/Gifts.java", &source),
+        "fx.Gifts::run",
+        client,
+        changed.then_some("gifts"),
+        hook.then_some("mixin net.minecraft.world.entity.ai.behavior.GiveGiftToHero"),
+    )
+}
+
+/// `FriendsAndFoesVillagerProfessions.registerGifts`, with its steps checked.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn the_villager_gifts_are_read_copied_and_stored_as_the_same_objects() {
+    for client in [false, true] {
+        let r = gift_probe(
+            r#"
+        var first = GiveGiftToHeroAccessor.friendsandfoes$getGifts();
+        // Fabric API's hook left a HashMap.
+        check(first.getClass() == HashMap.class && first.size() == 13, "vanilla");
+        check(first == GiveGiftToHeroAccessor.friendsandfoes$getGifts(), "identity");
+        for (String name : List.of("armorer", "butcher", "cartographer", "cleric", "farmer",
+                "fisherman", "fletcher", "leatherworker", "librarian", "mason", "shepherd",
+                "toolsmith", "weaponsmith")) {
+            check(first.get(profession(vanilla(name)))
+                    == table(vanilla("gameplay/hero_of_the_village/" + name + "_gift")), name);
+        }
+        check(!first.containsKey(profession(vanilla("nitwit"))), "nitwit");
+        var gifts = new HashMap<>(first);
+        var key = profession(mine("beekeeper"));
+        var gift = table(mine("gameplay/hero_of_the_village/beekeeper_gift"));
+        check(gifts.put(key, gift) == null, "new row");
+        GiveGiftToHeroAccessor.friendsandfoes$setGifts(gifts);
+        var stored = GiveGiftToHeroAccessor.friendsandfoes$getGifts();
+        check(stored == gifts && stored.size() == 14 && stored.get(key) == gift, "stored");
+        check(first.size() == 13, "copy");"#,
+            client,
+            false,
+            false,
+        );
+        assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+        assert_eq!(gift_counts(&r), [0, 1, 3, 0], "{}", r["unknown_host_calls"]);
+    }
+}
+
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn the_villager_gifts_are_not_answered_once_they_may_have_changed_unseen() {
+    const READ: &str = "GiveGiftToHeroAccessor.friendsandfoes$getGifts().size();";
+    let after = |change: &str| format!("try {{ {change} }} catch (Throwable refused) {{}} {READ}");
+    let mut failures = Vec::new();
+    for (body, changed, hook, counts) in [
+        // Another Mixin on the class.
+        (READ.to_owned(), false, true, [1, 0, 0, 0]),
+        // Accessor bytes nobody read keep the ordinary filter, so its class does not load.
+        (READ.to_owned(), true, false, [0, 0, 0, 0]),
+        (
+            after("GiveGiftToHeroAccessor.friendsandfoes$setGifts(null);"),
+            false,
+            false,
+            [1, 0, 0, 1],
+        ),
+        (
+            format!(
+                "{READ} {}",
+                after("GiveGiftToHeroAccessor.friendsandfoes$setGifts(null);")
+            ),
+            false,
+            false,
+            [1, 0, 1, 1],
+        ),
+        // Fabric API puts in the same map.
+        (
+            after(
+                "net.fabricmc.fabric.api.registry.VillagerInteractionRegistries.registerGiftLootTable(\
+                 profession(mine(\"a\")), table(mine(\"b\")));",
+            ),
+            false,
+            false,
+            [1, 0, 0, 0],
+        ),
+        (
+            after(
+                "net.minecraft.world.entity.ai.behavior.GiveGiftToHero.class\
+                 .getDeclaredField(\"GIFTS\").setAccessible(true);",
+            ),
+            false,
+            false,
+            [1, 0, 0, 0],
+        ),
+    ] {
+        let r = gift_probe(&body, false, changed, hook);
+        let actual = gift_counts(&r);
         if actual != counts || probe_results(&r) != [false] {
             failures.push(format!(
                 "{body} changed={changed} hook={hook}: {actual:?} expected {counts:?}, {}",

@@ -231,6 +231,10 @@ pub(crate) struct FabricConfig {
     /// `--fabric-epoch-ladder`: the opt-in first-mark diagnostic (`fabric_epoch_ladder`).
     /// Changes no answer, so it is neither part of [`Self::is_empty`] nor of the cache key.
     pub epoch_ladder: bool,
+    /// Folders of the game the embedder keeps files in and gives none of
+    /// (`StdHost::withhold_folder`). It says nothing about the launch's own inputs, so it is
+    /// neither part of [`Self::is_empty`] nor of the cache key.
+    pub withheld_folders: Vec<&'static str>,
     pub game_effects: Option<crate::hotspot::game_file_effects::Proofs>,
     pub production_client: bool,
     /// Also declare the four Fabric data generation and game test inputs absent.
@@ -368,7 +372,11 @@ impl FabricConfig {
     pub fn seed(&self, host: &mut StdHost) -> Result<(), String> {
         self.check_session_folders()?;
         host.seed_fabric_files(&self.files, &self.session_files)?;
-        host.declare_session_folders(&self.session_folders)
+        host.declare_session_folders(&self.session_folders)?;
+        for folder in &self.withheld_folders {
+            host.withhold_folder(folder);
+        }
+        Ok(())
     }
 
     /// Include isolated Mixin planning hosts before any selected jar is linked.

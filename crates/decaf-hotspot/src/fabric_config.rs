@@ -231,6 +231,10 @@ pub(crate) struct FabricConfig {
     /// `--fabric-epoch-ladder`: the opt-in first-mark diagnostic (`fabric_epoch_ladder`).
     /// Changes no answer, so it is neither part of [`Self::is_empty`] nor of the cache key.
     pub epoch_ladder: bool,
+    /// Folders of the game the embedder keeps files in and gives none of
+    /// (`StdHost::withhold_folder`). It says nothing about the launch's own inputs, so it is
+    /// neither part of [`Self::is_empty`] nor of the cache key.
+    pub withheld_folders: Vec<&'static str>,
     pub game_effects: Option<crate::game_file_effects::Proofs>,
     pub production_client: bool,
     /// Also declare the four Fabric data generation and game test inputs absent.
@@ -368,7 +372,11 @@ impl FabricConfig {
     pub fn seed(&self, host: &mut StdHost) -> Result<(), String> {
         self.check_session_folders()?;
         host.seed_fabric_files(&self.files, &self.session_files)?;
-        host.declare_session_folders(&self.session_folders)
+        host.declare_session_folders(&self.session_folders)?;
+        for folder in &self.withheld_folders {
+            host.withhold_folder(folder);
+        }
+        Ok(())
     }
 
     /// Include isolated Mixin planning hosts before any selected jar is linked.
@@ -975,6 +983,25 @@ mod tests {
         assert_eq!(bytes.len(), 5);
         assert_eq!(bytes["/horizon/game/config/mod/a.json"], b"{\"k\":\"a=b\"}");
         assert!(host.io_is_directory("/horizon/game/config/mod"));
+    }
+
+    #[test]
+    fn withheld_folders_are_unknown_from_the_seed_on_and_change_no_key() {
+        let config = FabricConfig {
+            withheld_folders: vec!["/horizon/game/saves"],
+            ..FabricConfig::default()
+        };
+        assert!(config.is_empty() && config.cache_key().is_none());
+        for (config, unknown) in [(config, true), (FabricConfig::default(), false)] {
+            let mut host = StdHost::default();
+            config.seed(&mut host).unwrap();
+            assert_eq!(
+                host.io_file_unknown("/horizon/game/saves/B5/level.dat"),
+                unknown
+            );
+            assert!(!host.io_file_unknown("/horizon/game/config/a.toml"));
+            assert_eq!(host.unknown_host_call_count(), 0);
+        }
     }
 
     #[test]

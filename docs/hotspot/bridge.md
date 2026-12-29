@@ -229,7 +229,22 @@ Farmer's Delight builds its cooking pot recipe display with the same three lazy 
 the registry's by-name codec. Each read still counts. Names, mappings, defaults and operations
 that need actual slot data refuse. The field must pass `game_static_exact`.
 
-The same initializer builds `SlotDisplay.STREAM_CODEC` with `ByteBufCodecs.registry` followed
+One default is admitted. JEI's `JeiSmeltingRecipe` calls `SlotDisplay.CODEC.optionalFieldOf("fuel",
+SlotDisplay.AnyFuel.INSTANCE)`. This is a registration pair like `DataComponentMap.CODEC` with `EMPTY`:
+both static results are checked by identity within one loader and facts epoch, both reads and the call
+count, and the counted result only allows `forGetter`. Decoding an empty record through it refuses too,
+since the default is unknown. The pair needs `StdHost::fuel_slot_default_kept`: both fields pass
+`game_static_exact`, and no selected Mixin has code in `Registry.byNameCodec` or targets `Codec`,
+`MapCodec`, `MapCodecCodec` or `KeyDispatchCodec`. Any other default or codec refuses as before.
+
+`CraftingBookCategory.CODEC` (JEI's `JeiShapedRecipe`) admits the same three lazy operations and
+nothing else. JEI calls `fieldOf("category")` and gives the resulting field a default itself. In
+26.3, the initializer stores the `EnumCodec` from `StringRepresentable.fromEnum`. Each read still
+counts. Names, mappings, defaults on the codec and data refuse. The permission needs
+`StdHost::crafting_category_codec_kept`: the field passes `game_static_exact`, and no selected Mixin
+has code in the two factory methods or targets the codec's classes.
+
+The same `SlotDisplay` initializer builds `SlotDisplay.STREAM_CODEC` with `ByteBufCodecs.registry` followed
 by `StreamCodec.dispatch`. The registry codec (`ByteBufCodecs$32`) inherits that method, which
 creates a `StreamCodec$6`. On the pinned surface we check the field, both classes, the factory
 and the stream interface for Mixin changes. This gives the static object its identity and class
@@ -312,6 +327,14 @@ Friends & Foes copies the public list, adds its effect to the first tier and sto
 This needs a main entrypoint before the registry freeze, the pinned Fabric surface and a settled selection. The pinned accessor is the only Mixin allowed on `BeaconBlockEntity`. A Mixin on `MobEffects` may only replace a `MobEffectCategory` in passing, as Debugify's two do. None may give `Holder.Reference` a `hashCode` or an `equals`.
 
 The game sees none of a mod's changes. Each kept write counts `decaf/BeaconBlockEntity#<beacon effects not delivered>()V` or `<valid effects not delivered>`. A read of the set counts `<valid effects exposed>`, and one of a stored list `<beacon effects exposed>`. Vanilla's lists are immutable, so reads of them count nothing. A write of null or of a counted value is counted and refused. That refusal ends both answers for the session. So do counted or refused reflective access, a counted access through a class tweaker, an unanswered set read and any other refusal naming `BeaconBlockEntity` (`bridge/beacon_effects.rs`).
+
+#### `GiveGiftToHero.GIFTS`
+
+Friends & Foes copies the private map through an accessor, adds its beekeeper's gift and stores the copy. 26.3's `<clinit>` stores an `ImmutableMap` of 13 professions and loot tables, and Fabric API's `GiveGiftToHeroMixin` replaces it with a `HashMap` when `<clinit>` ends. The first read makes that `HashMap`, with the keys `ResourceKey.create` answers. Later reads answer the same object, or the one a mod stored. The accessor's calls reach the bridge through `GiftAccessor` ([mixin.md](mixin.md)).
+
+This needs a main entrypoint before the registry freeze, the pinned Fabric surface and a settled selection. Fabric's Mixin must be selected, with the bytes that were read. Besides it, only the two accessors (Fabric API's and Friends & Foes') and AdventureZ's `isHero` handler may be on `GiveGiftToHero`. No Mixin may be on `VillagerProfession` or `BuiltInLootTables`, and those on `ResourceKey` must be the listed ones, which keep it interned.
+
+The game sees none of a mod's changes. Each kept write counts `decaf/GiveGiftToHero#<gifts not delivered>()V`, and each answered read `<gifts exposed>`. A write of null or of a counted value is counted and refused. That ends the answers for the session. So do an unanswered read, `VillagerInteractionRegistries.registerGiftLootTable`, counted or refused reflective access, a counted access through a class tweaker and any other refusal naming `GiveGiftToHero` (`bridge/villager_gifts.rs`).
 
 #### Which calls refused a placement
 

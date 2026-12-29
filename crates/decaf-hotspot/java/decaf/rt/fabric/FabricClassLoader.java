@@ -203,6 +203,8 @@ final class FabricClassLoader extends ModClassLoader {
     private final Map<String, StaticInvoker> invokers = new HashMap<>();
     /** Whether the calls of {@link BeaconAccessor}'s mixin go to the bridge. Set while the configs are read. */
     private boolean beaconAccessor;
+    /** The same for {@link GiftAccessor}'s mixin. */
+    private boolean giftAccessor;
 
     private static boolean selectsIndigo(String side, String[] rows) {
         if (!"CLIENT".equals(side)) return false;
@@ -354,6 +356,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
                         + "\nstatic-invokers-v2"
                         + "\nbeacon-accessor-v2"
+                        + "\ngift-accessor-v1"
                         + (transfer ? "\nmod-events-v1" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-v2-" + LatticeVersion.DIGEST : "")
@@ -428,6 +431,18 @@ final class FabricClassLoader extends ModClassLoader {
                         return false;
                     }
                     return beaconAccessor;
+                }
+                if ((clientMods || serverMaps) && GiftAccessor.named(mod, path, name)) {
+                    if (!isShim(GiftAccessor.TARGET) || owner(name) != Weaving.MOD
+                            || owner(GiftAccessor.TARGET.replace('/', '.')) != Weaving.PARENT) return false;
+                    URL file = findResource(GiftAccessor.MIXIN + ".class");
+                    if (file == null) return false;
+                    try (var in = openResource(file)) {
+                        giftAccessor = GiftAccessor.pinned(in.readAllBytes());
+                    } catch (IOException unreadable) {
+                        return false;
+                    }
+                    return giftAccessor;
                 }
                 ClientMapAccessor getter = clientMods || serverMaps ? ClientMapAccessor.named(name, clientMods) : null;
                 if (getter == null || !getter.mod().equals(mod) || !getter.config().equals(path)
@@ -504,6 +519,11 @@ final class FabricClassLoader extends ModClassLoader {
     /** Whether every call of the pinned accessor {@code mixin} (internal name) reaches the bridge. */
     boolean beaconAccessorRouted(String mixin) {
         return beaconAccessor && BeaconAccessor.MIXIN.equals(mixin);
+    }
+
+    /** {@link #beaconAccessorRouted} for {@link GiftAccessor}. */
+    boolean giftAccessorRouted(String mixin) {
+        return giftAccessor && GiftAccessor.MIXIN.equals(mixin);
     }
 
     boolean entityOwnerKnown(String owner) {
@@ -960,6 +980,7 @@ final class FabricClassLoader extends ModClassLoader {
         return (!accessors.isEmpty() && ClientMapAccessor.proxyCall(call))
                 || (!invokers.isEmpty() && StaticInvoker.proxyCall(call))
                 || (beaconAccessor && BeaconAccessor.proxyCall(call))
+                || (giftAccessor && GiftAccessor.proxyCall(call))
                 || launchArgumentsQuery(call)
                 || entrypointQuery(call, "getEntrypoints")
                 || entrypointQuery(call, "getEntrypointContainers")
@@ -985,6 +1006,7 @@ final class FabricClassLoader extends ModClassLoader {
                 }
             }
             if (beaconAccessor && BeaconAccessor.emit(code, call, source, siteOffset)) return;
+            if (giftAccessor && GiftAccessor.emit(code, call, source, siteOffset)) return;
             if (!invokers.isEmpty() && StaticInvoker.proxyCall(call)) {
                 var invoker = invokers.get(StaticInvoker.key(source, call.type().stringValue()));
                 if (invoker != null && invoker.target().equals(call.owner().asInternalName())) {

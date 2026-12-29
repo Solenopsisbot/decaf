@@ -1148,6 +1148,12 @@ impl StdHost {
         })
     }
 
+    /// [`Self::resource_keys_listed`] against [`BUILD_PINS`]: equal keys are one object, and none
+    /// of those files gives a key its own `hashCode` or `equals`.
+    pub fn resource_keys_interned(&self) -> bool {
+        self.resource_keys_listed(BUILD_PINS)
+    }
+
     /// Clear `owner` for the call `r` when every Mixin that may be on it, and on the
     /// classes its initializer needs, is one of [`PINS`]. The classes that only `build` and
     /// `keySet` ask about have theirs in [`BUILD_PINS`]. `None` for a class without a Mixin, which needs no

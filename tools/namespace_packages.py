@@ -227,7 +227,7 @@ def plan(
         wanted = [name for name in fences if name.split(":", 1)[0] == mod_id]
         if wanted:
             row["files"], row["fences"] = namespace_fences.select(
-                jars, owner[mod_id], mod_id, wanted, dict(files), report
+                jars, owner[mod_id], mod_id, wanted, dict(files), report, native.get("sunrise")
             )
             del row["skipped"]
         rows.append(row)
