@@ -210,11 +210,84 @@ public final class GamePossibleProbe {
         }
     }
 
+    private static String[] reasons(Copy copy) throws Exception {
+        return (String[]) copy.touch("reasons", new Class<?>[0]);
+    }
+
+    /** The door and subject of each reason row. */
+    private static java.util.List<String> kept(Copy copy) throws Exception {
+        var out = new java.util.ArrayList<String>();
+        for (String row : reasons(copy)) {
+            String[] columns = row.split("\t", -1);
+            if (!columns[0].equals("reason")) continue;
+            same(columns.length, 6, "columns of " + row);
+            out.add(columns[4] + " " + columns[5]);
+        }
+        return out;
+    }
+
+    private static void refusal(Copy copy, String why) throws Exception {
+        unlinked(at -> at.call("decaf.rt.Refused", "of", new Class<?>[] {TEXT}, why), copy);
+    }
+
+    private static void distinct() throws Exception {
+        Class<?>[] two = {TEXT, TEXT};
+        try (var copy = new Copy()) {
+            copy.loading("net.minecraft.First");
+            copy.loading("net.minecraft.Unrecorded");
+            same(reasons(copy).length, 0, "no reasons without the trace");
+            copy.touch("start", new Class<?>[] {TEXT}, "s");
+            copy.loading("net.minecraft.Second");
+            copy.loading("net.minecraft.Second");
+            copy.counted("demo/Lib", "a", "()V", 2);
+            copy.counted("java/lang/Math", "random", "()D", 0);
+            copy.inert("demo/Folded", "read");
+            refusal(copy, "net/minecraft/A#b()V: hunter2 /home/u/secret");
+            refusal(copy, "cannot read /home/u/hunter2");
+            refusal(copy, "/home/u/hunter2#x");
+            copy.touch("mentioned", two, "d", "net.minecraft.A password=hunter2");
+            copy.touch("unread", new Class<?>[0]);
+            same(kept(copy), java.util.List.of("loader net.minecraft.First", "loader net.minecraft.Second",
+                    "counted demo/Lib#a()V", "counted demo/Folded#read", "refused net/minecraft/A#b()V",
+                    "refused (withheld)", "d (withheld)", "names -"), "each reason once");
+            same(String.join("|", reasons(copy)).contains("hunter2"), false, "no message text");
+            same(copy.touch("cause", new Class<?>[0]), "loader net.minecraft.First", "the first cause stays");
+            copy.touch("stop", new Class<?>[0]);
+            copy.loading("net.minecraft.Third");
+            same(kept(copy).size(), 8, "nothing after stop");
+            same(copy.possible(), true, "still set");
+            copy.touch("start", new Class<?>[] {TEXT}, "again");
+            same(kept(copy), java.util.List.of("loader net.minecraft.First"), "a new trace keeps the first cause only");
+            for (int i = 0; i < 1100; i++) copy.loading("net.minecraft.N" + i);
+            same(kept(copy).size(), 1024, "bounded");
+            same(reasons(copy)[0], "gap\treasons_dropped\t77", "and says so");
+        }
+        try (var copy = new Copy()) {
+            copy.touch("start", new Class<?>[] {TEXT}, "s");
+            var workers = new Thread[4];
+            var failed = new AtomicBoolean();
+            for (int i = 0; i < workers.length; i++) {
+                workers[i] = new Thread(() -> {
+                    try {
+                        for (int n = 0; n < 100; n++) copy.loading("net.minecraft.R" + n);
+                    } catch (Exception e) {
+                        failed.set(true);
+                    }
+                });
+                workers[i].start();
+            }
+            for (Thread worker : workers) worker.join();
+            same(failed.get(), false, "workers");
+            same(kept(copy).size(), 100, "one row a reason across threads");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         names();
         counts();
         wiring();
         sticky();
+        distinct();
         threads();
         System.out.println("game possible probe: " + checks + " checks, passed");
     }

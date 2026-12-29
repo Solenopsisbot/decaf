@@ -88,20 +88,8 @@ pub(crate) fn report(env: &mut JNIEnv) -> Value {
     if !ON.swap(false, Ordering::AcqRel) {
         return Value::Null;
     }
-    let rows = call(env, "rows", |env| {
-        let rows = env
-            .call_static_method(CLASS, "rows", "()[Ljava/lang/String;", &[])?
-            .l()?;
-        Ok(crate::hotspot::mixin::string_array(env, &JObjectArray::from(rows)))
-    });
-    let rows = match rows {
-        Some(Ok(rows)) => rows,
-        Some(Err(why)) => {
-            failed("rows", why);
-            Vec::new()
-        }
-        None => Vec::new(),
-    };
+    let rows = trace_rows(env, "rows");
+    let reasons = trace_rows(env, "reasons");
     let facts = bridge::active_facts();
     let (mut touches, mut stages, mut gaps) = (Vec::new(), Vec::new(), Vec::new());
     let mut first = serde_json::Map::new();
@@ -136,7 +124,34 @@ pub(crate) fn report(env: &mut JNIEnv) -> Value {
             _ => gaps.push(columns.join(" ")),
         }
     }
+    let mut signals = Vec::new();
+    for row in &reasons {
+        let columns: Vec<_> = row.split('\t').collect();
+        match columns[..] {
+            ["reason", seq, _, stage, door, subject] => signals.push(json!({
+                "seq": seq.parse::<u64>().ok(), "stage": stage, "door": door, "subject": subject
+            })),
+            _ => gaps.push(columns.join(" ")),
+        }
+    }
     let errors = ERRORS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     json!({"first": first, "touches": touches, "stages": stages, "gaps": gaps,
-           "window": window, "errors": errors})
+           "window": window, "reasons": signals, "errors": errors})
+}
+
+fn trace_rows(env: &mut JNIEnv, method: &str) -> Vec<String> {
+    let rows = call(env, method, |env| {
+        let rows = env
+            .call_static_method(CLASS, method, "()[Ljava/lang/String;", &[])?
+            .l()?;
+        Ok(crate::hotspot::mixin::string_array(env, &JObjectArray::from(rows)))
+    });
+    match rows {
+        Some(Ok(rows)) => rows,
+        Some(Err(why)) => {
+            failed(method, why);
+            Vec::new()
+        }
+        None => Vec::new(),
+    }
 }

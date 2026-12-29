@@ -1948,6 +1948,7 @@ pub const COLLECTION_POINT_FAILED: &str =
 pub fn log_refusal(text: String) {
     // What the refused code would have gone on to do is not known.
     prelaunch_hold::touch(|| format!("refusal: {text}"));
+    game_init_trace::count_signal(|| "bridge refused".to_owned());
     let recorded = ALREADY_COUNTED.replace(false);
     log_diagnostic(text, recorded, !recorded);
 }
@@ -2108,6 +2109,7 @@ impl Drop for StateCall<'_> {
 /// count it twice. H2 + Stage 1 B8.
 pub fn log_raised(text: String) {
     prelaunch_hold::touch(|| format!("refusal: {text}"));
+    game_init_trace::count_signal(|| "bridge raised".to_owned());
     log_diagnostic(text, true, true);
 }
 
@@ -13653,6 +13655,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
     };
     // The state may be out of reach here, and a refused worker call can be a game member's.
     prelaunch_hold::touch(|| message.to_owned());
+    game_init_trace::count_signal(|| "refusal outside dispatch".to_owned());
     if let Some((tag_sid, mod_ids, stage, thread_name)) = off_dispatch_origin() {
         // Stage 1 (B1''', B2, B3, B8): route strictly to the tagged session's durable ledger,
         // never to whatever session happens to be CURRENT_LEDGER.

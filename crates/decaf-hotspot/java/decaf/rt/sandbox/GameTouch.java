@@ -3,6 +3,7 @@ package decaf.rt.sandbox;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 
 /**
@@ -33,6 +34,9 @@ import java.util.List;
  * <li><b>Kinds are packages.</b> Whether a name has a shim is a question for the bridge, so the
  *     reader of the report asks it. A shim outside {@link #PREFIXES} is not seen.
  * </ul>
+ *
+ * <p>While the trace is on, {@link #reasons} also keeps each distinct reason for the signal, not
+ * only the first. It keeps names only, never a message's text, and no decision reads it.
  */
 public final class GameTouch {
     private GameTouch() {}
@@ -41,6 +45,8 @@ public final class GameTouch {
     static final int NAMES = 1024;
     static final int STAGES = 256;
     static final int TEXT = 512;
+    /** Distinct reasons kept. */
+    static final int REASONS = 1024;
 
     /** What a row's kind column says, by {@link #kind}. */
     private static final String[] KINDS = {"minecraft", "mojang", "fabric_api", "fabric_loader", "other"};
@@ -112,6 +118,9 @@ public final class GameTouch {
     private static final long[] dropped = new long[KINDS.length];
     private static long stagesDropped;
     private static long unread;
+    /** Each distinct "door, tab, subject", in order, with the stage it was first seen in. */
+    private static final LinkedHashMap<String, Integer> reasons = new LinkedHashMap<>();
+    private static long reasonsDropped;
 
     /**
      * Forget any earlier launch's rows and record from here on, in {@code stage}. Call it on the
@@ -125,7 +134,15 @@ public final class GameTouch {
             Arrays.fill(dropped, 0);
             stagesDropped = 0;
             unread = 0;
+            reasons.clear();
+            reasonsDropped = 0;
             stages.add(bounded(stage));
+            // A signal set before this trace: only its first cause is known.
+            String earlier = cause;
+            if (earlier != null) {
+                int space = earlier.indexOf(' ');
+                if (space > 0) keep(earlier.substring(0, space), earlier.substring(space + 1));
+            }
             // Load both classes now, not inside the mod loader's first request.
             WITHIN.set(new Frame("", "", null));
             WITHIN.remove();
@@ -213,13 +230,98 @@ public final class GameTouch {
         return cause;
     }
 
+    /**
+     * Every distinct reason seen while the trace was on, in first-seen order, or none if
+     * {@link #start} never ran. A signal set before {@code start} adds its first cause only.
+     *
+     * <pre>
+     * gap     reasons_dropped  count
+     * reason  seq  stage number  stage label  door  subject
+     * </pre>
+     *
+     * {@code subject} is a class, descriptor or member name. Of a refusal only a leading
+     * {@code owner#member} is kept. Anything else is {@code (withheld)}.
+     */
+    public static String[] reasons() {
+        if (!used) return new String[0];
+        var rows = new ArrayList<String>();
+        synchronized (LOCK) {
+            if (reasonsDropped != 0) rows.add("gap\treasons_dropped\t" + reasonsDropped);
+            int seq = 0;
+            for (var entry : reasons.entrySet()) {
+                int stage = entry.getValue();
+                // The key already holds the door and subject columns.
+                rows.add("reason\t" + number(++seq) + "\t" + number(stage) + "\t" + stages.get(stage) + "\t"
+                        + entry.getKey());
+            }
+        }
+        return rows.toArray(String[]::new);
+    }
+
     /** Whether a call's names still matter to the signal or the trace. */
     static boolean watching() {
-        return on || cause == null;
+        return wanted();
+    }
+
+    /** Whether a reason still has somewhere to go: the signal, or the trace's {@link #reasons}. */
+    private static boolean wanted() {
+        return cause == null || on;
     }
 
     private static void set(String door, String what) {
+        // The signal first: nothing below may delay it.
         if (cause == null) cause = bounded(door + " " + what);
+        if (!on) return;
+        synchronized (LOCK) {
+            if (on) keep(door, what);
+        }
+    }
+
+    /** Add one reason. Call with LOCK held. It calls only JDK string and collection methods. */
+    private static void keep(String door, String what) {
+        // No invokedynamic concatenation here: this can be its first run, under a loader's monitors.
+        String reason = bounded(door).concat("\t").concat(subject(door, what));
+        if (reasons.containsKey(reason)) return;
+        if (reasons.size() == REASONS) {
+            reasonsDropped++;
+            return;
+        }
+        reasons.put(reason, stages.size() - 1);
+    }
+
+    /**
+     * What of {@code what} is safe to keep. A refusal's message and a library call's argument can
+     * carry paths, config text or values, so only a whole name or member passes.
+     */
+    private static String subject(String door, String what) {
+        if (door.equals("names")) return "-";
+        if (what == null) return "(withheld)";
+        int end = what.length();
+        if (door.equals("refused")) {
+            int space = what.indexOf(' ');
+            if (space >= 0) end = space;
+            if (end > 0 && what.charAt(end - 1) == ':') end--;
+        }
+        if (end == 0 || end > TEXT) return "(withheld)";
+        int hash = -1;
+        for (int i = 0; i < end; i++) {
+            char c = what.charAt(i);
+            if (c == '#' && hash < 0 && i > 0) {
+                hash = i;
+                continue;
+            }
+            if (Character.isSurrogate(c) || Character.isISOControl(c)) return "(withheld)";
+            if (Character.isJavaIdentifierPart(c) || c == '/' || c == '[' || c == ';') continue;
+            // A binary name's dots before any member; a member's descriptor after it.
+            if (hash < 0 ? c == '.' && !door.equals("refused") : c == '(' || c == ')' || c == ':' || c == '<' || c == '>') continue;
+            return "(withheld)";
+        }
+        // A refusal's first word must look like a member with a descriptor, not a path with a '#'.
+        if (door.equals("refused") && (hash < 0 || what.charAt(0) == '/'
+                || what.substring(hash, end).indexOf('(') < 0 && what.substring(hash, end).indexOf(':') < 0)) {
+            return "(withheld)";
+        }
+        return what.substring(0, end);
     }
 
     /** Whether {@code requested}, a binary or internal name or an array's, names a class of {@link #GAME}. */
@@ -251,7 +353,7 @@ public final class GameTouch {
      * Its real body did not run, so it sets the signal unless {@link #reviewed} knows that body.
      */
     static void counted(String owner, String name, String desc, int tier) {
-        if (cause == null && !reviewed(owner, name, desc, tier)) set("counted", owner + "#" + name + desc);
+        if (wanted() && !reviewed(owner, name, desc, tier)) set("counted", owner + "#" + name + desc);
     }
 
     /**
@@ -285,7 +387,7 @@ public final class GameTouch {
      * that is not listed sets the signal.
      */
     static void countedInert(String owner, String name) {
-        if (cause != null) return;
+        if (!wanted()) return;
         if (!game(owner) && (owner.startsWith("java/") || owner.startsWith("org/spongepowered/asm/")
                 || owner.startsWith("net/fabricmc/loader/")
                 || owner.equals("com/sun/jna/Platform") || owner.equals("io/netty/util/internal/PlatformDependent"))) return;
@@ -294,7 +396,7 @@ public final class GameTouch {
 
     /** A library call that answers no class was given {@code text}. It may still load what that names. */
     static void mentioned(String door, String text) {
-        if (cause == null && game(text)) set(door, text);
+        if (wanted() && game(text)) set(door, text);
     }
 
     /** The mod loader was asked for {@code name}. Call it before anything can decide the request. */
@@ -344,7 +446,7 @@ public final class GameTouch {
     private static void note(String door, Class<?> caller, String requested) {
         // The caller's own null check still answers for a null name.
         if (requested == null) return;
-        if (cause == null && game(requested)) set(door, requested);
+        if (wanted() && game(requested)) set(door, requested);
         if (!on) return;
         String name = DecafNames.element(requested).replace('.', '/');
         int kind = kind(name);
