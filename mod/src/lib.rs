@@ -416,6 +416,7 @@ mod game_hooks;
 /// docs/hotspot/mod-integration.md). Generated and not committed; the default build never reads it.
 #[cfg(decaf_hotspot)]
 mod hotspot;
+mod item_component_probe;
 mod item_fuels;
 mod item_parts;
 mod level_random;
@@ -549,6 +550,9 @@ struct State {
     /// Whether the server-data stack was readable when those facts were read: logged, and read by
     /// nothing else (`server_data_probe.rs`).
     server_data: server_data_probe::Readings,
+    /// The canary items' default components at this server's start, where they were read: logged
+    /// again at its first level load, and read by nothing else (`item_component_probe.rs`).
+    item_defaults: Option<item_component_probe::Items>,
     /// Servers this process has started ([`State::reset_server`]): the first keeps the counted
     /// calls made since the jars' start, a later one counts from its own start.
     servers_started: u32,
@@ -622,6 +626,7 @@ impl PackMember {
         #[cfg(decaf_hotspot)]
         {
             row.placement = None;
+            row.listener_omissions = None;
         }
         row.file = self.file.clone();
         row.id = self.id.clone();
@@ -1001,7 +1006,10 @@ impl Hooks for HorizonJava {
             "{LOG}: server data at server start: {}",
             server_data_probe::describe(Some(&server_data))
         );
+        let first_server = self.lock().servers_started == 0;
+        let item_defaults = item_component_probe::at_server_start(host, first_server, &server_data);
         let mut state = self.lock();
+        state.item_defaults = item_defaults;
         state.server_data = server_data_probe::Readings {
             start: Some(server_data),
             level: None,
@@ -1451,9 +1459,14 @@ impl Hooks for HorizonJava {
             state.server = Arc::new(facts);
         }
         let wants_server_data = state.server_data.wants_level();
+        let first_level = state.servers_started == 1 && state.server_data.level.is_none();
+        let item_defaults = state.item_defaults;
         drop(state);
         if wants_server_data {
             let reading = server_data_probe::read(host);
+            if first_level {
+                item_component_probe::at_first_level(host, &reading, item_defaults.as_ref());
+            }
             let mut state = self.lock();
             state.server_data.level = Some(reading);
             log::info!(
@@ -4391,6 +4404,9 @@ struct JarRow {
     /// the engine does not run. `None` when the engine does not check: the interpreter
     /// attaches block parts and runs some of it.
     block_code_not_run: Option<Vec<runtime::UndeliveredBlockCode>>,
+    /// Startup listener diagnostics belong to the primary HotSpot pack row only.
+    #[cfg(decaf_hotspot)]
+    listener_omissions: Option<Arc<serde_json::Value>>,
     /// All providers, including nested jars, once on the primary HotSpot pack row.
     filtered_game_mixins: Option<Arc<serde_json::Value>>,
     /// Game-class Mixin callbacks: bound or not, and what their firings did (`game_hooks.rs`).
@@ -4467,6 +4483,8 @@ impl JarRow {
             accepted: Arc::default(),
             content_skipped: BTreeMap::new(),
             block_code_not_run: None,
+            #[cfg(decaf_hotspot)]
+            listener_omissions: None,
             filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
@@ -4594,6 +4612,10 @@ impl JarRow {
                 }),
             },
         });
+        #[cfg(decaf_hotspot)]
+        if let Some(omissions) = &self.listener_omissions {
+            row["listener_omissions"] = omissions.as_ref().clone();
+        }
         #[cfg(decaf_hotspot)]
         if let Some(placement) = &self.placement {
             row["placement"] = placement.json();
@@ -4859,6 +4881,8 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             accepted: Arc::default(),
             content_skipped: BTreeMap::new(),
             block_code_not_run: None,
+            #[cfg(decaf_hotspot)]
+            listener_omissions: None,
             filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
@@ -4900,6 +4924,8 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             accepted: Arc::default(),
             content_skipped: BTreeMap::new(),
             block_code_not_run: None,
+            #[cfg(decaf_hotspot)]
+            listener_omissions: None,
             filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),

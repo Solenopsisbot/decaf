@@ -389,7 +389,13 @@ Branch `hotspot-ingame-r1`. What runs on HotSpot after the start, and what's sti
   `embed::DISPATCHED_EVENTS`.
 - **Which listeners.** `embed::dispatched` takes a listener of those events when it is a Fabric `void`
   callback whose parameters are the server or a level (`GameListener::fabric_void_server_or_level`).
-  Every other listener the start recorded is counted once, `listener for <event> not dispatched`.
+  Each listener rejected by the dispatch filter is counted once, `listener for <event> not dispatched`.
+  On the primary pack row, `listener_omissions.withheld` groups these registrations by event and
+  source. For example, both `ServerPlayConnectionEvents.JOIN` and `ServerPlayerEvents.JOIN` map to
+  `player_join`. These are registration counts. They do not measure player arrivals or Java invocations.
+  `listener_omissions.unsupported_by_source` lists the first 64 distinct unsupported sources the
+  runtime recorded before the filter, including client registrations on a server. The diagnostic
+  leaves host counts unchanged. A missing section means the pack did not complete that check.
 - **How a listener runs.** The start records listeners as the JVM holds them
   (`game_listeners_in_jvm`): the callback is the mod's own Java object, whichever of the pack's jars
   declares its class. `embed::run_listeners` calls its interface method through JNI, with each

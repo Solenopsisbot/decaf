@@ -798,7 +798,7 @@ fn loaded(
     // lazyparse: the root jar's classes were dropped after resolve, so this read may parse one
     // again from the jar on disk. A jar that changed since the start refuses that, counted in
     // the host, and the pack is refused: nothing it would bind is known.
-    let listeners =
+    let (listeners, omissions) =
         match embed::read_jar(&mut host, |host| withhold(&jar, host, &hooks, pack.client)) {
             Ok(listeners) => listeners,
             Err(refused) => {
@@ -809,6 +809,7 @@ fn loaded(
                 return Err(rows);
             }
         };
+    row.listener_omissions = Some(Arc::new(omissions));
     // The block each registered `BlockItem` places. It reads the items' classes, as the listeners
     // above were read; those it cannot name are counted before the row's verdict. The blocks'
     // classes are read with them: [`withhold`] counted every block as unbound, and the row
@@ -968,21 +969,12 @@ fn withhold(
     host: &mut StdHost,
     hooks: &[String],
     client: bool,
-) -> runtime::events::GameListeners {
+) -> (runtime::events::GameListeners, serde_json::Value) {
     // Client entrypoints may register client events. They are not fired by
     // the embedded dispatcher, so retain them for the withholding count.
     let mut registered = host.game_listeners_in_jvm(jar, !client);
     let mut withheld: Vec<String> = Vec::new();
-    registered.listeners.retain(|listener| {
-        let runs = embed::dispatched(listener);
-        if !runs {
-            withheld.push(format!(
-                "listener for {} not dispatched",
-                listener.event.name()
-            ));
-        }
-        runs
-    });
+    let omissions = filter_listeners(&mut registered, &mut withheld);
     withheld.extend(hooks.iter().cloned());
     for entry in host.registrations() {
         match entry.registry.as_str() {
@@ -1011,7 +1003,37 @@ fn withhold(
     // once, and (integration 1220a, review P2-1) every write a later listener window makes on
     // this same host, since the session outlives the start.
     host.seal_fabric_flammable();
-    registered
+    (registered, omissions)
+}
+
+/// Keep field names separate from the counted keys. Several Fabric fields can supply one
+/// event, and registration counts cannot tell us how often a player joined or left.
+fn filter_listeners(
+    registered: &mut runtime::events::GameListeners,
+    withheld: &mut Vec<String>,
+) -> serde_json::Value {
+    let mut skipped = BTreeMap::<(String, String), usize>::new();
+    registered.listeners.retain(|listener| {
+        let runs = embed::dispatched(listener);
+        if !runs {
+            *skipped
+                .entry((listener.event.name().to_owned(), listener.source.clone()))
+                .or_default() += 1;
+            withheld.push(format!(
+                "listener for {} not dispatched",
+                listener.event.name()
+            ));
+        }
+        runs
+    });
+    serde_json::json!({
+        "withheld": skipped.into_iter().map(|((event, source), registrations)| {
+            serde_json::json!({"event": event, "source": source, "registrations": registrations})
+        }).collect::<Vec<_>>(),
+        // The runtime keeps the first 64 distinct unsupported sources. They never
+        // reached the dispatch filter, so do not charge another withheld call here.
+        "unsupported_by_source": registered.unsupported,
+    })
 }
 
 /// Files of jars HotSpot started this process. The JVM is process-wide, so this is too.
@@ -4151,6 +4173,42 @@ mod tests {
 
     fn listener(event: GameEvent) -> GameListener {
         GameListener::fabric_in_jvm(event, runtime::Value::Int(0)).unwrap()
+    }
+
+    #[test]
+    fn listener_omissions_distinguish_join_fields_and_preserve_charges() {
+        let join = listener(GameEvent::PlayerJoin);
+        let mut player = join.clone();
+        player.source = "ServerPlayerEvents.JOIN".into();
+        let start = listener(GameEvent::ServerStarting);
+        let mut registered = runtime::events::GameListeners {
+            listeners: vec![join.clone(), start.clone(), player, join],
+            unsupported: BTreeMap::from([("Other.EVENT".into(), 4)]),
+            ..Default::default()
+        };
+        let mut withheld = Vec::new();
+        let mut row = JarRow::refused("probe.jar", "probe".into(), String::new());
+        assert!(row.json().get("listener_omissions").is_none());
+        row.listener_omissions = Some(Arc::new(filter_listeners(&mut registered, &mut withheld)));
+        assert_eq!(registered.listeners, vec![start]);
+        assert_eq!(withheld, ["listener for player_join not dispatched"; 3]);
+        assert_eq!(
+            row.json()["listener_omissions"],
+            serde_json::json!({
+                "withheld": [
+                    {"event":"player_join", "source":"ServerPlayConnectionEvents.JOIN", "registrations":2},
+                    {"event":"player_join", "source":"ServerPlayerEvents.JOIN", "registrations":1}
+                ],
+                "unsupported_by_source":{"Other.EVENT":4}
+            })
+        );
+        let member = PackMember {
+            file: "second.jar".into(),
+            id: "second".into(),
+            pack: "probe.jar".into(),
+            failures: Vec::new(),
+        };
+        assert!(member.row(&row).json().get("listener_omissions").is_none());
     }
 
     fn firing(event: GameEvent, server_ticks: Option<bool>) -> EventFiring {
