@@ -651,20 +651,7 @@ const ATTRIBUTE_LIST_CLASSES: [&str; 8] = [
     GROUP,
 ];
 
-/// One entry of a JVM-built `ItemAttributeModifiers`, with the default display.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, PartialEq)]
-pub(super) struct KnownAttribute {
-    /// The `Holder<Attribute>`, as the host knows it.
-    pub(super) attribute: Value,
-    /// The modifier's `Identifier`, as the host knows it.
-    pub(super) id: Value,
-    pub(super) amount: f64,
-    /// `AttributeModifier.Operation`'s constant.
-    pub(super) operation: String,
-    /// `EquipmentSlotGroup`'s constant.
-    pub(super) slot: String,
-}
+use crate::runtime::ItemAttributeModifier as KnownAttribute;
 
 /// The other game classes whose 26.3 bytecode a tool helper's recorded components stand for
 /// (`horizon_native_java`'s `tool_inputs.rs`), besides `Item.Properties` itself, whose hooked
@@ -883,11 +870,39 @@ impl State {
             .is_some_and(|bonus| f64::from(constant + bonus).to_bits() == amount.to_bits()))
     }
 
+    /// Pass one builder its complete list for the next dispatch. An absent offer
+    /// still lets the setter withdraw an earlier list. Neither case changes counts.
+    pub(super) fn offer_item_attributes(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        receiver: Option<&Value>,
+        raw: Option<&JObjectArray>,
+        args: &[Value],
+    ) -> Result<(), Fail> {
+        if route.kind != RouteKind::Virtual || !StdHost::takes_item_attributes(&route.member) {
+            return Ok(());
+        }
+        let (Some(receiver), Some(raw), [value]) = (receiver, raw, args) else {
+            return Ok(());
+        };
+        if !java_allocated(receiver) || raw.is_null() || env.get_array_length(raw)? != 1 {
+            return Ok(());
+        }
+        let list = env.get_object_array_element(raw, 0)?;
+        if !list.is_null()
+            && let Some(entries) = self.known_attribute_list(env, &list)?
+        {
+            self.backend
+                .host()
+                .offer_item_attributes(&route.member, receiver, value, &entries);
+        }
+        Ok(())
+    }
+
     /// The entries of `list`, an `ItemAttributeModifiers` these models built, in order, when every
     /// part of every one is known. `None` when any is not: never a shorter list. An empty list is
     /// `Some` of none. It reads fields, so it runs no code of a mod and counts nothing.
-    ///
-    /// Nothing delivers this yet: `Item.Properties.attributes` is still counted.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn known_attribute_list(
         &mut self,
@@ -905,22 +920,36 @@ impl State {
         let entries = env.get_field(list, "modifiers", "Ljava/util/List;")?.l()?;
         // The record's constructor takes any list, and a mod's own would run its code here.
         if entries.is_null()
-            || !self.is_instance_of(env, &entries, "com/google/common/collect/ImmutableList")?
+            || !(self.is_instance_of(
+                env,
+                &entries,
+                "com/google/common/collect/RegularImmutableList",
+            )? || self.is_instance_of(
+                env,
+                &entries,
+                "com/google/common/collect/SingletonImmutableList",
+            )?)
         {
             return Ok(None);
         }
         let size = env.call_method(&entries, "size", "()I", &[])?.i()?;
-        let mut known = Vec::new();
+        if !(0..=KnownAttribute::MAX_ENTRIES).contains(&size) {
+            return Ok(None);
+        }
+        let mut known = Vec::with_capacity(size as usize);
         for index in 0..size {
-            let entry = env
-                .call_method(
-                    &entries,
-                    "get",
-                    "(I)Ljava/lang/Object;",
-                    &[JValue::Int(index)],
-                )?
-                .l()?;
-            let Some(entry) = self.known_attribute(env, &entry)? else {
+            let Some(entry) = env.with_local_frame(32, |env| {
+                let entry = env
+                    .call_method(
+                        &entries,
+                        "get",
+                        "(I)Ljava/lang/Object;",
+                        &[JValue::Int(index)],
+                    )?
+                    .l()?;
+                self.known_attribute(env, &entry)
+            })?
+            else {
                 return Ok(None);
             };
             known.push(entry);

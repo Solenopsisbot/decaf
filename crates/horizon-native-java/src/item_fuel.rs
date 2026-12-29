@@ -98,10 +98,11 @@ impl StdHost {
         }
     }
 
-    /// Forget the fuel of the builder `receiver` (of every item record when it is not known) when
-    /// `field` is the builder's component initializer: the host does not read what was written.
-    /// A later proven `cookingFuel` makes it known again, and an item already built from an
-    /// identified builder keeps the one its constructor read.
+    /// Forget the fuel and the attribute modifiers (`item_attributes.rs`) of the builder
+    /// `receiver` (of every item record when it is not known) when `field` is the builder's
+    /// component initializer: the host does not read what was written. A later proven call makes
+    /// its component known again, and an item already built from an identified builder keeps
+    /// what its constructor read.
     pub(crate) fn forget_written_item_fuel(&mut self, receiver: Option<&Value>, field: &MethodRef) {
         let descriptor = field.descriptor.as_str();
         if field.name != "componentInitializer"
@@ -111,8 +112,8 @@ impl StdHost {
         }
         let Some(receiver) = receiver else {
             for row in self.item_property_builders.values_mut() {
-                if row.cooking_fuel().is_some() {
-                    Arc::make_mut(row).set_cooking_fuel(None);
+                if row.proves_component() {
+                    Arc::make_mut(row).forget_proven_components();
                 }
             }
             return;
@@ -121,10 +122,10 @@ impl StdHost {
             && self
                 .item_property_builders
                 .get(marker)
-                .is_some_and(|row| row.cooking_fuel().is_some())
+                .is_some_and(|row| row.proves_component())
             && let Some(row) = builder_row_mut(&mut self.item_property_builders, marker)
         {
-            row.set_cooking_fuel(None);
+            row.forget_proven_components();
         }
     }
 }
@@ -255,6 +256,15 @@ const FIELDS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Whether a row of [`METHODS`] or [`FIELDS`] is on the way of every component a setter gives, not
+/// of the fuel's alone.
+fn any_component((owner, name, _): &(&str, &str, &str)) -> bool {
+    matches!(
+        *owner,
+        ITEM_PROPERTIES_CLASS | INITIALIZER | INITIALIZERS | MAP_BUILDER
+    ) && *name != "cookingFuel"
+}
+
 /// The class files whose `Item.<init>` handler was read and leaves the item's components alone:
 /// both run at `RETURN`, after the initializer was handed over, and neither reads or writes it.
 /// Fabric API's (`fabric-item-api-v1` 14.8.3) copies the equipment slot and damage handler,
@@ -316,16 +326,17 @@ impl StdHost {
                 .is_some_and(|digest| self.launch_mixin_is(name, &digest))
     }
 
-    /// Whether `item` has the fuel its builder's record holds, as far as the launch's Mixins go:
-    /// no selected Mixin may have code in or in place of one of [`METHODS`] or of `Item.<init>`,
-    /// change the speed multiplier's key, nor open one of [`FIELDS`] for a later store. The
+    /// Whether `item` has the components its builder's setters gave it, as far as the launch's
+    /// Mixins go: no selected Mixin may have code in or in place of one of the shared [`METHODS`]
+    /// ([`any_component`]) or of `Item.<init>`, nor open the builder's initializer for a later
+    /// store. The setter and what it makes of its arguments are the caller's to check. The
     /// constructor handlers of [`CONSTRUCTOR_READ`] and [`OWN_ITEMS_ONLY`] are known by the class
     /// file the launch gives real Mixin. Fabric API's has a Decaf shim of the same name on the
     /// parent class path, so the loader has no one answer for it: it is known by the file in the
     /// mods' jars, the one real Fabric weaves ([`Self::item_constructor_read`]).
     ///
     /// `false` while the selection is pending, incomplete or changed since it was read.
-    fn item_fuel_kept(&self, item: &Value) -> bool {
+    pub(crate) fn item_components_kept(&self, item: &Value) -> bool {
         let none = |_: &str| false;
         let vanilla_class = expect_ref(item)
             .and_then(|marker| jar_object::key_class(marker))
@@ -333,9 +344,12 @@ impl StdHost {
         let constructor =
             |mixin: &str| self.item_constructor_mixin_known(mixin, &|| !vanilla_class);
         !self.is_neoforge_game_classes()
-            && METHODS.iter().all(|(owner, name, descriptor)| {
-                self.game_method_untouched(owner, name, descriptor, &none)
-            })
+            && METHODS
+                .iter()
+                .filter(|row| any_component(row))
+                .all(|(owner, name, descriptor)| {
+                    self.game_method_untouched(owner, name, descriptor, &none)
+                })
             && self.game_method_untouched(
                 ITEM_CLASS,
                 "<init>",
@@ -344,6 +358,25 @@ impl StdHost {
             )
             && FIELDS
                 .iter()
+                .filter(|row| any_component(row))
+                .all(|(owner, name, descriptor)| self.game_field_untouched(owner, name, descriptor))
+    }
+
+    /// Whether `item` has the fuel its builder's record holds: [`Self::item_components_kept`],
+    /// and no selected Mixin may have code in or in place of one of the other [`METHODS`], change
+    /// the speed multiplier's key, nor open one of the other [`FIELDS`] for a later store.
+    fn item_fuel_kept(&self, item: &Value) -> bool {
+        let none = |_: &str| false;
+        self.item_components_kept(item)
+            && METHODS
+                .iter()
+                .filter(|row| !any_component(row))
+                .all(|(owner, name, descriptor)| {
+                    self.game_method_untouched(owner, name, descriptor, &none)
+                })
+            && FIELDS
+                .iter()
+                .filter(|row| !any_component(row))
                 .all(|(owner, name, descriptor)| self.game_field_untouched(owner, name, descriptor))
             && self.game_static_exact(FLOAT_PROVIDERS, "COOKING_DEFAULT_SPEED_MULTIPLIER", KEY)
     }

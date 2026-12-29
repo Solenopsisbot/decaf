@@ -53,6 +53,8 @@ pub(crate) mod facet {
     pub(crate) const JAR_COMPONENTS: u32 = 1 << 12;
     /// `Item$Properties.craftingRemainingItem`.
     pub(crate) const CRAFT_REMAINDER: u32 = 1 << 13;
+    /// The attribute modifiers `BuilderSettings::item_attributes` holds (`item_attributes.rs`).
+    pub(crate) const ATTRIBUTES: u32 = 1 << 14;
     pub(crate) const COLLISION: u32 = 1 << 16;
     pub(crate) const OCCLUSION: u32 = 1 << 17;
     pub(crate) const DESTROY_TIME: u32 = 1 << 18;
@@ -123,6 +125,7 @@ pub(crate) mod facet {
             "minecraft:profile" => PROFILE,
             "minecraft:rarity" => RARITY,
             "minecraft:lore" => LORE,
+            "minecraft:attribute_modifiers" => ATTRIBUTES,
             _ => 0,
         }
     }
@@ -369,6 +372,9 @@ pub(crate) struct BuilderSettings {
     map_color: Option<u8>,
     /// The `ContextIntProviders` id the last `cookingFuel` proved (`item_fuel.rs`).
     cooking_fuel: Option<&'static str>,
+    /// The JSON of the `ItemAttributeModifiers` the last `attributes` was given, when all of it
+    /// is known (`item_attributes.rs`). Not one of `entries`, so a full record keeps it too.
+    item_attributes: Option<Box<str>>,
     /// One-based serial of the original block factory builder, preserved by
     /// copy-on-write. `ofLegacyCopy` reads the source block's live properties.
     /// An ordinary registration still sees only the constructor snapshot.
@@ -434,6 +440,33 @@ impl BuilderSettings {
     /// Store what the last call that sets a cooking fuel proved.
     pub(crate) fn set_cooking_fuel(&mut self, fuel: Option<&'static str>) {
         self.cooking_fuel = fuel;
+    }
+
+    /// The exact attribute modifiers, unless a later call may have written others.
+    pub(crate) fn item_attributes(&self) -> Option<&str> {
+        self.item_attributes
+            .as_deref()
+            .filter(|_| !self.unknown(facet::ATTRIBUTES))
+    }
+
+    /// Store what the last call that sets the attribute modifiers proved. A proven list is known
+    /// again.
+    pub(crate) fn set_item_attributes(&mut self, json: Option<Box<str>>) {
+        if json.is_some() {
+            self.unknown &= !facet::ATTRIBUTES;
+        }
+        self.item_attributes = json;
+    }
+
+    /// Whether the record proves a component a write of the builder's initializer would replace.
+    pub(crate) fn proves_component(&self) -> bool {
+        self.cooking_fuel.is_some() || self.item_attributes.is_some()
+    }
+
+    /// Forget every component [`Self::proves_component`] asks about.
+    pub(crate) fn forget_proven_components(&mut self) {
+        self.cooking_fuel = None;
+        self.item_attributes = None;
     }
 
     /// The [`uncarried`] kinds the builder set.
@@ -519,6 +552,7 @@ impl BuilderSettings {
         2 * std::mem::size_of::<usize>()
             + std::mem::size_of::<Self>()
             + std::mem::size_of_val(&*self.entries)
+            + self.item_attributes.as_ref().map_or(0, |json| json.len())
             + self
                 .entries
                 .iter()
@@ -575,5 +609,34 @@ mod tests {
         assert!(Arc::make_mut(&mut builder).insert("stacksTo".into(), "64".into()));
         assert_eq!(object.get("stacksTo").map(String::as_str), Some("2"));
         assert_eq!(builder.get("stacksTo").map(String::as_str), Some("64"));
+    }
+
+    /// The attribute modifiers take no setting's room, are charged to the heap, and stay with an
+    /// object when its builder changes. A write that may replace them hides them until the next
+    /// proven list.
+    #[test]
+    fn attribute_modifiers_are_kept_beside_a_full_record() {
+        let mut settings = BuilderSettings::default();
+        for index in 0..MAX_BUILDER_PROPERTIES {
+            assert!(settings.insert(Cow::Owned(format!("extra{index:02}")), String::new()));
+        }
+        let empty = settings.heap_bytes();
+        settings.set_item_attributes(Some("[1]".into()));
+        assert_eq!(settings.item_attributes(), Some("[1]"));
+        assert_eq!(settings.heap_bytes(), empty + 3);
+        assert_eq!(settings.iter().count(), MAX_BUILDER_PROPERTIES);
+
+        let mut builder: BuilderRow = Arc::new(settings);
+        let object = Arc::clone(&builder);
+        let row = Arc::make_mut(&mut builder);
+        row.mark_unknown(facet::of_component("minecraft:attribute_modifiers"));
+        assert_eq!(row.item_attributes(), None);
+        row.set_item_attributes(None);
+        assert_eq!(row.heap_bytes(), empty);
+        row.set_item_attributes(Some("[]".into()));
+        assert_eq!(row.item_attributes(), Some("[]"));
+        row.mark_unknown(facet::ALL);
+        assert_eq!(row.item_attributes(), None);
+        assert_eq!(object.item_attributes(), Some("[1]"));
     }
 }
