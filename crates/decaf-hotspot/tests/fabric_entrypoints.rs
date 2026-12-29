@@ -7051,31 +7051,34 @@ fn mezz_configs_watcher_starts_and_polls() {
     }
     assert!(watcher.iter().any(|(name, _)| name == WATCHER));
     let work = work("watch-service-mezz");
-    let rt = runtime(&work);
+    let mut rt = runtime(&work);
     let lib = work.0.join("mezz");
     for (name, bytes) in &watcher {
         let path = lib.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
     }
-    // The loggers the watcher names, which a real launch has on the parent class path.
-    let logging = [
-        (
-            "Logger",
-            "public interface Logger { default void info(String m) {} default void error(String m, Throwable t) {} default void debug(String m, Throwable t) {} }",
-        ),
-        (
-            "LogManager",
-            "public class LogManager { public static Logger getLogger() { return new Logger() {}; } }",
-        ),
-    ]
-    .map(|(name, body)| {
-        write(
-            &work.0.join(format!("org/apache/logging/log4j/{name}.java")),
-            &format!("package org.apache.logging.log4j; {body}"),
-        )
-    });
-    javac(&["--release", "25"], &logging, &rt.classes);
+    // Use the launcher's logging implementation. A partial Log4j API on the parent
+    // class path is deliberately refused during launch.
+    let libs = std::env::var_os("DECAF_MIXIN_LIBS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/libs"));
+    let mut classpath = vec![rt.classes.clone()];
+    for name in [
+        "log4j-api-2.26.0.jar",
+        "log4j-core-2.26.0.jar",
+        "log4j-slf4j2-impl-2.26.0.jar",
+        "slf4j-api-2.0.17.jar",
+    ] {
+        let jar = libs.join(name);
+        assert!(
+            jar.is_file(),
+            "missing logging dependency {}",
+            jar.display()
+        );
+        classpath.push(jar);
+    }
+    rt.classes = std::env::join_paths(classpath).unwrap().into();
     let main = write(
         &work.0.join("n/Watch.java"),
         r#"package n;
