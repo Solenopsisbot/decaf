@@ -689,6 +689,12 @@ public final class Boundary {
     static native Object model(String owner, String name, String desc, String[] args);
 
     /**
+     * {@link #model} for a resource request {@link decaf.rt.fabric.FoesLookup} knows. The answer is the
+     * same. It is no possible game use if that answer is that nothing is there (prelaunch_hold.rs).
+     */
+    static native Object modelMissing(String owner, String name, String desc, String[] args);
+
+    /**
      * H6 (docs/hotspot/sandbox.md, "File streams"): run one JDK file-stream member in the model
      * session, as the interpreter runs it: {@link FileStreams}' {@code VIRTUAL} on the stream
      * named by {@code receiver}, {@code STATIC}, or {@code CONSTRUCTOR}, which answers the new

@@ -222,6 +222,12 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                     .into(),
                 fn_ptr: model as *mut c_void,
             },
+            NativeMethod {
+                name: "modelMissing".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Object;"
+                    .into(),
+                fn_ptr: model_missing as *mut c_void,
+            },
         ],
     )
     .map_err(|e| format!("RegisterNatives (sandbox): {e}"))?;
@@ -1296,16 +1302,41 @@ extern "system" fn count_audited<'l>(
 }
 
 extern "system" fn model<'l>(
-    mut env: JNIEnv<'l>,
+    env: JNIEnv<'l>,
     _: JClass<'l>,
     owner: JString<'l>,
     name: JString<'l>,
     desc: JString<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
+    modeled(env, owner, name, desc, args, false)
+}
+
+/// `Boundary.modelMissing`: [`model`] for a resource request that is no possible game use if nothing
+/// is found (`prelaunch_hold::missing_resource`). Everything else about it is the same.
+extern "system" fn model_missing<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+    args: JObjectArray<'l>,
+) -> jobject {
+    modeled(env, owner, name, desc, args, true)
+}
+
+fn modeled<'l>(
+    mut env: JNIEnv<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+    args: JObjectArray<'l>,
+    missing: bool,
+) -> jobject {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = bridge::worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
+            let decoding = missing.then(prelaunch_hold::decoding_resource);
             let call = member(env, owner, name, desc)?;
             let mut values = Vec::new();
             for i in 0..env.get_array_length(&args)? {
@@ -1331,7 +1362,20 @@ extern "system" fn model<'l>(
             let sample = (files && !pure_path_call(&call))
                 .then(|| game_init_trace::file_operation(env, &call, off_dispatch()))
                 .flatten();
-            let permit = prelaunch_hold::file(env, &call);
+            let query = missing
+                .then(|| prelaunch_hold::missing_resource(&call, &values))
+                .flatten();
+            let permit = if query.is_some() {
+                // Nothing is held yet, so there is nothing to keep.
+                prelaunch_hold::Permit::Release
+            } else {
+                prelaunch_hold::file(env, &call)
+            };
+            if let Some(decoding) = decoding {
+                // The normal path has marked the call, or the result guard now owns it.
+                decoding.ended(true);
+            }
+            let any_counted = std::cell::Cell::new(false);
             let body = |s: &mut bridge::State| {
                 let access = (files && !pure_path_call(&call)).then(|| {
                     let ctx = s.model_context();
@@ -1370,6 +1414,7 @@ extern "system" fn model<'l>(
                 }
                 let answer = model_answer(s, &call, files, values);
                 let counted = s.host().unknown_host_call_count() > counted_before;
+                any_counted.set(counted);
                 let named = access.as_ref().and_then(|(paths, _)| paths.first());
                 game_init_trace::file_result(sample, named.map(String::as_str), counted);
                 // Review round 5: a counted model call sets the epoch unless it is file-inert.
@@ -1413,6 +1458,10 @@ extern "system" fn model<'l>(
             let Some(answer) = with_worker_model(env, |s| s.with_held_effects(permit, body)) else {
                 return Ok(JObject::null());
             };
+            if let Some(query) = query {
+                let nothing = matches!(answer, Ok(Answer::Value(Value::Ref(None))));
+                query.ended(nothing && !any_counted.get());
+            }
             match answer {
                 Ok(answer) => to_java(env, &call, answer),
                 Err(e) => {

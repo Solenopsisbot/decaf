@@ -108,7 +108,7 @@ public final class KsyxisLookups {
      * declared server. Its bundle, log libraries, Loader (including nested MixinExtras) and
      * reference agents are fixed inputs of the reviewed launch (docs/hotspot/fabric.md).
      */
-    private static synchronized boolean searchKnown(FabricClassLoader loader) {
+    static synchronized boolean searchKnown(FabricClassLoader loader) {
         if (checked.get() != loader) {
             var sources = loader.fabricSources();
             known = sources != null && sources.classPathGap(loader, loader.mixinRows, true) == null;

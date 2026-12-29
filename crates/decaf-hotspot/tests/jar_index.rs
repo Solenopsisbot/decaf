@@ -83,6 +83,11 @@ fn only_the_reviewed_ksyxis_lookups_are_known() {
     run_probe("fabric", "KsyxisLookupsProbe", "passed");
 }
 
+#[test]
+fn only_the_reviewed_friends_and_foes_request_is_known() {
+    run_probe("fabric", "FoesLookupProbe", "passed");
+}
+
 fn run_probe(package: &str, probe: &str, expected: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let java = root.join("java");

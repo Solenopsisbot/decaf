@@ -464,6 +464,24 @@ at runtime. Recheck the list when changing that launch. A launcher override thro
 `JDK_JAVA_OPTIONS`, a Fabric path override, agent or bundler override prevents the proof. A proven lookup keeps its `count_signals` entry and has no row in
 `fabric_hold_causes`.
 
+One resource URL request need not mean a game use either. On a server, Friends&Foes 5.0.6's config
+plugin asks its loader twice for `me/earth/mc_runtime_test/McRuntimeTest.class` and compares the answer
+with null. Decaf answers from its index of the running jars, which runs no mod or game code and changes
+no file. `FoesLookup.java` and `prelaunch_hold::missing_resource` let the request leave the hold alone if:
+
+- the caller is that release's plugin, by the SHA-256 of its unwoven class, in a plugin window on the
+  dispatch thread, before anything is held;
+- the member is `ClassLoader.getResource`, the receiver is Decaf's own mod loader, and the path is exact;
+- the launch is a declared 26.3 dedicated server, with the same reference search path as above;
+- no selected jar, shim or class path entry of Decaf's has the class, and `classPathGap` finds no gap;
+- the model found nothing, and counted nothing.
+
+Any other end closes the hold before the plugin sees it, and every other resource URL request closes it
+as before. That the reference bundle, libraries, Loader and instrumentation jars lack the class is an
+assumption too, as for the 17 names above. The `resource query` row in
+`fabric_first_game_touch.outcomes` stays. A proven request has no row in `fabric_hold_causes`, so the
+two no longer add up for this one.
+
 It needs `decaf.rt.sandbox.GameTouch.possible()`. Without that method nothing is held.
 That signal sees a class only when something names it. A mod can also walk a class's method
 signatures to a game class and initialize it, for example with `Class#getEnumConstants`. So while

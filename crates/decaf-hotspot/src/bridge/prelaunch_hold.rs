@@ -33,6 +33,10 @@
 //! only while the lookup runs. [`settle_lookup`] then says whether it ended as in the real game,
 //! before the caller sees the outcome.
 //!
+//! One resource URL request need not set the first either: that of a config plugin for a class file
+//! the launch does not have (`FoesLookup.java`). The model answers it from its index within one native
+//! call, so nothing waits. [`missing_resource`] sets the latch before Java sees any other answer.
+//!
 //! Both latches are sticky from before the mod loader exists and work without `--fabric-epoch-ladder`.
 //! The file native asks before it borrows the state. A thread that learned of another's game use
 //! through any synchronization asks after it, so it sees the latch. Without synchronization
@@ -84,6 +88,14 @@ const LOOKUP: [&str; 3] = [
     "org/spongepowered/asm/service/IClassBytecodeProvider",
     "getClassNode",
     "(Ljava/lang/String;ZI)Lorg/objectweb/asm/tree/ClassNode;",
+];
+
+/// The resource request that is no game use when nothing is found: owner, name, descriptor, path.
+const MISSING: [&str; 4] = [
+    "java/lang/ClassLoader",
+    "getSystemResource",
+    "(Ljava/lang/String;)Ljava/net/URL;",
+    "me/earth/mc_runtime_test/McRuntimeTest.class",
 ];
 
 /// The one lookup that waits. The dispatch thread runs it to its end before anything else.
@@ -600,11 +612,73 @@ fn indexed_resource(call: &MethodRef) -> bool {
         && call.descriptor == "(Ljava/lang/String;)Ljava/io/InputStream;"
 }
 
+/// Runs `F` when it goes, also in an unwind, unless told that the request ended as reviewed.
+pub(crate) struct Unproven<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Unproven<F> {
+    pub(crate) fn ended(mut self, proven: bool) {
+        if proven {
+            self.0 = None;
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for Unproven<F> {
+    fn drop(&mut self) {
+        if let Some(unproven) = self.0.take() {
+            unproven();
+        }
+    }
+}
+
+/// A JNI failure before the model even receives the request must also close the hold.
+pub(crate) fn decoding_resource() -> Unproven<impl FnOnce()> {
+    Unproven(Some(|| {
+        let [owner, name, descriptor, _] = MISSING;
+        model_touch(&MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        });
+    }))
+}
+
+fn is_missing_resource(call: &MethodRef, args: &[JavaValue]) -> bool {
+    let [owner, name, descriptor, wanted] = MISSING;
+    call.owner == owner
+        && call.name == name
+        && call.descriptor == descriptor
+        && matches!(args, [JavaValue::Ref(Some(path))] if &**path == wanted)
+}
+
+/// Whether the modeled `call`, which `Boundary.modelMissing` proved so far, may be no game use. Then
+/// the result must hear how it ended before Java does, or it is the use [`file`] would have made it.
+/// `None` if it may not: ask [`file`]. The dispatch thread's alone, and during selection, when nothing
+/// is held, so there is no permit to ask for.
+pub(crate) fn missing_resource(
+    call: &MethodRef,
+    args: &[JavaValue],
+) -> Option<Unproven<impl FnOnce() + use<>>> {
+    let may = asks_lookup()
+        && !ACTIVE.load(Ordering::Acquire)
+        && !super::in_task_window()
+        && super::THREAD_CONTEXT.get() == ThreadContext::Ready
+        && is_missing_resource(call, args);
+    may.then(|| {
+        let call = call.clone();
+        Unproven(Some(move || model_touch(&call)))
+    })
+}
+
+fn model_touch(call: &MethodRef) {
+    touch(|| format!("model of {}#{}", call.owner, call.name));
+    super::hold_causes::model(call);
+}
+
 /// The permit for a file member the sandbox models. Ask before borrowing the state.
 pub(crate) fn file(env: &mut JNIEnv, call: &MethodRef) -> Permit {
     if !plain_jdk(call) && !indexed_resource(call) {
-        touch(|| format!("model of {}#{}", call.owner, call.name));
-        super::hold_causes::model(call);
+        model_touch(call);
     }
     keep_if_untouched(env)
 }
@@ -1134,6 +1208,55 @@ mod tests {
             ),
         ] {
             assert!(!is_lookup(&other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_resource_is_a_touch_unless_it_ended_as_reviewed() {
+        let touched = |end: &dyn Fn(Unproven<&dyn Fn()>)| {
+            let count = Cell::new(0);
+            let add = || count.set(count.get() + 1);
+            end(Unproven(Some(&add)));
+            count.get()
+        };
+        assert_eq!(touched(&|query| query.ended(true)), 0);
+        assert_eq!(touched(&|query| query.ended(false)), 1);
+        assert_eq!(touched(&|query| drop(query)), 1, "no answer");
+        let unwound = touched(&|query| {
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _query = query;
+                panic!("in the model");
+            }));
+            assert!(ran.is_err());
+        });
+        assert_eq!(unwound, 1);
+    }
+
+    #[test]
+    fn only_the_reviewed_resource_request_can_be_missing() {
+        let [owner, name, descriptor, path] = MISSING;
+        let text = |path: &str| JavaValue::Ref(Some(path.into()));
+        let call = loader_ref(owner, name, descriptor);
+        assert!(is_missing_resource(&call, &[text(path)]));
+        assert!(!indexed_resource(&call), "the member alone proves nothing");
+        for args in [
+            vec![],
+            vec![JavaValue::Ref(None)],
+            vec![text(path), text(path)],
+            vec![text(&format!("/{path}"))],
+            vec![text(
+                "com/faboslav/friendsandfoes/common/mixin/CommandsMixin.class",
+            )],
+        ] {
+            assert!(!is_missing_resource(&call, &args), "{args:?}");
+        }
+        for other in [
+            loader_ref("java/lang/Class", name, descriptor),
+            loader_ref(owner, "getResource", descriptor),
+            loader_ref(owner, "getSystemResourceAsStream", descriptor),
+            loader_ref(owner, name, "(Ljava/lang/String;)Ljava/io/InputStream;"),
+        ] {
+            assert!(!is_missing_resource(&other, &[text(path)]), "{other:?}");
         }
     }
 

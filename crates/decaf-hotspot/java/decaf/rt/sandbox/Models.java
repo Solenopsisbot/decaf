@@ -668,6 +668,27 @@ final class Models {
                 && loader.getClass().getClassLoader() == ModClassLoader.class.getClassLoader();
     }
 
+    private static final String URL_DESC = "(Ljava/lang/String;)Ljava/net/URL;";
+
+    /**
+     * Whether this is the request {@link decaf.rt.fabric.FoesLookup} knows, in a launch that has no such
+     * class. A check that fails proves nothing, and never replaces the request's own answer.
+     */
+    private static boolean knownMissing(Class<?> caller, String owner, String name, String desc, Object[] args) {
+        if (!PluginCalls.inWindow()) return false;
+        try {
+            return decaf.rt.fabric.FoesLookup.asks(caller, owner, name, desc, args)
+                    && ModThreads.holdAsksLookupNative() && !InlineExecutor.inTask()
+                    && decaf.rt.fabric.FoesLookup.absent();
+        } catch (VirtualMachineError | ThreadDeath fatal) {
+            Boundary.model("java/lang/ClassLoader", "getSystemResource", URL_DESC,
+                    new String[] {(String) args[args.length - 1]});
+            throw fatal;
+        } catch (Throwable unproven) {
+            return false;
+        }
+    }
+
     private static Object resource(Class<?> caller, ClassLoader loader, String owner, String name, String desc,
             Object[] args) {
         String path = (String) args[args.length - 1];
@@ -716,8 +737,10 @@ final class Models {
         }
         String marker;
         try {
-            marker = (String) Boundary.model("java/lang/ClassLoader", "getSystemResource",
-                    "(Ljava/lang/String;)Ljava/net/URL;", new String[] {path});
+            String[] query = {path};
+            marker = (String) (knownMissing(caller, owner, name, desc, args)
+                    ? Boundary.modelMissing("java/lang/ClassLoader", "getSystemResource", URL_DESC, query)
+                    : Boundary.model("java/lang/ClassLoader", "getSystemResource", URL_DESC, query));
         } catch (Throwable thrown) {
             queried(caller, type, name, path, args,
                     thrown instanceof decaf.rt.Refused ? "refused" : "other_throwable");
