@@ -127,7 +127,17 @@ impl mod_api::prelude::ResourcesHost for TestHost {
             .collect()
     }
 }
-mod_api::impl_host_areas!(TestHost, except(config, keys, resources));
+// A server firing may ask about the current dimension even before any level has
+// opened. Report exactly the levels exposed by this host's visit_levels implementation.
+impl mod_api::prelude::EntitiesHost for TestHost {
+    fn level(&self, dimension: &str) -> Option<LevelRef> {
+        self.levels
+            .iter()
+            .copied()
+            .find(|level| level.dimension_id() == dimension)
+    }
+}
+mod_api::impl_host_areas!(TestHost, except(config, entities, keys, resources));
 impl ServerHost for TestHost {
     fn backend_mut(&mut self) -> Option<mod_api::BackendMutRef<'_>> {
         None
