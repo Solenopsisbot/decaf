@@ -166,7 +166,7 @@ of inline execution. The guard does not simulate a separate worker.
 | `java.lang.reflect` and `java.lang.invoke` privileged operations | Reflective execution, accessible members and handle lookups can reach gated APIs or shims. Pure metadata stays on the JDK. |
 | `java.util.ServiceLoader` and `ResourceBundle` resolution | Discovery can load host providers or bundle classes. A mod-owned service discovers its local providers through the supplied mod jars. |
 | File-backed `java.io`, `Scanner`, `Formatter`, ZIP and JAR APIs | File constructors, serialization, archive access and implicit ZIP entry timestamps can reach the host. |
-| `java.nio.file` | Files, directory providers and real paths can reach the host filesystem. |
+| `java.nio.file` | Files, directory providers and real paths can reach the host filesystem. The JDK can construct, convert, compare and format immutable `FileTime` values from supplied arguments. Reading or setting a file's timestamps remains subject to the file rules. |
 | `java.nio.channels` | Channels can open files or sockets, map memory, and perform asynchronous I/O. |
 | `java.net` and `javax.net` | Socket, URL and DNS transports can access the network. Only an ephemeral port may be bound. |
 | `java.net.http` | Requests can open connections and start selector threads. |

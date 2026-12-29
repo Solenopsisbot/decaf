@@ -12,6 +12,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Instant;
@@ -422,6 +423,15 @@ public final class Probe {
     }
 
     public static String javaTime() throws Throwable {
+        // A missing-file sentinel, including a timestamp just before the epoch.
+        FileTime missing = FileTime.fromMillis(0L);
+        FileTime beforeEpoch = FileTime.from(-1, TimeUnit.MICROSECONDS);
+        if (!missing.equals(FileTime.from(Instant.EPOCH)) || beforeEpoch.compareTo(missing) >= 0
+                || beforeEpoch.to(TimeUnit.NANOSECONDS) != -1000
+                || beforeEpoch.toInstant().getNano() != 999999000
+                || FileTime.fromMillis(Long.MAX_VALUE).toMillis() != Long.MAX_VALUE) {
+            throw new AssertionError("FileTime conversion");
+        }
         startMillis = System.currentTimeMillis();
         var tz = java.util.TimeZone.getDefault();
         ZoneId local = tz.toZoneId();
