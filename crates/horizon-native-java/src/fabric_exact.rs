@@ -64,6 +64,7 @@
 //! | `V1ModMetadata` | `getVersion` | the version handle, only where its class is exact |
 //! | `BuiltinMetadataWrapper`, id-only `V1ModMetadata` | `getId` | the container's id |
 //! | `ModOriginImpl` | `getKind`, `toString` | |
+//! | `ModOriginImpl` | `getPaths` | on a `PATH` origin of a placed root jar ([`fabric_exact_origin_paths`]) |
 //! | `ModOriginImpl` | `getParentModId`, `getParentSubLocation` | on a `NESTED` origin |
 //!
 //! `getClass()`, `equals`, `hashCode` and `Object.toString` on the metadata are the JVM's own on
@@ -102,10 +103,11 @@
 //! lists separately for each verified built-in, unlike the shared empty `getProvides` list.
 //!
 //! **Counted**: every other member (contributors, contact,
-//! dependencies, present custom values, icon paths, `getPaths`), each of which hands out an object of a
+//! dependencies, present custom values, icon paths), each of which hands out an object of a
 //! loader class this module does not model (`ContactInformationImpl`,
 //! `CustomValueImpl$…`, `ModDependencyImpl`, the loader's own lists), and the members that throw
-//! on the origin's kind (`getPaths` on `NESTED`, the parent accessors on `PATH`). A metadata
+//! on the origin's kind (`getPaths` on `NESTED`, the parent accessors on `PATH`). So is `getPaths`
+//! on a `PATH` origin whose jar the launcher did not place at that same path. A metadata
 //! document whose `schemaVersion` is not `1` (Fabric's `V0ModMetadata`) is never handed out, nor
 //! an `environment` other than a string, nor an argument of `null`.
 
@@ -950,6 +952,39 @@ pub(crate) fn origin(id: &str, origin: &FabricExactOrigin) -> Value {
     ))
 }
 
+/// What an origin's path list is declared as.
+pub(crate) fn origin_paths_types(_: &str) -> &'static [&'static str] {
+    &["java/util/List"]
+}
+
+/// The mod id and the presented jar path of a `getPaths()` handle, or `None` for any other.
+///
+/// Fabric Loader 0.20.1 answers the list its `ModOriginImpl` holds. `ModDiscoverer`'s candidate
+/// callback copied the finder's list into a new `ArrayList`, and that one object reaches the
+/// origin through `ModScanTask.paths`, `ModCandidateImpl.originPaths` and
+/// `ModContainerImpl.<init>`: every call gives the same mutable `ArrayList` of one ordinary
+/// path, not a zip root. HotSpot's bridge keeps it (`decaf/rt/sandbox/OriginPaths.java`).
+pub fn fabric_exact_origin_paths(handle: &HostRef) -> Option<(String, String)> {
+    let values = strings(
+        &Value::Host(handle.clone()),
+        HostKind::FabricExactOriginPaths,
+    )?;
+    match values.as_slice() {
+        [id, path] => Some((id.clone(), path.clone())),
+        _ => None,
+    }
+}
+
+/// The mod id and path of a `PATH` origin handle, or `None` for any other. The origin's
+/// `toString` reads the list `getPaths` hands out, so the bridge checks that list first.
+pub fn fabric_exact_path_origin(handle: &HostRef) -> Option<(String, String)> {
+    let values = strings(&Value::Host(handle.clone()), HostKind::FabricExactOrigin)?;
+    match values.as_slice() {
+        [id, kind, path, _, _] if kind == "PATH" => Some((id.clone(), path.clone())),
+        _ => None,
+    }
+}
+
 /// An origin handle's kind, first part, and second part where it is known.
 fn origin_parts(value: &Value) -> Option<(String, String, Option<String>)> {
     match strings(value, HostKind::FabricExactOrigin)?.as_slice() {
@@ -1098,7 +1133,7 @@ impl StdHost {
             return Some(self.exact_metadata_call(r, &id, builtin, args));
         }
         if let Some(parts) = origin_parts(receiver) {
-            return Some(self.exact_origin_call(r, parts));
+            return Some(self.exact_origin_call(r, receiver, parts));
         }
         if let Some(id) = custom_values_id(receiver) {
             return Some(self.exact_custom_values_call(r, id.as_deref(), args));
@@ -1974,9 +2009,26 @@ impl StdHost {
         }
     }
 
+    /// `getPaths()` of a `PATH` origin, only where the launcher placed the mod's own jar at that
+    /// same presented path. Built-in, nested and unplaced origins have no answer here.
+    fn exact_origin_paths(&self, receiver: &Value) -> Option<Value> {
+        let Value::Host(handle) = receiver else {
+            return None;
+        };
+        let (id, path) = fabric_exact_path_origin(handle)?;
+        let jar = self.exact_mod(&id)?.jar.as_ref()?;
+        (jar.kind == FabricJarKind::Placed && jar.shown == path).then(|| {
+            Value::Host(HostRef::of_values(
+                HostKind::FabricExactOriginPaths,
+                &[text(&id), text(&path)],
+            ))
+        })
+    }
+
     fn exact_origin_call(
         &mut self,
         r: &MethodRef,
+        receiver: &Value,
         (kind, first, second): (String, String, Option<String>),
     ) -> Result<Value, NativeError> {
         if !ORIGIN_OWNERS.contains(&r.owner.as_str()) {
@@ -1987,6 +2039,7 @@ impl StdHost {
             ("getKind", "()Lnet/fabricmc/loader/api/metadata/ModOrigin$Kind;") => {
                 crate::mod_origin::kind_value(&kind)
             }
+            ("getPaths", "()Ljava/util/List;") => self.exact_origin_paths(receiver),
             ("getParentModId", "()Ljava/lang/String;") if nested => Some(text(&first)),
             ("getParentSubLocation", "()Ljava/lang/String;") if nested => {
                 second.as_deref().map(text)
@@ -2802,6 +2855,71 @@ mod tests {
             shown: "/horizon/game/mods/full.jar".into(),
             kind: FabricJarKind::Placed,
         }
+    }
+
+    /// Only a placed root jar's own `PATH` origin has a path list. The list names the presented
+    /// path, never the file Decaf reads, and is not a zip root handle.
+    #[test]
+    fn get_paths_is_answered_only_for_a_placed_path_origin() {
+        let shown = "/horizon/game/mods/full.jar";
+        let nested = || FabricExactOrigin::Nested {
+            parent: "modmeta_full".into(),
+            entry: Some("META-INF/jars/lib.jar".into()),
+        };
+        let path = |path: &str| FabricExactOrigin::Path(path.into());
+        let unplaced = FabricExactJar {
+            kind: FabricJarKind::Unplaced,
+            ..full_jar()
+        };
+        let cases = [
+            ("placed", path(shown), Some(full_jar()), true),
+            ("no_jar", path(shown), None, false),
+            (
+                "other_path",
+                path("/srv/mods/full.jar"),
+                Some(full_jar()),
+                false,
+            ),
+            ("unplaced", path(shown), Some(unplaced), false),
+            ("nested", nested(), Some(full_jar()), false),
+        ];
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(
+            cases
+                .iter()
+                .map(|(id, origin, jar, _)| {
+                    let exact = exact(FULL, origin.clone()).with_jar(jar.clone());
+                    ((*id).to_owned(), exact)
+                })
+                .collect(),
+        );
+        let r = call(MOD_ORIGIN_IMPL, "getPaths", "()Ljava/util/List;");
+        for (id, from, _, answered) in &cases {
+            let receiver = origin(id, from);
+            let before = host.unknown_host_call_count();
+            let value = host
+                .fabric_exact_instance(&r, &receiver, &[])
+                .unwrap()
+                .unwrap();
+            let counted = host.unknown_host_call_count() - before;
+            assert_eq!(counted, usize::from(!answered), "{id}");
+            let list = match &value {
+                Value::Host(handle) => fabric_exact_origin_paths(handle),
+                _ => None,
+            };
+            let expected = answered.then(|| ((*id).to_owned(), shown.to_owned()));
+            assert_eq!(list, expected, "{id}");
+            if *answered {
+                let Value::Host(handle) = &value else {
+                    panic!()
+                };
+                assert_eq!(handle.class(), None);
+                assert_eq!(fabric_exact_root(handle), None);
+                let again = host.fabric_exact_instance(&r, &receiver, &[]);
+                assert_eq!(again.unwrap().unwrap(), value);
+            }
+        }
+        assert_eq!(origin_paths_types(""), ["java/util/List"]);
     }
 
     #[test]

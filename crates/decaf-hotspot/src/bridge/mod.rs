@@ -6262,6 +6262,11 @@ impl State {
                 if !self.is_instance_of(env, &obj, declared)? {
                     return Err(Fail::Refuse(format!("{handle:?} does not implement {ty}")));
                 }
+                // A mutable list is wholly Java-owned once handed out: never bind it to the
+                // host's first contents. `OriginPaths` keeps its identity.
+                if handle.kind() == HostKind::FabricExactOriginPaths {
+                    return Ok(obj);
+                }
                 let pin = self.should_session_pin(&value);
                 let id = self.adopt(env, &obj, value)?;
                 if pin {
@@ -7526,6 +7531,29 @@ impl State {
         Ok(object)
     }
 
+    /// `OriginPaths`' answer about mod `id`'s origin list over the presented jar path `path`.
+    fn origin_paths<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        which: Upcall,
+        id: &str,
+        path: &str,
+    ) -> Result<JObject<'l>, Fail> {
+        let id = env.new_string(id)?;
+        let path = env.new_string(path)?;
+        let res = self.upcall(
+            env,
+            which,
+            &[JValue::Object(&id).as_jni(), JValue::Object(&path).as_jni()],
+        );
+        env.delete_local_ref(id)?;
+        env.delete_local_ref(path)?;
+        match res? {
+            Answer::Object(o) => Ok(o),
+            Answer::Long(_) => Err(Fail::Jni),
+        }
+    }
+
     fn encode_jdk_value<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -7761,6 +7789,13 @@ impl State {
             // opened read-only inside this JVM by `decaf/rt/sandbox/JarRoots.java`, which keeps
             // one list per mod as `ModContainerImpl.roots` does. The zip file sits on a
             // `JarFiles` path that prints where the presented install keeps the jar.
+            HostKind::FabricExactOriginPaths => {
+                let Some((id, path)) = horizon_native_java::fabric_exact_origin_paths(handle)
+                else {
+                    return Err(Fail::Refuse(format!("{handle:?}: not an origin path list")));
+                };
+                self.origin_paths(env, Upcall::OriginPaths, &id, &path)?
+            }
             HostKind::FabricExactRoot => {
                 let Some(root) = horizon_native_java::fabric_exact_root(handle) else {
                     return Err(Fail::Refuse(format!("{handle:?}: not a root handle")));
@@ -8624,7 +8659,10 @@ impl State {
                 || matches!(
                     route.member.name.as_str(),
                     "getAllMods" | "getContainedMods"
-                ),
+                )
+                || (route.member.name == "toString"
+                    && matches!(&receiver,
+                        Some(Value::Host(h)) if h.kind() == HostKind::FabricExactOrigin)),
         ) {
             (_, false) => None,
             (None, true) => Some(0),
@@ -8851,6 +8889,8 @@ enum Upcall {
     CustomObjectIter,
     BuildDfuCodec,
     JarRoots,
+    OriginPaths,
+    OriginPathsIntact,
 }
 
 impl Upcall {
@@ -8938,6 +8978,16 @@ impl Upcall {
                 "decaf/rt/fabric/CustomValues",
                 "objectIterator",
                 "([Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Iterator;",
+            ),
+            Self::OriginPaths => (
+                "decaf/rt/sandbox/OriginPaths",
+                "of",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/util/List;",
+            ),
+            Self::OriginPathsIntact => (
+                "decaf/rt/sandbox/OriginPaths",
+                "intact",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
             ),
             Self::JarRoots => (
                 "decaf/rt/sandbox/JarRoots",
@@ -10115,6 +10165,9 @@ pub(crate) enum Produced<'l> {
     LoaderDirectory(Value, Arc<str>),
     /// An exact loader collection and its JDK representation.
     FabricModList(Value, FabricExactModList),
+    /// A `PATH` origin's `toString()`, with the mod id and path. Real Fabric prints the mutable
+    /// list `getPaths()` hands out, so the answer holds only while no mod has changed it.
+    OriginText(Value, Arc<str>, String, String),
     /// A fresh typed json(String) answer plus the original Java argument.
     JsonConverter(Value, JObject<'l>, u64),
     /// A counted static read. Encode the ordinary #705 placeholder before
@@ -10259,6 +10312,12 @@ fn produced<'l>(
                 .fabric_exact_mod_list(&route.member, value, &answer)
     {
         return Produced::FabricModList(answer, entries);
+    }
+    if route.member.name == "toString"
+        && let Some(Value::Host(origin)) = receiver.and_then(|h| state.handles.get(h))
+        && let Some((id, path)) = horizon_native_java::fabric_exact_path_origin(origin)
+    {
+        return Produced::OriginText(answer, Arc::clone(&route.result), id, path);
     }
     // One immediately adjacent record registration may retain these two
     // unknown results. Keep the underlying producers separately counted.
@@ -11286,6 +11345,17 @@ fn native_object<'l>(
                 }
             }
             Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true, None),
+            Ok(Produced::OriginText(answer, ty, id, path)) => {
+                let checked = retrying(env, |state, env| {
+                    let text = state.origin_paths(env, Upcall::OriginPathsIntact, &id, &path)?;
+                    Ok(env.delete_local_ref(text)?)
+                });
+                if let Err(fail) = checked {
+                    native_failure(env, fail, encoding_site);
+                    return std::ptr::null_mut();
+                }
+                (answer, ty, false, None)
+            }
             Ok(Produced::FabricModList(answer, entries)) => {
                 return match retrying(env, |state, env| {
                     state.encode_fabric_mod_list(env, &answer, &entries)

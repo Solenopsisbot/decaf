@@ -154,6 +154,7 @@ public final class JarRoots {
         UNPLACED.clear();
         NAMES_ONLY.clear();
         ROOTS.clear();
+        OriginPaths.reset();
         STREAMS.clear();
         INPUT_STREAMS.clear();
     }
@@ -229,6 +230,8 @@ public final class JarRoots {
         // `ModContainerImpl.getRootPaths` opens the roots again once a file system was closed
         // (`checkFsOpen`); the sandbox counts `close`, so this only keeps the same rule.
         if (roots != null && roots.get(0).getFileSystem().isOpen()) return roots;
+        // Fabric opens the roots from the same list object `ModOrigin.getPaths` hands out.
+        OriginPaths.requireIntact(id);
         FileSystem fs = open(JarFiles.path(shown, Path.of(jar)));
         FILE_SYSTEMS.add(fs);
         if (!kind.equals("placed")) UNPLACED.add(fs);
