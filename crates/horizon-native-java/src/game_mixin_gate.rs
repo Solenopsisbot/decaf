@@ -4935,7 +4935,19 @@ impl StdHost {
         name: &str,
         descriptor: &str,
     ) -> bool {
-        self.game_field_untouched(owner, name, descriptor)
+        self.game_field_never_stored_beside(owner, name, descriptor, &|_| false)
+    }
+
+    /// As above, allowing a reviewed accessor. Even for the reviewed class check
+    /// all member bodies, including initializers, for a store to the field.
+    pub(crate) fn game_field_never_stored_beside(
+        &self,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        known_accessor: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        self.game_field_untouched_beside(owner, name, descriptor, known_accessor)
             && self.game_member_untouched(owner, &format!("store of {name}:{descriptor}"), &|m| {
                 m.summary
                     .members

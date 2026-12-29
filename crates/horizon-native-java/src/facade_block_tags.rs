@@ -94,11 +94,13 @@ pub(crate) fn is_read(r: &MethodRef) -> bool {
 impl StdHost {
     /// Both nonempty item stacks and block states ask the registry holder about a tag.
     pub(crate) fn holder_tag_reads_kept(&self) -> bool {
+        // Reference.tags is not final. A plain shadow can be assigned by any
+        // injected or merged method, even when it has no setter accessor.
         HOLDER_READS.iter().all(|(owner, (name, descriptor))| {
             self.game_method_untouched(owner, name, descriptor, &|_| false)
-        }) && self.game_field_untouched_beside(REFERENCE, "tags", "Ljava/util/Set;", &|mixin| {
+        }) && self.game_field_never_stored_beside(REFERENCE, "tags", "Ljava/util/Set;", &|mixin| {
             mixin == WOVER && self.launch_mixin_is(WOVER, &WOVER_DIGEST)
-        }) && self.game_initializers_leave(REFERENCE, "tags", "Ljava/util/Set;")
+        })
     }
 
     /// Whether no Mixin of the launch may change what a block state says of its tags.
@@ -427,6 +429,27 @@ mod tests {
             let answer = under("demo/Swap", [1; 32], target, "abstract class", body);
             assert_eq!(answer, Some(false), "{target}");
         }
+        for body in [
+            "@Shadow private java.util.Set<?> tags; public void replace() { tags = null; }",
+            "@Shadow private java.util.Set<?> tags; \
+             @Inject(method = \"bindValue\", at = @At(\"HEAD\")) \
+             private void h(CallbackInfo ci) { tags = null; }",
+        ] {
+            let answer = under("demo/Store", [1; 32], REFERENCE, "abstract class", body);
+            assert_eq!(answer, Some(false), "{body}");
+        }
+        let read_only =
+            "@Shadow private java.util.Set<?> tags; public Object look() { return tags; }";
+        assert_eq!(
+            under(
+                "demo/Reader",
+                [1; 32],
+                REFERENCE,
+                "abstract class",
+                read_only
+            ),
+            Some(true)
+        );
         let kept = "@Shadow @Final protected Object owner;";
         let answer = under("demo/Look", [1; 32], STATE_HOLDER, "abstract class", kept);
         assert_eq!(answer, Some(true));

@@ -703,13 +703,18 @@ mod tests {
     #[test]
     fn a_mixin_on_an_attacks_reads_refuses() {
         let source = |class: &str, target: &str, on: &str| {
+            let (field, store) = if class == "Store" {
+                ("@Shadow private java.util.Set<?> tags;", "tags = null;")
+            } else {
+                ("", "")
+            };
             format!(
                 "package demo; import org.spongepowered.asm.mixin.*; \
                  import org.spongepowered.asm.mixin.injection.*; \
                  import org.spongepowered.asm.mixin.injection.callback.*; \
-                 @Mixin(targets = \"{}\") public class {class} {{ \
+                 @Mixin(targets = \"{}\") public class {class} {{ {field} \
                  @Inject(method = \"{on}\", at = @At(\"HEAD\")) \
-                 private void h(CallbackInfo ci) {{}} }}",
+                 private void h(CallbackInfo ci) {{ {store} }}",
                 target.replace('/', ".")
             )
         };
@@ -727,6 +732,12 @@ mod tests {
                 "Tag",
                 ITEM_STACK,
                 "is(Lnet/minecraft/tags/TagKey;)Z",
+                (true, true),
+            ),
+            (
+                "Store",
+                "net/minecraft/core/Holder$Reference",
+                "bindValue",
                 (true, true),
             ),
             ("Tick", LIVING, "baseTick", (true, true)),
