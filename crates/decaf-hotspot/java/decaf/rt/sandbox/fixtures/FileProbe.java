@@ -689,6 +689,94 @@ public final class FileProbe {
         return opened(() -> Files.copy(in, Path.of("config/h6-fs-caller.toml"))) + "|" + in.called;
     }
 
+    /**
+     * {@code readAttributes} of a missing file, also below missing folders and after a delete. The
+     * calls between are answered, so none of the reads was counted. JDK 25's own answers.
+     */
+    public static String attributesAbsent() throws Exception {
+        Path gone = Path.of("config/h6-fs-attrs-gone.txt");
+        Path made = Path.of("config/h6-fs-attrs-made.txt");
+        String first = opened(() -> Files.readAttributes(gone, java.nio.file.attribute.BasicFileAttributes.class));
+        String nested = opened(() -> Files.readAttributes(
+                Path.of("/horizon/game/config/h6-fs-attrs-no/dir/x.ini"), java.nio.file.attribute.BasicFileAttributes.class));
+        boolean exists = Files.exists(gone);
+        Files.writeString(made, "kept");
+        String text = Files.readString(made);
+        Files.delete(made);
+        return first + "|" + nested + "|" + exists + "|" + text + "|"
+                + opened(() -> Files.readAttributes(made, java.nio.file.attribute.BasicFileAttributes.class));
+    }
+
+    /** Each of the rest is one counted read. A present file has times the model does not keep. */
+    public static String attributesPresent() throws Exception {
+        Path file = Files.writeString(Path.of("config/h6-fs-attrs-file.txt"), "x");
+        return opened(() -> Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class));
+    }
+
+    public static String attributesDirectory() throws Exception {
+        return opened(() -> Files.readAttributes(Path.of("config"), java.nio.file.attribute.BasicFileAttributes.class));
+    }
+
+    public static String attributesBelowFile() throws Exception {
+        Path file = Files.writeString(Path.of("config/h6-fs-attrs-parent.txt"), "x");
+        return opened(() -> Files.readAttributes(file.resolve("x"), java.nio.file.attribute.BasicFileAttributes.class));
+    }
+
+    public static String attributesOption() throws Exception {
+        return opened(() -> Files.readAttributes(Path.of("config/h6-fs-attrs-option.txt"), java.nio.file.attribute.BasicFileAttributes.class,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS));
+    }
+
+    public static String attributesNullOptions() throws Exception {
+        return opened(() -> Files.readAttributes(Path.of("config/h6-fs-attrs-null.txt"), java.nio.file.attribute.BasicFileAttributes.class,
+                (java.nio.file.LinkOption[]) null));
+    }
+
+    public static String attributesNullType() throws Exception {
+        return opened(() -> Files.readAttributes(Path.of("config/h6-fs-attrs-type.txt"),
+                (Class<java.nio.file.attribute.BasicFileAttributes>) null));
+    }
+
+    public static String attributesPosix() throws Exception {
+        return opened(() -> Files.readAttributes(Path.of("config/h6-fs-attrs-posix.txt"),
+                java.nio.file.attribute.PosixFileAttributes.class));
+    }
+
+    public static String attributesNullPath() throws Exception {
+        return opened(() -> Files.readAttributes(null, java.nio.file.attribute.BasicFileAttributes.class));
+    }
+
+    public static String attributesDots() throws Exception {
+        return opened(() -> Files.readAttributes(Path.of("config/./h6-fs-attrs-dots.txt"), java.nio.file.attribute.BasicFileAttributes.class));
+    }
+
+    public static String attributesOutside() throws Exception {
+        return opened(() -> Files.readAttributes(Path.of("/tmp/h6-fs-attrs-outside.txt"), java.nio.file.attribute.BasicFileAttributes.class));
+    }
+
+    public static String attributesModFolder() throws Exception {
+        return opened(() -> Files.readAttributes(Path.of("mods/h6-fs-attrs.jar"), java.nio.file.attribute.BasicFileAttributes.class));
+    }
+
+    /** A mod's own `Path`: counted without running its code. */
+    public static String attributesCallerPath() throws Exception {
+        boolean[] called = new boolean[1];
+        Path path = (Path) java.lang.reflect.Proxy.newProxyInstance(null, new Class<?>[] {Path.class},
+                (self, method, args) -> {
+                    called[0] = true;
+                    return null;
+                });
+        return opened(() -> Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class)) + "|" + called[0];
+    }
+
+    /** A missing file once a counted write has made every file unknown. */
+    public static String attributesUnknown() throws Exception {
+        return opened(() -> Files.writeString(Path.of("config/h6-fs-attrs-other.txt"), "x",
+                StandardCharsets.ISO_8859_1))
+                + "|" + opened(() -> Files.readAttributes(Path.of("config/h6-fs-attrs-late.txt"),
+                java.nio.file.attribute.BasicFileAttributes.class));
+    }
+
     public static String atomicMoveSiblings() throws Exception {
         Path from = Path.of("config/h6-fs-atomic.tmp");
         Path to = Path.of("config/h6-fs-atomic.txt");

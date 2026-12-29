@@ -327,6 +327,21 @@ final class Models {
                 }
             }
         }
+        // A `BasicFileAttributes` read of a file the session knows is missing: JDK 25's
+        // `NoSuchFileException` with the path as given, thrown from `Boundary.model`. Null means
+        // that was not shown and nothing was counted, so the call takes its count path below
+        // (`readAttributes` stays outside `nioModel`: no attributes object is ever answered).
+        if (owner.equals("java/nio/file/Files") && name.equals("readAttributes")
+                && desc.equals("(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;")
+                && ModThreads.onDispatchOutsideTask()
+                && args[0] != null && args[0].getClass() == DEFAULT_PATH
+                && args[1] == java.nio.file.attribute.BasicFileAttributes.class
+                && args[2] instanceof java.nio.file.LinkOption[] options && options.length == 0) {
+            String text = pathText((Path) args[0]);
+            if (plainText(text) && Boundary.model(owner, name, desc, new String[] {text}) != null) {
+                throw Bridge.refuse("unexpected file attributes result");
+            }
+        }
         if (owner.equals("java/nio/file/Files") && !Policy.nioModel(name)) {
             // Counted, exactly as the COUNT plan this member had before realpack-r7.
             Class<?> result = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();
