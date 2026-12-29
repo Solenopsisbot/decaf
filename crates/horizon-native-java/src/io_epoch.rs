@@ -1318,6 +1318,7 @@ impl<H: Host> Runtime<'_, H> {
     pub(crate) fn io_session_mutation(&self, r: &MethodRef) -> bool {
         (self.host.session_config_paths().is_some() || self.host.session_folder_paths().is_some())
             && (Self::io_changes_files(r)
+                || Self::io_changes_through_channel(r)
                 || matches!(
                     (r.owner.as_str(), r.name.as_str()),
                     ("java/lang/reflect/Method", "invoke")
@@ -1329,6 +1330,30 @@ impl<H: Host> Runtime<'_, H> {
                         )
                         | ("java/nio/file/spi/FileSystemProvider", _)
                 ))
+    }
+
+    /// A call that writes through an open channel, or moves where its next write lands. The
+    /// model does not follow it, so the channel's file is no longer what the answered writes
+    /// left. No operand names that file, so every session file is uncertain. `transferTo` writes
+    /// its target. A counted writer or stream over the channel loses what goes through it.
+    fn io_changes_through_channel(r: &MethodRef) -> bool {
+        match r.owner.as_str() {
+            "java/nio/channels/FileChannel"
+            | "java/nio/channels/AsynchronousFileChannel"
+            | "java/nio/channels/SeekableByteChannel"
+            | "java/nio/channels/ByteChannel"
+            | "java/nio/channels/GatheringByteChannel"
+            | "java/nio/channels/WritableByteChannel" => {
+                matches!(
+                    r.name.as_str(),
+                    "write" | "truncate" | "map" | "transferFrom" | "transferTo"
+                ) || (r.name == "position" && r.descriptor.starts_with("(J)"))
+            }
+            "java/nio/channels/Channels" => {
+                matches!(r.name.as_str(), "newWriter" | "newOutputStream")
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn io_taint_counted_paths(&mut self, r: &MethodRef, paths: &[String]) {

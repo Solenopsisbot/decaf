@@ -3731,6 +3731,14 @@ public final class Boundary {
                 && name.equals("write") && desc.startsWith("(Ljava/io/File;")) {
             paths = Models.plainPaths(args, 0, 1);
         }
+        return countedAt(owner, name, desc, result, args, paths);
+    }
+
+    /**
+     * Counted, naming the only {@code paths} the call could have changed. The caller proved that
+     * from its operands. {@code null}: it could not, and every declared file is unknown.
+     */
+    static Object countedAt(String owner, String name, String desc, Class<?> result, Object[] args, String[] paths) {
         int shape = count(owner, name, desc, operandTier(owner, name, desc, args), paths);
         return neutral(shape, owner, name, desc, result);
     }

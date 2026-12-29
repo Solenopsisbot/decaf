@@ -1365,6 +1365,21 @@ impl HostContext<'_, '_> {
     /// The paths are plain JDK file names taken from the original arguments.
     pub fn counted_file_paths(&mut self, call: &MethodRef, paths: &[String]) {
         if self.session_mutation(call) {
+            // An open channel outlives its open, so its path must be the file's one spelling in
+            // the game folder. `..` below an unknown directory, or a path like
+            // `/proc/self/cwd/config/x`, may reach a declared file under another name.
+            if (call.owner.as_str(), call.name.as_str())
+                == ("java/nio/channels/FileChannel", "open")
+                && !paths.iter().all(|path| {
+                    crate::host_path::strictly_spelled(path)
+                        && crate::file_attributes::within_modelled_roots(
+                            &crate::host_path::sandbox_canonical(path),
+                        )
+                })
+            {
+                self.runtime.io_taint_session_files(&[]);
+                return;
+            }
             let canonical: Vec<_> = paths
                 .iter()
                 .map(|p| crate::host_path::sandbox_canonical(p))
@@ -4209,6 +4224,121 @@ mod tests {
         // Without a trusted directory the effect is not confined.
         ctx.counted_file_paths(&temp, &[]);
         assert!(ctx.runtime.io_file_unknown(&path("held")));
+    }
+
+    /// A counted `FileChannel.open` changes the file it names at most. A name that may be an
+    /// alias, no name, or a counted write through a channel leaves every declared file uncertain.
+    #[test]
+    fn a_counted_channel_open_spares_only_files_its_path_cannot_reach() {
+        const PATHS: [&str; 4] = [
+            "/horizon/game/config/named",
+            "/horizon/game/config/mod/deep/a",
+            "/horizon/game/config/sibling",
+            "/horizon/game/packs",
+        ];
+        const CHANNEL: &str = "java/nio/channels/FileChannel";
+        let method = |owner: &str, name: &str, descriptor: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let open = method(
+            CHANNEL,
+            "open",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+        );
+        let mut host = StdHost::new();
+        let names = ["named", "mod/deep/a", "sibling"];
+        host.seed_fabric_files(
+            &names.map(|name| (name.to_owned(), "x".to_owned())).into(),
+            &names.map(str::to_owned).into(),
+        )
+        .unwrap();
+        host.declare_session_folders(&BTreeSet::from(["packs".into()]))
+            .unwrap();
+        let session =
+            |host| HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let known =
+            |ctx: &HostContext<'_, '_>| PATHS.map(|path| !ctx.runtime.io_file_unknown(path));
+
+        for (paths, expect) in [
+            // ServerCore's file, in both spellings of the same path.
+            (&["config/servercore/config.yml"][..], [true; 4]),
+            (
+                &["/horizon/game/config/servercore/config.yml"][..],
+                [true; 4],
+            ),
+            // The file, a path below it, and what is above one.
+            (&["config/named"][..], [false, true, true, true]),
+            (&["config/named/x"][..], [false, true, true, true]),
+            (&["config/name"][..], [true; 4]),
+            (&["config/mod"][..], [true, false, true, true]),
+            (&["config"][..], [false, false, false, true]),
+            (&["packs/a"][..], [true, true, true, false]),
+            // Nothing named, or a name that may be another file's.
+            (&[][..], [false; 4]),
+            (&[""][..], [false; 4]),
+            (&["./config/other"][..], [false; 4]),
+            (&["config/link/../other"][..], [false; 4]),
+            (&["config//other"][..], [false; 4]),
+            (&["config/\u{fffd}"][..], [false; 4]),
+            (&["/etc/other"][..], [false; 4]),
+            (&["/proc/self/cwd/config/other"][..], [false; 4]),
+            (&["/horizon/game2/other"][..], [false; 4]),
+        ] {
+            let mut session = session(host.clone());
+            let mut ctx = session.enter();
+            let paths: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
+            ctx.counted_file_paths(&open, &paths);
+            ctx.note_counted_call(&open, OperandTier::Other);
+            assert!(ctx.file_epoch().0, "the epoch itself stays, {paths:?}");
+            assert_eq!(known(&ctx), expect, "{paths:?}");
+            // A later confined open gives nothing back.
+            ctx.counted_file_paths(&open, &["config/servercore/config.yml".into()]);
+            assert_eq!(known(&ctx), expect, "{paths:?}");
+        }
+
+        for (owner, name, descriptor, changes) in [
+            (CHANNEL, "write", "(Ljava/nio/ByteBuffer;J)I", true),
+            (
+                CHANNEL,
+                "truncate",
+                "(J)Ljava/nio/channels/FileChannel;",
+                true,
+            ),
+            (
+                CHANNEL,
+                "position",
+                "(J)Ljava/nio/channels/FileChannel;",
+                true,
+            ),
+            (
+                CHANNEL,
+                "map",
+                "(Ljava/nio/channels/FileChannel$MapMode;JJ)Ljava/nio/MappedByteBuffer;",
+                true,
+            ),
+            (CHANNEL, "position", "()J", false),
+            (CHANNEL, "size", "()J", false),
+            (CHANNEL, "read", "(Ljava/nio/ByteBuffer;J)I", false),
+            (
+                "java/nio/channels/WritableByteChannel",
+                "write",
+                "(Ljava/nio/ByteBuffer;)I",
+                true,
+            ),
+            ("java/nio/channels/Channels", "newOutputStream", "()V", true),
+            ("java/nio/channels/Channels", "newInputStream", "()V", false),
+        ] {
+            let mut session = session(host.clone());
+            let mut ctx = session.enter();
+            ctx.counted_file_paths(&method(owner, name, descriptor), &[]);
+            assert_eq!(known(&ctx), [!changes; 4], "{owner}#{name}{descriptor}");
+        }
+
+        // Without a declaration there is nothing to taint.
+        let mut plain = session(StdHost::new());
+        assert!(!plain.enter().session_mutation(&open));
     }
 
     /// A nested session file is as exact as a flat one: its parents, its siblings and a

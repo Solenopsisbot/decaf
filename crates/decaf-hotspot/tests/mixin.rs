@@ -3618,6 +3618,189 @@ public class Backup {
     assert!(!cwd.join("config").exists());
 }
 
+/// ServerCore opens `config/servercore/config.yml` with `FileChannel.open` once the root is
+/// unknown. The open is counted and refused, and it can only change that file. What it may have
+/// reached, by the path, a parent or a later move, is unknown, and an open whose operands could be
+/// a mod's code or an alias leaves nothing known. Neither does a counted write through a channel.
+#[test]
+fn session_config_survives_a_counted_channel_open_of_another_file() {
+    let work = work("session-channel");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Opens.java",
+        r#"package demo;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.Set;
+public class Opens {
+    public static class Mine implements OpenOption {
+        static boolean ran;
+        @Override public int hashCode() { ran = true; return 1; }
+        @Override public boolean equals(Object other) { ran = true; return this == other; }
+        @Override public String toString() { ran = true; return "mine"; }
+    }
+    static Path file(String name) { return Path.of("config", name); }
+    static void check(String name) throws Exception {
+        if (!"before".equals(Files.readString(file(name)).trim())) throw new AssertionError(name);
+    }
+    static void open(Path path, OpenOption... options) {
+        try { FileChannel.open(path, options); } catch (Throwable refused) { return; }
+        throw new AssertionError("opened " + path);
+    }
+    public static void mark() { System.gc(); }
+    public static void servercore() throws Exception {
+        Files.createDirectories(file("servercore"));
+        open(file("servercore").resolve("config.yml"), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        for (String name : new String[] {"dir/inner.toml", "moved.toml", "named.toml", "safe.toml"}) check(name);
+    }
+    public static void named() throws Exception {
+        open(file("named.toml"), StandardOpenOption.APPEND);
+        check("safe.toml");
+    }
+    public static void above() throws Exception {
+        open(file("dir"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        check("safe.toml");
+    }
+    public static void moved() throws Exception {
+        open(file("temp"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        check("moved.toml");
+        try {
+            Files.move(file("temp"), file("moved.toml"), StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE);
+        } catch (Throwable ignored) {}
+        check("safe.toml");
+    }
+    public static void checkNamed() throws Exception { check("named.toml"); }
+    public static void checkInner() throws Exception { check("dir/inner.toml"); }
+    public static void checkMoved() throws Exception { check("moved.toml"); }
+    public static void option() {
+        open(file("other"), StandardOpenOption.WRITE, new Mine());
+        if (Mine.ran) throw new AssertionError("the mod's option ran");
+    }
+    public static void missingOption() { open(file("other"), StandardOpenOption.WRITE, null); }
+    public static void set() {
+        try { FileChannel.open(file("other"), Set.of(StandardOpenOption.WRITE)); } catch (Throwable ignored) {}
+    }
+    public static void dotted() {
+        open(Path.of("config", "dir", "..", "other"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+    }
+    public static void outside() {
+        open(Path.of("/proc/self/cwd/config/other"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+    }
+    public static void linked() {
+        try { Files.createSymbolicLink(file("link"), Path.of("safe.toml")); } catch (Throwable ignored) {}
+        open(file("link"), StandardOpenOption.APPEND);
+    }
+    public static void truncated() throws Exception {
+        FileChannel channel = FileChannel.open(file("safe.toml"), StandardOpenOption.WRITE,
+            StandardOpenOption.TRUNCATE_EXISTING);
+        channel.write(ByteBuffer.wrap("after".getBytes(StandardCharsets.UTF_8)));
+        try { channel.truncate(1); } catch (Throwable ignored) {}
+        channel.close();
+    }
+}"#,
+    )]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    // The report and the names of the declared files that are still known at its end.
+    let launch = |methods: &[&str]| {
+        let main: Vec<_> = methods.iter().map(|m| format!("demo.Opens::{m}")).collect();
+        let jar = rt.jar(
+            &format!("opens-{}.jar", methods[methods.len() - 1]),
+            json!({"schemaVersion":1,"id":"opens","version":"1","entrypoints":{"main":main}}),
+            &["demo/Opens", "demo/Opens$Mine"],
+            vec![],
+        );
+        let args = [
+            "--fabric-session-config",
+            "dir/inner.toml=before",
+            "--fabric-session-config",
+            "moved.toml=before",
+            "--fabric-session-config",
+            "named.toml=before",
+            "--fabric-session-config",
+            "safe.toml=before",
+        ];
+        let opts = "-Ddecaf.rewrite.cache=off";
+        let rep = rt.run_output(&cwd, &[&jar], "main", &parent, opts, &args).0;
+        let files = rep["fabric_boot"]["after_entrypoints"]["session_files"]
+            .as_array()
+            .unwrap();
+        assert_eq!(files.len(), 4, "{rep}");
+        let known: Vec<String> = files
+            .iter()
+            .filter(|file| !file["bytes"].is_null())
+            .map(|file| file["path"].as_str().unwrap().to_owned())
+            .collect();
+        (rep, known)
+    };
+
+    let (rep, known) = launch(&[
+        "mark",
+        "servercore",
+        "named",
+        "above",
+        "moved",
+        "checkNamed",
+        "checkInner",
+        "checkMoved",
+    ]);
+    for index in 0..8 {
+        let returned = index < 5;
+        assert_eq!(
+            rep["entrypoint_results"][index]["returned"], returned,
+            "entry {index}, {rep}"
+        );
+    }
+    assert_eq!(known, ["/horizon/game/config/safe.toml"], "{rep}");
+    assert_eq!(
+        rep["fabric_boot"]["after_entrypoints"]["root_unknown"], true,
+        "{rep}"
+    );
+    let open = "java/nio/channels/FileChannel#open(";
+    assert!(
+        rep["unknown_host_calls"].to_string().contains(open),
+        "{rep}"
+    );
+
+    for method in [
+        "option",
+        "missingOption",
+        "set",
+        "dotted",
+        "outside",
+        "linked",
+    ] {
+        let (rep, known) = launch(&["mark", method]);
+        assert_eq!(
+            rep["entrypoint_results"][1]["returned"], true,
+            "{method}, {rep}"
+        );
+        assert!(known.is_empty(), "{method}, {known:?}");
+        assert!(
+            rep["unknown_host_calls"].to_string().contains(open),
+            "{method}, {rep}"
+        );
+    }
+
+    // No earlier mark, so the open is answered. The skipped truncate is what loses the file.
+    let (rep, known) = launch(&["truncated"]);
+    assert_eq!(rep["entrypoint_results"][0]["returned"], true, "{rep}");
+    assert!(known.is_empty(), "{known:?}");
+    let counted = rep["unknown_host_calls"].to_string();
+    assert!(
+        counted.contains("FileChannel#truncate(") && !counted.contains(open),
+        "{rep}"
+    );
+    assert!(!cwd.join("config").exists());
+}
+
 /// A config read is answered from the file state, not from whether the launch supplied the file.
 /// `sparse` is Sparse Structures' loader and `missing` is Cardinal Components': together they
 /// separate the four states behind the Fabric 198 refusals that name `Files.newInputStream` and

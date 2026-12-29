@@ -91,13 +91,15 @@ final class FileChannels {
             if (!(option instanceof StandardOpenOption standard)) return counted("open", OPEN, FileChannel.class, args);
             set.add(standard);
         }
+        // From here on every operand is the JDK's own, and `args[1]` was read once: the open
+        // reaches `path` and nothing else, whatever the options do to it (`countedAt`).
         // JDK 25 (`FileChannelImpl` via `UnixChannelFactory`): neither READ nor WRITE nor APPEND
         // means READ. Read-only: READ alone (CREATE and the like are ignored when only reading,
         // but are not modelled here). Write-only: WRITE with any of CREATE, CREATE_NEW,
         // TRUNCATE_EXISTING.
         boolean readOnly = set.isEmpty() || set.equals(EnumSet.of(StandardOpenOption.READ));
         boolean writeOnly = set.contains(StandardOpenOption.WRITE) && WRITE_EXTRAS.containsAll(without(set));
-        if (!readOnly && !writeOnly) return counted("open", OPEN, FileChannel.class, args);
+        if (!readOnly && !writeOnly) return countedAt(args);
         boolean create = set.contains(StandardOpenOption.CREATE);
         boolean createNew = set.contains(StandardOpenOption.CREATE_NEW);
         boolean truncate = set.contains(StandardOpenOption.TRUNCATE_EXISTING);
@@ -117,17 +119,17 @@ final class FileChannels {
         // Write-only without TRUNCATE_EXISTING (an in-place overwrite of an existing file) is
         // counted, as the model counts it.
         long before = Boundary.countedCalls();
-        if (before < 0) return counted("open", OPEN, FileChannel.class, args);
+        if (before < 0) return countedAt(args);
         int parent = parent(path, before);
-        if (parent == PARENT_UNKNOWN) return counted("open", OPEN, FileChannel.class, args);
+        if (parent == PARENT_UNKNOWN) return countedAt(args);
         if (parent == PARENT_FILE) throw new java.nio.file.FileSystemException(path.toString(), null, "Not a directory");
         if (parent == PARENT_MISSING) throw new java.nio.file.NoSuchFileException(path.toString());
         String text = Models.pathText(path);
         Boolean exists = kind(text, "exists");
-        if (exists == null || !clean(before)) return counted("open", OPEN, FileChannel.class, args);
+        if (exists == null || !clean(before)) return countedAt(args);
         if (writeOnly && createNew && exists) throw new java.nio.file.FileAlreadyExistsException(path.toString());
         if (!exists && (readOnly || !create && !createNew)) throw new java.nio.file.NoSuchFileException(path.toString());
-        if (writeOnly && exists && !truncate && !createNew) return counted("open", OPEN, FileChannel.class, args);
+        if (writeOnly && exists && !truncate && !createNew) return countedAt(args);
         Object stream = readOnly
                 ? FileStreams.openChannel("newInputStream", NEW_INPUT, path, new OpenOption[0])
                 : FileStreams.openChannel("newOutputStream", NEW_OUTPUT, path, new OpenOption[0]);
@@ -221,6 +223,19 @@ final class FileChannels {
         }
         return Boundary.counted("java/nio/channels/Channels", name, desc, result,
                 Boundary.operandTier("java/nio/channels/Channels", name, desc, args));
+    }
+
+    /**
+     * The counted {@link #open} of a default path whose options are all {@code StandardOpenOption}s.
+     * It creates, truncates, overwrites or deletes the file at that path at most, so it names the
+     * path to the session's declared files, and the other ones stay known. It is still counted and
+     * still sets the epoch. The answer is refused at its return ({@code FileChannel} has no
+     * placeholder), so the mod writes nothing through it here. The JDK's channel would write that
+     * same file later, even once renamed or linked: the epoch leaves such a call counted, and it
+     * taints its target, or every declared file.
+     */
+    private static Object countedAt(Object[] args) {
+        return Boundary.countedAt(OWNER, "open", OPEN, FileChannel.class, args, Models.plainPaths(args, 0, 1));
     }
 
     /** Counted, with the operand tier the COUNT plan these members had before gave it. */

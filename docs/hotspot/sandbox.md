@@ -921,6 +921,24 @@ the probe rows are HotSpot-only.
   DELETE_ON_CLOSE)`, `(APPEND, CREATE)` and `(WRITE, APPEND, CREATE)` of a missing file, all counted.
   A looser write-only test would answer each as a create-or-truncate open (review r19 M1).
 
+**Declared files.** A counted `open(Path, OpenOption...)` used to make every `--fabric-session-config`
+file and session folder unknown. It now names its path when it could reach nothing else:
+- the path is an exact default path, spelled without empty, `.` or `..` segments, in the game folder;
+- every option is a `StandardOpenOption`. `DELETE_ON_CLOSE` too: it deletes that file.
+
+Then only what is at, above or below the path becomes unknown. The call is still counted, refused and
+sets the epoch. A mod's option, a null one, the `Set` overload, another spelling, a path outside the
+game folder and another file system leave every declared file unknown, as before.
+
+The mod never gets the channel, so nothing is written through it here. On the JDK the channel stays on
+the file it opened. That file can become a declared one only by a rename or a link:
+- a counted `Files.move` taints its target, and the source is unknown, so the move is never answered;
+- `File.renameTo`, `createLink`, `createSymbolicLink` and reflection name no path and taint everything.
+
+A counted write through a channel the model did open (`write`, `truncate`, `map`, `position(long)`,
+`transferFrom`, `transferTo`, or a counted `Channels.newWriter`/`newOutputStream`) also leaves every
+declared file unknown. Before, the file kept the bytes of the answered writes alone.
+
 ### Asynchronous file writes (realpack-r16)
 
 nightconfig 3.6's `WriteAsyncFileConfig`, the default `FileConfig` its builders make, saves through
