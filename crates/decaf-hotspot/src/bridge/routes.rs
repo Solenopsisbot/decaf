@@ -1537,6 +1537,8 @@ const STORED_STRING_ACCESSORS: &[(&str, &str)] = &[
         "net/fabricmc/loader/impl/metadata/CustomValueImpl",
         "getAsString",
     ),
+    // `SimplePerson.getName` is `getfield; areturn`, and `ContactInfoBackedPerson` inherits it.
+    ("net/fabricmc/loader/impl/metadata/SimplePerson", "getName"),
 ];
 
 /// Accessors that answer an interned `String` constant, so their answer is one object across

@@ -7712,12 +7712,13 @@ impl State {
             // `Collections.unmodifiableCollection` of an `ArrayList` (built once per metadata:
             // the kind is session-pinned), and `BuiltinModMetadata`'s the JDK's own
             // `Collections.emptyList()`, so `getClass()`, `==` and every method are the JDK's.
-            HostKind::FabricExactProvides => {
+            // `V1ModMetadata.getLicense()` is the same two JDK objects over the `license` strings.
+            HostKind::FabricExactProvides | HostKind::FabricExactLicense => {
                 let answer = match horizon_native_java::fabric_exact_provides(handle) {
                     Some(None) => self.upcall(env, Upcall::EmptyList, &[])?,
                     Some(Some(items)) => {
                         let len = i32::try_from(items.len())
-                            .map_err(|_| Fail::Refuse("getProvides(): too many entries".into()))?;
+                            .map_err(|_| Fail::Refuse("metadata: too many strings".into()))?;
                         let array =
                             env.new_object_array(len, "java/lang/String", JObject::null())?;
                         for (i, item) in (0..len).zip(&items) {
@@ -7732,7 +7733,7 @@ impl State {
                     }
                     None => {
                         return Err(Fail::Refuse(format!(
-                            "{handle:?}: not a getProvides() handle"
+                            "{handle:?}: not a getProvides() or getLicense() handle"
                         )));
                     }
                 };
@@ -12247,7 +12248,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
 /// * With the exact loader surface on: a container, a metadata, an origin
 ///   (`loader::exact::is_loader_singleton_kind`), and a metadata's `getCustomValues()` map,
 ///   which lives in a final field of the metadata (realpack-r5), and its `getProvides()`
-///   collection, another final field (realpack-r6).
+///   and `getAuthors()` collections, two more final fields (realpack-r6).
 /// * Always: `FabricLoader.getInstance()` (`FabricLoaderImpl.INSTANCE`, a static final), which
 ///   the legacy `net.fabricmc.loader.FabricLoader.INSTANCE` also answers (realpack-r5b),
 ///   and the mapping resolver cached on that instance.
@@ -12259,6 +12260,7 @@ fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
         && (crate::loader::exact::is_loader_singleton_kind(kind)
             || kind == HostKind::FabricExactCustomValues
             || kind == HostKind::FabricExactProvides
+            || kind == HostKind::FabricExactLicense
             || kind == HostKind::FabricExactAuthors
             // wave-1220 P2: `V1ModMetadata.version`, one final field per mod.
             || kind == HostKind::FabricStringVersion))
@@ -16597,6 +16599,7 @@ mod session_pin_tests {
             HostKind::FabricExactOrigin,
             HostKind::FabricExactCustomValues,
             HostKind::FabricExactProvides,
+            HostKind::FabricExactLicense,
             HostKind::FabricExactAuthors,
             HostKind::FabricExactPerson,
         ] {
