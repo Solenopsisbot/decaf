@@ -185,15 +185,22 @@ public final class Entrypoints {
         // A plugin that fails (a refused host answer, an exception) stops the launch like a
         // failed bootstrap: mixinFailure() reports it and no entrypoint runs.
         if (loader.weaving != null) {
+            decaf.rt.sandbox.ModThreads.openSelection();
             try {
-                loader.startWeaving();
-            } catch (Throwable t) {
-                // Recorded by the weaver; nothing else to do here.
+                try {
+                    loader.startWeaving();
+                } catch (Throwable t) {
+                    // Recorded by the weaver; nothing else to do here.
+                }
+                // M1: the host's Mixin index follows the launch's selection before anything asks it
+                // (the deferred handlers below, and whatever checks the selection before slot 0).
+                // Null when selection failed: the launch reports that, and nothing is installed.
+                loader.weaving.publishDecisions();
+            } finally {
+                // Publish all decisions before waiting for delayed config saves.
+                // The bootstrap file epoch is applied only after this open.
+                decaf.rt.sandbox.ModThreads.closeSelection();
             }
-            // M1: the host's Mixin index follows the launch's selection before anything asks it
-            // (the deferred handlers below, and whatever checks the selection before slot 0).
-            // Null when selection failed: the launch reports that, and nothing is installed.
-            loader.weaving.publishDecisions();
             // realpack-r16: the deferred async-write handlers config selection queued
             // (zfastnoise's plugin saves through nightconfig), before the first entrypoint.
             if (DRAIN != null) {

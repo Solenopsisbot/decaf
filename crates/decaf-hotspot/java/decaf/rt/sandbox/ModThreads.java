@@ -112,6 +112,8 @@ public final class ModThreads {
     private static native void fileEdgeNative(long context, boolean observed);
     /** {@code task} is submitted to the single-thread executor {@code pool}, or starts on its one worker. */
     private static native void filePoolEdgeNative(long pool, long task, boolean started);
+    /** Mixin's selection waits for {@code task}, or has ended (0). */
+    private static native void fileAwaitedNative(long task);
 
     // ---- Constants & budgets ----------------------------------------------------------------
 
@@ -211,6 +213,8 @@ public final class ModThreads {
     private static final List<SupervisedPool> SESSION_POOLS = new ArrayList<>();
     private static final List<TrackedTask> SESSION_TASKS = new ArrayList<>();
     private static final List<TrackedScheduledTask> SESSION_SCHEDULED_TASKS = new ArrayList<>();
+    /** The tasks {@link #closeSelection} waits for, or null outside Mixin's selection. */
+    private static List<Future<?>> selectionTasks;
 
     /** Future/CompletableFuture -> TrackedTask metadata (identity-keyed). */
     private static final WeakIdentityMap<Object, TrackedTask> FUTURE_TASKS = new WeakIdentityMap<>();
@@ -641,6 +645,7 @@ public final class ModThreads {
             SESSION_POOLS.clear();
             SESSION_TASKS.clear();
             SESSION_SCHEDULED_TASKS.clear();
+            selectionTasks = null;
             FUTURE_TASKS.clear();
             THREAD_RECORDS.clear();
             LATCH_TASKS.clear();
@@ -3094,6 +3099,62 @@ public final class ModThreads {
         pool.setThreadFactory(wrapFactory(factory, sp.origin, sp));
     }
 
+    /** A longer delay is no part of selection, and one task may not hold the launch for longer. */
+    private static final long SELECTION_DELAY_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final long SELECTION_WAIT_NANOS = TimeUnit.SECONDS.toNanos(30);
+
+    /** Mixin selects its configs from here on: {@link #closeSelection} waits for what it schedules. */
+    public static void openSelection() {
+        synchronized (STATE_LOCK) {
+            if (Thread.currentThread() == dispatchThread) selectionTasks = new ArrayList<>();
+        }
+    }
+
+    /**
+     * Wait for the one-shot tasks the dispatch thread scheduled during selection, such as a config
+     * plugin's delayed save. Nothing orders such a task with the entrypoints, so real Java may well
+     * run it here: the main thread is only slow. Decaf always does, or the same launch would find
+     * the file saved before or after the file epoch that ends selection. The wait observes no
+     * result and orders nothing ({@code docs/hotspot/threads.md} §7.2). A task that is not done in
+     * time falls back to rule E3.
+     */
+    public static void closeSelection() {
+        long deadline = System.nanoTime() + SELECTION_WAIT_NANOS;
+        boolean interrupted = false;
+        for (int next = 0;; next++) {
+            Future<?> future;
+            synchronized (STATE_LOCK) {
+                if (selectionTasks == null || Thread.currentThread() != dispatchThread) return;
+                if (next == selectionTasks.size()) {
+                    selectionTasks = null;
+                    break;
+                }
+                future = selectionTasks.get(next);
+            }
+            try {
+                future.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                interrupted = true;
+                deadline = System.nanoTime();
+            } catch (java.util.concurrent.ExecutionException | CancellationException
+                    | java.util.concurrent.TimeoutException e) {
+                // Its owner's to see. The window's own refusals and counts are recorded already.
+            }
+        }
+        fileAwaitedNative(0);
+        if (interrupted) Thread.currentThread().interrupt();
+    }
+
+    /** Whether {@link #closeSelection} is to wait for {@code task}. Called before it can start. */
+    private static boolean awaitedBySelection(TrackedTask task, long delayNanos) {
+        synchronized (STATE_LOCK) {
+            if (selectionTasks == null || Thread.currentThread() != dispatchThread
+                    || delayNanos > SELECTION_DELAY_NANOS) return false;
+        }
+        fileAwaitedNative(taskContextId(task.taskId));
+        return true;
+    }
+
     static ScheduledFuture<?> schedule(ScheduledExecutorService pool, String name, String desc, Object[] args) {
         boolean periodic = !name.equals("schedule");
         boolean delayed = (long) args[2] != 0;
@@ -3107,6 +3168,7 @@ public final class ModThreads {
         task.fireAndForget = delayed || periodic;
         try {
             ScheduledFuture<?> future;
+            boolean awaited = !periodic && awaitedBySelection(task, unit.toNanos((long) args[2]));
             if (periodic) {
                 Runnable body = (Runnable) args[1];
                 // JDK guarantees no overlap between iterations. A periodic
@@ -3131,6 +3193,9 @@ public final class ModThreads {
                 future = pool.schedule(() -> runInTaskWindow(task, (Runnable) args[1]), (long) args[2], unit);
             }
             registerFutureTask(future, task);
+            if (awaited) synchronized (STATE_LOCK) {
+                if (selectionTasks != null) selectionTasks.add(future);
+            }
             if (periodic || delayed) {
                 recordAttributedCountNative(task.sessionId, task.origin.modIdsArray(), "hotspot",
                         "scheduled delayed/periodic task", "()V", true);

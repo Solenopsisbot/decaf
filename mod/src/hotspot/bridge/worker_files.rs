@@ -176,6 +176,8 @@ pub(super) struct FileOrder {
     exhausted: bool,
     /// Output streams a worker opened under the exception to rule E3.
     streams: HashSet<String>,
+    /// The tasks Mixin's selection waits for ([`State::file_awaited`]).
+    awaited: HashSet<ExecContextId>,
     /// The owners of each worker with an event.
     owners: HashMap<ExecContextId, Vec<String>>,
     conflicts: HashSet<(ExecContextId, ExecContextId, String)>,
@@ -748,6 +750,23 @@ impl State {
         }
     }
 
+    /// Mixin's selection does not end before `task` does, so its writes come at one place in the
+    /// launch: they may be ordered writes on any path that is still known. `None` ends that.
+    /// It orders nothing. A dispatch access of the same file still conflicts.
+    pub(crate) fn file_awaited(&mut self, task: Option<ExecContextId>) {
+        match task {
+            Some(task) => {
+                self.file_order.awaited.insert(task);
+            }
+            None => self.file_order.awaited.clear(),
+        }
+    }
+
+    /// Whether a worker opened the output stream `marker` as an ordered write.
+    pub(crate) fn ordered_stream(&self, marker: &str) -> bool {
+        self.file_order.streams.contains(marker)
+    }
+
     /// `task` is submitted to the single-thread executor `pool`, or starts on its only thread.
     pub(crate) fn file_pool_edge(&mut self, pool: u64, task: ExecContextId, started: bool) {
         let me = current_exec_context();
@@ -780,6 +799,7 @@ impl State {
             }
             return plan;
         }
+        let awaited = self.file_order.awaited.contains(&me);
         let known = {
             let ctx = self.model_context();
             // `createDirectories` may create what is above its path too.
@@ -794,8 +814,15 @@ impl State {
                         .flatten();
                 }
             }
+            // Off a session path, only a write no epoch can come before or after: selection waits
+            // for the task, and dispatch has made nothing unknown so far.
+            let awaited = awaited && !ctx.file_unknown("/");
             let owned = plan.access.paths.len() == 1
-                && plan.access.paths.iter().all(|p| ctx.session_path_known(p));
+                && plan
+                    .access
+                    .paths
+                    .iter()
+                    .all(|p| ctx.session_path_known(p) || (awaited && !ctx.file_unknown(p)));
             plan.ordered = worker && owned;
             !plan.access.paths.is_empty() && !plan.access.paths.iter().any(|p| ctx.file_unknown(p))
         };

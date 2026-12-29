@@ -296,6 +296,11 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: mt_file_pool_edge as *mut c_void,
             },
             NativeMethod {
+                name: "fileAwaitedNative".into(),
+                sig: "(J)V".into(),
+                fn_ptr: mt_file_awaited as *mut c_void,
+            },
+            NativeMethod {
                 name: "waitInFlightWorkerNatives".into(),
                 sig: "(J)Z".into(),
                 fn_ptr: mt_wait_in_flight_worker_natives as *mut c_void,
@@ -638,6 +643,18 @@ extern "system" fn mt_file_pool_edge<'l>(
         let task = context_key(task);
         if let Err(fail) =
             bridge::try_with_context(|s| s.file_pool_edge(pool as u64, task, started != 0))
+            && !matches!(fail, bridge::Fail::Inactive)
+        {
+            bridge::reject(env, fail);
+        }
+    });
+}
+
+/// Mixin's selection waits for `task` (`State::file_awaited`), or, for 0, it has ended.
+extern "system" fn mt_file_awaited<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, task: i64) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        let task = (task != 0).then(|| context_key(task));
+        if let Err(fail) = bridge::try_with_context(|s| s.file_awaited(task))
             && !matches!(fail, bridge::Fail::Inactive)
         {
             bridge::reject(env, fail);
@@ -1564,11 +1581,12 @@ extern "system" fn io<'l>(
                 };
                 // Worker ordering (`worker_files.rs`), before the call and its own counts.
                 let plan = path.clone().map(|path| {
-                    let effect = stream_effect(s, access, &call, &operands);
+                    let stream = receiver.as_ref().and_then(stream_marker);
+                    let effect = stream_effect(s, access, &call, &operands, stream.as_deref());
                     s.file_prepare(bridge::FileUse {
                         effect,
                         paths: vec![path],
-                        stream: receiver.as_ref().and_then(stream_marker),
+                        stream,
                     })
                 });
                 let before = s.host().unknown_host_call_count();
@@ -1590,7 +1608,9 @@ extern "system" fn io<'l>(
                 if let Some(plan) = plan {
                     let answered = !matches!(&result, Err(_) | Ok((IoAnswer::Counted, _)));
                     let opened = match &result {
-                        Ok((IoAnswer::Text(marker), _)) if access == IO_STATIC => {
+                        Ok((IoAnswer::Text(marker), _))
+                            if matches!(access, IO_STATIC | IO_CONSTRUCTOR) =>
+                        {
                             Some(marker.clone())
                         }
                         _ => None,
@@ -2363,6 +2383,7 @@ fn stream_effect(
     access: i32,
     call: &MethodRef,
     operands: &[Operand<'_>],
+    stream: Option<&str>,
 ) -> bridge::FileEffect {
     use bridge::FileEffect;
     let writer = call.owner.contains("Writer");
@@ -2370,7 +2391,20 @@ fn stream_effect(
         _ if matches!(access, IO_POISON | IO_SCOPED) => FileEffect::Change,
         _ if access == IO_CONSTRUCTOR => {
             if writer || call.owner.contains("Output") {
-                FileEffect::Change
+                // The JDK's own `newOutputStream` with CREATE, WRITE and TRUNCATE_EXISTING.
+                let truncates = match operands.last() {
+                    Some(Operand::Value(Value::Int(append)))
+                        if call.descriptor.ends_with("Z)V") =>
+                    {
+                        *append == 0
+                    }
+                    _ => !call.descriptor.ends_with("Z)V"),
+                };
+                if truncates && off_dispatch() {
+                    FileEffect::Open
+                } else {
+                    FileEffect::Change
+                }
             } else {
                 FileEffect::Read
             }
@@ -2383,10 +2417,12 @@ fn stream_effect(
         },
         "newBufferedWriter" => FileEffect::Change,
         "write" | "append" | "truncate" => FileEffect::Bytes,
-        // An encoder still holds characters. A worker's own writer opened under rule E3.
+        // An encoder still holds characters. A worker's other writers opened under rule E3.
         "flush" if writer => FileEffect::Bytes,
         "flush" => FileEffect::Flush,
-        "close" if writer && !off_dispatch() => FileEffect::Bytes,
+        "close" if writer && (!off_dispatch() || stream.is_some_and(|m| s.ordered_stream(m))) => {
+            FileEffect::Bytes
+        }
         "close" => FileEffect::Close,
         _ => FileEffect::Read,
     }

@@ -768,7 +768,9 @@ impl Runtime<'_, StdHost> {
         // Fileio round 11: a read stream collected unclosed changed nothing in its file. It
         // held the file for rule 4 until now, and still does (`io_open_reader_key`), so no
         // answer depends on when Java collected it, and its file's contents stay known.
-        let reader = !self.io_stream_closed(marker) && self.io_read_only_chain(marker);
+        // A writer that holds back no text is no different (`Runtime::io_idle_writer`).
+        let reader = !self.io_stream_closed(marker)
+            && (self.io_read_only_chain(marker) || self.io_idle_writer(marker));
         // Review round 5 (R4-H3): a writer collected before it was closed. JDK 25's encoder
         // writes its buffer out every 8192 bytes and drops the rest unflushed, so what reached
         // the file depends on buffer sizes the model does not follow: its file is unknown.
@@ -1667,9 +1669,17 @@ impl HostContext<'_, '_> {
     /// on, and the caller counts the change. The sandbox runs whole-file models in a runtime
     /// of their own ([`HostSession::with_host_io`]), which sees the streams' paths but not
     /// their sinks, so this check is the session's.
-    pub fn whole_file_write_over_readers(&self, path: &str) -> bool {
+    ///
+    /// An idle writer (`Runtime::io_idle_writer`) holds the file like a reader. It retires here,
+    /// before the write replaces what its sink is compared with.
+    pub fn whole_file_write_over_readers(&mut self, path: &str) -> bool {
         let path = host_path::sandbox_canonical(path);
-        self.stream_open_on(&path, None) && self.runtime.io_only_readers_open_on(&path, None)
+        let ahead =
+            self.stream_open_on(&path, None) && self.runtime.io_only_readers_open_on(&path, None);
+        if ahead {
+            self.runtime.io_retire_idle_writers(&path, None);
+        }
+        ahead
     }
 
     /// Fileio round 11b: the whole-file write [`Self::whole_file_write_over_readers`] let go
@@ -3892,6 +3902,95 @@ mod tests {
             assert_eq!(read_text(&mut ctx, &fresh), Some(Value::Int(122)));
         }
         assert_eq!(read_text(&mut ctx, &live), None);
+    }
+
+    /// One text call on a `FileWriter`. `false` when it is counted, with its file unknown.
+    fn write_text(ctx: &mut HostContext<'_, '_>, stream: &Value, text: Option<&str>) -> bool {
+        let (call, args) = match text {
+            Some(text) => (
+                io_member("java/io/FileWriter", "write", "(Ljava/lang/String;)V"),
+                vec![Value::Ref(Some(text.into()))],
+            ),
+            None => (io_member("java/io/FileWriter", "flush", "()V"), Vec::new()),
+        };
+        let key = expect_ref(stream).unwrap().clone();
+        match ctx.stream_verdict(false, &call, Some(&key), &args) {
+            StreamVerdict::Answer => {
+                ctx.call_member(Access::Virtual, call, Some(stream), &args)
+                    .unwrap();
+                true
+            }
+            StreamVerdict::Count { writes, .. } => {
+                assert_eq!(writes.as_deref(), Some(HELD));
+                false
+            }
+        }
+    }
+
+    /// Night Config's two leaks: the writer that makes the empty file, and the one that saves and
+    /// only flushes. Neither holds text back, so the next save opens and the file stays known,
+    /// whether or not Java collected the writer in between.
+    #[test]
+    fn an_idle_writer_left_open_is_no_more_than_a_descriptor() {
+        for (saved, collected) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut session = held_session();
+            let mut ctx = session.enter();
+            let old = open_stream(&mut ctx, "java/io/FileWriter", HELD).unwrap();
+            if saved {
+                assert!(
+                    write_text(&mut ctx, &old, Some("one")) && write_text(&mut ctx, &old, None)
+                );
+            }
+            if collected {
+                ctx.forget_stream(&old);
+            }
+            // Held, as by a reader: only a write goes ahead.
+            assert!(ctx.stream_open_on_path(HELD) && !ctx.file_unknown(HELD));
+            assert_eq!(open_text(&mut ctx), None);
+            let new = open_stream(&mut ctx, "java/io/FileWriter", HELD).unwrap();
+            assert!(write_text(&mut ctx, &new, Some("two")));
+            if !collected {
+                // It wrote nothing, and does not publish what the new writer still holds back.
+                close_stream(&mut ctx, "java/io/FileWriter", &old);
+                ctx.forget_stream(&old);
+            }
+            assert_eq!(ctx.runtime.io_files[HELD], "");
+            assert!(write_text(&mut ctx, &new, None));
+            assert_eq!(ctx.runtime.io_files[HELD], "two");
+            close_stream(&mut ctx, "java/io/FileWriter", &new);
+            assert!(!ctx.stream_open_on_path(HELD) && !ctx.file_unknown(HELD));
+            assert_eq!(read_text_once(&mut ctx), Some(Value::Int(116)));
+        }
+    }
+
+    fn read_text_once(ctx: &mut HostContext<'_, '_>) -> Option<Value> {
+        let reader = open_text(ctx)?;
+        read_text(ctx, &reader)
+    }
+
+    /// The old writer's own position is not followed once another write replaced the file, and
+    /// text it holds back is lost or not by buffer sizes the model does not have.
+    #[test]
+    fn a_writer_with_text_or_a_later_write_is_still_counted() {
+        let mut session = held_session();
+        let mut ctx = session.enter();
+        let old = open_stream(&mut ctx, "java/io/FileWriter", HELD).unwrap();
+        assert!(ctx.whole_file_write_over_readers(HELD));
+        assert!(!write_text(&mut ctx, &old, Some("late")));
+        assert!(!write_text(&mut ctx, &old, None));
+
+        for collected in [false, true] {
+            let mut session = held_session();
+            let mut ctx = session.enter();
+            let old = open_stream(&mut ctx, "java/io/FileWriter", HELD).unwrap();
+            assert!(write_text(&mut ctx, &old, None) && write_text(&mut ctx, &old, Some("one")));
+            if collected {
+                ctx.forget_stream(&old);
+                assert!(ctx.file_unknown(HELD));
+            }
+            assert!(!ctx.whole_file_write_over_readers(HELD));
+            assert_eq!(open_stream(&mut ctx, "java/io/FileWriter", HELD), None);
+        }
     }
 
     /// A byte reader left open beside a text reader ends the exception, in either order.
