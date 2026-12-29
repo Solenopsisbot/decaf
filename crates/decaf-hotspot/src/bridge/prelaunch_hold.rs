@@ -1213,16 +1213,16 @@ mod tests {
 
     #[test]
     fn a_missing_resource_is_a_touch_unless_it_ended_as_reviewed() {
-        let touched = |end: &dyn Fn(Unproven<&dyn Fn()>)| {
+        fn touched(end: impl FnOnce(Unproven<&dyn Fn()>)) -> usize {
             let count = Cell::new(0);
             let add = || count.set(count.get() + 1);
             end(Unproven(Some(&add)));
             count.get()
-        };
-        assert_eq!(touched(&|query| query.ended(true)), 0);
-        assert_eq!(touched(&|query| query.ended(false)), 1);
-        assert_eq!(touched(&|query| drop(query)), 1, "no answer");
-        let unwound = touched(&|query| {
+        }
+        assert_eq!(touched(|query| query.ended(true)), 0);
+        assert_eq!(touched(|query| query.ended(false)), 1);
+        assert_eq!(touched(|query| drop(query)), 1, "no answer");
+        let unwound = touched(|query| {
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _query = query;
                 panic!("in the model");
