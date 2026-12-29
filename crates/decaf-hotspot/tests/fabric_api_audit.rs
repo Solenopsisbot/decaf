@@ -10180,12 +10180,14 @@ const BUILTIN_FOLDERS: [(&str, &str); 6] = [
     ("packs/empty/pack.mcmeta", "{\"pack\":1}"),
 ];
 
+const RESOURCE_MODULE: &str = "META-INF/jars/fabric-resource-loader-v1-3.1.2+5d24f3835d.jar";
+
 /// Fabric API's own Resource Loader module, out of the pinned jar.
 fn resource_loader(i: &Inputs, work: &Path) -> PathBuf {
     let mut bytes = Vec::new();
     ZipArchive::new(fs::File::open(&i.api).unwrap())
         .unwrap()
-        .by_name("META-INF/jars/fabric-resource-loader-v1-3.1.2+5d24f3835d.jar")
+        .by_name(RESOURCE_MODULE)
         .unwrap()
         .read_to_end(&mut bytes)
         .unwrap();
@@ -10194,13 +10196,32 @@ fn resource_loader(i: &Inputs, work: &Path) -> PathBuf {
     path
 }
 
-/// The entrypoints `entries` of the built-in pack probe, maybe with a Mixin on `target` or with
-/// another copy of the class file `shadow` in the probe's jar.
+// Modify the class that Fabric actually selects. A second copy in the fixture
+// can lose the loader's resource ordering and exercise the original bytes.
+fn replace_pack_entry(bytes: Vec<u8>, name: &str, change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut files = Vec::new();
+    for n in 0..archive.len() {
+        let mut entry = archive.by_index(n).unwrap();
+        if entry.is_dir() {
+            continue;
+        }
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        files.push((entry.name().to_owned(), data));
+    }
+    let mut matches = files.iter_mut().filter(|(key, _)| key == name);
+    change(&mut matches.next().expect("missing pinned file").1);
+    assert!(matches.next().is_none());
+    zip(files)
+}
+
+/// The built-in pack probe with an optional Mixin or a changed selected module class.
 fn builtin_packs(
     label: &str,
     entries: &[&str],
     target: Option<&str>,
-    shadow: Option<&str>,
+    changed: Option<&str>,
 ) -> Launch {
     let mut i = inputs();
     let w = tempfile::tempdir().unwrap();
@@ -10222,28 +10243,21 @@ fn builtin_packs(
     );
     i.cp = runtime;
     add_pack(&jar, &BUILTIN_FOLDERS);
-    if let Some(shadow) = shadow {
-        let name = format!("{shadow}.class");
-        let mut bytes = Vec::new();
-        ZipArchive::new(fs::File::open(&module).unwrap())
-            .unwrap()
-            .by_name(&name)
-            .unwrap()
-            .read_to_end(&mut bytes)
-            .unwrap();
-        bytes.push(0);
-        let mut files = Vec::new();
-        {
-            let mut archive = ZipArchive::new(fs::File::open(&jar).unwrap()).unwrap();
-            for n in 0..archive.len() {
-                let mut entry = archive.by_index(n).unwrap();
-                let mut data = Vec::new();
-                entry.read_to_end(&mut data).unwrap();
-                files.push((entry.name().unwrap().into_owned(), data));
-            }
-        }
-        files.push((name, bytes));
-        fs::write(&jar, zip(files)).unwrap();
+    if let Some(owner) = changed {
+        let api = replace_pack_entry(fs::read(&i.api).unwrap(), RESOURCE_MODULE, |module| {
+            *module =
+                replace_pack_entry(std::mem::take(module), &format!("{owner}.class"), |bytes| {
+                    // Change only the SourceFile name, keeping the class loadable.
+                    let source = b"ResourceLoaderImpl.java";
+                    let at = bytes
+                        .windows(source.len())
+                        .position(|w| w == source)
+                        .unwrap();
+                    bytes[at] = b'X';
+                });
+        });
+        i.api = w.path().join("changed-fabric-api.jar");
+        fs::write(&i.api, api).unwrap();
     }
     launch_report(&i, w.path(), label, &i.api, &jar, "fabric")
 }
