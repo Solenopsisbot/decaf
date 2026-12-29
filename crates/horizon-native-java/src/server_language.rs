@@ -142,7 +142,7 @@ fn pairs(bytes: &[u8]) -> Option<BTreeMap<String, Option<String>>> {
         return None;
     }
     let mut pairs: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for pair in texts.chunks_exact(2) {
+    for pair in texts.as_chunks::<2>().0 {
         let key: String = serde_json::from_slice(pair[0]).ok()?;
         let text: String = serde_json::from_slice(pair[1]).ok()?;
         pairs
@@ -215,6 +215,13 @@ impl ModLanguage {
             let id = jar.fabric_id.as_deref().unwrap_or("a jar without an id");
             if let Some(class) = GSON
                 .iter()
+                .chain(&[
+                    crate::default_language::LANGUAGE,
+                    "net/minecraft/server/packs/PackType",
+                    "net/minecraft/network/chat/Component",
+                    CONTENTS,
+                ])
+                .chain(&crate::default_language::READERS)
                 .find(|class| jar.contains_class(class) || jar.classes.versioned.contains(**class))
             {
                 return Err(format!("{id} has its own {class}"));
@@ -571,6 +578,7 @@ mod tests {
         };
         let files = [
             source(GSON[1], "public class JsonObject {}"),
+            source(LANGUAGE, "public class Language {}"),
             source(
                 "org/spongepowered/asm/mixin/injection/Redirect",
                 "public @interface Redirect { String[] method() default {}; At[] at(); }",
@@ -850,6 +858,10 @@ mod tests {
             "(Ljava/lang/String;)Ljava/lang/String;",
         );
         assert!(host.client_call(&other, &language, &[text(KEY)]).is_none());
+        // Unmodelled methods on the handle stay counted, as they were on the placeholder.
+        let before = host.unknown_host_call_count();
+        let _ = host.invoke_instance(&other, &language, &[text(KEY)]);
+        assert_eq!(host.unknown_host_call_count(), before + 1);
         // Another language may be the current one after a counted `inject`.
         let inject = call(
             LANGUAGE,
@@ -919,12 +931,10 @@ mod tests {
         assert!(answered(&alone));
 
         // A mod with its own Gson may read the files in another way.
-        let own = jar(&[(&format!("{}.class", GSON[1]), &compiled[GSON[1]])]);
-        assert!(
-            ModLanguage::known(&[own], &[])
-                .unwrap_err()
-                .contains(GSON[1])
-        );
+        for class in [GSON[1], LANGUAGE] {
+            let own = jar(&[(&format!("{class}.class"), &compiled[class])]);
+            assert!(ModLanguage::known(&[own], &[]).unwrap_err().contains(class));
+        }
 
         let mut late = launch().host();
         late.note_late_selection();
