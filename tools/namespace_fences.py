@@ -12,12 +12,19 @@ A native declaration states what the Java does, so it needs proof, not a name th
         .noOcclusion().setId(..))      with a plain      new BlockItem(block, new Properties().setId(..))
 
 in a mod whose initialisers do nothing more to them. Any other build of the jar is refused, and so
-are its subclasses (`WiredFence` hurts whoever touches it, which no template does) and the crimson and
-warped fences (another map colour, and their vanilla counterparts do not burn).
+are its subclasses (`WiredFence` hurts whoever touches it, which no template does).
 
-The block takes the template `minecraft:oak_fence`, the vanilla `FenceBlock` with that sound and
-colour. The item takes the plain item template, not the oak fence's: that one is furnace fuel and
-the mod's is not.
+The original group uses an oak fence for its sound and colour and a plain item to avoid
+fuel behavior. This template also inherits the oak fence's note and lava ignition properties.
+The declaration does not reproduce those two properties of the mod's fences.
+
+`PINNED_FENCES` holds the same three styles in five more woods. Only the map colour and the `SoundType`
+of their builder differ from the above, and each declaration names both. Their template is
+`minecraft:warped_fence`: 26.3 builds it with a map colour, an instrument, a strength and a sound,
+and `FireBlock` has no odds for it. So naming those four and `occludes` leaves nothing of the
+template that `Properties.of()` does not have. (`oak_fence` also has `ignitedByLava`.) The key
+`instrument` was read in one build of the game only, and a key or value it does not know stops the
+start. So these ids need an app of that build (`SUNRISE`).
 """
 
 from __future__ import annotations
@@ -37,12 +44,38 @@ PROVEN = {
         f"mcwfences:{wood}_{style}_fence" for wood in WOODS for style in ("picket", "stockade", "horse")
     },
 }
+# `horizon_java`'s `[native] sunrise` pins whose content reader takes `instrument` as a constant's name.
+SUNRISE = {"814d486a73389a36d02a4e5b1e04e43edd13a439"}
+# Wood: the `MapColor` id, and a vanilla block with the same `SoundType`.
+WOOD_PROPERTIES = {
+    "cherry": (20, "minecraft:cherry_planks"),  # COLOR_PINK, CHERRY_WOOD
+    "bamboo": (18, "minecraft:bamboo_planks"),  # COLOR_YELLOW, BAMBOO_WOOD
+    "pale_oak": (20, "minecraft:oak_planks"),  # COLOR_PINK, WOOD
+    "crimson": (28, "minecraft:oak_planks"),  # COLOR_RED, WOOD
+    "warped": (23, "minecraft:oak_planks"),  # COLOR_CYAN, WOOD
+}
+PINNED_FENCES = {
+    # mcw-fences-1.2.1-mc26.3fabric.jar
+    "a27fb14e30b8c5ce3fc224a010dc8dabbac4804bfc888ad5ca32682a8d371dcb": {
+        f"mcwfences:{wood}_{style}_fence": look
+        for wood, look in WOOD_PROPERTIES.items() for style in ("picket", "stockade", "horse")
+    },
+}
 BLOCK = {
     "template": "minecraft:oak_fence",
     "properties": {"hardness": 1.4, "explosion_resistance": 2.0, "occludes": False},
     "item": False,
 }
 ITEM = {"template": "minecraft:brick"}
+
+
+def fence_with_properties(look: tuple[int, str]) -> dict[str, object]:
+    """Override the warped fence template with the properties set by the jar."""
+    color, sounds = look
+    properties = {**BLOCK["properties"], "instrument": "HARP", "map_color": color, "sounds": sounds}
+    return {**BLOCK, "template": "minecraft:warped_fence", "properties": properties}
+
+
 # Every fence must be in all of them: a fence joins only fences of the same `wooden_fences` side.
 TAGS = tuple(
     f"data/minecraft/tags/{name}.json"
@@ -150,15 +183,21 @@ def art(assets: dict[str, bytes], mod_id: str, paths: list[str]) -> tuple[dict[s
 
 
 def select(
-    jars: list[Path], owner: Path, mod_id: str, ids: list[str], assets: dict[str, bytes], report: Path
+    jars: list[Path], owner: Path, mod_id: str, ids: list[str], assets: dict[str, bytes], report: Path,
+    sunrise: str | None = None,
 ) -> tuple[list[tuple[str, bytes]], dict[str, object]]:
-    """Every file of a package that declares `ids`, and what a reader should know about them."""
+    """Every file of a package that declares `ids`, and what a reader should know about them.
+    `sunrise` is the build of the game the package is for; only the ids of `PINNED_FENCES` need it."""
     ids = sorted(set(ids))
-    proven = PROVEN.get(hashlib.sha256(owner.read_bytes()).hexdigest())
+    sha = hashlib.sha256(owner.read_bytes()).hexdigest()
+    proven, looks = PROVEN.get(sha), PINNED_FENCES.get(sha, {})
     if proven is None:
         raise Refused(f"{owner.name}: not a build whose fences were read")
     for name in ids:
-        if name not in proven:
+        if name in looks:
+            if sunrise not in SUNRISE:
+                raise Refused(f"{name}: its declaration was not read for this build of the game")
+        elif name not in proven:
             raise Refused(f"{name}: not proven to be a plain wooden FenceBlock")
     evidence = registered(report, ids)
 
@@ -196,7 +235,7 @@ def select(
         files[file] = bake._declaration_bytes({"type": "minecraft:block", "pools": [pool]})
 
         files[f"data/{mod_id}/sunrise/block/{path}.json"] = bake._declaration_bytes(
-            {**BLOCK, "block_item": name}
+            {**(fence_with_properties(looks[name]) if name in looks else BLOCK), "block_item": name}
         )
         files[f"data/{mod_id}/sunrise/item/{path}.json"] = bake._declaration_bytes({**ITEM, "block": name})
 
