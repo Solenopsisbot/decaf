@@ -3160,8 +3160,14 @@ mod tests {
             .unwrap();
         let mut session = HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
         let mut ctx = session.enter();
-        ctx.mark_path_unknown("/");
         let path = "/horizon/game/config/fresh/client/default/settings.ini";
+        let skipped = MethodRef {
+            owner: "demo/Plugin".into(),
+            name: "skipped".into(),
+            descriptor: "()V".into(),
+        };
+        ctx.note_counted_call(&skipped, OperandTier::Other);
+        assert!(ctx.file_epoch().0);
         assert!(ctx.file_known_absent(path));
         assert!(!ctx.file_known_absent("config/fresh2/client/default/settings.ini"));
         ctx.mark_path_unknown("/horizon/game/config/fresh/client");
@@ -3169,6 +3175,19 @@ mod tests {
         assert!(ctx.file_known_absent("config/fresh/other.ini"));
         ctx.mark_path_unknown("/horizon/game/config");
         assert!(!ctx.file_known_absent("config/fresh/other.ini"));
+    }
+
+    #[test]
+    fn known_absence_stops_after_an_unconfined_mutation() {
+        let mut host = StdHost::new();
+        host.declare_session_folders(&BTreeSet::from(["config/fresh".into()]))
+            .unwrap();
+        let mut session = HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let mut ctx = session.enter();
+        let path = "config/fresh/client/settings.ini";
+        assert!(ctx.file_known_absent(path));
+        ctx.mark_path_unknown("/");
+        assert!(!ctx.file_known_absent(path));
     }
 
     #[test]
