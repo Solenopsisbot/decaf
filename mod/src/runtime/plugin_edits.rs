@@ -840,6 +840,7 @@ impl SelectedMixin {
         copy.empty_mixin_chain = false;
         copy.appends_pose = false;
         copy.placement_read_kept = false;
+        copy.first_manager = false;
         copy.place_settings_kept = false;
         copy.super_mixin = None;
         copy

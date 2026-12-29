@@ -1735,6 +1735,20 @@ pub struct FacadeRange {
     pub base: f64,
 }
 
+/// Verified resource ids and bytes in `Identifier` order (path, then namespace).
+pub type WeaponFiles = Arc<[(String, Vec<u8>)]>;
+
+/// A refusal outside the dispatch context can bypass the method model entirely.
+/// Copies of this listener's firing share one observation, never its successor's.
+#[derive(Clone, Debug)]
+struct WeaponObservation(Arc<std::sync::atomic::AtomicBool>);
+
+impl PartialEq for WeaponObservation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// The server state every firing exposes, snapshotted by the game.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EventFacade {
@@ -1783,6 +1797,11 @@ pub struct EventFacade {
     /// their `isSpectator()` included, as the game read it for this firing (`facade_visibility.rs`). A missing entry or fact refuses the reads that
     /// rest on it (counted), never a default that looks visible.
     pub player_visibility: BTreeMap<u128, FacadeVisibility>,
+    /// The reviewed `weapon_attributes` files as the live server data held them when this
+    /// server started. A reload can make these bytes stale, so only the `ServerStarting`
+    /// firing carries them. An incomplete or unverified set gives `None`.
+    /// Read them through [`StdHost::starting_weapon_files`].
+    pub weapon_files: Option<WeaponFiles>,
 }
 
 /// The state of a clicked block, as the live server world held it when the click fired: the
@@ -1968,6 +1987,7 @@ pub struct EventFiring {
     /// this, and [`GameListener::leave`] drops it: the call changed nothing in the live world,
     /// so the next listener's read is right again.
     world_call_unanswered: bool,
+    weapon_observation: Option<WeaponObservation>,
     /// The same for a call that could have moved or changed a player or their team, whose
     /// position, shift key and visibility the game read as the firing started
     /// (`facade_distance.rs`, `facade_stance.rs`, `facade_visibility.rs`).
@@ -2104,6 +2124,7 @@ impl EventFiring {
             dig_pos: None,
             break_state: None,
             world_call_unanswered: false,
+            weapon_observation: None,
             player_call_unanswered: false,
             hand_call_unanswered: false,
             click,
@@ -2498,6 +2519,38 @@ impl StdHost {
         }
     }
 
+    /// Attach the bridge's refusal flag to the current listener. Only the first
+    /// flag counts, so opening a nested window cannot restore an invalidated read.
+    pub fn watch_weapon_context(&mut self, valid: Arc<std::sync::atomic::AtomicBool>) {
+        if let Some(firing) = self.game_event.as_deref_mut() {
+            firing
+                .weapon_observation
+                .get_or_insert(WeaponObservation(valid));
+        }
+    }
+
+    /// Read [`EventFacade::weapon_files`] during a server starting listener. Callers must
+    /// refuse the request if the snapshot is unavailable, including outside that firing.
+    ///
+    /// The files outlive the firing for as long as the caller holds them. Ask again at each
+    /// call from Java instead of keeping them.
+    pub fn starting_weapon_files(&self) -> Option<WeaponFiles> {
+        let firing = self.game_event.as_deref()?;
+        // Invalidate a retained manager and any previously listed Resource at the same
+        // time as the getter. A listener can catch a refused reload and keep calling us.
+        if !crate::runtime::facade_resource_manager::holds_first(firing) || !self.world_calls_settled() {
+            return None;
+        }
+        if firing
+            .weapon_observation
+            .as_ref()
+            .is_some_and(|watch| !watch.0.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return None;
+        }
+        firing.facade.weapon_files.clone()
+    }
+
     /// Answer a static call the façade models during a firing, or `None`:
     /// `ServerPlayNetworking.canSend(player, type)`, from the channels the
     /// game says that player's client takes. Outside a firing, or for a
@@ -2632,7 +2685,8 @@ impl StdHost {
 
     /// Whether the running firing carries a clicked block's state, a player's position, a block
     /// click's hands, a breaking player's game mode, pose, tags or main hand, a broken block's
-    /// tags, an attacked item frame, or the players' shift keys, blocks or visibility, so that
+    /// tags, an attacked item frame, or the players' shift keys, blocks or visibility, or is a
+    /// starting server's with its first resource manager, so that
     /// [`Self::note_unanswered_world_call`] has something to guard.
     pub fn holds_clicked_state(&self) -> bool {
         self.game_event.as_deref().is_some_and(|firing| {
@@ -2648,7 +2702,16 @@ impl StdHost {
                 || !firing.facade.player_shift_keys.is_empty()
                 || !firing.facade.player_block_positions.is_empty()
                 || !firing.facade.player_visibility.is_empty()
+                || crate::runtime::facade_resource_manager::holds_first(firing)
         })
+    }
+
+    /// Whether the running listener made no call without an answer that could have changed the
+    /// world or its data.
+    pub(crate) fn world_calls_settled(&self) -> bool {
+        self.game_event
+            .as_deref()
+            .is_some_and(|firing| !firing.world_call_unanswered)
     }
 
     /// Whether the players are still as the game read them for the running firing: the listener
@@ -2682,6 +2745,9 @@ impl StdHost {
     /// types count as much as the values: a `BlockPos` the mod made itself is no marker here.
     /// `BlockGetter`'s own three reads change no block (javap 26.3 lists them), nor does a call
     /// on a position or a hit.
+    ///
+    /// While a server starts, a call on any of the server's code or its commands may also have
+    /// been a reload (`facade_resource_manager.rs`).
     pub fn note_unanswered_world_call(
         &mut self,
         r: &MethodRef,
@@ -2690,6 +2756,14 @@ impl StdHost {
     ) {
         if !self.holds_clicked_state() {
             return;
+        }
+        if self
+            .game_event
+            .as_deref()
+            .is_some_and(crate::runtime::facade_resource_manager::holds_first)
+            && crate::runtime::facade_resource_manager::may_reload(r)
+        {
+            self.note_refused_call();
         }
         if crate::runtime::facade_frame::is_write(r)
             && receiver.is_some_and(|receiver| self.is_attacked_frame(receiver))
@@ -2978,6 +3052,14 @@ impl StdHost {
             }
             kind => kind,
         };
+        // A starting server's resource manager (`facade_resource_manager.rs`).
+        if matches!(kind, Facade::Server) && crate::runtime::facade_resource_manager::is_getter(r) {
+            let answer = self.starting_resource_manager(receiver, args);
+            if answer.is_some() {
+                self.resource_manager_reads += 1;
+            }
+            return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
+        }
         // The firing player's two interaction ranges (`facade_attributes.rs`).
         if let Facade::Player(uuid) = &kind
             && crate::runtime::facade_attributes::is_read(r)
@@ -5281,6 +5363,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn weapon_files_are_read_only_inside_the_starting_firing_that_carries_them() {
+        let files: WeaponFiles = vec![
+            ("demo:weapon_attributes/axe.json".to_owned(), b"{}".to_vec()),
+            ("demo:weapon_attributes/bow.json".to_owned(), vec![0, 0xff]),
+        ]
+        .into();
+        let firing = |event, weapon_files| {
+            let facade = EventFacade {
+                weapon_files,
+                ..EventFacade::default()
+            };
+            EventFiring::new(event, facade.into(), EventContext::default())
+        };
+        let read = |host: &mut StdHost, firing: &mut EventFiring| {
+            let listener = GameListener::fabric_in_jvm(firing.event, Value::Int(0)).unwrap();
+            let call = listener.enter(firing, host).unwrap().unwrap();
+            let read = host.starting_weapon_files();
+            listener.leave(call, firing, host);
+            assert_eq!(host.starting_weapon_files(), None, "after the listener");
+            read
+        };
+        let mut host = StdHost::new();
+        assert_eq!(host.starting_weapon_files(), None);
+        let mut starting = firing(GameEvent::ServerStarting, Some(Arc::clone(&files)));
+        for _ in 0..2 {
+            let carried = read(&mut host, &mut starting).expect("each listener reads them");
+            assert!(Arc::ptr_eq(&carried, &files));
+        }
+        drop(starting);
+        assert_eq!(Arc::strong_count(&files), 1, "the host keeps no copy");
+        // The next server verified none, and gets none of the last one's.
+        let mut next = firing(GameEvent::ServerStarting, None);
+        assert_eq!(read(&mut host, &mut next), None);
+        // Another event answers none, even if its façade carried some.
+        let mut started = firing(GameEvent::ServerStarted, Some(files));
+        assert_eq!(read(&mut host, &mut started), None);
     }
 
     #[test]

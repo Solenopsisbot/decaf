@@ -3,6 +3,8 @@
 use super::{HostKind, HostRef};
 
 pub(super) const OPS: &str = "net/minecraft/server/players/ServerOpList";
+pub(super) const RESOURCE_MANAGER: &str =
+    "net/minecraft/server/packs/resources/MultiPackResourceManager";
 pub(super) const SCOREBOARD: &str = "net/minecraft/server/ServerScoreboard";
 pub(super) const PLAY_LISTENER: &str = "net/minecraft/server/network/ServerGamePacketListenerImpl";
 pub(super) const LEVEL_RESOURCE: &str = "net/minecraft/world/level/storage/LevelResource";
@@ -17,6 +19,7 @@ pub(super) fn is_root(handle: &HostRef) -> bool {
 pub(super) fn owned_class(key: &str) -> Option<&'static str> {
     match key {
         "game/server-owned/ops" => Some(OPS),
+        "game/server-owned/resource-manager" => Some(RESOURCE_MANAGER),
         "game/server-owned/scoreboard" => Some(SCOREBOARD),
         _ if key.starts_with("game/server-owned/abilities/") => abilities_key(key),
         _ => {

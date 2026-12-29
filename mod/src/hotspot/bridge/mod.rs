@@ -81,6 +81,7 @@ pub(crate) mod vec3_trace;
 mod vec3_values;
 mod villager_gifts;
 mod voxel_shapes;
+pub(crate) mod weapon_files;
 mod wood_builders;
 mod worker_answers;
 mod worker_files;
@@ -88,7 +89,7 @@ pub use attachment_targets::player_cloned;
 #[cfg(test)]
 pub(crate) use live_translations::running_mod_call;
 pub(crate) use live_translations::{mod_call, native_body};
-use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
+use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, RESOURCE_MANAGER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
@@ -302,6 +303,8 @@ pub struct State {
     /// The event stacks made for the running listener, while one that keeps none runs
     /// (`stack_window`).
     stack_window: Option<Vec<i64>>,
+    /// The listener call that may read its firing's weapon files (`weapon_files.rs`).
+    weapon_window: Option<weapon_files::Window>,
     level_view_owner: Option<jni::objects::WeakRef>,
     /// How many times [`State::start_server`] started a server in this session. Every start
     /// after the first, and a start after a stop, is a second server (re-review MA1: an
@@ -448,6 +451,9 @@ pub struct SessionLedger {
     // Unlike the per-task windows, a registry observation must survive
     // destructive reads, task completion and off-thread refusals.
     registry_window: Option<Arc<AtomicBool>>,
+    // A rejected task can be running inline on the dispatch thread. We have no
+    // route or receiver at context_refusal, so it could have attempted a reload.
+    weapon_context: Option<Arc<AtomicBool>>,
     /// Some call was refused, on any thread. Never cleared (`registry_views.rs`).
     refused: bool,
     /// Per-execution-context counted-call totals read by `Counted.total()` (B8).
@@ -476,6 +482,12 @@ impl SessionLedger {
             self.registry_window
                 .get_or_insert_with(|| Arc::new(AtomicBool::new(true))),
         )
+    }
+
+    fn close_weapon_context(&mut self) {
+        if let Some(valid) = self.weapon_context.take() {
+            valid.store(false, Ordering::Release);
+        }
     }
 
     fn close_registry_window(&mut self) {
@@ -513,6 +525,7 @@ impl SessionLedger {
             teardown_targets: None,
             context_refusals: HashMap::new(),
             registry_window: None,
+            weapon_context: None,
             refused: false,
             context_counted: HashMap::new(),
             off_thread_refusals: Vec::new(),
@@ -977,6 +990,9 @@ enum Fast {
     Attachment(attachment_targets::FastAttachment),
     /// Fabric's registration of a mod's identified reload listener ([`reload_listeners`]).
     Reload(reload_listeners::FastReload),
+    /// The list of weapon files a server starting listener reads, or one of the files
+    /// ([`weapon_files`]).
+    Weapon(weapon_files::FastWeapon),
     /// `CommandSourceStack.sendSuccess`, whose supplier is Java ([`command_source::send_success`]).
     SendSuccess,
 }
@@ -1215,6 +1231,10 @@ fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
         .into_iter()
         .filter(|_| pinned)
         .map(|(id, op)| (id, Fast::Reload(op)));
+    let weapons = weapon_files::fast_rows(routes)
+        .into_iter()
+        .filter(|_| pinned)
+        .map(|(id, op)| (id, Fast::Weapon(op)));
     let send_success = routes
         .declared(
             command_source::COMMAND_SOURCE,
@@ -1229,6 +1249,7 @@ fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
         .chain(map_or_default)
         .chain(attachments)
         .chain(reloads)
+        .chain(weapons)
         .chain(send_success)
         .collect()
 }
@@ -2731,6 +2752,7 @@ impl State {
             player_pins: BTreeMap::new(),
             server_stopped: false,
             stack_window: None,
+            weapon_window: None,
             level_view_owner: None,
             servers_started: 0,
             deferred_pins: BTreeMap::new(),
@@ -4786,6 +4808,11 @@ impl State {
                 "direct FabricRegistryBuilder construction".into(),
             ));
         }
+        // `decaf.rt.WeaponFiles` makes these. Only its own `open()` answers for one, so a route
+        // that is handed one refuses it. A mod's own is linked by its constructor.
+        if cls == weapon_files::RESOURCE && !allow_unlinked_exact_shim {
+            return Err(Fail::Refuse(format!("unlinked {cls}")));
+        }
         if !allow_unlinked_exact_shim && is_verified_exact_shim(&cls) {
             return Err(Fail::Refuse(format!(
                 "stale cross-session exact shim {cls}"
@@ -5090,6 +5117,7 @@ impl State {
         if matches!(
             exact,
             OPS | SCOREBOARD
+                | RESOURCE_MANAGER
                 | PLAY_LISTENER
                 | LEVEL_RESOURCE
                 | ABILITIES
@@ -6753,7 +6781,13 @@ impl State {
             );
             if matches!(
                 carrier,
-                LEVEL_RESOURCE | OPS | SCOREBOARD | PLAY_LISTENER | ABILITIES | COMMAND_SOURCE
+                LEVEL_RESOURCE
+                    | OPS
+                    | SCOREBOARD
+                    | RESOURCE_MANAGER
+                    | PLAY_LISTENER
+                    | ABILITIES
+                    | COMMAND_SOURCE
             ) && !env
                 .call_static_method(
                     "decaf/rt/Carriers",
@@ -9604,6 +9638,7 @@ impl Backend {
         }
         // Last: a count made earlier would take the position back (`facade_block_position.rs`).
         self.host().count_block_position_reads();
+        self.host().count_resource_manager_reads();
         answer
     }
 
@@ -12886,6 +12921,11 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
         why: "26.3 ServerOpList -> StoredUserList -> Object, no interfaces or Object overrides, fdcd7c055 bytes checked",
     },
     ExactShimEntry {
+        class: RESOURCE_MANAGER,
+        pin: PinPolicy::Always("first manager of a starting server with verified weapon data"),
+        why: "26.3 MultiPackResourceManager inherits Object identity. Carriers checks all four shims. Fabric's missing implementation interface is counted.",
+    },
+    ExactShimEntry {
         class: SCOREBOARD,
         pin: PinPolicy::Always("MinecraftServer.scoreboard until server stop"),
         why: "26.3 ServerScoreboard -> Scoreboard -> Object, no interfaces or Object overrides, fdcd7c055 bytes checked",
@@ -13809,6 +13849,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
         if let Some(ledger) = ledger_for_session(tag_sid) {
             let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
             l.close_registry_window();
+            l.close_weapon_context();
             let event = AttributedEvent {
                 mod_ids,
                 stage,
@@ -13841,6 +13882,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
     let ledger = active_or_bootstrap_ledger();
     let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
     l.close_registry_window();
+    l.close_weapon_context();
     if is_reentrant {
         l.reentrant_refusals += 1;
     } else {
@@ -13975,6 +14017,11 @@ extern "system" fn call<'l>(
             }
             Some(Fast::Reload(op)) => {
                 if let Some(answer) = reload_listeners::fast(&mut env, id, op, &recv, &args) {
+                    return answer;
+                }
+            }
+            Some(Fast::Weapon(op)) => {
+                if let Some(answer) = weapon_files::fast(&mut env, id, op, &recv, &args) {
                     return answer;
                 }
             }

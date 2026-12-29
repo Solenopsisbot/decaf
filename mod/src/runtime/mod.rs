@@ -157,6 +157,7 @@ mod facade_distance;
 mod facade_frame;
 mod facade_held;
 mod facade_identity;
+mod facade_resource_manager;
 mod facade_saved_data;
 mod facade_server;
 mod facade_stance;
@@ -5583,6 +5584,8 @@ pub struct StdHost {
     game_event: Option<Box<events::EventFiring>>,
     /// Block positions answered and not counted yet (`facade_block_position.rs`).
     block_position_reads: usize,
+    /// Manager shims exposed without Fabric’s internal interface.
+    resource_manager_reads: usize,
     /// Identity of the last play login seen by this host. Clones of one JOIN share a token.
     last_client_join: Option<Arc<()>>,
     /// The client surface's registrations and current firing
@@ -6008,6 +6011,7 @@ impl StdHost {
             retained_shape_probes: false,
             game_event: None,
             block_position_reads: 0,
+            resource_manager_reads: 0,
             last_client_join: None,
             client: client_surface::ClientState::default(),
             render_objects: BTreeMap::new(),

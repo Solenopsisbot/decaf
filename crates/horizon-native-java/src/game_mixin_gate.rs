@@ -291,6 +291,10 @@ pub struct SelectedMixin {
     /// those of all the pin names, from the mods' own jars, are the ones read. Only
     /// [`StdHost::item_constructor_pinned`] reads it.
     pub(crate) item_constructor_pinned: bool,
+    /// It is one of the four Mixins of `facade_resource_manager::PINS` on that pin's target alone,
+    /// and its file and those of all the pin names, from the mods' own jars, are the ones read.
+    /// Only that module reads it.
+    pub(crate) first_manager: bool,
     /// Whether its field and static initializers do nothing the game could see.
     pub(crate) initializers: crate::inert_initializers::Initializers,
     /// Writes of CODEC in the handler refer only to fields declared by unrelated
@@ -663,8 +667,10 @@ impl Selection {
                 .collect();
             let separate_biome_codecs =
                 targets.contains(BIOME_CLASS) && biome_writes_are_separate(&summary, lookup);
+            let first_manager = crate::facade_resource_manager::pinned(&summary, &targets, lookup);
             let mut selected = SelectedMixin {
                 separate_biome_codecs,
+                first_manager,
                 mod_id: mod_id.to_owned(),
                 empty_mixin_chain: false,
                 appends_pose: false,
@@ -967,6 +973,7 @@ impl Selection {
         sink(b"game-mixin-selection-v35");
         crate::inert_initializers::feed_cache_schema(&mut sink);
         crate::item_constructors::feed_cache_schema(&mut sink);
+        crate::facade_resource_manager::feed_cache_schema(&mut sink);
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
             sink(name.as_bytes());
             sink(handler.as_bytes());
@@ -6423,6 +6430,7 @@ mod tests {
                 gift_map: false,
                 item_constructor_read: false,
                 item_constructor_pinned: false,
+                first_manager: false,
                 initializers: Default::default(),
                 separate_biome_codecs: false,
             };
@@ -6504,6 +6512,7 @@ mod tests {
                 ingredient_codec: false,
                 gift_map: false,
                 item_constructor_pinned: false,
+                first_manager: false,
                 initializers: Default::default(),
                 item_constructor_read: false,
                 separate_biome_codecs: false,
@@ -6593,6 +6602,7 @@ mod tests {
                 gift_map: false,
                 item_constructor_read: false,
                 item_constructor_pinned: false,
+                first_manager: false,
                 initializers: Default::default(),
                 separate_biome_codecs: false,
             };
@@ -6812,6 +6822,7 @@ mod tests {
                 gift_map: false,
                 item_constructor_read: false,
                 item_constructor_pinned: false,
+                first_manager: false,
                 initializers: Default::default(),
                 separate_biome_codecs: false,
             };
@@ -13357,6 +13368,7 @@ mod tests {
                     before.item_constructor_pinned,
                     after.item_constructor_pinned
                 );
+                assert_eq!(before.first_manager, after.first_manager);
                 assert_eq!(before.initializers, after.initializers);
                 assert_eq!(before.separate_biome_codecs, after.separate_biome_codecs);
                 assert_eq!(before.summary.members.len(), after.summary.members.len());
@@ -13560,7 +13572,7 @@ mod codec {
     use std::sync::atomic::AtomicBool;
 
     // Other builds wrote v35 and v36 with other fields. This layout has a number of its own.
-    const MAGIC: &[u8; 8] = b"DCGM0039";
+    const MAGIC: &[u8; 8] = b"DCGM0040";
 
     struct Encoder {
         intern: HashMap<String, u32>,
@@ -13775,6 +13787,7 @@ mod codec {
             self.bool(m.gift_map);
             self.bool(m.item_constructor_read);
             self.bool(m.item_constructor_pinned);
+            self.bool(m.first_manager);
             for stores in [&m.initializers.instance, &m.initializers.class] {
                 self.bool(stores.is_some());
                 if let Some(stores) = stores {
@@ -14240,6 +14253,7 @@ mod codec {
             let gift_map = self.bool()?;
             let item_constructor_read = self.bool()?;
             let item_constructor_pinned = self.bool()?;
+            let first_manager = self.bool()?;
             let mut stores = || {
                 Some(if self.bool()? {
                     Some(self.pairs()?)
@@ -14382,6 +14396,7 @@ mod codec {
                 gift_map,
                 item_constructor_read,
                 item_constructor_pinned,
+                first_manager,
                 initializers,
                 separate_biome_codecs,
                 summary: Arc::new(MixinSummary {

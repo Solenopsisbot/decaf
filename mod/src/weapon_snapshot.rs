@@ -4,7 +4,8 @@
 //! come only from the host's `PackType::ServerData` stack: never from a jar, a package or this
 //! crate, and a world whose packs change, add or hide one of the files gets no snapshot.
 //!
-//! The server data probe records a successful check. No Java answer reads it.
+//! The server data probe records a successful check, and the `SERVER_STARTING` firing carries the
+//! files (`EventFacade::weapon_files`). No Java answer reads them yet.
 
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};

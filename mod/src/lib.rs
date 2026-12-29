@@ -108,7 +108,7 @@ use runtime::brigadier::{
 use runtime::events::{
     ClickedState, EventContext, EventFacade, EventFiring, FacadeEntity, FacadeLevel,
     FacadeOriginal, FacadePlayer, GameEvent, GameListener, HeldItems, PhaseOrdering, ServerFacts,
-    dispatch_order,
+    WeaponFiles, dispatch_order,
 };
 use runtime::{ExecutionBudget, GameHookEffect, GameObject, NativeJar, StdHost};
 use serde_json::json;
@@ -995,7 +995,8 @@ impl Hooks for HorizonJava {
         // The content hooks normally ran before any server; a game that never asked them still
         // gets milestone 1's rows, just without content.
         self.ensure_jars(host.game_version());
-        let server_data = server_data_probe::read(host);
+        // The files stay out of `State`: they live in this call and the one firing it ends with.
+        let (server_data, weapon_files) = server_data_probe::read_with_weapon_files(host);
         log::info!(
             "{LOG}: server data at server start: {}",
             server_data_probe::describe(Some(&server_data))
@@ -1047,14 +1048,7 @@ impl Hooks for HorizonJava {
         drop(state);
         // Fabric's `SERVER_STARTING` and NeoForge's `ServerAboutToStartEvent` are the runtime's
         // one `server_starting` event, and both belong to this moment: before the worlds load.
-        self.fire_bridged(
-            Some(&mut *host),
-            Lifecycle::None,
-            GameEvent::ServerStarting,
-            event.dedicated,
-            EventContext::default(),
-            |_| true,
-        );
+        self.fire_server_starting(host, event.dedicated, weapon_files);
     }
 
     /// After the levels loaded, the spawn was prepared and the first save ran, before the server
@@ -2549,6 +2543,7 @@ impl HorizonJava {
             event,
             dedicated,
             context,
+            None,
             wanted,
         )
     }
@@ -2569,6 +2564,7 @@ impl HorizonJava {
             event,
             dedicated,
             context,
+            None,
             wanted,
         )
     }
@@ -2589,6 +2585,7 @@ impl HorizonJava {
             event,
             dedicated,
             context,
+            None,
             wanted,
         )
     }
@@ -2606,8 +2603,29 @@ impl HorizonJava {
         wanted: impl Fn(&GameListener) -> bool,
     ) -> Fired {
         self.fire_bridged_with_sounds(
-            server, None, None, lifecycle, event, dedicated, context, wanted,
+            server, None, None, lifecycle, event, dedicated, context, None, wanted,
         )
+    }
+
+    /// The one firing that carries `weapon_files`, read in the same hook call
+    /// (`server_data_probe.rs`).
+    fn fire_server_starting(
+        &self,
+        server: &mut dyn ServerHost,
+        dedicated: bool,
+        weapon_files: Option<WeaponFiles>,
+    ) {
+        self.fire_bridged_with_sounds(
+            Some(server),
+            None,
+            None,
+            Lifecycle::None,
+            GameEvent::ServerStarting,
+            dedicated,
+            EventContext::default(),
+            weapon_files,
+            |_| true,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2620,6 +2638,7 @@ impl HorizonJava {
         event: GameEvent,
         dedicated: bool,
         mut context: EventContext,
+        weapon_files: Option<WeaponFiles>,
         wanted: impl Fn(&GameListener) -> bool,
     ) -> Fired {
         let mut state = self.lock();
@@ -2629,6 +2648,7 @@ impl HorizonJava {
         }
         let mut facade = state.facade();
         facade.dedicated = dedicated;
+        facade.weapon_files = weapon_files;
         if let Some(host) = server.as_deref().or(sound_server.as_deref()) {
             sound::populate_context_sound_facts(host, &facade, &mut context);
             // The clicking player's reach, for `getAttributeValue` (`facade_attributes.rs`).

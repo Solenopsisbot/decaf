@@ -23058,6 +23058,64 @@ fn container_and_tag_codecs_reach_component_builders() {
     });
 }
 
+/// `decaf.rt.WeaponFiles` on the pinned shims, behind a Java stand-in for the bridge's `call`
+/// native: a fixture class with Better Combat's names gets a new sorted map of new `Resource`s whose
+/// streams give the snapshot's bytes, and any other caller, selector, firing or row is refused.
+/// With `DECAF_BETTER_COMBAT_JAR` the class of Better Combat 3.2.2 must be the pinned one.
+#[test]
+fn better_combats_weapon_files_are_listed_for_its_own_call_only() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let Some(libs) = real_libs_dir() else {
+        return;
+    };
+    let s = surface();
+    let work = s.dir.join("weapon-files");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/weapon_files");
+    // The stand-ins come before the runtime they replace three classes of. The mod's class is left
+    // out: only the stand-in loader may define it.
+    let cp = std::env::join_paths([
+        work.join("stub"),
+        work.join("check"),
+        s.dir.join("runtime"),
+        dir.join("shims.jar"),
+        libs.join("datafixerupper-10.0.21.jar"),
+        libs.join("slf4j-api-2.0.17.jar"),
+        libs.join("logging-1.7.12.jar"),
+    ])
+    .unwrap();
+    for part in ["stub", "check", "mod"] {
+        fs::create_dir_all(work.join(part)).unwrap();
+        run(Command::new("javac")
+            .args(["--release", "25", "-implicit:none", "-cp"])
+            .arg(&cp)
+            .arg("-d")
+            .arg(work.join(part))
+            .args(walk(&fixtures.join(part))));
+    }
+    let mut check = Command::new("java");
+    check
+        .arg("-cp")
+        .arg(&cp)
+        .arg("decaf.rt.WeaponFilesCheck")
+        .arg(dir.join("facts.txt"))
+        .arg(work.join("mod"));
+    if let Some(jar) = std::env::var_os("DECAF_BETTER_COMBAT_JAR") {
+        check.arg(jar);
+    }
+    let out = check.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.lines().any(|line| line.starts_with("ok")),
+        "{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// `decaf.rt.MiningSpeeds` on the pinned shims, behind a Java stand-in for the bridge's `call`
 /// native: a fixture override's speed is read whatever number its config has, and one that reads
 /// the block, throws, or changes a block it is not the tool for is refused. With
