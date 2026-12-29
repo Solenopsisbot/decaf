@@ -1781,6 +1781,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.component_states_mut()
     }
 
+    fn mod_translation(&self, value: &Value) -> Option<String> {
+        self.inner.mod_translation(value)
+    }
+
     fn feedback_calls_supplier(&self, source: &Value, broadcast: bool) -> Option<Option<bool>> {
         self.inner.feedback_calls_supplier(source, broadcast)
     }

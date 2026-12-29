@@ -3,7 +3,7 @@
 use crate::runtime::{
     BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactJar, FabricExactMod, FabricExactOrigin,
     FabricJarKind, Host, LinkedClassTable, MethodRef, MixinInjectionPlan, MixinSide,
-    MixinSkipReason, NativeJar, StdHost, dependencies, is_platform_class,
+    MixinSkipReason, ModLanguage, NativeJar, StdHost, dependencies, is_platform_class,
     run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
@@ -1852,6 +1852,14 @@ fn resolve(
             Err(why) => eprintln!("decaf: the default language stays counted: {why}"),
         }
     }
+    // What Fabric adds to a dedicated server's language from the selected mods' own files.
+    if side == "SERVER" && loader_exact {
+        match ModLanguage::of(&providers) {
+            Ok(Some(language)) => host.set_server_mod_language(language),
+            Ok(None) => {}
+            Err(why) => eprintln!("decaf: the mods' language files stay counted: {why}"),
+        }
+    }
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();
@@ -2269,15 +2277,16 @@ fn read_hooks(env: &mut JNIEnv, method: &str) -> Result<Vec<LaunchHook>, String>
 
 /// Run hook `index` of `Entrypoints.<method>`; `Some` is why it failed.
 fn run_hook(env: &mut JNIEnv, method: &str, index: usize) -> Result<Option<String>, String> {
-    let thrown = env
-        .call_static_method(
+    let thrown = crate::hotspot::bridge::mod_call(|| {
+        env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             method,
             "(I)Ljava/lang/String;",
             &[JValue::Int(index as i32)],
         )
-        .and_then(|v| v.l())
-        .map_err(|_| crate::hotspot::java_error(env))?;
+    })
+    .and_then(|v| v.l())
+    .map_err(|_| crate::hotspot::java_error(env))?;
     if thrown.is_null() {
         return Ok(None);
     }
@@ -2501,8 +2510,8 @@ pub fn invoke<'l>(
         })
         .map_err(|e| format!("client entrypoint thread: {e:?}"))?;
     registration_phase(Some(kind))?;
-    let result = env
-        .call_static_method(
+    let result = crate::hotspot::bridge::mod_call(|| {
+        env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "invoke",
             "(Ljava/lang/String;Ljava/lang/String;IZ)Ljava/lang/String;",
@@ -2513,7 +2522,8 @@ pub fn invoke<'l>(
                 JValue::Bool(u8::from(render)),
             ],
         )
-        .map_err(|_| crate::hotspot::java_error(env));
+    })
+    .map_err(|_| crate::hotspot::java_error(env));
     registration_phase(None)?;
     result
 }

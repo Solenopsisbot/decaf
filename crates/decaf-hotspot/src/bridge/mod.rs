@@ -48,6 +48,7 @@ mod item_templates;
 mod item_values;
 mod lanes;
 pub mod launch_notes;
+mod live_translations;
 pub(crate) mod mining_speed;
 mod mob_categories;
 mod own_tag_ints;
@@ -82,6 +83,9 @@ mod wood_builders;
 mod worker_answers;
 mod worker_files;
 pub use attachment_targets::player_cloned;
+#[cfg(test)]
+pub(crate) use live_translations::running_mod_call;
+pub(crate) use live_translations::{mod_call, native_body};
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
@@ -123,7 +127,7 @@ use routes::{DfuCodecCall, Keeps, Route, Routes};
 pub use routes::{RouteKind, RouteSpec};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 /// Why a call could not be answered.
@@ -266,6 +270,8 @@ pub struct State {
     /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
     /// `ItemAttributeModifiers.Display.Default` instance of the session.
     item_values: item_values::Session,
+    /// The translations with arguments whose text is known here (`live_translations.rs`).
+    translations: live_translations::Translations,
     /// The numbers of the `Vec3`s a mod built, by handle (`vec3_values.rs`).
     vec3: vec3_values::Coordinates,
     /// Whether a mod's `putInt` may still be kept (`own_tag_ints.rs`).
@@ -1418,6 +1424,8 @@ pub fn enter_task_window(
 /// Pop the innermost `TaskWindow` and return its accumulated `(counted_calls, refusals)` snapshot
 /// from the session's durable ledger (Stage 1, B8, M8, M15).
 pub fn exit_task_window(session_id: u64, task_id: u64) -> Option<(u64, Vec<String>)> {
+    // The task's body is over, and its answer is not yet with whoever waits for it.
+    live_translations::note_return();
     TASK_WINDOW_STACK.with(|stack| {
         let mut s = stack.borrow_mut();
         let frame = s.last()?;
@@ -2617,6 +2625,7 @@ impl State {
     /// 26.3 index.
     pub(crate) fn withdraw_unpinned_game_names(&mut self) {
         self.backend.host().withdraw_client_default_language();
+        self.backend.host().withdraw_server_mod_language();
         self.backend
             .host()
             .withdraw_fabric_builtin_root("minecraft");
@@ -2699,6 +2708,7 @@ impl State {
             row_writers: Vec::new(),
             vanilla_materials: [None; 9],
             item_values: item_values::Session::default(),
+            translations: live_translations::Translations::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
             empty_stack: empty_stack::EmptyStack::default(),
@@ -3970,6 +3980,7 @@ impl State {
         self.stored_strings.remove(&id);
         self.stored_doubles.remove(&id);
         self.vec3.released(id);
+        self.translations.released(id);
         self.block_items.release(id);
         self.attachment_handlers
             .retain(|(builder, _), _| *builder != id);
@@ -8358,6 +8369,9 @@ impl State {
             }
             _ => None,
         };
+        if let Some(answer) = self.live_translation(env, &route, receiver.as_ref())? {
+            return Ok(answer);
+        }
         if self.root_walk == root_stream::Walk::Issued
             && root_stream::delegating(&route)
             && let Some(answer) = self.root_forward(env, &route, recv, args)?
@@ -8813,6 +8827,7 @@ impl State {
         self.backend.host().clear_tool_material();
         self.backend.account_registration_effects(&route);
         let answer = answer?;
+        self.translation_made(env, &route, raw_arguments, &answer)?;
         // Counted above, and still counted: only what the call returns is known.
         if self.place_settings_returns_receiver(&route, receiver.as_ref(), &args, &answer) {
             return Ok(Produced::GlobalObject(env.new_local_ref(recv)?));
@@ -13802,6 +13817,7 @@ extern "system" fn call<'l>(
         if mining_speed::measuring()
             && let Some(answer) = mining_speed::answer(&mut env, id, &recv, &args)
         {
+            live_translations::note_fast_call();
             return answer;
         }
         // w1220 P5 re-check (R-P1-2): a fast path is an answer path too. If the note cannot
@@ -13815,6 +13831,7 @@ extern "system" fn call<'l>(
             .is_ok()
         });
         if fast.is_some() {
+            live_translations::note_fast_call();
             let kind = if due {
                 Crossing::FastNoted
             } else {
@@ -14010,12 +14027,14 @@ fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) 
                     )?;
                     return Ok(None);
                 }
-                env.call_method(
-                    &action,
-                    "accept",
-                    "(Ljava/lang/Object;)V",
-                    &[JValue::Object(&value)],
-                )?;
+                mod_call(|| {
+                    env.call_method(
+                        &action,
+                        "accept",
+                        "(Ljava/lang/Object;)V",
+                        &[JValue::Object(&value)],
+                    )
+                })?;
                 env.delete_local_ref(action)?;
                 Ok(Some(value))
             } else {
@@ -14027,9 +14046,9 @@ fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) 
                     )?;
                     return Ok(None);
                 }
-                let made = env
-                    .call_method(&factory, "get", "()Ljava/lang/Object;", &[])?
-                    .l()?;
+                let made =
+                    mod_call(|| env.call_method(&factory, "get", "()Ljava/lang/Object;", &[]))?
+                        .l()?;
                 env.delete_local_ref(factory)?;
                 Ok(Some(made))
             }

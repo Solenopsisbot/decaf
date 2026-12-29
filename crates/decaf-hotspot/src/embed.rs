@@ -1032,18 +1032,19 @@ pub fn run_client_tasks(env: &mut JNIEnv<'_>) -> Vec<ListenerOutcome> {
             outcomes.push(Err(count("Minecraft.submit task has no runner".into())));
             continue;
         };
-        let run = env
-            .call_static_method(
+        let run = bridge::mod_call(|| {
+            env.call_static_method(
                 "decaf/rt/neoforge/Lifecycle",
                 "runWork",
                 "(Ljava/lang/Runnable;Ljava/util/concurrent/CompletableFuture;)V",
                 &[pin.runner.as_obj().into(), pin.future.as_obj().into()],
             )
-            .map(|_| horizon_native_java::events::ListenerRun {
-                ran: true,
-                stop: false,
-            })
-            .map_err(|_| crate::java_error(env));
+        })
+        .map(|_| horizon_native_java::events::ListenerRun {
+            ran: true,
+            stop: false,
+        })
+        .map_err(|_| crate::java_error(env));
         outcomes.push(run);
     }
 }
@@ -1226,7 +1227,8 @@ fn run_one(
         firing: &mut *firing,
         call: Some(entered),
     };
-    let result = call(&leave.call.as_ref().expect("entered").arguments);
+    let arguments = &leave.call.as_ref().expect("entered").arguments;
+    let result = bridge::mod_call(|| call(arguments));
     drop(leave);
     // After `leave`, which puts back what the call did to the host's copy of the firing: the
     // interpreter decides after it too (`run_game_listener`).
@@ -1827,10 +1829,13 @@ mod tests {
             horizon_native_java::events::EventContext::default(),
         );
         let mut calls = 0;
+        // Each listener's run is a `mod_call` of its own: what one answered is out of its hands.
+        let mut runs = Vec::new();
         // The counts are read inside `admitted`: the bridge answers only a thread it let in.
         let (outcomes, counted) = bridge::admitted(|| {
             let outcomes = run_batch(&listeners, &mut firing, |_, _| {
                 calls += 1;
+                runs.push(bridge::running_mod_call());
                 if calls == 2 {
                     panic!("a panic in Decaf's Rust");
                 }
@@ -1845,6 +1850,11 @@ mod tests {
             stop: false,
         };
         assert_eq!(calls, 3, "the batch went on after the panic");
+        assert!(
+            runs[0] > 0 && runs[0] < runs[1] && runs[1] < runs[2],
+            "{runs:?}"
+        );
+        assert_eq!(bridge::running_mod_call(), 0);
         assert_eq!(outcomes.len(), 3);
         assert_eq!(outcomes[0], Ok(ran), "{outcomes:?}");
         let why = outcomes[1].clone().unwrap_err();
