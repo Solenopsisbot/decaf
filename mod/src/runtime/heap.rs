@@ -3844,6 +3844,7 @@ mod tests {
             // Refusals at the pose interface set a bool, independent of the player object.
             "pose_input_asked",
             "block_position_reads", // Pending count only, no references to players or positions.
+            "resource_manager_reads", // Pending count only, no server or manager references.
             // Static registry ids and hook state, and a method plus two offsets.
             "root_additions",
             "unrun_root_entries",
