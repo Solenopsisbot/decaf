@@ -6,8 +6,9 @@
 //! its real fields, as `item_values.rs` does for its records. It is a value: one a mod keeps stays
 //! what it was after the player leaves, and `isOp` asks about the pair it holds.
 //!
-//! `nameAndId()` makes a new record on each call, as 26.3 does. Its `UUID` and `String` are new
-//! too, where 26.3 hands out the profile's own: equal, but not the same object as another read's.
+//! `nameAndId()` makes a new record on each call, as 26.3 does. Its components come from the login's
+//! profile. Player.<init> and readAdditionalSaveData set the entity UUID from that profile,
+//! and PlayerList.respawn passes the same profile to the replacement player.
 //!
 //! Which player may be answered, and whether they are an operator, is the host's
 //! (`horizon-native-java` `facade_identity.rs`). The record's other constructors, its JSON
@@ -44,38 +45,56 @@ fn new_uuid<'l>(env: &mut JNIEnv<'l>, uuid: u128) -> Result<JObject<'l>, Fail> {
     )?)
 }
 
+pub(super) struct Profile {
+    id: GlobalRef,
+    name: Option<(String, GlobalRef)>,
+}
+
 impl State {
-    /// Shared by boxed and object lanes. As for other stored fields, the handle
-    /// release drops this reference. Equal UUIDs on new player objects are independent.
+    fn player_profile(
+        &mut self,
+        env: &mut JNIEnv,
+        receiver: i64,
+        bits: u128,
+    ) -> Result<&mut Profile, Fail> {
+        let Some(Value::Host(player)) = self.handles.get(receiver) else {
+            return Err(Fail::Refuse("unknown player handle".into()));
+        };
+        let Some((uuid, (session, _))) = player_key_life(player.key()) else {
+            return Err(Fail::Refuse("unknown player login".into()));
+        };
+        if uuid != bits || session == 0 || self.server_stopped {
+            return Err(Fail::Refuse("player profile does not match a login".into()));
+        }
+        Ok(match self.player_profiles.entry((uuid, session)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let object = new_uuid(env, bits)?;
+                e.insert(Profile {
+                    id: env.new_global_ref(object)?,
+                    name: None,
+                })
+            }
+        })
+    }
+
     pub(super) fn player_uuid<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         receiver: i64,
         bits: u128,
     ) -> Result<JObject<'l>, Fail> {
-        if let Some((known, object)) = self.player_uuids.get(&receiver) {
-            if *known != bits {
-                return Err(Fail::Refuse(
-                    "player UUID changed on a live receiver".into(),
-                ));
-            }
-            return Ok(env.new_local_ref(object.as_obj())?);
-        }
-        let object = new_uuid(env, bits)?;
-        self.player_uuids
-            .insert(receiver, (bits, env.new_global_ref(&object)?));
-        Ok(object)
+        let profile = self.player_profile(env, receiver, bits)?;
+        Ok(env.new_local_ref(&profile.id)?)
     }
 }
 
-/// `new NameAndId(uuid, name)` through its own constructor route, with the state released.
+/// Construct the new record with the state released. Both components stay rooted by the locals.
 pub(super) fn new_name_and_id<'l>(
     env: &mut JNIEnv<'l>,
-    uuid: u128,
-    name: &str,
+    id: JObject<'l>,
+    name: JObject<'l>,
 ) -> Result<JObject<'l>, Fail> {
-    let id = new_uuid(env, uuid)?;
-    let name = env.new_string(name)?;
     // A counted constructor would leave the record without its fields.
     let before = item_values::counted_total(env)?;
     let made = env.new_object(
@@ -157,7 +176,24 @@ impl State {
             if arity != 0 {
                 return Ok(None);
             }
-            Produced::ItemValue(Call::NameAndId { uuid, name })
+            let Some(handle) = self.handles.id(receiver) else {
+                return Ok(None);
+            };
+            let profile = self.player_profile(env, handle, uuid)?;
+            if profile.name.is_none() {
+                let string = env.new_string(&name)?;
+                profile.name = Some((name.clone(), env.new_global_ref(string)?));
+            }
+            let Some((known, string)) = &profile.name else {
+                return Ok(None);
+            };
+            if known != &name {
+                return Ok(None);
+            }
+            Produced::ItemValue(Call::NameAndId {
+                uuid: env.new_local_ref(&profile.id)?,
+                name: env.new_local_ref(string)?,
+            })
         } else if r.owner == PLAYER_LIST {
             if arity != 1 {
                 return Ok(None);
@@ -499,6 +535,23 @@ mod tests {
             let first = name_and_id(env, &player).unwrap();
             let second = name_and_id(env, &player).unwrap();
             assert!(!env.is_same_object(&first, &second).unwrap());
+            let get_uuid = |env: &mut JNIEnv<'_>, player: &JObject| {
+                let id = env
+                    .call_method(player, "getUUID", "()Ljava/util/UUID;", &[])
+                    .unwrap()
+                    .l()
+                    .unwrap();
+                env.new_global_ref(id).unwrap()
+            };
+            let login = get_uuid(env, &player);
+            for (field, desc) in [("id", UUID_DESC), ("name", STRING_DESC)] {
+                let a = env.get_field(&first, field, desc).unwrap().l().unwrap();
+                let b = env.get_field(&second, field, desc).unwrap().l().unwrap();
+                assert!(env.is_same_object(&a, &b).unwrap());
+                if field == "id" {
+                    assert!(env.is_same_object(&login, &a).unwrap());
+                }
+            }
             let same = env
                 .call_method(
                     &first,
@@ -548,12 +601,21 @@ mod tests {
             // After a respawn the old body still holds the login's profile. After a relog it
             // refuses, while the record a mod kept is a value and still names the player.
             set_firing(1, 1, Some(true));
-            name_and_id(env, &player).unwrap();
+            let replacement = encode(env, HostKind::GameEntity, &key("1.1"), PLAYER);
+            let next_id = get_uuid(env, &replacement);
+            assert!(env.is_same_object(&login, &next_id).unwrap());
+            let prior = name_and_id(env, &player).unwrap();
+            let prior_id = env.get_field(&prior, "id", UUID_DESC).unwrap().l().unwrap();
+            assert!(env.is_same_object(&login, &prior_id).unwrap());
             set_firing(2, 0, Some(true));
             let answer = name_and_id(env, &player);
             assert!(refused(env, answer));
             let relogged = encode(env, HostKind::GameEntity, &key("2.0"), PLAYER);
-            name_and_id(env, &relogged).unwrap();
+            let new_id = get_uuid(env, &relogged);
+            assert!(!env.is_same_object(&login, &new_id).unwrap());
+            let fresh = name_and_id(env, &relogged).unwrap();
+            let fresh_id = env.get_field(&fresh, "id", UUID_DESC).unwrap().l().unwrap();
+            assert!(env.is_same_object(&new_id, &fresh_id).unwrap());
             assert!(is_op(env, &list, &first).unwrap());
 
             // JourneyMap's next question, `isShiftKeyDown()` of every listed player. The shim

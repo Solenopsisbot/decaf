@@ -6,8 +6,9 @@
 //! its real fields, as `item_values.rs` does for its records. It is a value: one a mod keeps stays
 //! what it was after the player leaves, and `isOp` asks about the pair it holds.
 //!
-//! `nameAndId()` makes a new record on each call, as 26.3 does. Its `UUID` and `String` are new
-//! too, where 26.3 hands out the profile's own: equal, but not the same object as another read's.
+//! `nameAndId()` makes a new record on each call, as 26.3 does. Its components come from the login's
+//! profile. Player.<init> and readAdditionalSaveData set the entity UUID from that profile,
+//! and PlayerList.respawn passes the same profile to the replacement player.
 //!
 //! Which player may be answered, and whether they are an operator, is the host's
 //! (`horizon-native-java` `facade_identity.rs`). The record's other constructors, its JSON
@@ -44,38 +45,56 @@ fn new_uuid<'l>(env: &mut JNIEnv<'l>, uuid: u128) -> Result<JObject<'l>, Fail> {
     )?)
 }
 
+pub(super) struct Profile {
+    id: GlobalRef,
+    name: Option<(String, GlobalRef)>,
+}
+
 impl State {
-    /// Shared by boxed and object lanes. As for other stored fields, the handle
-    /// release drops this reference. Equal UUIDs on new player objects are independent.
+    fn player_profile(
+        &mut self,
+        env: &mut JNIEnv,
+        receiver: i64,
+        bits: u128,
+    ) -> Result<&mut Profile, Fail> {
+        let Some(Value::Host(player)) = self.handles.get(receiver) else {
+            return Err(Fail::Refuse("unknown player handle".into()));
+        };
+        let Some((uuid, (session, _))) = player_key_life(player.key()) else {
+            return Err(Fail::Refuse("unknown player login".into()));
+        };
+        if uuid != bits || session == 0 || self.server_stopped {
+            return Err(Fail::Refuse("player profile does not match a login".into()));
+        }
+        Ok(match self.player_profiles.entry((uuid, session)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let object = new_uuid(env, bits)?;
+                e.insert(Profile {
+                    id: env.new_global_ref(object)?,
+                    name: None,
+                })
+            }
+        })
+    }
+
     pub(super) fn player_uuid<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         receiver: i64,
         bits: u128,
     ) -> Result<JObject<'l>, Fail> {
-        if let Some((known, object)) = self.player_uuids.get(&receiver) {
-            if *known != bits {
-                return Err(Fail::Refuse(
-                    "player UUID changed on a live receiver".into(),
-                ));
-            }
-            return Ok(env.new_local_ref(object.as_obj())?);
-        }
-        let object = new_uuid(env, bits)?;
-        self.player_uuids
-            .insert(receiver, (bits, env.new_global_ref(&object)?));
-        Ok(object)
+        let profile = self.player_profile(env, receiver, bits)?;
+        Ok(env.new_local_ref(&profile.id)?)
     }
 }
 
-/// `new NameAndId(uuid, name)` through its own constructor route, with the state released.
+/// Construct the new record with the state released. Both components stay rooted by the locals.
 pub(super) fn new_name_and_id<'l>(
     env: &mut JNIEnv<'l>,
-    uuid: u128,
-    name: &str,
+    id: JObject<'l>,
+    name: JObject<'l>,
 ) -> Result<JObject<'l>, Fail> {
-    let id = new_uuid(env, uuid)?;
-    let name = env.new_string(name)?;
     // A counted constructor would leave the record without its fields.
     let before = item_values::counted_total(env)?;
     let made = env.new_object(
@@ -157,7 +176,24 @@ impl State {
             if arity != 0 {
                 return Ok(None);
             }
-            Produced::ItemValue(Call::NameAndId { uuid, name })
+            let Some(handle) = self.handles.id(receiver) else {
+                return Ok(None);
+            };
+            let profile = self.player_profile(env, handle, uuid)?;
+            if profile.name.is_none() {
+                let string = env.new_string(&name)?;
+                profile.name = Some((name.clone(), env.new_global_ref(string)?));
+            }
+            let Some((known, string)) = &profile.name else {
+                return Ok(None);
+            };
+            if known != &name {
+                return Ok(None);
+            }
+            Produced::ItemValue(Call::NameAndId {
+                uuid: env.new_local_ref(&profile.id)?,
+                name: env.new_local_ref(string)?,
+            })
         } else if r.owner == PLAYER_LIST {
             if arity != 1 {
                 return Ok(None);

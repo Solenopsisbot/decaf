@@ -266,7 +266,10 @@ pub(crate) enum Call<'l> {
     /// `ResolvableFloat.fromKey(key)`: `new ResolvableFloat.Reference(key)` (offsets 0..8).
     FloatFromKey { key: JObject<'l> },
     /// `Player.nameAndId()`: `new NameAndId(gameProfile)` (`player_identity.rs`).
-    NameAndId { uuid: u128, name: String },
+    NameAndId {
+        uuid: JObject<'l>,
+        name: JObject<'l>,
+    },
 }
 
 /// The host's counted-call total, read with the state borrowed.
@@ -601,7 +604,7 @@ impl<'l> Call<'l> {
                 }
                 Ok(made)
             }
-            Self::NameAndId { uuid, name } => player_identity::new_name_and_id(env, uuid, &name),
+            Self::NameAndId { uuid, name } => player_identity::new_name_and_id(env, uuid, name),
         }
     }
 }

@@ -365,8 +365,8 @@ pub struct State {
     /// The Java `Double` each stored-double route last answered (`CustomValueImpl#getAsNumber()`),
     /// by receiver handle and route: `(route, bits, double)`.
     stored_doubles: HashMap<i64, Vec<(i32, u64, GlobalRef)>>,
-    /// Entity.getUUID returns a field on a particular player, not an interned value.
-    player_uuids: HashMap<i64, (u128, GlobalRef)>,
+    /// GameProfile components shared by the lives of each login on this server.
+    player_profiles: HashMap<(u128, u32), player_identity::Profile>,
     block_items: block_items::References,
     /// H6 review round 2 (docs/hotspot/sandbox.md, "File streams"): the streams one of whose
     /// calls was counted, by marker, with the file each may write. What such a stream holds
@@ -2732,7 +2732,7 @@ impl State {
             poison_counts_total: 0,
             report_refused: None,
             stored_strings: HashMap::new(),
-            player_uuids: HashMap::new(),
+            player_profiles: HashMap::new(),
             stored_doubles: HashMap::new(),
             block_items: block_items::References::default(),
             counted_streams: HashMap::new(),
@@ -3629,6 +3629,7 @@ impl State {
         );
         self.release_server_handles(&ids);
         self.player_pins.clear();
+        self.player_profiles.clear();
         self.drop_attachment_lives();
         ids.len()
     }
@@ -3650,6 +3651,7 @@ impl State {
             }
         });
         self.release_server_handles(&ids);
+        self.player_profiles.clear();
         self.drop_attachment_lives();
     }
 
@@ -3966,7 +3968,6 @@ impl State {
     fn handle_released(&mut self, id: i64) {
         self.live_lambdas.remove(&id);
         self.stored_strings.remove(&id);
-        self.player_uuids.remove(&id);
         self.stored_doubles.remove(&id);
         self.vec3.released(id);
         self.block_items.release(id);
@@ -4933,6 +4934,18 @@ impl State {
             && self.handles.get(id) != Some(value)
         {
             self.backend.raw_component_builders.remove(h.key());
+        }
+        if !self.player_profiles.is_empty()
+            && let Value::Host(h) = value
+            && h.kind() == HostKind::GameEntity
+            && let Some((uuid, (session, _))) = player_key_life(h.key())
+            && self.player_profiles.contains_key(&(uuid, session))
+            && !self.player_pins.get(&uuid).is_some_and(|p| p.life.0 == session && p.object.is_some())
+            && self.handles.ids_where(|v| matches!(v, Value::Host(p)
+                if p.kind() == HostKind::GameEntity &&
+                matches!(player_key_life(p.key()), Some((id, (login, _))) if id == uuid && login == session))).is_empty()
+        {
+            self.player_profiles.remove(&(uuid, session));
         }
         self.backend.host().release(value);
     }
