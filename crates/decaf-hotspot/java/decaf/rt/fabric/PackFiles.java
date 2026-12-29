@@ -7,6 +7,7 @@ import decaf.rt.Placeholders;
 import decaf.rt.sandbox.Boundary;
 import decaf.rt.sandbox.JarRoots;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.classfile.ClassBuilder;
 import java.lang.classfile.ClassElement;
 import java.lang.classfile.ClassFile;
@@ -104,7 +105,7 @@ public final class PackFiles {
     /**
      * Fusion 1.3.17: {@code @ModifyVariable(method = "create", at = @At("STORE"), ordinal = 0)}. Its
      * handler gets the mod's root paths and may add an overrides folder a root's {@code pack.mcmeta}
-     * names. It answers its argument itself when no root has that file.
+     * names. It answers its argument itself when no root has that file, or none names a folder.
      */
     private static final String FUSION = "com.supermartijn642.fusion.mixin.fabric.ModNioPackResourcesMixin";
     // The plugin's preApply and postApply do nothing.
@@ -112,6 +113,26 @@ public final class PackFiles {
             FUSION, "4a6e7360cc85bfabb465b092202718e3fe1bad605e5cd8a3f2bb8946da0d497c",
             "com.supermartijn642.fusion.mixin.FusionMixinPlugin",
                     "1b93a8da1bb4ab24cb14f6f453051714844324fd235f10eb39d9727157463bba");
+
+    private static final String RESOURCE_METADATA = "net/minecraft/server/packs/resources/ResourceMetadata";
+    private static final String FROM_JSON_STREAM = "(Ljava/io/InputStream;)L" + RESOURCE_METADATA + ";";
+    private static final String SECTION_TYPE = "net/minecraft/server/packs/metadata/MetadataSectionType";
+    /**
+     * The surface with the game types whose 26.3 bodies {@code PackMetadataGson} follows. Each is
+     * {@code owner.class}, and none may have a Mixin.
+     */
+    private static final Map<String, String> METADATA_SHIMS = Map.of(
+            RESOURCE_METADATA + ".class", "883edad75d613d42b63e8320647c13f3f326584083f84acee66b1a0137671920",
+            RESOURCE_METADATA + "$2.class", "bfa83e47d4a1e2e6c1a8228200af74a3c1494bd58a77843c26d64665775b416b",
+            SECTION_TYPE + ".class", "25b6dcfe357684b68714b506b2fe6abd4ea939d00bcbe102ac1f074aa85e2bbf",
+            "net/minecraft/util/GsonHelper.class",
+                    "e91829d622e7a9235e0710ddbd09fb86895fe6607a48cc8ac5dee4b530f030fd");
+    /** Its {@code TYPE}, the one the handler asks for, is made with {@link #FUSION_KEY}. */
+    private static final String FUSION_SECTION = "com/supermartijn642/fusion/resources/FusionPackMetadataSection";
+    public static final String FUSION_KEY = "fusion";
+    private static final Map<String, String> SECTION_PINS = Map.of(FUSION_SECTION.replace('/', '.'),
+            "55204ef1baef4d88630d7f940e9f1e48639155906fbe388cb09057a48b48c44d");
+    private static final ClassDesc METADATA = ClassDesc.of("decaf.rt.mixin.impl.PackMetadataGson");
 
     /** CreativeCore 2.14.25: an interface with invokers for {@code getPath} and {@code getFilename}. */
     private static final String ACCESSOR = "team.creative.creativecore.mixin.ModNioResourcePackAccessor";
@@ -313,6 +334,19 @@ public final class PackFiles {
      */
     static CodeElement rewrite(CodeBuilder code, String source, int offset, CodeElement element, String roots) {
         if (!(element instanceof Instruction) || !source.startsWith(PACK)) return element;
+        // The answer only goes from the first of these calls to the second, through a local.
+        if (roots != null && source.equals(PACK + "#" + roots)) {
+            if (calls(element, RESOURCE_METADATA, "fromJsonStream")) {
+                code.invokestatic(METADATA, "fromJsonStream", MethodTypeDesc.of(CD_Object, CD_InputStream));
+                return null;
+            }
+            if (calls(element, RESOURCE_METADATA, "getSection")) {
+                // Fusion's TYPE was read, so its class is initialized as on Fabric.
+                code.pop().invokestatic(METADATA, "getSection",
+                        MethodTypeDesc.of(ClassDesc.of("java.util.Optional"), CD_Object));
+                return null;
+            }
+        }
         switch (source.substring(PREFIX.length())) {
             case "ModNioPackResources#<clinit>" -> {
                 if (offset == 17 && calls(element, "java/nio/file/FileSystems", "getDefault")) {
@@ -451,6 +485,44 @@ public final class PackFiles {
         if (value.getClass().getClassLoader() instanceof ModClassLoader origin && origin != Driver.loader) {
             throw Bridge.refuse("retired Fabric pack argument");
         }
+    }
+
+    /**
+     * Refuses, before anything is read, unless {@code stream} is a mod's own jar entry and
+     * {@code PackMetadataGson} is what the game and Fusion would do with it.
+     */
+    public static void checkMetadata(InputStream stream) {
+        if (!TransferApi.active() || !(Driver.loader instanceof FabricClassLoader loader)) {
+            throw Bridge.refuse("retired Fabric pack metadata");
+        }
+        for (String shim : METADATA_SHIMS.keySet()) {
+            String owner = shim.substring(0, shim.length() - ".class".length());
+            if (!loader.unchangedType(owner)) throw changedMetadata(loader, owner);
+            if (loader.findResource(shim) != null) throw unread("a mod's own " + owner);
+        }
+        if (!loader.unchangedType(FUSION_SECTION)) throw changedMetadata(loader, FUSION_SECTION);
+        try {
+            if (!TransferApi.verify(loader, METADATA_SHIMS, SECTION_PINS)) throw unread("another section or shim");
+        } catch (IOException unknown) {
+            throw unread("an unreadable section or shim");
+        }
+        if (!IMBlockerVersion.pinnedGson(loader)) throw unread("another Gson");
+        if (!JarRoots.ownsInputStream(stream)) throw unread("a stream that is not a mod root's");
+    }
+
+    private static decaf.rt.Refused changedMetadata(FabricClassLoader loader, String owner) {
+        return unread("a Mixin or class tweaker may change " + owner + loader.mixinNames(owner));
+    }
+
+    private static decaf.rt.Refused unread(String why) {
+        return Bridge.countAndRefuse(RESOURCE_METADATA, "fromJsonStream", FROM_JSON_STREAM,
+                RESOURCE_METADATA + "#fromJsonStream: " + why);
+    }
+
+    /** The pack has a section for Fusion. The game would run Fusion's codec on it. */
+    public static decaf.rt.Refused fusionSection() {
+        return Bridge.countAndRefuse(RESOURCE_METADATA, "getSection", "(L" + SECTION_TYPE + ";)Ljava/util/Optional;",
+                RESOURCE_METADATA + "#getSection: a " + FUSION_KEY + " section");
     }
 
     /** A pack was made, and nothing hands it to the game. No pack, as on Fabric, leaves nothing undone. */
