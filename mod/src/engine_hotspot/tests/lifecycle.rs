@@ -26,6 +26,8 @@ struct TestHost {
     levels: Vec<LevelRef>,
     finish: Finish,
     world: Option<PathBuf>,
+    /// The server-data stack is there: it holds every file opened and two weapon files.
+    server_data: bool,
 }
 
 impl TestHost {
@@ -36,6 +38,7 @@ impl TestHost {
             levels: vec![],
             finish: Finish::Complete,
             world: None,
+            server_data: false,
         }
     }
     fn report(&self) -> serde_json::Value {
@@ -94,7 +97,37 @@ impl mod_api::prelude::KeysHost for TestHost {
         vec![]
     }
 }
-mod_api::impl_host_areas!(TestHost, except(config, keys));
+impl mod_api::prelude::ResourcesHost for TestHost {
+    fn open_resource(
+        &self,
+        _: mod_api::PackType,
+        _: &mod_api::Identifier,
+    ) -> Result<Option<Box<dyn std::io::Read + '_>>, mod_api::ResourceOpenError> {
+        Ok(self
+            .server_data
+            .then(|| Box::new(&b"{}"[..]) as Box<dyn std::io::Read>))
+    }
+    fn list_resources(
+        &self,
+        _: mod_api::PackType,
+        folder: &str,
+        _: &str,
+    ) -> Vec<mod_api::Identifier> {
+        let ids: &[&str] = match folder {
+            _ if !self.server_data => &[],
+            "damage_type" => &["minecraft:damage_type/generic.json"],
+            "weapon_attributes" => &[
+                "bettercombat:weapon_attributes/axe.json",
+                "minecraft:weapon_attributes/iron_sword.json",
+            ],
+            _ => &[],
+        };
+        ids.iter()
+            .map(|id| mod_api::Identifier::parse(id).unwrap())
+            .collect()
+    }
+}
+mod_api::impl_host_areas!(TestHost, except(config, keys, resources));
 impl ServerHost for TestHost {
     fn backend_mut(&mut self) -> Option<mod_api::BackendMutRef<'_>> {
         None
@@ -358,6 +391,49 @@ fn a_worlds_folder_is_withheld_once_known_and_never_guessed() {
         report_start(host, false, true);
         check([true, true]);
     });
+}
+
+/// The server-data diagnostic reads at the start and at level loads until one is ready, starts
+/// over with the next server, and changes no fact and no firing.
+#[test]
+fn server_data_is_read_at_the_start_and_until_a_level_load_finds_it() {
+    use crate::server_data_probe::{Counts, NotProven, Readings};
+    let _serial = serial();
+    let absent = Some(Err(NotProven::CanaryAbsent));
+    let ready = Some(Ok(Counts {
+        listed: 2,
+        json: 2,
+        bettercombat: 1,
+        minecraft: 1,
+    }));
+    let run = |diagnosed: bool| {
+        exercise(vec![listener(GameEvent::ServerStarting)], |host, java| {
+            let check = |start, level| {
+                if diagnosed {
+                    let state = java.state.lock().unwrap();
+                    assert_eq!(state.server_data, Readings { start, level });
+                }
+            };
+            report_start(host, false, false);
+            check(absent, None);
+            let facts = java.state.lock().unwrap().server.clone();
+            mod_api::dispatch_level_load(host, OVER);
+            check(absent, absent);
+            host.server_data = diagnosed;
+            mod_api::dispatch_level_load(host, NETHER);
+            check(absent, ready);
+            // Not read again once ready.
+            host.server_data = false;
+            mod_api::dispatch_level_load(host, END);
+            check(absent, ready);
+            assert!(Arc::ptr_eq(&facts, &java.state.lock().unwrap().server));
+            mod_api::dispatch_server_stopped(host, false);
+            host.server_data = diagnosed;
+            report_start(host, false, true);
+            check(ready, None);
+        })
+    };
+    assert_eq!(run(true), run(false));
 }
 
 #[test]

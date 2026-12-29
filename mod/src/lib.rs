@@ -428,10 +428,12 @@ mod menu_screen_tests;
 #[cfg(decaf_hotspot)]
 mod placement;
 mod runtime;
+mod server_data_probe;
 mod server_facts;
 mod server_views;
 mod sound;
 mod sunrise_compat;
+mod weapon_data_pack;
 use sunrise_compat::{entity_id, player_entity};
 
 #[cfg(test)]
@@ -463,6 +465,9 @@ pub struct HorizonJava {
     /// through the thread-local frame owned by `game_dispatch`.
     pub(crate) dispatch_gate: Arc<Mutex<()>>,
     pub(crate) plan_bits: game_dispatch::PlanBits,
+    /// The opt-in weapon data pack's package, when it is installed and is the reviewed one
+    /// (`weapon_data_pack.rs`).
+    weapon_pack: std::sync::OnceLock<mod_api::PackageFiles>,
 }
 
 /// The count a respawn whose clone moment this mod did not hear leaves in every jar
@@ -540,6 +545,9 @@ struct State {
     /// The world folder and registries the host gives (`server_facts.rs`), read at
     /// `server_about_to_start` and again as each level loads.
     server: Arc<ServerFacts>,
+    /// Whether the server-data stack was readable when those facts were read: logged, and read by
+    /// nothing else (`server_data_probe.rs`).
+    server_data: server_data_probe::Readings,
     /// Servers this process has started ([`State::reset_server`]): the first keeps the counted
     /// calls made since the jars' start, a later one counts from its own start.
     servers_started: u32,
@@ -855,6 +863,9 @@ fn hyphenated_uuid(uuid: u128) -> String {
 impl Hooks for HorizonJava {
     /// Register scoped Sunrise block parts (placement and block-use hooks) for Java mod blocks.
     fn register(&self, registrar: &mut dyn Registrar, context: &RegistrationContext) {
+        if let Some(files) = weapon_data_pack::installed(context) {
+            let _ = self.weapon_pack.set(files);
+        }
         let mut state = self.lock();
         content::register_placement_parts(
             &mut state,
@@ -874,6 +885,18 @@ impl Hooks for HorizonJava {
         content::register_attachment_keys(&self.lock(), registrar, context);
         content::register_item_parts(&self.state, registrar, context, &self.client);
         self.refresh_game_hook_plan_bits();
+    }
+
+    /// Offers the opt-in weapon data pack (`weapon_data_pack.rs`), and nothing by default. A jar's
+    /// own `AddPackFindersEvent` listeners are not fired from here.
+    fn add_pack_finders(
+        &self,
+        _context: &mut dyn mod_api::PackDiscoveryContext,
+        event: &mut mod_api::AddPackFindersEvent<'_>,
+    ) {
+        if let Some(files) = self.weapon_pack.get() {
+            weapon_data_pack::offer(files, event.packs);
+        }
     }
 
     /// The content root still accepts native block declarations here, at the Registration phase
@@ -971,7 +994,16 @@ impl Hooks for HorizonJava {
         // The content hooks normally ran before any server; a game that never asked them still
         // gets milestone 1's rows, just without content.
         self.ensure_jars(host.game_version());
+        let server_data = server_data_probe::read(host);
+        log::info!(
+            "{LOG}: server data at server start: {}",
+            server_data_probe::describe(Some(&server_data))
+        );
         let mut state = self.lock();
+        state.server_data = server_data_probe::Readings {
+            start: Some(server_data),
+            level: None,
+        };
         state.dedicated = event.dedicated;
         state.stopping_told = false;
         state.players.clear();
@@ -1423,7 +1455,18 @@ impl Hooks for HorizonJava {
             );
             state.server = Arc::new(facts);
         }
+        let wants_server_data = state.server_data.wants_level();
         drop(state);
+        if wants_server_data {
+            let reading = server_data_probe::read(host);
+            let mut state = self.lock();
+            state.server_data.level = Some(reading);
+            log::info!(
+                "{LOG}: server data at level load: {}; at server start: {}",
+                server_data_probe::describe(Some(&reading)),
+                server_data_probe::describe(state.server_data.start.as_ref())
+            );
+        }
         let context = EventContext {
             level: Some(event.dimension.to_owned()),
             ..EventContext::default()

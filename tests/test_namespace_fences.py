@@ -75,7 +75,8 @@ class NamespaceFences(unittest.TestCase):
         (host / "sunrise-mod.toml").write_text(HOST)
         self.files = files()
         self.rows = {("item", OAK): True, ("block", OAK): False, ("item", ELM): True, ("block", ELM): False}
-        self.booted, self.proven = True, {OAK, ELM}
+        self.booted, self.proven, self.looks = True, {OAK, ELM}, {}
+        self.host = host / "sunrise-mod.toml"
 
     def run_tool(self, *extra, ids=(OAK,)):
         jar = self.jars / "ruby.jar"
@@ -90,13 +91,14 @@ class NamespaceFences(unittest.TestCase):
                 for (kind, name), typed in self.rows.items()
             ],
         }))
-        proven = {hashlib.sha256(jar.read_bytes()).hexdigest(): self.proven} if self.proven else {}
+        sha = hashlib.sha256(jar.read_bytes()).hexdigest()
+        proven = {sha: self.proven} if self.proven else {}
         out, err = io.StringIO(), io.StringIO()
         argv = ["--game-dir", str(self.game), "--app", str(self.app), "--only", "ruby",
                 "--registrations", str(self.report), *extra]
         for name in ids:
             argv += ["--fence", name]
-        with mock.patch.object(fences, "PROVEN", proven):
+        with mock.patch.multiple(fences, PROVEN=proven, PINNED_FENCES={sha: self.looks}):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = tool.main(argv)
         return code, out.getvalue(), err.getvalue()
@@ -159,6 +161,37 @@ class NamespaceFences(unittest.TestCase):
         self.assertEqual(json.loads(first[AXE])["values"], [ELM, OAK])
         self.assertEqual(self.run_tool(ids=(ELM, OAK, OAK))[0], 0)
         self.assertEqual(self.package(), first)
+
+    def pin(self, sunrise):
+        self.host.write_text(f'{HOST}sunrise = "{sunrise}"\n')
+
+    def test_a_fence_that_sets_its_template_back(self):
+        self.proven, self.looks = {OAK}, {ELM: (28, "minecraft:oak_planks")}
+        self.assertEqual(self.run_tool()[0], 0)
+        oak = self.package()
+        self.pin(*fences.SUNRISE)
+        code, _, err = self.run_tool(ids=(OAK, ELM))
+        self.assertEqual((code, err), (0, ""))
+        both = self.package()
+        self.assertEqual(json.loads(both["data/ruby/sunrise/block/elm_fence.json"]), {
+            "template": "minecraft:warped_fence", "item": False, "block_item": ELM,
+            "properties": {
+                "hardness": 1.4, "explosion_resistance": 2.0, "occludes": False,
+                "instrument": "HARP", "map_color": 28, "sounds": "minecraft:oak_planks",
+            },
+        })
+        self.assertEqual(json.loads(both["data/ruby/sunrise/item/elm_fence.json"]),
+                         {"template": "minecraft:brick", "block": ELM})
+        self.assertEqual(json.loads(both[AXE])["values"], [ELM, OAK])
+        # The other fence is what it was, but for the tags both are in.
+        self.assertEqual({name for name in oak if both[name] != oak[name]}, set(fences.TAGS))
+
+    def test_such_a_fence_needs_the_build_that_was_read(self):
+        self.proven, self.looks = {OAK}, {ELM: (28, "minecraft:oak_planks")}
+        self.refused("not read for this build", ids=(OAK, ELM))
+        self.pin("0" * 40)
+        self.refused("not read for this build", ids=(ELM,))
+        self.assertEqual(self.run_tool()[0], 0)
 
     def test_without_fences_the_package_has_assets_alone_again(self):
         self.assertEqual(self.run_tool()[0], 0)
@@ -232,6 +265,25 @@ class Proven(unittest.TestCase):
         (ids,) = fences.PROVEN.values()
         self.assertEqual(len(ids), 21)
         self.assertFalse([i for i in ids if "wired" in i or "crimson" in i or "warped" in i])
+
+    def test_the_fences_that_set_their_template_back(self):
+        self.assertEqual(fences.PINNED_FENCES.keys(), fences.PROVEN.keys())
+        (looks,), (ids,) = fences.PINNED_FENCES.values(), fences.PROVEN.values()
+        self.assertEqual(len(looks), 15)
+        self.assertFalse(looks.keys() & ids)
+        self.assertEqual({i.split(":")[1].rsplit("_", 2)[0] for i in looks},
+                         {"cherry", "bamboo", "pale_oak", "crimson", "warped"})
+        self.assertEqual({i.rsplit("_", 2)[1] for i in looks}, {"picket", "stockade", "horse"})
+        table = (fences.bake.VANILLA_TABLES / "map_colors_26_3.tsv").read_text()
+        colors = {row.split("\t")[0]: int(row.split("\t")[1]) for row in table.splitlines()}
+        self.assertEqual({wood: look[0] for wood, look in fences.WOOD_PROPERTIES.items()}, {
+            "cherry": colors["COLOR_PINK"], "bamboo": colors["COLOR_YELLOW"],
+            "pale_oak": colors["COLOR_PINK"], "crimson": colors["COLOR_RED"],
+            "warped": colors["COLOR_CYAN"],
+        })
+        blocks = fences.bake.vanilla_tables().blocks
+        for _, sounds in looks.values():
+            self.assertIn(sounds, blocks)
 
 
 if __name__ == "__main__":
