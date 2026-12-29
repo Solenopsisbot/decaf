@@ -1391,7 +1391,8 @@ For the missing-file check, an exact `NoSuchFileException` records an observatio
 absence. A present file yields no attributes and the call is counted. An unordered
 rewrite of an existing file does not conflict with this existence check. A worker
 creating a regular file at a missing ancestor leaves the requested path absent in
-either order. If that file already exists at the check, the model declines paths
+either order. JDK 25's Unix basic view maps `ENOTDIR` to `ENOENT` before raising
+`NoSuchFileException`. If that file already exists at the check, the model declines paths
 below it, so the read's own count may differ even though there is no creation at P.
 
 **Pool rule.** Tasks of `Executors.newSingleThreadExecutor` are ordered when their submissions are. The
