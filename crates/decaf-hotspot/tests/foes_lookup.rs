@@ -149,6 +149,14 @@ fn the_released_plugins_requests_close_nothing_while_the_search_is_known() {
     // from the requested stages before there is a hold report to inspect.
     let source = tmp.path().join("Main.java");
     fs::write(&source, "package fx; public final class Main implements net.fabricmc.api.ModInitializer { public void onInitialize() {} }").unwrap();
+    // The loader scans every class before the plugin runs. A zero-byte
+    // resource with the right name is rejected as a truncated class.
+    let found = tmp.path().join("McRuntimeTest.java");
+    fs::write(
+        &found,
+        "package me.earth.mc_runtime_test; public final class McRuntimeTest {}",
+    )
+    .unwrap();
     let compile = Command::new("javac")
         .args([
             "--release",
@@ -161,6 +169,7 @@ fn the_released_plugins_requests_close_nothing_while_the_search_is_known() {
         ])
         .arg(tmp.path())
         .arg(source)
+        .arg(found)
         .output()
         .unwrap();
     assert!(
@@ -239,7 +248,8 @@ fn the_released_plugins_requests_close_nothing_while_the_search_is_known() {
     }
     // A jar that has the class: Decaf answers from it, and the plugin goes on to ask for its two
     // optional mixins, which this jar lacks. Those requests are not the reviewed one.
-    let has = jar("has.jar", false, &[(WANTED, b"")]);
+    let class = fs::read(tmp.path().join(WANTED)).unwrap();
+    let has = jar("has.jar", false, &[(WANTED, &class)]);
     let held = launch(&has, true, true);
     assert_eq!((asked(&held), causes(&held)), (0, 2), "{held}");
 }
