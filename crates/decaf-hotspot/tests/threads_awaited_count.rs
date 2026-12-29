@@ -201,18 +201,20 @@ fn run(root: &std::path::Path, mode: i32) {
                 let expected = if matches!(mode, 2 | 16) { 2 } else { 1 };
                 assert_eq!(counts, expected, "{shown}");
                 let poison = rt::finish_window(env)?;
-                if mode == 6 {
-                    // Timer.cancel() ends the timer without a delayed pool task.
-                    assert_eq!(poison, None, "{shown}");
+                // Cancelling a Timer does not join its private thread. As with a
+                // scheduled pool, selection cannot certify the JVM for reuse.
+                let warning = if mode == 6 {
+                    assert!(rows.contains("\ttimer\t1"), "{shown}");
+                    "mod thread outlived session ([fixture])"
                 } else {
-                    assert!(
-                        poison
-                            .as_deref()
-                            .is_some_and(|reason| reason
-                                .contains("scheduled delayed/periodic task ([fixture])")),
-                        "{shown} {poison:?}"
-                    );
-                }
+                    "scheduled delayed/periodic task ([fixture])"
+                };
+                assert!(
+                    poison
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains(warning)),
+                    "{shown} {poison:?}"
+                );
                 rt::close_empty_session()?;
                 rt::teardown_threads(env, sid, true)?;
                 drop(inst);
