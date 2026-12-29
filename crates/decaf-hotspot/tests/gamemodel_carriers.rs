@@ -20872,6 +20872,107 @@ fn slot_display_codec_admits_only_its_lazy_declarations() {
     });
 }
 
+/// JEI's `JeiSmeltingRecipe.MAP_CODEC`: `SlotDisplay.CODEC` as an optional field that defaults to
+/// `AnyFuel.INSTANCE` (JEI's ingredient and result codecs are left out). Both reads and the call
+/// count. The result only allows `forGetter`. Another default or another codec refuses. No Mixin is
+/// selected here.
+#[test]
+fn slot_display_optional_defaults_only_to_any_fuel() {
+    const SLOT: &str = "net.minecraft.world.item.crafting.display.SlotDisplay";
+    let codec = "crafting/display/SlotDisplay#CODEC";
+    let fuel = "crafting/display/SlotDisplay$AnyFuel#INSTANCE";
+    let optional = "com/mojang/serialization/Codec#optionalFieldOf(";
+    registration_probe("fuel-default", |launch, facts| {
+        let dir = surface().dir.join("fuel-default");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let result = launch(
+            "fuel_record",
+            &format!(
+                r#"
+            record Smelting({SLOT} fuel, float experience, int cookingTime) {{
+                Smelting {{ if (true) throw new AssertionError("eager record"); }}
+            }}
+            MapCodec<Smelting> smelting = RecordCodecBuilder.mapCodec(i -> i.group(
+                    {SLOT}.CODEC.optionalFieldOf("fuel", {SLOT}.AnyFuel.INSTANCE).forGetter(Smelting::fuel),
+                    Codec.FLOAT.optionalFieldOf("experience", 0f).forGetter(Smelting::experience),
+                    Codec.INT.optionalFieldOf("cookingtime", 200).forGetter(Smelting::cookingTime))
+                    .apply(i, Smelting::new));
+            if (smelting == null) throw new AssertionError("record");"#
+            ),
+            facts,
+        );
+        assert_registration(
+            "fuel_record",
+            &result,
+            None,
+            &[(codec, 1), (fuel, 1), (optional, 1)],
+        );
+        let read = format!("Codec<Object> codec = (Codec<Object>) (Codec) {SLOT}.CODEC;");
+        let pair = format!("codec.optionalFieldOf(\"fuel\", {SLOT}.AnyFuel.INSTANCE)");
+        // The result holds an unknown default, so even an empty record refuses.
+        for (name, code) in [
+            (
+                "absent",
+                format!("{pair}.codec().parse(JavaOps.INSTANCE, Map.of());"),
+            ),
+            ("keys", format!("{pair}.keys(JavaOps.INSTANCE);")),
+            ("name", format!("{pair}.toString();")),
+        ] {
+            let name = format!("fuel_{name}");
+            let report = launch(&name, &format!("{read} {code}"), facts);
+            assert_registration(
+                &name,
+                &report,
+                Some(optional),
+                &[(codec, 1), (fuel, 1), (optional, 1)],
+            );
+        }
+        let report = launch(
+            "fuel_unpinned",
+            &format!("{read} {pair};"),
+            changed.as_path(),
+        );
+        assert_registration(
+            "fuel_unpinned",
+            &report,
+            Some(codec),
+            &[(codec, 1), (fuel, 1)],
+        );
+        let report = launch(
+            "fuel_other_default",
+            &format!("{read} codec.optionalFieldOf(\"fuel\", {SLOT}.Empty.INSTANCE);"),
+            facts,
+        );
+        assert_registration(
+            "fuel_other_default",
+            &report,
+            Some(codec),
+            &[
+                (codec, 1),
+                ("crafting/display/SlotDisplay$Empty#INSTANCE", 1),
+            ],
+        );
+        let category = "crafting/CraftingBookCategory#CODEC";
+        let report = launch(
+            "fuel_other_codec",
+            &format!(
+                "((Codec) net.minecraft.world.item.crafting.CraftingBookCategory.CODEC).optionalFieldOf(\"fuel\", {SLOT}.AnyFuel.INSTANCE);"
+            ),
+            facts,
+        );
+        assert_registration(
+            "fuel_other_codec",
+            &report,
+            Some(category),
+            &[(category, 1), (fuel, 1)],
+        );
+    });
+}
+
 /// JEI's `JeiShapedRecipe.CODEC`: `CraftingBookCategory.CODEC` as a field that defaults to `MISC`,
 /// beside the counted pattern and display codecs (JEI's result codec is left out). Each read
 /// counts, and only DFU's lazy constructors can hold the unknown codec. No Mixin is selected here.

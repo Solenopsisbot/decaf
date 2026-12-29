@@ -7125,7 +7125,27 @@ impl State {
                 "TARGET_X",
                 "Lnet/minecraft/core/Holder;",
             );
-        if (map_default || target_default)
+        // SlotDisplay$AnyFuel.<clinit> 0..7 constructs INSTANCE. JEI's JeiSmeltingRecipe
+        // passes it as the default of an optional field on SlotDisplay.CODEC. The
+        // gate covers that codec too, since only the pair is ever admitted.
+        let fuel_default = (field.owner, field.name, field.desc)
+            == (
+                "net/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel",
+                "INSTANCE",
+                "Lnet/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel;",
+            )
+            && self.backend.host().fuel_slot_default_kept();
+        // DfuCodecs.DEFAULT_*.
+        let default_kind = if map_default {
+            Some(1)
+        } else if target_default {
+            Some(0)
+        } else if fuel_default {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(kind) = default_kind
             && self
                 .handles
                 .id(value)
@@ -7134,11 +7154,11 @@ impl State {
             env.call_static_method(
                 "decaf/rt/DfuCodecs",
                 "admitOptionalDefault",
-                "(Ljava/lang/Object;JZ)V",
+                "(Ljava/lang/Object;JI)V",
                 &[
                     JValue::Object(obj),
                     JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
-                    JValue::Bool(map_default.into()),
+                    JValue::Int(kind),
                 ],
             )?;
         }

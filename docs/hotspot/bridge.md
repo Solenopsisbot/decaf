@@ -229,6 +229,14 @@ Farmer's Delight builds its cooking pot recipe display with the same three lazy 
 the registry's by-name codec. Each read still counts. Names, mappings, defaults and operations
 that need actual slot data refuse. The field must pass `game_static_exact`.
 
+One default is admitted. JEI's `JeiSmeltingRecipe` calls `SlotDisplay.CODEC.optionalFieldOf("fuel",
+SlotDisplay.AnyFuel.INSTANCE)`. This is a registration pair like `DataComponentMap.CODEC` with `EMPTY`:
+both static results are checked by identity within one loader and facts epoch, both reads and the call
+count, and the counted result only allows `forGetter`. Decoding an empty record through it refuses too,
+since the default is unknown. The pair needs `StdHost::fuel_slot_default_kept`: both fields pass
+`game_static_exact`, and no selected Mixin has code in `Registry.byNameCodec` or targets `Codec`,
+`MapCodec`, `MapCodecCodec` or `KeyDispatchCodec`. Any other default or codec refuses as before.
+
 `CraftingBookCategory.CODEC` (JEI's `JeiShapedRecipe`) admits the same three lazy operations and
 nothing else. JEI calls `fieldOf("category")` and gives the resulting field a default itself. In
 26.3, the initializer stores the `EnumCodec` from `StringRepresentable.fromEnum`. Each read still

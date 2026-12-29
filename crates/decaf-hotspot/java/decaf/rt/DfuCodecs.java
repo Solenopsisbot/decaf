@@ -366,6 +366,7 @@ public final class DfuCodecs {
         Object materialNameCodec;
         OptionalDefault emptyComponents;
         OptionalDefault targetX;
+        OptionalDefault anyFuel;
         String optionalStackName;
         Object vec3iCodec;
         Object nonNegativeIntCodec;
@@ -550,22 +551,38 @@ public final class DfuCodecs {
 
     private record OptionalDefault(Object value, long epoch) {}
 
-    private static void admitOptionalDefault(Object value, long epoch, boolean components) {
+    // The value Rust passes for each counted static default (`admit_counted_static_field`).
+    static final int DEFAULT_TARGET_X = 0;
+    static final int DEFAULT_COMPONENTS = 1;
+    /** SlotDisplay$AnyFuel.INSTANCE, read while no selected Mixin could change it, the codec it
+     * stands beside or DFU's optional default. */
+    static final int DEFAULT_ANY_FUEL = 2;
+
+    private static void admitOptionalDefault(Object value, long epoch, int kind) {
         if (Driver.loader == null || value == null) return;
         var s = session();
         synchronized (s.countedCodecFields) {
             var field = new OptionalDefault(value, epoch);
-            if (components) s.emptyComponents = field;
-            else s.targetX = field;
+            switch (kind) {
+                case DEFAULT_TARGET_X -> s.targetX = field;
+                case DEFAULT_COMPONENTS -> s.emptyComponents = field;
+                case DEFAULT_ANY_FUEL -> s.anyFuel = field;
+                default -> { }
+            }
         }
     }
 
-    static boolean optionalDefault(Object receiver, Object value, boolean components) {
+    static boolean optionalDefault(Object receiver, Object value, int kind) {
         var field = liveCodecField(receiver);
         if (field == null || value == null) return false;
         var s = session();
         synchronized (s.countedCodecFields) {
-            var fallback = components ? s.emptyComponents : s.targetX;
+            var fallback = switch (kind) {
+                case DEFAULT_TARGET_X -> s.targetX;
+                case DEFAULT_COMPONENTS -> s.emptyComponents;
+                case DEFAULT_ANY_FUEL -> s.anyFuel;
+                default -> null;
+            };
             return fallback != null && fallback.epoch() == field.epoch() && fallback.value() == value;
         }
     }

@@ -4270,6 +4270,38 @@ impl StdHost {
             && self.enum_codec_defaults_kept()
     }
 
+    /// Whether `SlotDisplay.CODEC` still holds a codec whose `optionalFieldOf(String, Object)` is
+    /// DFU's own and `SlotDisplay$AnyFuel.INSTANCE` the object its class makes, so that default
+    /// may capture the two. In 26.3 (javap) `SlotDisplay.<clinit>` 0..23 stores
+    /// `byNameCodec().dispatch(..)`: DFU builds a `KeyDispatchCodec` and its `codec()` a
+    /// `MapCodecCodec`, which declares no `optionalFieldOf`. `AnyFuel.<clinit>` 0..7 stores a new
+    /// `AnyFuel`. This says nothing about the slot's names or data. Neither class has pinned
+    /// dataflow. `Absent`: true; `Pending`: false.
+    pub fn fuel_slot_default_kept(&self) -> bool {
+        const SLOT: &str = "net/minecraft/world/item/crafting/display/SlotDisplay";
+        const FUEL: &str = "net/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel";
+        self.game_static_exact(SLOT, "CODEC", "Lcom/mojang/serialization/Codec;")
+            && self.game_static_exact(
+                FUEL,
+                "INSTANCE",
+                "Lnet/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel;",
+            )
+            && self.game_method_unselected(
+                "net/minecraft/core/Registry",
+                "byNameCodec",
+                "()Lcom/mojang/serialization/Codec;",
+            )
+            // A merged method or an added interface could replace the default.
+            && [
+                "com/mojang/serialization/Codec",
+                "com/mojang/serialization/MapCodec",
+                "com/mojang/serialization/MapCodec$MapCodecCodec",
+                "com/mojang/serialization/codecs/KeyDispatchCodec",
+            ]
+            .into_iter()
+            .all(|class| self.game_class_untargeted(class))
+    }
+
     /// Whether `StringRepresentable.fromEnum` still makes an `EnumCodec` with DFU's own defaults:
     /// no selected game Mixin has code in the two factory methods or targets the codec's classes.
     /// `Absent`: true; `Pending`: false.
@@ -9528,6 +9560,99 @@ mod tests {
             let mut host = StdHost::new();
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
             assert!(!host.crafting_category_codec_kept(), "{unseen}");
+        }
+    }
+
+    /// The fuel default needs both fields as vanilla stores them, and the classes that decide the
+    /// codec's `optionalFieldOf(String, Object)` free of Mixins. None may be unseen.
+    #[test]
+    fn fuel_slot_default_survives_only_mixins_off_the_pair() {
+        const SLOT: &str = "net/minecraft/world/item/crafting/display/SlotDisplay";
+        const FUEL: &str = "net/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel";
+        const REGISTRY: &str = "net/minecraft/core/Registry";
+        const CODECS: [&str; 4] = [
+            "com/mojang/serialization/Codec",
+            "com/mojang/serialization/MapCodec",
+            "com/mojang/serialization/MapCodec$MapCodecCodec",
+            "com/mojang/serialization/codecs/KeyDispatchCodec",
+        ];
+        let on = |name: &str, target: &str, kind: &str, body: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!("public {kind} {name} {{ {body} }}"),
+            )
+        };
+        const FUEL_TYPE: &str = "net.minecraft.world.item.crafting.display.SlotDisplay.AnyFuel";
+        let store = |ty: &str, field: &str| {
+            format!(
+                "@Shadow public static {ty} {field};\n\
+                 @Inject(method = \"<clinit>\", at = @At(\"RETURN\")) private static void hook(CallbackInfo ci) {{ {field} = null; }}"
+            )
+        };
+        let hook = |method: &str| {
+            format!(
+                "@Inject(method = \"{method}\", at = @At(\"TAIL\")) private void hook(CallbackInfo ci) {{ demo.Absent.call(); }}"
+            )
+        };
+        let own = "public Object optionalFieldOf(String name, Object value) { return null; }";
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            (
+                format!("{SLOT}.java"),
+                "package net.minecraft.world.item.crafting.display; public interface SlotDisplay { class AnyFuel {} }".into(),
+            ),
+            on(
+                "FuelReader",
+                FUEL,
+                "interface",
+                "@Accessor(\"TYPE\") Object demo$get();",
+            ),
+            on(
+                "FuelSetter",
+                FUEL,
+                "interface",
+                &format!(
+                    "@Mutable @Accessor(\"INSTANCE\") static void demo$set({FUEL_TYPE} fuel) {{ throw new AssertionError(); }}"
+                ),
+            ),
+            on("FuelStore", FUEL, "class", &store(FUEL_TYPE, "INSTANCE")),
+            on("FuelSlotStore", SLOT, "class", &store("com.mojang.serialization.Codec", "CODEC")),
+            on("FuelByName", REGISTRY, "class", &hook("byNameCodec")),
+            on("FuelRegistry", REGISTRY, "class", &hook("getId")),
+            on("FuelOwn", CODECS[0], "class", own),
+        ]) else {
+            return;
+        };
+        for (name, target, kept) in [
+            ("FuelReader", FUEL, true),
+            ("FuelSetter", FUEL, false),
+            ("FuelStore", FUEL, false),
+            ("FuelSlotStore", SLOT, false),
+            ("FuelByName", REGISTRY, false),
+            ("FuelRegistry", REGISTRY, true),
+            ("FuelOwn", CODECS[0], false),
+            ("FuelOwn", CODECS[1], false),
+            ("FuelOwn", CODECS[2], false),
+            ("FuelOwn", CODECS[3], false),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.fuel_slot_default_kept(), kept, "{name} on {target}");
+        }
+        assert!(StdHost::new().fuel_slot_default_kept());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.fuel_slot_default_kept());
+        for unseen in [SLOT, FUEL, REGISTRY].into_iter().chain(CODECS) {
+            let mut selection =
+                Selection::build(&BTreeMap::new(), Vec::new(), &|name| classes.get(name));
+            selection.mark_incomplete(&[unseen.to_owned()].into());
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            assert!(!host.fuel_slot_default_kept(), "{unseen}");
         }
     }
 
