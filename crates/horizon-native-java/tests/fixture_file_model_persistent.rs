@@ -191,7 +191,7 @@ public final class Probe {
     public static String watchDot() { return watch("/horizon/game/saves/B5/./serverconfig"); }
     public static String watchConfig() { return watch("/horizon/game/config"); }
 
-    public static String watchModified() {
+    public static String watchModified() throws InterruptedException {
         try {
             var service = java.nio.file.FileSystems.getDefault().newWatchService();
             var modifier = new java.nio.file.WatchEvent.Modifier() {
@@ -201,10 +201,23 @@ public final class Probe {
                 new java.nio.file.WatchEvent.Kind<?>[] {java.nio.file.StandardWatchEventKinds.ENTRY_MODIFY},
                 modifier);
             service.poll();
+            service.poll(1, java.util.concurrent.TimeUnit.MILLISECONDS);
+            service.take();
             service.close();
             return "asked";
         } catch (IOException error) {
             return "threw";
+        }
+    }
+
+    public static String watchBeforeWrite() throws IOException {
+        try (var service = java.nio.file.FileSystems.getDefault().newWatchService()) {
+            var key = Path.of("/horizon/game/config").register(service,
+                java.nio.file.StandardWatchEventKinds.ENTRY_CREATE);
+            write();
+            service.poll();
+            key.pollEvents();
+            return "asked";
         }
     }
 
@@ -291,12 +304,34 @@ fn a_withheld_world_folder_is_counted_and_other_files_still_answer() {
     modified.withhold_folder("/horizon/game/saves/B5");
     assert_eq!(fixture.text_on(&mut modified, "watchModified"), "asked");
     let calls = modified.unknown_host_calls();
-    assert!(
-        calls
-            .iter()
-            .any(|(call, _)| call.starts_with("java/nio/file/WatchService#poll(")),
-        "{calls:?}"
-    );
+    for method in ["poll()", "poll(J", "take()"] {
+        assert!(
+            calls
+                .iter()
+                .any(|(call, _)| call.starts_with(&format!("java/nio/file/WatchService#{method}"))),
+            "{calls:?}"
+        );
+    }
+
+    // A counted write outside config marks the whole tree. Check services
+    // created both before and after that mark.
+    let mut epoch = host();
+    epoch.withhold_folder("/horizon/game/saves/B5");
+    assert_eq!(fixture.text_on(&mut epoch, "watchBeforeWrite"), "asked");
+    assert_eq!(fixture.text_on(&mut epoch, "watchConfig"), "asked");
+    let calls = epoch.unknown_host_calls();
+    for (method, count) in [
+        ("Path#register(", 1),
+        ("WatchService#poll(", 2),
+        ("WatchKey#pollEvents(", 1),
+    ] {
+        assert!(
+            calls.iter().any(
+                |(call, n)| call.starts_with(&format!("java/nio/file/{method}")) && *n == count
+            ),
+            "{calls:?}"
+        );
+    }
 
     let mut host = host();
     host.withhold_folder("/horizon/game/saves/B5");

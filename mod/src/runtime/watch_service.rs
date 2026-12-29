@@ -136,7 +136,7 @@ struct Key {
 #[derive(Clone, Debug, Default)]
 struct Service {
     closed: bool,
-    /// A directory may have been registered outside the modelled file tree.
+    /// A counted registration may have added a key or changed an existing key.
     unknown_registration: bool,
     ready: VecDeque<String>,
 }
@@ -523,6 +523,24 @@ impl<H: Host> Runtime<'_, H> {
         Ok(None)
     }
 
+    // Registration can succeed even if the model cannot describe its events.
+    // A later poll must not report an empty queue on that basis.
+    fn unknown_watch_registration(
+        &mut self,
+        r: &MethodRef,
+        service: &str,
+    ) -> Result<Option<Value>, NativeError> {
+        if let Some(entry) = self.watch.services.get_mut(service) {
+            entry.unknown_registration = true;
+        }
+        self.host.unknown_operand_call(r).map(Some)
+    }
+
+    fn watch_directory_unknown(&self, path: &str) -> bool {
+        let canonical = host_path::sandbox_canonical(path);
+        self.io_file_unknown(&canonical) || self.io_unknown_below(&canonical)
+    }
+
     /// `Path.register(service, kinds[, modifiers])`, in JDK 25's order of
     /// checks (`UnixPath.register`, `AbstractPoller.register`,
     /// `LinuxWatchService.implRegister`).
@@ -546,7 +564,7 @@ impl<H: Host> Runtime<'_, H> {
             _ => return self.host.unknown_operand_call(r).map(Some),
         };
         let kinds = match StdHost::argument(r, args, 1)? {
-            Value::Ref(None) => return self.host.unknown_operand_call(r).map(Some),
+            Value::Ref(None) => return self.unknown_watch_registration(r, &service),
             value => self.array(value)?.into_owned(),
         };
         let mut wanted = Vec::new();
@@ -563,7 +581,7 @@ impl<H: Host> Runtime<'_, H> {
                 Some("ENTRY_MODIFY") => Kind::Modify,
                 Some("OVERFLOW") => continue,
                 // A `WatchEvent.Kind` of the jar's own.
-                _ => return self.host.unknown_operand_call(r).map(Some),
+                _ => return self.unknown_watch_registration(r, &service),
             };
             if !wanted.contains(&kind) {
                 wanted.push(kind);
@@ -581,17 +599,11 @@ impl<H: Host> Runtime<'_, H> {
         if let Some(modifiers) = args.get(2)
             && !matches!(modifiers, Value::Host(_) if self.array(modifiers)?.is_empty())
         {
-            return self.host.unknown_operand_call(r).map(Some);
+            return self.unknown_watch_registration(r, &service);
         }
         let display_path = path_text(&directory).to_owned();
-        let canonical = host_path::sandbox_canonical(&display_path);
-        if self.host.folder_withheld(&canonical) || self.host.withheld_below(&canonical) {
-            // The on-disk directory may exist even when there is no virtual row.
-            // A successful registration could also supply keys on a later poll.
-            if let Some(entry) = self.watch.services.get_mut(&service) {
-                entry.unknown_registration = true;
-            }
-            return self.host.unknown_operand_call(r).map(Some);
+        if self.watch_directory_unknown(&display_path) {
+            return self.unknown_watch_registration(r, &service);
         }
         let path = host_path::sandbox_absolute(&display_path);
         match self.file_kind(&path) {
@@ -670,7 +682,12 @@ impl<H: Host> Runtime<'_, H> {
         if self.watch.services[service].closed {
             return Err(thrown("java/nio/file/ClosedWatchServiceException", None));
         }
-        if self.watch.services[service].unknown_registration {
+        // A path can become unknown after the service acquired its key.
+        if self.watch.services[service].unknown_registration
+            || self.watch.keys.values().any(|key| {
+                key.service == service && key.valid && self.watch_directory_unknown(&key.directory)
+            })
+        {
             return self.host.unknown_operand_call(r).map(Some);
         }
         let unsettled = self.watch.keys.iter().any(|(_, key)| {
@@ -702,6 +719,14 @@ impl<H: Host> Runtime<'_, H> {
         r: &MethodRef,
         marker: &str,
     ) -> Result<Option<Value>, NativeError> {
+        let key = &self.watch.keys[marker];
+        if matches!(r.name.as_str(), "pollEvents" | "reset" | "isValid")
+            && key.valid
+            && (self.watch.services[&key.service].unknown_registration
+                || self.watch_directory_unknown(&key.directory))
+        {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         Ok(Some(match (r.name.as_str(), r.descriptor.as_str()) {
             ("pollEvents", "()Ljava/util/List;") => {
                 let key = &self.watch.keys[marker];
