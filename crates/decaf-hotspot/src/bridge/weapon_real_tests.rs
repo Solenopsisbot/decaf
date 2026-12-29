@@ -9,6 +9,9 @@
 //! One more mod, compiled here, registers three listeners, so that each step has its own counts:
 //! `Idle` does nothing, `Asks` keeps `server.getResourceManager()`, and `Loads` calls the private
 //! `loadContainers` with it. Better Combat's own listener runs after them.
+//! Two fresh JVMs check the same reads with and without an item order. The
+//! second uses a small synthetic registry to exercise the fallback walk, not
+//! to make any claims about the actual server's item membership or defaults.
 //!
 //! What shows the 42 opens: `loadContainers` (its class file is pinned) opens each listed `Resource`
 //! once and keeps a container only for a file it could decode. So 42 containers, each equal to its
@@ -265,9 +268,30 @@ impl Counts {
     }
 }
 
+fn with_item_order() -> bool {
+    std::env::var(CHILD).as_deref() == Ok("item-order")
+}
+
 fn starting(files: Option<WeaponFiles>) -> EventFiring {
+    let mut server = ServerFacts::fresh_dedicated_server();
+    if with_item_order() {
+        let ids = [
+            "minecraft:iron_axe",
+            "minecraft:waxed_copper_block",
+            "minecraft:bow",
+            "minecraft:iron_sword",
+        ]
+        .map(str::to_owned);
+        server.registries.insert(
+            "minecraft:item".into(),
+            Arc::new(ids.iter().cloned().collect()),
+        );
+        server
+            .registration_order
+            .insert("minecraft:item".into(), Arc::new(ids.to_vec()));
+    }
     let facade = EventFacade {
-        server: Arc::new(ServerFacts::fresh_dedicated_server()),
+        server: Arc::new(server),
         dedicated: true,
         weapon_files: files,
         ..EventFacade::default()
@@ -522,18 +546,20 @@ fn better_combats_own_registry_loads_its_42_files() {
             "{}::better_combats_own_registry_loads_its_42_files",
             module_path!().split_once("::").unwrap().1
         );
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--ignored", "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{stderr}"
-        );
-        eprintln!("{stderr}");
+        for mode in ["no-order", "item-order"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--ignored", "--nocapture"])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            eprintln!("{mode}: {stderr}");
+        }
         return;
     }
     let better_combat = jar("DECAF_BETTER_COMBAT_JAR");
@@ -701,6 +727,15 @@ fn check(env: &mut JNIEnv, listeners: &[GameListener], files: &WeaponFiles) {
     let old = loaded.containers(env);
     let (ran, counted) = run(env, own, Some(files));
     eprintln!("Better Combat's own listener: {ran:?}, counted {counted:#?}");
+    if with_item_order() {
+        assert!(
+            !counted
+                .calls
+                .keys()
+                .any(|call| call.contains("MappedRegistry#keySet(")),
+            "the supplied item order should make the registry walk available: {ran:?} {counted:?}"
+        );
+    }
     let held = loaded.holds(env, &old, files);
     assert_eq!(held, Ok(()), "its own listener: {ran:?}, {counted:?}");
     assert_eq!(counted.calls.get(EXPOSED), Some(&1), "{counted:?}");
