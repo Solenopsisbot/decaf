@@ -6333,6 +6333,118 @@ public class Main {
     }
 }
 
+/// `--fabric-client-game-cwd` answers one thing: `System.getProperty("user.dir")`. The table
+/// view, the neighbouring keys and writes stay counted, and a write spoils the later read.
+#[test]
+fn client_game_cwd_answers_only_the_direct_read() {
+    let work = work("client-game-cwd");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+public class Main {
+    public static void run() {
+        if (!"/horizon/game".equals(System.getProperty("user.dir"))
+                || !"/horizon/game".equals(System.getProperty("user.dir", "other")))
+            throw new AssertionError("user.dir");
+    }
+    public static void table() { System.getProperties().getProperty("user.dir"); }
+    public static void neighbor() { System.getProperty("file.encoding"); }
+    public static void write() { System.setProperty("user.dir", "/tmp"); }
+    public static void reread() { System.getProperty("user.dir"); }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "cwd.jar",
+        json!({"schemaVersion":1,"id":"cwdprobe","version":"1","environment":"client",
+            "entrypoints":{"main":["demo.Main::run"],"client":["demo.Main::table",
+                "demo.Main::neighbor","demo.Main::write","demo.Main::reread"]}}),
+        &["demo/Main"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for profile in ["--fabric-production-client", "--fabric-play-client"] {
+        // One rewrite cache: neither launch may take the other's answer.
+        for (declared, late) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut flags = vec![profile];
+            if declared {
+                flags.push("--fabric-client-game-cwd");
+            }
+            if late {
+                flags.extend(["--fabric-load-late", "cwdprobe"]);
+            }
+            let (r, _, _) =
+                rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &flags);
+            assert_eq!(r["entrypoint_results"][0]["returned"], declared, "{r}");
+            assert_eq!(
+                r.get("fabric_client_game_cwd"),
+                declared.then_some(&json!(true)),
+                "{r}"
+            );
+            if declared {
+                assert_eq!(r["unknown_host_call_count"], 4, "{r}");
+                assert_eq!(r["failed"].as_array().unwrap().len(), 4, "{r}");
+            }
+        }
+    }
+}
+
+/// Refused before a JVM starts, so this needs no libraries.
+#[test]
+fn client_game_cwd_refuses_duplicates_and_other_launches() {
+    let requires = "--fabric-client-game-cwd requires run --kind fabric-client";
+    let profile = "--fabric-production-client requires run --kind fabric-client";
+    let fabric = "require Fabric run or ticks without --facts-json";
+    for (args, expected) in [
+        (
+            "run --kind fabric-client --fabric-production-client --fabric-client-game-cwd --fabric-client-game-cwd",
+            "duplicate --fabric-client-game-cwd",
+        ),
+        (
+            "run --kind fabric-client --fabric-play-client --fabric-client-game-cwd --fabric-client-game-cwd",
+            "duplicate --fabric-client-game-cwd",
+        ),
+        (
+            "run --kind fabric-client --fabric-client-game-cwd",
+            requires,
+        ),
+        ("run --kind main-client --fabric-client-game-cwd", requires),
+        ("run --kind fabric --fabric-client-game-cwd", requires),
+        ("ticks --kind fabric --fabric-client-game-cwd", requires),
+        (
+            "run --kind fabric --fabric-production-client --fabric-client-game-cwd",
+            profile,
+        ),
+        (
+            "run --kind main-client --fabric-production-client --fabric-client-game-cwd",
+            profile,
+        ),
+        (
+            "ticks --kind fabric-client --fabric-production-client --fabric-client-game-cwd",
+            profile,
+        ),
+        (
+            "run --facts-json --kind fabric-client --fabric-production-client --fabric-client-game-cwd",
+            profile,
+        ),
+        ("run --kind neoforge --fabric-client-game-cwd", fabric),
+        ("bare --fabric-client-game-cwd", fabric),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+            .args(args.split(' '))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{args:?}: {text}");
+        assert!(text.contains(expected), "{args:?}: {text}");
+        assert!(!text.contains("fabric_client_game_cwd"), "{args:?}: {text}");
+    }
+}
+
 /// Only the mixin jar changes between launches that share one rewrite cache: each launch
 /// must run its own weave.
 #[test]

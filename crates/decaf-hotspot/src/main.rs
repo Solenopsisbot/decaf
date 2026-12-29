@@ -197,6 +197,12 @@ fn parse_args() -> Args {
                 }
                 a.fabric_config.production_client = true;
             }
+            "--fabric-client-game-cwd" => {
+                if a.fabric_config.client_game_cwd {
+                    a.config_error = Some("duplicate --fabric-client-game-cwd".into());
+                }
+                a.fabric_config.client_game_cwd = true;
+            }
             "--fabric-client-version-jar" => match it.next_if(|v| !v.starts_with("--")) {
                 Some(path) if a.fabric_config.client_version.is_none() => {
                     match fabric_config::ClientVersion::read(&path) {
@@ -312,6 +318,15 @@ fn parse_args() -> Args {
             "--fabric-production-client requires run --kind fabric-client without --facts-json"
                 .into(),
         );
+    }
+    if a.fabric_config.client_game_cwd
+        && (!a.fabric_config.production_client || a.cmd != "run" || a.kind != "fabric-client")
+    {
+        // A wrong command or kind for the profile itself has its own error.
+        a.config_error.get_or_insert_with(|| {
+            "--fabric-client-game-cwd requires run --kind fabric-client with --fabric-production-client or --fabric-play-client"
+                .into()
+        });
     }
     // The full standalone Fabric dedicated-server command uses the game provider
     // from selection. Stage probes and embedders have no such argv contract.
