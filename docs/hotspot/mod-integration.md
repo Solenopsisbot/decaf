@@ -403,7 +403,13 @@ Branch `hotspot-ingame-r1`. What runs on HotSpot after the start, and what's sti
     a matching player entity. A missing login, overlapping logins, reconfiguration, a missing
     player or a changed entity prevents delivery. Each withheld listener incurs a count.
   - A login still open when its server stops incurs one `sunrise#player_logged_out:not_told`
-    count per listener. Check the log on dedicated servers that have already written the report.
+    count per listener, at the stop, at the next start or at client stopping, whichever comes first.
+  - Players log out after `server_stopping` writes the report. `server_stopped` therefore writes it
+    again, before a dedicated server's JVM shuts down. A later world's start moves the last world's
+    counts from the jar's row to its `earlier_servers`, which sums every earlier server of the
+    process. Read both for the process's total; no count is in both. A row's `summary` speaks for
+    the current server only. A process killed before `server_stopped` loses what came after the
+    last write.
   - This relies on Sunrise reporting every transition. An unreported reconfiguration or a fake
     player using an online player's UUID may be indistinguishable from a normal logout.
 - **How a listener runs.** The start records listeners as the JVM holds them
