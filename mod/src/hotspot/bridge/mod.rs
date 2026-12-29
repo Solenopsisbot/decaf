@@ -365,6 +365,8 @@ pub struct State {
     /// The Java `Double` each stored-double route last answered (`CustomValueImpl#getAsNumber()`),
     /// by receiver handle and route: `(route, bits, double)`.
     stored_doubles: HashMap<i64, Vec<(i32, u64, GlobalRef)>>,
+    /// Entity.getUUID returns a field on a particular player, not an interned value.
+    player_uuids: HashMap<i64, (u128, GlobalRef)>,
     block_items: block_items::References,
     /// H6 review round 2 (docs/hotspot/sandbox.md, "File streams"): the streams one of whose
     /// calls was counted, by marker, with the file each may write. What such a stream holds
@@ -2730,6 +2732,7 @@ impl State {
             poison_counts_total: 0,
             report_refused: None,
             stored_strings: HashMap::new(),
+            player_uuids: HashMap::new(),
             stored_doubles: HashMap::new(),
             block_items: block_items::References::default(),
             counted_streams: HashMap::new(),
@@ -3963,6 +3966,7 @@ impl State {
     fn handle_released(&mut self, id: i64) {
         self.live_lambdas.remove(&id);
         self.stored_strings.remove(&id);
+        self.player_uuids.remove(&id);
         self.stored_doubles.remove(&id);
         self.vec3.released(id);
         self.block_items.release(id);
@@ -8882,6 +8886,7 @@ impl State {
         let stored = match (
             &receiver,
             route.stored_string
+                || matches!(&answer, Value::Host(h) if h.kind() == HostKind::Uuid)
                 || route.stored_double
                 || matches!(
                     route.member.name.as_str(),
@@ -10443,6 +10448,10 @@ pub(crate) enum Produced<'l> {
         receiver: i64,
         route: i32,
     },
+    PlayerUuid {
+        receiver: i64,
+        bits: u128,
+    },
     StoredDouble {
         value: f64,
         receiver: i64,
@@ -10654,6 +10663,20 @@ fn produced<'l>(
         )
     {
         return Produced::LoaderDirectory(answer, Arc::clone(&route.result));
+    }
+    if let Value::Host(uuid) = &answer
+        && uuid.kind() == HostKind::Uuid
+        && route.kind == RouteKind::Virtual
+        && route.member.name == "getUUID"
+        && route.member.descriptor == "()Ljava/util/UUID;"
+        && let Some(receiver) = receiver
+        && let Some(Value::Host(player)) = state.handles.get(receiver)
+        && player.kind() == HostKind::GameEntity
+        && player.canonical()
+        && let Some((bits, _)) = player_key_life(player.key())
+        && player_identity::matches_uuid(bits, uuid.key())
+    {
+        return Produced::PlayerUuid { receiver, bits };
     }
     match (route.stored_string, route.stored_double, receiver, answer) {
         (_, _, _, Value::Ref(Some(text))) if route.interned_string => Produced::Interned(text),
@@ -11676,6 +11699,15 @@ fn native_object<'l>(
                 return match retrying(env, |state, env| {
                     state.stored_string(env, &text, receiver, route)
                 }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::PlayerUuid { receiver, bits }) => {
+                return match retrying(env, |state, env| state.player_uuid(env, receiver, bits)) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
                         native_failure(env, fail, encoding_site);

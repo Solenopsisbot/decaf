@@ -23,17 +23,58 @@ const CTOR: &str = "(Ljava/util/UUID;Ljava/lang/String;)V";
 const PLAYER: &str = "net/minecraft/world/entity/player/Player";
 const PLAYER_LIST: &str = "net/minecraft/server/players/PlayerList";
 
+/// Only an answered host UUID matching this player's known life can be materialized.
+/// No fallback to a fabricated UUID for a counted or stale receiver.
+pub(super) fn matches_uuid(bits: u128, key: &str) -> bool {
+    key == format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        bits >> 96,
+        (bits >> 80) as u16,
+        (bits >> 64) as u16,
+        (bits >> 48) as u16,
+        bits & 0xffff_ffff_ffff
+    )
+}
+
+fn new_uuid<'l>(env: &mut JNIEnv<'l>, uuid: u128) -> Result<JObject<'l>, Fail> {
+    Ok(env.new_object(
+        "java/util/UUID",
+        "(JJ)V",
+        &[JValue::Long((uuid >> 64) as i64), JValue::Long(uuid as i64)],
+    )?)
+}
+
+impl State {
+    /// Shared by boxed and object lanes. As for other stored fields, the handle
+    /// release drops this reference. Equal UUIDs on new player objects are independent.
+    pub(super) fn player_uuid<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        receiver: i64,
+        bits: u128,
+    ) -> Result<JObject<'l>, Fail> {
+        if let Some((known, object)) = self.player_uuids.get(&receiver) {
+            if *known != bits {
+                return Err(Fail::Refuse(
+                    "player UUID changed on a live receiver".into(),
+                ));
+            }
+            return Ok(env.new_local_ref(object.as_obj())?);
+        }
+        let object = new_uuid(env, bits)?;
+        self.player_uuids
+            .insert(receiver, (bits, env.new_global_ref(&object)?));
+        Ok(object)
+    }
+}
+
 /// `new NameAndId(uuid, name)` through its own constructor route, with the state released.
 pub(super) fn new_name_and_id<'l>(
     env: &mut JNIEnv<'l>,
     uuid: u128,
     name: &str,
 ) -> Result<JObject<'l>, Fail> {
-    let id = env.new_object(
-        "java/util/UUID",
-        "(JJ)V",
-        &[JValue::Long((uuid >> 64) as i64), JValue::Long(uuid as i64)],
-    )?;
+    let id = new_uuid(env, uuid)?;
     let name = env.new_string(name)?;
     // A counted constructor would leave the record without its fields.
     let before = item_values::counted_total(env)?;
@@ -263,4 +304,18 @@ fn component_text(
     let text = JString::from(text);
     let text = String::from(env.get_string(&text)?);
     Ok(text)
+}
+
+
+#[test]
+fn player_uuid_requires_exact_canonical_host_text() {
+    let value = 0xfedcba987654321089abcdef01234567;
+    assert!(matches_uuid(value, "fedcba98-7654-3210-89ab-cdef01234567"));
+    assert!(!matches_uuid(
+        value + 1,
+        "fedcba98-7654-3210-89ab-cdef01234567"
+    ));
+    assert!(!matches_uuid(0, "00000000000000000000000000000000"));
+    assert!(!matches_uuid(0, "00000000-0000-0000-0000-00000000000-"));
+    assert!(!matches_uuid(0, "00000000/0000-0000-0000-000000000000"));
 }
