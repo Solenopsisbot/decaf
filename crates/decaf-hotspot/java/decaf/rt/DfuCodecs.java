@@ -361,6 +361,7 @@ public final class DfuCodecs {
         String rgbName;
         final IdentityHashMap<Object, String> rangeNames = new IdentityHashMap<>();
         Object intervalPair;
+        MethodHandle valueSerializerCtor;
         Object compoundNameCodec;
         Object materialNameCodec;
         OptionalDefault emptyComponents;
@@ -2244,6 +2245,37 @@ public final class DfuCodecs {
                         mb.aload(0).getfield(self, "arg$3", ConstantDescs.CD_Object).areturn();
                     }
                 }, matching == (wrap ? 2 : 1));
+    }
+
+    // ---- EntityDataSerializer#forValueType ------------------------------------------------
+
+    /**
+     * 26.3's {@code EntityDataSerializer.forValueType(codec)}, a capturing lambda: one hidden class
+     * for the call site and a fresh instance per call. The bootstrap arguments are the game's own
+     * (javap), with the pinned shim interface as the caller. {@code codec} is stored as it is, a
+     * null too. The bridge checks the pins ({@link Carriers#isValueSerializerSurface}) and calls
+     * this with its state released.
+     */
+    private static Object valueTypeSerializer(Object codec) throws Throwable {
+        SessionState st = session();
+        MethodHandle ctor;
+        synchronized (st) {
+            if (st.valueSerializerCtor == null) {
+                ClassLoader parent = DfuCodecs.class.getClassLoader();
+                String name = "net.minecraft.network.syncher.EntityDataSerializer";
+                Class<?> owner = Class.forName(name, false, parent);
+                Class<?> made = Class.forName(name + "$ForValueType", false, parent);
+                Class<?> stream = Class.forName(STREAM_CODEC.replace('/', '.'), false, parent);
+                MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(owner, MethodHandles.lookup());
+                MethodType read = MethodType.methodType(stream);
+                st.valueSerializerCtor = java.lang.invoke.LambdaMetafactory.metafactory(lookup, "codec",
+                        MethodType.methodType(made, stream), read,
+                        lookup.findStatic(owner, "lambda$forValueType$0", MethodType.methodType(stream, stream)),
+                        read).getTarget();
+            }
+            ctor = st.valueSerializerCtor;
+        }
+        return ctor.invoke(codec);
     }
 
     // ---- StreamCodec#apply & ByteBufCodecs CodecOperation factories -----------------------

@@ -19014,6 +19014,127 @@ fn entity_type_tests_for_a_class_are_exact_and_the_rest_count() {
     });
 }
 
+/// Friends&Foes' `FriendsAndFoesEntityDataSerializers` and `BarnacleEntity.<clinit>` (5.0.6): the
+/// serializer over the mod's own `idMapper` codec is the game's lambda, so `defineId` takes it. Its
+/// registration is not delivered and counts. A serializer over an unknown codec, or on another
+/// surface, stays a counted placeholder that refuses its first use.
+#[test]
+fn value_type_serializers_are_the_games_lambda_and_their_registration_counts() {
+    const SYNCHER: &str = "net.minecraft.network.syncher";
+    const STREAM: &str = "net.minecraft.network.codec.StreamCodec";
+    let factory = "EntityDataSerializer#forValueType(";
+    let register = "FabricEntityDataRegistry#register(";
+    let unknown = "Vec3#STREAM_CODEC";
+    registration_probe("value-serializers", |launch, facts| {
+        let dir = surface().dir.join("value-serializers");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+
+        let result = launch(
+            "value_serializer_exact",
+            &format!(
+                r#"
+            enum Pose {{ IDLE, WAVE }}
+            class Serializers {{
+                static final java.util.function.ToIntFunction<Pose> ID = Enum::ordinal;
+                static final {STREAM}<io.netty.buffer.ByteBuf, Pose> CODEC =
+                        net.minecraft.network.codec.ByteBufCodecs.idMapper(
+                                net.minecraft.util.ByIdMap.continuous(ID, Pose.values(),
+                                        net.minecraft.util.ByIdMap.OutOfBoundsStrategy.ZERO), ID);
+                static final {SYNCHER}.EntityDataSerializer<Pose> POSE =
+                        {SYNCHER}.EntityDataSerializer.forValueType(CODEC);
+            }}
+            abstract class Golem implements {SYNCHER}.SyncedDataHolder {{
+                static final {SYNCHER}.EntityDataAccessor<Pose> POSE =
+                        {SYNCHER}.SynchedEntityData.defineId(Golem.class, Serializers.POSE);
+                static final {SYNCHER}.EntityDataAccessor<Boolean> CLIMBING =
+                        {SYNCHER}.SynchedEntityData.defineId(Golem.class,
+                                {SYNCHER}.EntityDataSerializers.BOOLEAN);
+            }}
+            var pose = Serializers.POSE;
+            var other = {SYNCHER}.EntityDataSerializer.forValueType(Serializers.CODEC);
+            // Each call makes a new lambda of one hidden class in the interface's nest.
+            if (pose == other || pose.getClass() != other.getClass() || !pose.getClass().isHidden()
+                    || pose.getClass().getNestHost() != {SYNCHER}.EntityDataSerializer.class)
+                throw new AssertionError("identity");
+            if (!((Object) pose instanceof {SYNCHER}.EntityDataSerializer.ForValueType))
+                throw new AssertionError("interface");
+            if (pose.codec() != (Object) Serializers.CODEC) throw new AssertionError("codec");
+            if (pose.copy(Pose.WAVE) != Pose.WAVE || pose.copy(null) != null)
+                throw new AssertionError("copy");
+            if ({SYNCHER}.EntityDataSerializer.forValueType(({STREAM}) null).codec() != null)
+                throw new AssertionError("null codec");
+            if (Golem.POSE.id() != 0 || Golem.CLIMBING.id() != 1 || Golem.POSE.serializer() != pose)
+                throw new AssertionError("accessor");
+            var made = pose.createAccessor(7);
+            if (made.id() != 7 || made.serializer() != pose) throw new AssertionError("made");
+        "#
+            ),
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        assert!(hotspot_counts(&result).is_empty(), "{result}");
+
+        let registered = launch(
+            "value_serializer_registered",
+            &format!(
+                r#"
+            net.fabricmc.fabric.api.object.builder.v1.entity.FabricEntityDataRegistry.register(
+                    net.minecraft.resources.Identifier.fromNamespaceAndPath("test", "pose"),
+                    {SYNCHER}.EntityDataSerializer.forValueType(({STREAM}) null));
+        "#
+            ),
+            facts,
+        );
+        assert_eq!(registered["failed"], serde_json::json!([]), "{registered}");
+        let counts = hotspot_counts(&registered);
+        assert_eq!(counts.len(), 1, "{registered}");
+        assert!(
+            counts[0].0.contains(register) && counts[0].1 == 1,
+            "{registered}"
+        );
+
+        for (name, codec, expected, surface) in [
+            (
+                "value_serializer_unknown_codec",
+                "net.minecraft.world.phys.Vec3.STREAM_CODEC".to_owned(),
+                vec![factory, unknown],
+                facts,
+            ),
+            (
+                "value_serializer_unpinned",
+                format!("({STREAM}) null"),
+                vec![factory],
+                changed.as_path(),
+            ),
+        ] {
+            let report = launch(
+                name,
+                &format!("{SYNCHER}.EntityDataSerializer.forValueType({codec}).codec();"),
+                surface,
+            );
+            let failed = report["failed"].as_array().unwrap();
+            assert_eq!(failed.len(), 1, "{name}: {report}");
+            let text = failed[0].as_str().unwrap();
+            assert!(
+                text.contains("unknown value from counted host call") && text.contains(factory),
+                "{name}: {report}"
+            );
+            let counts = hotspot_counts(&report);
+            assert_eq!(counts.len(), expected.len(), "{name}: {report}");
+            for member in expected {
+                assert!(
+                    counts.iter().any(|(k, n)| k.contains(member) && *n == 1),
+                    "{name} {member}: {report}"
+                );
+            }
+        }
+    });
+}
+
 /// Athena's `MultiVariantBlockModel.<clinit>` (4.8.0): the factory, the unknown name and the
 /// mapping each count, and the mapped codec can only be stored.
 #[test]
@@ -19306,7 +19427,7 @@ fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -
             cp.push(real_libs_dir().unwrap().join(name));
         }
     }
-    if tag == "applied-streams" {
+    if matches!(tag, "applied-streams" | "value-serializers") {
         for name in [
             "joml-1.10.9.jar",
             "netty-buffer-4.2.16.Final.jar",

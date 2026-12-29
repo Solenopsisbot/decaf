@@ -206,6 +206,8 @@ pub(super) struct Session {
     fuel_surface: Option<bool>,
     display: Option<GlobalRef>,
     pub(super) entity_surface: Option<bool>,
+    /// The pinned-surface check of `forValueType` in `entity_data.rs`.
+    pub(super) value_serializer_surface: Option<bool>,
     pub(super) identity_surface: Option<bool>,
     pub(super) holder_surface: Option<bool>,
     pub(super) poi_surface: Option<bool>,

@@ -626,6 +626,17 @@ refuse. `forExactClass`, and `tryCast` of a test made for `null`, stay counted. 
 Mixin on `EntityTypeTest` or `EntityTypeTest$1`, or another surface, leaves all of it counted.
 The world's `getEntities` calls stay counted, whatever test they get.
 
+`EntityDataSerializer.forValueType(codec)` (`entity_data.rs`) is exact. In 26.3 it is one
+capturing lambda of `EntityDataSerializer$ForValueType`. The answer is that lambda, linked in the
+pinned shim interface by HotSpot with the game's own bootstrap arguments: one hidden class for
+the session, a new object for each call. `codec()` hands back the captured codec, a `null` too,
+and `ForValueType.copy(value)` the value. So `SynchedEntityData.defineId` and `createAccessor`
+take it as they take a mod's own serializer. A codec that is a counted placeholder leaves the
+call counted, and so does a placeholder given to `copy`. Any selected Mixin on either interface,
+or another surface, leaves all of it counted. Nothing is registered:
+`FabricEntityDataRegistry.register` stays counted once per call, and what it registers is not
+delivered to the game.
+
 A mod's own `new PoiType(states, tickets, range)` (`poi_types.rs`) keeps the real
 `Set.copyOf(states)` and both numbers in the record's fields. The set must be a
 `HashSet`, `LinkedHashSet`, or JDK or Guava immutable set of exactly that class,

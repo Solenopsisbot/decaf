@@ -429,6 +429,20 @@ public final class Carriers {
         }
     }
 
+    // bridge/entity_data.rs: EntityDataSerializer.forValueType, the private body of the lambda it
+    // makes and the interface that lambda implements.
+    static boolean isValueSerializerSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/network/syncher/EntityDataSerializer", "7b9d6f51496b2fba4c7532958aa11482fcae8ba3e4982a9a2ed50b3131a2ce92"},
+                {"net/minecraft/network/syncher/EntityDataSerializer$ForValueType", "94dbb2382fa23a4eb3744fb8d5783bde625f46b9a4a0da0d35d91914f18cb137"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // bridge/player_identity.rs: the record keeps its id and name in its real fields.
     static boolean isNameAndIdSurface() {
         try {

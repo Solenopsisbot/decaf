@@ -6398,6 +6398,58 @@ mod tests {
             assert!(!is_placeholder(env, &accessor));
             assert_eq!(id_of(env, &accessor), 0);
             with(|s| assert_eq!(s.unknown_count() + s.refusals.len(), before));
+            // `forValueType` is the interface's own lambda, and a serializer like any other. A null
+            // codec is stored, as in the game.
+            fn value_type<'l>(env: &mut JNIEnv<'l>) -> jni::errors::Result<JObject<'l>> {
+                env.call_static_method(
+                    "net/minecraft/network/syncher/EntityDataSerializer",
+                    "forValueType",
+                    "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/syncher/EntityDataSerializer;",
+                    &[JValue::Object(&JObject::null())],
+                )
+                .and_then(|v| v.l())
+            }
+            fn copy_of<'l>(
+                env: &mut JNIEnv<'l>,
+                serializer: &JObject,
+                value: &JObject,
+            ) -> jni::errors::Result<JObject<'l>> {
+                env.call_method(
+                    serializer,
+                    "copy",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(value)],
+                )
+                .and_then(|v| v.l())
+            }
+            let text = env.new_string("value").unwrap();
+            let made = value_type(env).map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &made));
+            assert!(
+                env.is_instance_of(
+                    &made,
+                    "net/minecraft/network/syncher/EntityDataSerializer$ForValueType"
+                )
+                .unwrap()
+            );
+            let next = value_type(env).map_err(|_| crate::java_error(env))?;
+            assert!(!env.is_same_object(&made, &next).unwrap());
+            let codec = env
+                .call_method(&made, "codec", "()Lnet/minecraft/network/codec/StreamCodec;", &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(codec.is_null());
+            let copied = copy_of(env, &made, &text).map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&copied, &text).unwrap());
+            let accessor = define(env, other, "define", &made).map_err(|_| crate::java_error(env))?;
+            assert_eq!(id_of(env, &accessor), 1);
+            let held = env
+                .call_method(&accessor, "serializer", format!("()L{ser};"), &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            assert!(env.is_same_object(&held, &made).unwrap());
+            with(|s| assert_eq!(s.unknown_count() + s.refusals.len(), before));
             // A mixin on the serializer's own class could change its createAccessor: counted,
             // and Other's pool is unknown from then on.
             let marked = env
@@ -6420,6 +6472,27 @@ mod tests {
             if env.exception_check().unwrap() {
                 let _ = crate::java_error(env);
             }
+            with(|s| assert!(s.unknown_count() + s.refusals.len() > before));
+            // One on the interface `forValueType` implements could change `copy`: the factory and
+            // the lambda made before count.
+            mark(env, "net.minecraft.network.syncher.EntityDataSerializer$ForValueType");
+            let before = with(|s| s.unknown_count());
+            let answer = value_type(env);
+            let answered = answer.as_ref().is_ok_and(|a| !is_placeholder(env, a));
+            if answer.is_err() {
+                let _ = crate::java_error(env);
+            }
+            assert!(!answered);
+            with(|s| assert!(s.unknown_count() > before));
+            let before = with(|s| s.unknown_count() + s.refusals.len());
+            let answer = copy_of(env, &made, &text);
+            let answered = answer
+                .as_ref()
+                .is_ok_and(|a| env.is_same_object(a, &text).unwrap());
+            if answer.is_err() {
+                let _ = crate::java_error(env);
+            }
+            assert!(!answered);
             with(|s| assert!(s.unknown_count() + s.refusals.len() > before));
             Ok(())
         })
