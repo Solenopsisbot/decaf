@@ -229,6 +229,7 @@ impl Collect {
 }
 
 const PRODUCTION_CLIENT: &str = "DECAF_FABRIC_PRODUCTION_CLIENT";
+const CLIENT_GAME_CWD: &str = "DECAF_FABRIC_CLIENT_GAME_CWD";
 const LOAD_LATE: &str = "DECAF_FABRIC_LOAD_LATE";
 const CONFIG_FILES: &str = "DECAF_FABRIC_CONFIG";
 const SESSION_CONFIG_FILES: &str = "DECAF_FABRIC_SESSION_CONFIG";
@@ -250,6 +251,16 @@ fn fabric_inputs(env: Env<'_>) -> Result<FabricConfig, String> {
             true
         }
         Some(_) => return Err(format!("{PRODUCTION_CLIENT} expects 0, 1 or play")),
+    };
+    config.client_game_cwd = match text(env, CLIENT_GAME_CWD)?.as_deref() {
+        None | Some("0") => false,
+        Some("1") if config.production_client => true,
+        Some("1") => {
+            return Err(format!(
+                "{CLIENT_GAME_CWD} requires {PRODUCTION_CLIENT}=1 or play"
+            ));
+        }
+        Some(_) => return Err(format!("{CLIENT_GAME_CWD} expects 0 or 1")),
     };
     config.load_late = text(env, LOAD_LATE)?;
     if let Some(raw) = text(env, CONFIG_FILES)? {
@@ -3330,6 +3341,32 @@ mod tests {
         assert_eq!(launch_kind(&ordinary), "fabric");
         assert!(supported_pack(&client, ordinary.production_client).is_err());
         assert_ne!(production.cache_key(), ordinary.cache_key());
+    }
+
+    #[test]
+    fn embedded_client_game_cwd_requires_a_client_and_an_explicit_declaration() {
+        let read = |pairs: &[(&str, &str)]| {
+            let vars = env_of(pairs);
+            fabric_inputs(&|key| vars.get(key).cloned())
+        };
+        assert!(!read(&[]).unwrap().client_game_cwd);
+        assert!(!read(&[(CLIENT_GAME_CWD, "0")]).unwrap().client_game_cwd);
+        assert!(read(&[(CLIENT_GAME_CWD, "1")]).is_err());
+        assert!(read(&[(PRODUCTION_CLIENT, "0"), (CLIENT_GAME_CWD, "1")]).is_err());
+        for profile in ["1", "play"] {
+            let client = (PRODUCTION_CLIENT, profile);
+            let default = read(&[client]).unwrap();
+            let off = read(&[client, (CLIENT_GAME_CWD, "0")]).unwrap();
+            let on = read(&[client, (CLIENT_GAME_CWD, "1")]).unwrap();
+            assert!(!default.client_game_cwd && !off.client_game_cwd && on.client_game_cwd);
+            assert_eq!(default.cache_key(), off.cache_key());
+            assert_ne!(default.cache_key(), on.cache_key());
+            assert_eq!(default.client_unset(), on.client_unset());
+            assert_eq!(launch_kind(&on), "fabric-client");
+            for bad in ["", "true", "/horizon/game", " 1"] {
+                assert!(read(&[client, (CLIENT_GAME_CWD, bad)]).is_err());
+            }
+        }
     }
 
     /// The CLI's rules under the embedded names. Every wrong input is an error before any JVM.

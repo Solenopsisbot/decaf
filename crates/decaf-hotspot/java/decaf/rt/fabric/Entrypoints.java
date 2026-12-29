@@ -151,6 +151,22 @@ public final class Entrypoints {
             String[] rows, String configKey, String loadLate, boolean pinnedServer,
             boolean emptyServerArguments, boolean transfer, boolean blockEntities, boolean productionClient,
             boolean playClient, String[] sources, byte[] clientVersion, String[] launch, byte[] install) throws Exception {
+        open(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted, pluginCounted,
+                side, mixinRows, rows, configKey, loadLate, pinnedServer, emptyServerArguments,
+                transfer, blockEntities, productionClient, playClient, sources, clientVersion, launch, install,
+                false);
+    }
+
+    /** {@code clientGameCwd}: {@code user.dir} is the virtual game folder ({@code --fabric-client-game-cwd}). */
+    public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
+            String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
+            String[] rows, String configKey, String loadLate, boolean pinnedServer,
+            boolean emptyServerArguments, boolean transfer, boolean blockEntities, boolean productionClient,
+            boolean playClient, String[] sources, byte[] clientVersion, String[] launch, byte[] install,
+            boolean clientGameCwd) throws Exception {
+        if (clientGameCwd && (!productionClient || !"CLIENT".equals(side))) {
+            throw new IllegalArgumentException("client game cwd requires a production Fabric client");
+        }
         if (playClient && (!productionClient || !"CLIENT".equals(side))) {
             throw new IllegalArgumentException("play profile requires a production Fabric client");
         }
@@ -174,7 +190,7 @@ public final class Entrypoints {
         decaf.rt.sandbox.SystemProperties.useLaunchModel(
                 "SERVER".equals(side) ? "fabric-server"
                         : playClient ? "fabric-play-client"
-                        : productionClient ? "fabric-production-client" : "fabric-client");
+                        : productionClient ? "fabric-production-client" : "fabric-client", clientGameCwd);
         if (loadLate != null) decaf.rt.sandbox.SystemProperties.setFabricLoadLate(loadLate);
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows, configKey, pinnedServer, emptyServerArguments, transfer, blockEntities,

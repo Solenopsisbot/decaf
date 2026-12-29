@@ -235,6 +235,9 @@ pub(crate) struct FabricConfig {
     pub production_client: bool,
     /// Also declare the four Fabric data generation and game test inputs absent.
     pub play_client: bool,
+    /// `--fabric-client-game-cwd`: the reference launcher starts this production client in its
+    /// game folder, so `System.getProperty("user.dir")` is `/horizon/game`. Never a host path.
+    pub client_game_cwd: bool,
     pub client_version: Option<ClientVersion>,
     pub install_view: Option<InstallView>,
 }
@@ -359,6 +362,7 @@ impl FabricConfig {
             && self.game_effects.is_none()
             && !self.production_client
             && !self.play_client
+            && !self.client_game_cwd
             && self.client_version.is_none()
             && self.install_view.is_none()
     }
@@ -398,6 +402,9 @@ impl FabricConfig {
         }
         if self.production_client {
             report["fabric_client_unset"] = json!(self.client_unset());
+        }
+        if self.client_game_cwd {
+            report["fabric_client_game_cwd"] = json!(true);
         }
         if self.client_version.is_some() {
             report["fabric_client_version_input"] = json!({
@@ -464,6 +471,9 @@ impl FabricConfig {
             }
             if self.play_client {
                 manifest = json!({"play_client": true, "config": manifest});
+            }
+            if self.client_game_cwd {
+                manifest = json!({"client_game_cwd": true, "config": manifest});
             }
             if self.client_version.is_some() {
                 manifest = json!({"client_version": ClientVersion::ENTRY, "config": manifest});
@@ -599,6 +609,37 @@ mod tests {
         assert_eq!(keys[1], keys[2]);
         file.as_file().set_len(InstallView::LIMIT + 1).unwrap();
         assert!(InstallView::read(path).is_err());
+    }
+
+    /// The declared client working directory has its own cache key on each profile, and a report
+    /// marker only when it is set.
+    #[test]
+    fn client_game_cwd_keys_and_marks_the_launch() {
+        let config = |play_client: bool, client_game_cwd: bool| FabricConfig {
+            production_client: true,
+            play_client,
+            client_game_cwd,
+            ..Default::default()
+        };
+        assert!(!FabricConfig::default().client_game_cwd);
+        let mut keys = BTreeSet::new();
+        for play in [false, true] {
+            for cwd in [false, true] {
+                let config = config(play, cwd);
+                assert_eq!(config.cache_key(), config.cache_key());
+                keys.insert(config.cache_key().unwrap());
+                let mut report = json!({});
+                config.annotate(&mut report);
+                let marker = report.get("fabric_client_game_cwd");
+                assert_eq!(marker, cwd.then_some(&json!(true)));
+            }
+        }
+        assert_eq!(keys.len(), 4);
+        let alone = FabricConfig {
+            client_game_cwd: true,
+            ..Default::default()
+        };
+        assert!(!alone.is_empty(), "the CLI must see it on any command");
     }
 
     /// Declaring a client keys its launch and leaves the loader's hook set unknown.

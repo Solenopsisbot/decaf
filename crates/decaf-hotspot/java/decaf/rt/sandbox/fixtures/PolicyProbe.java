@@ -18,6 +18,7 @@ public final class PolicyProbe {
         sha256();
         members();
         fabricLoadLate();
+        clientGameCwd();
     }
 
     public static void discardedOperands(Class<?> probe) throws ReflectiveOperationException {
@@ -27,6 +28,56 @@ public final class PolicyProbe {
                     "()" + field.getType().descriptorString());
             if (!decaf.rt.Placeholders.isPlaceholder(value)) throw new AssertionError(name);
             field.set(null, value);
+        }
+    }
+
+    /**
+     * {@code --fabric-client-game-cwd}: a direct read answers the virtual folder, loadLate or not.
+     * Every other classification of the key stays the undeclared client's, and nothing survives
+     * the next launch. Counted calls need the native host: {@code tests/mixin.rs} has those.
+     */
+    private static void clientGameCwd() {
+        String key = "user.dir";
+        String ambient = System.getProperty(key);
+        ClassLoader loader = PolicyProbe.class.getClassLoader();
+        try {
+            for (String side : new String[] {"fabric-production-client", "fabric-play-client"}) {
+                SystemProperties.reset();
+                SystemProperties.useLaunchModel(side, true);
+                for (String late : new String[] {null, "", "beta"}) {
+                    SystemProperties.setFabricLoadLate(late);
+                    Object one = SystemProperties.invoke(loader, "java/lang/System", "getProperty",
+                            "(Ljava/lang/String;)Ljava/lang/String;", new Object[] {key});
+                    Object two = SystemProperties.invoke(loader, "java/lang/System", "getProperty",
+                            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                            new Object[] {key, "other"});
+                    if (!"/horizon/game".equals(one) || !"/horizon/game".equals(two)
+                            || !java.util.Objects.equals(ambient, System.getProperty(key))) {
+                        throw new AssertionError(side + " user.dir " + one + " " + two);
+                    }
+                    if (!SystemProperties.isLaunchCounted(key) || !SystemProperties.isWriteProtected(key)
+                            || SystemProperties.isStockFixed(key)
+                            || SystemProperties.canLibraryRead(loader, key)
+                            || !SystemProperties.lookup(loader, key).isUnknown()
+                            || SystemProperties.isClientGameCwd("file.encoding")
+                            || !SystemProperties.isLaunchCounted("file.encoding")) {
+                        throw new AssertionError(side + " user.dir classification");
+                    }
+                }
+                // The next launch in this JVM did not declare it, with or without a reset.
+                SystemProperties.useLaunchModel(side);
+                if (SystemProperties.isClientGameCwd(key)) throw new AssertionError(side + " kept user.dir");
+                SystemProperties.useLaunchModel(side, true);
+                SystemProperties.reset();
+                if (SystemProperties.isClientGameCwd(key)) throw new AssertionError("user.dir survived reset");
+            }
+            for (String side : new String[] {"fabric-client", "fabric-server", "neoforge"}) {
+                SystemProperties.reset();
+                SystemProperties.useLaunchModel(side, true);
+                if (SystemProperties.isClientGameCwd(key)) throw new AssertionError(side + " took user.dir");
+            }
+        } finally {
+            SystemProperties.reset();
         }
     }
 
