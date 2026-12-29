@@ -6875,3 +6875,259 @@ public class Services {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+const WATCHER: &str = "net/mezzdev/config/modshade/net/mezzdev/filewatcher/FileWatcherThread.class";
+const GET_DEFAULT: &str = "java/nio/file/FileSystems#getDefault()Ljava/nio/file/FileSystem;";
+const NEW_WATCH_SERVICE: &str =
+    "java/nio/file/FileSystem#newWatchService()Ljava/nio/file/WatchService;";
+const WATCH_POLL: &str =
+    "java/nio/file/WatchService#poll(JLjava/util/concurrent/TimeUnit;)Ljava/nio/file/WatchKey;";
+const REGISTER: &str = "java/nio/file/Path#register(Ljava/nio/file/WatchService;[Ljava/nio/file/WatchEvent$Kind;)Ljava/nio/file/WatchKey;";
+
+/// docs/hotspot/sandbox.md, "Watch services without a key": the stand-in against the JDK's own
+/// service with nothing registered, on a plain JVM. A file changes meanwhile.
+#[test]
+fn an_empty_watch_service_answers_as_the_jdks() {
+    let work = work("watch-service");
+    let rt = runtime(&work);
+    let source = write(
+        &work.0.join("decaf/rt/sandbox/Watches.java"),
+        r#"package decaf.rt.sandbox;
+import java.nio.file.*;
+import java.util.concurrent.TimeUnit;
+class Watches {
+    static String poll(WatchService service, long millis, TimeUnit unit) {
+        long start = System.nanoTime();
+        try {
+            WatchKey key = service.poll(millis, unit);
+            boolean waited = System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(millis);
+            return key + " waited=" + waited;
+        } catch (Throwable e) {
+            return e.getClass().getName() + ":" + e.getMessage() + " interrupted=" + Thread.currentThread().isInterrupted();
+        }
+    }
+    static String answers(WatchService service, Path file) throws Exception {
+        StringBuilder out = new StringBuilder();
+        Files.writeString(file, "a");
+        out.append(poll(service, 40, TimeUnit.MILLISECONDS)).append('\n');
+        out.append(poll(service, 0, TimeUnit.MILLISECONDS)).append('\n');
+        out.append(poll(service, -1, TimeUnit.MILLISECONDS)).append('\n');
+        out.append(poll(service, 1, null).split(":")[0]).append('\n');
+        Thread.currentThread().interrupt();
+        out.append(poll(service, 40, TimeUnit.MILLISECONDS)).append('\n');
+        // Both waiters see one close.
+        String[] seen = new String[2];
+        Thread[] waiters = new Thread[2];
+        for (int i = 0; i < 2; i++) {
+            int at = i;
+            waiters[i] = new Thread(() -> seen[at] = poll(service, 60_000, TimeUnit.MILLISECONDS));
+            waiters[i].start();
+        }
+        for (Thread waiter : waiters) {
+            while (waiter.getState() != Thread.State.TIMED_WAITING) Thread.sleep(1);
+        }
+        service.close();
+        service.close();
+        for (Thread waiter : waiters) waiter.join();
+        out.append(seen[0]).append('\n').append(seen[1]).append('\n');
+        return out.append(poll(service, 1, TimeUnit.MILLISECONDS)).append('\n').toString();
+    }
+    public static void main(String[] args) throws Exception {
+        Path file = Path.of(args[0]);
+        String jdk = answers(FileSystems.getDefault().newWatchService(), file);
+        String ours = answers(new WatchServices.Service(), file);
+        if (!jdk.equals(ours)) throw new AssertionError(jdk + "!=\n" + ours);
+        if (!jdk.startsWith("null waited=true\n")) throw new AssertionError(jdk);
+        registered(file);
+    }
+    static final String POLL = "poll", POLL_DESC = "(JLjava/util/concurrent/TimeUnit;)Ljava/nio/file/WatchKey;";
+    static Object ask(WatchServices.Service service, long millis) throws Exception {
+        return WatchServices.answer(Watches.class, false, "java/nio/file/WatchService", POLL, POLL_DESC,
+                new Object[] {service, millis, TimeUnit.MILLISECONDS});
+    }
+    /** After a counted `register` no poll is answered, one already waiting included. */
+    static void registered(Path file) throws Exception {
+        WatchServices.Service service = new WatchServices.Service(), other = new WatchServices.Service();
+        if (ask(service, 1) != null) throw new AssertionError("empty");
+        Object[] late = new Object[1];
+        Thread waiter = new Thread(() -> {
+            try {
+                late[0] = ask(service, 2_000);
+            } catch (Exception e) {
+                late[0] = e;
+            }
+        });
+        waiter.start();
+        while (waiter.getState() != Thread.State.TIMED_WAITING) Thread.sleep(1);
+        Object register = WatchServices.answer(Watches.class, false, "java/nio/file/Path", "register",
+                "(Ljava/nio/file/WatchService;[Ljava/nio/file/WatchEvent$Kind;)Ljava/nio/file/WatchKey;",
+                new Object[] {file.getParent(), service, new WatchEvent.Kind<?>[] {StandardWatchEventKinds.ENTRY_MODIFY}});
+        waiter.join();
+        if (register != WatchServices.MISS || late[0] != WatchServices.MISS || ask(service, 1) != WatchServices.MISS
+                || ask(other, 1) != null) throw new AssertionError("registered");
+        // No other caller is answered the default file system.
+        if (WatchServices.answer(Watches.class, true, "java/nio/file/FileSystems", "getDefault",
+                "()Ljava/nio/file/FileSystem;", new Object[0]) != WatchServices.MISS) throw new AssertionError("caller");
+    }
+}"#,
+    );
+    javac(
+        &["-nowarn", "-cp", rt.classes.to_str().unwrap()],
+        &[source],
+        &rt.fixture,
+    );
+    let out = Command::new("java")
+        .arg("-cp")
+        .arg(std::env::join_paths([&rt.classes, &rt.fixture]).unwrap())
+        .arg("decaf.rt.sandbox.Watches")
+        .arg(work.0.join("changed.txt"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The allow-list is the bytes, not the name: a class named as MezzConfig's watcher but compiled
+/// here is counted at `getDefault` and refused where it uses the answer.
+#[test]
+fn a_watcher_named_as_mezz_configs_but_not_its_bytes_is_counted() {
+    let work = work("watch-service-fake");
+    let rt = runtime(&work);
+    let fake = write(
+        &work.0.join("FileWatcherThread.java"),
+        r#"package net.mezzdev.config.modshade.net.mezzdev.filewatcher;
+public class FileWatcherThread {
+    public static void run() throws Exception {
+        java.nio.file.FileSystems.getDefault().newWatchService();
+    }
+}"#,
+    );
+    javac(&["--release", "25"], &[fake], &rt.fixture);
+    let path = work.0.join("fake.jar");
+    fs::write(
+        &path,
+        jar(
+            json!({"schemaVersion":1,"id":"fakewatch","version":"1","entrypoints":{"main":["net.mezzdev.config.modshade.net.mezzdev.filewatcher.FileWatcherThread::run"]}}),
+            vec![(WATCHER, class(&rt.fixture, WATCHER))],
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&path], "main", true);
+    assert_eq!(census["counted_calls"], json!({GET_DEFAULT: 1}), "{census}");
+    let failures = phase(&census, "entrypoints")["failures"]
+        .as_array()
+        .unwrap();
+    assert_eq!(failures.len(), 1, "{census}");
+    assert!(
+        failures[0].as_str().unwrap().contains(&format!(
+            "{NEW_WATCH_SERVICE}: unknown value from counted host call {GET_DEFAULT} was used"
+        )),
+        "{census}"
+    );
+}
+
+/// MezzConfig 0.7.1's own watcher, started with no callback as JEI's initializer starts it. Its
+/// thread polls, and only the creation is counted against the watch service.
+#[test]
+fn mezz_configs_watcher_starts_and_polls() {
+    let Some(path) = std::env::var_os("DECAF_MEZZ_CONFIG_JAR") else {
+        eprintln!("skipped: DECAF_MEZZ_CONFIG_JAR is unset");
+        return;
+    };
+    let package = WATCHER.strip_suffix("FileWatcherThread.class").unwrap();
+    let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+    let mut watcher = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.starts_with(package) && name.ends_with(".class") {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+            watcher.push((name, bytes));
+        }
+    }
+    assert!(watcher.iter().any(|(name, _)| name == WATCHER));
+    let work = work("watch-service-mezz");
+    let rt = runtime(&work);
+    let lib = work.0.join("mezz");
+    for (name, bytes) in &watcher {
+        let path = lib.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    // The loggers the watcher names, which a real launch has on the parent class path.
+    let logging = [
+        (
+            "Logger",
+            "public interface Logger { default void info(String m) {} default void error(String m, Throwable t) {} default void debug(String m, Throwable t) {} }",
+        ),
+        (
+            "LogManager",
+            "public class LogManager { public static Logger getLogger() { return new Logger() {}; } }",
+        ),
+    ]
+    .map(|(name, body)| {
+        write(
+            &work.0.join(format!("org/apache/logging/log4j/{name}.java")),
+            &format!("package org.apache.logging.log4j; {body}"),
+        )
+    });
+    javac(&["--release", "25"], &logging, &rt.classes);
+    let main = write(
+        &work.0.join("n/Watch.java"),
+        r#"package n;
+import java.time.Duration;
+import net.mezzdev.config.modshade.net.mezzdev.filewatcher.FileWatcher;
+public class Watch {
+    static FileWatcher watcher() throws Exception {
+        return new FileWatcher("probe", Duration.ofMillis(5), Duration.ofMinutes(1));
+    }
+    public static void empty() throws Exception {
+        watcher().start();
+        Thread.sleep(50);
+    }
+}"#,
+    );
+    javac(
+        &["--release", "25", "-cp", lib.to_str().unwrap()],
+        &[main],
+        &rt.fixture,
+    );
+    let mut files: Vec<_> = watcher
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+        .collect();
+    files.push(("n/Watch.class", class(&rt.fixture, "n/Watch.class")));
+    let path = work.0.join("watch.jar");
+    fs::write(
+        &path,
+        jar(
+            json!({"schemaVersion":1,"id":"watchprobe","version":"1","entrypoints":{"main":["n.Watch::empty"]}}),
+            files,
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&path], "main", true);
+    assert_eq!(
+        phase(&census, "entrypoints")["failures"],
+        json!([]),
+        "{census}"
+    );
+    let counted = &census["counted_calls"];
+    assert_eq!(counted[NEW_WATCH_SERVICE], 1, "{census}");
+    for call in [GET_DEFAULT, WATCH_POLL, REGISTER] {
+        assert!(counted.get(call).is_none(), "{call}: {census}");
+    }
+    // The thread never ends, and is still reported.
+    assert!(
+        counted
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|call| call.contains("mod thread outlived")),
+        "{census}"
+    );
+}

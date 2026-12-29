@@ -99,7 +99,8 @@ public final class FileStreams {
     /** Whether {@code receiver} is any stand-in, a {@code Files} channel stream's included. */
     static boolean standIn(Object receiver) {
         return modelled(receiver) || receiver instanceof ChannelOutput || receiver instanceof ChannelInput
-                || receiver instanceof AsyncFiles.Channel || receiver instanceof FileChannels.Channel;
+                || receiver instanceof AsyncFiles.Channel || receiver instanceof FileChannels.Channel
+                || receiver instanceof WatchServices.Service;
     }
 
     /** Whether {@code receiver} is a modelled stream, whose methods answer from the model. */
@@ -150,7 +151,7 @@ public final class FileStreams {
         // (`sun.nio.ch.SimpleAsynchronousFileChannelImpl`) is not its superclass, so, as for
         // the channel streams below, counted rather than mapped.
         if (type == AsyncFiles.Channel.class || type == FileChannels.Channel.class
-                || InlineExecutor.class.isAssignableFrom(type)) {
+                || type == WatchServices.Service.class || InlineExecutor.class.isAssignableFrom(type)) {
             return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
         }
         if (type.getEnclosingClass() != FileStreams.class) {

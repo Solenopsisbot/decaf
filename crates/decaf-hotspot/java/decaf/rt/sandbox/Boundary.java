@@ -1685,6 +1685,8 @@ public final class Boundary {
                                 name, desc, args);
                         if (answer != KiwiMetadata.MISS) yield answer;
                     }
+                    Object watch = WatchServices.answer(lookup.lookupClass(), isStatic, owner, name, desc, args);
+                    if (watch != WatchServices.MISS) yield watch;
                     if (!isStatic && args[0] instanceof SystemProperties.OverlayProperties table
                             && name.equals("loadFromXML") && desc.equals("(Ljava/io/InputStream;)V")) {
                         table.skippedMutation();
