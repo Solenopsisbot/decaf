@@ -22,6 +22,7 @@ const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
 const PACK: &str = "net/minecraft/server/packs/PackType";
 const PLANE: &str = "net/minecraft/core/Direction$Plane";
 const DIRECTION: &str = "net/minecraft/core/Direction";
+const GAME_TYPE: &str = "net/minecraft/world/level/GameType";
 const ITERATORS: &str = "com/google/common/collect/Iterators";
 const ARRAY_ITERATOR: &str = "com/google/common/collect/Iterators$ArrayItr";
 
@@ -147,7 +148,16 @@ impl State {
         let r = &route.member;
         if !matches!(
             r.owner.as_str(),
-            VARIANT | FAMILIES | FAMILY | GROUP | ARMOR | DYE | PACK | PLANE | DIRECTION
+            VARIANT
+                | FAMILIES
+                | FAMILY
+                | GROUP
+                | ARMOR
+                | DYE
+                | PACK
+                | PLANE
+                | DIRECTION
+                | GAME_TYPE
         ) || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -288,6 +298,25 @@ impl State {
                     _ => return Ok(None),
                 };
                 intern_string(env, literal)?
+            }
+            // The body is `aload_0; getfield id; ireturn`. The constructor's 6..8 is the only store
+            // of that final field, from the `int` <clinit> passes third (`iconst_0` at 7,
+            // `iconst_1` at 23, `iconst_2` at 39, `iconst_3` at 55). A selected Mixin that may
+            // change any of that, and a constant one added, leave it counted.
+            (RouteKind::Virtual, GAME_TYPE, "getId", "()I", 0)
+                if self.backend.host().game_class_exact(GAME_TYPE) =>
+            {
+                let Some(name) = self.block_enum_name(env, recv, GAME_TYPE)? else {
+                    return Ok(None);
+                };
+                let id = match name.as_str() {
+                    "SURVIVAL" => 0,
+                    "CREATIVE" => 1,
+                    "ADVENTURE" => 2,
+                    "SPECTATOR" => 3,
+                    _ => return Ok(None),
+                };
+                boxed_int(env, id)?
             }
             (RouteKind::Virtual, VARIANT, "getRecipeGroup", "()Ljava/lang/String;", 0) => {
                 let Some(name) = self.block_enum_name(env, recv, VARIANT)? else {
@@ -455,6 +484,7 @@ mod tests {
                 "plane_iterators_walk_the_live_directions" => 6,
                 "dye_ids_are_the_constructor_arguments" => 5,
                 "pack_directories_are_the_constructor_arguments" => 5,
+                "game_type_ids_are_the_constructor_arguments" => 5,
                 "mixed_dye_names_and_set_type_builders_are_counted" => 6,
                 "sound_types_hash_by_identity_unless_mixed" => 7,
                 _ => 1,
@@ -637,8 +667,9 @@ mod tests {
         });
     }
 
-    fn dye_id(env: &mut JNIEnv, dye: &JObject) -> Result<i32, String> {
-        env.call_method(dye, "getId", "()I", &[])
+    /// `DyeColor.getId` or `GameType.getId`.
+    fn enum_id(env: &mut JNIEnv, constant: &JObject) -> Result<i32, String> {
+        env.call_method(constant, "getId", "()I", &[])
             .and_then(|v| v.i())
             .map_err(|_| crate::java_error(env))
     }
@@ -669,7 +700,7 @@ mod tests {
             for (field, id) in IDS {
                 let constant = dye(env, field);
                 for _ in 0..2 {
-                    assert_eq!(dye_id(env, &constant)?, id, "{field}");
+                    assert_eq!(enum_id(env, &constant)?, id, "{field}");
                 }
             }
             assert_eq!(count(), 0);
@@ -710,7 +741,7 @@ mod tests {
             for (field, id) in [("WHITE", 0), ("BROWN", 12)] {
                 let constant = dye(env, field);
                 let before = count();
-                let answer = dye_id(env, &constant);
+                let answer = enum_id(env, &constant);
                 if exact {
                     assert_eq!(answer?, id, "{case}");
                     assert_eq!(count(), before, "{case}");
@@ -827,6 +858,107 @@ mod tests {
                 assert!(text(env, &other, "getDirectory").is_err(), "{case}");
                 assert!(count() > before, "{case}");
             }
+            Ok(())
+        });
+    }
+
+    /// Every game mode's id on the pinned shims, then the Mixin selections that may change one,
+    /// an object that only has a constant's name, and a getter nothing here answers.
+    /// CreativeCore writes `CREATIVE.getId()` when it saves its default config.
+    #[test]
+    fn game_type_ids_are_the_constructor_arguments() {
+        on_pinned_shims("game_type_ids_are_the_constructor_arguments", |env| {
+            // javap of 26.3 GameType.<clinit>: each constant's third argument.
+            const IDS: [(&str, i32); 4] = [
+                ("SURVIVAL", 0),
+                ("CREATIVE", 1),
+                ("ADVENTURE", 2),
+                ("SPECTATOR", 3),
+            ];
+            let calls = with(|s| s.backend.host_calls);
+            for (field, id) in IDS {
+                let mode = constant(env, GAME_TYPE, field);
+                for _ in 0..2 {
+                    assert_eq!(enum_id(env, &mode)?, id, "{field}");
+                }
+            }
+            assert_eq!(count(), 0);
+            assert_eq!(with(|s| s.backend.host_calls), calls + 8);
+
+            let hooked = || {
+                let rows = [("demo/ModeEdit".to_owned(), [GAME_TYPE.to_owned()].into())].into();
+                GameMixins::Selected(Selection::build(&rows, vec![], &|_| None).into())
+            };
+            let clean = LaunchMixinDecisions::default;
+            let edit = LaunchMixinDecisions::parse(&[format!("demo/ModeEdit\t1\t{GAME_TYPE}")])?;
+            let index: usize = std::env::var("DECAF_BLOCK_ENUM_CHILD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let (case, decisions, selection, exact) = [
+                ("pending", clean(), GameMixins::Pending, false),
+                ("mode unknown", clean(), incomplete(GAME_TYPE), false),
+                ("mode mixed", edit, hooked(), false),
+                ("other class unknown", clean(), incomplete(ARMOR), true),
+                (
+                    "none",
+                    clean(),
+                    GameMixins::Selected(Default::default()),
+                    true,
+                ),
+            ]
+            .into_iter()
+            .nth(index)
+            .unwrap();
+            with(|s| {
+                let host = s.backend.host();
+                host.set_launch_mixin_decisions(decisions);
+                host.install_game_mixins(selection);
+            });
+            // SURVIVAL's id is also what a counted call makes up, so it must refuse as well.
+            for (field, id) in IDS {
+                let mode = constant(env, GAME_TYPE, field);
+                let before = count();
+                let answer = enum_id(env, &mode);
+                if exact {
+                    assert_eq!(answer?, id, "{case} {field}");
+                    assert_eq!(count(), before, "{case} {field}");
+                } else {
+                    let error = answer.unwrap_err();
+                    assert!(
+                        error.contains("GameType#getId()"),
+                        "{case} {field}: {error}"
+                    );
+                    assert_eq!(count(), before + 1, "{case} {field}");
+                }
+            }
+            if !exact {
+                return Ok(());
+            }
+
+            // Another object with a constant's name is not that constant.
+            let name = env.new_string("CREATIVE").unwrap();
+            let other = env
+                .new_object(
+                    GAME_TYPE,
+                    "(Ljava/lang/String;ILdecaf/rt/Marker;)V",
+                    &[
+                        JValue::Object(&name),
+                        JValue::Int(1),
+                        JValue::Object(&JObject::null()),
+                    ],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            let before = count();
+            assert!(enum_id(env, &other).is_err(), "{case}");
+            assert!(count() > before, "{case}");
+
+            // The id says nothing about the constant's name.
+            let mode = constant(env, GAME_TYPE, "SPECTATOR");
+            let before = count();
+            let error = text(env, &mode, "getName").unwrap_err();
+            assert!(error.contains("GameType#getName()"), "{case}: {error}");
+            assert_eq!(count(), before + 1, "{case}");
             Ok(())
         });
     }

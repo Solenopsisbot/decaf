@@ -22,6 +22,7 @@ const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
 const PACK: &str = "net/minecraft/server/packs/PackType";
 const PLANE: &str = "net/minecraft/core/Direction$Plane";
 const DIRECTION: &str = "net/minecraft/core/Direction";
+const GAME_TYPE: &str = "net/minecraft/world/level/GameType";
 const ITERATORS: &str = "com/google/common/collect/Iterators";
 const ARRAY_ITERATOR: &str = "com/google/common/collect/Iterators$ArrayItr";
 
@@ -147,7 +148,16 @@ impl State {
         let r = &route.member;
         if !matches!(
             r.owner.as_str(),
-            VARIANT | FAMILIES | FAMILY | GROUP | ARMOR | DYE | PACK | PLANE | DIRECTION
+            VARIANT
+                | FAMILIES
+                | FAMILY
+                | GROUP
+                | ARMOR
+                | DYE
+                | PACK
+                | PLANE
+                | DIRECTION
+                | GAME_TYPE
         ) || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -288,6 +298,25 @@ impl State {
                     _ => return Ok(None),
                 };
                 intern_string(env, literal)?
+            }
+            // The body is `aload_0; getfield id; ireturn`. The constructor's 6..8 is the only store
+            // of that final field, from the `int` <clinit> passes third (`iconst_0` at 7,
+            // `iconst_1` at 23, `iconst_2` at 39, `iconst_3` at 55). A selected Mixin that may
+            // change any of that, and a constant one added, leave it counted.
+            (RouteKind::Virtual, GAME_TYPE, "getId", "()I", 0)
+                if self.backend.host().game_class_exact(GAME_TYPE) =>
+            {
+                let Some(name) = self.block_enum_name(env, recv, GAME_TYPE)? else {
+                    return Ok(None);
+                };
+                let id = match name.as_str() {
+                    "SURVIVAL" => 0,
+                    "CREATIVE" => 1,
+                    "ADVENTURE" => 2,
+                    "SPECTATOR" => 3,
+                    _ => return Ok(None),
+                };
+                boxed_int(env, id)?
             }
             (RouteKind::Virtual, VARIANT, "getRecipeGroup", "()Ljava/lang/String;", 0) => {
                 let Some(name) = self.block_enum_name(env, recv, VARIANT)? else {

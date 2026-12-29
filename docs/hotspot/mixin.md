@@ -1718,6 +1718,14 @@ DECAF_OWN_TAG_INTS_JARS=/path/to/pack/mods cargo test --locked -p horizon-native
 literals 26.3's initializer passes. The receiver must be the live constant itself. A selected Mixin that may
 change `PackType`, an unknown or pending selection, and a constant a Mixin added all leave the call counted.
 
+### `GameType.getId`
+
+`SURVIVAL`, `CREATIVE`, `ADVENTURE` and `SPECTATOR` answer 0, 1, 2 and 3 (`bridge/block_enums.rs`), the numbers
+26.3's initializer passes. The receiver must be the live constant itself. A selected Mixin that may change
+`GameType`, an unknown or pending selection, and a constant a Mixin added all leave the call counted. Every other
+member of a constant still counts. CreativeCore calls this on `CREATIVE` when it saves its default config. It then
+calls `putString` and `toString` on the same tag, and nothing answers those.
+
 ### `MobCategory` Mixins that leave the entity builder alone
 
 `EntityType$Builder.of` and `createNothing` store the category and compare it with `CREATURE` and
