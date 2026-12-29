@@ -7,19 +7,27 @@
 //! [`building`] sets the session's counted number flag before the first amount is made, and
 //! [`built`] keeps the list. Neither changes a value or an answer.
 //!
-//! Ignored, never skipped: run it with `--ignored`, and a missing input fails it. A failure starts
-//! with what it means:
+//! A second test launches SuperMartijn642's Core Lib beside the same mods. Its `ItemMixin` wraps
+//! the call in `Item.<init>` that hands an item's components over, and lets it run for every item
+//! but those of its own two classes. The skillet is neither, so the same three entries are due.
+//!
+//! Ignored, never skipped: run one with `--ignored --exact` and its whole name, and a missing input
+//! fails it. The Core Lib test starts its JVM in a process of its own, so a run of both is sound
+//! too; what its child printed is in its failure. A failure starts with what it means:
 //! - `INPUT`: a jar or a variable is missing, or is not the reviewed one;
+//! - `NOT SELECTED`: the launch did not select Core Lib's Mixin as reviewed, so nothing is shown;
 //! - `NOT REACHED`: the mod did not get as far as the call, so nothing is shown either way;
 //! - `DECLINED`: the call ran and the models gave no known list. That is not a wrong value;
 //! - `WRONG`: a known list, but not the three entries the mod's code gives.
 use super::*;
 use crate::embed;
 use crate::vm::{Vm, VmConfig};
-use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
+use horizon_native_java::GameMixins;
+use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 
 const SKILLET: &str = "vectorwing.farmersdelight.common.item.SkilletItem";
@@ -38,11 +46,31 @@ const CLASSES: [(&str, &str); 2] = [
 /// The released Fabric `shims.jar`.
 const SHIMS: &str = "075a1a68fbab9ff9d91768a8f888fb1678f91b28c1dff5d7ee96682fa65c86fd";
 
+/// `supermartijn642corelib-1.1.27-fabric-mc26.3.jar`.
+const CORE_LIB: &str = "3d5d9357789af422efb44940d24c4943867dd1bbd8c427dc88d85c346624ce8b";
+const CORE_LIB_MIXIN: &str = "com/supermartijn642/core/mixin/ItemMixin";
+/// Its `ItemMixin`, the digest `horizon_native_java`'s `item_fuel::OWN_ITEMS_ONLY` pins, and the
+/// config plugin that decides whether it applies.
+const CORE_LIB_CLASSES: [(&str, &str); 2] = [
+    (
+        "com.supermartijn642.core.mixin.ItemMixin",
+        "e39c3de7eb7275d3fa9d19aef317e01db709dba48c29c2deb83e0f8cf91a9b72",
+    ),
+    (
+        "com.supermartijn642.core.mixin.CoreLibMixinPlugin",
+        "e5679f5975702d94b2046d5d6915f554e2c9b771ed18e12fa512b2646fe6c9c6",
+    ),
+];
+/// Set in the process that the Core Lib test starts for its JVM.
+const CHILD: &str = "DECAF_SKILLET_CORE_LIB_CHILD";
+
 /// What the hooks saw of `ModItems.<clinit>` calling `SkilletItem.createAttributes`.
 #[derive(Default)]
 struct Seen {
     /// For each `builder()` answered there, whether a counted number was already answered.
     began: Vec<bool>,
+    /// For each of them, whether [`CORE_LIB_MIXIN`] was selected for `Item` by then.
+    core_lib: Vec<bool>,
     lists: Vec<GlobalRef>,
 }
 
@@ -59,14 +87,15 @@ fn building(env: &mut JNIEnv) -> Result<(), Fail> {
     if !armed() || !called_by_mod_items(env)? {
         return Ok(());
     }
-    let already = retrying(env, |state, _| {
+    let (already, core_lib) = retrying(env, |state, _| {
         let host = state.backend.host();
         let already = host.is_counted_numeric_answered();
         host.mark_counted_numeric_for_test();
-        Ok(already)
+        Ok((already, core_lib_selected(host)))
     })?;
     if let Some(seen) = SEEN.lock().unwrap().as_mut() {
         seen.began.push(already);
+        seen.core_lib.push(core_lib);
     }
     Ok(())
 }
@@ -124,11 +153,11 @@ fn jar(name: &str) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or_else(|why| panic!("INPUT: {name}={path}: {why}"))
 }
 
-fn check_inputs(farmers_delight: &Path, shims: &Path) {
-    let file = std::fs::File::open(farmers_delight).unwrap();
-    let mut zip = zip::ZipArchive::new(file)
-        .unwrap_or_else(|why| panic!("INPUT: {}: {why}", farmers_delight.display()));
-    for (class, digest) in CLASSES {
+fn check_classes(jar: &Path, classes: &[(&str, &str)]) {
+    let file = std::fs::File::open(jar).unwrap();
+    let mut zip =
+        zip::ZipArchive::new(file).unwrap_or_else(|why| panic!("INPUT: {}: {why}", jar.display()));
+    for &(class, digest) in classes {
         let mut bytes = Vec::new();
         zip.by_name(&format!("{}.class", class.replace('.', "/")))
             .unwrap_or_else(|why| panic!("INPUT: {class}: {why}"))
@@ -137,17 +166,131 @@ fn check_inputs(farmers_delight: &Path, shims: &Path) {
         let found = format!("{:x}", Sha256::digest(&bytes));
         assert_eq!(found, digest, "INPUT: {class} is not the reviewed class");
     }
-    let mut file = std::fs::File::open(shims)
-        .unwrap_or_else(|why| panic!("INPUT: {}: {why}", shims.display()));
+}
+
+fn check_file(path: &Path, digest: &str) {
+    let mut file =
+        std::fs::File::open(path).unwrap_or_else(|why| panic!("INPUT: {}: {why}", path.display()));
     let mut hash = Sha256::new();
     std::io::copy(&mut file, &mut hash).unwrap();
     let found = format!("{:x}", hash.finalize());
     assert_eq!(
         found,
-        SHIMS,
+        digest,
         "INPUT: {} is not the release",
-        shims.display()
+        path.display()
     );
+}
+
+/// Whether the host's selection has [`CORE_LIB_MIXIN`] on `Item`, and misses none there.
+fn core_lib_selected(host: &StdHost) -> bool {
+    matches!(host.game_mixins(), GameMixins::Selected(selection)
+        if selection.complete(ITEM)
+            && selection.on(ITEM).iter().any(|m| m.summary.mixin == CORE_LIB_MIXIN))
+}
+
+/// The digest of the class file the session's loader has for `class`. It defines nothing.
+fn loader_sha256(env: &mut JNIEnv, class: &str) -> String {
+    let mut read = || -> jni::errors::Result<Option<Vec<u8>>> {
+        let loader = env
+            .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")?
+            .l()?;
+        let name = env.new_string(format!("{}.class", class.replace('.', "/")))?;
+        let url = env
+            .call_method(
+                &loader,
+                "findResource",
+                "(Ljava/lang/String;)Ljava/net/URL;",
+                &[JValue::Object(&name)],
+            )?
+            .l()?;
+        if url.is_null() {
+            return Ok(None);
+        }
+        let stream = env
+            .call_method(
+                &loader,
+                "openResource",
+                "(Ljava/net/URL;)Ljava/io/InputStream;",
+                &[JValue::Object(&url)],
+            )?
+            .l()?;
+        let bytes = env.call_method(&stream, "readAllBytes", "()[B", &[])?.l()?;
+        env.call_method(&stream, "close", "()V", &[])?;
+        Ok(Some(env.convert_byte_array(JByteArray::from(bytes))?))
+    };
+    match read() {
+        Ok(Some(bytes)) => format!("{:x}", Sha256::digest(&bytes)),
+        Ok(None) => panic!("NOT SELECTED: the loader has no {class}"),
+        Err(why) => panic!("NOT SELECTED: {class}: {why}: {}", crate::java_error(env)),
+    }
+}
+
+/// The launch gives Mixin the reviewed `ItemMixin`, Mixin selected it for `Item`, and the host
+/// knew that when the skillet's list was begun.
+fn check_core_lib_selected(env: &mut JNIEnv, seen: &Seen) {
+    for (class, digest) in CORE_LIB_CLASSES {
+        let found = loader_sha256(env, class);
+        assert_eq!(found, digest, "NOT SELECTED: the loader's {class}");
+    }
+    let refusal = block_entities::selection_refusal(env);
+    assert_eq!(refusal, None, "NOT SELECTED: the selection is not whole");
+    with(|state| {
+        let host = state.backend.host();
+        let GameMixins::Selected(selection) = host.game_mixins() else {
+            panic!("NOT SELECTED: the host has no selection");
+        };
+        // The weaver's own list, then the host's reading of it.
+        let rows: Vec<_> = selection
+            .rows()
+            .filter(|row| row.mixin == CORE_LIB_MIXIN)
+            .collect();
+        eprintln!("Core Lib's ItemMixin as the weaver lists it: {rows:?}");
+        assert_eq!(rows.len(), 1, "NOT SELECTED: {rows:?}");
+        assert_eq!(rows[0].targets, [ITEM], "NOT SELECTED: its targets");
+        assert!(
+            selection.unlisted().is_empty(),
+            "NOT SELECTED: the host's selection misses {:?}",
+            selection.unlisted()
+        );
+        assert!(core_lib_selected(host), "NOT SELECTED: not on Item");
+    });
+    // None at all is for `check` to report.
+    assert!(
+        seen.core_lib.iter().all(|selected| *selected),
+        "NOT SELECTED: not yet when the skillet's list was begun"
+    );
+}
+
+/// What the host can say of why it gave the skillet's declaration no modifiers. The first member
+/// and Mixin its gate refused is on stderr, in a `game mixin gate` line.
+fn why_withheld(host: &StdHost) -> String {
+    let GameMixins::Selected(selection) = host.game_mixins() else {
+        return format!("no selection: {:?}", host.game_mixins());
+    };
+    let constructor: Vec<_> = selection
+        .on(ITEM)
+        .iter()
+        .flat_map(|m| {
+            let s = &*m.summary;
+            s.members
+                .iter()
+                .filter(|member| member.selectors.iter().any(|at| at.may_select("<init>")))
+                .map(move |member| (&s.mixin, &member.role, &member.name))
+        })
+        .collect();
+    let opaque: Vec<_> = selection
+        .on(ITEM)
+        .iter()
+        .filter_map(|m| Some((&m.summary.mixin, m.summary.opaque.as_ref()?)))
+        .collect();
+    format!(
+        "component type known {}, selection on Item whole {}, unlisted {:?}, \
+         handlers in Item.<init> {constructor:?}, unread Mixins on Item {opaque:?}",
+        host.item_attribute_type_known(),
+        selection.complete(ITEM),
+        selection.unlisted(),
+    )
 }
 
 /// `name` as the session's loader defined it.
@@ -236,11 +379,47 @@ fn why_unknown(env: &mut JNIEnv, list: &JObject) -> String {
 #[test]
 #[ignore = "requires the Farmer's Delight and Fabric API jars, the released shims and the resolver"]
 fn farmers_delights_own_skillet_attributes_are_known() {
+    launch(None);
+}
+
+#[test]
+#[ignore = "requires Core Lib 1.1.27's jar and what the test without it requires"]
+fn the_skillets_attributes_are_known_beside_core_libs_item_mixin() {
+    if std::env::var_os(CHILD).is_none() {
+        // One process makes one JVM, and the test above may be run in this one.
+        let name = format!(
+            "{}::the_skillets_attributes_are_known_beside_core_libs_item_mixin",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+        eprintln!("{stderr}");
+        return;
+    }
+    launch(Some(jar("DECAF_CORE_LIB_JAR")));
+}
+
+/// Launch the mods, with Core Lib's jar when there is one, and check the skillet.
+fn launch(core_lib: Option<PathBuf>) {
     let farmers_delight = jar("DECAF_FARMERS_DELIGHT_JAR");
     let fabric_api = jar("DECAF_FABRIC_API_JAR");
     let shims = variable("DECAF_MODMETA_SHIMS");
     let release = format!("{shims}/shims.jar");
-    check_inputs(&farmers_delight, Path::new(&release));
+    check_classes(&farmers_delight, &CLASSES);
+    check_file(Path::new(&release), SHIMS);
+    if let Some(core_lib) = &core_lib {
+        check_file(core_lib, CORE_LIB);
+        check_classes(core_lib, &CORE_LIB_CLASSES);
+    }
     let resolver = variable("DECAF_FABRIC_RESOLVER_CP");
     // The release's shims in the place of the build's, behind Decaf's own classes.
     let cp = variable("DECAF_FABRIC_CP")
@@ -259,8 +438,12 @@ fn farmers_delights_own_skillet_attributes_are_known() {
         cp.split(':').any(|path| path == release),
         "INPUT: DECAF_FABRIC_CP has no shims-fabric.jar"
     );
-    let jars =
-        [fabric_api, farmers_delight].map(|path| path.into_os_string().into_string().unwrap());
+    let with_core_lib = core_lib.is_some();
+    let jars: Vec<String> = [fabric_api, farmers_delight]
+        .into_iter()
+        .chain(core_lib)
+        .map(|path| path.into_os_string().into_string().unwrap())
+        .collect();
     let facts = format!("{shims}/facts.txt");
     let launch = embed::FabricLaunch {
         jars: &jars,
@@ -295,6 +478,9 @@ fn farmers_delights_own_skillet_attributes_are_known() {
         "{} entrypoints ran; failed: {:#?}",
         start.ran, start.failures
     );
+    if with_core_lib {
+        check_core_lib_selected(&mut env, &seen);
+    }
     check(&mut env, &seen, &start.failures);
     // Its references go before the VM does.
     drop(seen);
@@ -363,8 +549,9 @@ fn check(env: &mut JNIEnv, seen: &Seen, failures: &[String]) {
             .get("component:minecraft:attribute_modifiers")
             .unwrap_or_else(|| {
                 panic!(
-                    "skillet modifiers withheld at registration, properties {:?}",
-                    properties.keys()
+                    "skillet modifiers withheld at registration, properties {:?}; {}",
+                    properties.keys(),
+                    why_withheld(host)
                 )
             });
         let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
