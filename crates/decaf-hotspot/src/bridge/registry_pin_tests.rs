@@ -122,6 +122,20 @@ fn identifier(path: &str) -> Value {
     invoke(IDENTIFIER, "fromNamespaceAndPath", &descriptor, &args)
 }
 
+// The standalone fixture uses local route numbers. A pinned session must dispatch
+// through the declarations from the same facts as its real shims.
+fn route_id(index: i32) -> i32 {
+    with(|s| {
+        if !s.pinned_fabric_surface() {
+            return index;
+        }
+        let row = &routes()[index as usize].member;
+        s.routes
+            .declared(&row.owner, &row.name, &row.descriptor)
+            .unwrap_or_else(|| panic!("missing declared route {row:?}"))
+    })
+}
+
 fn call<'l>(
     env: &mut JNIEnv<'l>,
     route: i32,
@@ -139,7 +153,7 @@ fn call<'l>(
         "call",
         "(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
         &[
-            JValue::Int(route),
+            JValue::Int(route_id(route)),
             JValue::Object(receiver),
             JValue::Object(&array),
         ],
@@ -173,7 +187,7 @@ fn register(
         "register",
         format!("(IZ{object}{object}{object}III)I"),
         &[
-            JValue::Int(route),
+            JValue::Int(route_id(route)),
             JValue::Bool(lanes.into()),
             JValue::Object(receiver),
             JValue::Object(first),
@@ -254,11 +268,27 @@ fn walk<'l>(env: &mut JNIEnv<'l>, registry: &Value) -> Vec<Result<JObject<'l>, S
 
 #[test]
 fn a_registry_keeps_what_was_registered_across_a_collection() {
+    run_fixture(
+        "a_registry_keeps_what_was_registered_across_a_collection",
+        None,
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+fn registered_keys_survive_collection_on_the_pinned_surface() {
+    let dir = std::env::var_os("DECAF_MODMETA_SHIMS").unwrap();
+    run_fixture(
+        "registered_keys_survive_collection_on_the_pinned_surface",
+        Some(Path::new(&dir)),
+    );
+}
+
+fn run_fixture(test: &str, shims: Option<&Path>) {
     if std::env::var_os("DECAF_REGISTRY_PIN_CHILD").is_none() {
-        let name =
-            "bridge::registry_pin_tests::a_registry_keeps_what_was_registered_across_a_collection";
+        let name = format!("bridge::registry_pin_tests::{test}");
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
+            .args(["--exact", &name, "--include-ignored", "--nocapture"])
             .env("DECAF_REGISTRY_PIN_CHILD", "1")
             .output()
             .unwrap();
@@ -277,31 +307,33 @@ fn a_registry_keeps_what_was_registered_across_a_collection() {
     let mut sources = Vec::new();
     java_sources(&crate_dir.join("java/decaf/rt"), &mut sources);
     sources.push(crate_dir.join("src/bridge/fixtures/decaf/rt/RegistryPins.java"));
-    // Stand-ins with the shapes the bridge checks; no body of theirs runs.
-    let holder = "package net.minecraft.core; public interface Holder<T> {\n";
-    let reference = "public static class Reference<T> implements Holder<T> {} }\n";
-    let mapped = "package net.minecraft.core; public class MappedRegistry<T> implements Registry<T> {\n\
+    if shims.is_none() {
+        // Stand-ins with the shapes the bridge checks; no body of theirs runs.
+        let holder = "package net.minecraft.core; public interface Holder<T> {\n";
+        let reference = "public static class Reference<T> implements Holder<T> {} }\n";
+        let mapped = "package net.minecraft.core; public class MappedRegistry<T> implements Registry<T> {\n\
         public java.util.Iterator<T> iterator() { throw new AssertionError(); } }\n";
-    for (name, body) in [
-        (
-            REGISTRY,
-            "package net.minecraft.core; public interface Registry<T> extends Iterable<T> {}\n",
-        ),
-        (MAPPED, mapped),
-        ("net/minecraft/core/Holder", &format!("{holder}{reference}")),
-        (
-            IDENTIFIER,
-            "package net.minecraft.resources; public final class Identifier {}\n",
-        ),
-        (
-            RESOURCE_KEY,
-            "package net.minecraft.resources; public class ResourceKey<T> {}\n",
-        ),
-    ] {
-        let path = src.join(format!("{name}.java"));
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, body).unwrap();
-        sources.push(path);
+        for (name, body) in [
+            (
+                REGISTRY,
+                "package net.minecraft.core; public interface Registry<T> extends Iterable<T> {}\n",
+            ),
+            (MAPPED, mapped),
+            ("net/minecraft/core/Holder", &format!("{holder}{reference}")),
+            (
+                IDENTIFIER,
+                "package net.minecraft.resources; public final class Identifier {}\n",
+            ),
+            (
+                RESOURCE_KEY,
+                "package net.minecraft.resources; public class ResourceKey<T> {}\n",
+            ),
+        ] {
+            let path = src.join(format!("{name}.java"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            sources.push(path);
+        }
     }
     let javac = Command::new("javac")
         .args(["--release", "25", "-nowarn", "-d"])
@@ -316,7 +348,15 @@ fn a_registry_keeps_what_was_registered_across_a_collection() {
     );
 
     use decaf_hotspot::vm::{Vm, VmConfig};
-    let mut config = VmConfig::from_env(&classes.to_string_lossy()).unwrap();
+    let mut cp = vec![classes];
+    if let Some(dir) = shims {
+        cp.push(dir.join("shims.jar"));
+        cp.extend(std::env::split_paths(
+            &std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap(),
+        ));
+    }
+    let mut config =
+        VmConfig::from_env(&std::env::join_paths(cp).unwrap().to_string_lossy()).unwrap();
     config
         .options
         .push("--enable-native-access=ALL-UNNAMED".into());
@@ -328,18 +368,24 @@ fn a_registry_keeps_what_was_registered_across_a_collection() {
     env.push_local_frame(4096).unwrap();
     let result = super::scope(&mut env, |env| -> Result<Vec<i32>, String> {
         crate::sandbox::register(env)?;
-        let mut facts = Facts::default();
-        for name in [
-            REGISTRY,
-            MAPPED,
-            "net/minecraft/core/Holder",
-            REFERENCE,
-            IDENTIFIER,
-            RESOURCE_KEY,
-        ] {
-            facts.insert_class(name, Shim::default());
-        }
-        let state = State::try_new(StdHost::with_counted_history(), facts)?.with_routes(routes())?;
+        let state = if let Some(dir) = shims {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            State::try_new(StdHost::with_counted_history(), facts)?
+        } else {
+            let mut facts = Facts::default();
+            for name in [
+                REGISTRY,
+                MAPPED,
+                "net/minecraft/core/Holder",
+                REFERENCE,
+                IDENTIFIER,
+                RESOURCE_KEY,
+            ] {
+                facts.insert_class(name, Shim::default());
+            }
+            State::try_new(StdHost::with_counted_history(), facts)?.with_routes(routes())?
+        };
+        assert_eq!(state.pinned_fabric_surface(), shims.is_some());
         let _session = install(state);
         with(|s| s.backend.host().set_root_registry_open(true));
 
@@ -431,9 +477,14 @@ fn a_registry_keeps_what_was_registered_across_a_collection() {
                         let number =
                             register(env, route, lanes, object.as_obj(), operand, kind, twice)
                                 .map_err(|why| format!("{path}: {why}"))?;
-                        assert!(pins() <= before + 1 + usize::from(route > 2), "{path}");
+                        // The pinned surface also roots the key and its locations.
+                        if shims.is_none() {
+                            assert!(pins() <= before + 1 + usize::from(route > 2), "{path}");
+                        }
                         // The key object the registration was given. A `String` route has none.
+                        // Custom route tables deliberately disable registered key retention.
                         let passed = match takes {
+                            _ if shims.is_none() => None,
                             Operand::Id => Some(remember(env, id.as_obj())),
                             Operand::Key => Some(remember(env, key.as_obj())),
                             Operand::Text => None,
