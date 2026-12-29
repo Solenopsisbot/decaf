@@ -1169,6 +1169,11 @@ type Components = mod_api::serde_json::Map<String, mod_api::serde_json::Value>;
 pub(crate) struct ToolDefaults(BTreeMap<String, Components>);
 
 impl ToolDefaults {
+    /// The exact list prepared for modify_default_components, before any other mod edits it.
+    pub(crate) fn attributes(&self, id: &str) -> Option<&mod_api::serde_json::Value> {
+        self.0.get(id)?.get("minecraft:attribute_modifiers")
+    }
+
     pub(crate) fn apply(&self, id: &str, components: &mut Components) {
         if let Some(defaults) = self.0.get(id) {
             components.extend(defaults.clone());

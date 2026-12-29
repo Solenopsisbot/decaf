@@ -1007,7 +1007,10 @@ impl Hooks for HorizonJava {
             server_data_probe::describe(Some(&server_data))
         );
         let first_server = self.lock().servers_started == 0;
-        let item_defaults = item_component_probe::at_server_start(host, first_server, &server_data);
+        let item_defaults =
+            item_component_probe::at_server_start(host, first_server, &server_data, |id| {
+                self.lock().tool_defaults.attributes(id).cloned()
+            });
         let mut state = self.lock();
         state.item_defaults = item_defaults;
         state.server_data = server_data_probe::Readings {
@@ -1465,7 +1468,12 @@ impl Hooks for HorizonJava {
         if wants_server_data {
             let reading = server_data_probe::read(host);
             if first_level {
-                item_component_probe::at_first_level(host, &reading, item_defaults.as_ref());
+                item_component_probe::at_first_level(
+                    host,
+                    &reading,
+                    item_defaults.as_ref(),
+                    |id| self.lock().tool_defaults.attributes(id).cloned(),
+                );
             }
             let mut state = self.lock();
             state.server_data.level = Some(reading);
