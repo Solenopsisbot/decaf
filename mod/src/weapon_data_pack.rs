@@ -209,6 +209,12 @@ const FILES: &[(&str, &str)] = &[
     ),
 ];
 
+/// [`FILES`], for `weapon_snapshot.rs`. The constant itself stays private: the tool finds it by its
+/// declaration.
+pub(crate) fn reviewed_files() -> &'static [(&'static str, &'static str)] {
+    FILES
+}
+
 /// The package's files, kept to be checked again at each discovery. `None` when it is not installed
 /// or not turned on, or its files are not [`FILES`].
 pub(crate) fn installed(context: &RegistrationContext) -> Option<PackageFiles> {
@@ -285,7 +291,7 @@ fn check<'a>(
     Ok(())
 }
 
-fn hex(digest: &[u8]) -> String {
+pub(crate) fn hex(digest: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

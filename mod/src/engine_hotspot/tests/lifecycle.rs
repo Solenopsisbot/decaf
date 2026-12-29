@@ -401,6 +401,7 @@ fn server_data_is_read_at_the_start_and_until_a_level_load_finds_it() {
     let _serial = serial();
     let absent = Some(Err(NotProven::CanaryAbsent));
     let ready = Some(Ok(Counts {
+        reviewed_weapon_bytes: false,
         listed: 2,
         json: 2,
         bettercombat: 1,

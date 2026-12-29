@@ -8,7 +8,8 @@
 //!
 //! A reading counts the `weapon_attributes` ids only after a vanilla file ([`CANARY`]) was both
 //! opened and listed. Without that there is no count, never a zero. Readings hold statuses and
-//! counts, and the log gives no id, path, file content or host error text.
+//! counts, and the log gives no id, path, file content or host error text. A match of the 42
+//! reviewed files also checks the live bytes and drops the snapshot before this sample ends.
 
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -34,6 +35,7 @@ const WATCHED_FOLDER: &str = "weapon_attributes";
 /// only counted, since a world's data pack chooses its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
+    pub(crate) reviewed_weapon_bytes: bool,
     pub(crate) listed: usize,
     pub(crate) json: usize,
     pub(crate) bettercombat: usize,
@@ -73,10 +75,22 @@ impl Readings {
 /// reload packs, and nothing here waits or retries. A host without these reads panics (the SDK's
 /// test hosts), which is a status too.
 pub(crate) fn read(host: &dyn ServerHost) -> Reading {
+    let ids = listed_ids(host)?;
+    let count = |test: &dyn Fn(&Identifier) -> bool| ids.iter().filter(|id| test(id)).count();
+    Ok(Counts {
+        reviewed_weapon_bytes: crate::weapon_snapshot::read(host, &ids).is_some(),
+        listed: ids.len(),
+        json: count(&|id| id.path().ends_with(".json")),
+        bettercombat: count(&|id| id.namespace() == "bettercombat"),
+        minecraft: count(&|id| id.namespace() == "minecraft"),
+    })
+}
+
+pub(crate) fn listed_ids(host: &dyn ServerHost) -> Result<Vec<Identifier>, NotProven> {
     catch_unwind(AssertUnwindSafe(|| read_stack(host))).unwrap_or(Err(NotProven::HostPanicked))
 }
 
-fn read_stack(host: &dyn ServerHost) -> Reading {
+fn read_stack(host: &dyn ServerHost) -> Result<Vec<Identifier>, NotProven> {
     if host.game_version() != PINNED_GAME {
         return Err(NotProven::OtherGame);
     }
@@ -102,14 +116,7 @@ fn read_stack(host: &dyn ServerHost) -> Reading {
     {
         return Err(NotProven::CanaryNotListed);
     }
-    let ids = host.list_resources(PackType::ServerData, WATCHED_FOLDER, "");
-    let count = |test: &dyn Fn(&Identifier) -> bool| ids.iter().filter(|id| test(id)).count();
-    Ok(Counts {
-        listed: ids.len(),
-        json: count(&|id| id.path().ends_with(".json")),
-        bettercombat: count(&|id| id.namespace() == "bettercombat"),
-        minecraft: count(&|id| id.namespace() == "minecraft"),
-    })
+    Ok(host.list_resources(PackType::ServerData, WATCHED_FOLDER, ""))
 }
 
 /// A reading for the log.
@@ -118,8 +125,13 @@ pub(crate) fn describe(reading: Option<&Reading>) -> String {
         None => return "not read".to_owned(),
         Some(Ok(counts)) => {
             let other = counts.listed - counts.bettercombat - counts.minecraft;
+            let verified = if counts.reviewed_weapon_bytes {
+                ", reviewed weapon bytes verified"
+            } else {
+                ""
+            };
             return format!(
-                "ready, {} {WATCHED_FOLDER} ids ({} .json; bettercombat {}, minecraft {}, other {other})",
+                "ready, {} {WATCHED_FOLDER} ids ({} .json; bettercombat {}, minecraft {}, other {other}){verified}",
                 counts.listed, counts.json, counts.bettercombat, counts.minecraft
             );
         }
@@ -231,6 +243,7 @@ mod tests {
         assert_eq!(
             reading,
             Ok(Counts {
+                reviewed_weapon_bytes: false,
                 listed: 4,
                 json: 3,
                 bettercombat: 1,
