@@ -121,3 +121,79 @@ fn a_frame_is_hit_again_after_a_listener_that_kept_no_stack() {
         Ok(())
     });
 }
+
+/// Let go of every event stack, as a collection would.
+fn forget() {
+    with(|s| {
+        let ids = s
+            .handles
+            .ids_where(|value| matches!(value, Value::Host(h) if h.event_stack_item().is_some()));
+        s.release_server_handles(&ids);
+    });
+}
+
+#[test]
+fn a_window_other_code_ran_in_releases_nothing() {
+    use crate::bridge::mod_call;
+    use crate::bridge::stack_window::begin_if_verified;
+    if in_child("bridge::player_tests::frame_window::a_window_other_code_ran_in_releases_nothing") {
+        return;
+    }
+    with_vm("frame-window-nested", |env| {
+        let session = install(State::try_new(StdHost::with_counted_history(), facts())?);
+        let entity = Value::Host(HostRef::new(
+            HostKind::GameEntity,
+            format!("game/entity/{FRAME}/1"),
+        ));
+        attack();
+        let frame = cross(env, &entity, ENTITY_TYPE).object;
+
+        // The listener alone, twice: the calls it makes itself leave its window open.
+        for hit in 0..2 {
+            mod_call(|| {
+                let window = begin_if_verified(true).unwrap();
+                let stack = get(env, &frame).unwrap_or_else(|| panic!("hit {hit} refused"));
+                let again = get(env, &frame).unwrap();
+                assert!(same(env, &stack, &again));
+                drop(window);
+            });
+            attack();
+        }
+
+        // An unknown listener inside it is handed the same object, and keeps it.
+        let kept = mod_call(|| {
+            let window = begin_if_verified(true).unwrap();
+            let own = get(env, &frame).unwrap();
+            let kept = mod_call(|| {
+                assert!(begin_if_verified(true).is_none());
+                get(env, &frame).unwrap()
+            });
+            assert!(same(env, &own, &kept));
+            assert!(begin_if_verified(true).is_none(), "shut, and still taken");
+            drop(window);
+            kept
+        });
+        attack();
+        assert!(
+            get(env, &frame).is_none(),
+            "a second stack beside a kept one"
+        );
+        drop(kept);
+        forget();
+
+        // A panic that was caught before the listener returned.
+        let kept = mod_call(|| {
+            let window = begin_if_verified(true).unwrap();
+            let own = get(env, &frame).unwrap();
+            assert!(crate::native::catch::<()>(|| panic!("probe")).is_none());
+            drop(window);
+            own
+        });
+        attack();
+        assert!(get(env, &frame).is_none(), "released after a panic");
+
+        drop((kept, frame));
+        drop(session);
+        Ok(())
+    });
+}

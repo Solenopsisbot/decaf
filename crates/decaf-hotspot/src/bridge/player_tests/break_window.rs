@@ -122,6 +122,15 @@ fn a_break_reads_its_tool_only_in_a_window() {
         drop(axe);
         drop(window);
 
+        // Other mod code run inside the listener does not get the hand, and ends its reads.
+        strike();
+        crate::bridge::mod_call(|| {
+            let window = open();
+            assert!(crate::bridge::mod_call(|| main_hand(env, &alex)).is_none());
+            assert!(main_hand(env, &alex).is_none(), "the window is shut");
+            drop(window);
+        });
+
         // A stack that is kept after all: the next break's could be it or an equal one.
         strike();
         with(|s| s.backend.host().admit_break_hand(true));

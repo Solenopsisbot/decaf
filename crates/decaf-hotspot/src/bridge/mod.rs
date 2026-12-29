@@ -73,7 +73,6 @@ mod vec3_values;
 mod voxel_shapes;
 mod worker_files;
 pub use attachment_targets::player_cloned;
-#[cfg(test)]
 pub(crate) use live_translations::running_mod_call;
 pub(crate) use live_translations::{mod_call, native_body};
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
@@ -266,7 +265,7 @@ pub struct State {
     server_stopped: bool,
     /// The event stacks made for the running listener, while one that keeps none runs
     /// (`stack_window`).
-    stack_window: Option<Vec<i64>>,
+    stack_window: Option<stack_window::Made>,
     level_view_owner: Option<jni::objects::WeakRef>,
     /// How many times [`State::start_server`] started a server in this session. Every start
     /// after the first, and a start after a stop, is a second server (re-review MA1: an
@@ -5970,6 +5969,7 @@ impl State {
         // every use (docs/hotspot/bridge.md, "Placeholders"), or is refused here, at
         // its return, when its declared type cannot have one. This is the one choke
         // point for host values going out.
+        self.stack_crosses(&value);
         if placeholder_call(&value).is_some() {
             return self.encode_placeholder(env, value, ty, false);
         }
