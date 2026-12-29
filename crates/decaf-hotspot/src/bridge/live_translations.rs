@@ -11,12 +11,20 @@
 //!
 //! **After it** the text is kept with the component's handle and the array is not looked at again.
 //!
-//! The game can print a component only once it was given one, and that takes a call. So an array
-//! stays held only while the bridge sees no call but these two kinds: the factory, which stores its
-//! array, and a `getString()` answered here, which reads nothing but `String`s. Any other call,
-//! and anything counted or refused on any thread, may have been the first use: the component's
-//! text is unknown from then on, and `getString()` is counted as before. A copy shares the
-//! contents of its component, and making one is such a call.
+//! The game can print a component only once it was given one: by a call, or by mod code that
+//! returns to it.
+//!
+//! * **Calls.** An array stays held only while the bridge sees no call but these two kinds: the
+//!   factory, which stores its array, and a `getString()` answered here, which reads nothing but
+//!   `String`s. Any other call, and anything counted or refused on any thread, may have been the
+//!   first use. A copy shares the contents of its component, and making one is such a call.
+//! * **Returns.** Each run of mod code the host starts is one [`mod_call`]. An array is held only
+//!   when the factory was called straight from one, and is read only from that same one: not
+//!   after it returned or threw, not from a callback inside it, and not from another thread. The
+//!   end of any [`mod_call`] or task window, on any thread, ends every hold ([`RETURNS`]). Mod
+//!   code that a native runs without a [`mod_call`], and a worker's, holds nothing.
+//!
+//! From then on the component's text is unknown, and `getString()` is counted as before.
 //!
 //! `translatableEscape` writes into the caller's array, and `translatableWithFallback` prints
 //! another template: neither is held.
@@ -40,7 +48,75 @@ pub(super) fn note_fast_call() {
     FAST_CALLS.fetch_add(1, Ordering::AcqRel);
 }
 
+/// Goes up when mod code starts and when it returns, on any thread. Its values also name the
+/// [`mod_call`]s, from 1.
+static RETURNS: AtomicU64 = AtomicU64::new(0);
+
+/// Mod code returned to whatever ran it, which may print what it was given.
+pub(super) fn note_return() {
+    RETURNS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The [`mod_call`]s of this thread, 0 for none.
+#[derive(Clone, Copy)]
+struct Calls {
+    /// The one whose Java code runs now. None inside a native: what a native calls back is not
+    /// the code that called the native.
+    running: u64,
+    /// The one that called the native running now.
+    caller: u64,
+}
+
+thread_local! {
+    static CALLS: Cell<Calls> = const { Cell::new(Calls { running: 0, caller: 0 }) };
+}
+
+/// Puts back what [`CALLS`] was, also when the code inside unwinds.
+struct Restore(Calls);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        CALLS.set(self.0);
+    }
+}
+
+/// [`note_return`] when dropped.
+struct Returned;
+
+impl Drop for Returned {
+    fn drop(&mut self) {
+        note_return();
+    }
+}
+
+/// Run `call`, which enters mod code once: an entrypoint, a listener, a task, a command. More than
+/// one entry must not share a `mod_call`, since the host may use the first one's answer in between.
+pub(crate) fn mod_call<R>(call: impl FnOnce() -> R) -> R {
+    let running = RETURNS.fetch_add(1, Ordering::AcqRel) + 1;
+    let _restore = Restore(CALLS.replace(Calls { running, caller: 0 }));
+    let _returned = Returned;
+    call()
+}
+
+/// Run `body`, a native's, for the Java code that called it (`native::boundary`).
+#[inline]
+pub(crate) fn native_body<R>(body: impl FnOnce() -> R) -> R {
+    let before = CALLS.get();
+    CALLS.set(Calls {
+        running: 0,
+        caller: before.running,
+    });
+    let _restore = Restore(before);
+    body()
+}
+
+#[cfg(test)]
+pub(crate) fn running_mod_call() -> u64 {
+    CALLS.get().running
+}
+
 /// What was skipped so far: a call that was counted or refused is one the game would have run.
+/// With it, how often mod code returned.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Skipped {
     counted: usize,
@@ -48,12 +124,15 @@ struct Skipped {
     refused: usize,
     outside: usize,
     fast: usize,
+    returns: u64,
 }
 
 /// A component whose text nothing has read yet, and the Java array it was made with.
 struct Open {
     component: Value,
     array: GlobalRef,
+    /// The [`mod_call`] that made it.
+    maker: u64,
     skipped: Skipped,
 }
 
@@ -113,6 +192,7 @@ impl State {
             refused: self.refusals.len(),
             outside,
             fast: FAST_CALLS.load(Ordering::Acquire),
+            returns: RETURNS.load(Ordering::Acquire),
         }
     }
 
@@ -141,6 +221,10 @@ impl State {
         {
             return Ok(());
         }
+        let maker = CALLS.get().caller;
+        if maker == 0 {
+            return Ok(());
+        }
         let Some(args) = args.filter(|args| !args.is_null()) else {
             return Ok(());
         };
@@ -160,6 +244,7 @@ impl State {
             open.push(Open {
                 component: answer.clone(),
                 array: env.new_global_ref(&array)?,
+                maker,
                 skipped,
             });
         }
@@ -199,7 +284,7 @@ impl State {
             (Some(_), _) => return Ok(None),
             (None, Some(at)) => {
                 let held = open.swap_remove(at);
-                if held.skipped != self.skipped() {
+                if held.maker != CALLS.get().caller || held.skipped != self.skipped() {
                     return Ok(None);
                 }
                 let Some(args) = self.live_strings(env, held.array.as_obj())? else {

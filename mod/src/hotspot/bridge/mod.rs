@@ -83,6 +83,9 @@ mod wood_builders;
 mod worker_answers;
 mod worker_files;
 pub use attachment_targets::player_cloned;
+#[cfg(test)]
+pub(crate) use live_translations::running_mod_call;
+pub(crate) use live_translations::{mod_call, native_body};
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
@@ -124,7 +127,7 @@ use routes::{DfuCodecCall, Keeps, Route, Routes};
 pub use routes::{RouteKind, RouteSpec};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 /// Why a call could not be answered.
@@ -1419,6 +1422,8 @@ pub fn enter_task_window(
 /// Pop the innermost `TaskWindow` and return its accumulated `(counted_calls, refusals)` snapshot
 /// from the session's durable ledger (Stage 1, B8, M8, M15).
 pub fn exit_task_window(session_id: u64, task_id: u64) -> Option<(u64, Vec<String>)> {
+    // The task's body is over, and its answer is not yet with whoever waits for it.
+    live_translations::note_return();
     TASK_WINDOW_STACK.with(|stack| {
         let mut s = stack.borrow_mut();
         let frame = s.last()?;
@@ -13975,12 +13980,14 @@ fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) 
                     )?;
                     return Ok(None);
                 }
-                env.call_method(
-                    &action,
-                    "accept",
-                    "(Ljava/lang/Object;)V",
-                    &[JValue::Object(&value)],
-                )?;
+                mod_call(|| {
+                    env.call_method(
+                        &action,
+                        "accept",
+                        "(Ljava/lang/Object;)V",
+                        &[JValue::Object(&value)],
+                    )
+                })?;
                 env.delete_local_ref(action)?;
                 Ok(Some(value))
             } else {
@@ -13992,9 +13999,9 @@ fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) 
                     )?;
                     return Ok(None);
                 }
-                let made = env
-                    .call_method(&factory, "get", "()Ljava/lang/Object;", &[])?
-                    .l()?;
+                let made =
+                    mod_call(|| env.call_method(&factory, "get", "()Ljava/lang/Object;", &[]))?
+                        .l()?;
                 env.delete_local_ref(factory)?;
                 Ok(Some(made))
             }

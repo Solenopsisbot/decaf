@@ -1032,18 +1032,19 @@ pub fn run_client_tasks(env: &mut JNIEnv<'_>) -> Vec<ListenerOutcome> {
             outcomes.push(Err(count("Minecraft.submit task has no runner".into())));
             continue;
         };
-        let run = env
-            .call_static_method(
+        let run = bridge::mod_call(|| {
+            env.call_static_method(
                 "decaf/rt/neoforge/Lifecycle",
                 "runWork",
                 "(Ljava/lang/Runnable;Ljava/util/concurrent/CompletableFuture;)V",
                 &[pin.runner.as_obj().into(), pin.future.as_obj().into()],
             )
-            .map(|_| crate::runtime::events::ListenerRun {
-                ran: true,
-                stop: false,
-            })
-            .map_err(|_| crate::hotspot::java_error(env));
+        })
+        .map(|_| crate::runtime::events::ListenerRun {
+            ran: true,
+            stop: false,
+        })
+        .map_err(|_| crate::hotspot::java_error(env));
         outcomes.push(run);
     }
 }
@@ -1226,7 +1227,8 @@ fn run_one(
         firing: &mut *firing,
         call: Some(entered),
     };
-    let result = call(&leave.call.as_ref().expect("entered").arguments);
+    let arguments = &leave.call.as_ref().expect("entered").arguments;
+    let result = bridge::mod_call(|| call(arguments));
     drop(leave);
     // After `leave`, which puts back what the call did to the host's copy of the firing: the
     // interpreter decides after it too (`run_game_listener`).

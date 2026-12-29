@@ -130,8 +130,8 @@ impl JvmCommands {
                 Ok(mark) => mark,
                 Err(why) => return Ok(refusal(why)),
             };
-            let result = env
-                .call_static_method(
+            let result = bridge::mod_call(|| {
+                env.call_static_method(
                     "decaf/rt/KiwiEval",
                     "run",
                     "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)I",
@@ -141,7 +141,8 @@ impl JvmCommands {
                         JValue::Object(&expression),
                     ],
                 )
-                .and_then(|v| v.i());
+            })
+            .and_then(|v| v.i());
             let end = match result {
                 Ok(result) => CommandEnd::Returned(result),
                 Err(error) => thrown(env, &error, before),

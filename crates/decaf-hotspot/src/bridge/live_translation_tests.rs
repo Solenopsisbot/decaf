@@ -40,6 +40,64 @@ fn only_the_factory_and_get_string_leave_a_component_open() {
     }
 }
 
+/// The caller a native sees, called from the code running now.
+fn caller() -> u64 {
+    native_body(|| CALLS.get().caller)
+}
+
+#[test]
+fn only_the_run_that_calls_a_native_is_its_caller() {
+    assert_eq!(caller(), 0);
+    let first = mod_call(caller);
+    let second = mod_call(|| {
+        let outer = caller();
+        assert_eq!(caller(), outer);
+        native_body(|| {
+            // What the native calls back, without a run of its own and with one.
+            assert_eq!(caller(), 0);
+            let inner = mod_call(caller);
+            assert!(inner > outer);
+            assert_eq!(CALLS.get().caller, outer);
+        });
+        // The host called from here without a native of ours, too.
+        assert_ne!(mod_call(caller), outer);
+        assert_eq!(std::thread::spawn(caller).join().unwrap(), 0);
+        assert_eq!(caller(), outer);
+        outer
+    });
+    assert!(first > 0 && second > first);
+    assert_eq!(caller(), 0);
+}
+
+#[test]
+fn every_end_of_a_run_is_a_return() {
+    let returns = || RETURNS.load(Ordering::Acquire);
+    let inside = mod_call(returns);
+    assert!(returns() > inside);
+    let mut inside = 0;
+    let failed: Result<(), ()> = mod_call(|| {
+        inside = returns();
+        Err(())
+    });
+    assert!(failed.is_err() && returns() > inside);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        mod_call(|| {
+            inside = returns();
+            native_body(|| {
+                if inside > 0 {
+                    panic!("in a native");
+                }
+            })
+        })
+    }));
+    assert!(panicked.is_err() && returns() > inside);
+    assert_eq!((CALLS.get().running, caller()), (0, 0));
+    // A task window that closes, whether or not it was open.
+    let before = returns();
+    assert!(exit_task_window(0, 0).is_none());
+    assert!(returns() > before);
+}
+
 fn string<'l>(env: &mut JNIEnv<'l>, text: &str) -> JObject<'l> {
     env.new_string(text).unwrap().into()
 }
@@ -278,6 +336,103 @@ fn unknown_texts(env: &mut JNIEnv) {
     });
 }
 
+/// A native's body, as `Bridge.call` runs one that calls Java back.
+fn native<'l>(env: &mut JNIEnv<'l>, body: impl FnOnce(&mut JNIEnv<'l>)) {
+    let mut ended = false;
+    decaf_hotspot::native::boundary(env, (), |env| {
+        body(env);
+        ended = true;
+    });
+    // `boundary` turns a panic into a Java exception.
+    assert!(ended);
+}
+
+/// Whoever ran mod code may print what it returned: no later store may show, and `getString()`
+/// is counted. Between the factory and the read the bridge sees no call here.
+fn returned_texts(env: &mut JNIEnv) {
+    let a = string(env, "A");
+    let args = array(env, &[&a]);
+
+    // Two listeners of one firing, or two tasks: one returns it, the next one reads.
+    let made = mod_call(|| translatable(env, &args));
+    let text = mod_call(|| {
+        store(env, &args, "B");
+        read(env, &made)
+    });
+    assert_eq!(text, None);
+
+    // The first one threw after it stored the component somewhere.
+    let mut made = None;
+    let threw = mod_call(|| {
+        made = Some(translatable(env, &args));
+        env.throw_new("java/lang/IllegalStateException", "the mod's own")
+            .unwrap();
+        Err::<(), ()>(())
+    });
+    assert!(threw.is_err());
+    env.exception_clear().unwrap();
+    assert_eq!(mod_call(|| read(env, &made.unwrap())), None);
+
+    // Code that runs in no known run holds nothing.
+    let made = translatable(env, &args);
+    assert_eq!(read(env, &made), None);
+
+    mod_call(|| {
+        // A callback inside a native returns it: a supplier the game asks for its text.
+        let mut made = None;
+        native(env, |env| {
+            made = Some(mod_call(|| translatable(env, &args)));
+        });
+        store(env, &args, "C");
+        assert_eq!(read(env, &made.unwrap()), None);
+
+        // Two callbacks of one native that starts them as no run.
+        let (mut made, mut text) = (None, Some("unread".to_owned()));
+        native(env, |env| made = Some(translatable(env, &args)));
+        assert_eq!(read(env, &made.unwrap()), None);
+        native(env, |env| {
+            let made = translatable(env, &args);
+            store(env, &args, "D");
+            text = read(env, &made);
+        });
+        assert_eq!(text, None);
+
+        // Made here, returned by a callback.
+        let made = translatable(env, &args);
+        native(env, |_| mod_call(|| ()));
+        store(env, &args, "E");
+        assert_eq!(read(env, &made), None);
+
+        // Made here, read by a callback, and unknown here from then on.
+        let made = translatable(env, &args);
+        let mut text = Some("unread".to_owned());
+        native(env, |env| text = mod_call(|| read(env, &made)));
+        assert_eq!(text, None);
+        assert_eq!(read(env, &made), None);
+
+        // Made here, returned by a task on another thread.
+        let made = translatable(env, &args);
+        std::thread::spawn(|| assert!(exit_task_window(0, 0).is_none()))
+            .join()
+            .unwrap();
+        store(env, &args, "F");
+        assert_eq!(read(env, &made), None);
+
+        // JEI's shape in a callback. The first read is over, so its text stays known outside.
+        let (mut made, mut text) = (None, None);
+        native(env, |env| {
+            mod_call(|| {
+                let component = translatable(env, &args);
+                text = read(env, &component);
+                made = Some(component);
+            });
+        });
+        assert_eq!(text.as_deref(), Some("Name: F"));
+        store(env, &args, "G");
+        is(env, &made.unwrap(), "Name: F");
+    });
+}
+
 #[test]
 fn get_string_reads_the_live_array_once() {
     use crate::vm::{Vm, VmConfig};
@@ -328,8 +483,9 @@ fn get_string_reads_the_live_array_once() {
         crate::sandbox::register(env)?;
         let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
         with(|s| s.translations.template = Some("Name: %s".into()));
-        known_texts(env);
-        unknown_texts(env);
+        mod_call(|| known_texts(env));
+        mod_call(|| unknown_texts(env));
+        returned_texts(env);
         Ok(())
     });
     attachment.detach().unwrap();
