@@ -4517,6 +4517,51 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), expected);
     }
 
+    /// LibWoverStory asks `isSpectator()` as a tick ends: the firing the pack receives carries
+    /// each online player's own mode, read again for each tick, and an unread one stays unread.
+    #[test]
+    fn a_tick_end_carries_every_online_players_spectator_mode() {
+        use crate::live_menu_tests::{GUEST, UUID, spectating_players_host};
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::ServerTickEnd)];
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let modes = Arc::clone(&seen);
+        install_mock_observed(listeners.clone(), usize::MAX, false, false, move |fire| {
+            if fire.boundary.is_none() {
+                let facts = &fire.firing.facade.player_visibility;
+                let own = |uuid| facts.get(&uuid).map(|v| v.spectator);
+                modes.lock().unwrap().push([own(UUID), own(GUEST)]);
+            }
+        });
+        let java = crate::HorizonJava::default();
+        {
+            let mut state = java.state.lock().unwrap();
+            state.loaded = true;
+            state.jars.push(pack_jar("spectator.jar", listeners));
+        }
+        let ticks = [
+            [Some(true), Some(false)],
+            [Some(false), Some(true)],
+            [None, Some(true)],
+        ];
+        for spectators in ticks {
+            let mut host = spectating_players_host(spectators);
+            java.fire_bridged(
+                Some(&mut host),
+                crate::Lifecycle::None,
+                GameEvent::ServerTickEnd,
+                false,
+                runtime::events::EventContext {
+                    server_ticks: Some(true),
+                    ..runtime::events::EventContext::default()
+                },
+                |_| true,
+            );
+        }
+        shutdown();
+        assert_eq!(*seen.lock().unwrap(), ticks.map(|own| own.map(Some)));
+    }
+
     /// Wave 1220 P11: a clone hands each HotSpot jar Fabric's attachment transfer
     /// (`AttachmentTargetImpl.transfer` at `AFTER_RESPAWN`), from the life before the clone to
     /// the new one `cloned_life` already counted, and whether it was a death. A player with no

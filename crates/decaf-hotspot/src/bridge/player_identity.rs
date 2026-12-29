@@ -403,6 +403,22 @@ mod tests {
             .z()
     }
 
+    /// The same tick with these spectator modes, and no other fact of either player.
+    fn set_spectators(modes: &[(u128, Option<bool>)]) {
+        let own = |spectator| FacadeVisibility {
+            spectator,
+            ..FacadeVisibility::default()
+        };
+        set_two_players(EventFacade {
+            player_visibility: modes.iter().map(|(id, mode)| (*id, own(*mode))).collect(),
+            ..EventFacade::default()
+        });
+    }
+
+    fn spectator(env: &mut JNIEnv, player: &JObject) -> jni::errors::Result<bool> {
+        env.call_method(player, "isSpectator", "()Z", &[])?.z()
+    }
+
     fn encode<'l>(env: &mut JNIEnv<'l>, kind: HostKind, key: &str, class: &str) -> JObject<'l> {
         let value = Value::Host(HostRef::new(kind, key));
         let desc = format!("L{class};");
@@ -576,6 +592,35 @@ mod tests {
             assert!(!invisible_to(env, &alex, &alex).unwrap());
             let answer = invisible_to(env, &alex, &sam);
             assert!(refused(env, answer));
+
+            // LibWoverStory's `isSpectator()` as a tick ends, on each player's own object.
+            for (first, second) in [(true, false), (false, true)] {
+                set_spectators(&[(ID, Some(first)), (SAM, Some(second))]);
+                assert_eq!(spectator(env, &alex).unwrap(), first);
+                assert_eq!(spectator(env, &sam).unwrap(), second);
+            }
+            // A mode the game did not read, and a player it gave nothing for.
+            for modes in [&[(ID, Some(true)), (SAM, None)][..], &[(ID, Some(true))]] {
+                set_spectators(modes);
+                assert!(spectator(env, &alex).unwrap());
+                let answer = spectator(env, &sam);
+                assert!(refused(env, answer));
+            }
+            // A mod's own task gets no player fact, even one the dispatch thread would.
+            set_spectators(&[(ID, Some(true)), (SAM, Some(true))]);
+            assert!(spectator(env, &alex).unwrap());
+            let session = crate::bridge::active_session_id();
+            assert!(crate::bridge::enter_task_window(
+                session,
+                91,
+                vec!["demo".into()],
+                "load".into(),
+                "worker".into(),
+            ));
+            let answer = spectator(env, &alex);
+            let threw = refused(env, answer);
+            crate::bridge::exit_task_window(session, 91).unwrap();
+            assert!(threw);
             set_firing(2, 0, Some(true));
 
             // Outside a firing nothing is read.

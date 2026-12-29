@@ -750,6 +750,14 @@ pub(crate) fn invisible_players_host(invisible: [Option<bool>; 2]) -> impl Serve
     host
 }
 
+/// Two online players with these spectator modes, for the HotSpot engine's tests.
+#[cfg(decaf_hotspot)]
+pub(crate) fn spectating_players_host(spectators: [Option<bool>; 2]) -> impl ServerHost {
+    let mut host = MenuTestHost::with_guest([Some(false); 2]);
+    host.spectators = spectators;
+    host
+}
+
 impl mod_api::prelude::TextHost for MenuTestHost {
     fn text_from_json(&self, json: &str) -> Result<Option<Text>, mod_api::TextFormError> {
         Ok(Some(Text::literal(json)))

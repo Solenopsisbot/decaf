@@ -1,5 +1,5 @@
 //! Whether one server player is invisible to another (`Entity.isInvisibleTo(Player)`) on the
-//! listener façade.
+//! listener façade, and whether a player spectates at all (`Player.isSpectator()`).
 //!
 //! JourneyMap's `ServerEventHandler.sendPlayerTrackingData` asks it of every pair of listed
 //! players on a server tick (a player and themselves included), right after `isShiftKeyDown()`.
@@ -13,6 +13,11 @@
 //!    the one scoreboard every level of the server shares.
 //! 3. Otherwise `isInvisible()`, `getSharedFlag(5)`.
 //!
+//! `isSpectator()` is a question of its own too: LibWoverStory (WorldWeaver) asks it of the listed
+//! players as a server tick ends. `Entity` declares it, and of a server player's classes `Player`
+//! alone answers it, as `gameMode() == GameType.SPECTATOR`; `facade_break_mode.rs` says where
+//! `ServerPlayer.gameMode()` comes from. It is neither an ability nor the invisible flag.
+//!
 //! **What the façade does:**
 //!
 //! - **The facts** are `EventFacade::player_visibility`, read from Sunrise for each online
@@ -20,10 +25,13 @@
 //!   the viewer must be the objects of listed players' current lives.
 //! - **No default.** A fact the answer rests on and the game did not settle refuses (counted). A
 //!   target who is known to be visible is visible to everybody, so no team is asked about then.
+//!   `isSpectator()` rests on that one player's mode alone, and an unread mode refuses rather than
+//!   answering `false`.
 //! - **A write the game never saw** ends the read until the next listener, as for the shift key
 //!   ([`StdHost::note_unanswered_world_call`]), a write to the scoreboard or a team included.
 //! - **Mixins.** Decaf weaves none into a game class, so every method the answer rests on is asked
-//!   about ([`StdHost::game_method_untouched`]), with the three that write the flag.
+//!   about ([`StdHost::game_method_untouched`]), with the three that write the flag. `isSpectator()`
+//!   also asks about the stored mode's fields and writers ([`StdHost::stored_mode_kept`]).
 
 use crate::runtime::events::{EventFacade, FacadeTeam, FacadeVisibility};
 use crate::runtime::game_object::{handle_key, listed_player};
@@ -42,10 +50,12 @@ const READ: (&str, &str) = (
     "(Lnet/minecraft/world/entity/player/Player;)Z",
 );
 
+const IS_SPECTATOR: (&str, &str) = ("isSpectator", "()Z");
+
 /// Methods of a player's classes, by what an answer rests on.
 const SPECTATOR: [(&str, &str); 3] = [
     READ,
-    ("isSpectator", "()Z"),
+    IS_SPECTATOR,
     ("gameMode", "()Lnet/minecraft/world/level/GameType;"),
 ];
 const FLAG: [(&str, &str); 5] = [
@@ -108,6 +118,12 @@ enum Rests {
 /// Whether `r` is `isInvisibleTo(Player)`, through any class a server player's handle can name.
 pub(crate) fn is_read(r: &MethodRef) -> bool {
     (r.name.as_str(), r.descriptor.as_str()) == READ && RECEIVERS.contains(&r.owner.as_str())
+}
+
+/// Whether `r` is `isSpectator()`, through any class a server player's handle can name.
+pub(crate) fn is_spectator_read(r: &MethodRef) -> bool {
+    (r.name.as_str(), r.descriptor.as_str()) == IS_SPECTATOR
+        && RECEIVERS.contains(&r.owner.as_str())
 }
 
 /// 26.3's answer from the facts, or `None` when they do not settle it.
@@ -185,6 +201,30 @@ impl StdHost {
             && (rests < Rests::Flag || on_player(&FLAG))
             && (rests < Rests::Team || on_player(&TEAM) && on_board());
         exact.then(|| Value::Int(i32::from(invisible)))
+    }
+
+    /// The answer to a call [`is_spectator_read`] accepts on the player object `receiver`, or
+    /// `None` when it must refuse (module docs).
+    pub(crate) fn player_spectates(
+        &self,
+        receiver: &Value,
+        r: &MethodRef,
+        args: &[Value],
+    ) -> Option<Value> {
+        if !is_spectator_read(r)
+            || !args.is_empty()
+            || self.unavailable_server_read(receiver, r)
+            || !self.players_settled()
+        {
+            return None;
+        }
+        let spectator = facts(&self.game_event.as_deref()?.facade, receiver)?.spectator?;
+        let (name, descriptor) = IS_SPECTATOR;
+        let exact = RECEIVERS
+            .iter()
+            .all(|owner| self.game_method_untouched(owner, name, descriptor, &|_| false))
+            && self.stored_mode_kept();
+        exact.then(|| Value::Int(i32::from(spectator)))
     }
 }
 
@@ -429,6 +469,157 @@ mod tests {
         host.set_game_event_firing(Some(tick(&[(ALEX, plain(false)), (SAM, plain(true))])));
         assert_eq!(ask(&mut host, &alex(), &sam()), Some(false));
         assert_eq!(ask(&mut host, &sam(), &alex()), Some(true));
+    }
+
+    fn mode(spectator: Option<bool>) -> FacadeVisibility {
+        sees(spectator, None, FacadeTeam::Unsettled)
+    }
+
+    /// `player.isSpectator()` as a mod calls it through `owner`, `None` when refused.
+    fn spectates_as(host: &mut StdHost, owner: &str, player: &Value) -> Option<bool> {
+        let r = method(owner, IS_SPECTATOR);
+        match host.invoke_instance(&r, player, &[]) {
+            Ok(Value::Int(answer @ (0 | 1))) => Some(answer == 1),
+            Err(NativeError::UnknownHostCall(refused)) => {
+                assert_eq!(refused, r);
+                None
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn spectates(host: &mut StdHost, player: &Value) -> Option<bool> {
+        spectates_as(host, PLAYER, player)
+    }
+
+    /// Neither the flag nor the team, unread here, decides a mode.
+    #[test]
+    fn each_player_answers_their_own_mode() {
+        for owner in RECEIVERS {
+            for (a, s) in [(true, false), (false, true), (true, true), (false, false)] {
+                let mut host = host(mode(Some(a)), mode(Some(s)));
+                assert_eq!(spectates_as(&mut host, owner, &alex()), Some(a));
+                assert_eq!(spectates_as(&mut host, owner, &sam()), Some(s));
+                assert_eq!(host.unknown_host_call_count(), 0);
+            }
+        }
+        for other in [
+            ("isCreative", "()Z"),
+            ("isSpectator", "(I)Z"),
+            ("gameMode", "()Lnet/minecraft/world/level/GameType;"),
+        ] {
+            assert!(!is_spectator_read(&method(PLAYER, other)), "{other:?}");
+        }
+        assert!(!is_spectator_read(&method("demo/Player", IS_SPECTATOR)));
+    }
+
+    #[test]
+    fn a_mode_the_game_did_not_give_is_never_an_answer() {
+        // Unread, whatever the other facts of that player suggest.
+        for invisible in [None, Some(false), Some(true)] {
+            let unread = sees(None, invisible, FacadeTeam::NoTeam);
+            let mut first = host(unread, mode(Some(true)));
+            assert_eq!(spectates(&mut first, &alex()), None);
+            let mut other = host(mode(None), mode(Some(true)));
+            assert_eq!(spectates(&mut other, &sam()), Some(true));
+        }
+        // No entry, beside a player who has one.
+        let mut absent = StdHost::new();
+        absent.set_game_event_firing(Some(tick(&[(SAM, mode(Some(true)))])));
+        assert_eq!(spectates(&mut absent, &alex()), None);
+        // The object from before a respawn, another login's, a life not lived yet and no login.
+        for life in ["2.0", "1.1", "2.2", "0.0"] {
+            let mut host = host(mode(Some(true)), mode(Some(true)));
+            assert_eq!(spectates(&mut host, &player(ALEX, life)), None, "{life}");
+        }
+        // Facts left for a player who is not listed, or whose login is not known.
+        for (players, life) in [
+            (vec![listed(SAM, 1, 0)], "2.1"),
+            (vec![listed(ALEX, 0, 0)], "0.0"),
+        ] {
+            let mut firing = tick(&[]);
+            firing.facade = EventFacade {
+                players,
+                player_visibility: [(ALEX, mode(Some(true)))].into(),
+                ..EventFacade::default()
+            }
+            .into();
+            let mut host = StdHost::new();
+            host.set_game_event_firing(Some(firing));
+            assert_eq!(spectates(&mut host, &player(ALEX, life)), None, "{life}");
+        }
+        // Outside a firing, and for a server that failed to start.
+        assert_eq!(spectates(&mut StdHost::new(), &alex()), None);
+        let mut failed = StdHost::new();
+        failed.begin_failed_server_stopped();
+        failed.set_game_event_firing(Some(tick(&[(ALEX, mode(Some(true)))])));
+        let r = method(PLAYER, IS_SPECTATOR);
+        assert_eq!(failed.player_spectates(&alex(), &r, &[]), None);
+        // An argument makes it another call.
+        let host = host(mode(Some(true)), mode(Some(true)));
+        assert_eq!(host.player_spectates(&alex(), &r, &[sam()]), None);
+    }
+
+    /// The live player never got the write, so the listener that made it reads no mode after it.
+    /// The next listener does, and the next firing reads the game again.
+    #[test]
+    fn an_unanswered_mode_write_ends_that_listeners_spectator_reads() {
+        let handler = crate::runtime::game_object::server_value("game/server".into());
+        let listener = GameListener::fabric_in_jvm(GameEvent::ServerTickStart, handler).unwrap();
+        let mut firing = tick(&[(ALEX, mode(Some(false))), (SAM, mode(Some(true)))]);
+        let mut host = StdHost::with_counted_history();
+        let set = "(Lnet/minecraft/world/level/GameType;)Z";
+        for (owner, name) in [
+            (PLAYER, "setGameMode"),
+            (
+                "net/minecraft/server/level/ServerPlayerGameMode",
+                "changeGameModeForPlayer",
+            ),
+        ] {
+            let call = listener.enter(&mut firing, &mut host).unwrap().unwrap();
+            // Another read without an answer changes nobody.
+            let health = method(PLAYER, ("getHealth", "()F"));
+            host.note_unanswered_world_call(&health, Some(&alex()), &[]);
+            assert_eq!(spectates(&mut host, &alex()), Some(false));
+            assert_eq!(spectates(&mut host, &sam()), Some(true));
+            host.note_unanswered_world_call(&method(owner, (name, set)), None, &[]);
+            assert_eq!(spectates(&mut host, &alex()), None, "{name}");
+            assert_eq!(spectates(&mut host, &sam()), None, "{name}");
+            listener.leave(call, &mut firing, &mut host);
+            // The firing is over for this listener: a kept player answers nothing.
+            assert_eq!(spectates(&mut host, &alex()), None);
+        }
+        let next = tick(&[(ALEX, mode(Some(true))), (SAM, mode(Some(false)))]);
+        host.set_game_event_firing(Some(next));
+        assert_eq!(spectates(&mut host, &alex()), Some(true));
+        assert_eq!(spectates(&mut host, &sam()), Some(false));
+    }
+
+    #[test]
+    fn a_mixin_that_may_change_the_mode_refuses_the_spectator_read() {
+        let answers = |mixins: &dyn Fn() -> GameMixins| {
+            [true, false].map(|spectator| {
+                let mut host = host(mode(Some(spectator)), mode(Some(false)));
+                host.install_game_mixins(mixins());
+                spectates(&mut host, &alex())
+            })
+        };
+        let answered = [Some(true), Some(false)];
+        assert_eq!(answers(&|| GameMixins::Absent), answered);
+        assert_eq!(answers(&|| GameMixins::Pending), [None, None]);
+        let every = RECEIVERS
+            .into_iter()
+            .chain(["net/minecraft/server/level/ServerPlayerGameMode"])
+            .map(|owner| (owner, [None, None]));
+        // The scoreboard has no say in a mode.
+        let others = BOARD.iter().map(|(owner, _)| (*owner, answered));
+        for (target, expected) in every.chain(others) {
+            let selected = || {
+                let rows = [("demo/Unread".to_owned(), [target.to_owned()].into())].into();
+                GameMixins::Selected(Selection::build(&rows, vec![], &|_| None).into())
+            };
+            assert_eq!(answers(&selected), expected, "{target}");
+        }
     }
 
     /// A Mixin that cannot be read refuses what rests on its class, and only that: nobody's team

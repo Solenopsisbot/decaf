@@ -1774,8 +1774,8 @@ pub struct EventFacade {
     /// this firing (`facade_stance.rs`). A player with no entry refuses the read (counted), never
     /// a default that looks like standing up.
     pub player_shift_keys: BTreeMap<u128, bool>,
-    /// Per player UUID, what `Entity.isInvisibleTo(Player)` asks of that player, as the game read
-    /// it for this firing (`facade_visibility.rs`). A missing entry or fact refuses the reads that
+    /// Per player UUID, what `Entity.isInvisibleTo(Player)` asks of that player, the answer to
+    /// their `isSpectator()` included, as the game read it for this firing (`facade_visibility.rs`). A missing entry or fact refuses the reads that
     /// rest on it (counted), never a default that looks visible.
     pub player_visibility: BTreeMap<u128, FacadeVisibility>,
 }
@@ -3025,6 +3025,11 @@ impl StdHost {
         // Whether a listed player is invisible to another (`facade_visibility.rs`).
         if matches!(kind, Facade::Player(_)) && crate::facade_visibility::is_read(r) {
             let answer = self.player_invisible_to(receiver, r, args);
+            return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
+        }
+        // Whether a listed player spectates (`facade_visibility.rs`).
+        if matches!(kind, Facade::Player(_)) && crate::facade_visibility::is_spectator_read(r) {
+            let answer = self.player_spectates(receiver, r, args);
             return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
         }
         // The item frame an attack is about (`facade_frame.rs`).
