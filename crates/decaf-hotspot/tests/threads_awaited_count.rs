@@ -96,9 +96,17 @@ public class Delayed {
 
 #[test]
 fn only_a_task_that_certainly_ended_leaves_the_latch_clear() {
+    if let Some(root) = std::env::var_os("DECAF_AWAITED_FIXTURE") {
+        let mode = std::env::var("DECAF_AWAITED_MODE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        run(std::path::Path::new(&root), mode);
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let classes = rt::compile_runtime_with_probe(root, "decaf/rt/sandbox/Awaited.java", DRIVER);
+    rt::compile_runtime_with_probe(root, "decaf/rt/sandbox/Awaited.java", DRIVER);
     fs::write(root.join("Delayed.java"), MOD).unwrap();
     fs::write(root.join("facts"), "").unwrap();
     for (exe, args) in [
@@ -111,7 +119,25 @@ fn only_a_task_that_certainly_ended_leaves_the_latch_clear() {
         let status = Command::new(exe).current_dir(root).args(args).status();
         assert!(status.unwrap().success());
     }
-    let mut config = VmConfig::from_env(classes.to_str().unwrap()).unwrap();
+    // Waiting during selection does not count as a mod joining a task. The
+    // ordinary end-of-session rules prevent JVM reuse for delayed tasks.
+    let mut failed = Vec::new();
+    for mode in 0..=17 {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .env("DECAF_AWAITED_FIXTURE", root)
+            .env("DECAF_AWAITED_MODE", mode.to_string())
+            .arg("--nocapture")
+            .status()
+            .unwrap();
+        if !child.success() {
+            failed.push(mode);
+        }
+    }
+    assert!(failed.is_empty(), "failed modes {failed:?}");
+}
+
+fn run(root: &std::path::Path, mode: i32) {
+    let mut config = VmConfig::from_env(root.join("classes").to_str().unwrap()).unwrap();
     config.options.extend([
         "--enable-native-access=ALL-UNNAMED".into(),
         "-Ddecaf.spike.facts=1".into(),
@@ -130,7 +156,7 @@ fn only_a_task_that_certainly_ended_leaves_the_latch_clear() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in 0..=17 {
+            {
                 let inst = rt::try_install_empty()?;
                 let sid = rt::active_session_id();
                 assert_eq!(rt::hold_state(), (false, None), "mode {mode}");
@@ -175,7 +201,18 @@ fn only_a_task_that_certainly_ended_leaves_the_latch_clear() {
                 let expected = if matches!(mode, 2 | 16) { 2 } else { 1 };
                 assert_eq!(counts, expected, "{shown}");
                 let poison = rt::finish_window(env)?;
-                assert_eq!(poison, None, "{shown}");
+                if mode == 6 {
+                    // Timer.cancel() ends the timer without a delayed pool task.
+                    assert_eq!(poison, None, "{shown}");
+                } else {
+                    assert!(
+                        poison
+                            .as_deref()
+                            .is_some_and(|reason| reason
+                                .contains("scheduled delayed/periodic task ([fixture])")),
+                        "{shown} {poison:?}"
+                    );
+                }
                 rt::close_empty_session()?;
                 rt::teardown_threads(env, sid, true)?;
                 drop(inst);
