@@ -189,6 +189,9 @@ impl BlockHooks {
                     }
                 }
             }
+            if mixin_handlers::unknown_injector(m).is_some() {
+                self.graph = true;
+            }
             for tag in tags {
                 let ty = tag.descriptor.as_str();
                 if !ty.starts_with("Lorg/spongepowered/asm/mixin/injection/")
@@ -4777,6 +4780,54 @@ mod tests {
         };
         let state = crate::game_object::server_value("game/block-state/minecraft:stone".into());
         assert!(!block_state_answer(&r, &state));
+    }
+
+    /// An annotation nothing here knows leaves a member its own role, and may put it anywhere.
+    #[test]
+    fn an_unknown_annotation_hides_no_setter_and_may_be_an_injector() {
+        const TAG: &str = "@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) \
+                           @interface Tag { String method() default \"\"; }\n";
+        let gen_ = "org.spongepowered.asm.mixin.gen";
+        let mut wrong = Vec::new();
+        for (member, plain) in [
+            (
+                format!(
+                    "@{gen_}.Accessor(\"defaultBlockState\") public abstract void put(BlockState s);"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "@{gen_}.Invoker(\"registerDefaultState\") public abstract void put(BlockState s);"
+                ),
+                true,
+            ),
+            (
+                "public BlockState defaultBlockState() { return null; }".to_owned(),
+                true,
+            ),
+            ("private void helper() { }".to_owned(), false),
+        ] {
+            for (tag, hooked) in [("", plain), ("@Tag ", true)] {
+                let Some(answers) = hooked_answers("Block", &format!("{TAG}{tag}{member}")) else {
+                    return;
+                };
+                if answers[2] != hooked {
+                    wrong.push(format!("{tag}{member}"));
+                }
+            }
+        }
+        for method in ["defaultBlockState", "getStateDefinition", "<init>"] {
+            let body = format!("{TAG}@Tag(method = \"{method}\") private void h() {{ }}");
+            if !hooks_for(&body).unwrap().0.graph {
+                wrong.push(body);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let plain = hooks_for(&format!("{TAG}private void h() {{ }}"))
+            .unwrap()
+            .0;
+        assert!(!plain.graph);
     }
 
     /// Follow-up review P2-5: Mixin renames a method whose name starts with an

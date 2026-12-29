@@ -32,7 +32,7 @@ pub(super) fn overrides(
 }
 
 /// The internal names of `object`'s class and its superclasses, without `Object`.
-fn class_chain(env: &mut JNIEnv, object: &JObject) -> Result<Vec<String>, Fail> {
+pub(super) fn class_chain(env: &mut JNIEnv, object: &JObject) -> Result<Vec<String>, Fail> {
     let mut names = Vec::new();
     let mut class = env.get_object_class(object)?;
     while let Some(parent) = env.get_superclass(&class)? {
