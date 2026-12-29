@@ -629,10 +629,13 @@ mod tests {
         let mut builder: BuilderRow = Arc::new(settings);
         let object = Arc::clone(&builder);
         let row = Arc::make_mut(&mut builder);
+        // Cloning a key can shrink its spare capacity. Compare the same row
+        // before and after dropping the three bytes of component text.
+        let cloned = row.heap_bytes();
         row.mark_unknown(facet::of_component("minecraft:attribute_modifiers"));
         assert_eq!(row.item_attributes(), None);
         row.set_item_attributes(None);
-        assert_eq!(row.heap_bytes(), empty);
+        assert_eq!(row.heap_bytes() + 3, cloned);
         row.set_item_attributes(Some("[]".into()));
         assert_eq!(row.item_attributes(), Some("[]"));
         row.mark_unknown(facet::ALL);

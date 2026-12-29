@@ -859,7 +859,12 @@ pub(crate) fn declare_items(
                 jar.row.item_fuels.delivered();
             }
             let speed = runtime::measured_mining_speed(jar.host.registrations(), &id);
-            let defaults = tool_components(&jar.row.id, &declaration, speed, &tags);
+            let mut defaults = tool_components(&jar.row.id, &declaration, speed, &tags);
+            if defaults.contains_key("minecraft:attribute_modifiers")
+                && !jar.host.item_attribute_type_known()
+            {
+                defaults.remove("minecraft:attribute_modifiers");
+            }
             if let Some(measured) = speed {
                 match defaults
                     .get("minecraft:tool")
@@ -1171,9 +1176,8 @@ impl ToolDefaults {
     }
 }
 
-/// The components of a declaration that `runtime`'s `tool_inputs.rs` records from a tool helper
-/// and a mod's own `ToolMaterial`. Any other recorded component stays out of the live declaration,
-/// as before.
+/// Tool defaults from `tool_inputs.rs` and explicit attribute lists from
+/// `item_attributes.rs`. Items without a tool may also have an attribute list.
 const TOOL_COMPONENTS: [&str; 7] = [
     "minecraft:attribute_modifiers",
     "minecraft:damage",
@@ -1234,6 +1238,36 @@ fn tag_served(tags: &BTreeSet<String>, kind: &str, reference: &str) -> bool {
     vanilla || tags.contains(&format!("data/{namespace}/tags/{kind}/{path}.json"))
 }
 
+/// `value` as the SDK's own JSON type, without text in between: the SDK's `serde_json` may lack
+/// `float_roundtrip`, whose parser then misses some doubles by a bit.
+fn sdk_json(value: &serde_json::Value) -> Option<mod_api::serde_json::Value> {
+    use mod_api::serde_json::{Number, Value};
+    Some(match value {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(value) => Value::Bool(*value),
+        serde_json::Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                Value::from(integer)
+            } else if let Some(integer) = number.as_u64() {
+                Value::from(integer)
+            } else {
+                Value::Number(Number::from_f64(number.as_f64()?)?)
+            }
+        }
+        serde_json::Value::String(text) => Value::String(text.clone()),
+        serde_json::Value::Array(values) => {
+            Value::Array(values.iter().map(sdk_json).collect::<Option<Vec<_>>>()?)
+        }
+        serde_json::Value::Object(fields) => {
+            let mut object = Components::new();
+            for (name, value) in fields {
+                object.insert(name.clone(), sdk_json(value)?);
+            }
+            Value::Object(object)
+        }
+    })
+}
+
 /// The [`TOOL_COMPONENTS`] `declaration` recorded, as JSON defaults. One that
 /// names a tag no installed package serves is left out and logged: `minecraft:tool` and
 /// `minecraft:repairable` are still counted at registration, so leaving one out hides nothing.
@@ -1267,13 +1301,12 @@ fn tool_components(
             let stated = mining_speed
                 .filter(|_| name == "minecraft:tool")
                 .and_then(|speed| runtime::tool_with_mining_speed(value, speed));
-            let encoded = stated.as_ref().unwrap_or(value).to_string();
-            match mod_api::serde_json::from_str(&encoded) {
-                Ok(value) => {
+            match sdk_json(stated.as_ref().unwrap_or(value)) {
+                Some(value) => {
                     components.insert(name.to_owned(), value);
                 }
-                Err(error) => log::warn!(
-                    "{LOG}: {jar}: item {}: could not deliver {name}: {error}",
+                None => log::warn!(
+                    "{LOG}: {jar}: item {}: could not deliver {name}: a number has no JSON form",
                     declaration.id
                 ),
             }
@@ -2042,6 +2075,49 @@ public final class Main {
         // A content package of the namespace supplies the model: no template model is pinned.
         let packaged = item_entry(&declaration, &declaration.id, false);
         assert!(packaged.components.is_empty());
+    }
+
+    /// An item that is no tool is given its attribute modifiers alone, every amount bit for bit.
+    /// `-3.9_f32` is one a parser without `float_roundtrip` misses.
+    #[test]
+    fn attribute_modifiers_alone_reach_the_live_item_exactly() {
+        let amounts = [f64::from(-3.9_f32), f64::from(-3.1_f32), 7.0, -0.0];
+        let entries: Vec<_> = amounts
+            .iter()
+            .map(|amount| {
+                serde_json::json!({
+                    "type": "minecraft:attack_speed",
+                    "id": "ruby:speed",
+                    "amount": amount,
+                    "operation": "add_value",
+                    "slot": "mainhand",
+                })
+            })
+            .collect();
+        for list in [entries, Vec::new()] {
+            let declaration = runtime::content::Item {
+                id: "ruby:skillet".to_owned(),
+                template: "minecraft:brick".to_owned(),
+                max_stack_size: Some(1),
+                rarity: None,
+                crafting_remainder: None,
+                block: None,
+                components: BTreeMap::from([(
+                    "minecraft:attribute_modifiers".to_owned(),
+                    serde_json::Value::Array(list.clone()),
+                )]),
+            };
+            let live = tool_components("ruby", &declaration, None, &BTreeSet::new());
+            assert_eq!(live.len(), 1);
+            let delivered = live["minecraft:attribute_modifiers"].as_array().unwrap();
+            assert_eq!(delivered.len(), list.len());
+            for (entry, amount) in delivered.iter().zip(amounts) {
+                assert_eq!(
+                    entry["amount"].as_f64().unwrap().to_bits(),
+                    amount.to_bits()
+                );
+            }
+        }
     }
 
     /// A mod's pickaxe is declared with the components its material and settings gave it. One that

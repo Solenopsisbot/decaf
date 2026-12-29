@@ -27,6 +27,12 @@ const NAME: &str = "attributes";
 const DESCRIPTOR: &str = "(Lnet/minecraft/world/item/component/ItemAttributeModifiers;)Lnet/minecraft/world/item/Item$Properties;";
 /// The longest list kept. A longer one is refused whole.
 const MAX_MODIFIERS: usize = 256;
+/// The constant `attributes` stores the list under.
+const COMPONENT_TYPE: (&str, &str, &str) = (
+    "net/minecraft/core/component/DataComponents",
+    "ATTRIBUTE_MODIFIERS",
+    "Lnet/minecraft/core/component/DataComponentType;",
+);
 
 /// One entry of an `ItemAttributeModifiers`, with the default display.
 #[derive(Debug, Clone, PartialEq)]
@@ -161,6 +167,12 @@ impl StdHost {
         }
     }
 
+    /// Recheck before delivery. A late selection invalidates declarations made
+    /// while the component type still looked unchanged.
+    pub fn item_attribute_type_known(&self) -> bool {
+        self.game_field_untouched(COMPONENT_TYPE.0, COMPONENT_TYPE.1, COMPONENT_TYPE.2)
+    }
+
     /// Add the list `builder`, the record of the registered `item`, holds to its declaration.
     /// The text goes in as it was recorded.
     pub(crate) fn declare_item_attributes(
@@ -171,6 +183,7 @@ impl StdHost {
     ) {
         if let Some(json) = builder.item_attributes()
             && self.game_method_untouched(ITEM_PROPERTIES_CLASS, NAME, DESCRIPTOR, &|_| false)
+            && self.item_attribute_type_known()
             && self.item_components_kept(item)
         {
             properties.insert(PROPERTY.to_owned(), json.to_owned());
@@ -717,7 +730,20 @@ mod tests {
         }
     }
 
-    /// Until the launch's Mixins are known, nothing proves that the item keeps the list.
+    #[test]
+    fn a_late_selection_withholds_an_already_declared_list_from_delivery() {
+        let mut host = StdHost::new();
+        let builder = builder(&mut host, 1);
+        assert!(attributes(&mut host, &builder, 1, &one(1.0)));
+        let item = item(&mut host, &builder, 1);
+        host.install_game_mixins(GameMixins::Selected(Selection::default().into()));
+        register(&mut host, &item);
+        assert!(declared(&host).is_some());
+        assert!(host.item_attribute_type_known());
+        host.note_late_selection();
+        assert!(!host.item_attribute_type_known());
+    }
+
     #[test]
     fn a_pending_selection_withholds_the_list() {
         for (mixins, kept) in [
