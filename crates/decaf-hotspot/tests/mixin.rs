@@ -4510,6 +4510,52 @@ public class Check {
         if (!Arrays.asList(mapped).contains("net/minecraft/Other"))
             throw new AssertionError(Arrays.toString(mapped));
         decaf.rt.sandbox.VerifyCache.check(hooks, mapped);
+        audits(configs, refs);
+    }
+    // What the bridge read with one call for each mixin and target.
+    static List<Object> walked(Configs configs, Map<String,IReferenceMapper> refs, String target, Set<String> closed) {
+        List<String> found = new ArrayList<>();
+        Set<String> planned = new HashSet<>();
+        for (String mixin : configs.auditMixins.keySet()) {
+            Set<String> possible = configs.possibleTargets(mixin, refs);
+            if (possible == null) return null;
+            for (String name : possible) {
+                if (name.isEmpty() || name.equals("?") || closed.contains(name.replace('.', '/'))) return null;
+                planned.add(name.replace('/', '.'));
+            }
+            if (possible.stream().anyMatch(name -> name.replace('/', '.').equals(target.replace('/', '.')))) found.add(mixin);
+        }
+        return List.of(found, planned);
+    }
+    static List<Object> audited(Configs configs, Map<String,IReferenceMapper> refs, String target, String... closed) {
+        var found = configs.auditTargets(target, String.join(";", closed), refs);
+        List<Object> got = found == null ? null : List.of(found[0], found[1]);
+        if (!Objects.equals(got, walked(configs, refs, target, Set.of(closed)))) throw new AssertionError(target + ": " + got);
+        return got;
+    }
+    static void audits(Configs configs, Map<String,IReferenceMapper> refs) {
+        String leaf = "net/minecraft/Leaf", opaque = "net/minecraft/Opaque", other = "net/minecraft/Other";
+        var first = audited(configs, refs, leaf);
+        if (!first.get(0).equals(List.of("hooks.Hook")) || !((Collection<?>) first.get(1)).containsAll(
+                List.of("net.minecraft.Leaf", "net.minecraft.Other", "net.minecraft.Opaque")))
+            throw new AssertionError(first);
+        if (!audited(configs, refs, other).get(0).equals(List.of("hooks.Hook"))) throw new AssertionError("mapped target");
+        if (!audited(configs, refs, "net/minecraft/Absent").get(0).equals(List.of())) throw new AssertionError("absent");
+        if (audited(configs, refs, leaf, "demo/First", opaque) != null) throw new AssertionError("edited dependency");
+        if (audited(configs, refs, leaf, "demo/First", "demo/Second") == null) throw new AssertionError("free dependency");
+        // Nothing is kept between two audits: each change shows in the next one.
+        configs.auditMixins.put("hooks.Late", Map.entry("late", List.of(leaf, "demo/First")));
+        if (!audited(configs, refs, leaf).get(0).equals(List.of("hooks.Hook", "hooks.Late"))) throw new AssertionError("late mixin");
+        if (audited(configs, refs, leaf, "demo/First") != null) throw new AssertionError("late dependency");
+        configs.auditMixins.put("hooks.Late", Map.entry("late", List.of("?")));
+        if (audited(configs, refs, leaf) != null) throw new AssertionError("unknown target");
+        configs.auditMixins.remove("hooks.Late");
+        var mapper = refs.put("one.json", ReferenceMapper.DEFAULT_MAPPER);
+        if (!audited(configs, refs, other).get(0).equals(List.of())) throw new AssertionError("dropped refmap");
+        refs.remove("one.json");
+        if (audited(configs, refs, opaque) != null) throw new AssertionError("missing refmap");
+        refs.put("one.json", mapper);
+        if (audited(configs, refs, leaf) == null) throw new AssertionError("restored");
     }
 }"#),
         ("decaf/rt/sandbox/VerifyCache.java", r#"package decaf.rt.sandbox;

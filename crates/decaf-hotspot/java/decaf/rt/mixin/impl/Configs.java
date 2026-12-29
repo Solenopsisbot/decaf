@@ -916,6 +916,33 @@ final class Configs {
         return possible;
     }
 
+    /**
+     * What the entity bridge's audit of {@code target} needs from every listed mixin: the mixins that
+     * may target it, in listing order, and every class any mixin may target (binary names). Each call
+     * reads the lists and mappers afresh, so a late selection shows at once. Null when a mixin's
+     * targets are not known, or when one may target a class of {@code dependencies} (internal names,
+     * separated by semicolons).
+     */
+    java.util.Collection<?>[] auditTargets(String target, String dependencies, Map<String, IReferenceMapper> mappers) {
+        Set<String> closed = dependencies.isEmpty() ? Set.of() : new java.util.HashSet<>(List.of(dependencies.split(";")));
+        String binary = target.replace('/', '.');
+        List<String> found = new ArrayList<>();
+        Set<String> planned = new java.util.HashSet<>();
+        for (String mixin : auditMixins.keySet().toArray(new String[0])) {
+            Set<String> possible = possibleTargets(mixin, mappers);
+            if (possible == null || possible.isEmpty()) return null;
+            boolean ours = false;
+            for (String name : possible) {
+                if (name.isEmpty() || name.equals("?") || closed.contains(name.replace('.', '/'))) return null;
+                String dotted = name.replace('/', '.');
+                ours |= dotted.equals(binary);
+                planned.add(dotted);
+            }
+            if (ours) found.add(mixin);
+        }
+        return new java.util.Collection<?>[]{found, planned};
+    }
+
     /** Include game targets removed by weaves(), and plugin additions from readSelection. */
     String[] gameFileHooks(boolean extension, Map<String, IReferenceMapper> mappers) {
         if (incomplete) return new String[]{"?"};
