@@ -40,9 +40,11 @@ final class BeaconAccessor {
     }
 
     /** Replace the proxy's {@code call} in {@code source} ({@code class#method}). False for any other call. */
-    static boolean emit(CodeBuilder code, InvokeInstruction call, String source) {
+    static boolean emit(CodeBuilder code, InvokeInstruction call, String source, int siteOffset) {
         if (!proxyCall(call) || !source.startsWith(MIXIN + "#")) return false;
-        // The proxy has loaded its argument, and returns what the replaced call would.
+        // A getter calls immediately. Each static setter first loads its one reference
+        // argument from slot zero (aload_0), so the call begins one byte later.
+        if (siteOffset != (call.type().stringValue().startsWith("()") ? 0 : 1)) return false;
         switch (source.substring(MIXIN.length() + 1) + call.type().stringValue()) {
             case "friendsandfoes$setBeaconEffects(Ljava/util/List;)V" -> put(code, false, source);
             case "friendsandfoes$setValidEffects(Ljava/util/Set;)V" -> put(code, true, source);

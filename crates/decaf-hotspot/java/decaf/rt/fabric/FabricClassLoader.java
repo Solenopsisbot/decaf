@@ -353,7 +353,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v3\nvoice-packs-v1" : "")
                         + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
                         + "\nstatic-invokers-v2"
-                        + "\nbeacon-accessor-v1"
+                        + "\nbeacon-accessor-v2"
                         + (transfer ? "\nmod-events-v1" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-v2-" + LatticeVersion.DIGEST : "")
@@ -984,7 +984,7 @@ final class FabricClassLoader extends ModClassLoader {
                     return;
                 }
             }
-            if (siteOffset == 0 && beaconAccessor && BeaconAccessor.emit(code, call, source)) return;
+            if (beaconAccessor && BeaconAccessor.emit(code, call, source, siteOffset)) return;
             if (!invokers.isEmpty() && StaticInvoker.proxyCall(call)) {
                 var invoker = invokers.get(StaticInvoker.key(source, call.type().stringValue()));
                 if (invoker != null && invoker.target().equals(call.owner().asInternalName())) {
