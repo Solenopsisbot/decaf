@@ -1096,6 +1096,10 @@ proxy's call to the synthetic target method becomes a call of `Bridge.putBeaconE
 ([bridge.md](bridge.md)). Changed bytes keep the ordinary filter, and then neither table is answered.
 Tested by `fabric_api_audit::the_beacon_effect_tables_are_read_copied_and_stored_as_the_same_objects`.
 
+**Friends & Foes' gift accessors.** `GiveGiftToHeroAccessor` in the same config has a static getter and a static
+setter of `GiveGiftToHero.GIFTS`. `GiftAccessor` accepts and routes it in the same way, to `Bridge.villagerGifts` and
+`putVillagerGifts`. Tested by `fabric_api_audit::the_villager_gifts_are_read_copied_and_stored_as_the_same_objects`.
+
 **Sodium debug entries.** On 26.3, Sodium attempts four writes and ignores their previous values.
 The game stores these entries in a `HashMap`. An `Identifier` hashes, compares and tests equality through its strings.
 Decaf counts each undelivered write under `DebugScreenEntries#ENTRIES_BY_ID.put`. A read, an observation of

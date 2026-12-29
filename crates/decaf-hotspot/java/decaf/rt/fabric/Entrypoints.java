@@ -991,6 +991,10 @@ public final class Entrypoints {
         return Driver.loader instanceof FabricClassLoader fabric && fabric.beaconAccessorRouted(mixin);
     }
 
+    private static boolean giftAccessorRouted(String mixin) {
+        return Driver.loader instanceof FabricClassLoader fabric && fabric.giftAccessorRouted(mixin);
+    }
+
     private static boolean entityOwnerBounded(String owner) {
         return Driver.loader instanceof FabricClassLoader fabric && fabric.entityOwnerBounded(owner);
     }

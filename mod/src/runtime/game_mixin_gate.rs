@@ -281,6 +281,9 @@ pub struct SelectedMixin {
     /// It is Fabric API's `Ingredient` Mixin, from the mods' own jars
     /// ([`INGREDIENT_CODEC_FILES`]). Only [`StdHost::game_ingredient_codec_kept`] reads it.
     ingredient_codec: bool,
+    /// It is Fabric API's Mixin that makes `GiveGiftToHero.GIFTS` a `HashMap`, from the mods' own
+    /// jars ([`GIFT_MAP_FILES`]). Only [`StdHost::game_villager_gifts_kept`] reads it.
+    gift_map: bool,
     /// It targets `Item` and its file, from the mods' own jars, is one of
     /// `item_fuel::CONSTRUCTOR_READ`. Only [`StdHost::item_constructor_read`] reads it.
     pub(crate) item_constructor_read: bool,
@@ -690,6 +693,9 @@ impl Selection {
                 ingredient_codec: targets.contains(INGREDIENT_CLASS)
                     && mixin == INGREDIENT_CODEC_FILES[0].0
                     && files_pinned(&INGREDIENT_CODEC_FILES, lookup),
+                gift_map: targets.contains(GIFT_CLASS)
+                    && mixin == GIFT_MAP_FILES[0].0
+                    && files_pinned(&GIFT_MAP_FILES, lookup),
                 item_constructor_read: targets.contains(crate::runtime::ITEM_CLASS)
                     && lookup(mixin)
                         .is_some_and(|file| crate::runtime::item_fuel::constructor_file_read(mixin, file)),
@@ -958,7 +964,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v34");
+        sink(b"game-mixin-selection-v35");
         crate::runtime::inert_initializers::feed_cache_schema(&mut sink);
         crate::runtime::item_constructors::feed_cache_schema(&mut sink);
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
@@ -975,6 +981,7 @@ impl Selection {
             .into_iter()
             .chain(LOCKED_POOL_CODEC_FILES)
             .chain(INGREDIENT_CODEC_FILES)
+            .chain(GIFT_MAP_FILES)
         {
             sink(name.as_bytes());
             sink(&digest);
@@ -1457,6 +1464,18 @@ pub(crate) const INGREDIENT_CODEC_FILES: [(&str, [u8; 32]); 1] = [(
     ],
 )];
 pub(crate) const INGREDIENT_CLASS: &str = "net/minecraft/world/item/crafting/Ingredient";
+
+/// Fabric API 0.168.0's `GiveGiftToHeroMixin` (`fabric-content-registries-v0` 15.0.9), by its
+/// SHA-256. Its one handler runs at the end of `<clinit>` and is `GIFTS = new HashMap<>(GIFTS)`
+/// (javap).
+const GIFT_MAP_FILES: [(&str, [u8; 32]); 1] = [(
+    "net/fabricmc/fabric/mixin/content/registry/GiveGiftToHeroMixin",
+    [
+        0x14, 0x9f, 0x8b, 0x33, 0x9b, 0xe9, 0x61, 0x4a, 0x39, 0x76, 0xc8, 0x44, 0x17, 0xe8, 0xda,
+        0x31, 0x9b, 0x50, 0x32, 0x3a, 0x4d, 0xfc, 0xa7, 0xe2, 0xcf, 0x7f, 0xe3, 0xce, 0x5c, 0x4a,
+        0x39, 0x2a,
+    ],
+)];
 
 const LOCKED_POOL_CODEC_MIXIN: &str =
     "com/ishland/c2me/fixes/chunkio/threading_issues/mixin/MixinStructurePoolElement";
@@ -1944,6 +1963,57 @@ fn beacon_accessor(m: &SelectedMixin) -> bool {
                 && matches!(member.selectors.as_slice(),
                     [Selector::Exact { name, .. }] if table(name))
         })
+}
+
+/// The target of [`gift_accessor`].
+const GIFT_CLASS: &str = "net/minecraft/world/entity/ai/behavior/GiveGiftToHero";
+const GIFT_FIELD: &str = "GIFTS";
+/// The owners of the keys in the map, each a plain `ResourceKey.create` in `<clinit>`.
+const GIFT_KEY_CLASSES: [&str; 2] = [
+    "net/minecraft/world/entity/npc/villager/VillagerProfession",
+    "net/minecraft/world/level/storage/loot/BuiltInLootTables",
+];
+/// Friends & Foes' getter and setter of the map.
+const GIFT_ACCESSOR: &str = "com/faboslav/friendsandfoes/common/mixin/GiveGiftToHeroAccessor";
+/// Fabric API's getter of it, for `VillagerInteractionRegistries.registerGiftLootTable`.
+const FABRIC_GIFT_ACCESSOR: &str =
+    "net/fabricmc/fabric/mixin/content/registry/GiveGiftToHeroAccessor";
+/// AdventureZ's `@Inject` at the head of `isHero`, which lets its own effect count as the hero's.
+const GIFT_HERO_MIXIN: &str = "net/adventurez/mixin/GiveGiftsToHeroTaskMixin";
+
+/// Whether `m` is [`GIFT_ACCESSOR`] or [`FABRIC_GIFT_ACCESSOR`] and holds only static accessors of
+/// the map, the second no setter. They add no code to `<clinit>`. What a mod does through them is
+/// the caller's to follow.
+fn gift_accessor(m: &SelectedMixin) -> bool {
+    let s = &*m.summary;
+    let setter = s.mixin == GIFT_ACCESSOR;
+    (setter || s.mixin == FABRIC_GIFT_ACCESSOR)
+        && s.opaque.is_none()
+        && s.targets.iter().all(|target| target == GIFT_CLASS)
+        && s.interfaces.is_empty()
+        && s.added_fields.is_empty()
+        && s.mutable
+            .iter()
+            .all(|(name, _)| setter && name == GIFT_FIELD)
+        && s.members.iter().all(|member| {
+            member.role == Role::Accessor
+                && member.access & 0x0008 != 0
+                && (setter || member.descriptor == "()Ljava/util/Map;")
+                && matches!(member.selectors.as_slice(),
+                    [Selector::Exact { name, .. }] if name == GIFT_FIELD)
+        })
+}
+
+/// Whether `m` is [`GIFT_HERO_MIXIN`] and has code in `isHero` alone, which no entrypoint runs.
+fn gift_hero_handler(m: &SelectedMixin) -> bool {
+    m.summary.mixin == GIFT_HERO_MIXIN
+        && class_safe_beside(m, Some("isHero"))
+        && m.summary.interfaces.is_empty()
+        && m.summary.added_fields.is_empty()
+        && m.summary
+            .members
+            .iter()
+            .all(|member| member.role != Role::Accessor)
 }
 
 /// Whether `m` leaves every `Holder` that `MobEffects.<clinit>` stores the one the registry
@@ -3585,6 +3655,31 @@ impl StdHost {
                 .on(MOB_EFFECTS_CLASS)
                 .iter()
                 .all(|m| keeps_effect_holders(m))
+    }
+
+    /// Whether `GiveGiftToHero.<clinit>` still leaves in `GIFTS` a `HashMap` of vanilla's rows:
+    /// Fabric API's pinned Mixin made it one ([`GIFT_MAP_FILES`]), and besides it only the two
+    /// accessors and AdventureZ's `isHero` handler are on the class. The caller sees every call of
+    /// the accessors. False without Fabric's Mixin, for the field then holds an `ImmutableMap`: so
+    /// also for `Absent` and `Pending`. That Fabric's Mixin surely applies is the caller's to ask.
+    pub fn game_villager_gifts_kept(&self) -> bool {
+        let GameMixins::Selected(selection) = &*self.game_mixins else {
+            return false;
+        };
+        let known =
+            |class: &str| selection.complete(class) && !self.linked_classes.contains_key(class);
+        let hook = |m: &SelectedMixin| m.gift_map && m.summary.opaque.is_none();
+        let on = selection.on(GIFT_CLASS);
+        selection.unlisted.is_empty()
+            && !selection.late.load(Ordering::Relaxed)
+            && known(GIFT_CLASS)
+            && on.iter().filter(|m| hook(m)).count() == 1
+            && on
+                .iter()
+                .all(|m| hook(m) || gift_accessor(m) || gift_hero_handler(m))
+            && GIFT_KEY_CLASSES
+                .iter()
+                .all(|class| known(class) && selection.on(class).is_empty())
     }
 
     /// Whether `Biome.CODEC` or `Biome.LIST_CODEC` is still the non-null `RegistryFileCodec` or
@@ -6265,6 +6360,7 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
+                gift_map: false,
                 item_constructor_read: false,
                 item_constructor_pinned: false,
                 initializers: Default::default(),
@@ -6346,6 +6442,7 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
+                gift_map: false,
                 item_constructor_pinned: false,
                 initializers: Default::default(),
                 item_constructor_read: false,
@@ -6433,6 +6530,7 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
+                gift_map: false,
                 item_constructor_read: false,
                 item_constructor_pinned: false,
                 initializers: Default::default(),
@@ -6651,6 +6749,7 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
+                gift_map: false,
                 item_constructor_read: false,
                 item_constructor_pinned: false,
                 initializers: Default::default(),
@@ -8637,6 +8736,141 @@ mod tests {
         assert!(host.game_beacon_effects_kept(false));
         host.install_game_mixins(GameMixins::Pending);
         assert!(!host.game_beacon_effects_kept(true));
+    }
+
+    /// The villagers' gifts beside Fabric's pinned hook, the two accessors and AdventureZ's
+    /// handler. Without the hook, or with anything else on the class, they are not answered.
+    #[test]
+    fn villager_gifts_need_the_pinned_hook_and_admit_the_listed_mixins_alone() {
+        const HOOK: &str = GIFT_MAP_FILES[0].0;
+        const MUTABLE: &str = "@Mutable @Accessor(\"GIFTS\") static void set(java.util.Map v) { throw new AssertionError(); }";
+        const GETTER: &str =
+            "@Accessor(\"GIFTS\") static java.util.Map get() { throw new AssertionError(); }";
+        const HANDLER: &str =
+            "at = @At(\"HEAD\"), cancellable = true) private void hero(CallbackInfo ci) {}";
+        let source = |mixin: &str, target: &str, kind: &str, body: &str| {
+            let (package, name) = mixin.rsplit_once('/').unwrap();
+            (
+                format!("{mixin}.java"),
+                format!(
+                    "package {}; import org.spongepowered.asm.mixin.*; \
+                     import org.spongepowered.asm.mixin.gen.*; \
+                     import org.spongepowered.asm.mixin.injection.*; \
+                     import org.spongepowered.asm.mixin.injection.callback.*; \
+                     @Mixin(targets = \"{}\") public {kind} {name} {{ {body} }}",
+                    package.replace('/', "."),
+                    target.replace('/', ".")
+                ),
+            )
+        };
+        let store = "@Shadow @Mutable @Final private static java.util.Map GIFTS; \
+             @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) { GIFTS = new java.util.HashMap(GIFTS); }";
+        let hero = format!("@Inject(method = \"isHero\", {HANDLER}");
+        let compile = |setter_in_fabric: bool, hero_body: &str| {
+            let fabric = if setter_in_fabric {
+                format!("{GETTER} {MUTABLE}")
+            } else {
+                GETTER.to_owned()
+            };
+            classes(&[
+                source(HOOK, GIFT_CLASS, "class", store),
+                source(
+                    GIFT_ACCESSOR,
+                    GIFT_CLASS,
+                    "interface",
+                    &format!("{GETTER} {MUTABLE}"),
+                ),
+                source(FABRIC_GIFT_ACCESSOR, GIFT_CLASS, "interface", &fabric),
+                source(GIFT_HERO_MIXIN, GIFT_CLASS, "class", hero_body),
+                source("demo/OtherStore", GIFT_CLASS, "class", store),
+                source("demo/OtherGetter", GIFT_CLASS, "interface", GETTER),
+                source("demo/OtherHero", GIFT_CLASS, "class", &hero),
+                source("demo/Empty", GIFT_CLASS, "class", ""),
+                source("demo/Profession", GIFT_KEY_CLASSES[0], "class", ""),
+                source("demo/Tables", GIFT_KEY_CLASSES[1], "class", ""),
+            ])
+        };
+        let Some(files) = compile(false, &hero) else {
+            return;
+        };
+        let select = |files: &BTreeMap<String, ClassFile>, mixins: &[(&str, &str)]| {
+            let selected: BTreeMap<String, BTreeSet<String>> = mixins
+                .iter()
+                .map(|(mixin, target)| ((*mixin).to_owned(), [(*target).to_owned()].into()))
+                .collect();
+            let mut selection = Selection::build(&selected, Vec::new(), &|name| files.get(name));
+            assert!(
+                selection.on(GIFT_CLASS).iter().all(|m| !m.gift_map),
+                "a name alone pins nothing"
+            );
+            // As if the bytes were the pinned ones.
+            selection.replace_mixins(|_, m| {
+                (m.summary.mixin == HOOK).then(|| {
+                    let mut copy = (**m).clone();
+                    copy.gift_map = true;
+                    Arc::new(copy)
+                })
+            });
+            selection
+        };
+        let answered = |selection: Selection| {
+            let cached = Selection::from_bytes(&selection.to_bytes()).unwrap();
+            let [built, cached] = [selection, cached].map(|selection| {
+                let mut host = StdHost::new();
+                host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+                host.game_villager_gifts_kept()
+            });
+            assert_eq!(built, cached);
+            built
+        };
+        let on = |mixin: &'static str| (mixin, GIFT_CLASS);
+        let pack = [
+            on(HOOK),
+            on(GIFT_ACCESSOR),
+            on(FABRIC_GIFT_ACCESSOR),
+            on(GIFT_HERO_MIXIN),
+        ];
+        assert!(answered(select(&files, &pack)));
+        assert!(answered(select(&files, &pack[..1])));
+        // The field holds an `ImmutableMap` then.
+        assert!(!answered(select(&files, &[])));
+        assert!(!answered(select(&files, &pack[1..])));
+        for beside in [
+            on("demo/OtherStore"),
+            on("demo/OtherGetter"),
+            on("demo/OtherHero"),
+            on("demo/Empty"),
+            ("demo/Profession", GIFT_KEY_CLASSES[0]),
+            ("demo/Tables", GIFT_KEY_CLASSES[1]),
+        ] {
+            let mut mixins = pack.to_vec();
+            mixins.push(beside);
+            assert!(!answered(select(&files, &mixins)), "{beside:?}");
+        }
+        // The listed names with other members.
+        let changed = compile(true, &hero).unwrap();
+        assert!(!answered(select(&changed, &pack)));
+        assert!(answered(select(&changed, &[pack[0], pack[1], pack[3]])));
+        let elsewhere = compile(false, &format!("@Inject(method = \"tick\", {HANDLER}")).unwrap();
+        assert!(!answered(select(&elsewhere, &pack)));
+
+        for target in [GIFT_CLASS, GIFT_KEY_CLASSES[0], GIFT_KEY_CLASSES[1]] {
+            let mut selection = select(&files, &pack);
+            selection.mark_incomplete(&[target.to_owned()].into());
+            assert!(!answered(selection), "{target}");
+        }
+        for (mixin, _) in pack {
+            let mut selection = select(&files, &pack);
+            selection.replace_mixins(|_, m| {
+                (m.summary.mixin == mixin)
+                    .then(|| Arc::new(m.opaque("its plugin may edit it".into())))
+            });
+            assert!(!answered(selection), "{mixin}");
+        }
+        let mut host = StdHost::new();
+        assert!(!host.game_villager_gifts_kept());
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.game_villager_gifts_kept());
     }
 
     /// `Ingredient.CODEC` beside Fabric API's own Mixin, which stores it anew: kept by that
@@ -12851,6 +13085,7 @@ mod tests {
                 assert_eq!(before.lazy_biome_codec, after.lazy_biome_codec);
                 assert_eq!(before.locked_pool_codec, after.locked_pool_codec);
                 assert_eq!(before.ingredient_codec, after.ingredient_codec);
+                assert_eq!(before.gift_map, after.gift_map);
                 assert_eq!(before.item_constructor_read, after.item_constructor_read);
                 assert_eq!(
                     before.item_constructor_pinned,
@@ -13271,6 +13506,7 @@ mod codec {
             self.bool(m.lazy_biome_codec);
             self.bool(m.locked_pool_codec);
             self.bool(m.ingredient_codec);
+            self.bool(m.gift_map);
             self.bool(m.item_constructor_read);
             self.bool(m.item_constructor_pinned);
             for stores in [&m.initializers.instance, &m.initializers.class] {
@@ -13735,6 +13971,7 @@ mod codec {
             let lazy_biome_codec = self.bool()?;
             let locked_pool_codec = self.bool()?;
             let ingredient_codec = self.bool()?;
+            let gift_map = self.bool()?;
             let item_constructor_read = self.bool()?;
             let item_constructor_pinned = self.bool()?;
             let mut stores = || {
@@ -13876,6 +14113,7 @@ mod codec {
                 lazy_biome_codec,
                 locked_pool_codec,
                 ingredient_codec,
+                gift_map,
                 item_constructor_read,
                 item_constructor_pinned,
                 initializers,

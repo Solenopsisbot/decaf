@@ -313,6 +313,14 @@ This needs a main entrypoint before the registry freeze, the pinned Fabric surfa
 
 The game sees none of a mod's changes. Each kept write counts `decaf/BeaconBlockEntity#<beacon effects not delivered>()V` or `<valid effects not delivered>`. A read of the set counts `<valid effects exposed>`, and one of a stored list `<beacon effects exposed>`. Vanilla's lists are immutable, so reads of them count nothing. A write of null or of a counted value is counted and refused. That refusal ends both answers for the session. So do counted or refused reflective access, a counted access through a class tweaker, an unanswered set read and any other refusal naming `BeaconBlockEntity` (`bridge/beacon_effects.rs`).
 
+#### `GiveGiftToHero.GIFTS`
+
+Friends & Foes copies the private map through an accessor, adds its beekeeper's gift and stores the copy. 26.3's `<clinit>` stores an `ImmutableMap` of 13 professions and loot tables, and Fabric API's `GiveGiftToHeroMixin` replaces it with a `HashMap` when `<clinit>` ends. The first read makes that `HashMap`, with the keys `ResourceKey.create` answers. Later reads answer the same object, or the one a mod stored. The accessor's calls reach the bridge through `GiftAccessor` ([mixin.md](mixin.md)).
+
+This needs a main entrypoint before the registry freeze, the pinned Fabric surface and a settled selection. Fabric's Mixin must be selected, with the bytes that were read. Besides it, only the two accessors (Fabric API's and Friends & Foes') and AdventureZ's `isHero` handler may be on `GiveGiftToHero`. No Mixin may be on `VillagerProfession` or `BuiltInLootTables`, and those on `ResourceKey` must be the listed ones, which keep it interned.
+
+The game sees none of a mod's changes. Each kept write counts `decaf/GiveGiftToHero#<gifts not delivered>()V`, and each answered read `<gifts exposed>`. A write of null or of a counted value is counted and refused. That ends the answers for the session. So do an unanswered read, `VillagerInteractionRegistries.registerGiftLootTable`, counted or refused reflective access, a counted access through a class tweaker and any other refusal naming `GiveGiftToHero` (`bridge/villager_gifts.rs`).
+
 #### Which calls refused a placement
 
 A `getStateForPlacement` or `updateShape` run that counted a call is refused, even when the mod ignored what the call answered. The reason then names the calls:

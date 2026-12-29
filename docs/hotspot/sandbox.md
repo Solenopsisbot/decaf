@@ -1101,6 +1101,34 @@ Central, pinned by SHA-256; their classes are byte-identical to Iceberg 1.4.3.1'
 skipping it. CI has no decaf-hotspot test job (its inputs live in agentbox storage), so these run
 in the gates, as `RUNES_JAR` and the modmeta tests do.
 
+### Watch services without a key
+
+JEI's `main` entrypoint registers a server config through MezzConfig 0.7.1. That starts its daemon
+`FileWatcherThread`, whose constructor calls `FileSystems.getDefault().newWatchService()` and whose
+loop calls `poll(timeout, unit)`. No path is registered before a server starts:
+`ServerConfigPathResolver` maps `ServerConfigRuntime.worldConfigRoot`, which is null until then.
+
+`WatchServices` answers that much and no more.
+
+- `FileSystems.getDefault` is answered for that class alone, by the SHA-256 of its unwoven bytes.
+  Every other caller is counted, as before.
+- `newWatchService` on that answer is **answered and counted** (file-inert). On Linux the real call
+  opens an inotify instance and can fail when the host has none left, which MezzConfig catches. No
+  instance is opened here.
+- `poll(timeout, unit)` waits, then returns null. A JDK watch service only queues keys registered
+  with it, so this holds whatever happens to any file. `close`, a poll on a closed service and an
+  interrupt behave as `sun.nio.fs.AbstractWatchService` in JDK 25.
+- `Path.register` stays counted and marks the service it names. Every later poll of that service is
+  counted too, one already waiting included. No event is ever delivered.
+
+The thread itself is an ordinary supervised raw thread. It never ends, so it still counts as
+outliving the session and still blocks JVM reuse.
+
+Tests, in `tests/fabric_entrypoints.rs`: `an_empty_watch_service_answers_as_the_jdks` compares it
+with the JDK's own and checks that `register` ends the answers, `a_watcher_named_as_mezz_configs_but_not_its_bytes_is_counted` checks the pin, and
+`mezz_configs_watcher_starts_and_polls` runs the released classes from
+`DECAF_MEZZ_CONFIG_JAR` (skipped when unset).
+
 ## File streams
 
 The interpreter models JDK file streams in `invoke_io` and `open_options.rs`: a stream is a

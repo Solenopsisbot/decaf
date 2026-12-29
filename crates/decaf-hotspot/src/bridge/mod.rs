@@ -78,6 +78,7 @@ mod transfer;
 mod valid_blocks;
 mod vanilla_statics;
 mod vec3_values;
+mod villager_gifts;
 mod voxel_shapes;
 mod wood_builders;
 mod worker_answers;
@@ -206,6 +207,8 @@ pub struct State {
     beehive_valid_blocks: Option<GlobalRef>,
     /// What the beacon's two effect tables hold, once a mod read or stored one (`beacon_effects.rs`).
     beacon_effects: beacon_effects::Tables,
+    /// What `GiveGiftToHero.GIFTS` holds, once a mod read or stored it (`villager_gifts.rs`).
+    villager_gifts: Option<GlobalRef>,
     /// How many lambdas have crossed into the host.
     lambdas_crossed: usize,
     /// The key of each crossed lambda whose handle is still live, by handle.
@@ -636,6 +639,8 @@ pub struct Backend {
     /// Something may have changed the beacon's effect tables unseen (`beacon_effects.rs`). Never
     /// cleared.
     beacon_effects_unseen: bool,
+    /// Something may have changed the villagers' gifts unseen (`villager_gifts.rs`). Never cleared.
+    villager_gifts_unseen: bool,
     /// The boxed call being answered is an `addValidBlock`, and its receiver is not known to be
     /// another type (`State::boxed_answer`).
     valid_block_add_open: bool,
@@ -1989,6 +1994,11 @@ impl Refusal {
         {
             state.backend.beacon_effects_unseen = true;
         }
+        if villager_gifts::refusal_hides(&self.text)
+            || stored.as_ref().is_some_and(villager_gifts::changes)
+        {
+            state.backend.villager_gifts_unseen = true;
+        }
         // A mod that reached for an interface only a woven Mixin gives has asked for a change
         // the host must know of (`StdHost::note_unwoven_interface`). It counts nothing.
         if let Some(session) = state.backend.session.as_mut()
@@ -2657,6 +2667,7 @@ impl State {
             brush_register_open: false,
             valid_blocks_unseen: false,
             beacon_effects_unseen: false,
+            villager_gifts_unseen: false,
             valid_block_add_open: false,
             block_family_added: false,
             facts: Arc::clone(&facts),
@@ -2685,6 +2696,7 @@ impl State {
             potion_remainder: item_templates::Remainder::Initial,
             beehive_valid_blocks: None,
             beacon_effects: Default::default(),
+            villager_gifts: None,
             lambdas_crossed: 0,
             live_lambdas: HashMap::new(),
             attachment_handlers: HashMap::new(),
@@ -15848,6 +15860,16 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "keepBeaconEffects",
             "(Ljava/lang/Object;Z)Z",
             beacon_effects::keep as *mut std::ffi::c_void,
+        ),
+        native(
+            "readVillagerGifts",
+            "()Ljava/lang/Object;",
+            villager_gifts::read as *mut std::ffi::c_void,
+        ),
+        native(
+            "keepVillagerGifts",
+            "(Ljava/lang/Object;)Z",
+            villager_gifts::keep as *mut std::ffi::c_void,
         ),
         native(
             "putBlockItemRow",
