@@ -4105,7 +4105,11 @@ mod tests {
 
             let first = made(env, "lamp", "demo:lamp")?;
             let second = made(env, "lamp", "demo:bench")?;
-            named(env, "absent", "V", "demo:lamp")?;
+            // No prior failure is needed to make a missing id inconclusive.
+            let before = total();
+            let refusal = named(env, "absent", "V", "demo:lamp").expect_err("no registry proof");
+            assert!(refusal.contains("getOptional"), "{refusal}");
+            assert!(total() > before, "standing gap before registration");
             register(env, "demo:lamp", &first)?;
             // As in a launch, without the test's trust: nothing is walked, and no id is absent.
             for what in views {
