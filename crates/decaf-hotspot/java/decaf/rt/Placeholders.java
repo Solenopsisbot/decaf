@@ -284,7 +284,7 @@ public final class Placeholders {
      */
     private static Object makeUniformFields(Object instance, String key, String call) {
         try {
-            return makeLootFields(LootPlan.UNIFORM, instance, key, call);
+            return makeRecordFields(LootFields.UNIFORM, instance, key, call);
         } catch (Throwable unavailable) {
             return null;
         }
@@ -294,13 +294,28 @@ public final class Placeholders {
      * Only composition is supported. Even an absent condition must refuse decoding. */
     private static Object makeCommonFields(Object instance, String key, String call) {
         try {
-            return makeLootFields(LootPlan.COMMON, instance, key, call);
+            return makeRecordFields(LootFields.COMMON, instance, key, call);
         } catch (Throwable unavailable) {
             return null;
         }
     }
 
-    private static Object makeLootFields(LootPlan plan, Object instance, String key, String call)
+    /** TrunkPlacer groups base_height, height_rand_a and height_rand_b.
+     * Only supply the product shape. All three getters and codecs refuse. */
+    private static Object makeTrunkFields(Object instance, String key, String call) {
+        try {
+            return makeRecordFields(TrunkFields.PLAN, instance, key, call);
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    // Avoid loading another game shim during unrelated loot declarations.
+    private static final class TrunkFields {
+        static final FieldPlan PLAN = FieldPlan.load(3);
+    }
+
+    private static Object makeRecordFields(FieldPlan plan, Object instance, String key, String call)
             throws ReflectiveOperationException {
         if (plan == null || Driver.loader == null || instance == null
                 || instance.getClass() != plan.instance() || isPlaceholder(instance)) return null;
@@ -358,15 +373,22 @@ public final class Placeholders {
         }
     }
 
-    private record LootPlan(Class<?> instance, Method forGetter, Method group) {
-        static final LootPlan UNIFORM = load(false);
-        static final LootPlan COMMON = load(true);
+    private static final class LootFields {
+        static final FieldPlan UNIFORM = FieldPlan.load(4);
+        static final FieldPlan COMMON = FieldPlan.load(1);
+    }
 
-        private static LootPlan load(boolean common) {
+    private record FieldPlan(Class<?> instance, Method forGetter, Method group) {
+        private static FieldPlan load(int arity) {
             try {
                 ClassLoader parent = Placeholders.class.getClassLoader();
                 String loot = "net.minecraft.world.level.storage.loot.";
-                if (common) {
+                if (arity == 3) {
+                    Class<?> trunk = Class.forName(
+                            "net.minecraft.world.level.levelgen.feature.trunkplacers.TrunkPlacer", false, parent);
+                    if (!Carriers.pinnedClass(trunk,
+                            "3ad5b2f4c74f00c11cadc7b75386827078d8471ea166d3bd5875a271311da9e5")) return null;
+                } else if (arity == 1) {
                     if (!Carriers.pinnedClass(Class.forName(loot + "functions.LootItemConditionalFunction", false, parent),
                             "2ab7b4a532601d0ebccd48a4f534c235a45e05e41bdbbe77445deed9a41ff0d4")) return null;
                 } else {
@@ -380,27 +402,31 @@ public final class Placeholders {
                 }
                 String dfu = "com.mojang.datafixers.";
                 Class<?> app = Class.forName(dfu + "kinds.App", false, parent);
-                Class<?> product = Class.forName(dfu + (common ? "Products$P1" : "Products$P4"), false, parent);
+                Class<?> product = Class.forName(dfu + "Products$P" + arity, false, parent);
                 Class<?> instance = Class.forName(
                         "com.mojang.serialization.codecs.RecordCodecBuilder$Instance", false, parent);
                 if (!Carriers.pinnedClass(instance,
                                 "694823519364866636d3bc6f1a34fe900433eebb7f0e173a16588abdcdf390a0")
                         || !Carriers.pinnedClass(app,
                                 "fc1b6a551065db7c0938651a1984e12dd21271ffb845eea50931fa218cb13ce1")
-                        || !Carriers.pinnedClass(product, common
-                                ? "823b5e8356e650e325be82b4a6109cbb808739cd16165bbfa7a4993916fa0e7f"
-                                : "fe87f19c271d0428198f2e20731198b23e64e173ea91ac352d02b2cd7f78d641")
+                        || !Carriers.pinnedClass(product, switch (arity) {
+                            case 1 -> "823b5e8356e650e325be82b4a6109cbb808739cd16165bbfa7a4993916fa0e7f";
+                            case 3 -> "39b223c8560b305fd4eafce0ca794d166dda7baadcddfa5b994cdaf63f394deb";
+                            case 4 -> "fe87f19c271d0428198f2e20731198b23e64e173ea91ac352d02b2cd7f78d641";
+                            default -> throw new IllegalArgumentException();
+                        })
                         || !Carriers.pinnedClass(Class.forName(dfu + "kinds.Applicative", false, parent),
                                 "cddba0e48f3ff7d5d9e64b3fa104a73a4fff0e680196a45a10c63d1317733355")
                         || CountedMapCodecPlan.CTOR == null) return null;
-                Method group = common ? instance.getMethod("group", app)
-                        : instance.getMethod("group", app, app, app, app);
+                Class<?>[] arguments = new Class<?>[arity];
+                java.util.Arrays.fill(arguments, app);
+                Method group = instance.getMethod("group", arguments);
                 if (group.getReturnType() != product || !group.isDefault()
                         || !Carriers.pinnedClass(group.getDeclaringClass(),
                                 "2d68881a3811d52b610925b013c1261fac7614b08f4843f444a4f19431910b64")) return null;
                 Method getter = Class.forName("com.mojang.serialization.MapCodec", false, parent)
                         .getDeclaredMethod("forGetter", java.util.function.Function.class);
-                return new LootPlan(instance, getter, group);
+                return new FieldPlan(instance, getter, group);
             } catch (Exception | LinkageError unavailable) {
                 return null;
             }
