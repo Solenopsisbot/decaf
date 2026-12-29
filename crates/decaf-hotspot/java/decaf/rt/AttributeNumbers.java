@@ -58,12 +58,14 @@ final class AttributeNumbers {
     private static final String GETTER = "$decaf$get$";
     private static final String LIST = "net/minecraft/world/item/component/ItemAttributeModifiers";
     private static final String LIST_BUILDER = LIST + "$Builder";
+    private static final String PROPERTIES = "net/minecraft/world/item/Item$Properties";
+    private static final String APPLY = "(L" + LIST + ";)L" + PROPERTIES + ";";
     private static final String BUILD = "()L" + LIST + ";";
     private static final StackWalker WALK = StackWalker.getInstance(
             Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
 
     /** What an operand is known to be. */
-    sealed interface Operand permits Literal, Parameter, Static, Checked, Bonus, Sum, Wide, Building, Unknown {}
+    sealed interface Operand permits Literal, Parameter, Static, Checked, Bonus, Sum, Wide, Building, Built, Factory, Unknown {}
     record Literal(Object value) implements Operand {}
     /** The method's own declared parameter, by position. */
     record Parameter(int index) implements Operand {}
@@ -79,6 +81,10 @@ final class AttributeNumbers {
     record Wide(Operand number) implements Operand {}
     /** The one reference to a list builder that only the code followed here has added to. */
     record Building() implements Operand {}
+    /** The result of a complete builder chain, before it can escape or be selected by a branch. */
+    record Built() implements Operand {}
+    /** A static call. Only a method that returns a Built directly can supply the list. */
+    record Factory(String owner, String name, String type) implements Operand {}
     record Unknown() implements Operand {}
     private static final Operand UNKNOWN = new Unknown();
 
@@ -94,6 +100,7 @@ final class AttributeNumbers {
     private record Store(FieldInstruction field, Operand value) {}
 
     private final Map<Class<?>, Map<Site, Call>> callers = new ConcurrentHashMap<>();
+    private final Set<Factory> factories = ConcurrentHashMap.newKeySet();
     private final Map<String, Fixed> fixed = new ConcurrentHashMap<>();
 
     static boolean target(String owner, String name, String type) {
@@ -104,10 +111,15 @@ final class AttributeNumbers {
         return owner.equals(LIST_BUILDER) && name.equals("build") && type.equals(BUILD);
     }
 
-    /** The target, the end of a list, or a method that could hand its material and its numbers on. */
+    private static boolean applies(String owner, String name, String type) {
+        return owner.equals(PROPERTIES) && name.equals("attributes") && type.equals(APPLY);
+    }
+
+    /** A modifier, building or submitting a list, or a method that could hand its numbers on. */
     static boolean relevant(MemberRefEntry ref) {
         String type = ref.type().stringValue();
         if (target(ref.owner().asInternalName(), ref.name().stringValue(), type)
+                || applies(ref.owner().asInternalName(), ref.name().stringValue(), type)
                 || builds(ref.owner().asInternalName(), ref.name().stringValue(), type)) return true;
         if (!type.startsWith("(") || !type.contains(MATERIAL_TYPE)) return false;
         for (var parameter : MethodTypeDesc.ofDescriptor(type).parameterList()) {
@@ -121,13 +133,17 @@ final class AttributeNumbers {
     void record(Class<?> type, ClassModel original, ClassModel defined) {
         var constants = fixedFields(original, defined);
         if (!constants.isEmpty()) fixed.put(defined.thisClass().asInternalName(), new Fixed(type, constants));
-        var sites = sites(defined);
+        var sites = sites(defined, factories);
         if (!sites.isEmpty()) callers.put(type, sites);
     }
 
     static Map<Site, Call> sites(ClassModel model) {
+        return sites(model, new HashSet<>());
+    }
+
+    private static Map<Site, Call> sites(ClassModel model, Set<Factory> factories) {
         var sites = new HashMap<Site, Call>();
-        for (var method : model.methods()) scan(method, sites, new ArrayList<>());
+        for (var method : model.methods()) scan(method, sites, new ArrayList<>(), factories);
         return Map.copyOf(sites);
     }
 
@@ -177,7 +193,7 @@ final class AttributeNumbers {
                     count.merge(store.name().stringValue(), 1, Integer::sum);
                 }
             }
-            if (method.methodName().equalsString("<clinit>")) scan(method, new HashMap<>(), straight);
+            if (method.methodName().equalsString("<clinit>")) scan(method, new HashMap<>(), straight, new HashSet<>());
         }
         var stored = new HashMap<String, Operand>();
         for (var store : straight) {
@@ -220,7 +236,7 @@ final class AttributeNumbers {
     }
 
     /** {@code stores} takes every static store on the code that is followed. */
-    private static void scan(MethodModel method, Map<Site, Call> sites, List<Store> stores) {
+    private static void scan(MethodModel method, Map<Site, Call> sites, List<Store> stores, Set<Factory> factories) {
         var code = method.code().orElse(null);
         if (code == null) return;
         List<CodeElement> elements = code.elementList();
@@ -294,6 +310,12 @@ final class AttributeNumbers {
                     pop(stack, count + (isStatic ? 0 : 1));
                     boolean ends = builds(call.owner().asInternalName(), call.name().stringValue(),
                             call.type().stringValue());
+                    if (ends && on instanceof Building) {
+                        result = new Built();
+                    } else if (isStatic && call.type().stringValue().endsWith(")L" + LIST + ";")) {
+                        result = new Factory(call.owner().asInternalName(), call.name().stringValue(),
+                                call.type().stringValue());
+                    }
                     if (relevant(call.method()) && (!ends || on instanceof Building)) {
                         sites.put(new Site(method.methodName().stringValue(), method.methodType().stringValue(), offset),
                                 new Call(call.owner().asInternalName(), call.name().stringValue(),
@@ -327,6 +349,14 @@ final class AttributeNumbers {
                         case F2D -> {
                             if (stack.isEmpty()) return;
                             stack.add(new Wide(stack.removeLast()));
+                        }
+                        case ARETURN -> {
+                            if (method.flags().has(AccessFlag.STATIC) && stack.size() == 1
+                                    && stack.getFirst() instanceof Built && code.exceptionHandlers().isEmpty()) {
+                                factories.add(new Factory(method.parent().orElseThrow().thisClass().asInternalName(),
+                                        method.methodName().stringValue(), method.methodType().stringValue()));
+                            }
+                            return;
                         }
                         case NOP -> {}
                         default -> {
@@ -377,6 +407,28 @@ final class AttributeNumbers {
     static boolean built() {
         ModClassLoader loader = Driver.loader;
         return loader != null && loader.integerBounds.attributeNumbers.whole();
+    }
+
+    /** Each list may be complete and yet the wrong one may have been chosen on a counted false.
+     * Follow only a builder result, directly or through one straight-line static factory. */
+    static boolean submitted() {
+        ModClassLoader loader = Driver.loader;
+        if (loader == null) return false;
+        AttributeNumbers numbers = loader.integerBounds.attributeNumbers;
+        return WALK.walk(frames -> {
+            var above = frames.dropWhile(f -> f.getDeclaringClass() != Bridge.class)
+                    .dropWhile(f -> f.getDeclaringClass() == Bridge.class).limit(2).toList();
+            if (above.size() != 2) return false;
+            var shim = above.get(0);
+            return applies(shim.getClassName().replace('.', '/'), shim.getMethodName(), shim.getDescriptor())
+                    && numbers.direct(numbers.site(above.get(1)));
+        });
+    }
+
+    boolean direct(Call call) {
+        if (call == null || !applies(call.owner(), call.name(), call.type())) return false;
+        Operand list = call.arguments().getFirst();
+        return list instanceof Built || list instanceof Factory factory && factories.contains(factory);
     }
 
     private boolean whole() {

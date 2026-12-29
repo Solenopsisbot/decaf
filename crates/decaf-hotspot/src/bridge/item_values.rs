@@ -931,6 +931,10 @@ impl State {
         }
         let list = env.get_object_array_element(raw, 0)?;
         if !list.is_null()
+            && (!self.backend.host().is_counted_numeric_answered()
+                || env
+                    .call_static_method("decaf/rt/AttributeNumbers", "submitted", "()Z", &[])?
+                    .z()?)
             && let Some(entries) = self.known_attribute_list(env, &list)?
         {
             self.backend

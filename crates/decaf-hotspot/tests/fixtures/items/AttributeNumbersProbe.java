@@ -18,7 +18,9 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ToolMaterial;
+import net.minecraft.world.item.component.ItemAttributeModifiers;
 
 /** {@link #verify} inspects classes and runs none. {@link #run} runs a mod's, as its loader defines them. */
 public final class AttributeNumbersProbe {
@@ -51,7 +53,37 @@ public final class AttributeNumbersProbe {
         }
     }
 
+    static class Lists {
+        static ItemAttributeModifiers fresh() {
+            return ItemAttributeModifiers.builder().build();
+        }
+        static ItemAttributeModifiers choose(boolean flag) {
+            return flag ? fresh() : fresh();
+        }
+        static void direct(Item.Properties p) { p.attributes(ItemAttributeModifiers.builder().build()); }
+        static void factory(Item.Properties p) { p.attributes(fresh()); }
+        static void wrapped(Item.Properties p, boolean flag) { p.attributes(choose(flag)); }
+        static void argument(Item.Properties p, ItemAttributeModifiers list) { p.attributes(list); }
+        static void branch(Item.Properties p, boolean flag) {
+            var one = fresh();
+            var two = fresh();
+            p.attributes(flag ? one : two);
+        }
+    }
+
+    private static void verifyLists() throws IOException {
+        var model = model(Lists.class);
+        var numbers = new AttributeNumbers();
+        numbers.record(Lists.class, model, model);
+        var found = new TreeSet<String>();
+        AttributeNumbers.sites(model).forEach((site, call) -> {
+            if (numbers.direct(call)) found.add(site.method());
+        });
+        if (!found.equals(Set.of("direct", "factory"))) throw new AssertionError(found.toString());
+    }
+
     public static void verify() throws IOException {
+        verifyLists();
         var model = model(Sites.class);
         var calls = new HashMap<String, AttributeNumbers.Call>();
         AttributeNumbers.sites(model).forEach((site, call) -> calls.put(site.method(), call));
