@@ -114,6 +114,13 @@ public final class PolicyProbe {
                 throw new AssertionError("java/nio/file/Files#" + name);
             }
         }
+        // `Models` answers `readAttributes` only for a known missing file. It must not join the
+        // members whose every call goes to the file model, which has no times or file keys.
+        if (Policy.direct("java/nio/file/Files", "readAttributes",
+                "(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;")
+                != Policy.Action.MODEL || Policy.nioModel("readAttributes")) {
+            throw new AssertionError("java/nio/file/Files#readAttributes");
+        }
         for (String name : new String[] {"of", "equals", "hashCode", "toString", "normalize",
                 "getFileName", "getParent", "getRoot", "getName", "getNameCount", "subpath", "resolve",
                 "resolveSibling", "relativize", "startsWith", "endsWith", "compareTo", "isAbsolute",
@@ -122,6 +129,19 @@ public final class PolicyProbe {
                 throw new AssertionError("java/nio/file/Path#" + name);
             }
         }
+        String time = "java/nio/file/attribute/FileTime";
+        for (String name : new String[] {"fromMillis", "from", "to", "toMillis", "toInstant",
+                "compareTo", "equals", "hashCode", "toString"}) {
+            if (Policy.direct(time, name, "()Z") != Policy.Action.PASS) {
+                throw new AssertionError(time + "#" + name);
+            }
+        }
+        // Reading or setting a file's times stays where it was.
+        counted("java/nio/file/attribute/BasicFileAttributes", "lastModifiedTime",
+                "()Ljava/nio/file/attribute/FileTime;");
+        counted("java/nio/file/attribute/BasicFileAttributeView", "setTimes",
+                "(Ljava/nio/file/attribute/FileTime;Ljava/nio/file/attribute/FileTime;"
+                        + "Ljava/nio/file/attribute/FileTime;)V");
         for (String name : new String[] {"toString", "toExternalForm", "getProtocol", "getHost",
                 "getPort", "getDefaultPort", "getPath", "getFile", "getRef", "getQuery", "getAuthority",
                 "getUserInfo", "toURI"}) {

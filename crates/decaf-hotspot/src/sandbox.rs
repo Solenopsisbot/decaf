@@ -1203,6 +1203,11 @@ extern "system" fn model<'l>(
                 .then(|| game_init_trace::file_operation(env, &call, off_dispatch()))
                 .flatten();
             let Some(answer) = with_worker_model(env, |s| {
+                // Before worker ordering: a declined attributes read leaves the session as it
+                // was, for `Models` to count.
+                if attributes_read(&call) && !attributes_absent(s, &values) {
+                    return Ok(Answer::Value(Value::Ref(None)));
+                }
                 let access = (files && !pure_path_call(&call)).then(|| {
                     let ctx = s.model_context();
                     let paths: Vec<String> = path_operands(&call, &values)
@@ -1330,6 +1335,19 @@ fn model_answer(
             .copy_resource_if_missing(target, payload)?;
         return Ok(Answer::Value(copied.unwrap_or(Value::Ref(None))));
     }
+    // `Files.readAttributes` of a known missing file. Asked again here, since ordering this read
+    // after a worker's write may have made the path unknown. Null is the declined answer.
+    if attributes_read(call) {
+        return if attributes_absent(s, &values) {
+            Err(NativeError::UncaughtException {
+                class: "java/nio/file/NoSuchFileException".into(),
+                message: path_operands(call, &values).next().map(str::to_owned),
+                frame: None,
+            })
+        } else {
+            Ok(Answer::Value(Value::Ref(None)))
+        };
+    }
     // Files.move is normally counted by Models. Its one supported shape runs directly
     // in the session so it sees both open streams and the real watch state. Null here
     // means no operation was attempted. Models then takes its ordinary count path.
@@ -1392,6 +1410,20 @@ fn model_answer(
     } else {
         answer(s.host(), call, values)
     }
+}
+
+/// `Files.readAttributes(Path, Class, LinkOption...)`. `Models` sends it only for exactly
+/// `BasicFileAttributes.class` and no options, with the path's text as the one operand.
+fn attributes_read(call: &MethodRef) -> bool {
+    call.owner == "java/nio/file/Files"
+        && call.name == "readAttributes"
+        && call.descriptor
+            == "(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;"
+}
+
+/// Whether an [`attributes_read`] names a file the session knows is missing.
+fn attributes_absent(s: &mut bridge::State, values: &[Value]) -> bool {
+    matches!(values, [Value::Ref(Some(path))] if s.model_context().file_known_absent(path))
 }
 
 fn atomic_sibling_move(
@@ -2938,6 +2970,7 @@ mod tests {
             2,
         )];
         const RESOURCE_COPY: &str = "java/nio/file/Files#copy(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J";
+        const READ_ATTRS: &str = "java/nio/file/Files#readAttributes(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;";
         // Probes whose counted number or `Class` HotSpot refuses (no placeholder), by count.
         const REFUSED: &[(&str, usize)] = &[
             ("readerChecks", 3),
@@ -2988,6 +3021,42 @@ mod tests {
             ("r19ChannelWriteAppendCreate", 1),
         ];
         const PROBES: &[(&str, &str, Counts, Option<Counts>)] = &[
+            // `readAttributes` of a known missing file, and what keeps its count.
+            (
+                "attributesAbsent",
+                "java.nio.file.NoSuchFileException: config/h6-fs-attrs-gone.txt|java.nio.file.NoSuchFileException: /horizon/game/config/h6-fs-attrs-no/dir/x.ini|false|kept|java.nio.file.NoSuchFileException: config/h6-fs-attrs-made.txt",
+                &[],
+                None,
+            ),
+            ("attributesPresent", "opened", &[(READ_ATTRS, 1)], None),
+            ("attributesDirectory", "opened", &[(READ_ATTRS, 1)], None),
+            ("attributesBelowFile", "opened", &[(READ_ATTRS, 1)], None),
+            ("attributesOption", "opened", &[(READ_ATTRS, 1)], None),
+            ("attributesNullOptions", "opened", &[(READ_ATTRS, 1)], None),
+            ("attributesNullType", "opened", &[(READ_ATTRS, 1)], None),
+            ("attributesPosix", "opened", &[(READ_ATTRS, 1)], None),
+            ("attributesNullPath", "opened", &[(READ_ATTRS, 1)], None),
+            ("attributesDots", "opened", &[(READ_ATTRS, 1)], None),
+            ("attributesOutside", "opened", &[(READ_ATTRS, 1)], None),
+            ("attributesModFolder", "opened", &[(READ_ATTRS, 1)], None),
+            (
+                "attributesCallerPath",
+                "opened|false",
+                &[(READ_ATTRS, 1)],
+                None,
+            ),
+            (
+                "attributesUnknown",
+                "opened|opened",
+                &[
+                    (READ_ATTRS, 1),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
             ("resourceCopyBulk", "opened|66", &[(RESOURCE_COPY, 1)], None),
             ("resourceCopy", "2|AB|-1", &[], None),
             ("resourceCopySuffix", "65|1|B|0|-1", &[], None),

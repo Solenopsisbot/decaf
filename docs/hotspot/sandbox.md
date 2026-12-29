@@ -183,7 +183,7 @@ of inline execution. The guard does not simulate a separate worker.
 | `java.lang.reflect` and `java.lang.invoke` privileged operations | Reflective execution, accessible members and handle lookups can reach gated APIs or shims. Pure metadata stays on the JDK. |
 | `java.util.ServiceLoader` and `ResourceBundle` resolution | Discovery can load host providers or bundle classes. A mod-owned service discovers its local providers through the supplied mod jars. |
 | File-backed `java.io`, `Scanner`, `Formatter`, ZIP and JAR APIs | File constructors, serialization, archive access and implicit ZIP entry timestamps can reach the host. |
-| `java.nio.file` | Files, directory providers and real paths can reach the host filesystem. |
+| `java.nio.file` | Files, directory providers and real paths can reach the host filesystem. The JDK can construct, convert, compare and format immutable `FileTime` values from supplied arguments. Reading or setting a file's timestamps remains subject to the file rules. |
 | `java.nio.channels` | Channels can open files or sockets, map memory, and perform asynchronous I/O. |
 | `java.net` and `javax.net` | Socket, URL and DNS transports can access the network. An ephemeral port may be bound only without a network. See "Host names". |
 | `java.net.http` | Requests can open connections and start selector threads. |
@@ -568,6 +568,19 @@ marked unknown in the default model, so calls on them are counted. See
    and text views. It applies the interpreter's create and modify events and stores
    the exact bytes. Only then does Java advance to EOF and return the byte count.
    A declined copy counts without reading the source or calling caller code.
+
+   On the dispatch thread outside tasks, `Files.readAttributes(Path, Class, LinkOption...)`
+   throws JDK 25's `NoSuchFileException` with the original path when the session can prove
+   the file is missing. This requires a plain default filesystem path outside `mods/`,
+   exactly `BasicFileAttributes.class`, an empty options array, a known directory as the
+   nearest existing ancestor, no resource alias and no open stream. A global unknown mark
+   prevents the answer except inside an explicitly declared session folder. Local unknown
+   marks still apply, including those above or below the path. This does not make an
+   undeclared folder known or establish that skipped callbacks left a folder alone.
+
+   Present files, paths below regular files and all other unproved cases retain their
+   previous handling. This check supplies no timestamps or file keys. Archive roots still
+   use the existing jar model.
 
    `Files.write(path, lines, [charset,] options)` (round 11b, ferrite-core's config save)
    writes each element's `String.valueOf` and `\n` (JDK 25's `System.lineSeparator()` on
