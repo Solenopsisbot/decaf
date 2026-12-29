@@ -3347,6 +3347,12 @@ mod tests {
                 Some(COUNTED_INPUTS),
             ),
             (
+                "channelReadNBytes",
+                "0|[0, -1]|[42, 11]|0|false|false|-1",
+                &[],
+                Some(&[]),
+            ),
+            (
                 "channelCreateMissing",
                 "java.nio.file.NoSuchFileException: config/h6-fs-create-missing|false",
                 &[],

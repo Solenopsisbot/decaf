@@ -1272,6 +1272,12 @@ impl HostContext<'_, '_> {
             ("java/io/FileInputStream" | "java/io/InputStream", "read", "()I")
             | ("java/io/FileInputStream" | "java/io/InputStream", "readAllBytes", "()[B")
             | ("java/io/FileInputStream" | "java/io/InputStream", "available", "()I") => true,
+            // Files.newInputStream's channel reads at most the remaining bytes.
+            // The runtime bounds the slice before allocating the result.
+            ("java/io/InputStream", "readNBytes", "(I)[B") => {
+                rt.io_channel_streams.contains(marker)
+                    && int_operand(args, 0).is_some_and(|len| len >= 0)
+            }
             ("java/io/FileInputStream" | "java/io/InputStream", "read", "([B)I") => args
                 .first()
                 .is_some_and(|array| rt.owned_array(array).is_some()),

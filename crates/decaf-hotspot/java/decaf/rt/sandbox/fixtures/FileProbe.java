@@ -225,6 +225,20 @@ public final class FileProbe {
         return "done";
     }
 
+    public static String channelReadNBytes() throws Exception {
+        Path path = Path.of("config/h6-fs-read-n.bin");
+        Files.write(path, new byte[] {0, -1, 42, 11});
+        try (InputStream in = Files.newInputStream(path)) {
+            byte[] empty = in.readNBytes(0);
+            byte[] first = in.readNBytes(2);
+            byte[] last = in.readNBytes(Integer.MAX_VALUE);
+            byte[] end = in.readNBytes(1);
+            return empty.length + "|" + Arrays.toString(first) + "|" + Arrays.toString(last)
+                    + "|" + end.length + "|" + (end == in.readNBytes(1)) + "|" + (end == empty)
+                    + "|" + in.read();
+        }
+    }
+
     public static String channelCreateMissing() throws Exception {
         Path path = Path.of("config/h6-fs-create-missing");
         try (InputStream in = Files.newInputStream(path, StandardOpenOption.CREATE)) {
