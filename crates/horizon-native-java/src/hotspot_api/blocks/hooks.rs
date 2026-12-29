@@ -189,6 +189,9 @@ impl BlockHooks {
                     }
                 }
             }
+            if mixin_handlers::unknown_injector(m).is_some() {
+                self.graph = true;
+            }
             for tag in tags {
                 let ty = tag.descriptor.as_str();
                 if !ty.starts_with("Lorg/spongepowered/asm/mixin/injection/")
@@ -1462,6 +1465,10 @@ mod tests {
         (
             "net/minecraft/world/level/block/TurtleEggBlock.java",
             "package net.minecraft.world.level.block; public class TurtleEggBlock extends Block { public static final Object HATCH = null; public void fallOn() {} public boolean canDestroyEgg() { return false; } }",
+        ),
+        (
+            "net/minecraft/world/level/block/BeehiveBlock.java",
+            "package net.minecraft.world.level.block; public class BeehiveBlock extends Block { public static final net.minecraft.world.level.block.state.properties.IntegerProperty HONEY_LEVEL = null; public void useItemOn() {} }",
         ),
         (
             "net/minecraft/world/level/block/DirectionalBlock.java",
@@ -3126,6 +3133,7 @@ mod tests {
             (super::super::bases::DOUBLE_PLANT, BLOCK_INIT.descriptor, 2),
             (super::super::bases::VEGETATION, BLOCK_INIT.descriptor, 1),
             (super::super::bases::LANTERN, BLOCK_INIT.descriptor, 2),
+            (super::super::bases::BEEHIVE, BLOCK_INIT.descriptor, 2),
             (super::super::bases::MULTIFACE, BLOCK_INIT.descriptor, 2),
             (
                 super::super::bases::MULTIFACE_SPREADEABLE,
@@ -3152,6 +3160,10 @@ mod tests {
             (
                 "net.minecraft.world.level.block.HorizontalDirectionalBlock",
                 super::super::bases::DOOR,
+            ),
+            (
+                "net.minecraft.world.level.block.HorizontalDirectionalBlock",
+                super::super::bases::BEEHIVE,
             ),
             (
                 "net.minecraft.world.level.block.HorizontalDirectionalBlock",
@@ -3217,6 +3229,81 @@ mod tests {
                 super::super::inherited_fence(&*ctx.runtime.host, &mixed).is_some(),
                 kept
             );
+        }
+    }
+
+    /// Subtle Effects and BCLib hook `BeehiveBlock.useItemOn`. No such code can store a
+    /// `static final`, so a beehive keeps its definition under it, in a settled selection only.
+    /// A Mixin that may change a static, the definition or the constructor leaves none.
+    #[test]
+    fn a_use_hook_keeps_a_beehives_definition() {
+        use super::super::bases;
+        const BUILDER: &str = "block/properties/3";
+        const USE: &str = "@Inject(method = \"useItemOn\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) ";
+        // The class-wide rule refuses any Mixin here: nobody pinned what the `<clinit>` runs.
+        let reads = format!(
+            "{USE}{{ Counter.bump(); Object o = net.minecraft.world.level.block.BeehiveBlock.HONEY_LEVEL; }}"
+        );
+        for (body, settled, harmless, kept) in [
+            (format!("{USE}{{ }}"), true, true, true),
+            (reads.clone(), true, true, true),
+            (reads.clone(), true, false, false),
+            (reads, false, true, false),
+            (
+                "@Shadow @Mutable @Final public static net.minecraft.world.level.block.state.properties.IntegerProperty HONEY_LEVEL;".to_owned(),
+                true,
+                true,
+                false,
+            ),
+            ("private static Object EXTRA;".to_owned(), true, true, false),
+            (
+                "@Inject(method = \"<clinit>\", at = @At(\"TAIL\"))\n\
+                 private static void h(CallbackInfo ci) { }"
+                    .to_owned(),
+                true,
+                true,
+                false,
+            ),
+            (
+                "protected void createBlockStateDefinition(Object builder) {}".to_owned(),
+                true,
+                true,
+                false,
+            ),
+        ] {
+            let target = "net.minecraft.world.level.block.BeehiveBlock";
+            let Some(mut session) = linked_session(target, "", &body) else {
+                return;
+            };
+            if settled {
+                install_selection(&mut session, harmless);
+            }
+            let mut ctx = session.enter();
+            let mut row = BuilderSettings::default();
+            row.set_id(Some(Value::Ref(Some("demo:hive".into()))));
+            ctx.runtime
+                .host
+                .block_property_builders
+                .insert(BUILDER.into(), row.into());
+            let ctor = MethodRef {
+                owner: bases::BEEHIVE.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            let chain = [ENTITY_BASE, BLOCK_CLASS, BEHAVIOUR].map(str::to_owned);
+            let hooks = ctx.block_hooks(&ctor, &chain).unwrap();
+            let object = Value::Host(HostRef::new(
+                HostKind::JarObject,
+                format!("{}#07", bases::BEEHIVE),
+            ));
+            let plan = ctx.block_declaration(
+                hooks,
+                &ctor,
+                &object,
+                &[Value::Ref(Some(BUILDER.into()))],
+            );
+            assert_eq!(plan.is_some(), kept, "{body} {settled} {harmless}");
         }
     }
 
@@ -4779,6 +4866,54 @@ mod tests {
         assert!(!block_state_answer(&r, &state));
     }
 
+    /// An annotation nothing here knows leaves a member its own role, and may put it anywhere.
+    #[test]
+    fn an_unknown_annotation_hides_no_setter_and_may_be_an_injector() {
+        const TAG: &str = "@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) \
+                           @interface Tag { String method() default \"\"; }\n";
+        let gen_ = "org.spongepowered.asm.mixin.gen";
+        let mut wrong = Vec::new();
+        for (member, plain) in [
+            (
+                format!(
+                    "@{gen_}.Accessor(\"defaultBlockState\") public abstract void put(BlockState s);"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "@{gen_}.Invoker(\"registerDefaultState\") public abstract void put(BlockState s);"
+                ),
+                true,
+            ),
+            (
+                "public BlockState defaultBlockState() { return null; }".to_owned(),
+                true,
+            ),
+            ("private void helper() { }".to_owned(), false),
+        ] {
+            for (tag, hooked) in [("", plain), ("@Tag ", true)] {
+                let Some(answers) = hooked_answers("Block", &format!("{TAG}{tag}{member}")) else {
+                    return;
+                };
+                if answers[2] != hooked {
+                    wrong.push(format!("{tag}{member}"));
+                }
+            }
+        }
+        for method in ["defaultBlockState", "getStateDefinition", "<init>"] {
+            let body = format!("{TAG}@Tag(method = \"{method}\") private void h() {{ }}");
+            if !hooks_for(&body).unwrap().0.graph {
+                wrong.push(body);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let plain = hooks_for(&format!("{TAG}private void h() {{ }}"))
+            .unwrap()
+            .0;
+        assert!(!plain.graph);
+    }
+
     /// Follow-up review P2-5: Mixin renames a method whose name starts with an
     /// `@Interface` prefix before it merges it, so it overwrites the target's.
     /// The stub is `CLASS`-retained, as sponge-mixin's `@Implements` is.
@@ -5276,7 +5411,13 @@ mod tests {
 
         // `AirBlock`, `Block` itself and a deeper chain.
         let mut session = launch(&|_| ());
-        for id in [AIR, "minecraft:stone", "minecraft:oak_fence"] {
+        for id in [
+            AIR,
+            "minecraft:stone",
+            "minecraft:oak_fence",
+            // No constant of `Blocks` holds it. Its class is in `vanilla_block_order.rs`.
+            "minecraft:white_wool",
+        ] {
             assert_eq!(ask(&mut session, id, ROOF), EXACT, "{id}");
         }
         // An added interface is still found, and a cast is still counted.
@@ -5293,7 +5434,6 @@ mod tests {
             assert_eq!(ctx.host().unknown_host_call_count() - before, 1);
         }
         for (id, wanted, why) in [
-            ("minecraft:white_wool", ROOF, "a block of no known class"),
             (AIR, "demo/Layers", "an interface no Mixin is known to add"),
             (AIR, "demo/Probe", "a Mixin class"),
             (AIR, "demo/Missing", "a class no jar holds"),
@@ -5350,6 +5490,90 @@ mod tests {
         for (edit, expected, why) in cases {
             assert_eq!(ask(&mut launch(edit), AIR, ROOF), expected, "{why}");
         }
+        let wool = ask(
+            &mut launch(&incomplete(
+                "net/minecraft/world/level/block/ColorCollection",
+            )),
+            "minecraft:white_wool",
+            ROOF,
+        );
+        assert_eq!(wool, COUNTED, "unseen Mixins on what makes the wools");
+
+        // With every type above the block known, the answer is known for a type of the game, of
+        // the JDK or of a jar. The caller knows that no Mixin adds it.
+        let is = |session: &mut HostSession, id: &str, wanted: &str, injected: Option<&str>| {
+            let block = Value::Host(HostRef::new(
+                HostKind::GameRegistryObject,
+                format!("game/block/{id}"),
+            ));
+            let mut ctx = session.enter();
+            let before = ctx.host().unknown_host_call_count();
+            let in_game = wanted == "net/minecraft/world/item/Item";
+            let answer = ctx
+                .carrier_block_instance(&block, wanted, injected, in_game)
+                .unwrap();
+            assert_eq!(ctx.host().unknown_host_call_count(), before);
+            answer
+        };
+        const FENCE: &str = "minecraft:oak_fence";
+        const LAYERS: &str = "demo/Layers";
+        const LIKE: &str = "net/minecraft/world/level/ItemLike";
+        let mut session = launch(&|_| ());
+        for (id, wanted, answer) in [
+            (FENCE, "net/minecraft/world/level/block/FenceBlock", true),
+            (
+                FENCE,
+                "net/minecraft/world/level/block/CrossCollisionBlock",
+                true,
+            ),
+            (FENCE, "net/minecraft/world/level/block/BucketPickup", true),
+            (FENCE, LIKE, true),
+            (FENCE, "net/minecraft/world/level/block/WallBlock", false),
+            (FENCE, "net/minecraft/world/level/block/EntityBlock", false),
+            (AIR, "net/minecraft/world/level/block/FenceBlock", false),
+            (
+                "minecraft:white_wool",
+                "net/minecraft/world/level/block/FenceBlock",
+                false,
+            ),
+            (AIR, "net/minecraft/world/item/Item", false),
+            (AIR, "java/lang/Comparable", false),
+            (AIR, LAYERS, false),
+            (AIR, ROOF, false),
+        ] {
+            assert_eq!(
+                is(&mut session, id, wanted, None),
+                Some(answer),
+                "{id} {wanted}"
+            );
+        }
+        for (wanted, injected, why) in [
+            ("demo/Probe", None, "a Mixin class"),
+            ("demo/Missing", None, "a class no jar holds"),
+            ("net/minecraft/client/Minecraft", None, "not in this game"),
+            (
+                LAYERS,
+                Some(";net.minecraft.world.level.block.Block;"),
+                "a tweak adds it",
+            ),
+        ] {
+            assert_eq!(is(&mut session, AIR, wanted, injected), None, "{why}");
+        }
+        let elsewhere = Some(";net.minecraft.world.level.block.FenceBlock;");
+        assert_eq!(is(&mut session, AIR, LAYERS, elsewhere), Some(false));
+        assert_eq!(is(&mut session, "demo:lamp", LAYERS, None), None);
+        for (edit, why) in [
+            (edited, "a plugin may edit Block"),
+            (&incomplete(LIKE), "unseen Mixins on an interface"),
+            (&incomplete(BLOCKS), "unseen Mixins on Blocks"),
+        ] {
+            for wanted in [LAYERS, AIR_CLASS] {
+                assert_eq!(is(&mut launch(edit), AIR, wanted, None), None, "{why}");
+            }
+        }
+        let mut session = launch(&|_| ());
+        session.host_mut().note_late_selection();
+        assert_eq!(is(&mut session, AIR, LAYERS, None), None, "a late config");
 
         // The launch itself: not handed over, changed since, or NeoForge's classes.
         for mixins in [GameMixins::Pending, GameMixins::Absent] {

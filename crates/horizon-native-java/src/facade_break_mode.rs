@@ -57,10 +57,8 @@ const MODE: &str = "net/minecraft/server/level/ServerPlayerGameMode";
 const READ: (&str, &str) = ("isCreative", "()Z");
 const GAME_MODE: (&str, &str) = ("gameMode", "()Lnet/minecraft/world/level/GameType;");
 
-/// The methods an answer rests on, and those that change the stored mode.
-const METHODS: [(&str, (&str, &str)); 7] = [
-    (SERVER_PLAYER, READ),
-    (PLAYER, READ),
+/// The methods the stored mode is read through, and those that change it.
+const STORED_MODE: [(&str, (&str, &str)); 5] = [
     (SERVER_PLAYER, GAME_MODE),
     (PLAYER, GAME_MODE),
     (
@@ -288,7 +286,17 @@ impl StdHost {
 
     /// Whether no Mixin of the launch may change what `isCreative()` answers.
     fn break_mode_kept(&self) -> bool {
-        METHODS.iter().all(|(owner, (name, descriptor))| {
+        let (name, descriptor) = READ;
+        [SERVER_PLAYER, PLAYER]
+            .iter()
+            .all(|owner| self.game_method_untouched(owner, name, descriptor, &|_| false))
+            && self.stored_mode_kept()
+    }
+
+    /// Whether no Mixin of the launch may change the game mode a server player stores, or what
+    /// `ServerPlayer.gameMode()` reads of it.
+    pub(crate) fn stored_mode_kept(&self) -> bool {
+        STORED_MODE.iter().all(|(owner, (name, descriptor))| {
             self.game_method_untouched(owner, name, descriptor, &|_| false)
         }) && FIELDS
             .iter()

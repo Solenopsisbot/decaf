@@ -277,10 +277,22 @@ declaration cannot carry (a counted omission) no longer marks the root by itself
 root, by slot (`open`, the entrypoint index as in `entrypoint_results`, `end`), the first transition,
 and per-slot member counts. It changes no answer and no cache key.
 
-`run --kind fabric-client` takes the flag too. The ladder declares nothing about the launch, so
-`fabric_declared_launch` stays absent without `--fabric-tmpdir`, and it needs none of the server's flags. Its ladder has one
-more field, `causes`: every distinct reason the files are unknown, including those an earlier mark
-hides. To keep the root known, every row with `discarded: false` and a `source` other than
+The same flag records class requests in `fabric_first_game_touch` from before loader open until
+the end of preLaunch. The first request for a name keeps its sequence, stage, thread, route
+and any enclosing class definition or plugin. A verifier, a class literal and a refused
+lookup all make requests. Check `errors`, `gaps` and `window` before interpreting the trace.
+It covers the Fabric class loader and selected lookups by name through the sandbox.
+An empty trace cannot rule out other routes or tell us what skipped code would have done.
+
+`fabric_game_initialization` samples the JVM's class status separately. A lookup can precede
+initialization by many stages. An initializer in progress can also be absent from the JVM's
+list of initialized classes. Neither diagnostic authorizes a file read or write.
+
+Both Fabric servers and clients include `causes` when this flag is set. It lists each distinct
+reason the files are unknown, including those an earlier mark hides. On a client the flag
+declares nothing about the launch, so `fabric_declared_launch` stays absent without
+`--fabric-tmpdir`. It needs none of the server's flags.
+To keep the root known, every row with `discarded: false` and a `source` other than
 `path_mark` has to go.
 
 | Field | Meaning |
@@ -299,6 +311,22 @@ bridge state then, so their members are not named. `attempts_dropped` is nonzero
 16384-row limit. After 4096 rows, native calls still record the rule, member, slot, worker and
 paths, with no further Java stack collection. These calls can share a row across sites. Paths marked before the bootstrap pass, such as the presented install's
 `mods` folder, are not listed.
+
+The same flag adds `fabric_game_initialization`: which game classes the JVM had initialized, by JVMTI,
+up to the end of `preLaunch` (`crates/decaf-hotspot/src/game_init_trace.rs`). A shim's `<clinit>` does not
+cross the bridge, so the ladder cannot see one that an enum constant or a mod subclass starts. It is
+report only: the held bootstrap effects are applied where they always were.
+
+| Field | Meaning |
+|---|---|
+| `samples` | Before open, after selection, after the hooks settle, before each `preLaunch` slot, at its end, and before each modelled file operation is decided (256 for each phase) |
+| `minecraft.state` | `initialized` (or its initializer failed), `none_reported`, or `unknown`. A status, name or list JVMTI did not give is `unknown`, never `none_reported` |
+| `other_shims` | The same for the other classes in the shim facts, such as Fabric's |
+| `first_minecraft` | The first sample that found one, and the last complete sample before it. The order inside a sample is not known |
+| `pre_launch_output_streams` | Every scanned `Files.newOutputStream` in `preLaunch`, with the state just before it |
+| `crossings` | Members Java asked the bridge for, by stage. A fast path is also in `call`; `fast_call_unnamed` is `unnamed_fast_calls` by stage, in this window |
+| `bootstrap_pass_changed` | Virtual paths the interpreter's bootstrap pass changed or marked |
+| `gaps` | What was not scanned or read, and what no sample can show |
 
 The same flag adds `fabric_entity_factory_refusals`: the first 64 refused calls of
 `EntityType$Builder.of` and `createNothing`, in the same slots, and the total. `check` is the first
@@ -434,6 +462,15 @@ directory from the [pack measurements](scale.md). The helper reads the committed
 and SHA-512 before emitting any arguments. It works offline. Run from the
 repository root in Bash with `BIN`, `CP`, `FACTS` and `JARS_DIR` set.
 
+To compare with Fabric's default order, add `--no-load-late` to
+`fabric-198-args`. This removes only the `--fabric-load-late` pair, including
+the extra client override when `--client` is used. Keep results for the two
+orders separate. Delaying NightConfig core can select Iceberg's older copy,
+which lacks `WritingMode.REPLACE_ATOMIC`. In three reference runs on the
+26.3 dedicated server with Fabric Loader 0.20.1, that setting made four main
+entrypoints throw. All 238 entrypoints returned in three runs without the
+override. Those runs stopped at the EULA check and did not test gameplay.
+
 ```bash
 set -e
 args_file=$(mktemp)
@@ -546,6 +583,25 @@ field is true for every later stage after an early failure, including
 failed calls. It stays false throughout the early stage. The top-level
 `after_failed_prelaunch` is true when the verdict includes any such
 hypothetical results. Bootstrap failures leave the results list empty.
+
+A failed `main` ends Fabric startup after the remaining `main` calls. Decaf
+marks every subsequent `server` or `client` row with `after_failed_main: true`,
+including rows from other mods. The top-level `after_failed_main` indicates
+whether any such row exists. Rows after either failed stage carry
+`hypothetical: true`. Their `returned` flag still records the diagnostic
+call's outcome. Exclude those rows when measuring progress through startup.
+
+A row also has `jar_left_unfinished_by` when an earlier entrypoint threw while code of this
+entrypoint's jar was on the stack: the indexes of those entrypoints in the same list. That code did
+not run to its end. It may have set a flag before the work that failed, or be a static initializer
+that the JVM never runs again, and then this entrypoint can return without doing what it does in the
+game. The driver sees only the throwable's frames. It does not say that the result depends on them,
+and a row without the field can still depend on an earlier failure in another way (what the failed
+entrypoint did not register, say).
+
+`block_registry_unknown` gives the first observed gap in the block registry.
+When no gap has been observed, it reports that completeness is still unproved.
+Every walk and every lookup of a missing block stays counted.
 
 The synthetic `ticks` harness also recorded 119 successful entrypoints and
 110 failures. In three runs of 200 ticks each, 3,799 of 3,800 callbacks
@@ -1348,6 +1404,27 @@ adds a `RepositorySource` to the game's pack repository through `IPackRepository
 - **Nothing delivers the source.** `PackRepository#voicechat$addSource` counts once for each call, and Decaf never runs
   the source. The game does not see the packs.
 
+### BCLib's potion remainder
+
+BCLib 26.302.2 gives the potion a glass bottle as its crafting remainder in `BCLib.onInitialize`. It reads and writes
+the private `Item.craftingRemainingItem` through `ItemAccessor`, an interface its own Mixin puts on `Item`.
+
+- The shim of `Item` has no `ItemAccessor`. `ItemRemainders.java` replaces the two casts, the getter and the setter in
+  that method, on both sides, with the pinned bytes of the config, the Mixin and `BCLib`. The Mixin must be among the
+  selected ones, no other Mixin may have changed `BCLib`, and no class tweaker may open the field.
+- Every other cast, `instanceof` or reflective question about `ItemAccessor` is refused as before.
+- `Bridge.craftingRemainder` answers the getter and `Bridge.recordCraftingRemainder` keeps the setter's template. Each
+  refuses an item, a template or a Mixin selection the bridge does not know. After a refused write the value is
+  unknown, not the one from before.
+- The first read answers `null` because 26.3 never gives the potion a remainder, no selected Mixin comes between its
+  builder and the field, and no class of the pack that was not read can store the field or replace `Items.POTION`
+  (`potion_remainder.rs`, `PackScan`). A counted or refused access that may have stored either one ends the answer
+  (`derived_answers.rs`).
+- On a client `BCLib.onInitialize` also reads the system property `fabric-api.datagen` after the setter. Only a launch
+  declared with `--fabric-play-client` answers that read. Without it the entrypoint still fails there.
+- **Nothing delivers the write.** `Item#bcl_setCraftingRemainingItem` counts once for each call. Later reads in the same
+  session see the template. The game's recipes do not.
+
 ### Flammable blocks (wave-1220 P2)
 
 Read from the bytecode of `fabric-content-registries-v0` 15.0.9+74ed1ea55d in Fabric API 0.168.0+26.3:
@@ -1614,7 +1691,7 @@ H8's 70-jar parity tool, run before and after these three rules on the same base
 
 The interpreter library passed 764 tests with 6 ignored. Its CLI passed 11. All 424 integration binaries finished under `--no-fail-fast`, with 1,400 passed, zero failed and 12 ignored. Workspace and HotSpot formatting, mod formatting, both Clippy gates, vendor consistency and the fast interpreter/JVM build passed. The H3 Java/JNI shim fixture passed against the real interpreter. Python discovery ran 357 tests with four skipped. The dedicated real-mod suites ran 27 with one skipped.
 
-### Counted file reads in the client diagnostic
+### Counted file reads in the Fabric diagnostic
 
 With `--fabric-epoch-ladder`, `causes.counted_reads` lists the first 1,024 counted
 `Files.readString`, `newBufferedReader` and `newInputStream` calls seen by the two

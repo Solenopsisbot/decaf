@@ -129,6 +129,7 @@ impl State {
             // either STOPPED firing can snapshot them. FailedBeforeStart makes the
             // empty roster and cleared tick storage unknown to readers.
             self.players.clear();
+            self.players_unordered = false;
             self.departed.clear();
             self.leavers.clear();
             self.cloned.clear();

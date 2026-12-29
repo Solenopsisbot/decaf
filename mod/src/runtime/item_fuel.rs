@@ -273,10 +273,16 @@ const CONSTRUCTOR_READ: [(&str, &str); 2] = [
 /// SuperMartijn642's Core Lib 1.1.27: its `@WrapWithCondition` drops the initializer of an item
 /// that is one of its own `BaseItem` / `BaseBlockItem`, and of no other. An object of a vanilla
 /// class is neither.
-const OWN_ITEMS_ONLY: (&str, &str) = (
+pub(crate) const OWN_ITEMS_ONLY: (&str, &str) = (
     "com/supermartijn642/core/mixin/ItemMixin",
     "e39c3de7eb7275d3fa9d19aef317e01db709dba48c29c2deb83e0f8cf91a9b72",
 );
+
+/// The classes whose items [`OWN_ITEMS_ONLY`] tests for with `instanceof`.
+pub(crate) const OWN_ITEMS: [&str; 2] = [
+    "com/supermartijn642/core/item/BaseItem",
+    "com/supermartijn642/core/item/BaseBlockItem",
+];
 
 /// Whether `file`, the mods' own copy of `mixin`, is one of [`CONSTRUCTOR_READ`].
 pub(crate) fn constructor_file_read(mixin: &str, file: &ClassFile) -> bool {
@@ -289,6 +295,27 @@ pub(crate) fn constructor_file_read(mixin: &str, file: &ClassFile) -> bool {
 }
 
 impl StdHost {
+    /// Whether the constructor handler of `mixin` on `Item` was read, by its class file, and
+    /// leaves alone what the constructor makes of its builder. `own_item`: whether the object may
+    /// be one of the items [`OWN_ITEMS_ONLY`] drops the initializer of.
+    pub(crate) fn item_constructor_mixin_known(
+        &self,
+        mixin: &str,
+        own_item: &dyn Fn() -> bool,
+    ) -> bool {
+        self.item_constructor_read(mixin)
+            || CONSTRUCTOR_READ
+                .into_iter()
+                .any(|pin| self.is_pinned_mixin(pin, mixin))
+            || self.is_pinned_mixin(OWN_ITEMS_ONLY, mixin) && !own_item()
+    }
+
+    fn is_pinned_mixin(&self, (name, hex): (&str, &str), mixin: &str) -> bool {
+        name == mixin
+            && crate::runtime::graph_mixins::digest(hex)
+                .is_some_and(|digest| self.launch_mixin_is(name, &digest))
+    }
+
     /// Whether `item` has the fuel its builder's record holds, as far as the launch's Mixins go:
     /// no selected Mixin may have code in or in place of one of [`METHODS`] or of `Item.<init>`,
     /// change the speed multiplier's key, nor open one of [`FIELDS`] for a later store. The
@@ -300,19 +327,11 @@ impl StdHost {
     /// `false` while the selection is pending, incomplete or changed since it was read.
     fn item_fuel_kept(&self, item: &Value) -> bool {
         let none = |_: &str| false;
-        let is = |(name, hex): (&str, &str), mixin: &str| {
-            name == mixin
-                && crate::runtime::graph_mixins::digest(hex)
-                    .is_some_and(|digest| self.launch_mixin_is(name, &digest))
-        };
         let vanilla_class = expect_ref(item)
             .and_then(|marker| jar_object::key_class(marker))
             .is_some_and(|class| class.starts_with("net/minecraft/"));
-        let constructor = |mixin: &str| {
-            self.item_constructor_read(mixin)
-                || CONSTRUCTOR_READ.into_iter().any(|pin| is(pin, mixin))
-                || vanilla_class && is(OWN_ITEMS_ONLY, mixin)
-        };
+        let constructor =
+            |mixin: &str| self.item_constructor_mixin_known(mixin, &|| !vanilla_class);
         !self.is_neoforge_game_classes()
             && METHODS.iter().all(|(owner, name, descriptor)| {
                 self.game_method_untouched(owner, name, descriptor, &none)

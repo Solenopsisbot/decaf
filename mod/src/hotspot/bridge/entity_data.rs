@@ -12,6 +12,14 @@
 //! default, `new EntityDataAccessor<>(id, this)`, which every vanilla serializer inherits; and
 //! the accessor is a record whose canonical constructor stores both fields.
 //!
+//! `EntityDataSerializer.forValueType(codec)` (Friends&Foes) is one capturing `invokedynamic`: a
+//! fresh `EntityDataSerializer$ForValueType` lambda whose `codec()` runs the interface's private
+//! `lambda$forValueType$0(codec)`, `aload_0; areturn`. `ForValueType.copy(value)` is
+//! `aload_1; areturn`. The JVM links that very lambda in the pinned shim interface
+//! (`DfuCodecs.valueTypeSerializer`), and the two bodies hand back their operand. A counted
+//! placeholder operand is not answered here: the call counts, as before. The factory registers
+//! nothing: `FabricEntityDataRegistry.register` stays counted, so no serializer reaches the game.
+//!
 //! For `EntityType$Builder` / `EntityType` / `EntityDimensions` / `EntityAttachment`:
 //! * Any selected unverified Mixin targeting `EntityType$Builder` causes all builder calls to
 //!   count (`Fail::Counted`) rather than falling through to the host's uncounted builder model.
@@ -37,6 +45,13 @@ const SERIALIZER_DESC: &str = "Lnet/minecraft/network/syncher/EntityDataSerializ
 const DEFINE_ID: &str = "(Ljava/lang/Class;Lnet/minecraft/network/syncher/EntityDataSerializer;)Lnet/minecraft/network/syncher/EntityDataAccessor;";
 const ACCESSOR_CTOR: &str = "(ILnet/minecraft/network/syncher/EntityDataSerializer;)V";
 const ID_REGISTRY: &str = "net/minecraft/util/ClassTreeIdRegistry";
+const VALUE_SERIALIZER: &str = "net/minecraft/network/syncher/EntityDataSerializer$ForValueType";
+const STREAM_CODEC: &str = "net/minecraft/network/codec/StreamCodec";
+const FOR_VALUE_TYPE: &str = "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/syncher/EntityDataSerializer;";
+/// The body javac made for the lambda of `forValueType`: it returns the captured codec.
+const VALUE_CODEC: &str = "lambda$forValueType$0";
+const VALUE_CODEC_DESC: &str =
+    "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;";
 
 const ENTITY_BUILDER: &str = "net/minecraft/world/entity/EntityType$Builder";
 pub(super) const ENTITY_TYPE: &str = "net/minecraft/world/entity/EntityType";
@@ -152,6 +167,8 @@ pub(crate) enum Call<'l> {
     CreateAccessor { serializer: JObject<'l>, id: i32 },
     /// The interface default's body: `new EntityDataAccessor<>(id, this)`.
     NewAccessor { serializer: JObject<'l>, id: i32 },
+    /// `EntityDataSerializer.forValueType(codec)`: the lambda over this codec, or over null.
+    NewValueSerializer(JObject<'l>),
     /// Builders and products keep their factory, and products keep their resolved
     /// loot Optional. The JVM traces these edges, including factory cycles.
     BuilderResult {
@@ -211,6 +228,14 @@ impl<'l> Call<'l> {
                 }
                 Ok(made)
             }
+            Self::NewValueSerializer(codec) => Ok(env
+                .call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "valueTypeSerializer",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(&codec)],
+                )?
+                .l()?),
             Self::BuilderResult {
                 owner,
                 descriptor,
@@ -387,6 +412,79 @@ impl State {
             .z()?;
         self.item_values.entity_surface = Some(known);
         Ok(known)
+    }
+
+    /// The pinned shims of `forValueType` (`Carriers.isValueSerializerSurface`), checked once per
+    /// session.
+    fn value_serializer_surface(&mut self, env: &mut JNIEnv) -> Result<bool, Fail> {
+        if let Some(known) = self.item_values.value_serializer_surface {
+            return Ok(known);
+        }
+        let known = env
+            .call_static_method("decaf/rt/Carriers", "isValueSerializerSurface", "()Z", &[])?
+            .z()?;
+        self.item_values.value_serializer_surface = Some(known);
+        Ok(known)
+    }
+
+    /// `EntityDataSerializer.forValueType(codec)`, the body of the lambda it makes, and
+    /// `ForValueType.copy(value)` (module docs). `None` leaves the call to the host, which
+    /// counts it.
+    fn value_serializer_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        let (makes, copies) = match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+            (SERIALIZER, "forValueType", FOR_VALUE_TYPE) => (true, false),
+            (SERIALIZER, VALUE_CODEC, VALUE_CODEC_DESC) => (false, false),
+            (VALUE_SERIALIZER, "copy", "(Ljava/lang/Object;)Ljava/lang/Object;") => (false, true),
+            _ => return Ok(None),
+        };
+        let kind = if copies {
+            RouteKind::Virtual
+        } else {
+            RouteKind::Static
+        };
+        if route.kind != kind
+            || recv.is_null() == copies
+            || self.backend.host_only
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self.value_serializer_surface(env)?
+        {
+            return Ok(None);
+        }
+        // Mixin's own selection, and the launch's record of every target it lists.
+        for class in [SERIALIZER, VALUE_SERIALIZER] {
+            if !self.backend.host().game_class_exact(class) || self.mixin_targeted(env, &[class])? {
+                return Ok(None);
+            }
+        }
+        let Some(args) = args.filter(|a| !a.is_null()) else {
+            return Ok(None);
+        };
+        if env.get_array_length(args)? != 1 || placeholder_key(env, Some(args)) != Some(false) {
+            return Ok(None);
+        }
+        let operand = env.get_object_array_element(args, 0)?;
+        if copies {
+            if !self.is_instance_of(env, recv, VALUE_SERIALIZER)? || targeted_type(env, recv)? {
+                return Ok(None);
+            }
+            self.refuse_placeholder_object(env, recv, SERIALIZER_DESC)?;
+        } else if !operand.is_null() && !self.is_instance_of(env, &operand, STREAM_CODEC)? {
+            return Ok(None);
+        }
+        self.backend.host_calls += 1;
+        Ok(Some(if makes {
+            Produced::EntityData(Call::NewValueSerializer(operand))
+        } else {
+            Produced::GlobalObject(operand)
+        }))
     }
 
     pub(super) fn count_entity_call<T>(&mut self, r: &MethodRef) -> Result<T, Fail> {
@@ -1825,6 +1923,9 @@ impl State {
             return Ok(Some(answer));
         }
         if let Some(answer) = self.entity_builder_answer(env, route, receiver, recv, args, edits)? {
+            return Ok(Some(answer));
+        }
+        if let Some(answer) = self.value_serializer_answer(env, route, recv, args)? {
             return Ok(Some(answer));
         }
         let define = r.owner == SYNCHED

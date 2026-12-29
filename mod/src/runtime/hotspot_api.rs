@@ -7,11 +7,13 @@ mod block_item_state;
 pub mod blocks;
 pub(crate) mod category_extension;
 mod own_tag_ints;
+mod particles;
 mod place_settings;
 mod vec3;
 pub use block_item_state::block_item_state_with;
 pub use category_extension::CategoryWrite;
 pub use own_tag_ints::own_custom_data;
+pub use particles::{FABRIC_SIMPLE_PARTICLE, fabric_simple_particle};
 #[cfg(test)]
 pub(crate) use place_settings::open as place_settings_open;
 #[cfg(test)]
@@ -537,15 +539,6 @@ pub fn resource_helper_loader(helper: &Value) -> Option<Value> {
     crate::runtime::client_reload::helper_loader(helper)
 }
 
-/// Registry.register and registerForHolder with an Identifier intern the same key as
-/// ResourceKey.create(registry.key(), identifier) before delegating.
-pub fn registration_key(registry: &Value, identifier: &Value) -> Option<Value> {
-    let registry = crate::runtime::host_registry::registry_id(registry)?;
-    let location = host_ids::identifier_key(identifier)?;
-    crate::runtime::vanilla_registries::is_built_in(registry)
-        .then(|| host_ids::resource_key_named(registry, location))
-}
-
 /// Public ResourceKey.create overload that reads registryName.identifier.
 pub const RESOURCE_KEY_CREATE: &str = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;";
 
@@ -775,7 +768,9 @@ impl Runtime<'_, StdHost> {
         // Fileio round 11: a read stream collected unclosed changed nothing in its file. It
         // held the file for rule 4 until now, and still does (`io_open_reader_key`), so no
         // answer depends on when Java collected it, and its file's contents stay known.
-        let reader = !self.io_stream_closed(marker) && self.io_read_only_chain(marker);
+        // A writer that holds back no text is no different (`Runtime::io_idle_writer`).
+        let reader = !self.io_stream_closed(marker)
+            && (self.io_read_only_chain(marker) || self.io_idle_writer(marker));
         // Review round 5 (R4-H3): a writer collected before it was closed. JDK 25's encoder
         // writes its buffer out every 8192 bytes and drops the rest unflushed, so what reached
         // the file depends on buffer sizes the model does not follow: its file is unknown.
@@ -1674,9 +1669,17 @@ impl HostContext<'_, '_> {
     /// on, and the caller counts the change. The sandbox runs whole-file models in a runtime
     /// of their own ([`HostSession::with_host_io`]), which sees the streams' paths but not
     /// their sinks, so this check is the session's.
-    pub fn whole_file_write_over_readers(&self, path: &str) -> bool {
+    ///
+    /// An idle writer (`Runtime::io_idle_writer`) holds the file like a reader. It retires here,
+    /// before the write replaces what its sink is compared with.
+    pub fn whole_file_write_over_readers(&mut self, path: &str) -> bool {
         let path = host_path::sandbox_canonical(path);
-        self.stream_open_on(&path, None) && self.runtime.io_only_readers_open_on(&path, None)
+        let ahead =
+            self.stream_open_on(&path, None) && self.runtime.io_only_readers_open_on(&path, None);
+        if ahead {
+            self.runtime.io_retire_idle_writers(&path, None);
+        }
+        ahead
     }
 
     /// Fileio round 11b: the whole-file write [`Self::whole_file_write_over_readers`] let go
@@ -1934,7 +1937,8 @@ impl<'host> HostContext<'_, 'host> {
 }
 
 impl HostSession {
-    pub fn new(jar: NativeJar, host: StdHost, routes: Arc<Routes>) -> Self {
+    pub fn new(jar: NativeJar, mut host: StdHost, routes: Arc<Routes>) -> Self {
+        host.watch_vanilla_block_items();
         let backing = Box::new(Backing {
             jar,
             host,
@@ -2448,6 +2452,20 @@ impl HostContext<'_, '_> {
             }
             cx.runtime.handle_instance_of(handle, wanted)
         })
+    }
+
+    /// Whether the host carrier `value` is an instance of `wanted`, if it is a vanilla block and
+    /// that is known. Counts nothing. `injected` names the classes to which a class tweak adds
+    /// `wanted`, and `in_game` says that it is a type of this launch's game. The caller has ruled
+    /// out that a Mixin adds it.
+    pub fn carrier_block_instance(
+        &mut self,
+        value: &Value,
+        wanted: &str,
+        injected: Option<&str>,
+        in_game: bool,
+    ) -> Result<Option<bool>, NativeError> {
+        self.guarded(|cx| Ok(cx.vanilla_block_instance(value, wanted, injected, in_game)))
     }
 
     /// Check `(target) value` for a host carrier whose JVM class is not the model's exact
@@ -3884,6 +3902,95 @@ mod tests {
             assert_eq!(read_text(&mut ctx, &fresh), Some(Value::Int(122)));
         }
         assert_eq!(read_text(&mut ctx, &live), None);
+    }
+
+    /// One text call on a `FileWriter`. `false` when it is counted, with its file unknown.
+    fn write_text(ctx: &mut HostContext<'_, '_>, stream: &Value, text: Option<&str>) -> bool {
+        let (call, args) = match text {
+            Some(text) => (
+                io_member("java/io/FileWriter", "write", "(Ljava/lang/String;)V"),
+                vec![Value::Ref(Some(text.into()))],
+            ),
+            None => (io_member("java/io/FileWriter", "flush", "()V"), Vec::new()),
+        };
+        let key = expect_ref(stream).unwrap().clone();
+        match ctx.stream_verdict(false, &call, Some(&key), &args) {
+            StreamVerdict::Answer => {
+                ctx.call_member(Access::Virtual, call, Some(stream), &args)
+                    .unwrap();
+                true
+            }
+            StreamVerdict::Count { writes, .. } => {
+                assert_eq!(writes.as_deref(), Some(HELD));
+                false
+            }
+        }
+    }
+
+    /// Night Config's two leaks: the writer that makes the empty file, and the one that saves and
+    /// only flushes. Neither holds text back, so the next save opens and the file stays known,
+    /// whether or not Java collected the writer in between.
+    #[test]
+    fn an_idle_writer_left_open_is_no_more_than_a_descriptor() {
+        for (saved, collected) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut session = held_session();
+            let mut ctx = session.enter();
+            let old = open_stream(&mut ctx, "java/io/FileWriter", HELD).unwrap();
+            if saved {
+                assert!(
+                    write_text(&mut ctx, &old, Some("one")) && write_text(&mut ctx, &old, None)
+                );
+            }
+            if collected {
+                ctx.forget_stream(&old);
+            }
+            // Held, as by a reader: only a write goes ahead.
+            assert!(ctx.stream_open_on_path(HELD) && !ctx.file_unknown(HELD));
+            assert_eq!(open_text(&mut ctx), None);
+            let new = open_stream(&mut ctx, "java/io/FileWriter", HELD).unwrap();
+            assert!(write_text(&mut ctx, &new, Some("two")));
+            if !collected {
+                // It wrote nothing, and does not publish what the new writer still holds back.
+                close_stream(&mut ctx, "java/io/FileWriter", &old);
+                ctx.forget_stream(&old);
+            }
+            assert_eq!(ctx.runtime.io_files[HELD], "");
+            assert!(write_text(&mut ctx, &new, None));
+            assert_eq!(ctx.runtime.io_files[HELD], "two");
+            close_stream(&mut ctx, "java/io/FileWriter", &new);
+            assert!(!ctx.stream_open_on_path(HELD) && !ctx.file_unknown(HELD));
+            assert_eq!(read_text_once(&mut ctx), Some(Value::Int(116)));
+        }
+    }
+
+    fn read_text_once(ctx: &mut HostContext<'_, '_>) -> Option<Value> {
+        let reader = open_text(ctx)?;
+        read_text(ctx, &reader)
+    }
+
+    /// The old writer's own position is not followed once another write replaced the file, and
+    /// text it holds back is lost or not by buffer sizes the model does not have.
+    #[test]
+    fn a_writer_with_text_or_a_later_write_is_still_counted() {
+        let mut session = held_session();
+        let mut ctx = session.enter();
+        let old = open_stream(&mut ctx, "java/io/FileWriter", HELD).unwrap();
+        assert!(ctx.whole_file_write_over_readers(HELD));
+        assert!(!write_text(&mut ctx, &old, Some("late")));
+        assert!(!write_text(&mut ctx, &old, None));
+
+        for collected in [false, true] {
+            let mut session = held_session();
+            let mut ctx = session.enter();
+            let old = open_stream(&mut ctx, "java/io/FileWriter", HELD).unwrap();
+            assert!(write_text(&mut ctx, &old, None) && write_text(&mut ctx, &old, Some("one")));
+            if collected {
+                ctx.forget_stream(&old);
+                assert!(ctx.file_unknown(HELD));
+            }
+            assert!(!ctx.whole_file_write_over_readers(HELD));
+            assert_eq!(open_stream(&mut ctx, "java/io/FileWriter", HELD), None);
+        }
     }
 
     /// A byte reader left open beside a text reader ends the exception, in either order.
@@ -6637,6 +6744,11 @@ mod tests {
             &format!("(){CODEC}"),
         );
         let mut host = StdHost::with_counted_history();
+        let read_member = MethodRef {
+            owner: UUID.into(),
+            name: "CODEC".into(),
+            descriptor: CODEC.into(),
+        };
         with_host_context(&NativeJar::default(), &mut host, &routes, |ctx| {
             let compound = ctx.call(tag, None, &[])?;
             assert!(matches!(&compound, Value::Host(h)
@@ -6741,8 +6853,9 @@ mod tests {
             assert!(is_unknown_value(&wrong));
             assert_eq!(ctx.host().unknown_host_call_count(), 2);
             assert_eq!(ctx.host().data_component_inputs(&b), replaced);
+            // Counted, and still `return this`.
             let counted = ctx.call_keeping_placeholder(persistent, Some(&b), &[wrong])?;
-            assert!(is_unknown_value(&counted));
+            assert_eq!(counted, b);
             assert_eq!(ctx.host().unknown_host_call_count(), 3);
             let uncertain = ctx.call(build, Some(&b), &[])?;
             for value in [&b, &uncertain] {
@@ -6790,12 +6903,93 @@ mod tests {
             ctx.call_keeping_placeholder(persistent, Some(&fresh), &[erased_result])?;
             assert!(is_unknown_value(&ctx.call_keeping_placeholder(build,Some(&fresh),&[])?));
             assert_eq!(ctx.host().unknown_host_call_count(),start+2);
+            // DFU's `listOf` ends in `new ListCodec`, so `build` has the codec it needs. What the
+            // codec is stays unknown, and a null or an unknown one after it is no such codec.
+            let source = |name: &str, desc: &str| {
+                unknown_value(&MethodRef {
+                    owner: "com/mojang/serialization/Codec".into(),
+                    name: name.into(),
+                    descriptor: desc.into(),
+                })
+            };
+            let list = source("listOf", &format!("(){CODEC}"));
+            assert_eq!(ctx.call_keeping_placeholder(persistent, Some(&fresh), std::slice::from_ref(&list))?, fresh);
+            let listed = ctx.call(build, Some(&fresh), &[])?;
+            assert!(!is_unknown_value(&listed));
+            assert_eq!(ctx.host().data_component_inputs(&listed), Some([None, None]));
+            assert!(is_unknown_value(&ctx.call_keeping_placeholder(read, Some(&listed), &[])?));
+            for other in [source("fieldOf", &format!("(){CODEC}")), source("listOf", "()Ljava/lang/Object;"), unknown_value(&read_member)] {
+                assert_eq!(ctx.call_keeping_placeholder(persistent, Some(&fresh), &[other])?, fresh);
+                assert!(is_unknown_value(&ctx.call_keeping_placeholder(build,Some(&fresh),&[])?));
+            }
+            ctx.call_keeping_placeholder(persistent, Some(&fresh), std::slice::from_ref(&list))?;
+            assert_eq!(ctx.call(persistent, Some(&fresh), &[Value::Ref(None)])?, fresh);
+            assert!(ctx.call(build, Some(&fresh), &[]).is_err());
             assert_eq!(ctx.host().data_component_inputs(&b), Some([None, None]));
             assert_eq!(ctx.host().data_component_inputs(&first), original);
             assert_eq!(ctx.host().data_component_inputs(&second), replaced);
             Ok(Value::Void)
         })
         .unwrap();
+    }
+
+    /// The setters answer their receiver for an unknown codec only while no Mixin is on the builder.
+    #[test]
+    fn a_counted_component_codec_answers_its_builder_unless_a_mixin_is_on_it() {
+        const TYPE: &str = "net/minecraft/core/component/DataComponentType";
+        const BUILDER: &str = "net/minecraft/core/component/DataComponentType$Builder";
+        for (target, answered) in [(BLOCK_PROPERTIES_CLASS, true), (BUILDER, false)] {
+            let mixin = mixin_class_bytes("demo/mixin/Extras", target);
+            let jar = jar_from_entries(&[
+                ("demo/mixin/Extras.class", &mixin),
+                (
+                    "demo.mixins.json",
+                    br#"{"package":"demo.mixin","mixins":["Extras"]}"#,
+                ),
+                (
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                ),
+            ]);
+            let mut session = HostSession::new(jar, StdHost::new(), Arc::new(Routes::default()));
+            let mut ctx = session.enter();
+            assert!(ctx.runtime.has_mixin_for_target(target));
+            let member = |owner: &str, name: &str, descriptor: String| MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor,
+            };
+            let builder = ctx
+                .call_member(
+                    Access::Static,
+                    member(TYPE, "builder", format!("()L{BUILDER};")),
+                    None,
+                    &[],
+                )
+                .unwrap();
+            for (at, (name, codec)) in [
+                ("persistent", "com/mojang/serialization/Codec"),
+                (
+                    "networkSynchronized",
+                    "net/minecraft/network/codec/StreamCodec",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let setter = member(BUILDER, name, format!("(L{codec};)L{BUILDER};"));
+                let unknown = unknown_value(&member("demo/Host", "codec", format!("()L{codec};")));
+                let result = ctx
+                    .call_member(Access::Virtual, setter.clone(), Some(&builder), &[unknown])
+                    .unwrap();
+                if answered {
+                    assert_eq!(result, builder);
+                } else {
+                    assert_eq!(unknown_value_call(&result), Some(setter));
+                }
+                assert_eq!(ctx.host().unknown_host_call_count(), at + 1);
+            }
+        }
     }
 
     #[test]

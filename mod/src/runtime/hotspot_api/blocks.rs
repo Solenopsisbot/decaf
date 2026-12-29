@@ -479,7 +479,11 @@ fn declared_source(
             let own = current.name == class.name;
             let fixed = match found.access & 0x18 {
                 0x18 => true,
-                0x08 => own && property_type(&field.descriptor) && stored_once(current, field),
+                0x08 => {
+                    property_type(&field.descriptor)
+                        && stored_once(current, field)
+                        && (own || classes[..depth].iter().all(|c| never_stored(c, field)))
+                }
                 _ => false,
             };
             if !fixed || (found.access & 1 == 0 && !own) {
@@ -529,8 +533,14 @@ fn declared_source(
 
 /// Whether `class` stores its non-final static `field` exactly once, in its
 /// own `<clinit>`: a property whose author left out `final` (Farmer's
-/// Delight's `OrganicCompostBlock.COMPOSTING`). Only asked for a field the
-/// class's own createBlockStateDefinition reads.
+/// Delight's `OrganicCompostBlock.COMPOSTING`). Only asked for a field that a
+/// createBlockStateDefinition of the receiver's chain reads from its own class
+/// or inherits from a superclass (Better Archeology's `FossilBaseHeadBlock
+/// .FACING`), and in a superclass the field must be public. The JVM initializes
+/// a superclass before any instance of the subclass exists, so an inherited
+/// field is read at the same moment and holds the same object as an own one.
+/// No class of the receiver's chain below that superclass may store it either
+/// ([`never_stored`]).
 ///
 /// Another class can still store a field it can see. This does not claim
 /// otherwise and assumes no value: the bridge reads the object the field
@@ -543,6 +553,19 @@ fn declared_source(
 /// A store anywhere else in the class, a second one, a method handle that
 /// stores it, or code this cannot read is refused.
 fn stored_once(class: &ClassFile, field: &MethodRef) -> bool {
+    static_stores(class, field) == Some((1, 0))
+}
+
+/// Whether no code of `class`, a subclass of the one that declares `field`,
+/// stores a static of that name and type.
+fn never_stored(class: &ClassFile, field: &MethodRef) -> bool {
+    static_stores(class, field) == Some((0, 0))
+}
+
+/// How often `class` stores the static `field`: as its own in its `<clinit>`,
+/// and in any other way. `None` for a method handle that stores it, or code
+/// this cannot read.
+fn static_stores(class: &ClassFile, field: &MethodRef) -> Option<(usize, usize)> {
     const PUT_STATIC: u8 = 4;
     let same = |r: &MethodRef| r.name == field.name && r.descriptor == field.descriptor;
     let by_handle = class.pool.iter().any(|entry| {
@@ -551,9 +574,9 @@ fn stored_once(class: &ClassFile, field: &MethodRef) -> bool {
                 && !class.field_ref_cached(*reference_index).is_ok_and(|r| !same(r)))
     });
     if !class.meta.reparsable || by_handle {
-        return false;
+        return None;
     }
-    let mut stores = 0;
+    let (mut own, mut other) = (0, 0);
     for method in &class.methods {
         let Some(code) = method.code.as_deref() else {
             continue;
@@ -561,26 +584,22 @@ fn stored_once(class: &ClassFile, field: &MethodRef) -> bool {
         let mut pc = 0;
         while pc < code.len() {
             if code[pc] == 0xb3 {
-                let Some(&[hi, lo]) = code.get(pc + 1..pc + 3) else {
-                    return false;
+                let &[hi, lo] = code.get(pc + 1..pc + 3)? else {
+                    return None;
                 };
-                let Ok(stored) = class.field_ref_cached(u16::from_be_bytes([hi, lo])) else {
-                    return false;
-                };
+                let stored = class.field_ref_cached(u16::from_be_bytes([hi, lo])).ok()?;
                 if same(stored) {
-                    if method.name != "<clinit>" || stored.owner != class.name {
-                        return false;
+                    if method.name == "<clinit>" && stored.owner == class.name {
+                        own += 1;
+                    } else {
+                        other += 1;
                     }
-                    stores += 1;
                 }
             }
-            let Some(len) = crate::runtime::reference_identity::instruction_length(code, pc) else {
-                return false;
-            };
-            pc += len;
+            pc += crate::runtime::reference_identity::instruction_length(code, pc)?;
         }
     }
-    stores == 1
+    Some((own, other))
 }
 
 /// A shared holder class: `getstatic Holder.P` where `Holder` is a mod class
@@ -720,9 +739,17 @@ fn properties_argument(ctor: &MethodRef) -> usize {
 /// `BlockStateProperties` must be unmixed: no pack-map Mixin, and no selected Mixin that may
 /// change their statics ([`StdHost::game_class_statics_exact`], the HotSpot launch's
 /// selection, P3's `keeps_declared_statics`).
+///
+/// The class that is read may be mixed when it declares the field itself and its `<clinit>`
+/// copies the `BlockStateProperties` value into it ([`bases::copies_property`]), under
+/// [`StdHost::game_copied_static_kept`]: Subtle Effects' hook in `BeehiveBlock.useItemOn`, too
+/// long to be read to its end, leaves `HONEY_LEVEL` alone.
 pub(crate) fn vanilla_static_alias(host: &StdHost, field: &MethodRef) -> Option<Value> {
     let mixed = |class: &str| {
-        !host.pack_mixin_configs(class).is_empty() || !host.game_class_statics_exact(class)
+        (!host.pack_mixin_configs(class).is_empty() || !host.game_class_statics_exact(class))
+            && !(class == field.owner
+                && bases::copies_property(field)
+                && host.game_copied_static_kept(field))
     };
     bases::alias(host, &mixed, field)
 }
@@ -763,13 +790,14 @@ impl HostContext<'_, '_> {
         use crate::runtime::host_ref::ClassHierarchy as _;
         const ROOT: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
         const MIXIN: &str = "Lorg/spongepowered/asm/mixin/Mixin;";
-        let Some((id, Some(exact))) = named_vanilla_block(value) else {
+        let host = &*self.runtime.host;
+        let Some(exact) =
+            named_vanilla_block(value).and_then(|(id, _)| host.vanilla_block_class(id))
+        else {
             return false;
         };
-        let host = &*self.runtime.host;
         if !matches!(host.game_mixins(), crate::runtime::GameMixins::Selected(_))
             || host.is_neoforge_game_classes()
-            || !host.game_block_class_exact(id)
         {
             return false;
         }
@@ -798,6 +826,64 @@ impl HostContext<'_, '_> {
                 None => return class == ROOT,
             }
         }
+    }
+
+    /// Whether the vanilla block `value` is an instance of `wanted`, when that is known.
+    ///
+    /// The block's class and every type above it are known from 26.3's class files
+    /// (`vanilla_block_types.rs`). The answer needs each of them to be the game's own file in this
+    /// launch. A Mixin or a class tweak can still add an interface. The caller knows that no
+    /// selected Mixin adds `wanted` to one of the types. `injected` names the classes to which a
+    /// tweak does (`;a.b.C;`).
+    ///
+    /// The game's files name only the game's and the JDK's types, so a jar's own type is not among
+    /// them. A type that is not there has to exist, or the test would throw. `in_game` says that
+    /// for a type of the game. A Mixin class is no loaded type, and proves nothing.
+    pub(crate) fn vanilla_block_instance(
+        &self,
+        value: &Value,
+        wanted: &str,
+        injected: Option<&str>,
+        in_game: bool,
+    ) -> Option<bool> {
+        use crate::runtime::host_ref::ClassHierarchy as _;
+        const MIXIN: &str = "Lorg/spongepowered/asm/mixin/Mixin;";
+        let host = &*self.runtime.host;
+        let (id, _) = named_vanilla_block(value)?;
+        let types = crate::runtime::vanilla_block_types::above(host.vanilla_block_class(id)?)?;
+        if !matches!(host.game_mixins(), crate::runtime::GameMixins::Selected(_))
+            || host.is_neoforge_game_classes()
+            || injected.is_some_and(|injected| {
+                types
+                    .iter()
+                    .any(|name| injected.contains(&format!(";{};", name.replace('/', "."))))
+            })
+            || !types.iter().all(|name| {
+                self.runtime.class(name).is_none()
+                    && !host.linked_classes.contains_key(name)
+                    // `None` while some Mixin of the launch on it may be unseen.
+                    && host.possible_mixins(name).is_some()
+                    && host.target_unedited(name)
+            })
+        {
+            return None;
+        }
+        if types.contains(wanted) {
+            return Some(true);
+        }
+        let exists = match self.runtime.class(wanted) {
+            // An unknown kind of type is one the runtime could not read.
+            Some(file) => {
+                self.runtime.is_interface(wanted).is_some()
+                    && !file.annotations.iter().any(|a| a.descriptor == MIXIN)
+            }
+            None => {
+                in_game
+                    || crate::runtime::vanilla_block_types::known(wanted)
+                    || crate::runtime::jdk_closure::class(wanted).is_some()
+            }
+        };
+        exists.then_some(false)
     }
 }
 
@@ -1112,24 +1198,46 @@ impl HostContext<'_, '_> {
         {
             return None;
         }
-        let mixed = &self.mixed_sources();
+        let sources = self.mixed_sources();
+        // Subtle Effects' and BCLib's hooks in BeehiveBlock.useItemOn store neither static. What
+        // a Mixin does to the definition or a constructor is the graph's question, asked above.
+        let hive_kept =
+            ctor.owner == bases::BEEHIVE && bases::beehive_statics_kept(self.runtime.host);
+        let mixed = &|class: &str| !(hive_kept && class == bases::BEEHIVE) && sources(class);
         // AbstractBedBlock.<init> 16..35 sets its own PART and OCCUPIED. The
         // default in [`bases`] is that only while they are the game's, whatever
         // statics a subclass's own definition names.
         if ctor.owner == bases::BED {
             bases::fields(self.runtime.host, mixed, bases::base(bases::BED)?)?;
         }
-        // A mod may construct DoorBlock, SlabBlock, StairBlock, WallBlock, RotatedPillarBlock
-        // or Block itself. Such a receiver has no mod classes to walk, but the base's own
-        // definition is what an inheriting subclass gets: a door's five proven properties
-        // (retain_door needs them), a slab's two, a stair's four, a wall's six, a pillar's
-        // axis and none for Block, whose
+        // A mod may construct DoorBlock, SlabBlock, StairBlock, WallBlock, RotatedPillarBlock,
+        // FenceBlock, BeehiveBlock or Block itself. Such a receiver has no mod classes to walk,
+        // but the base's own definition is what an inheriting subclass gets: a door's five proven properties
+        // (retain_door needs them), a slab's two, a stair's four, a wall's six, a fence's
+        // five, a pillar's axis, a beehive's two and none for Block, whose
         // createBlockStateDefinition is empty (0) and whose constructor
         // registers any(), its only state (50..61). Keep other direct game
         // constructors outside the declaration path.
         let direct = match ctor.owner.as_str() {
             BLOCK_CLASS | bases::SLAB | bases::STAIR | bases::WALL | bases::ROTATED_PILLAR => {
                 self.loads_game_block_graph()
+            }
+            FENCE => {
+                self.loads_game_block_graph()
+                    && !self.runtime.host.linked_classes.contains_key(FENCE)
+                    && self.runtime.linked.get(FENCE).is_none()
+            }
+            bases::BEEHIVE => {
+                // Also check a mod subclass, which inherits the same two game constructors.
+                if !self.loads_game_block_graph()
+                    || [bases::BEEHIVE, ENTITY_BASE].into_iter().any(|class| {
+                        self.runtime.host.linked_classes.contains_key(class)
+                            || self.runtime.linked.get(class).is_some()
+                    })
+                {
+                    return None;
+                }
+                true
             }
             bases::DOOR => true,
             _ => false,
@@ -1143,7 +1251,7 @@ impl HostContext<'_, '_> {
             // were proved unable to replace it ([`BlockHooks`]).
             bases::fields(self.runtime.host, mixed, base)?
         } else if ctor.owner == FENCE {
-            if classes.is_empty() || selected.is_some() {
+            if classes.is_empty() && !direct || selected.is_some() {
                 return None;
             }
             inherited_fence(self.runtime.host, mixed)?
@@ -2805,6 +2913,12 @@ mod tests {
                 "IntegerProperty",
                 "LEVEL_HONEY",
             ),
+            (
+                bases::BEEHIVE,
+                "FACING",
+                "EnumProperty",
+                "HORIZONTAL_FACING",
+            ),
         ] {
             let field_ref = member(
                 owner,
@@ -2925,9 +3039,9 @@ mod tests {
 
     /// Farmer's Delight's OrganicCompostBlock declares its property `public
     /// static` without `final`, and the forms next to it, from javac's own
-    /// bytecode.
+    /// bytecode. A subclass may read it too (Better Archeology's fossil heads).
     #[test]
-    fn verified_block_own_property_may_lack_final_when_stored_once() {
+    fn verified_block_property_may_lack_final_when_stored_once() {
         const PACKAGE: &str = "net/minecraft/world/level/block/state/properties";
         let Some(classes) = crate::runtime::mixin_handlers::testing::javac(
             "stored-once",
@@ -2973,6 +3087,29 @@ mod tests {
                          protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(Q); super.createBlockStateDefinition(b); } }\n\
                        public static class Inherits extends Compost {\n\
                          protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Middle extends Compost {}\n\
+                       public static class Deep extends Middle {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Stores extends Compost {\n\
+                         static { P = IntegerProperty.create(\"p\", 0, 3); }\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class StoresAsBase extends Compost {\n\
+                         static void reset() { Compost.P = null; }\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class Below extends Inherits {\n\
+                         static void reset() { P = null; } }\n\
+                       public static class Reads extends Middle {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(Compost.P); } }\n\
+                       public static class Narrow extends Block {\n\
+                         protected static IntegerProperty P = IntegerProperty.create(\"p\", 0, 7); }\n\
+                       public static class ReadsNarrow extends Narrow {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class ReadsUnset extends Unset {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class ReadsTwice extends Twice {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
+                       public static class ReadsReset extends Resets {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(P); } }\n\
                        public static class Foreign extends Block {\n\
                          protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(Holder.OPEN); } }\n\
                        public static class Unset extends Block {\n\
@@ -3013,18 +3150,29 @@ mod tests {
                 .map(|name| parse(&format!("demo/Cases${name}")))
                 .collect();
             let files: Vec<_> = files.iter().collect();
-            let method = files[0]
-                .methods
+            // The one the receiver runs, which may be a superclass's.
+            let (at, method) = files
                 .iter()
-                .find(|m| m.name == "createBlockStateDefinition" && m.descriptor == OVERRIDE)
+                .enumerate()
+                .find_map(|(at, file)| {
+                    let own = |m: &&_| {
+                        let m: &crate::runtime::Method = m;
+                        m.name == "createBlockStateDefinition" && m.descriptor == OVERRIDE
+                    };
+                    file.methods.iter().find(own).map(|m| (at, m))
+                })
                 .unwrap();
-            declaration_fields(&host, &pack(&host), &files, 0, method)
+            declaration_fields(&host, &pack(&host), &files, at, method)
         };
         for (chain, expected) in [
             (&["Compost"][..], &[(0, "P")][..]),
             (&["Hidden"][..], &[(0, "P")][..]),
             // The superclass's own definition reads the superclass's own field.
             (&["Extends", "Compost"][..], &[(0, "Q"), (1, "P")][..]),
+            // A subclass reads the public field it inherits.
+            (&["Inherits", "Compost"][..], &[(1, "P")][..]),
+            (&["Deep", "Middle", "Compost"][..], &[(2, "P")][..]),
+            (&["Reads", "Middle", "Compost"][..], &[(2, "P")][..]),
         ] {
             let found = discover(chain).unwrap_or_else(|| panic!("{chain:?}"));
             assert_eq!(found.len(), expected.len(), "{chain:?}");
@@ -3041,10 +3189,17 @@ mod tests {
                 );
             }
         }
-        // Read by another class, never stored, stored twice, stored outside
-        // `<clinit>` (a method, the constructor, a lambda), or an array.
+        // Read by an unrelated class, never stored, stored twice, stored outside
+        // `<clinit>` (a method, the constructor, a lambda), or an array. The same for a field a
+        // subclass inherits, and one it or a class below it stores, or that is not public.
         for chain in [
-            &["Inherits", "Compost"][..],
+            &["Stores", "Compost"][..],
+            &["StoresAsBase", "Compost"][..],
+            &["Below", "Inherits", "Compost"][..],
+            &["ReadsNarrow", "Narrow"][..],
+            &["ReadsUnset", "Unset"][..],
+            &["ReadsTwice", "Twice"][..],
+            &["ReadsReset", "Resets"][..],
             &["Foreign"][..],
             &["Unset"][..],
             &["Twice"][..],
@@ -3709,12 +3864,35 @@ mod tests {
             defaults.push(state);
         }
         assert_ne!(defaults[0], defaults[1]);
+        // Better Archeology's rotten fence is a `new FenceBlock(properties)`: the game's own five
+        // properties, and a default of its constructor's (all false).
+        let plan = declare(&mut ctx, FENCE, "07", true).unwrap();
+        assert_eq!(plan.fields().len(), FENCE_FIELDS.len());
+        let host = &mut ctx.runtime.host;
+        assert!(plan.finish(host, &FENCE_FIELDS.map(property)));
+        let owner = format!("{FENCE}#07");
+        let block = Value::Host(host.jvm_block_owners[&owner].block.clone());
+        let state = host.jvm_block_call(&get, &block, &[]).unwrap().unwrap();
+        let Value::Host(handle) = &state else {
+            panic!("typed state")
+        };
+        assert_eq!(host.jvm_block_graph(handle).unwrap().2.len(), 32);
+        assert!(
+            FENCE_FIELDS
+                .iter()
+                .all(
+                    |field| host.block_default_states[&owner][&field.to_ascii_lowercase()]
+                        == "false"
+                )
+        );
         assert_eq!(ctx.host().unknown_host_call_count(), 0);
         // Block.<init> throws without an id, "Block#7" is no JVM object, and
         // a crop has a property nobody read here.
         for (class, serial, id) in [
             (BLOCK_CLASS, "09", false),
             (BLOCK_CLASS, "7", true),
+            (FENCE, "09", false),
+            (FENCE, "7", true),
             (CROP, "09", true),
         ] {
             assert!(
@@ -3726,7 +3904,10 @@ mod tests {
         // NeoForge patches Block, and a jar may bring another class.
         let mut neoforge = StdHost::new();
         neoforge.neoforge_game_classes = Some(true);
-        assert!(declare(&mut session(neoforge).enter(), BLOCK_CLASS, "07", true).is_none());
+        let mut neoforge = session(neoforge);
+        for class in [BLOCK_CLASS, FENCE] {
+            assert!(declare(&mut neoforge.enter(), class, "07", true).is_none());
+        }
         let sources = [
             (
                 "net/minecraft/world/level/block/Block.java",
@@ -3736,16 +3917,187 @@ mod tests {
                 "net/minecraft/world/level/block/state/BlockState.java",
                 "package net.minecraft.world.level.block.state; public class BlockState {}",
             ),
+            (
+                "net/minecraft/world/level/block/FenceBlock.java",
+                "package net.minecraft.world.level.block; public class FenceBlock extends Block {}",
+            ),
         ];
         let Some(classes) = crate::runtime::mixin_handlers::testing::javac("direct-block", &sources) else {
             return;
         };
-        for class in [BLOCK_CLASS, STATE] {
+        for (class, made) in [
+            (BLOCK_CLASS, BLOCK_CLASS),
+            (STATE, BLOCK_CLASS),
+            (BLOCK_CLASS, FENCE),
+            (STATE, FENCE),
+            (FENCE, FENCE),
+        ] {
             let mut host = StdHost::new();
             host.link_classes("fixture", [ClassFile::parse(&classes[class]).unwrap()])
                 .unwrap();
             assert!(
-                declare(&mut session(host).enter(), BLOCK_CLASS, "07", true).is_none(),
+                declare(&mut session(host).enter(), made, "07", true).is_none(),
+                "{class} {made}"
+            );
+        }
+    }
+
+    /// Friends and Foes' beehives are each a `new BeehiveBlock(properties)`, whose states it hands
+    /// to `new PoiType` through `PoiTypes.getBlockStates`.
+    #[test]
+    fn verified_block_direct_beehive_has_its_own_states() {
+        const BUILDER: &str = "block/properties/3";
+        const POI: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+        let session = |host: StdHost| {
+            HostSession::new(
+                NativeJar::default(),
+                host,
+                std::sync::Arc::new(Routes::default()),
+            )
+        };
+        let construct = |ctx: &mut HostContext<'_, '_>,
+                         hooks: BlockHooks,
+                         owner: &str,
+                         serial: &str,
+                         id: bool| {
+            let mut row = BuilderSettings::default();
+            row.set_id(id.then(|| Value::Ref(Some("demo:hive".into()))));
+            ctx.runtime
+                .host
+                .block_property_builders
+                .insert(BUILDER.into(), row.into());
+            ctx.block_declaration(
+                hooks,
+                &member(bases::BEEHIVE, "<init>", PROPS_CTOR),
+                &Value::Host(HostRef::new(
+                    HostKind::JarObject,
+                    format!("{owner}#{serial}"),
+                )),
+                &[Value::Ref(Some(BUILDER.into()))],
+            )
+        };
+        let declare = |ctx: &mut HostContext<'_, '_>, hooks, serial: &str, id| {
+            construct(ctx, hooks, bases::BEEHIVE, serial, id)
+        };
+        let fields = ["LEVEL_HONEY", "HORIZONTAL_FACING"].map(property);
+        let get = member(BLOCK_CLASS, "defaultBlockState", &format!("(){STATE_DESC}"));
+        let states = member(
+            POI,
+            "getBlockStates",
+            "(Lnet/minecraft/world/level/block/Block;)Ljava/util/Set;",
+        );
+        for register in [false, true] {
+            let mut live = session(StdHost::with_counted_history());
+            let mut ctx = live.enter();
+            let hooks = BlockHooks {
+                register,
+                ..Default::default()
+            };
+            let plan = declare(&mut ctx, hooks, "07", true).unwrap();
+            let host = &mut ctx.runtime.host;
+            assert!(plan.finish(host, &fields));
+            let owner = format!("{}#07", bases::BEEHIVE);
+            let block = Value::Host(host.jvm_block_owners[&owner].block.clone());
+            // The states do not depend on the default, which an open hook may replace.
+            let Some(Value::Host(definition)) =
+                host.jvm_poi_block_states(&states, std::slice::from_ref(&block))
+            else {
+                panic!("typed definition")
+            };
+            assert_eq!(host.jvm_state_count(&definition), Some(24));
+            // `facing` sorts first, so `honey_level` varies fastest.
+            for (index, facing, honey) in [
+                (0, "north", "0"),
+                (5, "north", "5"),
+                (6, "south", "0"),
+                (23, "east", "5"),
+            ] {
+                let Some(Value::Host(state)) = host.jvm_possible_state(&definition, index) else {
+                    panic!("typed state")
+                };
+                let row = &host.block_states[state.key()].1;
+                assert_eq!(row.len(), 2);
+                assert_eq!((&*row["facing"], &*row["honey_level"]), (facing, honey));
+            }
+            let default = host.jvm_block_call(&get, &block, &[]).unwrap();
+            assert_eq!(default.is_some(), !register);
+            if let Some(default) = default {
+                assert_eq!(host.jvm_possible_state(&definition, 0), Some(default));
+            }
+            // It keeps no settings, so its registration declares no block that lacks its bees.
+            assert!(
+                host.inferred_declaration("minecraft:block", &block)
+                    .is_none()
+            );
+            assert_eq!(ctx.host().unknown_host_call_count(), 0);
+        }
+        let mut live = session(StdHost::new());
+        let graph = BlockHooks {
+            graph: true,
+            ..Default::default()
+        };
+        for (hooks, serial, id) in [
+            (graph, "07", true),
+            (BlockHooks::default(), "07", false),
+            (BlockHooks::default(), "7", true),
+        ] {
+            assert!(declare(&mut live.enter(), hooks, serial, id).is_none());
+        }
+        let mut neoforge = StdHost::new();
+        neoforge.neoforge_game_classes = Some(true);
+        let mut neoforge = session(neoforge);
+        assert!(declare(&mut neoforge.enter(), BlockHooks::default(), "07", true).is_none());
+        // A jar's own copy of a class the constructor runs.
+        let Some(classes) = crate::runtime::mixin_handlers::testing::javac(
+            "direct-beehive",
+            &[
+                (
+                    "net/minecraft/world/level/block/BaseEntityBlock.java",
+                    "package net.minecraft.world.level.block; public class BaseEntityBlock {}",
+                ),
+                (
+                    "net/minecraft/world/level/block/BeehiveBlock.java",
+                    "package net.minecraft.world.level.block; public class BeehiveBlock extends BaseEntityBlock {}",
+                ),
+                (
+                    "demo/Hive.java",
+                    "package demo; public class Hive extends net.minecraft.world.level.block.BeehiveBlock {}",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        for shadow in [None, Some(ENTITY_BASE), Some(bases::BEEHIVE)] {
+            let mut host = StdHost::new();
+            host.link_classes(
+                "fixture",
+                std::iter::once("demo/Hive")
+                    .chain(shadow)
+                    .map(|class| ClassFile::parse(&classes[class]).unwrap()),
+            )
+            .unwrap();
+            let mut live = session(host);
+            let plan = construct(
+                &mut live.enter(),
+                BlockHooks::default(),
+                "demo/Hive",
+                "07",
+                true,
+            );
+            assert_eq!(plan.is_some(), shadow.is_none(), "{shadow:?}");
+        }
+        for class in [ENTITY_BASE, bases::BEEHIVE] {
+            let mut host = StdHost::new();
+            host.link_classes("fixture", [ClassFile::parse(&classes[class]).unwrap()])
+                .unwrap();
+            assert!(
+                declare(
+                    &mut session(host).enter(),
+                    BlockHooks::default(),
+                    "07",
+                    true
+                )
+                .is_none(),
                 "{class}"
             );
         }

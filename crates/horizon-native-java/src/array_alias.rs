@@ -131,6 +131,8 @@ pub struct PackScan {
     language_store: Option<String>,
     /// A class that may write the brush's dispenser behavior ([`crate::dispenser_brush`]).
     brush_write: Option<String>,
+    /// A class that may store the potion's crafting remainder ([`crate::potion_remainder`]).
+    remainder_write: Option<String>,
 }
 
 impl PackScan {
@@ -148,6 +150,7 @@ impl PackScan {
             silent_store: None,
             language_store: None,
             brush_write: None,
+            remainder_write: None,
         }
     }
 
@@ -268,6 +271,7 @@ impl PackScan {
         let mut source = crate::source_silent::Names::default();
         let mut language = crate::default_language::Names::default();
         let mut brush = crate::dispenser_brush::Names::default();
+        let mut remainder = crate::potion_remainder::Names::default();
         let read = scan_pool_and_hierarchy(bytes, need_hierarchy, |text| {
             mixin |= text == MIXIN.as_bytes();
             // A class reference, or the name `Class.forName` takes. A Mixin's `@Mixin` value
@@ -278,6 +282,7 @@ impl PackScan {
             source.text(text);
             language.text(text);
             brush.text(text);
+            remainder.text(text);
             // Most texts have no `[`: ask that first, the pack has some 88,000 classes.
             names_array |= text.contains(&b'[')
                 && self
@@ -301,6 +306,9 @@ impl PackScan {
         }
         if self.brush_write.is_none() && brush.may_write(bytes) {
             self.brush_write = Some(name.to_owned());
+        }
+        if self.remainder_write.is_none() && remainder.may_write(bytes) {
+            self.remainder_write = Some(name.to_owned());
         }
         if let Some((this_class, parents)) = hierarchy
             && !parents.is_empty()
@@ -360,6 +368,9 @@ impl PackScan {
         }
         if let Some(class) = other.brush_write {
             self.brush_write.get_or_insert(class);
+        }
+        if let Some(class) = other.remainder_write {
+            self.remainder_write.get_or_insert(class);
         }
         if let Some(why) = other.unread {
             self.fail(why);
@@ -432,6 +443,21 @@ impl PackScan {
         }
         match &self.brush_write {
             Some(class) => Err(format!("{class} may write the brush's dispenser behavior")),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether no class of the pack but the ones that were read can store the potion's crafting
+    /// remainder by name, or put another item in `Items.POTION` ([`crate::potion_remainder`]).
+    pub(crate) fn potion_remainder_unwritten(&self) -> Result<(), String> {
+        if let Some(why) = &self.unread {
+            return Err(why.clone());
+        }
+        if self.seen == 0 {
+            return Err("no class was scanned".into());
+        }
+        match &self.remainder_write {
+            Some(class) => Err(format!("{class} may store the potion's crafting remainder")),
             None => Ok(()),
         }
     }

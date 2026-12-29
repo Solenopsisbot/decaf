@@ -3,7 +3,7 @@
 use crate::runtime::{
     BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactJar, FabricExactMod, FabricExactOrigin,
     FabricJarKind, Host, LinkedClassTable, MethodRef, MixinInjectionPlan, MixinSide,
-    MixinSkipReason, NativeJar, StdHost, dependencies, is_platform_class,
+    MixinSkipReason, ModLanguage, NativeJar, StdHost, dependencies, is_platform_class,
     run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
@@ -484,19 +484,11 @@ impl Plan {
             && let Some(path) = self.registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
         {
-            let additions: Option<&[&str]> =
-                match root_plan(&self.paths, &self.mixin_rows).as_deref() {
-                    // Fabric API 0.168.0, server.
-                    Some("71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3") => {
-                        Some(&[])
-                    }
-                    // 26.3 settled server. Repurposed Structures 7.8.5 injects at
-                    // BuiltInRegistries.<clinit> RETURN and runs RSConditionsRegistry.
-                    Some("7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e") => {
-                        Some(&["repurposed_structures:json_conditions"])
-                    }
-                    _ => None,
-                };
+            let plan = root_plan(&self.paths, &self.mixin_rows);
+            if crate::runtime::epoch_ladder::on() {
+                eprintln!("registry root plan={plan:?}");
+            }
+            let additions = plan.as_deref().and_then(root_additions);
             crate::hotspot::bridge::try_with(|s| {
                 s.install_registry_sync(true);
                 s.install_root_walk(additions)
@@ -872,6 +864,24 @@ fn root_plan(paths: &[String], rows: &[String]) -> Option<String> {
         }
     }
     Some(format!("{:x}", digest.finalize()))
+}
+
+/// What the reviewed [`root_plan`]s add to vanilla's root registry.
+fn root_additions(plan: &str) -> Option<&'static [&'static str]> {
+    match plan {
+        // Fabric API 0.168.0, server.
+        "71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3" => Some(&[]),
+        // 26.3 settled server. Repurposed Structures 7.8.5 injects at
+        // BuiltInRegistries.<clinit> RETURN and runs RSConditionsRegistry.
+        "7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e"
+        // The same archives in the order without `fabric.debug.loadLate`. Only the rows of C2ME and
+        // Distant Horizons move. None of their Mixins targets BuiltInRegistries, MappedRegistry or
+        // Bootstrap, so the handlers there keep their order among themselves.
+        | "80ccdf35877e069a8518a4fbf0f76eb9c1de8890292f9adea1f83822df0b8375" => {
+            Some(&["repurposed_structures:json_conditions"])
+        }
+        _ => None,
+    }
 }
 
 /// The 26.3 client pack (198 launch jars, 389 selected with nested ones) whose every class
@@ -1842,6 +1852,14 @@ fn resolve(
             Err(why) => eprintln!("decaf: the default language stays counted: {why}"),
         }
     }
+    // What Fabric adds to a dedicated server's language from the selected mods' own files.
+    if side == "SERVER" && loader_exact {
+        match ModLanguage::of(&providers) {
+            Ok(Some(language)) => host.set_server_mod_language(language),
+            Ok(None) => {}
+            Err(why) => eprintln!("decaf: the mods' language files stay counted: {why}"),
+        }
+    }
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();
@@ -1980,11 +1998,9 @@ fn resolve(
     if config.epoch_ladder {
         crate::runtime::epoch_ladder::enable("bootstrap");
         host.record_registry_attempts("bootstrap");
-        // The server's ladder stays as it is. A client's also lists every cause.
-        if client {
-            crate::runtime::epoch_ladder::enable_causes("bootstrap callbacks");
-        }
+        crate::runtime::epoch_ladder::enable_causes("bootstrap callbacks");
     }
+    let files_before_bootstrap = config.epoch_ladder.then(|| host.files_snapshot());
     let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {
             runner: primary,
@@ -1993,6 +2009,10 @@ fn resolve(
         }],
         &ExecutionBudget::UNBOUNDED,
     );
+    if let Some(before) = files_before_bootstrap {
+        // Before the epoch is held below: the root mark the pass made is one of its changes.
+        crate::hotspot::game_init_trace::bootstrap_changed(before.changed_since(&host.files_snapshot()));
+    }
     let bootstrap_left = left_at_bootstrap_tail(host.bootstrap_callbacks_left());
     // H7: static state that exists before the entrypoint checks came from bootstrap. What
     // the checks add came from interpreted config plugins, which the real Mixin reruns in
@@ -2257,15 +2277,16 @@ fn read_hooks(env: &mut JNIEnv, method: &str) -> Result<Vec<LaunchHook>, String>
 
 /// Run hook `index` of `Entrypoints.<method>`; `Some` is why it failed.
 fn run_hook(env: &mut JNIEnv, method: &str, index: usize) -> Result<Option<String>, String> {
-    let thrown = env
-        .call_static_method(
+    let thrown = crate::hotspot::bridge::mod_call(|| {
+        env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             method,
             "(I)Ljava/lang/String;",
             &[JValue::Int(index as i32)],
         )
-        .and_then(|v| v.l())
-        .map_err(|_| crate::hotspot::java_error(env))?;
+    })
+    .and_then(|v| v.l())
+    .map_err(|_| crate::hotspot::java_error(env))?;
     if thrown.is_null() {
         return Ok(None);
     }
@@ -2439,6 +2460,27 @@ impl BootstrapTail {
     }
 }
 
+/// The slots that failed while they ran code of the jar of `slot`'s class
+/// (`Entrypoints.unfinishedBy`).
+pub fn unfinished_by(env: &mut JNIEnv, slot: i32) -> Result<Vec<i32>, String> {
+    let array = env
+        .call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "unfinishedBy",
+            "(I)[I",
+            &[JValue::Int(slot)],
+        )
+        .and_then(|v| v.l())
+        .map(jni::objects::JIntArray::from)
+        .map_err(|_| crate::hotspot::java_error(env))?;
+    let length = env.get_array_length(&array).map_err(|e| e.to_string())?;
+    let mut slots = vec![0; length as usize];
+    env.get_int_array_region(&array, 0, &mut slots)
+        .map_err(|e| e.to_string())?;
+    env.delete_local_ref(array).map_err(|e| e.to_string())?;
+    Ok(slots)
+}
+
 pub fn invoke<'l>(
     env: &mut JNIEnv<'l>,
     class: &JObject,
@@ -2468,8 +2510,8 @@ pub fn invoke<'l>(
         })
         .map_err(|e| format!("client entrypoint thread: {e:?}"))?;
     registration_phase(Some(kind))?;
-    let result = env
-        .call_static_method(
+    let result = crate::hotspot::bridge::mod_call(|| {
+        env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "invoke",
             "(Ljava/lang/String;Ljava/lang/String;IZ)Ljava/lang/String;",
@@ -2480,7 +2522,8 @@ pub fn invoke<'l>(
                 JValue::Bool(u8::from(render)),
             ],
         )
-        .map_err(|_| crate::hotspot::java_error(env));
+    })
+    .map_err(|_| crate::hotspot::java_error(env));
     registration_phase(None)?;
     result
 }

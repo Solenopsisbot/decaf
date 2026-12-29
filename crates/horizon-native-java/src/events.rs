@@ -1114,6 +1114,7 @@ impl GameListener {
     /// The second half: what the callback did to the firing (a cancellation, its sounds) goes
     /// back into `firing`, and the host's call log is rolled back to [`Self::enter`]'s mark.
     pub fn leave(&self, call: ListenerCall, firing: &mut EventFiring, host: &mut StdHost) {
+        host.count_block_position_reads();
         if let Some(after) = host.game_event.take() {
             firing.cancelled = after.cancelled;
             firing.sounds = after.sounds;
@@ -1774,8 +1775,12 @@ pub struct EventFacade {
     /// this firing (`facade_stance.rs`). A player with no entry refuses the read (counted), never
     /// a default that looks like standing up.
     pub player_shift_keys: BTreeMap<u128, bool>,
-    /// Per player UUID, what `Entity.isInvisibleTo(Player)` asks of that player, as the game read
-    /// it for this firing (`facade_visibility.rs`). A missing entry or fact refuses the reads that
+    /// Per player UUID, `Entity.blockPosition()` of that player's body as the game read it for
+    /// this firing (`facade_block_position.rs`). A player with no entry refuses the read
+    /// (counted), never a default block.
+    pub player_block_positions: BTreeMap<u128, [i32; 3]>,
+    /// Per player UUID, what `Entity.isInvisibleTo(Player)` asks of that player, the answer to
+    /// their `isSpectator()` included, as the game read it for this firing (`facade_visibility.rs`). A missing entry or fact refuses the reads that
     /// rest on it (counted), never a default that looks visible.
     pub player_visibility: BTreeMap<u128, FacadeVisibility>,
 }
@@ -2405,6 +2410,7 @@ impl StdHost {
     /// Install or clear the active [`EventFiring`] snapshot for direct `invoke_method`
     /// calls against server façade handles.
     pub fn set_game_event_firing(&mut self, firing: Option<EventFiring>) {
+        self.count_block_position_reads();
         if let Some(ref firing) = firing {
             firing.notify_client_join(self);
             self.note_firing_levels(firing);
@@ -2626,7 +2632,7 @@ impl StdHost {
 
     /// Whether the running firing carries a clicked block's state, a player's position, a block
     /// click's hands, a breaking player's game mode, pose, tags or main hand, a broken block's
-    /// tags, an attacked item frame, or the players' shift keys or visibility, so that
+    /// tags, an attacked item frame, or the players' shift keys, blocks or visibility, so that
     /// [`Self::note_unanswered_world_call`] has something to guard.
     pub fn holds_clicked_state(&self) -> bool {
         self.game_event.as_deref().is_some_and(|firing| {
@@ -2640,6 +2646,7 @@ impl StdHost {
                 || firing.context.break_block_tags.is_some()
                 || firing.attacks_frame()
                 || !firing.facade.player_shift_keys.is_empty()
+                || !firing.facade.player_block_positions.is_empty()
                 || !firing.facade.player_visibility.is_empty()
         })
     }
@@ -2992,6 +2999,13 @@ impl StdHost {
             let answer = self.player_shift_key(receiver, *uuid, r, args);
             return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
         }
+        // The block a listed player is in (`facade_block_position.rs`).
+        if let Facade::Player(uuid) = &kind
+            && crate::facade_block_position::is_read(r)
+        {
+            let answer = self.player_block_position(receiver, *uuid, r, args);
+            return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
+        }
         // Mode and pose of the breaking player.
         if let Facade::Player(uuid) = &kind
             && crate::facade_break_mode::is_read(r)
@@ -3025,6 +3039,11 @@ impl StdHost {
         // Whether a listed player is invisible to another (`facade_visibility.rs`).
         if matches!(kind, Facade::Player(_)) && crate::facade_visibility::is_read(r) {
             let answer = self.player_invisible_to(receiver, r, args);
+            return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
+        }
+        // Whether a listed player spectates (`facade_visibility.rs`).
+        if matches!(kind, Facade::Player(_)) && crate::facade_visibility::is_spectator_read(r) {
+            let answer = self.player_spectates(receiver, r, args);
             return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
         }
         // The item frame an attack is about (`facade_frame.rs`).
@@ -3274,7 +3293,9 @@ impl StdHost {
                 // has already removed (`Hooks::player_logged_out`). Reading a
                 // name still needs the listed record, and a dimension is not
                 // part of `PlayerRef` at the pinned mod API (`sunrise-org/sunrise#2747`).
+                // A Mixin that may change the identity refuses it (`facade_uuid.rs`).
                 match (name, returns) {
+                    ("getUUID" | "getStringUUID", _) if !self.player_uuid_kept() => return None,
                     ("getUUID", _) => return uuid_value(&uuid_text(*uuid)).ok(),
                     ("getStringUUID", _) => return Some(marker(uuid_text(*uuid))),
                     _ => {}
@@ -3328,6 +3349,7 @@ impl StdHost {
                 let original = context.original.as_ref().filter(|o| o.uuid == *uuid)?;
                 let axis = |i: usize| original.position.map(|p| Value::Float(p[i]));
                 match (name, returns) {
+                    ("getUUID" | "getStringUUID", _) if !self.player_uuid_kept() => None,
                     ("getUUID", _) => uuid_value(&uuid_text(*uuid)).ok(),
                     ("getStringUUID", _) => Some(marker(uuid_text(*uuid))),
                     ("getScoreboardName" | "getPlainTextName", _) => {

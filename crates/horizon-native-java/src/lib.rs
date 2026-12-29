@@ -88,6 +88,7 @@ pub mod client_frame;
 mod client_reload;
 pub mod client_surface;
 mod client_values;
+mod closed_registry;
 mod collection_base;
 mod collection_callback;
 mod collection_store;
@@ -98,10 +99,12 @@ mod commons_lang;
 mod commons_pair;
 mod concurrent_sync;
 pub mod content;
-mod declarations_content;
 mod data_fix_references;
+mod declarations_content;
+mod default_drops;
 mod default_language;
 pub mod dependencies;
+mod derived_answers;
 mod description_id;
 mod dfu_codec;
 pub use dfu_codec::DfuCodecResult;
@@ -115,6 +118,7 @@ mod entrypoint_role;
 mod enum_collections;
 mod enum_universes_263;
 mod enum_value_of;
+mod equipment_assets;
 pub mod events;
 mod executors;
 mod fabric_api_slice2;
@@ -127,8 +131,8 @@ mod fabric_flammable;
 mod server_views;
 pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactModList,
-    FabricExactOrigin, FabricExactRoot, FabricJarKind, fabric_exact_provides, fabric_exact_root,
-    fabric_version_display_class,
+    FabricExactOrigin, FabricExactRoot, FabricJarKind, FabricModRow, fabric_exact_provides,
+    fabric_exact_root, fabric_version_display_class,
 };
 mod fabric_game_rules;
 mod fabric_json;
@@ -142,6 +146,7 @@ mod fabric_resource_conditions;
 mod fabric_version;
 mod facade_abilities;
 mod facade_attributes;
+mod facade_block_position;
 mod facade_block_tags;
 mod facade_break_hand;
 mod facade_break_mode;
@@ -154,6 +159,7 @@ mod facade_server;
 mod facade_stance;
 mod facade_tags;
 mod facade_text;
+mod facade_uuid;
 mod facade_visibility;
 mod facade_world;
 mod fdlibm;
@@ -260,6 +266,7 @@ mod jar_throwables;
 mod java_format;
 mod java_format_args;
 mod java_identifier;
+pub use java_identifier::IDENTIFIER_FACTORIES;
 mod java_immutable;
 mod java_math;
 pub use jar_components::{JarComponentType, content_json};
@@ -305,6 +312,8 @@ mod client_item_parts;
 pub use client_item_parts::{
     ClientItemOutcome, ItemModelHolder, TooltipComponentSize, TooltipImage,
 };
+mod inert_initializers;
+pub mod item_constructors;
 pub mod item_fuel;
 mod item_parts;
 pub use item_parts::ItemStackRequest;
@@ -372,6 +381,7 @@ mod reachable_taint;
 mod recipe_serializer;
 mod scanner_model;
 pub mod screen_models;
+mod server_language;
 mod server_values;
 mod tool_inputs;
 mod tool_material;
@@ -384,6 +394,7 @@ mod vec2;
 #[doc(hidden)]
 pub use callback_marker::test_token as callback_test_token;
 mod dispenser_brush;
+mod potion_remainder;
 mod sound_event;
 mod source_silent;
 mod unmodifiable_sublist;
@@ -444,10 +455,13 @@ mod tim_sort;
 mod tree_map;
 mod type_switch;
 mod value_class;
+pub mod vanilla_block_item;
 mod vanilla_block_items;
+mod vanilla_block_order;
 mod vanilla_block_shapes;
 mod vanilla_block_state_definers;
 mod vanilla_block_state_properties;
+mod vanilla_block_types;
 mod vanilla_block_use_methods;
 mod vanilla_blocks;
 mod vanilla_copy_sources;
@@ -455,7 +469,9 @@ mod vanilla_entity_types;
 mod vanilla_holders;
 mod vanilla_holders_table;
 mod vanilla_item_data;
+mod vanilla_item_remainders;
 mod vanilla_items;
+mod vanilla_map_colors;
 mod vanilla_poi_types;
 mod vanilla_registries;
 mod vanilla_registry_keys;
@@ -515,6 +531,7 @@ pub use mixin_plugins::ConfigPluginReport;
 use mixin_plugins::ConfigPlugins;
 pub use mixin_plugins::LaunchMixinDecisions;
 pub use recipe_models::{RuntimeComponentValue, StackComponents};
+pub use server_language::ModLanguage;
 pub use tool_inputs::{
     TOOL_BASE_SPEED, ToolMaterialInputs, measured_mining_speed, measured_mining_speeds,
     tool_with_mining_speed,
@@ -3352,6 +3369,12 @@ pub trait Host {
         None
     }
 
+    /// `getString()` of the translation `value`, when a mod's own language file decides it on
+    /// this server (`server_language.rs`). `None` keeps the call counted.
+    fn mod_translation(&self, _value: &Value) -> Option<String> {
+        None
+    }
+
     /// `CommandSourceStack.sendSuccess(supplier, broadcast)` on `source`:
     /// whether vanilla calls the supplier now (`Some(Some(true))`), skips it
     /// (`Some(Some(false))`), or the host cannot tell (`Some(None)`, counted);
@@ -4625,19 +4648,6 @@ const ITEM_SUPER_ONLY_SUBCLASSES: [(&str, &str, usize); 3] = [
     ),
 ];
 
-impl StdHost {
-    /// Count, unanswered, one of the [`ITEM_SUPER_ONLY_SUBCLASSES`] constructors: for an
-    /// embedder that knows a selected game-target mixin names the class, so its 26.3 body is not
-    /// the one that runs. `None` (nothing counted) for any other member.
-    pub fn count_super_only_item_constructor(
-        &mut self,
-        r: &MethodRef,
-    ) -> Option<Result<Value, NativeError>> {
-        (r.name == "<init>" && super_only_item_properties(&r.owner, &r.descriptor).is_some())
-            .then(|| self.unknown_host_call(r))
-    }
-}
-
 /// The `Item$Properties` argument index of `owner`'s constructor `descriptor`, if it is one of
 /// [`ITEM_SUPER_ONLY_SUBCLASSES`].
 fn super_only_item_properties(owner: &str, descriptor: &str) -> Option<usize> {
@@ -4787,8 +4797,27 @@ pub(crate) const IO_ANSWER_WRITES: bool = true;
 pub struct CountedCalls {
     calls: BTreeMap<String, usize>,
     total: usize,
+    /// How many of these answered a number that the calling method only compared
+    /// ([`StdHost::note_compared_number`]). It is here so that a rewind takes it back too.
+    compared: usize,
+    /// Set while a mod thread is the one that counts ([`StdHost::count_for_mod_thread`]).
+    on_thread: bool,
+    /// What mod threads counted.
+    thread: ThreadCounts,
     /// Set only while an embedder asks for names ([`StdHost::start_counted_trace`]).
     trace: Option<CountedTrace>,
+}
+
+/// The part of [`CountedCalls`] that mod threads counted: when, against the dispatch thread, is
+/// chance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ThreadCounts {
+    calls: BTreeMap<String, usize>,
+    total: usize,
+    compared: usize,
+    /// How many could not change an object of a mod ([`StdHost::note_thread_inert`]).
+    inert: usize,
+    last: String,
 }
 
 impl CountedCalls {
@@ -4797,6 +4826,11 @@ impl CountedCalls {
         let key: String = key.into();
         if let Some(trace) = &mut self.trace {
             trace.note(&key);
+        }
+        if self.on_thread {
+            *self.thread.calls.entry(key.clone()).or_default() += 1;
+            self.thread.total += 1;
+            self.thread.last.clone_from(&key);
         }
         *self.calls.entry(key).or_default() += 1;
         self.total += 1;
@@ -4980,6 +5014,8 @@ pub struct StdHost {
     /// `block`. The item keeps the block reachable (`heap.rs`); [`block_item_links`] names it in
     /// the item's declaration.
     item_blocks: BTreeMap<String, Value>,
+    /// What a mod may have done to the rows vanilla gave its own blocks (`vanilla_block_item.rs`).
+    vanilla_rows: vanilla_block_item::VanillaRows,
     /// How many registrations `NativeJar::link_block_items` has handled: registrations only
     /// append, so each pass takes the ones after.
     block_items_linked: usize,
@@ -5162,12 +5198,19 @@ pub struct StdHost {
     /// Whether a counted call has handed the mod a real value whose content is not the reference
     /// launch's ([`Self::note_counted_value`]). Its name alone does not say so.
     counted_value_answered: bool,
+    /// The mod's item whose constructor runs next, and what of its class a known Mixin on
+    /// `Item.<init>` treats apart ([`Self::offer_item_classes`]).
+    item_under_construction: Option<item_constructors::UnderConstruction>,
     /// Whether a counted member has handed out a `BlockBehaviour$Properties` that is not a
     /// builder's own chain (`BlockBehaviour.properties()`, a Mixin's accessor, a field read), or
     /// a builder's own field was accessed directly. It may be a block's live builder, which a jar
     /// can then change, so from then on a copy of any block is unknown
     /// (`vanilla_copy_sources.rs`, `hotspot_api/blocks/plain_copies.rs`).
     pub(crate) block_properties_exposed: bool,
+    /// `next_property_builder` at the last such call: a builder made later was not in its reach.
+    pub(crate) block_properties_exposed_at: usize,
+    /// The exact answers that ended (`derived_answers.rs`).
+    derived_ended: derived_answers::Ended,
     /// The call the interpreter is about to dispatch and the numeric arguments it proved do not
     /// come from a counted call (bit `i` for argument `i`, `primitive_origin.rs`): the one call
     /// that may write them as known after [`Self::counted_numeric_answered`]. Taken by the call.
@@ -5266,7 +5309,11 @@ pub struct StdHost {
     /// handed to Java (`RegistryEntryAddedCallback.event` / `allEntries`). Any listener may
     /// have been registered on it since, and real Fabric runs those listeners inside every
     /// later `Registry.register` of that registry. Static registry ids, no heap value.
-    registry_add_hooks: BTreeSet<String>,
+    /// Each has the length of `registrations` when its event first escaped.
+    registry_add_hooks: BTreeMap<String, usize>,
+    /// The first call that may have run a mod's code inside the game where no row shows what it
+    /// registered (`closed_registry.rs`).
+    unseen_registrar: Option<String>,
     /// w1220 P5: how many of `unknown_host_calls` were declaration omissions counted by
     /// [`Self::registry_register`] after it had modelled the registration: a value the typed
     /// declaration exported to the loader cannot carry, or a builder record whose declared
@@ -5518,6 +5565,8 @@ pub struct StdHost {
     /// callback receives (server, level, player, NeoForge event object) can
     /// answer from it. `None` outside [`NativeJar::run_game_listener`].
     game_event: Option<Box<events::EventFiring>>,
+    /// Block positions answered and not counted yet (`facade_block_position.rs`).
+    block_position_reads: usize,
     /// Identity of the last play login seen by this host. Clones of one JOIN share a token.
     last_client_join: Option<Arc<()>>,
     /// The client surface's registrations and current firing
@@ -5732,6 +5781,7 @@ impl StdHost {
             game_block_classes: Arc::default(),
             constructed_items: BTreeSet::new(),
             constructed_blocks: BTreeSet::new(),
+            vanilla_rows: Default::default(),
             block_items: BTreeMap::new(),
             item_blocks: BTreeMap::new(),
             block_items_linked: 0,
@@ -5794,7 +5844,10 @@ impl StdHost {
             food_inputs: Default::default(),
             counted_numeric_answered: false,
             counted_value_answered: false,
+            item_under_construction: None,
             block_properties_exposed: false,
+            block_properties_exposed_at: 0,
+            derived_ended: Default::default(),
             clean_primitive_args: None,
             tool_inputs: None,
             counted_sites: std::collections::HashSet::new(),
@@ -5829,7 +5882,8 @@ impl StdHost {
             root_add_hooks_exposed: false,
             root_registry_open: None,
             unaccounted_root_build: false,
-            registry_add_hooks: BTreeSet::new(),
+            registry_add_hooks: BTreeMap::new(),
+            unseen_registrar: None,
             declaration_omissions: 0,
             registration_effects_enforced: false,
             last_registration_counts: None,
@@ -5936,6 +5990,7 @@ impl StdHost {
             next_shape_extraction: 0,
             retained_shape_probes: false,
             game_event: None,
+            block_position_reads: 0,
             last_client_join: None,
             client: client_surface::ClientState::default(),
             render_objects: BTreeMap::new(),
@@ -6318,7 +6373,9 @@ impl StdHost {
     }
 
     pub(crate) fn block_item_for_block_key(&self, key: &str) -> Option<&Value> {
-        self.block_items.get(key)
+        self.block_items
+            .get(key)
+            .filter(|_| !self.block_item_map_replaced())
     }
 
     pub(crate) fn item_properties_for_marker(&self, marker: &str) -> Option<&BuilderSettings> {
@@ -6461,6 +6518,7 @@ impl StdHost {
         if let Some(attempts) = &mut self.registry_attempts {
             attempts.count(r, self.unknown_host_calls.total());
         }
+        self.note_unseen_registrar(r, false);
         if hotspot_api::resource_key_create(r) {
             // The game made a key. Its name is not known here.
             self.note_unnamed_resource_key();
@@ -6478,13 +6536,7 @@ impl StdHost {
         if is_numeric_descriptor(answered) || answered == "Z" {
             self.counted_numeric_answered = true;
         }
-        // HotSpot spells a field with a `:` before its descriptor. A widened write of a builder
-        // field changes that builder, and its count names none.
-        if r.owner == BLOCK_PROPERTIES_CLASS {
-            self.block_properties_exposed |= !r.descriptor.starts_with('(');
-        } else if answered.strip_prefix(':').unwrap_or(answered) == BLOCK_PROPERTIES_DESC {
-            self.block_properties_exposed = true;
-        }
+        self.note_state_access(r);
     }
 
     pub(crate) fn unknown_host_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
@@ -7426,12 +7478,19 @@ impl StdHost {
     /// for it. An unregistered jar block stays unknown so the host counts the
     /// call instead of inventing Items.AIR.
     fn item_like_call(&mut self, r: &MethodRef, receiver: &Value, args: &[Value]) -> Option<Value> {
+        if let Some(item) = self.vanilla_as_item(r, receiver) {
+            return Some(item);
+        }
+        if let Some(color) = self.vanilla_map_color(r, receiver) {
+            return Some(color);
+        }
         // Only objects the runtime actually allocated can be recorded as a
         // mod's Item/Block.  Game handles (the P16 representation of
         // vanilla Items/Blocks) are left for the game-object/client surface;
         // a String that merely spells an object key is never an object.
         let marker = jar_object::object_key(receiver)?.to_owned();
         if r.name == "<init>" {
+            self.note_block_item_blocks(r, args);
             match r.owner.as_str() {
                 "net/minecraft/world/item/Item" | "net/minecraft/world/item/BlockItem" => {
                     self.constructed_items.insert(marker.clone());
@@ -7480,7 +7539,7 @@ impl StdHost {
             // A jar-owned block with no observed BlockItem registration has
             // unknown mapping state. Vanilla would fall back to AIR, but the
             // bounded host must count rather than invent that answer.
-            return self.block_items.get(&marker).cloned();
+            return self.block_item_for_block_key(&marker).cloned();
         }
         None
     }
@@ -7560,6 +7619,11 @@ impl StdHost {
         self.environment_type = environment_type.into();
         self.neoforge_bus.server = self.environment_type == "SERVER";
         self
+    }
+
+    /// Whether the launch is a dedicated server's ([`Self::with_environment_type`]).
+    pub fn is_dedicated_server(&self) -> bool {
+        self.environment_type == "SERVER"
     }
 
     /// Decaf-on-HotSpot: the run's Fabric mods are exactly the set the real Fabric Loader
@@ -8502,11 +8566,11 @@ impl StdHost {
                 return Some(value.clone());
             }
             if let Some(block_id) = key.strip_prefix("game/block/") {
-                let item_id = vanilla_block_items::item_id(block_id)?;
+                let item_id = self.vanilla_block_item_id(block_id)?;
                 return Some(game_object::server_value(format!("game/item/{item_id}")));
             }
             if let Some(block_id) = key.strip_prefix("client/block/") {
-                let item_id = vanilla_block_items::item_id(block_id)?;
+                let item_id = self.vanilla_block_item_id(block_id)?;
                 return Some(game_object::client_value(format!("client/item/{item_id}")));
             }
         }
@@ -8517,7 +8581,7 @@ impl StdHost {
             return Some(value.clone());
         }
         if self.constructed_blocks.contains(marker) {
-            return self.block_items.get(marker).cloned();
+            return self.block_item_for_block_key(marker).cloned();
         }
         None
     }
@@ -11203,6 +11267,9 @@ impl StdHost {
                 let Some(builder) = args.get(1).and_then(expect_ref) else {
                     return Ok(None);
                 };
+                if !self.item_constructor_kept(&r.owner, marker) {
+                    return self.unknown_host_call(r).map(Some);
+                }
                 // `Item.<init>` throws "Item id not set" (`itemIdOrThrow`) without `setId`, after
                 // `createIntrusiveHolder` already ran (review13 BL4): counted, nothing recorded.
                 // A builder with no row (untracked) is counted as well (review15 F1).
@@ -11233,8 +11300,8 @@ impl StdHost {
             {
                 // The constructor is `Item.<init>(properties)` (see the constant): answer it as
                 // that call, then note the vanilla class behaviour the declaration cannot carry.
-                // What `Item.<init>` would count (a builder with no row or no id, no row room) is
-                // counted here under this constructor's own key, and records nothing. The
+                // What `Item.<init>` would count (a builder with no row or no id, no row room, a
+                // Mixin in it) is counted here under this constructor's own key, and records nothing. The
                 // subclass's own fields are not kept: only its own (counted) methods read them.
                 let index = super_only_item_properties(owner, &r.descriptor).unwrap_or(0);
                 if args.len() != index + 1 {
@@ -11251,6 +11318,7 @@ impl StdHost {
                     .get(builder)
                     .is_none_or(|row| row.id().is_none())
                     || !has_builder_row_room(&self.item_property_builders, marker)
+                    || !self.item_constructor_kept(owner, marker)
                 {
                     return self.unknown_host_call(r).map(Some);
                 }
@@ -11279,6 +11347,9 @@ impl StdHost {
                 // (review13 BL4; these used to answer `void` with 0 counts).
                 // A builder with no row (untracked) is counted as well (review15 F1).
                 let is_block = r.owner == BLOCK_CLASS;
+                if !is_block && !self.item_constructor_kept(ITEM_CLASS, marker) {
+                    return self.unknown_host_call(r).map(Some);
+                }
                 let builders = if is_block {
                     &self.block_property_builders
                 } else {
@@ -11757,6 +11828,10 @@ impl Host for StdHost {
         Some(&mut self.component_states)
     }
 
+    fn mod_translation(&self, value: &Value) -> Option<String> {
+        self.mod_translation_text(value)
+    }
+
     fn feedback_calls_supplier(&self, source: &Value, broadcast: bool) -> Option<Option<bool>> {
         self.brigadier_feedback_calls_supplier(source, broadcast)
     }
@@ -11924,6 +11999,9 @@ impl Host for StdHost {
         }
         if let Some(value) = voxel_shape::get_field(receiver, r) {
             return value;
+        }
+        if let Some(value) = self.default_drops(receiver, r) {
+            return Ok(value);
         }
         // A block's centre (`facade_distance.rs`): answered or refused, never neutral.
         if facade_distance::is_made_center(receiver) {
@@ -13096,6 +13174,7 @@ impl Host for StdHost {
     }
 
     fn get_static(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        self.note_block_item_map_read(r);
         // `ItemStack.EMPTY` is one object on every side: the same typed value the client surface
         // answers (`client_surface.rs`), so the client item model's `isEmpty` and the menu models
         // agree on it, server side too.
@@ -14055,6 +14134,9 @@ impl Host for StdHost {
             return Ok(value);
         }
         if let Some(value) = self.block_item_id_static(r, args) {
+            return value;
+        }
+        if let Some(value) = self.equipment_asset_static(r, args) {
             return value;
         }
         if let Some(value) = self.networking_register(r, args) {
@@ -15488,6 +15570,7 @@ impl Host for StdHost {
                             (None, None) => row.mark_unknown(copied),
                         }
                         row.mark_uncarried(omissions);
+                        row.drops_copied = r.name == "ofFullCopy";
                     }
                 }
                 Ok(Value::Ref(Some(marker)))
@@ -15544,7 +15627,9 @@ impl Host for StdHost {
         if matches!(r.name.as_str(), "fabric_getAddObjectEvent" | "addAlias") {
             self.expose_registry_hooks(receiver);
         }
-        if self.captures_option_arguments(r, Some(receiver), args) {
+        if self.captures_option_arguments(r, Some(receiver), args)
+            || self.stores_recipe_codecs(r, Some(receiver))
+        {
             // It stores its two unknown arguments and observes neither.
             unknown_observation::note(self, Some(receiver), args);
         } else {
@@ -15807,6 +15892,7 @@ impl Host for StdHost {
             && r.name == "isEmpty"
             && r.descriptor == "()Z"
             && crate::game_object::handle_key(receiver) == Some("client/stack/empty")
+            && recipe_models::empty_stack_member_exact(self, r)
         {
             return Ok(Value::Int(1));
         }
@@ -19308,8 +19394,12 @@ impl Host for StdHost {
                     )));
                 }
                 match facade_text::json_now(receiver, Some(&self.component_states)) {
-                    // A translation's text is the server language's: counted.
+                    // A translation's text is the server language's: counted, unless a mod's
+                    // language file decides it (`server_language.rs`).
                     Some(json) if facade_text::has_translation(&json) => {
+                        if let Some(text) = self.mod_translation_text(receiver) {
+                            return Ok(Value::Ref(Some(text)));
+                        }
                         self.unknown_host_call(r)?;
                         Ok(Value::Ref(Some(facade_text::plain(&json))))
                     }
@@ -37044,18 +37134,30 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         }
         self.calls += 1;
         self.host.unknown_operand_call(r)?;
-        // A caller can discard the counted fluent result and still use the
-        // original receiver. Its old codec can no longer answer a later build.
+        // 26.3's two setters are one field store and `return this` (javap), whatever the codec is.
+        // So the codec is counted and forgotten, and the call answers its receiver, unless a Mixin
+        // may be in it. Only a bridge site's receiver is known to be the real builder.
+        // The old codec can no longer answer a later build.
+        let mut fluent = false;
         if ContentBuilderEvent::is_codec_setter(r)
             && let Some(Value::Host(handle)) = receiver
             && handle.kind() == HostKind::JarObject
             && handle.class() == Some(r.owner.as_str())
         {
+            let present = args
+                .first()
+                .and_then(unknown_value_call)
+                .is_some_and(|source| ContentBuilderEvent::present_codec(&source));
             self.host
                 .note_content_builder(ContentBuilderEvent::CountedCodec {
                     builder: handle.key().to_owned(),
                     network: r.name == "networkSynchronized",
+                    present,
                 });
+            fluent = prepared_site
+                && !self.classes.contains_key(&r.owner)
+                && !self.linked.contains_key(&r.owner)
+                && !self.mixed_for_proof(&r.owner);
         }
         if matches!(
             r.owner.as_str(),
@@ -37076,7 +37178,9 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         if self.io_refuses_counted_primitive(r, receiver) {
             return Err(NativeError::UnknownValueUsed { call: r.clone() });
         }
-        if return_desc(&r.descriptor) != "V" {
+        if fluent && let Some(receiver) = receiver {
+            stack.push(receiver.clone());
+        } else if return_desc(&r.descriptor) != "V" {
             stack.push(if return_desc(&r.descriptor).starts_with(['L', '[']) {
                 reachable_taint::with_builder_alias(unknown_value(r), alias)
             } else {
@@ -40379,11 +40483,63 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     /// do to the file. Only the reader's own later reads differ (they read the new bytes from
     /// its old position), so they are what the model gives up ([`Self::io_retire_readers_on`]).
     pub(crate) fn io_only_readers_open_on(&self, path: &str, except: Option<&str>) -> bool {
-        !self.io_open_writer_on(path, except)
+        !self.io_open_writer_where(path, except, |marker| !self.io_idle_writer(marker))
             && self
                 .io_streams_open_on(path, except)
                 .iter()
-                .all(|marker| self.io_read_only_chain(marker))
+                .all(|marker| self.io_read_only_chain(marker) || self.io_idle_writer(marker))
+    }
+
+    /// Whether `marker` is an open `FileWriter` that holds back no text: nothing was written, or
+    /// `flush` was the last thing to change its file. JDK 25's encoder is empty then, so on Linux
+    /// this writer is one more descriptor on the file, as an open reader is. Another write-open
+    /// goes ahead, and a collection (which closes the descriptor and writes nothing) leaves the
+    /// file's contents known. Night Config leaves two behind for each config it creates and
+    /// saves: `ConfigFormat.initEmptyFile` and `AsyncFileConfig.saveNow` never close theirs.
+    ///
+    /// The sink has every character written since the open and the file only the flushed ones, so
+    /// the two are equal exactly when nothing is held back. A writer with a counted call is not
+    /// followed and never idle.
+    pub(crate) fn io_idle_writer(&self, marker: &str) -> bool {
+        if jar_object::packaged_key_class(marker) != Some("java/io/FileWriter")
+            || self.io_stream_closed(marker)
+        {
+            return false;
+        }
+        if self.io_retired_readers.contains(marker) {
+            return true;
+        }
+        let Some(path) = self.io_paths.get(marker) else {
+            return false;
+        };
+        let key = format!("file:{path}");
+        !self.io_chain_counted(marker)
+            && !self.counted_text_objects.contains(&key)
+            && !self.io_writer_bytes.contains_key(&key)
+            && self.io_writers.get(&key).is_some_and(|sink| {
+                self.io_files.get(path) == Some(sink)
+                    && self
+                        .io_file_bytes
+                        .get(path)
+                        .is_none_or(|bytes| bytes == sink.as_bytes())
+            })
+    }
+
+    /// A write-open or whole-file write over canonical `path` goes ahead with only readers and
+    /// idle writers open on it. Its own position is all an idle writer keeps, so every later call
+    /// on it but `close` is counted, like a retired reader's ([`Self::io_retire_readers_on`]).
+    /// This comes before the write: the file's one sink is the new writer's from then on.
+    pub(crate) fn io_retire_idle_writers(&mut self, path: &str, except: Option<&str>) {
+        for marker in self.io_streams_open_on(path, except) {
+            if self.io_idle_writer(&marker) {
+                self.io_release_file_sink(&marker);
+                self.io_paths.remove(&marker);
+                // The registry still names its file: a counted write through it reaches that.
+                self.io_register_stream(&marker, path);
+                self.io_counted_streams.insert(marker.clone());
+                self.io_retired_readers.insert(marker);
+            }
+        }
     }
 
     /// Fileio round 11: a write-open over canonical `path` went ahead with only readers open
@@ -41014,7 +41170,8 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     /// follows nothing of it any more and it changes nothing in its file, so it no longer
     /// holds the file for rule 4.
     pub(crate) fn io_reader_retired(&self, marker: &str) -> bool {
-        self.io_chain_counted(marker) && self.io_read_only_chain(marker)
+        self.io_retired_readers.contains(marker)
+            || (self.io_chain_counted(marker) && self.io_read_only_chain(marker))
     }
 
     /// Whether a `Files`/`File` call or a file-stream constructor creates, writes, replaces,
@@ -41332,6 +41489,11 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         {
             return counted(self);
         }
+        for path in &held {
+            if !beside_text_readers {
+                self.io_retire_idle_writers(path, except);
+            }
+        }
         // 4. A listing, a walk or a directory delete over unknown paths below.
         let reads_below = matches!(
             (owner, name),
@@ -41579,6 +41741,15 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     /// streams share one sink in this model, where Java gives each its own position and
     /// buffer, so a second open, and a whole-file write under an open one, are counted.
     pub(crate) fn io_open_writer_on(&self, path: &str, except: Option<&str>) -> bool {
+        self.io_open_writer_where(path, except, |_| true)
+    }
+
+    fn io_open_writer_where(
+        &self,
+        path: &str,
+        except: Option<&str>,
+        counts: impl Fn(&str) -> bool,
+    ) -> bool {
         // An open writer has the file's sink row in this runtime (`io_open_writer`; a HotSpot
         // session carries it across its runtimes). `io_paths` alone outlives the invocation
         // that opened the stream, whose closed state does not.
@@ -41593,6 +41764,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                     Some("java/io/FileOutputStream" | "java/io/FileWriter")
                 )
                 && !self.io_closed.contains(marker)
+                && counts(marker)
         })
     }
 
@@ -74851,7 +75023,7 @@ mandatory = true
         );
         fabric
             .registry_add_hooks
-            .insert("minecraft:sound_event".into());
+            .insert("minecraft:sound_event".into(), 0);
         assert!(record(&mut fabric, "minecraft:sound_event", &sound));
         fabric.root_add_hooks_exposed = true;
         assert!(record(&mut fabric, "minecraft:root", &sound));

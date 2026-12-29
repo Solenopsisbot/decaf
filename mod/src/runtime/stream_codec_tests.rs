@@ -861,6 +861,10 @@ fn static_stream_codecs_are_exact_only_when_verified() {
     for (owner, class) in [
         (TYPED, "net/minecraft/core/component/TypedDataComponent$1"),
         (ENCHANTMENTS, "net/minecraft/network/codec/StreamCodec$7"),
+        (
+            "net/minecraft/world/item/crafting/display/SlotDisplay",
+            "net/minecraft/network/codec/StreamCodec$6",
+        ),
     ] {
         let r = member(owner, "STREAM_CODEC", SC);
         let (verified, named) = StdHost::static_stream_codec(&r).unwrap();
@@ -883,9 +887,9 @@ fn static_stream_codecs_are_exact_only_when_verified() {
             panic!("{ordinary:?}");
         };
         assert_eq!(ordinary.class(), None, "{r:?}");
+        assert!(!seen.contains(&verified));
         seen.push(verified);
     }
-    assert_ne!(seen[0], seen[1]);
     for r in [
         member(TYPED, "STREAM_CODEC", "Ljava/lang/Object;"),
         member(TYPED, "CODEC", SC),

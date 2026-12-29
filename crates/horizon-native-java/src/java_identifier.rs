@@ -163,27 +163,68 @@ fn bool_value(value: bool) -> Value {
 /// (`checked`, `identifier_of_text`) cannot establish this.
 fn mark_factory_result(host: &StdHost, r: &MethodRef, answer: &mut Result<Value, NativeError>) {
     let Ok(Value::Host(id)) = answer else { return };
+    if factory_allocates(host, r) {
+        id.mark_factory_allocation();
+    }
+}
+
+fn factory_allocates(host: &StdHost, r: &MethodRef) -> bool {
     let signature = match r.name.as_str() {
         "parse"
         | "tryParse"
         | "withDefaultNamespace"
         | "withPath"
         | "withPrefix"
-        | "withSuffix" => "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
-        "fromNamespaceAndPath" | "tryBuild" => {
-            "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"
-        }
+        | "withSuffix" => ONE_STRING,
+        "fromNamespaceAndPath" | "tryBuild" => TWO_STRINGS,
         "bySeparator" | "tryBySeparator" => {
             "(Ljava/lang/String;C)Lnet/minecraft/resources/Identifier;"
         }
-        _ => return,
+        _ => return false,
     };
-    if host.resource_keys.mode == crate::host_ref::KeyInterning::Native
+    host.resource_keys.mode == crate::host_ref::KeyInterning::Native
         && r.owner == crate::host_ids::IDENTIFIER
         && r.descriptor == signature
         && host.game_class_exact(&r.owner)
-    {
-        id.mark_factory_allocation();
+}
+
+const ONE_STRING: &str = "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;";
+const TWO_STRINGS: &str =
+    "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;";
+
+/// The static factories of strings, with their descriptors: [`StdHost::exact_identifier`].
+pub const IDENTIFIER_FACTORIES: [(&str, &str); 5] = [
+    ("fromNamespaceAndPath", TWO_STRINGS),
+    ("tryBuild", TWO_STRINGS),
+    ("withDefaultNamespace", ONE_STRING),
+    ("parse", ONE_STRING),
+    ("tryParse", ONE_STRING),
+];
+
+impl StdHost {
+    /// The new `Identifier` that factory `at` of [`IDENTIFIER_FACTORIES`] makes of valid `text`,
+    /// for a thread that cannot call the model. It is the value [`invoke_static`] gives dispatch for
+    /// the same call, so it claims no more about a Mixin on the class than that one does. `None`
+    /// for text the factory does not accept.
+    pub fn exact_identifier(&self, at: usize, text: &[&str]) -> Option<Value> {
+        let (name, descriptor) = IDENTIFIER_FACTORIES[at];
+        let r = MethodRef {
+            owner: crate::host_ids::IDENTIFIER.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let (namespace, path) = match (name, text) {
+            ("fromNamespaceAndPath" | "tryBuild", &[namespace, path]) => (namespace, path),
+            ("withDefaultNamespace", &[path]) => ("minecraft", path),
+            ("parse" | "tryParse", &[text]) => split(text, ':'),
+            _ => return None,
+        };
+        if !is_valid_namespace(namespace) || !is_valid_path(path) {
+            return None;
+        }
+        let mut made = Ok(crate::identifier_value(namespace, path));
+        mark_factory_result(self, &r, &mut made);
+        made.ok()
     }
 }
 
@@ -419,5 +460,56 @@ impl<H: Host> Runtime<'_, H> {
         self.host
             .invoke_instance(&with_path, receiver, &[new_path])
             .map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_factory_off_the_model_makes_what_the_call_makes_or_nothing() {
+        let mut host = StdHost::default();
+        let texts: [&[&str]; 9] = [
+            &["fixture", "a/b"],
+            &["", ""],
+            &["Fixture", "a"],
+            &["..", "a"],
+            &["fixture", "a b"],
+            &["fixture:a"],
+            &[":a"],
+            &["a"],
+            &["a:b:c"],
+        ];
+        let (mut made, mut none) = (0, 0);
+        for (at, (name, descriptor)) in IDENTIFIER_FACTORIES.into_iter().enumerate() {
+            let arity = descriptor.matches("Ljava/lang/String;").count();
+            for text in texts.iter().filter(|text| text.len() == arity) {
+                let r = MethodRef {
+                    owner: crate::host_ids::IDENTIFIER.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                };
+                let args: Vec<_> = text
+                    .iter()
+                    .map(|text| Value::Ref(Some((*text).to_owned())))
+                    .collect();
+                let called = invoke_static(&mut host, &r, &args).unwrap();
+                match host.exact_identifier(at, text) {
+                    Some(value) => {
+                        assert_eq!(called.unwrap(), value, "{name} {text:?}");
+                        made += 1;
+                    }
+                    None => {
+                        assert!(
+                            matches!(called, Err(_) | Ok(Value::Ref(None))),
+                            "{name} {text:?}"
+                        );
+                        none += 1;
+                    }
+                }
+            }
+        }
+        assert!(made > 4 && none > 4, "{made} {none}");
     }
 }

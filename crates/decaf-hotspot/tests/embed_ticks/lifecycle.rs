@@ -67,7 +67,10 @@ public class PlayerList { public java.util.List<?> getPlayers() { return null; }
     (
         "net/minecraft/server/level/ServerPlayer",
         r#"package net.minecraft.server.level;
-public class ServerPlayer { public int getId() { return 0; } }"#,
+public class ServerPlayer {
+    public int getId() { return 0; }
+    public java.util.UUID getUUID() { return null; }
+}"#,
     ),
     (
         "net/minecraft/server/level/ServerLevel",
@@ -116,6 +119,14 @@ public class Views implements ModInitializer {
     static int swap;
     static Iterator<?> oldPlayers;
     static Object x;
+    static java.util.UUID firstPlayerId;
+    static java.util.UUID playerId(Object value, long low) {
+        var player = (net.minecraft.server.level.ServerPlayer)value;
+        java.util.UUID uuid = player.getUUID();
+        if (!new java.util.UUID(0L, low).equals(uuid) || uuid != player.getUUID())
+            throw new AssertionError("wrong player UUID or identity");
+        return uuid;
+    }
     public static void replacePlayers() { swap = 1; }
     static Iterable<ServerLevel> held;
     static Iterator<ServerLevel> cursor, gapCursor;
@@ -193,11 +204,14 @@ public class Views implements ModInitializer {
                     x = global.get(0);
                     if (((net.minecraft.server.level.ServerPlayer)x).getId() != 101)
                         throw new AssertionError("wrong X");
+                    firstPlayerId = playerId(x, 1);
                 } else if (swap == 2) {
                     Object y = global.get(0);
                     if (global.size() != 1 || y == x || y != local.get(0)
                             || ((net.minecraft.server.level.ServerPlayer)y).getId() != 102)
                         throw new AssertionError("held list did not replace X with Y");
+                    if (playerId(y, 2) == firstPlayerId || !firstPlayerId.equals(new java.util.UUID(0L, 1L)))
+                        throw new AssertionError("player UUID changed with the list");
                 } else {
                     // A counted next() may return a placeholder. Force its use.
                     Object stale = oldPlayers.next();

@@ -4906,6 +4906,145 @@ fn assert_vec3_unknown_after(what: &str, rep: &Value, axis: &str, failure: &str)
     assert!(!rep.to_string().contains("leaked"), "{what}: {rep}");
 }
 
+/// When a mod thread's counted call or refusal comes is chance, so it takes a `Vec3`'s numbers only
+/// where it may have changed them, and the report then says that the next launch may differ.
+#[test]
+fn a_mod_threads_calls_do_not_silently_decide_what_a_vec3_holds() {
+    let Some(inputs) = inputs() else { return };
+    // Joined, so each case has one order here. A real mod's thread may run on either side.
+    const THREAD: &str = r#"
+        interface Work { void run() throws Throwable; }
+        static double sink;
+        static void quiet(Work work) { try { work.run(); } catch (Throwable refused) {} }
+        static void thread(Work work) {
+            Thread t = new Thread(() -> quiet(work));
+            t.start();
+            try { t.join(); } catch (InterruptedException e) { throw new AssertionError(e); }
+        }
+    "#;
+    let run = |tag: &str, body: &str| {
+        let body = format!("Vec3 v = new Vec3(1, 2, 3); {body}");
+        vec3_probe(&inputs, tag, THREAD, &body, &Vec3Probe::default())
+    };
+    let rows = |rep: &Value| rep["timing_dependent"].as_array().unwrap().clone();
+    let lost = |tag: &str, rep: &Value| {
+        let reads = counted(rep);
+        let reads = reads.get("net/minecraft/world/phys/Vec3#xD");
+        assert_eq!(reads, Some(&1), "{tag}: {rep}");
+        assert!(!rep.to_string().contains("leaked"), "{tag}: {rep}");
+    };
+    // A counted call that runs no mod code and has no operand reaches no `Vec3`.
+    let inert = "sink = java.lang.Math.random()";
+    let rep = run(
+        "thread-inert",
+        &format!("thread(() -> {inert}); same(1, v.x); same(3, v.z());"),
+    );
+    assert_vec3_known("inert", &rep);
+    assert_eq!(counted(&rep).get("java/lang/Math#random()D"), Some(&1));
+    assert_eq!(rows(&rep), Vec::<Value>::new(), "{rep}");
+
+    let refusal = "new java.net.Socket(\"name.invalid\", 1)";
+    for (tag, body, because) in [
+        // What the refused constructor would have done is unknown.
+        (
+            "refusal",
+            format!("thread(() -> {refusal}); lost(v);"),
+            "java/net/Socket#<init>(Ljava/lang/String;I)V",
+        ),
+        // A game call no thread may make, on the `Vec3` itself.
+        (
+            "reached",
+            "thread(() -> v.length()); lost(v);".into(),
+            "bridge call from mod thread",
+        ),
+        // Text can name a class of the mod's, which would run.
+        (
+            "text",
+            "thread(() -> ResourceBundle.getBundle(\"probe.None\")); lost(v);".into(),
+            "java/util/ResourceBundle#getBundle(Ljava/lang/String;)Ljava/util/ResourceBundle;",
+        ),
+        // The made-up number may be in any later `Vec3`.
+        (
+            "number",
+            "thread(() -> sink = java.lang.Math.random()); same(1, v.x); lost(new Vec3(sink, 1, 1));".into(),
+            "java/lang/Math#random()D",
+        ),
+    ] {
+        let rep = run(&format!("thread-{tag}"), &body);
+        lost(tag, &rep);
+        let rows = rows(&rep);
+        assert_eq!(rows.len(), 1, "{tag}: {rep}");
+        let first = if tag == "number" { VEC3_NEW } else { "net/minecraft/world/phys/Vec3#xD" };
+        assert_eq!(rows[0]["lost"], first, "{tag}: {rep}");
+        assert_eq!(rows[0]["by"], "main probe.Main", "{tag}: {rep}");
+        let event = rows[0]["because_of"].as_str().unwrap();
+        assert!(
+            event.contains(because) && event.contains("mod-thread vec3_probe (main)"),
+            "{tag}: {event}"
+        );
+    }
+    // The same calls on the dispatch thread come at one place in every launch.
+    for (tag, body) in [
+        ("inert", format!("quiet(() -> {inert}); lost(v);")),
+        ("refusal", format!("quiet(() -> {refusal}); lost(v);")),
+        (
+            "both",
+            format!("thread(() -> {refusal}); quiet(() -> {refusal}); lost(v);"),
+        ),
+    ] {
+        let rep = run(&format!("dispatch-{tag}"), &body);
+        lost(tag, &rep);
+        assert_eq!(rows(&rep), Vec::<Value>::new(), "{tag}: {rep}");
+    }
+}
+
+/// A library of the game opens its connections in its own code, which Decaf does not rewrite, so
+/// the call into it is what counts (`docs/hotspot/sandbox.md`, "Host names").
+#[test]
+fn a_librarys_way_to_the_network_is_counted_at_the_call_into_it() {
+    let Some(inputs) = inputs() else { return };
+    const TRY: &str = r#"
+        interface Work { void run() throws Throwable; }
+        static void quiet(Work work) {
+            try { work.run(); } catch (Error refused) {}
+            catch (Throwable ran) { throw new AssertionError("ran", ran); }
+        }
+        static final java.net.URI AT = java.net.URI.create("http://192.0.2.1/x");
+    "#;
+    let ways = [
+        (
+            "org.apache.commons.io.IOUtils.toString(AT, \"UTF-8\")",
+            "org/apache/commons/io/IOUtils#toString(Ljava/net/URI;Ljava/lang/String;)",
+        ),
+        (
+            "org.apache.commons.io.IOUtils.toByteArray(AT.toURL())",
+            "org/apache/commons/io/IOUtils#toByteArray(Ljava/net/URL;)",
+        ),
+        (
+            "org.apache.commons.io.FileUtils.copyURLToFile(AT.toURL(), new java.io.File(\"x\"))",
+            "org/apache/commons/io/FileUtils#copyURLToFile(",
+        ),
+        (
+            "com.google.common.io.Resources.toByteArray(AT.toURL())",
+            "com/google/common/io/Resources#toByteArray(",
+        ),
+        (
+            "new io.netty.bootstrap.Bootstrap()",
+            "io/netty/bootstrap/Bootstrap#<init>()V",
+        ),
+    ];
+    let body: String = ways
+        .iter()
+        .map(|(call, _)| format!("quiet(() -> {call});"))
+        .collect();
+    let rep = vec3_probe(&inputs, "libraries", TRY, &body, &Vec3Probe::default());
+    let seen = format!("{} {}", rep["unknown_host_calls"], rep["bridge_refusals"]);
+    for (call, key) in ways {
+        assert!(seen.contains(key), "{call}: {rep}");
+    }
+    assert!(!rep["failed"].to_string().contains("ran"), "{rep}");
+}
+
 /// Cicada's Mixin on `Vec3`, the very class file.
 fn cicada_vec3_mixin() -> Vec<u8> {
     // Binary mod fixtures are local test inputs. Source-only builds can still check this test.
@@ -5717,6 +5856,83 @@ fn place_settings_refuse_what_the_counted_calls_did_not_keep() {
         }
         assert_eq!(counts.get("clearProcessors"), None, "{tag}: {rep}");
     }
+}
+
+/// The counted calls that concern `new ItemStackTemplate(Item)` and its readers.
+fn template_counts(report: &Value) -> BTreeMap<String, u64> {
+    counted(report)
+        .into_iter()
+        .filter(|(call, _)| {
+            [
+                "world/item/ItemStackTemplate#",
+                "component/DataComponentPatch#",
+                "world/item/Items#",
+                "#builtInRegistryHolder(",
+            ]
+            .iter()
+            .any(|member| call.contains(member))
+        })
+        .collect()
+}
+
+/// BCLib's `new ItemStackTemplate(Items.GLASS_BOTTLE)` on the pinned surface: the item's own
+/// holder, one, and `DataComponentPatch.EMPTY` itself. Its remainder accessor is not in this test.
+#[test]
+fn a_mods_glass_bottle_template_keeps_its_parts() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let body = r#"
+        var bottle = net.minecraft.world.item.Items.GLASS_BOTTLE;
+        var holder = bottle.builtInRegistryHolder();
+        var empty = net.minecraft.core.component.DataComponentPatch.EMPTY;
+        var made = new net.minecraft.world.item.ItemStackTemplate(bottle);
+        var other = new net.minecraft.world.item.ItemStackTemplate(bottle);
+        if (made == other) throw new AssertionError("two templates became one");
+        for (var template : List.of(made, other, made)) {
+            if (template.item() != holder) throw new AssertionError("another item holder");
+            if (template.typeHolder() != holder) throw new AssertionError("another type holder");
+            if (template.count() != 1) throw new AssertionError("count " + template.count());
+            if (template.components() != empty) throw new AssertionError("another patch");
+        }
+        String thrown = null;
+        try {
+            new net.minecraft.world.item.ItemStackTemplate(net.minecraft.world.item.Items.AIR);
+        } catch (IllegalStateException e) {
+            thrown = e.getMessage();
+        }
+        if (!"Item must be non-empty".equals(thrown)) throw new AssertionError("air: " + thrown);
+    "#;
+    let rep = vec3_probe(&inputs, "template", "", body, &Vec3Probe::default());
+    assert_eq!(rep["failed"], serde_json::json!([]), "{rep}");
+    assert_eq!(template_counts(&rep), BTreeMap::new(), "{rep}");
+}
+
+/// A Mixin on the record that nobody read leaves its constructor counted.
+#[test]
+fn a_mixin_on_the_template_leaves_its_constructor_counted() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let mixins = [(
+        "Named",
+        "@Mixin(net.minecraft.world.item.ItemStackTemplate.class) public interface Named {
+            @Accessor(\"count\") int readCount(); }",
+    )];
+    let with = Vec3Probe {
+        mixins: &mixins,
+        ..Default::default()
+    };
+    let body = "new net.minecraft.world.item.ItemStackTemplate(
+        net.minecraft.world.item.Items.GLASS_BOTTLE);";
+    let rep = vec3_probe(&inputs, "template-mixin", "", body, &with);
+    let constructor =
+        "net/minecraft/world/item/ItemStackTemplate#<init>(Lnet/minecraft/world/item/Item;)V";
+    assert_eq!(
+        template_counts(&rep),
+        BTreeMap::from([(constructor.to_owned(), 1)]),
+        "{rep}"
+    );
 }
 
 /// Architectury's `RegistrarImpl.register` drops what `Registry.register` returns and its

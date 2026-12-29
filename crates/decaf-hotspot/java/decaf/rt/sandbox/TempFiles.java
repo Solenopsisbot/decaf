@@ -30,8 +30,12 @@ final class TempFiles {
 
     /** The paths known to be there. */
     private static final Set<String> FRESH = new HashSet<>();
+    /** The paths forgotten only because of a mod thread's call, whose time is chance. */
+    private static final Set<String> LOST = new HashSet<>();
     /** {@link Boundary#sessionSkips} when {@link #FRESH} was last known to hold. */
     private static long skips;
+    /** The part of {@link #skips} that mod threads made. */
+    private static long threadSkips;
 
     /** Whether {@link #answer} replaces the ordinary count of this {@code java.io.File} call. */
     static synchronized boolean answers(ClassLoader loader, String owner, String name, String desc, Object[] args) {
@@ -51,7 +55,17 @@ final class TempFiles {
         look();
         long before = Boundary.countValue("java/io/File", name, desc);
         // Another thread's call since `look` may have removed the earlier files.
-        if (before < 0 || before != skips) FRESH.clear();
+        if (before < 0 || before != skips) {
+            // Only a worker can count while the dispatch thread is here. Reading threadSkips
+            // again would include workers that ran after the atomic creation count.
+            if (before >= 0 && skips >= 0 && before > skips) {
+                LOST.addAll(FRESH);
+                threadSkips += before - skips;
+            } else {
+                LOST.clear();
+            }
+            FRESH.clear();
+        }
         // The count above is the creation itself.
         skips = before + 1;
         String random = Long.toUnsignedString(java.util.concurrent.ThreadLocalRandom.current().nextLong());
@@ -73,14 +87,21 @@ final class TempFiles {
 
     private static boolean fresh(String path) {
         look();
-        return FRESH.contains(path);
+        if (FRESH.contains(path)) return true;
+        if (LOST.contains(path)) Boundary.lostToThread("that a file of java/io/File#createTempFile" + CREATE + " is there");
+        return false;
     }
 
     /** A call Decaf did not run, on any thread, may have removed the files, so forget them after one. */
     private static void look() {
-        long now = Boundary.sessionSkips();
-        if (now < 0 || now != skips) FRESH.clear();
+        long now = Boundary.sessionSkips(), threads = Boundary.threadSkips();
+        if (now < 0 || now != skips) {
+            if (now >= 0 && now - skips == threads - threadSkips) LOST.addAll(FRESH);
+            else LOST.clear();
+            FRESH.clear();
+        }
         skips = now;
+        threadSkips = threads;
     }
 
     /** Text the JDK puts in the name as it is, well below the longest name. */

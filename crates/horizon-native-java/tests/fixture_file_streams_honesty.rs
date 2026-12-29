@@ -186,6 +186,13 @@ fn round2_answers_as_java25_or_counts() {
         "exact answers everything"
     );
 
+    // #9 opens the same file twice without writing. The first encoder has no
+    // buffered text, so the second open can truncate and retire the first.
+    // Closing the first descriptor must leave the new sink alone.
+    let mut idle = f.jar.seed_host(StdHost::new());
+    assert_eq!(run("counted9", &mut idle), "ok");
+    assert_eq!(idle.unknown_host_calls(), vec![]);
+
     let counted = sections(
         &f.jar,
         "demo/Round2",
@@ -198,7 +205,6 @@ fn round2_answers_as_java25_or_counts() {
             "counted5",
             "counted7",
             "counted7b",
-            "counted9",
             "counted9b",
             "counted9c",
         ],
@@ -209,7 +215,7 @@ fn round2_answers_as_java25_or_counts() {
     assert_eq!(
         counted,
         "ok,ok|refused: java/io/FileReader#read()I|ok,ok|ok,ok,ok,ok|ok,ok,ok|ok,ok|ok,ok,ok,ok\
-         |ok,ok|ok|ok|ok"
+         |ok,ok|ok|ok"
     );
     // Each counted call, and each later read of a file a counted call left unknown.
     let expected: Vec<(String, usize)> = [
@@ -220,8 +226,6 @@ fn round2_answers_as_java25_or_counts() {
         ("java/io/FileReader#<init>(Ljava/io/File;)V", 1),
         // #2: a supplementary character through FileReader.read().
         ("java/io/FileReader#read()I", 1),
-        // #9: a second FileWriter on an open file.
-        ("java/io/FileWriter#<init>(Ljava/io/File;)V", 1),
         // #5: a null charset.
         (
             "java/io/FileWriter#<init>(Ljava/io/File;Ljava/nio/charset/Charset;)V",

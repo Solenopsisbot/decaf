@@ -1,10 +1,11 @@
 //! Vanilla 26.3 static records whose identities come from the w1220-p1 offline capture
 //! (`hj-scratch/w1220-p1/capture`, JDK 25.0.5 after `Bootstrap.bootStrap`, `unshare -rn`).
 //!
-//! * The 18 `ColorCollection` statics of `Blocks` (`WOOL`, `BED`, `STAINED_GLASS`, ...). Each is
-//!   one JVM record built by the audited shim constructor from the registry's own block
-//!   identities, in record order, and pinned for the session, exactly as the two `Items` roots
-//!   Fabric transfer uses (`colors.rs`). Every read returns that same record.
+//! * The `ColorCollection` statics: 18 of `Blocks` (`WOOL`, `BED`, `STAINED_GLASS`, ...) and 20 of
+//!   `Items` (`DYE`, `WOOL`, ...). Each is one JVM record built by the audited shim constructor
+//!   from the registry's own block or item identities, in record order, and pinned for the
+//!   session (`colors.rs`). Every read returns that same record. With Fabric transfer active
+//!   `transfer.rs` answers `Items.DYED_BUNDLE` and `DYED_SHULKER_BOX` with the same roots.
 //!
 //! * `Fluids.EMPTY`, `WATER` and `LAVA` when Fabric transfer is off (w1220-p1b). With transfer
 //!   active (`TransferApi.status() == 1`) `transfer.rs` answers them, and an unverified transfer
@@ -12,10 +13,10 @@
 //!   `transfer.rs` would: the `game/fluid/<id>` handle, one session-pinned JVM object
 //!   (`transfer::static_root`), carried as a subclass of its captured exact class
 //!   (`game_object::exact_registry_class`). Mods read these outside Fabric transfer too.
-//! * `TypedDataComponent.STREAM_CODEC` and `ItemEnchantments.STREAM_CODEC`
-//!   (`StdHost::static_stream_codec`): one session-pinned `TypedDataComponent$1` and one
-//!   `StreamCodec$7`. `apply`, `map` and the factories take that object. Its `encode` and
-//!   `decode` stay counted.
+//! * The `STREAM_CODEC` fields of `TypedDataComponent`, `ItemEnchantments` and `SlotDisplay`
+//!   have one object each per session. Their respective classes are `TypedDataComponent$1`,
+//!   `StreamCodec$7` and `StreamCodec$6` (see `StdHost::static_stream_codec`). The factories,
+//!   `apply` and `map` take those objects. Encoding and decoding still count.
 //! * `FluidVariant.PACKET_CODEC`, Fabric Transfer API 8.0.29's two-component composite
 //!   (`StdHost::fluid_variant_stream_codec`): one session-pinned `StreamCodec$8`. Its `encode` and
 //!   `decode` stay counted.
@@ -33,6 +34,8 @@ use super::*;
 
 pub(super) const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
 const BLOCK_DESC: &str = "Lnet/minecraft/world/level/block/Block;";
+const ITEMS: &str = "net/minecraft/world/item/Items";
+const ITEM_DESC: &str = "Lnet/minecraft/world/item/Item;";
 const COLOR_DESC: &str = "Lnet/minecraft/world/level/block/ColorCollection;";
 const FLUIDS: &str = "net/minecraft/world/level/material/Fluids";
 const FLUID_VARIANT: &str = "net/fabricmc/fabric/api/transfer/v1/fluid/FluidVariant";
@@ -66,28 +69,55 @@ impl State {
         if let Some(answer) = self.tag_hash_answer(env, route, receiver, args)? {
             return Ok(Some(answer));
         }
+        if let Some(answer) = self.beacon_effects_answer(env, route, recv, args)? {
+            return Ok(Some(answer));
+        }
+        if let Some(answer) = self.vanilla_material_answer(env, route, recv, args)? {
+            return Ok(Some(answer));
+        }
+        self.static_colors_answer(env, route, recv, args)
+    }
+
+    /// The `ColorCollection` statics of `Blocks` and `Items`: see the module docs.
+    fn static_colors_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
         let r = &route.member;
-        if route.kind != RouteKind::StaticField
-            || r.owner != BLOCKS
-            || r.descriptor != COLOR_DESC
-            || StdHost::block_color_ids(&r.name).is_none()
+        if route.kind != RouteKind::StaticField || r.descriptor != COLOR_DESC {
+            return Ok(None);
+        }
+        let (class, ids, component) = match r.owner.as_str() {
+            BLOCKS => ("Blocks", StdHost::block_color_ids(&r.name), BLOCK_DESC),
+            ITEMS => ("Items", StdHost::item_color_ids(&r.name), ITEM_DESC),
+            _ => return Ok(None),
+        };
+        if ids.is_none()
             || !self.supports_transfer_api()
             || !self
                 .routes
-                .fact_static_field(BLOCKS, &r.name, &r.descriptor)
-            || !self.selected_mixins_leave(BLOCKS, &r.name, &r.descriptor, &[COLOR_COLLECTION])
+                .fact_static_field(&r.owner, &r.name, &r.descriptor)
+            || !self.selected_mixins_leave(&r.owner, &r.name, &r.descriptor, &[COLOR_COLLECTION])
         {
             return Ok(None);
         }
         if !recv.is_null() || args.is_some_and(|a| !a.is_null()) {
-            return Err(Fail::Refuse("malformed Blocks static field read".into()));
+            return Err(Fail::Refuse(format!("malformed {class} static field read")));
         }
         let value = Value::Host(HostRef::new(
             HostKind::ColorCollection,
-            format!("Blocks.{}", r.name),
+            format!("{class}.{}", r.name),
         ));
         // A NeoForge surface or a registration observed at one of the ids: unanswered.
-        let Some(blocks) = self.backend.host().block_colors(&value) else {
+        let host = self.backend.host();
+        let Some(values) = (if class == "Blocks" {
+            host.block_colors(&value)
+        } else {
+            host.item_colors(&value)
+        }) else {
             return Ok(None);
         };
         self.backend.host_calls += 1;
@@ -95,7 +125,7 @@ impl State {
             return Ok(Some(Produced::GlobalObject(record)));
         }
         Ok(Some(Produced::Transfer(transfer::Call::Colors(
-            colors::Call::Dyed(value, blocks, BLOCK_DESC),
+            colors::Call::Dyed(value, values, component),
         ))))
     }
 
@@ -145,7 +175,7 @@ impl State {
         Ok(Some(Produced::Value(value, Arc::clone(&route.result))))
     }
 
-    /// `TypedDataComponent.STREAM_CODEC` and `ItemEnchantments.STREAM_CODEC`: see the module docs.
+    /// Static stream codecs listed in the module docs.
     /// A Mixin that may change the field, the codec's class or `StreamCodec` leaves the read an
     /// ordinary counted static field.
     fn static_stream_answer<'l>(

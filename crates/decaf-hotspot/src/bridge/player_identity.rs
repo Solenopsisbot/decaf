@@ -6,8 +6,9 @@
 //! its real fields, as `item_values.rs` does for its records. It is a value: one a mod keeps stays
 //! what it was after the player leaves, and `isOp` asks about the pair it holds.
 //!
-//! `nameAndId()` makes a new record on each call, as 26.3 does. Its `UUID` and `String` are new
-//! too, where 26.3 hands out the profile's own: equal, but not the same object as another read's.
+//! `nameAndId()` makes a new record on each call, as 26.3 does. Its components come from the login's
+//! profile. Player.<init> and readAdditionalSaveData set the entity UUID from that profile,
+//! and PlayerList.respawn passes the same profile to the replacement player.
 //!
 //! Which player may be answered, and whether they are an operator, is the host's
 //! (`horizon-native-java` `facade_identity.rs`). The record's other constructors, its JSON
@@ -23,18 +24,77 @@ const CTOR: &str = "(Ljava/util/UUID;Ljava/lang/String;)V";
 const PLAYER: &str = "net/minecraft/world/entity/player/Player";
 const PLAYER_LIST: &str = "net/minecraft/server/players/PlayerList";
 
-/// `new NameAndId(uuid, name)` through its own constructor route, with the state released.
-pub(super) fn new_name_and_id<'l>(
-    env: &mut JNIEnv<'l>,
-    uuid: u128,
-    name: &str,
-) -> Result<JObject<'l>, Fail> {
-    let id = env.new_object(
+/// Only an answered host UUID matching this player's known life can be materialized.
+/// No fallback to a fabricated UUID for a counted or stale receiver.
+pub(super) fn matches_uuid(bits: u128, key: &str) -> bool {
+    key == format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        bits >> 96,
+        (bits >> 80) as u16,
+        (bits >> 64) as u16,
+        (bits >> 48) as u16,
+        bits & 0xffff_ffff_ffff
+    )
+}
+
+fn new_uuid<'l>(env: &mut JNIEnv<'l>, uuid: u128) -> Result<JObject<'l>, Fail> {
+    Ok(env.new_object(
         "java/util/UUID",
         "(JJ)V",
         &[JValue::Long((uuid >> 64) as i64), JValue::Long(uuid as i64)],
-    )?;
-    let name = env.new_string(name)?;
+    )?)
+}
+
+pub(super) struct Profile {
+    id: GlobalRef,
+    name: Option<(String, GlobalRef)>,
+}
+
+impl State {
+    fn player_profile(
+        &mut self,
+        env: &mut JNIEnv,
+        receiver: i64,
+        bits: u128,
+    ) -> Result<&mut Profile, Fail> {
+        let Some(Value::Host(player)) = self.handles.get(receiver) else {
+            return Err(Fail::Refuse("unknown player handle".into()));
+        };
+        let Some((uuid, (session, _))) = player_key_life(player.key()) else {
+            return Err(Fail::Refuse("unknown player login".into()));
+        };
+        if uuid != bits || session == 0 || self.server_stopped {
+            return Err(Fail::Refuse("player profile does not match a login".into()));
+        }
+        Ok(match self.player_profiles.entry((uuid, session)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let object = new_uuid(env, bits)?;
+                e.insert(Profile {
+                    id: env.new_global_ref(object)?,
+                    name: None,
+                })
+            }
+        })
+    }
+
+    pub(super) fn player_uuid<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        receiver: i64,
+        bits: u128,
+    ) -> Result<JObject<'l>, Fail> {
+        let profile = self.player_profile(env, receiver, bits)?;
+        Ok(env.new_local_ref(&profile.id)?)
+    }
+}
+
+/// Construct the new record with the state released. Both components stay rooted by the locals.
+pub(super) fn new_name_and_id<'l>(
+    env: &mut JNIEnv<'l>,
+    id: JObject<'l>,
+    name: JObject<'l>,
+) -> Result<JObject<'l>, Fail> {
     // A counted constructor would leave the record without its fields.
     let before = item_values::counted_total(env)?;
     let made = env.new_object(
@@ -116,7 +176,24 @@ impl State {
             if arity != 0 {
                 return Ok(None);
             }
-            Produced::ItemValue(Call::NameAndId { uuid, name })
+            let Some(handle) = self.handles.id(receiver) else {
+                return Ok(None);
+            };
+            let profile = self.player_profile(env, handle, uuid)?;
+            if profile.name.is_none() {
+                let string = env.new_string(&name)?;
+                profile.name = Some((name.clone(), env.new_global_ref(string)?));
+            }
+            let Some((known, string)) = &profile.name else {
+                return Ok(None);
+            };
+            if known != &name {
+                return Ok(None);
+            }
+            Produced::ItemValue(Call::NameAndId {
+                uuid: env.new_local_ref(&profile.id)?,
+                name: env.new_local_ref(string)?,
+            })
         } else if r.owner == PLAYER_LIST {
             if arity != 1 {
                 return Ok(None);
@@ -352,6 +429,119 @@ mod tests {
         env.call_method(player, "isShiftKeyDown", "()Z", &[])?.z()
     }
 
+    const BLOCK_POS: &str = "net/minecraft/core/BlockPos";
+
+    /// The same tick with these blocks.
+    fn set_blocks(blocks: &[(u128, [i32; 3])]) {
+        set_two_players(EventFacade {
+            player_block_positions: blocks.iter().copied().collect(),
+            ..EventFacade::default()
+        });
+    }
+
+    fn block_position<'l>(
+        env: &mut JNIEnv<'l>,
+        player: &JObject,
+    ) -> jni::errors::Result<JObject<'l>> {
+        env.call_method(player, "blockPosition", format!("()L{BLOCK_POS};"), &[])?
+            .l()
+    }
+
+    /// Whether the call gave no position: it threw, or its answer refuses every use (#705).
+    fn no_block(env: &mut JNIEnv, answer: jni::errors::Result<JObject>) -> bool {
+        match answer {
+            Ok(pos) if !pos.is_null() => {
+                let x = env.call_method(&pos, "getX", "()I", &[]);
+                refused(env, x)
+            }
+            answer => refused(env, answer),
+        }
+    }
+
+    fn coordinates(env: &mut JNIEnv, pos: &JObject) -> [i32; 3] {
+        ["getX", "getY", "getZ"]
+            .map(|name| env.call_method(pos, name, "()I", &[]).unwrap().i().unwrap())
+    }
+
+    /// Every count so far, and those of a block position's unknown identity.
+    fn block_counts() -> (usize, usize) {
+        with(|s| {
+            let host = s.backend.host();
+            let gaps = host
+                .unknown_host_calls()
+                .into_iter()
+                .find(|(key, _)| key == "bridge: Entity#blockPosition: object identity not known")
+                .map_or(0, |(_, count)| count);
+            (host.unknown_host_call_count(), gaps)
+        })
+    }
+
+    /// A counted read keeps its coordinates and the next one still answers. No JVM: the dispatch
+    /// alone, whose rule turns the answer of a reference call that counted into a placeholder.
+    #[test]
+    fn a_block_position_is_answered_and_its_identity_counted() {
+        const ENTITY: &str = "net/minecraft/world/entity/Entity";
+        let member = |name: &str, descriptor: &str| RouteSpec {
+            kind: RouteKind::Virtual,
+            member: MethodRef {
+                owner: ENTITY.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            },
+        };
+        let mut state = State::new(StdHost::new(), Facts::default())
+            .with_routes([
+                member("blockPosition", "()Lnet/minecraft/core/BlockPos;"),
+                member("teleportTo", "(DDD)V"),
+            ])
+            .unwrap();
+        state.ensure_models_bound().unwrap();
+        let facade = EventFacade {
+            players: vec![FacadePlayer {
+                uuid: ID,
+                name: "Alex".into(),
+                level: Some("minecraft:overworld".into()),
+                entity_id: Some(7),
+                session: 1,
+                life: 0,
+            }],
+            player_block_positions: [(ID, [-1, 64, 7])].into(),
+            ..EventFacade::default()
+        };
+        let firing = EventFiring::new(
+            GameEvent::ServerTickEnd,
+            facade.into(),
+            EventContext::default(),
+        );
+        state.backend.host().set_game_event_firing(Some(firing));
+        let alex = Value::Host(HostRef::new(
+            HostKind::GameEntity,
+            format!("game/player/{ID:032x}/1.0/7"),
+        ));
+        let read = Arc::clone(state.route(0).unwrap());
+        for reads in 1..=3 {
+            let answer = state.backend.dispatch(&read, Some(&alex), &[], &[]);
+            let Ok(Value::Host(pos)) = answer else {
+                panic!("read {reads} was not answered");
+            };
+            assert_eq!(pos.key(), "block-pos/-1,64,7");
+            assert_eq!(state.backend.host().unknown_host_call_count(), reads);
+        }
+        // The game never gets this call, so nothing reads past it, and no gap is counted.
+        let teleport = Arc::clone(state.route(1).unwrap());
+        let to = [Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)];
+        let _ = state.backend.dispatch(&teleport, Some(&alex), &to, &[]);
+        // Refused, or the placeholder of a counted call: no position either way.
+        let after = state.backend.dispatch(&read, Some(&alex), &[], &[]);
+        assert!(match &after {
+            Ok(value) => placeholder_call(value).is_some(),
+            Err(_) => true,
+        });
+        let calls = state.backend.host().unknown_host_calls();
+        let gap = "bridge: Entity#blockPosition: object identity not known";
+        assert_eq!(calls.iter().find(|(key, _)| key == gap).unwrap().1, 3);
+    }
+
     fn invisible_to(
         env: &mut JNIEnv,
         target: &JObject,
@@ -360,6 +550,22 @@ mod tests {
         let desc = "(Lnet/minecraft/world/entity/player/Player;)Z";
         env.call_method(target, "isInvisibleTo", desc, &[JValue::Object(viewer)])?
             .z()
+    }
+
+    /// The same tick with these spectator modes, and no other fact of either player.
+    fn set_spectators(modes: &[(u128, Option<bool>)]) {
+        let own = |spectator| FacadeVisibility {
+            spectator,
+            ..FacadeVisibility::default()
+        };
+        set_two_players(EventFacade {
+            player_visibility: modes.iter().map(|(id, mode)| (*id, own(*mode))).collect(),
+            ..EventFacade::default()
+        });
+    }
+
+    fn spectator(env: &mut JNIEnv, player: &JObject) -> jni::errors::Result<bool> {
+        env.call_method(player, "isSpectator", "()Z", &[])?.z()
     }
 
     fn encode<'l>(env: &mut JNIEnv<'l>, kind: HostKind, key: &str, class: &str) -> JObject<'l> {
@@ -442,6 +648,23 @@ mod tests {
             let first = name_and_id(env, &player).unwrap();
             let second = name_and_id(env, &player).unwrap();
             assert!(!env.is_same_object(&first, &second).unwrap());
+            let get_uuid = |env: &mut JNIEnv<'_>, player: &JObject| {
+                let id = env
+                    .call_method(player, "getUUID", "()Ljava/util/UUID;", &[])
+                    .unwrap()
+                    .l()
+                    .unwrap();
+                env.new_global_ref(id).unwrap()
+            };
+            let login = get_uuid(env, &player);
+            for (field, desc) in [("id", UUID_DESC), ("name", STRING_DESC)] {
+                let a = env.get_field(&first, field, desc).unwrap().l().unwrap();
+                let b = env.get_field(&second, field, desc).unwrap().l().unwrap();
+                assert!(env.is_same_object(&a, &b).unwrap());
+                if field == "id" {
+                    assert!(env.is_same_object(&login, &a).unwrap());
+                }
+            }
             let same = env
                 .call_method(
                     &first,
@@ -491,12 +714,21 @@ mod tests {
             // After a respawn the old body still holds the login's profile. After a relog it
             // refuses, while the record a mod kept is a value and still names the player.
             set_firing(1, 1, Some(true));
-            name_and_id(env, &player).unwrap();
+            let replacement = encode(env, HostKind::GameEntity, &key("1.1"), PLAYER);
+            let next_id = get_uuid(env, &replacement);
+            assert!(env.is_same_object(&login, &next_id).unwrap());
+            let prior = name_and_id(env, &player).unwrap();
+            let prior_id = env.get_field(&prior, "id", UUID_DESC).unwrap().l().unwrap();
+            assert!(env.is_same_object(&login, &prior_id).unwrap());
             set_firing(2, 0, Some(true));
             let answer = name_and_id(env, &player);
             assert!(refused(env, answer));
             let relogged = encode(env, HostKind::GameEntity, &key("2.0"), PLAYER);
-            name_and_id(env, &relogged).unwrap();
+            let new_id = get_uuid(env, &relogged);
+            assert!(!env.is_same_object(&login, &new_id).unwrap());
+            let fresh = name_and_id(env, &relogged).unwrap();
+            let fresh_id = env.get_field(&fresh, "id", UUID_DESC).unwrap().l().unwrap();
+            assert!(env.is_same_object(&new_id, &fresh_id).unwrap());
             assert!(is_op(env, &list, &first).unwrap());
 
             // JourneyMap's next question, `isShiftKeyDown()` of every listed player. The shim
@@ -535,6 +767,58 @@ mod tests {
             assert!(!invisible_to(env, &alex, &alex).unwrap());
             let answer = invisible_to(env, &alex, &sam);
             assert!(refused(env, answer));
+
+            // LibWoverStory's `isSpectator()` as a tick ends, on each player's own object.
+            for (first, second) in [(true, false), (false, true)] {
+                set_spectators(&[(ID, Some(first)), (SAM, Some(second))]);
+                assert_eq!(spectator(env, &alex).unwrap(), first);
+                assert_eq!(spectator(env, &sam).unwrap(), second);
+            }
+            // A mode the game did not read, and a player it gave nothing for.
+            for modes in [&[(ID, Some(true)), (SAM, None)][..], &[(ID, Some(true))]] {
+                set_spectators(modes);
+                assert!(spectator(env, &alex).unwrap());
+                let answer = spectator(env, &sam);
+                assert!(refused(env, answer));
+            }
+            // Its next one, `blockPosition()`: each player's own coordinates, and one count for
+            // each answer, whose identity nobody knows.
+            let (counted, gaps) = block_counts();
+            set_blocks(&[(ID, [-1, -64, 7]), (SAM, [30, 319, -8])]);
+            for (who, expected) in [(&alex, [-1, -64, 7]), (&sam, [30, 319, -8])] {
+                let pos = block_position(env, who).unwrap();
+                assert!(env.is_instance_of(&pos, BLOCK_POS).unwrap());
+                assert_eq!(coordinates(env, &pos), expected);
+            }
+            assert_eq!(block_counts(), (counted + 2, gaps + 2));
+            // A block the game did not give, and one after a write it never got.
+            set_blocks(&[(ID, [1, 2, 3])]);
+            let answer = block_position(env, &sam);
+            assert!(no_block(env, answer));
+            set_blocks(&[(ID, [1, 2, 3])]);
+            let pos = block_position(env, &alex).unwrap();
+            assert_eq!(coordinates(env, &pos), [1, 2, 3]);
+            let write = env.call_method(&alex, "setShiftKeyDown", "(Z)V", &[JValue::Bool(0)]);
+            refused(env, write);
+            let answer = block_position(env, &alex);
+            assert!(no_block(env, answer));
+            assert_eq!(block_counts().1, gaps + 3);
+
+            // A mod's own task gets no player fact, even one the dispatch thread would.
+            set_spectators(&[(ID, Some(true)), (SAM, Some(true))]);
+            assert!(spectator(env, &alex).unwrap());
+            let session = crate::bridge::active_session_id();
+            assert!(crate::bridge::enter_task_window(
+                session,
+                91,
+                vec!["demo".into()],
+                "load".into(),
+                "worker".into(),
+            ));
+            let answer = spectator(env, &alex);
+            let threw = refused(env, answer);
+            crate::bridge::exit_task_window(session, 91).unwrap();
+            assert!(threw);
             set_firing(2, 0, Some(true));
 
             // Outside a firing nothing is read.
@@ -550,4 +834,17 @@ mod tests {
         unsafe { vm.destroy() }.unwrap();
         result.unwrap();
     }
+}
+
+#[test]
+fn player_uuid_requires_exact_canonical_host_text() {
+    let value = 0xfedcba987654321089abcdef01234567;
+    assert!(matches_uuid(value, "fedcba98-7654-3210-89ab-cdef01234567"));
+    assert!(!matches_uuid(
+        value + 1,
+        "fedcba98-7654-3210-89ab-cdef01234567"
+    ));
+    assert!(!matches_uuid(0, "00000000000000000000000000000000"));
+    assert!(!matches_uuid(0, "00000000-0000-0000-0000-00000000000-"));
+    assert!(!matches_uuid(0, "00000000/0000-0000-0000-000000000000"));
 }

@@ -47,7 +47,11 @@ public final class Bridge {
     /** Compatibility for shims generated before library-method IDs were linked in the stub. */
     public static Object callNamed(String owner, String name, String desc, Object receiver,
             Object[] args) {
-        requireAdmitted();
+        if (offDispatch()) {
+            Object answer = WorkerAnswers.named(owner, name, desc, receiver, args);
+            if (answer != null) return answer;
+            checkAdmitted();
+        }
         var methods = NAMED.computeIfAbsent(owner, unused -> new ConcurrentHashMap<>());
         var signatures = methods.computeIfAbsent(name, unused -> new ConcurrentHashMap<>());
         Integer route = signatures.get(desc);
@@ -77,7 +81,15 @@ public final class Bridge {
     }
 
     /** Answer {@code operand instanceof targetInternal} for an {@link UnknownClassCarrier}. */
-    public static native boolean carrierInstanceOf(Object operand, String targetInternal);
+    public static boolean carrierInstanceOf(Object operand, String targetInternal) {
+        // Read here: the loader may open class files, and the native holds the bridge's state.
+        ModClassLoader loader = Driver.loader;
+        return carrierInstanceOf(operand, targetInternal,
+                loader == null ? null : loader.missingInjection(targetInternal));
+    }
+
+    /** {@code injected}: {@link ModClassLoader#missingInjection} of the target. */
+    private static native boolean carrierInstanceOf(Object operand, String targetInternal, String injected);
 
     /** Check {@code (targetInternal) operand} for an {@link UnknownClassCarrier}. */
     public static native void carrierCheckCast(Object operand, String targetInternal);
@@ -136,6 +148,15 @@ public final class Bridge {
     }
 
     static native Object vanillaItemKey(Object registry, Object item);
+
+    /** The vanilla item the item registry holds under {@code id}, or null. */
+    static native Object vanillaItem(Object registry, Object id);
+
+    /** The names {@code Ingredient.CODEC} writes for a list of vanilla items, or null. */
+    static native Object[] ingredientKeys(Object ingredient);
+
+    /** The ingredient {@code Ingredient.CODEC} reads from those names, or null. */
+    static native Object ingredientOfKeys(Object[] ids);
 
     private static native boolean setComponentCodec(Object builder, int source);
 
@@ -287,6 +308,62 @@ public final class Bridge {
         }
     }
 
+    /**
+     * The loot function a {@code BlockBehaviour.Properties} holds, when it is known to be the one its
+     * constructor stores. Null, with nothing counted, when it is not.
+     */
+    public static native Object blockDrops(Object builder);
+
+    /**
+     * The set {@code BlockEntityTypes.BEEHIVE} holds in {@code validBlocks}, the same object on each
+     * read, when {@code type} is that type and nothing may have changed the field unseen. Null when
+     * the read is to be counted.
+     */
+    public static native Object validBlocks(Object type);
+
+    /**
+     * Keep {@code set} as what {@link #validBlocks} answers. False when the write is to be counted:
+     * another type, a set that is no {@code HashSet}, or a field that may have changed unseen.
+     */
+    public static native boolean putValidBlocks(Object type, Object set);
+
+    /**
+     * What {@code BeaconBlockEntity.VALID_EFFECTS} holds, for the pinned accessor of
+     * {@code fabric.BeaconAccessor}: the same object on each read, or a counted read's placeholder
+     * when the field may have changed unseen.
+     */
+    public static Object validBeaconEffects() {
+        Object set = readValidBeaconEffects();
+        return set != null ? set : decaf.rt.sandbox.Boundary.countedField(
+                "net/minecraft/world/level/block/entity/BeaconBlockEntity", "VALID_EFFECTS", "Ljava/util/Set;");
+    }
+
+    /**
+     * The write of the same accessor's proxy {@code site}: {@code VALID_EFFECTS} when {@code valid},
+     * else {@code BEACON_EFFECTS}. One that is not kept is counted and refused, because the
+     * game would have stored it.
+     */
+    public static void putBeaconEffects(Object effects, boolean valid, String site) {
+        if (Placeholders.isPlaceholder(effects) || !keepBeaconEffects(effects, valid)) {
+            throw countAndRefuse("net/minecraft/world/level/block/entity/BeaconBlockEntity",
+                    valid ? "VALID_EFFECTS" : "BEACON_EFFECTS",
+                    valid ? ":Ljava/util/Set;" : ":Ljava/util/List;", site);
+        }
+    }
+
+    /** Null, with nothing counted, when the set is not known. */
+    private static native Object readValidBeaconEffects();
+
+    /** False when the write is not kept. No later access is answered then. */
+    private static native boolean keepBeaconEffects(Object effects, boolean valid);
+
+    /**
+     * {@link decaf.rt.placeholder.BlockItemRows}: keep {@code item} as the item of the mod's own
+     * {@code block}. Whether that block is known to have had no row; an operand the bridge does
+     * not model is refused.
+     */
+    public static native boolean putBlockItemRow(Object block, Object item);
+
     /** False when the call is not modelled for these operands; then nothing was written. */
     private static native boolean recordPoiStates(Object holder, Object states);
 
@@ -321,6 +398,21 @@ public final class Bridge {
     /** For {@link GameMixins#poiSetTag}: count one undelivered tag. False when it is not modelled. */
     static native boolean recordPoiTag(Object type, Object tag);
 
+    /**
+     * For {@link decaf.rt.fabric.ItemRemainders}: read {@code Item.craftingRemainingItem} of a vanilla
+     * {@code item} into {@code value[0]}, null when the item has none. False when it is not known;
+     * then {@code value} is untouched and nothing is counted.
+     */
+    public static native boolean craftingRemainder(Object item, Object[] value);
+
+    /**
+     * Keep {@code template} as that field's value, by reference, for every later read of it in this
+     * session. The caller counts the write as not delivered. False when it is not modelled for these
+     * operands, with nothing counted. The potion's value is then unknown from here on, unless
+     * {@code item} is another of the game's items.
+     */
+    public static native boolean recordCraftingRemainder(Object item, Object template);
+
     /** For {@link Placeholders#checked}: a {@code Consumable} build this session captured, so not null. */
     static native boolean consumableBuilt(Object product);
 
@@ -339,6 +431,18 @@ public final class Bridge {
      * nothing can have taken it out. False says only that it does not know, never that it is absent.
      */
     public static native boolean registryKeyPresent(long session, Object registry, Object key);
+
+    /** A number that changes whenever a mod may have written a registry ({@link RegistryViews}). */
+    static native long registryWrites();
+
+    /** Whether the block registry still has the {@code rows} entries of mods {@code session} saw. */
+    static native boolean registryViewCurrent(long session, int rows);
+
+    /**
+     * A mod begins to walk the entries of the block registry, whose order is that of identity hashes.
+     * Another launch has another one, and the report says so. False when {@code session} is over.
+     */
+    static native boolean registryWalkUnordered(long session);
 
     /** The game goes on to use a Mixin that can take ids out of a registry unseen. Never throws. */
     static native void exposeRegistryKeys();
@@ -528,9 +632,12 @@ public final class Bridge {
      * dispatch thread refuses without mutating handle tables.
      */
     private static void requireAdmitted() {
-        if (Thread.currentThread() != dispatchThread || decaf.rt.sandbox.ModThreads.inTaskWindow()) {
-            checkAdmitted();
-        }
+        if (offDispatch()) checkAdmitted();
+    }
+
+    /** Any thread but the dispatch thread, and the dispatch thread inside a {@code TaskWindow}. */
+    static boolean offDispatch() {
+        return Thread.currentThread() != dispatchThread || decaf.rt.sandbox.ModThreads.inTaskWindow();
     }
 
     static {

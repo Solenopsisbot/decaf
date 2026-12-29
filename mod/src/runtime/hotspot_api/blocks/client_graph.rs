@@ -124,6 +124,12 @@ const SHAPE: Pin = (
     "ca/fxco/moreculling/mixin/models/cullshape/BlockStateBase_cullShapeMixin",
     "d3e11fec10f0931c60ecff5166e53cb13ffc0601fe11e6786d8c468a917b17df",
 );
+// The beehive useItemOn handler reaches the same reviewed config reflection
+// as BlockStateBaseMixin. Require its own bytes and the same helper checks.
+const SUBTLE_HIVE: Pin = (
+    "einstein/subtle_effects/mixin/client/block/BeehiveBlockMixin",
+    "8bdc21b0e358fbd931e5b2135d186650d78ea114aadd56a11dc42057027ecf4e",
+);
 const SUBTLE: Pin = (
     "einstein/subtle_effects/mixin/client/block/BlockStateBaseMixin",
     "6e5308f581ff5d1138b733517e023754b44fd0e1c24f9ecc4dc74d5b7405f20c",
@@ -257,6 +263,9 @@ fn candidate(target: &str, name: &str) -> Option<(Handler, Pin)> {
     }
     if target == bases::ABSTRACT_BED {
         return (name == XAERO_BED.0).then_some((Handler::XaeroBed, XAERO_BED));
+    }
+    if target == bases::BEEHIVE {
+        return (name == SUBTLE_HIVE.0).then_some((Handler::Subtle, SUBTLE_HIVE));
     }
     if target != STATE_BASE {
         return None;
@@ -746,6 +755,13 @@ mod tests {
         for h in [Handler::Ordinary, Handler::Shape, Handler::Model] {
             assert!(!review(h).default_reflection_kept());
         }
+        assert_eq!(
+            candidate(bases::BEEHIVE, SUBTLE_HIVE.0),
+            Some((Handler::Subtle, SUBTLE_HIVE))
+        );
+        assert!(candidate(STATE_BASE, SUBTLE_HIVE.0).is_none());
+        assert!(candidate(bases::BEEHIVE, SUBTLE.0).is_none());
+        assert!(candidate(bases::BEEHIVE, &format!("{}2", SUBTLE_HIVE.0)).is_none());
         for pin in [AXIOM, MODEL, SHAPE, SUBTLE] {
             assert_eq!(candidate(STATE_BASE, pin.0).unwrap().1, pin);
             assert!(candidate(STATE, pin.0).is_none());
@@ -1108,7 +1124,8 @@ mod tests {
             ("fabric-carpet-26.3+v260915.jar", vec![CARPET_CHAIN]),
             (
                 "SubtleEffects-fabric-26.3-1.15.3.jar",
-                std::iter::once(SUBTLE)
+                [SUBTLE, SUBTLE_HIVE]
+                    .into_iter()
                     .chain(SUBTLE_HELPERS.iter().copied())
                     .collect(),
             ),

@@ -174,6 +174,7 @@ pub fn run(
                 None => horizon_native_java::verdict::verdict(ran, failures.len(), counted),
             };
             let (registrations, unordered) = crate::bridge::registration_order::report(s);
+            let (random_sources, timing_dependent) = crate::bridge::launch_notes::report(s);
             serde_json::json!({
                 "status": "ok",
                 "runtime": "hotspot",
@@ -191,6 +192,9 @@ pub fn run(
                 "reentrant_bridge_refusals": reentrant,
                 "registrations": registrations,
                 "registration_order_unknown": unordered,
+                // Counted nowhere (`bridge/launch_notes.rs`).
+                "random_sources": random_sources,
+                "timing_dependent": timing_dependent,
                 "listeners": s.backend.host().listener_registrations().count(),
                 "game_listeners": serde_json::json!({
                     "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
@@ -232,6 +236,7 @@ fn load(
     let mut failures = Vec::new();
     let mut failed_classes = Vec::new();
     for entry in entrypoints {
+        bridge::launch_notes::entrypoint(Some(format!("neoforge {}", entry.class)));
         match construct(env, jar, &entry.class, server) {
             Ok(()) => ran += 1,
             Err(e) => {
@@ -240,6 +245,7 @@ fn load(
             }
         }
     }
+    bridge::launch_notes::entrypoint(None);
     phases.push(phase(jar, server, "entrypoints", failures));
     if ran > 0 {
         phases.extend(finish(env, jar, server, &failed_classes));
@@ -342,9 +348,9 @@ pub fn construct(
         }
     }
     active(id, || {
-        env.call_static_method(DRIVER, "construct",
+        bridge::mod_call(|| env.call_static_method(DRIVER, "construct",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
-        &[(&name).into(), (&desc).into(), (&bus).into(), (&container).into(), (&dist).into()])
+        &[(&name).into(), (&desc).into(), (&bus).into(), (&container).into(), (&dist).into()]))
         .map(|_| ()).map_err(|_| java_error(env))
     })
 }
@@ -353,12 +359,14 @@ fn inject(env: &mut JNIEnv, jar: &NativeJar, id: &str, server: bool) -> Result<(
     for class in jar.neoforge_subscriber_classes(id, server) {
         local_frame(env, |env| {
             let name = env.new_string(&class).map_err(|e| e.to_string())?;
-            env.call_static_method(
-                DRIVER,
-                "initialize",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                &[(&name).into()],
-            )
+            bridge::mod_call(|| {
+                env.call_static_method(
+                    DRIVER,
+                    "initialize",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[(&name).into()],
+                )
+            })
             .map_err(|_| java_error(env))?;
             Ok(())
         })?;
@@ -372,15 +380,16 @@ fn call_listener(env: &mut JNIEnv, listener: &BusListener, event: &JObject) -> R
     let (method, receiver) = match &listener.callback {
         ListenerCallback::Indy { .. } => {
             let consumer = retained(&listener.consumer)?;
-            return env
-                .call_static_method(
+            return bridge::mod_call(|| {
+                env.call_static_method(
                     DRIVER,
                     "accept",
                     "(Ljava/lang/Object;Ljava/lang/Object;)V",
                     &[consumer.as_obj().into(), event.into()],
                 )
-                .map(|_| ())
-                .map_err(|_| java_error(env));
+            })
+            .map(|_| ())
+            .map_err(|_| java_error(env));
         }
         ListenerCallback::Object { method, receiver } => (method, Some(retained(receiver)?)),
         ListenerCallback::Static { method } => (method, None),
@@ -392,9 +401,9 @@ fn call_listener(env: &mut JNIEnv, listener: &BusListener, event: &JObject) -> R
         .map_err(|e| e.to_string())?;
     let null = JObject::null();
     let target = receiver.as_ref().map_or(&null, |r| r.as_obj());
-    env.call_static_method(DRIVER, "invoke",
+    bridge::mod_call(|| env.call_static_method(DRIVER, "invoke",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
-        &[(&owner).into(), (&name).into(), (&desc).into(), target.into(), event.into()])
+        &[(&owner).into(), (&name).into(), (&desc).into(), target.into(), event.into()]))
         .map(|_| ()).map_err(|_| java_error(env))
 }
 
@@ -447,12 +456,14 @@ fn run_work(env: &mut JNIEnv, jar: &NativeJar, errors: &mut Vec<String>) {
                 let Some(pin) = pin else {
                     return Err("missing deferred work runner".into());
                 };
-                env.call_static_method(
-                    DRIVER,
-                    "runWork",
-                    "(Ljava/lang/Runnable;Ljava/util/concurrent/CompletableFuture;)V",
-                    &[pin.runner.as_obj().into(), pin.future.as_obj().into()],
-                )
+                bridge::mod_call(|| {
+                    env.call_static_method(
+                        DRIVER,
+                        "runWork",
+                        "(Ljava/lang/Runnable;Ljava/util/concurrent/CompletableFuture;)V",
+                        &[pin.runner.as_obj().into(), pin.future.as_obj().into()],
+                    )
+                })
                 .map(|_| ())
                 .map_err(|_| java_error(env))
             });
@@ -466,15 +477,16 @@ fn run_work(env: &mut JNIEnv, jar: &NativeJar, errors: &mut Vec<String>) {
 fn register_attachments(env: &mut JNIEnv, failures: &mut Vec<String>) {
     for entry in bridge::with(|s| s.backend.host().take_attachment_registrations()) {
         let result = retained(&entry.supplier).and_then(|supplier| {
-            let object = match env
-                .call_static_method(
+            let made = bridge::mod_call(|| {
+                env.call_static_method(
                     DRIVER,
                     "attachmentType",
                     "(Ljava/lang/Object;)Ljava/lang/Object;",
                     &[supplier.as_obj().into()],
                 )
-                .and_then(|v| v.l())
-            {
+            })
+            .and_then(|v| v.l());
+            let object = match made {
                 Ok(object) => object,
                 Err(_) => {
                     let (why, refusal) = rethrow(env)?;

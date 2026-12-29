@@ -310,6 +310,17 @@ const BASES: &[Base] = &[
         default: &[("FACING", "up")],
         registers: 2,
     },
+    // BeehiveBlock.createBlockStateDefinition adds HONEY_LEVEL and FACING (0..20).
+    // BeehiveBlock(Properties) 0..2 calls BaseEntityBlock, then 5..41 registers any()
+    // with HONEY_LEVEL=0 and FACING=north.
+    Base {
+        class: BEEHIVE,
+        properties: &["LEVEL_HONEY", "HORIZONTAL_FACING"],
+        // getstatic BeehiveBlock.HONEY_LEVEL (7) and FACING (13).
+        reads: &[(BEEHIVE, "HONEY_LEVEL", &[]), (BEEHIVE, "FACING", &[])],
+        default: &[("LEVEL_HONEY", "0"), ("HORIZONTAL_FACING", "north")],
+        registers: 2,
+    },
     // VegetationBlock.<init> only calls Block (0..2). It has no field, <clinit>,
     // interface or createBlockStateDefinition (javap -p -c 26.3).
     Base {
@@ -405,6 +416,7 @@ pub(super) fn registers_only_in_constructors(class: &str) -> bool {
             | STAIR
             | WALL
             | SHULKER
+            | BEEHIVE
             | DOUBLE_PLANT
             | VEGETATION
             | LANTERN
@@ -490,9 +502,21 @@ const ALIASES: &[(&str, &str, &str, &str, &str)] = &[
     (VINE, "EAST", BOOLEAN, PIPE, "EAST"),
     (VINE, "SOUTH", BOOLEAN, PIPE, "SOUTH"),
     (VINE, "WEST", BOOLEAN, PIPE, "WEST"),
-    // BeehiveBlock.<clinit> 6..9. Its FACING is not answered here.
+    // BeehiveBlock.<clinit> 0..9.
+    (BEEHIVE, "FACING", ENUM, HORIZONTAL, "FACING"),
     (BEEHIVE, "HONEY_LEVEL", INTEGER, PROPERTIES, "LEVEL_HONEY"),
 ];
+
+/// Whether `field` is a static its owner declares and whose one store, in the owner's `<clinit>`,
+/// copies a `BlockStateProperties` value: the [`ALIASES`] rows with that source.
+pub(super) fn copies_property(field: &MethodRef) -> bool {
+    ALIASES.iter().any(|&(owner, name, descriptor, source, _)| {
+        owner == field.owner
+            && name == field.name
+            && descriptor == field.descriptor
+            && source == PROPERTIES
+    })
+}
 
 /// The captured BlockStateProperties value a base's static alias holds, under
 /// the same conditions as [`StdHost::block_property_alias`]: the exact typed
@@ -534,6 +558,22 @@ pub(super) fn alias(host: &StdHost, mixed: Mixed<'_>, field: &MethodRef) -> Opti
     let class = StdHost::typed_property_class(name)?;
     (descriptor == format!("L{class};"))
         .then(|| Value::Host(HostRef::new(HostKind::BlockStateProperty, name)))
+}
+
+/// Whether the two statics BeehiveBlock's own createBlockStateDefinition reads still hold what
+/// its `<clinit>` copied into them, under Mixins the class-wide rule refuses
+/// ([`StdHost::game_copied_static_kept`]). The class declares both itself, so nothing a Mixin adds
+/// above it can shadow them. The classes they are copied from keep their own question ([`alias`]).
+pub(super) fn beehive_statics_kept(host: &StdHost) -> bool {
+    [("HONEY_LEVEL", INTEGER), ("FACING", ENUM)]
+        .iter()
+        .all(|&(name, descriptor)| {
+            host.game_copied_static_kept(&MethodRef {
+                owner: BEEHIVE.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            })
+        })
 }
 
 /// The vanilla classes a [`StdHost::block_property_alias`] value passes

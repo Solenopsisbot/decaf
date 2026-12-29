@@ -114,6 +114,7 @@ public final class PluginCalls {
     /** A plugin window of class {@code plugin} (binary name) starts on this thread. */
     public static void enter(String plugin) {
         DEPTH.get()[0]++;
+        GameTouch.enter("plugin", plugin);
         Listener current = listener;
         if (current != null) current.enter(plugin);
     }
@@ -127,7 +128,10 @@ public final class PluginCalls {
     /** The window {@link #enter} last opened on this thread ends (normally or by a throw). */
     public static void exit() {
         int[] depth = DEPTH.get();
-        if (depth[0] > 0) depth[0]--;
+        if (depth[0] > 0) {
+            depth[0]--;
+            GameTouch.exit();
+        }
         Listener current = listener;
         if (current != null) current.exit();
     }

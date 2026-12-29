@@ -65,6 +65,15 @@ fn jar_index_answers_what_url_class_loader_answers() {
 
 #[test]
 fn fabric_parent_first_matches_reference() {
+    run_probe("fabric", "ParentFirstProbe", "identical");
+}
+
+#[test]
+fn first_game_requests_keep_their_stage_across_threads() {
+    run_probe("sandbox", "GameTouchProbe", "passed");
+}
+
+fn run_probe(package: &str, probe: &str, expected: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let java = root.join("java");
     let scratch = root
@@ -73,7 +82,7 @@ fn fabric_parent_first_matches_reference() {
         .parent()
         .unwrap()
         .join("scratch")
-        .join(format!("parent-first-{}", std::process::id()));
+        .join(format!("{probe}-{}", std::process::id()));
     let classes = scratch.join("classes");
     std::fs::create_dir_all(&classes).unwrap();
     let javac = Command::new("javac")
@@ -81,8 +90,7 @@ fn fabric_parent_first_matches_reference() {
         .arg(&java)
         .arg("-d")
         .arg(&classes)
-        .arg(java.join("decaf/rt/fabric/FabricClassLoader.java"))
-        .arg(java.join("decaf/rt/fabric/fixtures/ParentFirstProbe.java"))
+        .arg(java.join(format!("decaf/rt/{package}/fixtures/{probe}.java")))
         .output()
         .expect("javac");
     assert!(
@@ -93,7 +101,7 @@ fn fabric_parent_first_matches_reference() {
     let out = Command::new("java")
         .arg("-cp")
         .arg(&classes)
-        .arg("decaf.rt.fabric.ParentFirstProbe")
+        .arg(format!("decaf.rt.{package}.{probe}"))
         .output()
         .expect("java");
     let _ = std::fs::remove_dir_all(&scratch);
@@ -105,5 +113,5 @@ fn fabric_parent_first_matches_reference() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     eprintln!("{stdout}");
-    assert!(stdout.contains("identical"), "{stdout}");
+    assert!(stdout.contains(expected), "{stdout}");
 }

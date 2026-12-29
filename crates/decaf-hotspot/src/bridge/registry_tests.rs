@@ -314,3 +314,90 @@ fn keyed_registration_keeps_identity_and_counts_unknown_settings() {
     let other = state.java_object("demo/Item").unwrap();
     assert!(!route.returns_registered_object(&other, &args));
 }
+
+/// 26.3's `WoodType.register` and `BlockSetType.register` return their argument, and the two codec
+/// setters of a component builder return the builder. The calls stay counted, and any other
+/// counted call still answers its placeholder.
+#[test]
+fn counted_calls_that_return_an_operand_answer_it() {
+    use super::{RouteKind, RouteSpec, placeholder_call, placeholder_value};
+
+    const TYPE: &str = "net/minecraft/core/component/DataComponentType";
+    const BUILDER: &str = "net/minecraft/core/component/DataComponentType$Builder";
+    const CODEC: &str = "com/mojang/serialization/Codec";
+    const STREAM: &str = "net/minecraft/network/codec/StreamCodec";
+    let member = |owner: &str, name: &str, descriptor: String| MethodRef {
+        owner: owner.into(),
+        name: name.into(),
+        descriptor,
+    };
+    let route = |kind, member| RouteSpec { kind, member };
+    let [wood, set] = ["WoodType", "BlockSetType"]
+        .map(|name| format!("net/minecraft/world/level/block/state/properties/{name}"));
+    let mut state = State::new(StdHost::with_counted_history(), Facts::default())
+        .with_routes([
+            route(
+                RouteKind::Static,
+                member(&wood, "register", format!("(L{wood};)L{wood};")),
+            ),
+            route(
+                RouteKind::Static,
+                member(&set, "register", format!("(L{set};)L{set};")),
+            ),
+            route(
+                RouteKind::Static,
+                member(&wood, "other", format!("(L{wood};)L{wood};")),
+            ),
+            route(
+                RouteKind::Static,
+                member(TYPE, "builder", format!("()L{BUILDER};")),
+            ),
+            route(
+                RouteKind::Virtual,
+                member(BUILDER, "persistent", format!("(L{CODEC};)L{BUILDER};")),
+            ),
+            route(
+                RouteKind::Virtual,
+                member(
+                    BUILDER,
+                    "networkSynchronized",
+                    format!("(L{STREAM};)L{BUILDER};"),
+                ),
+            ),
+        ])
+        .unwrap();
+    state.ensure_models_bound().unwrap();
+    let route = |state: &State, id| std::sync::Arc::clone(state.route(id).unwrap());
+    for (id, class, answered) in [(0, &wood, true), (1, &set, true), (2, &wood, false)] {
+        let made = state.java_object(class).unwrap();
+        let route = route(&state, id);
+        let before = state.host().unknown_host_call_count();
+        let answer = state
+            .backend
+            .dispatch(&route, None, std::slice::from_ref(&made), &[])
+            .unwrap();
+        assert_eq!(answer == made, answered, "{:?}", route.member);
+        assert_eq!(placeholder_call(&answer).is_none(), answered);
+        assert_eq!(state.host().unknown_host_call_count(), before + 1);
+        // The game throws for a null type.
+        if let Ok(answer) = state
+            .backend
+            .dispatch(&route, None, &[Value::Ref(None)], &[])
+        {
+            assert!(placeholder_call(&answer).is_some());
+        }
+    }
+    let factory = route(&state, 3);
+    let builder = state.backend.dispatch(&factory, None, &[], &[]).unwrap();
+    for (id, codec) in [(4, CODEC), (5, STREAM)] {
+        let setter = route(&state, id);
+        let unknown = placeholder_value(&member("demo/Host", "codec", format!("()L{codec};")));
+        let before = state.host().unknown_host_call_count();
+        let answer = state
+            .backend
+            .dispatch(&setter, Some(&builder), &[unknown], &[])
+            .unwrap();
+        assert_eq!(answer, builder);
+        assert_eq!(state.host().unknown_host_call_count(), before + 1);
+    }
+}

@@ -94,6 +94,7 @@ pub(super) fn invoke<const N: usize>(
     // A route linked since the model session was built binds now, before the
     // route is read.
     state.ensure_models_bound()?;
+    state.translations.close();
     // w1220 P5 re-check (R-P1-2): before any answer path.
     if let Some(route) = state.routes.get(id) {
         state.backend.note_hooked_route_entry(route);
@@ -366,9 +367,43 @@ macro_rules! lane {
                             return Ok(stream);
                         }
                     }
+                    if super::registry_views::candidate(&route) && recv != 0 && args.len() == route.params.len() {
+                        let registry = handle(&s.handles, recv)?.clone();
+                        let argument = match args.as_slice() {
+                            &[id] => Some(value(&s.handles, b'L', id)?),
+                            _ => None,
+                        };
+                        if let Some(view) = s.registry_view(env, &route, Some(&registry), argument.as_ref())? {
+                            return Ok(view);
+                        }
+                    }
+                    if super::empty_stack::candidate(&route) && recv == 0
+                        && let Some(answer) = s.empty_stack_field(env, &route)?
+                    {
+                        return Ok(answer);
+                    }
+                    if super::particles::candidate(&route) && recv == 0 && args.len() == route.params.len() {
+                        let mut values = Vec::with_capacity(args.len());
+                        for (&ty, &raw) in route.param_codes.iter().zip(args.iter()) {
+                            values.push(value(&s.handles, ty, raw)?);
+                        }
+                        if let Some(particle) = s.fabric_particle(&route, &values) {
+                            return Ok(particle);
+                        }
+                    }
                     if super::block_entities::constructor(&route) && s.registry_initialization == Some(true)
                         && s.supports_transfer_api() {
                         s.require_initialized("net/minecraft/core/Holder$Reference")?;
+                    }
+                    if super::registration_effects::registration_route(&route) {
+                        let mut inputs = Vec::with_capacity(args.len());
+                        for (&code, &raw) in route.param_codes.iter().zip(&args) {
+                            inputs.push(value(&s.handles, code, raw)?);
+                        }
+                        let receiver = if recv == 0 { None } else { Some(handle(&s.handles, recv)?.clone()) };
+                        s.refuse_string_value(env, &route, receiver.as_ref(), &inputs, |env, index| {
+                            object_for_id(env, args[index])
+                        })?;
                     }
                     let arrays = s.lane_arrays(env, &route, args)?;
                     let answer = if route.member.owner == super::COMPONENT_BUILDER && route.member.name == "persistent"
@@ -403,7 +438,8 @@ macro_rules! lane {
                         for (&code, &raw) in route.param_codes.iter().zip(&args) {
                             inputs.push(value(&s.handles, code, raw)?);
                         }
-                        if let Some(registration) = s.retain_registration(env, &route, &inputs, Some(&args), &answer)? {
+                        let receiver = if recv == 0 { None } else { Some(handle(&s.handles, recv)?.clone()) };
+                        if let Some(registration) = s.retain_registration(env, &route, receiver.as_ref(), &inputs, Some(&args), &answer)? {
                             return Ok(Produced::Registration(registration, answer));
                         }
                     }
@@ -445,7 +481,7 @@ macro_rules! lane {
                     }
                     return Ok(Produced::StreamCodec(answer, Arc::clone(&route.result), captures));
                 }
-                if matches!(route.member.name.as_str(), "uniformFields" | "settingsCodec") && recv == 0
+                if matches!(route.member.name.as_str(), "uniformFields" | "commonFields" | "settingsCodec") && recv == 0
                     && let [instance] = args.as_slice()
                     && let Some(result) = s.counted_record_fields(env, &route, *instance, &answer)?
                 {
@@ -468,6 +504,21 @@ macro_rules! lane {
                     if let Some(result) = s.converter_read(env, &route, s.handles.get(recv), &answer)? {
                         return Ok(result);
                     }
+                }
+                if let &[_, fallback] = args.as_slice()
+                    && let Some(value) = s.handles.get(fallback)
+                    && super::empty_stack::answered_boxed_fallback(
+                        &route,
+                        s.handles.get(recv),
+                        value,
+                        &answer,
+                    )
+                {
+                    let original = object_for_id(env, fallback)?;
+                    if original.is_null() {
+                        return Err(Fail::Refuse("collected handle".into()));
+                    }
+                    return Ok(Produced::GlobalObject(original));
                 }
                 // The receiver arrives as its handle ID (0 for a static field).
                 Ok(super::produced(s, &route, id, Some(recv), answer))

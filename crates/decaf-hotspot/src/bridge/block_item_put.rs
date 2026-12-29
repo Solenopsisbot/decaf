@@ -6,11 +6,29 @@
 //! is dropped, and the host keeps the new one (`StdHost::put_block_item`). The host knows the
 //! constructor's block and the selected Mixins. This module asks the JVM what the mod's classes
 //! override: the item's `getBlock`, which names the key, and what `HashMap.put` calls on the block.
+//!
+//! Fabric's `BlockItemTracker` makes the same call for every registered `BlockItem`. An item with a
+//! `registerBlocks` of its own (Farmer's Delight's tomato seeds) then runs that method inside
+//! `Registry.register`, so the bridge runs it there too ([`write_rows`]), with a map that takes the
+//! rows of a mod's own blocks and refuses everything else (`placeholder/BlockItemRows.java`). An
+//! item whose constructor or `getBlock` is not vanilla's is not run: the host gives up vanilla's
+//! rows instead.
 
 use super::*;
+use horizon_native_java::vanilla_block_item::is_vanilla_block_item_class;
 
 const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
 const GET_BLOCK: [(&str, &str); 1] = [("getBlock", "()Lnet/minecraft/world/level/block/Block;")];
+const ROW_METHODS: [(&str, &str); 2] = [
+    (
+        "registerBlocks",
+        "(Ljava/util/Map;Lnet/minecraft/world/item/Item;)V",
+    ),
+    GET_BLOCK[0],
+];
+const ROWS: &str = "decaf/rt/placeholder/BlockItemRows";
+/// Whether a session has an item in [`State::row_writers`]: asked after every bridge call.
+static PENDING: AtomicBool = AtomicBool::new(false);
 const KEY_METHODS: [(&str, &str); 2] = [("hashCode", "()I"), ("equals", "(Ljava/lang/Object;)Z")];
 
 /// Whether `object`'s class has its own version of one of `base`'s `methods`. HotSpot gives an
@@ -32,7 +50,7 @@ pub(super) fn overrides(
 }
 
 /// The internal names of `object`'s class and its superclasses, without `Object`.
-fn class_chain(env: &mut JNIEnv, object: &JObject) -> Result<Vec<String>, Fail> {
+pub(super) fn class_chain(env: &mut JNIEnv, object: &JObject) -> Result<Vec<String>, Fail> {
     let mut names = Vec::new();
     let mut class = env.get_object_class(object)?;
     while let Some(parent) = env.get_superclass(&class)? {
@@ -49,7 +67,184 @@ fn class_chain(env: &mut JNIEnv, object: &JObject) -> Result<Vec<String>, Fail> 
     Ok(names)
 }
 
+/// Whether registering `object` may write rows of `Item.BY_BLOCK` under other blocks than the ones
+/// its constructor was given: it is a `BlockItem` whose class has a mod's own `registerBlocks`,
+/// which Fabric's `BlockItemTracker` calls (Farmer's Delight's tomato seeds), or `getBlock`.
+fn writes_own_rows(env: &mut JNIEnv, object: &JObject) -> Result<bool, Fail> {
+    let mut class = env.get_object_class(object)?;
+    let mut own = false;
+    loop {
+        let name = JString::from(
+            env.call_method(&class, "getName", "()Ljava/lang/String;", &[])?
+                .l()?,
+        );
+        let vanilla = is_vanilla_block_item_class(&string_value(env, &name)?.replace('.', "/"));
+        env.delete_local_ref(name)?;
+        if vanilla {
+            let answer = own && overrides(env, object, &class, &ROW_METHODS)?;
+            env.delete_local_ref(class)?;
+            return Ok(answer);
+        }
+        own = true;
+        let parent = env.get_superclass(&class)?;
+        env.delete_local_ref(class)?;
+        match parent {
+            Some(parent) => class = parent,
+            None => return Ok(false),
+        }
+    }
+}
+
+/// Run the own `registerBlocks` of the items just registered, as `BlockItemTracker` does inside the
+/// registration. What the mod's method throws leaves the registration, as in the game.
+pub(super) fn write_rows(env: &mut JNIEnv) -> Result<(), Fail> {
+    if !PENDING.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let items = with_active_state(|state| {
+        PENDING.store(false, Ordering::Relaxed);
+        Ok(std::mem::take(&mut state.row_writers))
+    })?;
+    for item in items {
+        let run = write_rows_of(env, &item);
+        if !matches!(run, Ok(true)) {
+            with_active_state(|state| {
+                state.backend.host().doubt_vanilla_block_items();
+                Ok(())
+            })?;
+        }
+        run?;
+    }
+    Ok(())
+}
+
+/// Whether every row the method wrote is known.
+fn write_rows_of(env: &mut JNIEnv, item: &GlobalRef) -> Result<bool, Fail> {
+    let map = env
+        .call_static_method(ROWS, "create", "()Ljava/lang/Object;", &[])?
+        .l()?;
+    let operands = [JValue::Object(&map), JValue::Object(item.as_obj())];
+    env.call_method(item, ROW_METHODS[0].0, ROW_METHODS[0].1, &operands)?;
+    Ok(!env.call_method(&map, "refused", "()Z", &[])?.z()?)
+}
+
+/// `Bridge.putBlockItemRow(block, item)`.
+pub(super) extern "system" fn put_row<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    block: JObject<'l>,
+    item: JObject<'l>,
+) -> jboolean {
+    worker_boundary(&mut env, 0, |env| {
+        match retrying(env, |state, env| state.put_row(env, &block, &item)) {
+            Ok(first) => jboolean::from(first),
+            Err(fail) => {
+                native_failure(env, fail, |_| "Item.BY_BLOCK.put".into());
+                0
+            }
+        }
+    })
+}
+
 impl State {
+    /// Before the answer of a registration with the operands `args` goes back to the mod: an item
+    /// that may write other rows ([`writes_own_rows`]) is left for [`write_rows`], or the host
+    /// gives up vanilla's rows. `registered`: the host recorded the registration.
+    pub(super) fn doubt_rows_of(
+        &mut self,
+        env: &mut JNIEnv,
+        args: &[Value],
+        registered: bool,
+    ) -> Result<(), Fail> {
+        for arg in args.iter().filter(|arg| java_allocated(arg)) {
+            let Some(id) = self.handles.id(arg) else {
+                self.backend.host().doubt_vanilla_block_items();
+                continue;
+            };
+            let object = self.object_for(env, id)?;
+            if object.is_null() {
+                self.backend.host().doubt_vanilla_block_items();
+            } else if writes_own_rows(env, &object)? {
+                if registered && self.rows_run(env, arg, &object)? {
+                    self.row_writers.push(env.new_global_ref(&object)?);
+                    PENDING.store(true, Ordering::Relaxed);
+                } else {
+                    self.backend.host().doubt_vanilla_block_items();
+                }
+            }
+            env.delete_local_ref(object)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `item`'s own `registerBlocks` can run: what it inherits files the block that
+    /// `BlockItem`'s constructor was given, a mod's own.
+    fn rows_run(&mut self, env: &mut JNIEnv, item: &Value, object: &JObject) -> Result<bool, Fail> {
+        // The tracker is part of the pinned registry sync, which adds it in the bootstrap.
+        if !self.delayed_freeze
+            || !self.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+        {
+            return Ok(false);
+        }
+        let Ok(block) = self.backend.host().check_block_item_rows(item) else {
+            return Ok(false);
+        };
+        // Also caches the class.
+        if !java_allocated(&block) || !self.is_instance_of(env, object, BLOCK_ITEM)? {
+            return Ok(false);
+        }
+        let block_item = <&JClass>::from(self.jclasses[BLOCK_ITEM].as_obj());
+        if overrides(env, object, block_item, &GET_BLOCK)? {
+            return Ok(false);
+        }
+        let Some(id) = self.handles.id(&block) else {
+            return Ok(false);
+        };
+        let key = self.object_for(env, id)?;
+        let plain = !key.is_null() && self.plain_key(env, &key)?;
+        env.delete_local_ref(key)?;
+        Ok(plain)
+    }
+
+    /// Whether a `HashMap` finds `block` by its identity alone, running none of a mod's code.
+    pub(super) fn plain_key(&mut self, env: &mut JNIEnv, block: &JObject) -> Result<bool, Fail> {
+        let object = env.find_class("java/lang/Object")?;
+        // A full bucket orders `Comparable` keys by their own `compareTo`.
+        let plain = !overrides(env, block, &object, &KEY_METHODS)?
+            && !self.is_instance_of(env, block, "java/lang/Comparable")?;
+        env.delete_local_ref(object)?;
+        let classes = class_chain(env, block)?;
+        Ok(plain && self.backend.host().keyed_by_identity(&classes))
+    }
+
+    /// A mod's `Item.BY_BLOCK.put(block, item)`: keep the row. Whether the block had none before.
+    fn put_row(&mut self, env: &mut JNIEnv, block: &JObject, item: &JObject) -> Result<bool, Fail> {
+        let refuse = || Fail::Refuse("Item.BY_BLOCK.put of a row the host cannot keep".into());
+        if block.is_null() || item.is_null() {
+            return Err(refuse());
+        }
+        let key = self.decode_value(env, block, "Lnet/minecraft/world/level/block/Block;")?;
+        let value = self.decode_value(env, item, "Lnet/minecraft/world/item/Item;")?;
+        let Some(id) = self.handles.id(&value) else {
+            return Err(refuse());
+        };
+        if !java_allocated(&key)
+            || !java_allocated(&value)
+            || !self.is_instance_of(env, block, "net/minecraft/world/level/block/Block")?
+            || !self.is_instance_of(env, item, "net/minecraft/world/item/Item")?
+            || !self.plain_key(env, block)?
+        {
+            return Err(refuse());
+        }
+        let first = self.backend.host().block_has_no_item(&key);
+        // The map holds the item for as long as the game runs.
+        self.pin_for_session(env, id, item)?;
+        self.backend.host().put_block_item(&value, &key);
+        self.backend.host_calls += 1;
+        Ok(first)
+    }
+
     /// Make the write if this call is the supported one. `false` changed nothing: the call's own
     /// route then refuses the unknown map.
     pub(super) fn block_item_put(
@@ -99,15 +294,9 @@ impl State {
             return decline("block object");
         }
         let block_item = <&JClass>::from(self.jclasses[BLOCK_ITEM].as_obj());
-        let object = env.find_class("java/lang/Object")?;
-        // A full bucket orders `Comparable` keys by their own `compareTo`.
-        let plain = !overrides(env, recv, block_item, &GET_BLOCK)?
-            && !overrides(env, &key, &object, &KEY_METHODS)?
-            && !self.is_instance_of(env, &key, "java/lang/Comparable")?;
-        let classes = class_chain(env, &key)?;
-        env.delete_local_ref(object)?;
+        let plain = !overrides(env, recv, block_item, &GET_BLOCK)? && self.plain_key(env, &key)?;
         env.delete_local_ref(key)?;
-        if !plain || !self.backend.host().keyed_by_identity(&classes) {
+        if !plain {
             return decline("key or method overrides");
         }
         // The map holds the item for as long as the game runs.

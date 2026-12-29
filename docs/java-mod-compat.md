@@ -709,7 +709,8 @@ generation moves on at `restoreFrom` and at logout, as a new `ServerPlayer` woul
   keep no stack, on HotSpot (FallingTree's, by its classes' SHA-256): the item, its live tags, its durability and
   whether it is the right tool for an oak log (`facade_break_hand.rs`). `isInvisibleTo(player)` between listed players follows
   vanilla's order (a spectating viewer, a shared team that sees friendly invisibles, the target's flag) from facts read
-  the same way (`facade_visibility.rs`); one it needs and the game did not settle refuses. During an attack on a `minecraft:item_frame` or `minecraft:glow_item_frame`, the target's `getItem()`,
+  the same way (`facade_visibility.rs`); one it needs and the game did not settle refuses. `isSpectator()` of any
+  listed player is that player's own mode from the same facts; an unread mode refuses rather than answering false. During an attack on a `minecraft:item_frame` or `minecraft:glow_item_frame`, the target's `getItem()`,
   `isNoGravity()`, `isInvisible()` and `isInvulnerable()` are what the game read as the attack started, and on HotSpot
   the target is an `ItemFrame` or `GlowItemFrame` itself (`facade_frame.rs`). The target's
   `setInvisible` reaches the game as the listener returns, before its answer cancels the attack, and `isInvisible()`

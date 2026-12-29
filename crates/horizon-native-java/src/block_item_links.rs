@@ -143,6 +143,12 @@ impl StdHost {
         if same_java_object(item, value) != Some(true) {
             return Err("item identity");
         }
+        self.block_item_target(item)
+    }
+
+    /// The mod's own block `item` was built for, while no selected Mixin may change what
+    /// `BlockItem` does with it.
+    fn block_item_target(&self, item: &Value) -> Result<Value, &'static str> {
         let key = jar_object::object_key(item).ok_or("item key")?;
         let block = self
             .item_blocks
@@ -163,6 +169,26 @@ impl StdHost {
             return Err("BY_BLOCK initialization or field");
         }
         Ok(block.clone())
+    }
+
+    /// The block `BlockItem.registerBlocks` files the registered `item` under, when Fabric's
+    /// `BlockItemTracker` calls it. The conditions are [`Self::check_block_item_put`]'s.
+    pub fn check_block_item_rows(&self, item: &Value) -> Result<Value, &'static str> {
+        self.block_item_target(item)
+    }
+
+    /// Whether the mod's own `block` had no row in `Item.BY_BLOCK` so far: no `BlockItem` was built
+    /// for it and none was filed under it.
+    pub fn block_has_no_item(&self, block: &Value) -> bool {
+        !self.vanilla_rows_written()
+            && self.derived_kept(derived_answers::Derived::BlockItems)
+            && jar_object::object_key(block).is_some_and(|key| {
+                !self.block_items.contains_key(key) && !self.own_block_given(key)
+            })
+            && !self
+                .item_blocks
+                .values()
+                .any(|other| same_java_object(other, block) != Some(false))
     }
 
     /// Whether no selected Mixin gives one of `classes`, a block's class and its superclasses,

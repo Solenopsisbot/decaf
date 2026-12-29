@@ -200,6 +200,8 @@ The same three deferred defaults also apply to `DataComponentPatch.CODEC`, still
 
 The inherited loot helper `UniformContainerBase.uniformFields` stays counted. On a verified DFU builder instance it can supply a fresh parent product of four record builders, in the order used by the game. Each field is opaque. Getting its keys, formatting it, encoding or decoding reaches a refusal for the original helper. The only supported alias is `SingleEntryContainerBase`.
 
+`LootItemConditionalFunction.commonFields` likewise stays counted. On the pinned Fabric surface, with complete Mixin selection and no edits on the helper or `LootItemCondition`, the real DFU instance groups a single opaque condition builder. This lets a mod assemble its own loot function codec. Keys, names, encoding and decoding still refuse, even if the input would omit the condition.
+
 `Structure.settingsCodec` stays counted too. The game method passes a static `MapCodec` and a getter to `forGetter`, so each call makes a new `RecordCodecBuilder` and never reads its instance argument. On a verified DFU builder instance the bridge returns a fresh parent builder over one opaque field, which registration can compose. Its keys, name, encoding and decoding refuse against the original call. Null or foreign instances, unpinned facts and calls through any other owner still refuse at return.
 
 A separate weighted spawn registration also uses the pinned `MapCodec.forGetter` plan. It keeps four independent counts for `WeightedList.codec(MapCodec)` on the actual cached `SpawnerData.CODEC`, `WeightedList.builder()`, `WeightedList.Builder.build()` and `Codec.optionalFieldOf(String, default)`. A builder cannot accept additions. The final weighted list stays a marked placeholder bound to the counted call. When the exact codec and a fresh builder's result meet in the same pinned session, the optional field captures the two unknowns and its name. Only the record getter is available. Reads, conversions and unverified operands still refuse, and a second call with a different map codec cannot reuse the first call's permission.
@@ -221,6 +223,17 @@ The existing attachment model identifies `CompoundTag.CODEC` as a non-null base.
 `StructurePoolElement.CODEC` (Lithostitched's `AddTemplatePoolElementsModifier` and `DelegatingConfig`) admits the same three defaults and nothing else. Its 26.3 initializer stores a `MapCodecCodec` from `byNameCodec().dispatch(...)`. C2ME's `MixinStructurePoolElement` replaces that with its own `SynchronizedCodec` around it, which declares only `decode` and `encode`. Both are non-null and have DFU's `fieldOf`, `optionalFieldOf` and `listOf`, so the answer is the same whether or not the launch knows that the Mixin was applied. Names and data differ, and refuse. The check is `game_pool_element_codec_kept`. C2ME's Mixin and `SynchronizedCodec` are known by their SHA-256. Changed bytes, a config plugin that may edit the class, a Mixin on `SynchronizedCodec`, unseen Mixins on either class or any other Mixin that does more than read leave an ordinary counted placeholder. Each read counts.
 
 `Structure.CODEC`, `Biome$TemperatureModifier.CODEC`, `BiomeSpecialEffects$GrassColorModifier.CODEC`, `Timeline.CODEC`, `EnvironmentAttributeMap.CODEC` and `MaterialRule.HOLDER_CODEC` (Lithostitched's modifiers, from `RemoveStructureSetEntriesModifier` on) admit the same three defaults and nothing else, with the `game_static_exact` check. Their 26.3 initializers store a `RegistryFileCodec` (structure, material rule), a `RegistryFixedCodec` (timeline), an `EnumCodec` (the two modifiers) and DFU's `RecursiveCodec`. None declares or inherits an override of a default. Each read counts. Names, mappings, default values and data refuse. `Structure` and `Timeline` have the pinned dataflow of `CODEC` in their `<clinit>`: Not Enough Crashes and Villages & Pillages wrap `Structure.generate`, and Lithostitched makes `Timeline.tracks` mutable. Neither reaches the codec. `PoolAliasBinding.CODEC` and `EnvironmentAttributes.CODEC` have no permission. Lithostitched passes them to `Codec.list` and `Codec.dispatchedMap`, whose record constructors only store them.
+
+Farmer's Delight builds its cooking pot recipe display with the same three lazy operations on
+`SlotDisplay.CODEC`. Kiwi and JEI also use this field. In 26.3, the initializer dispatches
+the registry's by-name codec. Each read still counts. Names, mappings, defaults and operations
+that need actual slot data refuse. The field must pass `game_static_exact`.
+
+The same initializer builds `SlotDisplay.STREAM_CODEC` with `ByteBufCodecs.registry` followed
+by `StreamCodec.dispatch`. The registry codec (`ByteBufCodecs$32`) inherits that method, which
+creates a `StreamCodec$6`. On the pinned surface we check the field, both classes, the factory
+and the stream interface for Mixin changes. This gives the static object its identity and class
+for composition. Encoding and decoding still count or refuse.
 
 `ExtraCodecs.compactListCodec(Codec)` returns the game's own value for any element codec that is no placeholder: the parent DFU's `either(element.listOf(), element).xmap(...)`, with 26.3's conversions. The element, a mod's too, is asked for its list codec once and then for its name twice, as in the game. Like the other exact codec factories, the call does not count. A counted codec inside the element refuses when DFU reads its name. A placeholder element keeps the counted call. Only the live, admitted `StructureProcessorType.SINGLE_CODEC` (Lithostitched's `ConditionProcessor`) then gives a result that `fieldOf(String)` can wrap. Its name, data, `optionalFieldOf`, `listOf` and mappings refuse, as does every use of the result for another placeholder. Other facts, or a selected Mixin with code in the factory, its overload or its three lambdas (`StdHost::compact_list_codec_exact`), leave the ordinary placeholder for every element.
 
@@ -278,6 +291,28 @@ From javap of 26.3, `BlockItem.registerBlocks(map, item)` is `map.put(getBlock()
 
 Any other call is refused as before: a vanilla block, another item, `BY_BLOCK.put` or `get` called directly.
 
+Fabric API's `BlockItemTracker` makes the same call for every `BlockItem` registered. An item with a `registerBlocks` of its own (Farmer's Delight's tomato seeds, which file a second block) therefore runs that method inside `Registry.register`. When the pinned registry sync is selected and the item meets the conditions above, `block_item_put::write_rows` runs it there too, after the host recorded the registration and with the state released. The map it gets is `placeholder/BlockItemRows`, a placeholder of the field that takes one call: `put` of a mod's own block, which keeps the row. That `put` answers null when no `BlockItem` was built or filed for the block before, and a counted placeholder otherwise. Everything else is refused, and the host then gives up vanilla's rows, as it does for an item it cannot run.
+
+#### `BlockBehaviour.Properties.drops`
+
+The constructor stores a lambda that captures nothing, so every builder starts with the same object. `Tweaks.counted` asks `Bridge.blockDrops` before it counts a tweaker-opened read of the field (Core Lib keeps the function in its own block classes). The answer is that object while the builder has all its rows, saw no `noLootTable`, `overrideLootTable`, `ofFullCopy` or unknown call, was made after the last counted access of a builder's field, and no selected Mixin may store the field. Its class and `get` stay counted.
+
+#### `BlockEntityType.validBlocks` of `BEEHIVE`
+
+Friends & Foes opens the field with an access widener, copies the set of `BlockEntityTypes.BEEHIVE`, adds its own beehives and stores the copy. `Tweaks.counted` asks `Bridge.validBlocks` or `Bridge.putValidBlocks` before it counts such a site. For BEEHIVE alone, the first read makes the `HashSet` of `Blocks.BEE_NEST` and `Blocks.BEEHIVE` that Fabric API's constructor hook leaves in the field. Later reads answer the same object, or the `HashSet` a mod stored.
+
+This needs a main entrypoint before the registry freeze, the pinned Fabric surface, Fabric's `BlockEntityTypeMixin` and no unaudited Mixin on the class, and a selection that leaves the BEEHIVE field, both blocks and the `hashCode` and `equals` of their classes alone.
+
+The game sees none of a mod's changes. Each answered read therefore counts `decaf/BlockEntityType#<valid blocks exposed>()V`, and each kept write `<valid blocks not delivered>`. `isValid` and `addValidBlock` of BEEHIVE count as before. After an `addValidBlock` that may be on BEEHIVE, any counted or refused reflective access, an unanswered access to the field, or a write that is not kept, the field may differ from the kept object, and every later access counts for the rest of the session (`bridge/valid_blocks.rs`). All other types count as before.
+
+#### `BeaconBlockEntity.BEACON_EFFECTS` and `VALID_EFFECTS`
+
+Friends & Foes copies the public list, adds its effect to the first tier and stores the copy through a `@Mutable` accessor, then does the same to the private set. 26.3's `<clinit>` stores nested `List.of` lists of six `MobEffects` holders, and a `HashSet` of the same six. The first read of either makes that object from the holders the `MobEffects` getters answer. Later reads answer the same object, or the one a mod stored. The accessor's calls reach the bridge through `BeaconAccessor` ([mixin.md](mixin.md)).
+
+This needs a main entrypoint before the registry freeze, the pinned Fabric surface and a settled selection. The pinned accessor is the only Mixin allowed on `BeaconBlockEntity`. A Mixin on `MobEffects` may only replace a `MobEffectCategory` in passing, as Debugify's two do. None may give `Holder.Reference` a `hashCode` or an `equals`.
+
+The game sees none of a mod's changes. Each kept write counts `decaf/BeaconBlockEntity#<beacon effects not delivered>()V` or `<valid effects not delivered>`. A read of the set counts `<valid effects exposed>`, and one of a stored list `<beacon effects exposed>`. Vanilla's lists are immutable, so reads of them count nothing. A write of null or of a counted value is counted and refused. That refusal ends both answers for the session. So do counted or refused reflective access, a counted access through a class tweaker, an unanswered set read and any other refusal naming `BeaconBlockEntity` (`bridge/beacon_effects.rs`).
+
 #### Which calls refused a placement
 
 A `getStateForPlacement` or `updateShape` run that counted a call is refused, even when the mod ignored what the call answered. The reason then names the calls:
@@ -318,6 +353,8 @@ Some uses look at a reference without calling a method the placeholder can overr
 | A pattern `switch` (`SwitchBootstraps.typeSwitch`) | `Placeholders.typeSwitch`: the selector is checked. javac checks the selector with `Objects.requireNonNull` first, which is guarded, so this guards other compilers' bytecode | `typeSwitch` |
 
 One result may be null-checked: a `Consumable.Builder.build()` whose builder the bridge followed from `Consumables.defaultFood()` or `defaultDrink()`. 26.3's body returns `new Consumable(...)`, so `ifnull` and `ifnonnull` get the placeholder back and take the non-null branch. `Bridge.consumableBuilt` asks `StdHost::built_consumable` each time: the value must be this session's own captured build on the pinned Fabric surface, already counted, with no selected Mixin on the builder or the factory class. The call's name alone proves nothing. Every other use of that value in the table still refuses, and so does a null check of any other counted `Consumable`. The build stays counted, and so does the food omission at registration.
+
+`new ItemStackTemplate(Item)` is answered on Fabric while the item's `builtInRegistryHolder()` is known: one of the game's own items that nothing registered again, or the object the run registered. No Mixin may target the record or `DataComponentPatch`, and none may change `Item`'s holder field, its getter, its constructor or `createIntrusiveHolder`. Only the `Item.<init>` handlers `item_constructors.rs` pins, each with every class it runs, are allowed. `item()` and `typeHolder()` then give that holder, `count()` 1 and `components()` the `EMPTY` object, and `Items.AIR` throws as in 26.3. Otherwise the constructor and the readers count. The other three constructors need the first rule only, that no Mixin targets the record or its patch. `State::remainder_template` (`bridge/item_templates.rs`) says whether an object came from that constructor with one of the game's own items, for BCLib's lowered remainder setter ([fabric.md](fabric.md#bclibs-potion-remainder)). It stops saying so after a counted or refused access that may have changed an item's holder (`derived_answers.rs`).
 
 `-Ddecaf.placeholders.unguarded=true` leaves the guard out, only to measure it, and `RewriteCache` keys the switch.
 
@@ -369,6 +406,8 @@ The call is counted already, so a verdict is never clean. What still answers wit
 On the paired Fabric facts and routes, `bridge/stream_captures.rs` fills the synthetic final fields of each fresh, already admitted codec. This covers `StreamCodec.unit`, `map`, `dispatch`, all fourteen `composite` overloads, the two-argument `ByteBufCodecs.idMapper` and `collection` factories, `optional`, and the one-argument `fromCodec`, `fromCodecTrusted`, `fromCodecWithRegistries` and `fromCodecWithRegistriesTrusted`. The returned object owns the Java references. Nested callbacks and codecs can collect with the wrapper.
 
 The four `fromCodec` factories only store their codec in 26.3 (`ByteBufCodecs$19`, or `$20` with registries), so building one no longer counts on the verified Fabric route. Selected Mixins on the factory, the tag or DFU wrappers or `NbtOps` keep it counted, as does NeoForge. `encode` and `decode` still count, and nothing is sent. The shim fills `val$codec` only; its NBT codec and `NbtOps` fields stay null. A codec that is itself a counted placeholder, and the overloads taking an accounter supplier or `DynamicOps`, keep the counted path.
+
+`TagKey.streamCodec` does not count on the pinned Fabric surface. 26.3 maps `Identifier.STREAM_CODEC` with a function that captures the registry key and with `TagKey::location`, so each call returns a fresh `StreamCodec$4`, as `ResourceKey.streamCodec` does. Farmer's Delight puts one in a two-part composite and passes that to `ConsumeEffect.Type`. The constructor, its accessors, `encode` and `decode` still count. A selected Mixin that may change the factory or its function leaves the call counted.
 
 A mod's own `StreamCodec` inherits the default `cast`, `map` and `dispatch`. These answer on the mod's object itself: `cast` returns it, and the built codec keeps it as `this$0`. `encode` and `decode` on the built codec still count.
 
@@ -614,6 +653,17 @@ refuse. `forExactClass`, and `tryCast` of a test made for `null`, stay counted. 
 Mixin on `EntityTypeTest` or `EntityTypeTest$1`, or another surface, leaves all of it counted.
 The world's `getEntities` calls stay counted, whatever test they get.
 
+`EntityDataSerializer.forValueType(codec)` (`entity_data.rs`) is exact. In 26.3 it is one
+capturing lambda of `EntityDataSerializer$ForValueType`. The answer is that lambda, linked in the
+pinned shim interface by HotSpot with the game's own bootstrap arguments: one hidden class for
+the session, a new object for each call. `codec()` hands back the captured codec, a `null` too,
+and `ForValueType.copy(value)` the value. So `SynchedEntityData.defineId` and `createAccessor`
+take it as they take a mod's own serializer. A codec that is a counted placeholder leaves the
+call counted, and so does a placeholder given to `copy`. Any selected Mixin on either interface,
+or another surface, leaves all of it counted. Nothing is registered:
+`FabricEntityDataRegistry.register` stays counted once per call, and what it registers is not
+delivered to the game.
+
 A mod's own `new PoiType(states, tickets, range)` (`poi_types.rs`) keeps the real
 `Set.copyOf(states)` and both numbers in the record's fields. The set must be a
 `HashSet`, `LinkedHashSet`, or JDK or Guava immutable set of exactly that class,
@@ -640,7 +690,9 @@ and passes to that constructor, is
 `ImmutableSet.copyOf(block.getStateDefinition().getPossibleStates())` in 26.3.
 For a verified block whose class inherits `getStateDefinition()`, the parent's own
 Guava makes that copy from the definition's one list (below): the same state
-objects, in the game's order, and a new set for each call, as in the game. A
+objects, in the game's order, and a new set for each call, as in the game. A mod's
+own `new BeehiveBlock(properties)` (Friends and Foes) is such a block: its
+constructor stays counted, and its 24 states are `HONEY_LEVEL` and `FACING`. A
 vanilla block, an unverified one, one with its own getter, and `null` keep the
 count. For the private static method, the caller's access widener must specify
 `accessible` for exactly that descriptor. This lets the mod call the bridged

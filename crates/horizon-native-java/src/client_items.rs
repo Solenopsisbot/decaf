@@ -469,7 +469,7 @@ impl StdHost {
             .or_else(|| object.strip_prefix(BLOCK))
         {
             let block = object.starts_with(BLOCK);
-            return Some(item_member(frame, id, block, name, returns, args));
+            return Some(item_member(self, frame, id, block, name, returns, args));
         }
         if object == INVENTORY {
             return Some(self.inventory_member(frame, name, returns, args));
@@ -652,6 +652,7 @@ impl StdHost {
 }
 
 fn item_member(
+    host: &StdHost,
     frame: &ClientSnapshot,
     id: &str,
     block: bool,
@@ -666,7 +667,7 @@ fn item_member(
         // Item.toString: its registered name.
         ("toString", _) => marker(id.to_owned()),
         ("asItem", _) if block => {
-            let item_id = crate::vanilla_block_items::item_id(id)?;
+            let item_id = host.vanilla_block_item_id(id)?;
             marker(format!("{ITEM}{item_id}"))
         }
         ("asItem", _) => item,
@@ -723,6 +724,26 @@ pub type ItemTable = BTreeMap<String, ClientItem>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_block_rows_stop_client_as_item() {
+        let mut host = StdHost::new();
+        let frame = ClientSnapshot::default();
+        let method = MethodRef {
+            owner: "net/minecraft/world/level/block/Block".into(),
+            name: "asItem".into(),
+            descriptor: "()Lnet/minecraft/world/item/Item;".into(),
+        };
+        let answer = |host: &mut StdHost, object: &str| {
+            host.client_item_answer(object, &frame, &method, &[])
+        };
+        let wall = "client/block/minecraft:wall_torch";
+        let torch = "client/item/minecraft:torch";
+        assert_eq!(answer(&mut host, wall), Some(Some(marker(torch))));
+        host.note_block_item_map_replaced();
+        assert_eq!(answer(&mut host, wall), Some(None));
+        assert_eq!(answer(&mut host, torch), Some(Some(marker(torch))));
+    }
 
     #[test]
     fn bar_colour_follows_item_get_bar_color() {

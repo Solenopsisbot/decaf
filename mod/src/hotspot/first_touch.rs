@@ -1,0 +1,126 @@
+//! `fabric_first_game_touch`: game classes a launch asked for by name (`GameTouch.java`).
+//! Part of `--fabric-epoch-ladder`, report only. Never call it with the bridge state borrowed.
+use crate::hotspot::bridge;
+use jni::JNIEnv;
+use jni::objects::{JObjectArray, JValue};
+use serde_json::{Value, json};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const CLASS: &str = "decaf/rt/sandbox/GameTouch";
+static ON: AtomicBool = AtomicBool::new(false);
+/// A call that failed leaves a hole, so the report says so. It never fails the launch.
+static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn failed(what: &str, why: impl std::fmt::Display) {
+    let mut errors = ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    if errors.len() < 16 {
+        errors.push(format!("{what}: {why}"));
+    }
+}
+
+fn call<T>(
+    env: &mut JNIEnv,
+    what: &str,
+    f: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<T>,
+) -> Option<T> {
+    bridge::set_aside_pending(env, |env| {
+        let done = env.with_local_frame(16, f);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        done.map_err(|e| failed(what, e)).ok()
+    })
+}
+
+fn labelled(env: &mut JNIEnv, method: &str, label: &str) {
+    call(env, method, |env| {
+        let label = env.new_string(label)?;
+        env.call_static_method(
+            CLASS,
+            method,
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&label)],
+        )
+        .map(drop)
+    });
+}
+
+pub(crate) fn start(env: &mut JNIEnv, label: &str) {
+    ERRORS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ON.store(true, Ordering::Release);
+    labelled(env, "start", label);
+}
+
+pub(crate) fn stage(env: &mut JNIEnv, label: &str) {
+    if ON.load(Ordering::Acquire) {
+        labelled(env, "stage", label);
+    }
+}
+
+pub(crate) fn stop(env: &mut JNIEnv) {
+    if ON.load(Ordering::Acquire) {
+        call(env, "stop", |env| {
+            env.call_static_method(CLASS, "stop", "()V", &[]).map(drop)
+        });
+    }
+}
+
+/// Stops, and gives the report's `fabric_first_game_touch`.
+pub(crate) fn report(env: &mut JNIEnv) -> Value {
+    stop(env);
+    if !ON.swap(false, Ordering::AcqRel) {
+        return Value::Null;
+    }
+    let rows = call(env, "rows", |env| {
+        let rows = env
+            .call_static_method(CLASS, "rows", "()[Ljava/lang/String;", &[])?
+            .l()?;
+        Ok(crate::hotspot::mixin::string_array(env, &JObjectArray::from(rows)))
+    });
+    let rows = match rows {
+        Some(Ok(rows)) => rows,
+        Some(Err(why)) => {
+            failed("rows", why);
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    let facts = bridge::active_facts();
+    let (mut touches, mut stages, mut gaps) = (Vec::new(), Vec::new(), Vec::new());
+    let mut first = serde_json::Map::new();
+    let mut window = Value::Null;
+    for row in &rows {
+        let columns: Vec<&str> = row.split('\t').collect();
+        match columns[..] {
+            [
+                "touch",
+                seq,
+                kind,
+                class,
+                _,
+                stage,
+                door,
+                thread,
+                caller,
+                within,
+            ] => {
+                let touch = json!({
+                    "seq": seq.parse::<u64>().ok(), "kind": kind, "class": class,
+                    // Null without facts. False also covers a name nothing supplies.
+                    "shim": facts.as_ref().map(|facts| facts.class(class).is_some()),
+                    "stage": stage, "door": door, "thread": thread, "caller": caller,
+                    "within": within,
+                });
+                first.entry(kind).or_insert_with(|| touch.clone());
+                touches.push(touch);
+            }
+            ["stage", _, label] => stages.push(label),
+            ["window", state] => window = state.into(),
+            _ => gaps.push(columns.join(" ")),
+        }
+    }
+    let errors = ERRORS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    json!({"first": first, "touches": touches, "stages": stages, "gaps": gaps,
+           "window": window, "errors": errors})
+}

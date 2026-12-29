@@ -3833,10 +3833,17 @@ mod tests {
             "level_sound",
         ];
         const HOLDS_NO_OBJECT: &[&str] = &[
+            // Vanilla block ids and a flag.
+            "vanilla_rows",
             // A flag recording whether a block builder escaped. It keeps no Java handle.
             "block_properties_exposed",
+            // The serial of the next builder when it last did. A number.
+            "block_properties_exposed_at",
+            // Which derived answers ended, as bits.
+            "derived_ended",
             // Refusals at the pose interface set a bool, independent of the player object.
             "pose_input_asked",
+            "block_position_reads", // Pending count only, no references to players or positions.
             // Static registry ids and hook state, and a method plus two offsets.
             "root_additions",
             "unrun_root_entries",
@@ -3846,6 +3853,8 @@ mod tests {
             "unaccounted_root_build",
             // w1220 P5: registry ids whose entry-added event escaped, and a counter.
             "registry_add_hooks",
+            // The name of a member.
+            "unseen_registrar",
             "declaration_omissions",
             "registration_effects_enforced",
             "last_registration_counts",
@@ -3980,6 +3989,9 @@ mod tests {
             // argument mask, and (frame id, pc) pairs.
             "counted_numeric_answered",
             "counted_value_answered",
+            // The key of the item a constructor is about to run on (`item_constructors.rs`), which
+            // that call holds, and a flag.
+            "item_under_construction",
             "clean_primitive_args",
             // The next tool helper's material fields (`tool_inputs.rs`), cleared when it returns.
             "tool_inputs",

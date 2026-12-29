@@ -1,7 +1,7 @@
 //! JNI entry points for rewritten JDK sites. Reuse the interpreter's host and
 //! virtual filesystem, including its count keys and persistent file state.
 
-use crate::hotspot::{bridge, facts::split_method};
+use crate::hotspot::{bridge, facts::split_method, game_init_trace};
 use crate::hotspot::native;
 use crate::runtime::{
     ClassFile, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, OperandTier, StdHost,
@@ -105,6 +105,21 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "()J".into(),
                 fn_ptr: session_skips as *mut c_void,
             },
+            NativeMethod {
+                name: "threadSkips".into(),
+                sig: "()J".into(),
+                fn_ptr: thread_skips as *mut c_void,
+            },
+            NativeMethod {
+                name: "lostToThread".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: lost_to_thread as *mut c_void,
+            },
+            NativeMethod {
+                name: "randomSource".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: random_source as *mut c_void,
+            },
             // Realpack-r16 review B2: [`FILE_CALLS`].
             NativeMethod {
                 name: "fileCalls".into(),
@@ -147,6 +162,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 name: "countAudited".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IZ[Ljava/lang/String;)Ljava/lang/String;".into(),
                 fn_ptr: count_audited as *mut c_void,
+            },
+            NativeMethod {
+                name: "countCompared".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
+                fn_ptr: count_compared as *mut c_void,
             },
             NativeMethod {
                 name: "countFileInert".into(),
@@ -193,6 +213,9 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
         ],
     )
     .map_err(|e| format!("RegisterNatives (sandbox): {e}"))?;
+    // Before anything in this JVM looks a host name up: the JDK picks its resolver then.
+    env.call_static_method("decaf/rt/sandbox/NameLookups", "install", "()V", &[])
+        .map_err(|e| format!("install the resolver: {e}"))?;
     register_mod_threads(env)
 }
 
@@ -271,6 +294,11 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 name: "filePoolEdgeNative".into(),
                 sig: "(JJZ)V".into(),
                 fn_ptr: mt_file_pool_edge as *mut c_void,
+            },
+            NativeMethod {
+                name: "fileAwaitedNative".into(),
+                sig: "(J)V".into(),
+                fn_ptr: mt_file_awaited as *mut c_void,
             },
             NativeMethod {
                 name: "waitInFlightWorkerNatives".into(),
@@ -622,6 +650,21 @@ extern "system" fn mt_file_pool_edge<'l>(
     });
 }
 
+/// Mixin's selection waits for `task` (`State::file_awaited`), or, for 0, it has ended.
+extern "system" fn mt_file_awaited<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, task: i64) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        let task = (task != 0).then(|| context_key(task));
+        if let Err(fail) = bridge::try_with_context(|s| s.file_awaited(task))
+            && !matches!(fail, bridge::Fail::Inactive)
+        {
+            bridge::reject(env, fail);
+        }
+        if task.is_none() {
+            game_init_trace::stage(env, game_init_trace::Phase::Open, "selection closed");
+        }
+    });
+}
+
 extern "system" fn mt_modelled_processors<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> i32 {
     native::boundary(&mut env, 1, |_| {
         std::thread::available_parallelism().map_or(1, |n| n.get() as i32)
@@ -787,6 +830,35 @@ extern "system" fn file_calls(_: JNIEnv<'_>, _: JClass<'_>) -> i64 {
     FILE_CALLS.load(Ordering::SeqCst) as i64
 }
 
+/// `Boundary.threadSkips`: the part of [`session_skips`] that mod threads made.
+extern "system" fn thread_skips(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
+    bridge::worker_boundary(&mut env, -1, |_| {
+        bridge::try_with_context_model(|s| s.thread_skips() as i64).unwrap_or(-1)
+    })
+}
+
+/// `Boundary.lostToThread`: note that `what` was forgotten only because of [`thread_skips`].
+extern "system" fn lost_to_thread(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString<'_>) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        if let Ok(what) = env.get_string(&what) {
+            let what = String::from(what);
+            let _ = bridge::try_with_context_model(|s| {
+                let event = s.thread_event.clone();
+                bridge::launch_notes::lost_to_a_thread(&what, &event);
+            });
+        }
+    })
+}
+
+/// `Boundary.randomSource` (`launch_notes.rs`). It never throws: the mod's own call goes on.
+extern "system" fn random_source(mut env: JNIEnv<'_>, _: JClass<'_>, source: JString<'_>) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        if let Ok(source) = env.get_string(&source) {
+            bridge::launch_notes::random_source(&String::from(source));
+        }
+    })
+}
+
 extern "system" fn refusal_at(mut env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
     bridge::worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         if index < 0 {
@@ -932,6 +1004,22 @@ extern "system" fn count_value<'l>(
     if shape == -2 { -2 } else { before.get() }
 }
 
+/// `Boundary.countCompared`: [`count`] for a call without operands whose made-up number the
+/// caller's bytecode only compares (`decaf.rt.ComparedNumbers`).
+extern "system" fn count_compared<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+) -> i32 {
+    let effect = FileEffect::Classify(OperandTier::Pure);
+    counted(env, owner, name, desc, effect, |s, _, _| {
+        s.host().note_compared_number();
+        Ok(())
+    })
+}
+
 /// Explicit file effects share the same count, attribution and placeholder path.
 enum FileEffect {
     Classify(OperandTier),
@@ -953,8 +1041,14 @@ fn counted<'l>(
         };
         let answer = match bridge::try_with_context_model(|s| {
             // A failed receiver lookup must not bypass the normal count or its effects.
+            let compared = s.host().compared_numbers();
             let preparation = before(s, env, &call);
             let answer = s.host().unknown_operand_call(&call);
+            if let FileEffect::Classify(tier) = effect
+                && s.host().compared_numbers() == compared
+            {
+                s.host().note_thread_inert(&call, tier);
+            }
             s.note_counted_poi_write(&call);
             bridge::attribute_member(s, &call);
             match effect {
@@ -1105,6 +1199,9 @@ extern "system" fn model<'l>(
                 FILE_CALLS.fetch_add(1, Ordering::SeqCst);
             }
             let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
+            let sample = (files && !pure_path_call(&call))
+                .then(|| game_init_trace::file_operation(env, &call, off_dispatch()))
+                .flatten();
             let Some(answer) = with_worker_model(env, |s| {
                 let access = (files && !pure_path_call(&call)).then(|| {
                     let ctx = s.model_context();
@@ -1143,6 +1240,8 @@ extern "system" fn model<'l>(
                 }
                 let answer = model_answer(s, &call, files, values);
                 let counted = s.host().unknown_host_call_count() > counted_before;
+                let named = access.as_ref().and_then(|(paths, _)| paths.first());
+                game_init_trace::file_result(sample, named.map(String::as_str), counted);
                 // Review round 5: a counted model call sets the epoch unless it is file-inert.
                 // `Models` hands this native only a `File`'s or `Path`'s text, a URI, a text
                 // or bytes payload and option bits (it refuses any other operand), so the
@@ -1169,7 +1268,12 @@ extern "system" fn model<'l>(
                     let _paths = crate::runtime::epoch_ladder::paths(|| {
                         access.iter().flat_map(|(paths, _)| paths.clone()).collect()
                     });
+                    s.host().note_thread_inert(&call, tier);
                     s.model_context().note_counted_call(&call, tier);
+                } else if call.owner == "java/util/UUID" && call.name == "randomUUID" {
+                    bridge::launch_notes::random_source(
+                        "java/util/UUID#randomUUID()Ljava/util/UUID;",
+                    );
                 }
                 if let Some(plan) = plan {
                     s.file_commit(plan, counted, answer.is_ok(), None);
@@ -1435,6 +1539,7 @@ extern "system" fn io<'l>(
                     return Ok(JObject::null());
                 }
             };
+            let sample = game_init_trace::file_operation(env, &call, off_dispatch());
             // A poisoned session refuses (lazyjars): the streams answer from its model.
             let Some(outcome) = with_worker_model(env, |s| {
                 // `<session>|<marker>`: a marker from another session names nothing here.
@@ -1485,11 +1590,12 @@ extern "system" fn io<'l>(
                 };
                 // Worker ordering (`worker_files.rs`), before the call and its own counts.
                 let plan = path.clone().map(|path| {
-                    let effect = stream_effect(s, access, &call, &operands);
+                    let stream = receiver.as_ref().and_then(stream_marker);
+                    let effect = stream_effect(s, access, &call, &operands, stream.as_deref());
                     s.file_prepare(bridge::FileUse {
                         effect,
                         paths: vec![path],
-                        stream: receiver.as_ref().and_then(stream_marker),
+                        stream,
                     })
                 });
                 let before = s.host().unknown_host_call_count();
@@ -1505,13 +1611,16 @@ extern "system" fn io<'l>(
                     s.model_context().withdraw_text_readers(path);
                 }
                 let counted = s.host().unknown_host_call_count() > before;
+                game_init_trace::file_result(sample, path.as_deref(), counted);
                 if counted {
                     bridge::attribute_member(s, &call);
                 }
                 if let Some(plan) = plan {
                     let answered = !matches!(&result, Err(_) | Ok((IoAnswer::Counted, _)));
                     let opened = match &result {
-                        Ok((IoAnswer::Text(marker), _)) if access == IO_STATIC => {
+                        Ok((IoAnswer::Text(marker), _))
+                            if matches!(access, IO_STATIC | IO_CONSTRUCTOR) =>
+                        {
                             Some(marker.clone())
                         }
                         _ => None,
@@ -2284,6 +2393,7 @@ fn stream_effect(
     access: i32,
     call: &MethodRef,
     operands: &[Operand<'_>],
+    stream: Option<&str>,
 ) -> bridge::FileEffect {
     use bridge::FileEffect;
     let writer = call.owner.contains("Writer");
@@ -2291,7 +2401,20 @@ fn stream_effect(
         _ if matches!(access, IO_POISON | IO_SCOPED) => FileEffect::Change,
         _ if access == IO_CONSTRUCTOR => {
             if writer || call.owner.contains("Output") {
-                FileEffect::Change
+                // The JDK's own `newOutputStream` with CREATE, WRITE and TRUNCATE_EXISTING.
+                let truncates = match operands.last() {
+                    Some(Operand::Value(Value::Int(append)))
+                        if call.descriptor.ends_with("Z)V") =>
+                    {
+                        *append == 0
+                    }
+                    _ => !call.descriptor.ends_with("Z)V"),
+                };
+                if truncates && off_dispatch() {
+                    FileEffect::Open
+                } else {
+                    FileEffect::Change
+                }
             } else {
                 FileEffect::Read
             }
@@ -2304,10 +2427,12 @@ fn stream_effect(
         },
         "newBufferedWriter" => FileEffect::Change,
         "write" | "append" | "truncate" => FileEffect::Bytes,
-        // An encoder still holds characters. A worker's own writer opened under rule E3.
+        // An encoder still holds characters. A worker's other writers opened under rule E3.
         "flush" if writer => FileEffect::Bytes,
         "flush" => FileEffect::Flush,
-        "close" if writer && !off_dispatch() => FileEffect::Bytes,
+        "close" if writer && (!off_dispatch() || stream.is_some_and(|m| s.ordered_stream(m))) => {
+            FileEffect::Bytes
+        }
         "close" => FileEffect::Close,
         _ => FileEffect::Read,
     }

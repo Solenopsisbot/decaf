@@ -81,9 +81,89 @@ pub type IoFileBytes = CowIo<BTreeMap<String, Vec<u8>>>;
 /// Virtual directories, by canonical path.
 pub type IoDirs = CowIo<BTreeSet<String>>;
 
+/// What differs between two [`crate::runtime::FilesSnapshot`]s, for a diagnostic. No file contents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilesChange {
+    /// `(path, what)`, by path. `what` is `text`, `bytes`, `directory`, `contents_unknown` or
+    /// `path_unknown`; a path can have several.
+    pub paths: Vec<(String, &'static str)>,
+    /// Changed rows of any other kind, such as a stream's.
+    pub other_rows: usize,
+}
+
+impl crate::runtime::FilesSnapshot {
+    /// Every path added, removed or changed from `self` to `after`. A file rewritten with
+    /// equal contents is no change.
+    pub fn changed_since(&self, after: &Self) -> FilesChange {
+        fn keys<V: PartialEq>(
+            before: &BTreeMap<String, V>,
+            after: &BTreeMap<String, V>,
+        ) -> BTreeSet<String> {
+            before
+                .keys()
+                .chain(after.keys())
+                .filter(|key| before.get(*key) != after.get(*key))
+                .cloned()
+                .collect()
+        }
+        let mut change = FilesChange::default();
+        let texts = keys(&self.files, &after.files);
+        let bytes = keys(&self.file_bytes, &after.file_bytes);
+        let dirs = self.dirs.symmetric_difference(&after.dirs).cloned();
+        change.paths.extend(texts.into_iter().map(|p| (p, "text")));
+        change.paths.extend(bytes.into_iter().map(|p| (p, "bytes")));
+        change.paths.extend(dirs.map(|p| (p, "directory")));
+        for key in keys(&self.paths, &after.paths) {
+            if let Some(path) = key.strip_prefix("?unknown-file:") {
+                change.paths.push((path.to_owned(), "contents_unknown"));
+            } else if let Some(path) = key.strip_prefix("?unknown-path:") {
+                change.paths.push((path.to_owned(), "path_unknown"));
+            } else {
+                change.other_rows += 1;
+            }
+        }
+        change.paths.sort();
+        change
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_names_every_path_and_kind() {
+        let before = crate::runtime::FilesSnapshot {
+            files: BTreeMap::from([
+                ("/a".to_owned(), "1".to_owned()),
+                ("/same".to_owned(), "1".to_owned()),
+            ])
+            .into(),
+            dirs: BTreeSet::from(["/gone".to_owned()]).into(),
+            ..Default::default()
+        };
+        let mut after = before.clone();
+        assert_eq!(before.changed_since(&after), FilesChange::default());
+        after.files.insert("/a".into(), "2".into());
+        after.file_bytes.insert("/b".into(), vec![1]);
+        after.dirs.remove("/gone");
+        for row in ["?unknown-path:/", "?unknown-file:/a", "stream/1"] {
+            after.paths.insert(row.into(), String::new());
+        }
+        let change = before.changed_since(&after);
+        assert_eq!(
+            change.paths,
+            [
+                ("/", "path_unknown"),
+                ("/a", "contents_unknown"),
+                ("/a", "text"),
+                ("/b", "bytes"),
+                ("/gone", "directory"),
+            ]
+            .map(|(path, what)| (path.to_owned(), what))
+        );
+        assert_eq!(change.other_rows, 1);
+    }
 
     #[test]
     fn a_clone_shares_until_one_side_writes() {

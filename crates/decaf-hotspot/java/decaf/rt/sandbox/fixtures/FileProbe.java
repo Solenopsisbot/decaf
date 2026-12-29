@@ -842,10 +842,8 @@ public final class FileProbe {
     }
 
     /**
-     * Finding 6: the buffered reader and writer are streams the session holds. A second stream
-     * under `newBufferedWriter` is counted; lines read through `newBufferedReader` are the
-     * file's. (A whole-file write under `newBufferedReader` was counted too, until round 11b's
-     * rule 4 let it retire the reader.)
+     * The text is still in the outer buffer. A second stream can truncate the empty
+     * file, retiring the idle FileWriter. Its later write on close is counted.
      */
     public static String r3Buffered() throws Exception {
         Path p = Path.of("config/h6-fs-r3k.txt");

@@ -937,6 +937,7 @@ public class ModClassLoader extends URLClassLoader {
                                 || e instanceof InvokeInstruction i && fullFields != null
                                         && fullFields.routedOwner(i) != null);
                         var replacements = libraries.isEmpty() ? null : libraries.get(methodKey(mm));
+                        var compared = ComparedNumbers.sites(mm);
                         int[] offset = {0};
                         clb.transformMethod(mm, (mb, me) -> {
                             if (me instanceof CodeModel code) {
@@ -954,6 +955,11 @@ public class ModClassLoader extends URLClassLoader {
                                                     return;
                                                 }
                                             }
+                                        }
+                                        if (coe instanceof InvokeInstruction && compared.contains(siteOffset)) {
+                                            cob.invokestatic(ClassDesc.of("decaf.rt.sandbox.Boundary"), "comparedRandom",
+                                                    MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_double));
+                                            return;
                                         }
                                         if (callerScan && siteOffset == 3 && coe instanceof InvokeInstruction) {
                                             InitializerCaller.guard(cob);
@@ -1134,6 +1140,7 @@ public class ModClassLoader extends URLClassLoader {
         boolean loaderQueries = fullFields != null && hasFabricLoader() && cm.majorVersion() >= ClassFile.JAVA_8_VERSION;
         return new CodeTransform() {
             InvokeInstruction pendingRun;
+            InvokeInstruction detected;
             FieldInstruction pending;
             // javac can start a fluent call's line after its last argument.
             // Preserve that metadata in the ordinary branch. A jump or a
@@ -1198,6 +1205,23 @@ public class ModClassLoader extends URLClassLoader {
                             && call.type().equalsString("()I") && !sandbox.needs(call)
                             && !needsCustomRewrite(call) && tweakPlan(caller, call) == null) {
                         packComponent(code, producer, call, next);
+                        return;
+                    }
+                    next.accept(code, producer);
+                }
+                if (detected != null) {
+                    var producer = detected;
+                    detected = null;
+                    if (element instanceof InvokeInstruction call && sandbox.selectsWorldVersionName(call)
+                            && !needsCustomRewrite(call) && tweakPlan(caller, call) == null) {
+                        var done = code.newLabel();
+                        code.ldc(producer.owner().asSymbol()).ldc(call.owner().asSymbol())
+                                .invokestatic(ClassDesc.of("decaf.rt.Carriers"), "detectedVersionName",
+                                        MethodTypeDesc.of(CD_String, CD_Class, CD_Class))
+                                .dup().ifnonnull(done).pop();
+                        next.accept(code, producer);
+                        next.accept(code, call);
+                        code.labelBinding(done);
                         return;
                     }
                     next.accept(code, producer);
@@ -1302,6 +1326,14 @@ public class ModClassLoader extends URLClassLoader {
                         && i.name().equalsString("runAsync") && !needsCustomRewrite(i)
                         && tweakPlan(caller, i) == null) {
                     pendingRun = i;
+                } else if (loaderQueries && element instanceof InvokeInstruction call
+                        && call.opcode() == Opcode.INVOKESTATIC && !call.isInterface()
+                        && call.owner().asInternalName().equals(DETECTED_VERSION)
+                        && call.name().equalsString("tryDetectVersion")
+                        && call.type().equalsString("()L" + WORLD_VERSION + ";")
+                        && isShim(DETECTED_VERSION) && isShim(WORLD_VERSION) && !sandbox.needs(call)
+                        && !needsCustomRewrite(call) && tweakPlan(caller, call) == null) {
+                    detected = call;
                 } else if (loaderQueries && versionSurface() && element instanceof InvokeInstruction call
                         && call.opcode() == Opcode.INVOKEINTERFACE && call.isInterface()
                         && call.owner().asInternalName().equals(WORLD_VERSION)
@@ -1345,6 +1377,7 @@ public class ModClassLoader extends URLClassLoader {
             @Override
             public void atEnd(CodeBuilder code) {
                 if (pendingRun != null) next.accept(code, pendingRun);
+                if (detected != null) next.accept(code, detected);
                 if (pending != null) emitField(code, pending);
                 if (version != null) next.accept(code, version);
             }

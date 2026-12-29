@@ -84,14 +84,15 @@ fn run_send_success<'l>(
     let Some((session, source)) = admitted else {
         return Ok(false);
     };
-    let message = env
-        .call_static_method(
+    let message = mod_call(|| {
+        env.call_static_method(
             "decaf/rt/KiwiEval",
             "supplied",
             "(Ljava/lang/Object;)Ljava/lang/Object;",
             &[JValue::Object(&supplier)],
-        )?
-        .l()?;
+        )
+    })?
+    .l()?;
     retrying(env, |state, env| {
         state.finish_success(env, id, session, &source, &message)
     })

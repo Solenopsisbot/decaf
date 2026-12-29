@@ -41,6 +41,8 @@
 //!   permission reads settle it ([`player_operators`], `runtime/facade_identity.rs`).
 //! - **Shift keys.** `EntityRef::is_shift_key_down` of every online player's current body, for
 //!   `isShiftKeyDown()` ([`player_shift_keys`], `runtime/facade_stance.rs`).
+//! - **Blocks.** `EntityRef::block_position` of every online player's current body, for
+//!   `blockPosition()` ([`player_block_positions`], `runtime/facade_block_position.rs`).
 //! - **Visibility.** Every online player's `PlayerRef::is_spectator` and
 //!   `EntityRef::is_invisible`, and their scoreboard team while anyone is invisible, for
 //!   `isInvisibleTo(Player)` ([`player_visibility`], `runtime/facade_visibility.rs`).
@@ -267,6 +269,32 @@ pub(crate) fn player_shift_keys(host: &dyn ServerHost) -> BTreeMap<u128, bool> {
             })
             .flatten()?;
             Some((player.uuid(), down))
+        })
+        .collect()
+}
+
+/// `Entity.blockPosition()` of each online player's current body, by UUID, from Sunrise's read,
+/// which derives it from the live position. A player without a body, or whose body the host
+/// gives no block for, is left out and the façade refuses (counted).
+///
+/// Read at each firing, best-effort as in [`player_abilities`].
+pub(crate) fn player_block_positions(host: &dyn ServerHost) -> BTreeMap<u128, [i32; 3]> {
+    static PLAYERS: AtomicBool = AtomicBool::new(false);
+    static BLOCK: AtomicBool = AtomicBool::new(false);
+    let Some(players) = read_or_warn("ServerHost::players", &PLAYERS, || {
+        host.players().server_players()
+    }) else {
+        return BTreeMap::new();
+    };
+    players
+        .into_iter()
+        .filter_map(|player| {
+            let pos = read_or_warn("EntityRef::block_position", &BLOCK, || {
+                let body = crate::sunrise_compat::player_entity(player, host)?;
+                body.block_position(host)
+            })
+            .flatten()?;
+            Some((player.uuid(), pos))
         })
         .collect()
 }

@@ -16,6 +16,7 @@
 
 mod attachment_targets;
 mod attribute_builders;
+mod beacon_effects;
 pub(crate) mod bench;
 mod block_entities;
 mod block_enums;
@@ -30,8 +31,10 @@ mod colors;
 pub(crate) mod command_source;
 mod component_fields;
 mod consumables;
+mod default_drops;
 mod dispenser;
 mod effect_proofs;
+mod empty_stack;
 mod entity_data;
 mod entity_freeze;
 pub(crate) mod entity_refusals;
@@ -41,12 +44,16 @@ mod fabric_attachment;
 mod file_to_id;
 mod handles;
 mod holder_references;
+mod item_templates;
 mod item_values;
 mod lanes;
+pub mod launch_notes;
+mod live_translations;
 pub(crate) mod mining_speed;
 mod mob_categories;
 mod own_tag_ints;
 pub mod owner_shutdown;
+mod particles;
 mod place_settings;
 pub(crate) mod placement;
 mod player_identity;
@@ -55,6 +62,7 @@ mod registration_effects;
 mod registration_lookup;
 pub(crate) mod registration_order;
 mod registry_keys;
+mod registry_views;
 mod reload_listeners;
 mod root_stream;
 mod routes;
@@ -67,11 +75,17 @@ pub(crate) mod stack_window;
 mod state_predicates;
 mod stream_captures;
 mod transfer;
+mod valid_blocks;
 mod vanilla_statics;
 mod vec3_values;
 mod voxel_shapes;
+mod wood_builders;
+mod worker_answers;
 mod worker_files;
 pub use attachment_targets::player_cloned;
+#[cfg(test)]
+pub(crate) use live_translations::running_mod_call;
+pub(crate) use live_translations::{mod_call, native_body};
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
@@ -79,6 +93,7 @@ use stream_captures::StreamCaptures;
 pub(crate) use worker_files::{FileEffect, FileUse};
 
 use crate::hotspot::facts::Facts;
+use crate::hotspot::game_init_trace::{self, Crossing};
 use block_items::BLOCK_ITEM_ID;
 use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
 use command_source::COMMAND_SOURCE;
@@ -112,7 +127,7 @@ use routes::{DfuCodecCall, Keeps, Route, Routes};
 pub use routes::{RouteKind, RouteSpec};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 /// Why a call could not be answered.
@@ -185,6 +200,12 @@ pub struct State {
     enum_values: HashMap<(String, String), Value>,
     /// Static stream fields and the counted JVM placeholders for this session.
     stream_leaves: HashMap<i64, (Value, GlobalRef)>,
+    /// The potion's `craftingRemainingItem`, for the verified BCLib accessor only.
+    potion_remainder: item_templates::Remainder,
+    /// What BEEHIVE's `validBlocks` holds, once a mod read or stored it (`valid_blocks.rs`).
+    beehive_valid_blocks: Option<GlobalRef>,
+    /// What the beacon's two effect tables hold, once a mod read or stored one (`beacon_effects.rs`).
+    beacon_effects: beacon_effects::Tables,
     /// How many lambdas have crossed into the host.
     lambdas_crossed: usize,
     /// The key of each crossed lambda whose handle is still live, by handle.
@@ -236,13 +257,27 @@ pub struct State {
     /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
     /// Released automatically when `State` drops at session end.
     session_pins: BTreeMap<i64, GlobalRef>,
+    /// Dispatch made the loader's object before any mod code ran (`worker_answers.rs`).
+    worker_loader_ready: bool,
+    /// The mods whose objects dispatch made then, by `WorkerAnswers`' row.
+    worker_mods: Vec<crate::runtime::FabricModRow>,
+    /// Registered items whose own `registerBlocks` runs once the state is released
+    /// (`block_item_put.rs`).
+    row_writers: Vec<GlobalRef>,
+    /// The record made for each `ArmorMaterials` constant read so far, by its pinned handle
+    /// (`equipment.rs`).
+    vanilla_materials: [Option<i64>; 9],
     /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
     /// `ItemAttributeModifiers.Display.Default` instance of the session.
     item_values: item_values::Session,
+    /// The translations with arguments whose text is known here (`live_translations.rs`).
+    translations: live_translations::Translations,
     /// The numbers of the `Vec3`s a mod built, by handle (`vec3_values.rs`).
     vec3: vec3_values::Coordinates,
     /// Whether a mod's `putInt` may still be kept (`own_tag_ints.rs`).
     own_tag_ints: own_tag_ints::Numbers,
+    /// Whether `ItemStack.EMPTY` has its Java object (`empty_stack.rs`).
+    empty_stack: empty_stack::EmptyStack,
     /// The mod block's placement that runs now (`placement.rs`).
     placement: Option<placement::Open>,
     /// A counted public static final Holder, or `MANIPULATORS`, has one root per verified
@@ -303,6 +338,10 @@ pub struct State {
     /// read this, so a stage guard sees a refusal the mod caught, while the verdict counts
     /// it once (`refusals` or the host's count). H2 (docs/hotspot/bridge.md, "Placeholders").
     pub raised: Vec<String>,
+    /// How many of [`Self::raised`] mod threads raised.
+    thread_raised: usize,
+    /// The last call a mod thread counted or had refused, and which thread.
+    pub(crate) thread_event: String,
     /// The mod command whose source is live now (`command_source.rs`).
     command: Option<command_source::Open>,
     constructor_counts: BTreeMap<String, usize>,
@@ -332,6 +371,8 @@ pub struct State {
     /// The Java `Double` each stored-double route last answered (`CustomValueImpl#getAsNumber()`),
     /// by receiver handle and route: `(route, bits, double)`.
     stored_doubles: HashMap<i64, Vec<(i32, u64, GlobalRef)>>,
+    /// GameProfile components shared by the lives of each login on this server.
+    player_profiles: HashMap<(u128, u32), player_identity::Profile>,
     block_items: block_items::References,
     /// H6 review round 2 (docs/hotspot/sandbox.md, "File streams"): the streams one of whose
     /// calls was counted, by marker, with the file each may write. What such a stream holds
@@ -403,6 +444,8 @@ pub struct SessionLedger {
     // Unlike the per-task windows, a registry observation must survive
     // destructive reads, task completion and off-thread refusals.
     registry_window: Option<Arc<AtomicBool>>,
+    /// Some call was refused, on any thread. Never cleared (`registry_views.rs`).
+    refused: bool,
     /// Per-execution-context counted-call totals read by `Counted.total()` (B8).
     pub context_counted: HashMap<ExecContextId, u64>,
     /// Attributed off-thread refusals raised during the active session.
@@ -419,6 +462,8 @@ pub struct SessionLedger {
     pub outside_context_refusals: usize,
     /// Reentrant bridge refusals (`Fail::Reentrant`) for this session.
     pub reentrant_refusals: usize,
+    /// What the report says beside the counts (`launch_notes.rs`).
+    notes: launch_notes::Notes,
 }
 
 impl SessionLedger {
@@ -430,6 +475,9 @@ impl SessionLedger {
     }
 
     fn close_registry_window(&mut self) {
+        if !std::mem::replace(&mut self.refused, true) {
+            registry_views::changed();
+        }
         if let Some(valid) = self.registry_window.take() {
             valid.store(false, Ordering::Release);
         }
@@ -461,6 +509,7 @@ impl SessionLedger {
             teardown_targets: None,
             context_refusals: HashMap::new(),
             registry_window: None,
+            refused: false,
             context_counted: HashMap::new(),
             off_thread_refusals: Vec::new(),
             off_thread_counts: BTreeMap::new(),
@@ -469,6 +518,7 @@ impl SessionLedger {
             teardown_diagnostics: Vec::new(),
             outside_context_refusals: 0,
             reentrant_refusals: 0,
+            notes: Default::default(),
         }
     }
 }
@@ -574,11 +624,21 @@ pub struct Backend {
     poi_map_replaced: bool,
     /// Something may have taken an id out of a registry (`registry_keys.rs`). Never cleared.
     registry_keys_exposed: bool,
+    /// What the session may have written to the block registry unseen (`registry_views.rs`).
+    registry_writes: registry_views::Writes,
     /// Something may have replaced the brush's dispenser behavior (`dispenser.rs`). Never cleared.
     brush_behavior_exposed: bool,
     /// The boxed call being answered registers a dispenser behavior, and its item is not known yet
     /// (`State::boxed_answer`).
     brush_register_open: bool,
+    /// Something may have changed BEEHIVE's `validBlocks` unseen (`valid_blocks.rs`). Never cleared.
+    valid_blocks_unseen: bool,
+    /// Something may have changed the beacon's effect tables unseen (`beacon_effects.rs`). Never
+    /// cleared.
+    beacon_effects_unseen: bool,
+    /// The boxed call being answered is an `addValidBlock`, and its receiver is not known to be
+    /// another type (`State::boxed_answer`).
+    valid_block_add_open: bool,
     /// Something called `BlockFamilies.familyBuilder`, so its map may hold families
     /// `block_enums.rs` does not know. Never cleared.
     block_family_added: bool,
@@ -1364,6 +1424,8 @@ pub fn enter_task_window(
 /// Pop the innermost `TaskWindow` and return its accumulated `(counted_calls, refusals)` snapshot
 /// from the session's durable ledger (Stage 1, B8, M8, M15).
 pub fn exit_task_window(session_id: u64, task_id: u64) -> Option<(u64, Vec<String>)> {
+    // The task's body is over, and its answer is not yet with whoever waits for it.
+    live_translations::note_return();
     TASK_WINDOW_STACK.with(|stack| {
         let mut s = stack.borrow_mut();
         let frame = s.last()?;
@@ -1724,6 +1786,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
         route.store(id.unwrap_or(NO_ROUTE), Ordering::Release);
     }
     KEY_CALL_MISSED.store(false, Ordering::Release);
+    worker_answers::install(&state);
     registration_effects::FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
     SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     let session_id = state.session_id;
@@ -1902,14 +1965,44 @@ struct Refusal {
     counted: bool,
 }
 
+/// The route of the field a `Bridge.putStatic` or `putField` refusal stores: its text has only
+/// the number.
+fn refused_store(text: &str) -> Option<jint> {
+    text.strip_prefix("putstatic member ")
+        .or_else(|| text.strip_prefix("putfield member "))?
+        .parse()
+        .ok()
+}
+
 impl Refusal {
     fn record(self, state: &mut State) {
+        let stored = refused_store(&self.text)
+            .and_then(|id| state.routes.get(id))
+            .map(|route| route.member.clone());
+        if valid_blocks::refusal_hides(&self.text)
+            || stored.as_ref().is_some_and(valid_blocks::changes)
+        {
+            state.backend.valid_blocks_unseen = true;
+        }
+        if beacon_effects::refusal_hides(&self.text)
+            || stored.as_ref().is_some_and(beacon_effects::stores)
+        {
+            state.backend.beacon_effects_unseen = true;
+        }
         // A mod that reached for an interface only a woven Mixin gives has asked for a change
         // the host must know of (`StdHost::note_unwoven_interface`). It counts nothing.
         if let Some(session) = state.backend.session.as_mut()
             && session.host().is_some()
         {
             session.host_mut().note_unwoven_interface(&self.text);
+            session.host_mut().note_refused_access(&self.text);
+            if let Some(field) = &stored {
+                session.host_mut().note_refused_store(field);
+            }
+        }
+        if let Some(thread) = launch_notes::mod_thread() {
+            state.thread_raised += 1;
+            state.thread_event = format!("{thread}: {}", self.text);
         }
         state.raised.push(self.text.clone());
         if !self.counted {
@@ -2204,10 +2297,16 @@ fn borrow_active_state<const CHARGE: bool, R>(
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let b = state.unknown_count();
                     before = Some(b);
+                    let thread = WORKER_BINDING.with(|slot| slot.borrow().is_some());
+                    state.backend.host().count_for_mod_thread(thread);
+                    let events = (state.backend.host().thread_total(), state.thread_raised);
                     let rows = state.backend.host().registrations().len();
                     let answer = f(&mut *state);
                     if state.backend.session.is_some() {
                         registration_order::added(rows, state.backend.host().registrations().len());
+                    }
+                    if thread {
+                        state.note_thread_event(events);
                     }
                     let delta = if CHARGE {
                         state.unknown_count().saturating_sub(b) as u64
@@ -2526,6 +2625,7 @@ impl State {
     /// 26.3 index.
     pub(crate) fn withdraw_unpinned_game_names(&mut self) {
         self.backend.host().withdraw_client_default_language();
+        self.backend.host().withdraw_server_mod_language();
         self.backend
             .host()
             .withdraw_fabric_builtin_root("minecraft");
@@ -2552,8 +2652,12 @@ impl State {
             default_writes_open: None,
             poi_map_replaced: false,
             registry_keys_exposed: false,
+            registry_writes: registry_views::Writes::default(),
             brush_behavior_exposed: false,
             brush_register_open: false,
+            valid_blocks_unseen: false,
+            beacon_effects_unseen: false,
+            valid_block_add_open: false,
             block_family_added: false,
             facts: Arc::clone(&facts),
         };
@@ -2578,6 +2682,9 @@ impl State {
             next_java_array: (usize::MAX / 2) + 1,
             enum_values: HashMap::new(),
             stream_leaves: HashMap::new(),
+            potion_remainder: item_templates::Remainder::Initial,
+            beehive_valid_blocks: None,
+            beacon_effects: Default::default(),
             lambdas_crossed: 0,
             live_lambdas: HashMap::new(),
             attachment_handlers: HashMap::new(),
@@ -2596,9 +2703,15 @@ impl State {
             schema_flag: Default::default(),
             server_class: None,
             session_pins: BTreeMap::new(),
+            worker_loader_ready: false,
+            worker_mods: vec![],
+            row_writers: Vec::new(),
+            vanilla_materials: [None; 9],
             item_values: item_values::Session::default(),
+            translations: live_translations::Translations::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
+            empty_stack: empty_stack::EmptyStack::default(),
             placement: None,
             counted_holder_fields: BTreeMap::new(),
             player_list_class: None,
@@ -2619,6 +2732,8 @@ impl State {
             upcalls: Vec::new(),
             refusals: Vec::new(),
             raised: Vec::new(),
+            thread_raised: 0,
+            thread_event: String::new(),
             command: None,
             constructor_counts: BTreeMap::new(),
             constructor_counts_total: 0,
@@ -2627,6 +2742,7 @@ impl State {
             poison_counts_total: 0,
             report_refused: None,
             stored_strings: HashMap::new(),
+            player_profiles: HashMap::new(),
             stored_doubles: HashMap::new(),
             block_items: block_items::References::default(),
             counted_streams: HashMap::new(),
@@ -2775,6 +2891,27 @@ impl State {
         self.backend.host().unknown_host_call_count()
             + self.constructor_counts_total
             + self.poison_counts_total
+    }
+
+    /// The counted calls and raised refusals of mod threads.
+    pub(crate) fn thread_skips(&mut self) -> usize {
+        self.backend.host().thread_counts() + self.thread_raised
+    }
+
+    /// Name what a mod thread counted since `before` (its counts and refusals), unless a refusal
+    /// did already.
+    fn note_thread_event(&mut self, before: (usize, usize)) {
+        if self.backend.session.is_none() {
+            return;
+        }
+        let host = self.backend.host();
+        if host.thread_total() == before.0 || self.thread_raised != before.1 {
+            return;
+        }
+        let call = host.last_thread_count().to_owned();
+        if let Some(thread) = launch_notes::mod_thread() {
+            self.thread_event = format!("{thread}: counted {call}");
+        }
     }
 
     /// Non-panicking [`Self::unknown_count`], returning `None` if the model session (or its
@@ -3344,6 +3481,14 @@ impl State {
         if server_objects::is_root(handle) {
             return self.pinned_fabric_surface().then_some(LEVEL_RESOURCE);
         }
+        // So is ItemStack.EMPTY.
+        if self.reads_empty_stack(handle) {
+            return self
+                .facts
+                .class(ITEM_STACK)
+                .is_some_and(|shim| !shim.needs_adapter)
+                .then_some(ITEM_STACK);
+        }
         if self.server_stopped {
             return None;
         }
@@ -3494,6 +3639,7 @@ impl State {
         );
         self.release_server_handles(&ids);
         self.player_pins.clear();
+        self.player_profiles.clear();
         self.drop_attachment_lives();
         ids.len()
     }
@@ -3515,6 +3661,7 @@ impl State {
             }
         });
         self.release_server_handles(&ids);
+        self.player_profiles.clear();
         self.drop_attachment_lives();
     }
 
@@ -3729,6 +3876,7 @@ impl State {
         // object is held per life instead (`pin_current_player`), never for the session.
         if self.exact_server_class(handle).is_some()
             || (server_objects::is_root(handle) && self.exact_game_class(handle).is_some())
+            || self.reads_empty_stack(handle)
             || (handle.kind() == HostKind::GameSingleton && self.exact_game_class(handle).is_some())
         {
             return true;
@@ -3832,6 +3980,7 @@ impl State {
         self.stored_strings.remove(&id);
         self.stored_doubles.remove(&id);
         self.vec3.released(id);
+        self.translations.released(id);
         self.block_items.release(id);
         self.attachment_handlers
             .retain(|(builder, _), _| *builder != id);
@@ -4797,6 +4946,18 @@ impl State {
         {
             self.backend.raw_component_builders.remove(h.key());
         }
+        if !self.player_profiles.is_empty()
+            && let Value::Host(h) = value
+            && h.kind() == HostKind::GameEntity
+            && let Some((uuid, (session, _))) = player_key_life(h.key())
+            && self.player_profiles.contains_key(&(uuid, session))
+            && !self.player_pins.get(&uuid).is_some_and(|p| p.life.0 == session && p.object.is_some())
+            && self.handles.ids_where(|v| matches!(v, Value::Host(p)
+                if p.kind() == HostKind::GameEntity &&
+                matches!(player_key_life(p.key()), Some((id, (login, _))) if id == uuid && login == session))).is_empty()
+        {
+            self.player_profiles.remove(&(uuid, session));
+        }
         self.backend.host().release(value);
     }
 
@@ -5073,6 +5234,12 @@ impl State {
         {
             return None;
         }
+        // Only what `FabricParticleTypes.simple` made. No mod can construct one.
+        if exact == hotspot_api::FABRIC_SIMPLE_PARTICLE
+            && (!self.pinned_fabric_surface() || !hotspot_api::fabric_simple_particle(handle))
+        {
+            return None;
+        }
         if !is_verified_exact_shim(exact) {
             return None;
         }
@@ -5091,6 +5258,8 @@ impl State {
     /// So does `ExtraCodecs.compactListCodec` for the live `StructureProcessorType.SINGLE_CODEC`
     /// placeholder. A codec that is no placeholder takes the exact DFU factory instead.
     /// So does `ExtraCodecs.nonEmptyHolderSet` for the live `PlacedFeature.LIST_CODEC` placeholder.
+    /// So does `ConditionalEffect.codec` for the live `EnchantmentValueEffect.CODEC` placeholder,
+    /// and `SingleItemRecipe.simpleMapCodec` for any factory of a mod.
     /// Any other operand takes the ordinary counted call.
     fn counted_weighted<'l>(
         &mut self,
@@ -5172,6 +5341,36 @@ impl State {
                 {
                     return Ok(None);
                 }
+                arg
+            }
+            (RouteKind::Static, "codec", Some(arg)) if r.owner == CONDITIONAL_EFFECT => {
+                // The game asks the effect codec for a field inside this call.
+                // Vanilla's own codec runs no mod code.
+                if !recv.is_null()
+                    || !self.backend.host().conditional_effect_codec_exact()
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/Placeholders",
+                            "effectElement",
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&arg)],
+                        )?
+                        .z()?
+                {
+                    return Ok(None);
+                }
+                arg
+            }
+            (RouteKind::Static, "simpleMapCodec", Some(arg)) => {
+                // The game only captures the factory (a null one throws there)
+                // and names no codec. No mod code runs before data is read.
+                if !recv.is_null()
+                    || arg.is_null()
+                    || !self.backend.host().simple_recipe_codec_exact()
+                {
+                    return Ok(None);
+                }
+                self.refuse_if_placeholder_jobject(env, &arg)?;
                 arg
             }
             (RouteKind::Static, "nonEmptyHolderSet", Some(arg)) => {
@@ -5393,8 +5592,12 @@ impl State {
                 | "registryByNameCodec"
                 | "byIdMapContinuous"
                 | "resourceKeyStreamCodec"
+                | "tagKeyStreamCodec"
         ) && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
         {
+            return Ok(false);
+        }
+        if kind == "tagKeyStreamCodec" && !self.backend.host().tag_key_stream_factory_exact() {
             return Ok(false);
         }
         if kind == "compactListCodec"
@@ -5463,12 +5666,32 @@ impl State {
         answer: &Value,
     ) -> Result<Option<Produced<'l>>, Fail> {
         const LOOT: &str = "net/minecraft/world/level/storage/loot/entries/UniformContainerBase";
+        const CONDITIONAL: &str =
+            "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction";
+        const CONDITION: &str =
+            "net/minecraft/world/level/storage/loot/predicates/LootItemCondition";
         const LOOT_ALIAS: &str =
             "net/minecraft/world/level/storage/loot/entries/SingleEntryContainerBase";
         const STRUCTURE: &str = "net/minecraft/world/level/levelgen/structure/Structure";
         const INSTANCE: &str = "com/mojang/serialization/codecs/RecordCodecBuilder$Instance";
         let member = &route.member;
         let (declaring, descriptor, factory) = match (member.owner.as_str(), member.name.as_str()) {
+            // 26.3 groups exactly one optional condition. A changed helper or
+            // codec initializer need not build that product at all.
+            (CONDITIONAL, "commonFields")
+                if [CONDITIONAL, CONDITION].iter().all(|owner| {
+                    self.backend
+                        .host()
+                        .entity_mixins(owner)
+                        .is_some_and(|rows| rows.is_empty())
+                }) =>
+            {
+                (
+                    CONDITIONAL,
+                    "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P1;",
+                    "makeCommonFields",
+                )
+            }
             (LOOT | LOOT_ALIAS, "uniformFields") => (
                 LOOT,
                 "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P4;",
@@ -5706,6 +5929,7 @@ impl State {
                 | DfuCodecCall::FromValues
                 | DfuCodecCall::ByIdMapContinuous
                 | DfuCodecCall::ResourceKeyStreamCodec
+                | DfuCodecCall::TagKeyStreamCodec
         ) && !recv.is_null()
         {
             return Err(Fail::Refuse("static route has a receiver".into()));
@@ -6040,6 +6264,12 @@ impl State {
             let dispatcher =
                 crate::hotspot::embed::commands::server_dispatcher(env).map_err(Fail::Refuse)?;
             return Ok(env.new_local_ref(dispatcher.as_obj())?);
+        }
+        // Before reuse: the field's object may be live.
+        if self.other_empty_stack(&value) {
+            return Err(Fail::Refuse(
+                "an empty stack that may not be ItemStack.EMPTY".into(),
+            ));
         }
         // Check before reuse as well as allocation, including direct host
         // crossings outside a producing route.
@@ -6697,6 +6927,18 @@ impl State {
             {
                 return Err(Fail::Refuse("unaudited registry builder shim".into()));
             }
+            if carrier == hotspot_api::FABRIC_SIMPLE_PARTICLE
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isFabricSimpleParticleShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited Fabric particle type shim".into()));
+            }
             let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
             (obj, class.class == declared)
         };
@@ -7072,7 +7314,15 @@ impl State {
                 .backend
                 .host()
                 .game_static_exact(field.owner, field.name, field.desc);
+        // ContextIntProviders and ContextFloatProviders 0..8 store
+        // Codec.lazyInitialized in DIRECT_CODEC. RecursiveCodec declares decode,
+        // encode and toString alone, so both mappings are the interface's own and
+        // leave the supplier unread. The declaration gate below refuses the field
+        // while a Mixin could change it.
+        let number_providers =
+            matches!(field.owner, CONTEXT_INT_PROVIDERS | CONTEXT_FLOAT_PROVIDERS);
         let mapping_source = optional_stack
+            || number_providers && field.name == "DIRECT_CODEC"
             || field.name == "CODEC"
                 && matches!(
                     field.owner,
@@ -7111,6 +7361,16 @@ impl State {
         // StructurePoolElement 0..25 stores byNameCodec().dispatch, a
         // MapCodecCodec. C2ME may put its SynchronizedCodec around that. Neither
         // class declares a registration default.
+        // ConsumeEffect 0..23 stores byNameCodec().dispatch and FoodProperties
+        // and Consumable 0..8 RecordCodecBuilder.create, all MapCodecCodecs.
+        // ItemUseAnimation 230..238 stores fromEnum's EnumCodec, ArmorType
+        // 106..114 and Rarity 82..90 fromValues' StringRepresentableCodec, the
+        // class it extends. BlockSetType and WoodType 10..31 store
+        // Codec.stringResolver, a Codec$2 from STRING.flatXmap.
+        // EnchantmentValueEffect 0..21 stores byNameCodec().dispatch, a
+        // MapCodecCodec.
+        // SlotDisplay 0..23 stores byNameCodec().dispatch on the slot display registry.
+        // Its list, optional and field declarations need no slot data.
         // A selected Mixin that could change the stored codec leaves the
         // read an ordinary counted placeholder.
         let biome = field.owner == "net/minecraft/world/level/biome/Biome"
@@ -7118,8 +7378,11 @@ impl State {
         let pool_element = field.owner
             == "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement"
             && field.name == "CODEC";
+        // The other two are RegistryCodecs.holder and holderSet over DIRECT_CODEC
+        // (11..32): a RegistryFileCodec and a HolderSetCodec, as in Biome.
         let declaration = biome
             || pool_element
+            || number_providers && matches!(field.name, "DIRECT_CODEC" | "CODEC" | "LIST_CODEC")
             || matches!(
                 (field.owner, field.name),
                 (
@@ -7170,6 +7433,19 @@ impl State {
                         "CODEC"
                     )
                     | ("net/minecraft/world/timeline/Timeline", "CODEC")
+                    | (
+                        "net/minecraft/world/item/consume_effects/ConsumeEffect"
+                            | "net/minecraft/world/item/component/Consumable"
+                            | "net/minecraft/world/item/ItemUseAnimation"
+                            | "net/minecraft/world/item/Rarity"
+                            | "net/minecraft/world/item/crafting/display/SlotDisplay"
+                            | "net/minecraft/world/item/enchantment/effects/EnchantmentValueEffect"
+                            | "net/minecraft/world/item/equipment/ArmorType"
+                            | "net/minecraft/world/level/block/state/properties/BlockSetType"
+                            | "net/minecraft/world/level/block/state/properties/WoodType",
+                        "CODEC"
+                    )
+                    | ("net/minecraft/world/food/FoodProperties", "DIRECT_CODEC")
                     | (
                         "net/minecraft/world/attribute/EnvironmentAttributeMap",
                         "CODEC"
@@ -7323,6 +7599,8 @@ impl State {
                 | CLIMATE_LIST_CALL
                 | INCLUSIVE_RANGE_CALL
                 | COMPACT_LIST_CALL
+                | CONDITIONAL_EFFECT_CALL
+                | SIMPLE_RECIPE_CALL
                 | NONEMPTY_HOLDER_SET_CALL
         ) && let Some(id) = self.handles.id(&value)
         {
@@ -7869,7 +8147,8 @@ impl State {
         let arr = env.new_object_array(elements.len() as i32, class, JObject::null())?;
         for (i, v) in elements.into_iter().enumerate() {
             let o = self.encode_value(env, v, element)?;
-            env.set_object_array_element(&arr, i as i32, o)?;
+            env.set_object_array_element(&arr, i as i32, &o)?;
+            env.delete_local_ref(o)?;
         }
         Ok(arr.into())
     }
@@ -7933,6 +8212,10 @@ impl State {
         if std::mem::take(&mut self.backend.brush_register_open) {
             // Its item may be the brush.
             self.backend.brush_behavior_exposed = true;
+        }
+        if std::mem::take(&mut self.backend.valid_block_add_open) {
+            // Its receiver may be BEEHIVE, and no addition to that one is kept.
+            self.backend.valid_blocks_unseen = true;
         }
         if std::mem::take(&mut self.backend.poi_register_open)
             && !matches!(answer, Ok(Produced::PoiType(_)))
@@ -8086,6 +8369,9 @@ impl State {
             }
             _ => None,
         };
+        if let Some(answer) = self.live_translation(env, &route, receiver.as_ref())? {
+            return Ok(answer);
+        }
         if self.root_walk == root_stream::Walk::Issued
             && root_stream::delegating(&route)
             && let Some(answer) = self.root_forward(env, &route, recv, args)?
@@ -8135,6 +8421,44 @@ impl State {
             self.registration_lookup_answer(env, &route, receiver.as_ref(), recv, args)?
         {
             return Ok(answer);
+        }
+        if registry_views::candidate(&route) {
+            let arity = args
+                .filter(|a| !a.is_null())
+                .map_or(Ok(0), |a| env.get_array_length(a))? as usize;
+            let argument = match (arity, route.params.as_slice()) {
+                (1, [ty]) => {
+                    let argument = env.get_object_array_element(args.unwrap(), 0)?;
+                    Some(self.decode_value(env, &argument, ty)?)
+                }
+                _ => None,
+            };
+            if arity == route.params.len()
+                && let Some(answer) =
+                    self.registry_view(env, &route, receiver.as_ref(), argument.as_ref())?
+            {
+                return Ok(answer);
+            }
+        }
+        if empty_stack::candidate(&route)
+            && let Some(answer) = self.empty_stack_field(env, &route)?
+        {
+            return Ok(answer);
+        }
+        if particles::candidate(&route) {
+            let args = args.filter(|a| !a.is_null());
+            let arity = args.map_or(Ok(0), |a| env.get_array_length(a))?;
+            let mut values = Vec::with_capacity(route.params.len());
+            for (index, ty) in (0..arity).zip(&route.params) {
+                let argument = env.get_object_array_element(args.unwrap(), index)?;
+                values.push(self.decode_value(env, &argument, ty)?);
+                env.delete_local_ref(argument)?;
+            }
+            if arity as usize == route.params.len()
+                && let Some(answer) = self.fabric_particle(&route, &values)
+            {
+                return Ok(answer);
+            }
         }
         if let Some(answer) = self.poi_type_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
@@ -8187,6 +8511,11 @@ impl State {
         }
         if let Some(answer) =
             self.block_item_state_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
+            return Ok(answer);
+        }
+        if let Some(answer) =
+            self.wood_builder_answer(env, &route, receiver.as_ref(), recv, args)?
         {
             return Ok(answer);
         }
@@ -8454,6 +8783,13 @@ impl State {
         } else {
             None
         };
+        if let Some(array) = boxed
+            && registration_effects::registration_route(&route)
+        {
+            self.refuse_string_value(env, &route, receiver.as_ref(), &args, |env, index| {
+                Ok(env.get_object_array_element(array, index as i32)?)
+            })?;
+        }
         let arrays = self.boxed_arrays(env, &route, &args)?;
         // w1220 P5: which arguments the JVM proves are no `BlockItem`, for this call only.
         self.prove_registered_items(env, &route, raw_arguments, &args)?;
@@ -8491,6 +8827,7 @@ impl State {
         self.backend.host().clear_tool_material();
         self.backend.account_registration_effects(&route);
         let answer = answer?;
+        self.translation_made(env, &route, raw_arguments, &answer)?;
         // Counted above, and still counted: only what the call returns is known.
         if self.place_settings_returns_receiver(&route, receiver.as_ref(), &args, &answer) {
             return Ok(Produced::GlobalObject(env.new_local_ref(recv)?));
@@ -8513,7 +8850,7 @@ impl State {
         }
         if registration_effects::registration_route(&route)
             && let Some(registration) =
-                self.retain_registration(env, &route, &args, None, &answer)?
+                self.retain_registration(env, &route, receiver.as_ref(), &args, None, &answer)?
         {
             return Ok(Produced::Registration(registration, answer));
         }
@@ -8577,6 +8914,7 @@ impl State {
         let stored = match (
             &receiver,
             route.stored_string
+                || matches!(&answer, Value::Host(h) if h.kind() == HostKind::Uuid)
                 || route.stored_double
                 || matches!(
                     route.member.name.as_str(),
@@ -8598,7 +8936,7 @@ impl State {
         }
         if matches!(
             route.member.name.as_str(),
-            "uniformFields" | "settingsCodec"
+            "uniformFields" | "commonFields" | "settingsCodec"
         ) && recv.is_null()
             && let Some(original) = boxed.filter(|args| !args.is_null())
             && env.get_array_length(original)? == 1
@@ -8641,6 +8979,14 @@ impl State {
             self.mod_event_listener(env, &route, receiver.as_ref(), recv, boxed, &answer)?
         {
             return Ok(listener);
+        }
+        if let Some(original) = boxed
+            && let [_, fallback] = args.as_slice()
+            && empty_stack::answered_boxed_fallback(&route, receiver.as_ref(), fallback, &answer)
+        {
+            return Ok(Produced::GlobalObject(
+                env.get_object_array_element(original, 1)?,
+            ));
         }
         Ok(produced(self, &route, id, stored, answer))
     }
@@ -9189,6 +9535,8 @@ impl Backend {
             self.host()
                 .note_unanswered_world_call(&route.member, receiver, args);
         }
+        // Last: a count made earlier would take the position back (`facade_block_position.rs`).
+        self.host().count_block_position_reads();
         answer
     }
 
@@ -9598,7 +9946,19 @@ impl Backend {
         // #705, step for step as the interpreter's `finish_host_call`. A value that is
         // already a placeholder keeps its own call. It crosses to Java as a placeholder
         // object that refuses every use (`State::encode_placeholder`).
-        if matches!(&result, Ok(answer) if placeholder_call(answer).is_some()) {
+        if let Ok(answer) = &result
+            && let Some(call) = placeholder_call(answer)
+        {
+            if let [arg @ Value::Host(_)] = args
+                && registers_block_type(r)
+                && call == format!("{}#{}{}", r.owner, r.name, r.descriptor)
+                && placeholder_call(arg).is_none()
+                && self
+                    .host()
+                    .game_method_exact(&r.owner, &r.name, &r.descriptor)
+            {
+                return Ok(arg.clone());
+            }
             return result;
         }
         // A call that did answer can count a different operation while doing
@@ -9607,6 +9967,9 @@ impl Backend {
         if let (Ok(answer), Some(before)) = (&result, before)
             && before != self.host().unknown_host_call_count()
             && !route.returns_registered_object(answer, args)
+            // The model counted the codec it was given, and answered `return this`.
+            && !(receiver == Some(answer)
+                && crate::runtime::ContentBuilderEvent::is_codec_setter(r))
             && !self.omission_only_registration(
                 route,
                 args,
@@ -9648,8 +10011,12 @@ impl Backend {
                 return Err(Fail::NullRegistryTest);
             }
         }
-        // `new OptionInstance` in an entrypoint stores its two and observes neither.
-        if result.is_ok() && !self.host().captures_option_arguments(r, receiver, args) {
+        // `new OptionInstance` in an entrypoint stores its two and observes neither, and so does
+        // `new RecipeSerializer`.
+        if result.is_ok()
+            && !self.host().captures_option_arguments(r, receiver, args)
+            && !self.host().stores_recipe_codecs(r, receiver)
+        {
             door.refuse_placeholder_arguments(args)?;
         }
         result
@@ -9823,8 +10190,17 @@ impl Backend {
             || (has_model && receiver.is_some_and(shim_class))
             || self.raw_component_call(route, receiver);
         let jar_object = !model_object && receiver.is_some_and(java_allocated);
+        // The host lends a fresh snapshot for this call. Let host_array copy it
+        // straight into the JVM. Running through the interpreter would first
+        // turn it into an array on a different heap, losing the host token.
+        // StdHost still checks the firing, view lifetime and membership order.
+        let player_array = r.name == "toArray"
+            && r.descriptor == "()[Ljava/lang/Object;"
+            && args.is_empty()
+            && matches!(receiver, Some(Value::Host(h))
+                if h.kind() == HostKind::ServerView && h.key().starts_with("players/"));
         Ok(match receiver {
-            Some(recv) if self.host_only || jar_object => Some(
+            Some(recv) if self.host_only || jar_object || player_array => Some(
                 self.host()
                     .invoke_instance(r, recv, args)
                     .map_err(native_fail),
@@ -10006,11 +10382,28 @@ fn retrying<'l, T>(
     mut body: impl FnMut(&mut State, &mut JNIEnv<'l>) -> Result<T, Fail>,
 ) -> Result<T, Fail> {
     loop {
+        let mut write = false;
         match access(|state| {
             state.refuse_if_poisoned()?;
-            body(state, env)
+            let open = state.backend.registry_writes.open();
+            let answer = body(state, env);
+            if matches!(answer, Err(Fail::Initialize(_))) {
+                // The same call comes again, so it is no second write.
+                write = state.backend.registry_writes.taken_back(open);
+            }
+            answer
         }) {
-            Err(Fail::Initialize(class)) => initialize_class(env, &class)?,
+            Err(Fail::Initialize(class)) => {
+                if let Err(fail) = initialize_class(env, &class) {
+                    if write {
+                        let _ = access(|state| {
+                            state.backend.registry_writes.lost();
+                            Ok(())
+                        });
+                    }
+                    return Err(fail);
+                }
+            }
             other => return other,
         }
     }
@@ -10085,6 +10478,10 @@ pub(crate) enum Produced<'l> {
         receiver: i64,
         route: i32,
     },
+    PlayerUuid {
+        receiver: i64,
+        bits: u128,
+    },
     StoredDouble {
         value: f64,
         receiver: i64,
@@ -10097,10 +10494,14 @@ pub(crate) enum Produced<'l> {
     PossibleStates(Value, JObject<'l>),
     BlockRecord(block_records::Read),
     Equipment(equipment::Call<'l>),
+    WoodBuilder(wood_builders::Call<'l>),
     /// JVM-owned item values (`item_values.rs`), run with the state released.
     ItemValue(item_values::Call<'l>),
     /// A mod's own `Holder$Reference` (`holder_references.rs`), run with the state released.
     HolderReference(holder_references::Call<'l>),
+    /// The first read of `BeaconBlockEntity.BEACON_EFFECTS` (`beacon_effects.rs`), made from the
+    /// `MobEffects` getters with the state released.
+    BeaconEffects,
     /// A built-in registry's registration lookup (`registration_lookup.rs`), made through its own
     /// constructor route with the state released.
     RegistrationLookup(registration_lookup::Call<'l>),
@@ -10292,6 +10693,20 @@ fn produced<'l>(
         )
     {
         return Produced::LoaderDirectory(answer, Arc::clone(&route.result));
+    }
+    if let Value::Host(uuid) = &answer
+        && uuid.kind() == HostKind::Uuid
+        && route.kind == RouteKind::Virtual
+        && route.member.name == "getUUID"
+        && route.member.descriptor == "()Ljava/util/UUID;"
+        && let Some(receiver) = receiver
+        && let Some(Value::Host(player)) = state.handles.get(receiver)
+        && player.kind() == HostKind::GameEntity
+        && player.canonical()
+        && let Some((bits, _)) = player_key_life(player.key())
+        && player_identity::matches_uuid(bits, uuid.key())
+    {
+        return Produced::PlayerUuid { receiver, bits };
     }
     match (route.stored_string, route.stored_double, receiver, answer) {
         (_, _, _, Value::Ref(Some(text))) if route.interned_string => Produced::Interned(text),
@@ -10615,6 +11030,7 @@ impl<'l> DfuCodecCallOp<'l> {
             | DfuCodecCall::ResourceKeyCodec
             | DfuCodecCall::ResourceKeyStreamCodec
             | DfuCodecCall::TagKeyCodec
+            | DfuCodecCall::TagKeyStreamCodec
             | DfuCodecCall::HashedTagKeyCodec => {
                 let [operand] = self.objs.as_slice() else {
                     return Err(Fail::Refuse(format!(
@@ -10998,8 +11414,16 @@ const WEIGHTED_ELEMENTS_CALL: &str = "net/minecraft/util/random/WeightedList#cod
 const WEIGHTED_NONEMPTY_CALL: &str = "net/minecraft/util/random/WeightedList#nonEmptyCodec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
 const CLIMATE_LIST: &str = "net/minecraft/world/level/biome/Climate$ParameterList";
 const CLIMATE_LIST_CALL: &str = "net/minecraft/world/level/biome/Climate$ParameterList#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
+const CONTEXT_INT_PROVIDERS: &str =
+    "net/minecraft/world/level/storage/loot/providers/number/ints/ContextIntProviders";
+const CONTEXT_FLOAT_PROVIDERS: &str =
+    "net/minecraft/world/level/storage/loot/providers/number/floats/ContextFloatProviders";
 const INCLUSIVE_RANGE: &str = "net/minecraft/util/InclusiveRange";
 const INCLUSIVE_RANGE_CALL: &str = "net/minecraft/util/InclusiveRange#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const CONDITIONAL_EFFECT: &str = "net/minecraft/world/item/enchantment/ConditionalEffect";
+const CONDITIONAL_EFFECT_CALL: &str = "net/minecraft/world/item/enchantment/ConditionalEffect#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const SINGLE_ITEM_RECIPE: &str = "net/minecraft/world/item/crafting/SingleItemRecipe";
+const SIMPLE_RECIPE_CALL: &str = "net/minecraft/world/item/crafting/SingleItemRecipe#simpleMapCodec(Lnet/minecraft/world/item/crafting/SingleItemRecipe$Factory;)Lcom/mojang/serialization/MapCodec;";
 const COMPACT_LIST_CALL: &str = "net/minecraft/util/ExtraCodecs#compactListCodec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const NONEMPTY_HOLDER_SET_CALL: &str = "net/minecraft/util/ExtraCodecs#nonEmptyHolderSet(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_DESC: &str =
@@ -11027,22 +11451,27 @@ fn weighted_method(route: &Route) -> bool {
             CLIMATE_LIST,
             "codec",
             "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
-        ) | (INCLUSIVE_RANGE, "codec", WEIGHTED_ELEMENTS_DESC)
-            | (
-                "net/minecraft/util/ExtraCodecs",
-                "compactListCodec" | "nonEmptyHolderSet",
-                WEIGHTED_ELEMENTS_DESC
-            )
-            | (
-                WEIGHTED_LIST,
-                "builder",
-                "()Lnet/minecraft/util/random/WeightedList$Builder;"
-            )
-            | (
-                WEIGHTED_BUILDER,
-                "build",
-                "()Lnet/minecraft/util/random/WeightedList;"
-            )
+        ) | (
+            INCLUSIVE_RANGE | CONDITIONAL_EFFECT,
+            "codec",
+            WEIGHTED_ELEMENTS_DESC
+        ) | (
+            SINGLE_ITEM_RECIPE,
+            "simpleMapCodec",
+            "(Lnet/minecraft/world/item/crafting/SingleItemRecipe$Factory;)Lcom/mojang/serialization/MapCodec;"
+        ) | (
+            "net/minecraft/util/ExtraCodecs",
+            "compactListCodec" | "nonEmptyHolderSet",
+            WEIGHTED_ELEMENTS_DESC
+        ) | (
+            WEIGHTED_LIST,
+            "builder",
+            "()Lnet/minecraft/util/random/WeightedList$Builder;"
+        ) | (
+            WEIGHTED_BUILDER,
+            "build",
+            "()Lnet/minecraft/util/random/WeightedList;"
+        )
     )
 }
 
@@ -11181,7 +11610,11 @@ fn native_object<'l>(
         let mut stream = None;
         let mut attachment = None;
         let mut float_factory = None;
-        let (answer, ty, pin, counted_static_field) = match retrying(env, call) {
+        let produced = retrying(env, call).and_then(|produced| {
+            block_item_put::write_rows(env)?;
+            Ok(produced)
+        });
+        let (answer, ty, pin, counted_static_field) = match produced {
             Ok(Produced::FromEnum(value, ty, supplier)) => {
                 if !env
                     .get_static_field("decaf/rt/sandbox/Rewrite", "GUARDED", "Z")
@@ -11303,6 +11736,15 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::PlayerUuid { receiver, bits }) => {
+                return match retrying(env, |state, env| state.player_uuid(env, receiver, bits)) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::StoredDouble {
                 value,
                 receiver,
@@ -11328,6 +11770,15 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::Equipment(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::WoodBuilder(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
@@ -11365,6 +11816,15 @@ fn native_object<'l>(
             }
             Ok(Produced::RegistrationLookup(call)) => {
                 return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::BeaconEffects) => {
+                return match beacon_effects::first_read(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
                         native_failure(env, fail, encoding_site);
@@ -12044,7 +12504,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: COLOR_COLLECTION,
         pin: PinPolicy::WhenHostStronglyReachable(
-            "only Items.DYED_BUNDLE, Items.DYED_SHULKER_BOX and the 18 captured Blocks ColorCollection statics (colors::static_root_key), never an instance created by a constructor, create, map or prefixWithColor",
+            "only the 20 captured Items and 18 captured Blocks ColorCollection statics (colors::static_root_key), never an instance created by a constructor, create, map or prefixWithColor",
         ),
         why: "Fabric fdcd7c055 only, final Record, no interfaces, routed Object methods, verified by Carriers.isColorCollectionShim",
     },
@@ -12220,7 +12680,10 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
 fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
     matches!(
         kind,
-        HostKind::FabricLoaderInstance | HostKind::FabricMappingResolver
+        HostKind::FabricLoaderInstance
+            | HostKind::FabricMappingResolver
+            // The one lambda object its call site keeps for the run.
+            | HostKind::DefaultDrops
     ) || (loader_exact
         && (crate::hotspot::loader::exact::is_loader_singleton_kind(kind)
             || kind == HostKind::FabricExactCustomValues
@@ -12320,6 +12783,13 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
         class: "net/minecraft/util/datafix/fixes/References$1",
         pin: PinPolicy::Always("static finals of net.minecraft.util.datafix.fixes.References"),
         why: "26.3's one anonymous DSL.TypeReference -> Object, equals and hashCode inherited, typeName and toString routed, DFU's own TypeReference.in inherited by both",
+    },
+    ExactShimEntry {
+        class: hotspot_api::FABRIC_SIMPLE_PARTICLE,
+        pin: PinPolicy::Always(
+            "one per FabricParticleTypes.simple call, which a registry row holds as the game's registry does",
+        ),
+        why: "Fabric fdcd7c055 only, super=SimpleParticleType -> ParticleType -> Object, ifaces=[ParticleOptions] (shim, no default method); inherits Object toString/equals/hashCode; all four files verified by Carriers.isFabricSimpleParticleShim",
     },
     ExactShimEntry {
         class: COPPER_CHEST,
@@ -13154,6 +13624,18 @@ fn placeholder_key(call: &MethodRef) -> String {
         .expect("a placeholder key is three strings")
 }
 
+/// `WoodType.register` and `BlockSetType.register`: 26.3 (`javap`) runs `TYPES.put(type.name(),
+/// type)` and returns `type`. The write to the map is counted, and the answer is the argument.
+fn registers_block_type(r: &MethodRef) -> bool {
+    r.name == "register"
+        && matches!(
+            r.owner.as_str(),
+            "net/minecraft/world/level/block/state/properties/WoodType"
+                | "net/minecraft/world/level/block/state/properties/BlockSetType"
+        )
+        && r.descriptor == format!("(L{0};)L{0};", r.owner)
+}
+
 fn placeholder_value(call: &MethodRef) -> Value {
     Value::Host(HostRef::new(HostKind::UnknownValue, placeholder_key(call)))
 }
@@ -13224,7 +13706,7 @@ fn refused<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fail> {
 }
 
 impl State {
-    fn member_text(&self, id: jint) -> String {
+    pub(crate) fn member_text(&self, id: jint) -> String {
         self.routes.get(id).map_or_else(
             || format!("route {id}"),
             |r| {
@@ -13319,6 +13801,7 @@ extern "system" fn call<'l>(
     recv: JObject<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
+    game_init_trace::crossing(Crossing::Call, id);
     // Run 26.3's pure callback helpers in Java, with no bridge state borrowed.
     // A method reference can need a live JVM receiver such as an annotation proxy.
     //
@@ -13334,6 +13817,7 @@ extern "system" fn call<'l>(
         if mining_speed::measuring()
             && let Some(answer) = mining_speed::answer(&mut env, id, &recv, &args)
         {
+            live_translations::note_fast_call();
             return answer;
         }
         // w1220 P5 re-check (R-P1-2): a fast path is an answer path too. If the note cannot
@@ -13346,6 +13830,15 @@ extern "system" fn call<'l>(
             })
             .is_ok()
         });
+        if fast.is_some() {
+            live_translations::note_fast_call();
+            let kind = if due {
+                Crossing::FastNoted
+            } else {
+                Crossing::FastUnnamed
+            };
+            game_init_trace::crossing(kind, id);
+        }
         if fast.is_some() && !due {
             crate::runtime::epoch_ladder::note_unnamed_fast_call();
         }
@@ -13382,10 +13875,11 @@ extern "system" fn call<'l>(
                 } else {
                     Some(op)
                 };
-                if let Some(op) = op
-                    && let Some(answer) = compound_tag(&mut env, op, &recv, &args)
-                {
-                    return answer;
+                if let Some(op) = op {
+                    if let Some(answer) = compound_tag(&mut env, op, &recv, &args) {
+                        return answer;
+                    }
+                    let _ = access(|s| s.own_tag_int_left(op));
                 }
             }
             // A `GsonHelper` read of the mod's own Gson tree, likewise.
@@ -13412,6 +13906,9 @@ extern "system" fn call<'l>(
             }
             Some(Fast::SendSuccess) | None => {}
         }
+    }
+    if let Some(answer) = worker_answers::answer(&mut env, id, &recv, &args) {
+        return answer;
     }
     let entered = Cell::new(false);
     let answer = native_object(
@@ -13530,12 +14027,14 @@ fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) 
                     )?;
                     return Ok(None);
                 }
-                env.call_method(
-                    &action,
-                    "accept",
-                    "(Ljava/lang/Object;)V",
-                    &[JValue::Object(&value)],
-                )?;
+                mod_call(|| {
+                    env.call_method(
+                        &action,
+                        "accept",
+                        "(Ljava/lang/Object;)V",
+                        &[JValue::Object(&value)],
+                    )
+                })?;
                 env.delete_local_ref(action)?;
                 Ok(Some(value))
             } else {
@@ -13547,9 +14046,9 @@ fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) 
                     )?;
                     return Ok(None);
                 }
-                let made = env
-                    .call_method(&factory, "get", "()Ljava/lang/Object;", &[])?
-                    .l()?;
+                let made =
+                    mod_call(|| env.call_method(&factory, "get", "()Ljava/lang/Object;", &[]))?
+                        .l()?;
                 env.delete_local_ref(factory)?;
                 Ok(Some(made))
             }
@@ -14139,6 +14638,7 @@ extern "system" fn carrier_instance_of<'l>(
     _c: JClass<'l>,
     operand: JObject<'l>,
     target: JString<'l>,
+    injected: JString<'l>,
 ) -> jboolean {
     native_call(
         &mut env,
@@ -14156,9 +14656,9 @@ extern "system" fn carrier_instance_of<'l>(
             // The carrier is a plain `Block`, so `GameMixins.checkName` can't see that the block
             // it names has a class a selected Mixin adds the interface to.
             // Unknown when a selected Mixin on `Blocks` may have changed that class.
-            if let Some((id, exact)) = hotspot_api::blocks::named_vanilla_block(&value) {
-                let exact = exact.filter(|_| s.backend.host().game_block_class_exact(id));
-                let exact: JObject = match exact {
+            if let Some((id, _)) = hotspot_api::blocks::named_vanilla_block(&value) {
+                let known = s.backend.host().vanilla_block_class(id);
+                let exact: JObject = match known {
                     Some(class) => env.new_string(class)?.into(),
                     None => JObject::null(),
                 };
@@ -14173,6 +14673,27 @@ extern "system" fn carrier_instance_of<'l>(
                 if !row.is_null() {
                     let row: String = env.get_string(&JString::from(row))?.into();
                     return Err(Fail::Refuse(row));
+                }
+                if known.is_some() {
+                    let injected: Option<String> = if injected.is_null() {
+                        None
+                    } else {
+                        Some(env.get_string(&injected)?.into())
+                    };
+                    let in_game = s.pinned_fabric_surface()
+                        && crate::hotspot::loader::builtin_roots::server_class(&wanted)
+                        // The client's jar lacks some of the dedicated server's classes.
+                        && (s.backend.host().is_dedicated_server()
+                            || !wanted.starts_with("net/minecraft/server/"));
+                    let instance = s
+                        .backend
+                        .session()
+                        .enter()
+                        .carrier_block_instance(&value, &wanted, injected.as_deref(), in_game)
+                        .map_err(native_fail)?;
+                    if let Some(instance) = instance {
+                        return Ok(jboolean::from(instance));
+                    }
                 }
             }
             let answer = s
@@ -14382,6 +14903,7 @@ extern "system" fn carrier_get_class<'l>(
 }
 
 extern "system" fn get_static<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, id: jint) -> jobject {
+    game_init_trace::crossing(Crossing::StaticRead, id);
     native_object(
         &mut env,
         |s| s.member_text(id),
@@ -14403,6 +14925,7 @@ extern "system" fn get_field<'l>(
     id: jint,
     recv: JObject<'l>,
 ) -> jobject {
+    game_init_trace::crossing(Crossing::FieldRead, id);
     native_object(
         &mut env,
         |s| s.member_text(id),
@@ -14496,6 +15019,7 @@ extern "system" fn count_and_refuse<'l>(
             };
             s.backend.note_poi_map_exposed(&member);
             s.backend.note_holder_rebinding(&member, true);
+            s.backend.host().note_used_unknown_value(&member);
             s.backend
                 .session()
                 .enter()
@@ -15081,6 +15605,14 @@ pub fn is_shim_class(internal: &str) -> bool {
         .is_some_and(|facts| facts.contains_class(internal))
 }
 
+/// The active session's facts, for a diagnostic that asks about many classes.
+pub(crate) fn active_facts() -> Option<Arc<Facts>> {
+    ACTIVE_FACTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// `Carriers.isShimClass`: check whether `internal_name` is a shim class in the active
 /// session's `Facts` mirror (short-held `ACTIVE_FACTS` mutex, separate from `STATE`).
 extern "system" fn carrier_is_shim_class(
@@ -15189,7 +15721,7 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
         ),
         native(
             "carrierInstanceOf",
-            "(Ljava/lang/Object;Ljava/lang/String;)Z",
+            "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Z",
             carrier_instance_of as *mut std::ffi::c_void,
         ),
         native(
@@ -15243,6 +15775,21 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             root_stream::vanilla_item_key as *mut std::ffi::c_void,
         ),
         native(
+            "vanillaItem",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            root_stream::vanilla_item as *mut std::ffi::c_void,
+        ),
+        native(
+            "ingredientKeys",
+            "(Ljava/lang/Object;)[Ljava/lang/Object;",
+            root_stream::ingredient_keys as *mut std::ffi::c_void,
+        ),
+        native(
+            "ingredientOfKeys",
+            "([Ljava/lang/Object;)Ljava/lang/Object;",
+            root_stream::ingredient_of_keys as *mut std::ffi::c_void,
+        ),
+        native(
             "setComponentCodec",
             "(Ljava/lang/Object;I)Z",
             set_component_codec as *mut std::ffi::c_void,
@@ -15278,6 +15825,36 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             count_and_refuse as *mut std::ffi::c_void,
         ),
         native(
+            "blockDrops",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            default_drops::block_drops as *mut std::ffi::c_void,
+        ),
+        native(
+            "validBlocks",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            valid_blocks::read as *mut std::ffi::c_void,
+        ),
+        native(
+            "putValidBlocks",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            valid_blocks::put as *mut std::ffi::c_void,
+        ),
+        native(
+            "readValidBeaconEffects",
+            "()Ljava/lang/Object;",
+            beacon_effects::read_valid as *mut std::ffi::c_void,
+        ),
+        native(
+            "keepBeaconEffects",
+            "(Ljava/lang/Object;Z)Z",
+            beacon_effects::keep as *mut std::ffi::c_void,
+        ),
+        native(
+            "putBlockItemRow",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            block_item_put::put_row as *mut std::ffi::c_void,
+        ),
+        native(
             "recordPoiStates",
             "(Ljava/lang/Object;Ljava/lang/Object;)Z",
             poi_types::record_states as *mut std::ffi::c_void,
@@ -15308,6 +15885,16 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             poi_types::extended as *mut std::ffi::c_void,
         ),
         native(
+            "craftingRemainder",
+            "(Ljava/lang/Object;[Ljava/lang/Object;)Z",
+            item_templates::get as *mut std::ffi::c_void,
+        ),
+        native(
+            "recordCraftingRemainder",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            item_templates::set as *mut std::ffi::c_void,
+        ),
+        native(
             "recordPoiTag",
             "(Ljava/lang/Object;Ljava/lang/Object;)Z",
             poi_types::record_tag as *mut std::ffi::c_void,
@@ -15336,6 +15923,21 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "registryKeyPresent",
             "(JLjava/lang/Object;Ljava/lang/Object;)Z",
             registry_keys::key_present as *mut std::ffi::c_void,
+        ),
+        native(
+            "registryWrites",
+            "()J",
+            registry_views::writes as *mut std::ffi::c_void,
+        ),
+        native(
+            "registryViewCurrent",
+            "(JI)Z",
+            registry_views::view_current as *mut std::ffi::c_void,
+        ),
+        native(
+            "registryWalkUnordered",
+            "(J)Z",
+            registry_views::walk_unordered as *mut std::ffi::c_void,
         ),
         native(
             "exposeRegistryKeys",
@@ -15404,6 +16006,34 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
     methods.extend(lanes::natives());
     env.register_native_methods(class, &methods)
         .map_err(|e| format!("RegisterNatives: {e}"))?;
+    if let Ok(answers) = env.find_class("decaf/rt/WorkerAnswers") {
+        let answer_methods = [
+            native(
+                "readyLoader",
+                "()V",
+                worker_answers::ready_loader as *mut std::ffi::c_void,
+            ),
+            native(
+                "modLoaded",
+                "(Ljava/lang/Object;Ljava/lang/String;)I",
+                worker_answers::mod_loaded as *mut std::ffi::c_void,
+            ),
+            native(
+                "modContainer",
+                "(Ljava/lang/Object;Ljava/lang/String;)I",
+                worker_answers::mod_container as *mut std::ffi::c_void,
+            ),
+            native(
+                "pinnedVersion",
+                "()Z",
+                worker_answers::pinned_version as *mut std::ffi::c_void,
+            ),
+        ];
+        env.register_native_methods(&answers, &answer_methods)
+            .map_err(|e| format!("RegisterNatives WorkerAnswers: {e}"))?;
+    } else {
+        let _ = env.exception_clear();
+    }
     if let Ok(carriers) = env.find_class("decaf/rt/Carriers") {
         let carrier_methods = [
             native(

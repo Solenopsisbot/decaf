@@ -274,6 +274,30 @@ public final class Carriers {
         }
     }
 
+    /** What {@code FabricParticleTypes.simple} makes, and all it inherits. None has a field a mod can read. */
+    static boolean isFabricSimpleParticleShim(Class<?> cls) {
+        try {
+            String particles = "net/minecraft/core/particles/";
+            Class<?> simple = load(particles + "SimpleParticleType");
+            Class<?> type = load(particles + "ParticleType");
+            Class<?> options = load(particles + "ParticleOptions");
+            return cls != null && cls == load("net/fabricmc/fabric/api/particle/v1/FabricParticleTypes$1")
+                    && cls.getSuperclass() == simple && cls.getInterfaces().length == 0
+                    && simple.getSuperclass() == type && Arrays.equals(simple.getInterfaces(), new Class<?>[] { options })
+                    && type.getSuperclass() == Object.class && type.getInterfaces().length == 0
+                    && options.getInterfaces().length == 0
+                    && pinnedClass(cls, "29aa6ec00e642790c7c271e4b066f06a5327309077c2a78c2969250386f2e3b3")
+                    // LaunchAccess may make the (Z)V constructor public: many mods ask for it. The
+                    // second pin differs from the first in that one access flag only.
+                    && (pinnedClass(simple, "b4715cafeeccdd00316d9a74474504238039e01445e5152a3e2e1097c8392a79")
+                        || pinnedClass(simple, "b32215c3f70d079e1975912583fb637873f0ff76fdb05464c717852acc929a6e"))
+                    && pinnedClass(type, "d4b5c102e2fe938e70e9980620008f6ebcc36962e3a49a888d7d80881ba208dc")
+                    && pinnedClass(options, "31582534174b2e2b9d64c148a06892aebdf9a7b81bd560432f7223526bdbb3e3");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Only the audited Fabric surface has these exact inheritance and
     // storage edges. The two interfaces are shims whose defaults route
     // to Bridge.call. No library default can observe a bare instance.
@@ -405,6 +429,20 @@ public final class Carriers {
         }
     }
 
+    // bridge/entity_data.rs: EntityDataSerializer.forValueType, the private body of the lambda it
+    // makes and the interface that lambda implements.
+    static boolean isValueSerializerSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/network/syncher/EntityDataSerializer", "7b9d6f51496b2fba4c7532958aa11482fcae8ba3e4982a9a2ed50b3131a2ce92"},
+                {"net/minecraft/network/syncher/EntityDataSerializer$ForValueType", "94dbb2382fa23a4eb3744fb8d5783bde625f46b9a4a0da0d35d91914f18cb137"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // bridge/player_identity.rs: the record keeps its id and name in its real fields.
     static boolean isNameAndIdSurface() {
         try {
@@ -495,6 +533,13 @@ public final class Carriers {
                 {"net/minecraft/world/entity/animal/Animal", "b2634a412905ceb4d35d8dfd64f75284ba5e15eed2d3fe79371f2d0aa5a638c9"},
                 {"net/minecraft/world/entity/animal/equine/AbstractHorse", "bbf3b3284e86763f032a8a76e0966791890c8137aba0e56660416e2da690a647"},
                 {"net/minecraft/world/entity/animal/equine/SkeletonHorse", "46d00ff7520647220603503f7ee77d6107543aa7e86ed4bc3819f13a65fc625b"},
+                {"net/minecraft/world/entity/PathfinderMob", "c1aeb9d4912c011240f0cc9a97dde0704b4e458d5b98a940a368a963f6f72678"},
+                {"net/minecraft/world/entity/AgeableMob", "fddf7c85b3c58173c52ab3613a5f3758b52f5e41d2a16c1fe3da0e2780162497"},
+                {"net/minecraft/world/entity/TamableAnimal", "fec9ee8b8faab895726909fe3a5dd0e07430571778e9b83c21503443090faf50"},
+                {"net/minecraft/world/entity/animal/cow/AbstractCow", "5a3fedb743d61c2b218c17d1550f4742d55231401a4c2449f96c359958436e43"},
+                {"net/minecraft/world/entity/animal/equine/AbstractChestedHorse", "b86b56e383ac507c741ead96a0d77336ec6cb6c93450032f4026ba774f42ccf8"},
+                {"net/minecraft/world/entity/monster/skeleton/AbstractSkeleton", "5835c775475fa5de201235dccd1dcd2a6d5fc2aebb1cb65bef28e1d175ce5b58"},
+                {"net/minecraft/world/entity/monster/skeleton/Skeleton", "cd937e8e1e4c99abf8d632fcc9da42926954ebd1eea5bb20b94faac811e70cca"},
             };
             return pinnedSurface(pins);
         } catch (Throwable unavailable) {
@@ -628,6 +673,21 @@ public final class Carriers {
                     && pinnedClass(set, "6205e8b30b72252515aea66a429f8ec41bbe2ef96e4b9abc9ca2072ed84aec99")
                     && pinnedClass(wood, "4ecc8599c0faecbe550e91f5826b1b548975bec9dd1d10f3ee79de4a5c793060")
                     && pinnedClass(pressure, "68dadf9c1fdd1b45ac6d3bf884014247dab2fd0f4812fc38e6cca270e444ab98");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // The game's two records and Fabric API's builders of them, whose private fields
+    // bridge/wood_builders.rs fills as their constructors and setters do.
+    static boolean isWoodBuilderSurface() {
+        try {
+            String pkg = "net/fabricmc/fabric/api/object/builder/v1/block/type/";
+            var set = load(pkg + "BlockSetTypeBuilder");
+            var wood = load(pkg + "WoodTypeBuilder");
+            return isWoodSurface() && isShim(set) && isShim(wood)
+                    && pinnedClass(set, "8cfe8cee34739d4b9bd554dc7572144a615d5c7efb511f32830f517968a80c0b")
+                    && pinnedClass(wood, "fb31488f17fb3d5c38202c9538a28a411407f80b2996107d86196f4c549f5fb2");
         } catch (Throwable unavailable) {
             return false;
         }
@@ -1379,12 +1439,25 @@ public final class Carriers {
                 "c070e2b7f9ae7ef8f533639e45d3af63dae248375752299c99e1f8f9e3281ae9");
     }
 
+    private static final String DETECTED_VERSION_SHIM =
+            "8a2d70236a28bee6d32e8d2fdae2718473e9913a3d9ef3c4c5e160cbcea3afbb";
+
     /** The fallback record carries this literal name even in a release installation.
      * Its random id, creation time and object identity never cross this path. */
     public static String builtInVersionName(Class<?> detected, Class<?> world) {
         if (!pinnedWorldVersion(world) || !pinnedVersionClass(detected, "net/minecraft/DetectedVersion",
-                "8a2d70236a28bee6d32e8d2fdae2718473e9913a3d9ef3c4c5e160cbcea3afbb")) return null;
+                DETECTED_VERSION_SHIM)) return null;
         return exactVersionQuery(null) ? "Development Version" : null;
+    }
+
+    /**
+     * The adjoining {@code DetectedVersion.tryDetectVersion().name()} off the dispatch thread. Null
+     * leaves both calls, which the dispatch thread always makes.
+     */
+    public static String detectedVersionName(Class<?> detected, Class<?> world) {
+        if (!Bridge.offDispatch() || !pinnedWorldVersion(world)
+                || !pinnedVersionClass(detected, "net/minecraft/DetectedVersion", DETECTED_VERSION_SHIM)) return null;
+        return WorkerAnswers.detectedVersionName();
     }
 
     public static int worldDataVersion(Object version, Class<?> data) {

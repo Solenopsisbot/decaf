@@ -813,6 +813,7 @@ fn vanilla_value_id<'a>(registry: &str, value: &'a Value) -> Option<&'a str> {
 }
 
 const BLOCK: &str = "minecraft:block";
+const ITEM: &str = "minecraft:item";
 const BLOCK_HOLDER_DESC: &str = "Lnet/minecraft/core/Holder$Reference;";
 
 impl StdHost {
@@ -853,43 +854,79 @@ impl StdHost {
     /// `false` while the selection is pending, incomplete or changed since it was read. Handlers on
     /// `MappedRegistry.register` are not asked about, as `Registry.get` does not ask either.
     fn block_holder_kept(&self) -> bool {
+        self.intrusive_holder_kept(
+            crate::BLOCK_CLASS,
+            "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V",
+            &|_| false,
+        )
+    }
+
+    /// [`Self::block_holder_kept`] for `Item`. 26.3's `Item.<init>` stores
+    /// `BuiltInRegistries.ITEM.createIntrusiveHolder(this)` in the final field of the same name,
+    /// and `builtInRegistryHolder()` returns it. The constructor handlers `item_constructors.rs`
+    /// pins, each with every class it runs, leave that field alone.
+    pub(crate) fn item_holder_kept(&self) -> bool {
+        self.intrusive_holder_kept(
+            crate::ITEM_CLASS,
+            "(Lnet/minecraft/world/item/Item$Properties;)V",
+            &|mixin| self.item_constructor_pinned(crate::ITEM_CLASS, mixin),
+        )
+    }
+
+    /// Whether `id` is one of the game's own items and this run saw nothing registered as it.
+    pub(crate) fn vanilla_item_unreplaced(&self, id: &str) -> bool {
+        vanilla_block_or_item(ITEM, id) && self.observed_registry_entry(ITEM, id).is_none()
+    }
+
+    /// Whether [`item_holder_for_id`] of `id`, the id `item` was resolved to, is the reference
+    /// `item.builtInRegistryHolder()` answers on Fabric: `item` is one of the game's own items, or
+    /// the very object this run registered last under `id`, and no Mixin changes the field.
+    pub(crate) fn item_holder_known(&self, item: &Value, id: &str) -> bool {
+        let registered = || {
+            let key = crate::jar_object::object_key(item);
+            key.is_some()
+                && self
+                    .observed_registry_entry(ITEM, id)
+                    .is_some_and(|entry| crate::jar_object::object_key(&entry.value) == key)
+        };
+        (self.vanilla_item_unreplaced(id) || registered()) && self.item_holder_kept()
+    }
+
+    /// `constructor` is `owner`'s only constructor. `read` names the Mixins whose code there was
+    /// read and leaves the field alone.
+    fn intrusive_holder_kept(
+        &self,
+        owner: &str,
+        constructor: &str,
+        read: &dyn Fn(&str) -> bool,
+    ) -> bool {
         const CREATE: &str = "(Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;";
         let none = |_: &str| false;
-        [
-            (
-                crate::BLOCK_CLASS,
-                "builtInRegistryHolder",
-                "()Lnet/minecraft/core/Holder$Reference;",
-            ),
-            (
-                crate::BLOCK_CLASS,
-                "<init>",
-                "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V",
-            ),
-            (
-                "net/minecraft/core/MappedRegistry",
-                "createIntrusiveHolder",
-                CREATE,
-            ),
-            // The registry's own class: a method merged here overrides `MappedRegistry`'s.
-            (
-                "net/minecraft/core/DefaultedMappedRegistry",
-                "createIntrusiveHolder",
-                CREATE,
-            ),
-        ]
-        .iter()
-        .all(|(owner, name, descriptor)| self.game_method_untouched(owner, name, descriptor, &none))
-            && self.game_field_untouched(
-                crate::BLOCK_CLASS,
-                "builtInRegistryHolder",
-                BLOCK_HOLDER_DESC,
-            )
-            && self.game_initializers_leave(
-                crate::BLOCK_CLASS,
-                "builtInRegistryHolder",
-                BLOCK_HOLDER_DESC,
-            )
+        self.game_method_untouched(owner, "<init>", constructor, read)
+            && [
+                (
+                    owner,
+                    "builtInRegistryHolder",
+                    "()Lnet/minecraft/core/Holder$Reference;",
+                ),
+                (
+                    "net/minecraft/core/MappedRegistry",
+                    "createIntrusiveHolder",
+                    CREATE,
+                ),
+                // The registry's own class: a method merged here overrides `MappedRegistry`'s.
+                (
+                    "net/minecraft/core/DefaultedMappedRegistry",
+                    "createIntrusiveHolder",
+                    CREATE,
+                ),
+            ]
+            .iter()
+            .all(|(owner, name, descriptor)| {
+                self.game_method_untouched(owner, name, descriptor, &none)
+            })
+            && self.game_field_untouched(owner, "builtInRegistryHolder", BLOCK_HOLDER_DESC)
+            && self.game_initializers_leave(owner, "builtInRegistryHolder", BLOCK_HOLDER_DESC)
     }
 
     /// 26.3 BlockItemIds.<clinit> uses create(String) for all 752 shared
@@ -976,7 +1013,7 @@ impl StdHost {
         let Some(row) = self.registrations.last() else {
             return;
         };
-        if !crate::vanilla_registries::is_built_in(&row.registry) {
+        if !self.keeps_its_entries(&row.registry) {
             return;
         }
         let key = if let Some(id) = host_ids::identifier_key(argument) {
@@ -1001,7 +1038,7 @@ impl StdHost {
         let Some((registry, id)) = host_ids::resource_key_parts(key) else {
             return false;
         };
-        if !crate::vanilla_registries::is_built_in(&registry)
+        if !self.keeps_its_entries(&registry)
             || host_ids::identifier_key(location) != Some(&id)
             || !self
                 .registrations
@@ -1023,10 +1060,87 @@ impl StdHost {
             return None;
         }
         let id = vanilla_value_id("minecraft:item", item)?;
-        if self.observed_registry_entry("minecraft:item", id).is_some() {
+        if !self.derived_kept(crate::derived_answers::Derived::ItemEntries)
+            || self.observed_registry_entry("minecraft:item", id).is_some()
+        {
             return None;
         }
         self.owned_key_location(&host_ids::resource_key_named("minecraft:item", id))
+    }
+
+    /// The 26.3 item `registry` holds under `id`, the way back from
+    /// [`Self::vanilla_item_codec_key`]. `None` for an id that is not vanilla: whether a mod
+    /// registered it by now, and with what, is not answered here.
+    pub fn vanilla_item_codec_value(&self, registry: &Value, id: &Value) -> Option<Value> {
+        if registry != &crate::host_registry::registry("minecraft:item") {
+            return None;
+        }
+        self.vanilla_item_named(host_ids::identifier_key(id)?)
+    }
+
+    fn vanilla_item_named(&self, id: &str) -> Option<Value> {
+        if !self.derived_kept(crate::derived_answers::Derived::ItemEntries)
+            || self.observed_registry_entry("minecraft:item", id).is_some()
+        {
+            return None;
+        }
+        vanilla_value("minecraft:item", id)
+    }
+
+    /// The names of the items in `ingredient`, in its order, as `Ingredient.CODEC` writes them.
+    /// `None` unless it is a list of vanilla items other than air and no selected game Mixin
+    /// changes what the codec does with it ([`Self::game_ingredient_codec_kept`]).
+    pub fn vanilla_ingredient_codec_keys(&mut self, ingredient: &Value) -> Option<Vec<Value>> {
+        let Value::Host(handle) = ingredient else {
+            return None;
+        };
+        if handle.kind() != HostKind::Ingredient
+            || !self.derived_kept(crate::derived_answers::Derived::Ingredients)
+            || !self.game_ingredient_codec_kept()
+        {
+            return None;
+        }
+        let crate::recipe_models::IngredientSpec::Items(ids) =
+            self.recipes.ingredients.get(handle.key())?
+        else {
+            return None;
+        };
+        let ids = ids.clone();
+        if !self.plain_item_names(ids.iter().map(String::as_str)) {
+            return None;
+        }
+        ids.iter()
+            .map(|id| self.owned_key_location(&host_ids::resource_key_named("minecraft:item", id)))
+            .collect()
+    }
+
+    /// The ingredient `Ingredient.CODEC` reads from the names `ids`, on the terms of
+    /// [`Self::vanilla_ingredient_codec_keys`].
+    pub fn vanilla_ingredient_codec_value(&mut self, ids: &[Value]) -> Option<Value> {
+        let ids: Vec<String> = ids
+            .iter()
+            .map(|id| host_ids::identifier_key(id).map(str::to_owned))
+            .collect::<Option<_>>()?;
+        (self.derived_kept(crate::derived_answers::Derived::Ingredients)
+            && self.game_ingredient_codec_kept()
+            && self.plain_item_names(ids.iter().map(String::as_str)))
+        .then(|| {
+            self.recipes
+                .alloc_ingredient(crate::recipe_models::IngredientSpec::Items(ids))
+        })
+    }
+
+    /// Whether `ids` is a list `Ingredient`'s codec takes both ways: not empty, every name a
+    /// vanilla item's, none of them air.
+    fn plain_item_names<'a>(&self, ids: impl Iterator<Item = &'a str>) -> bool {
+        let mut any = false;
+        for id in ids {
+            any = true;
+            if id == "minecraft:air" || self.vanilla_item_named(id).is_none() {
+                return false;
+            }
+        }
+        any
     }
 }
 
@@ -1464,21 +1578,52 @@ impl StdHost {
         .then_some(&row.value)
     }
 
-    /// Whether the row just written by `Registry.register` holds this very `object` in the
-    /// built-in `registry`. An equal key with another origin is not that allocation.
+    /// Whether `registry` holds its entries for the whole run: a static registry of the game, or
+    /// one a mod put in the root (`registerSimple`, `FabricRegistryBuilder#buildAndRegister`).
+    /// The host cannot say how long any other registry lives.
+    fn keeps_its_entries(&self, registry: &str) -> bool {
+        crate::vanilla_registries::is_built_in(registry)
+            || self.jar_registries.contains(registry)
+            || self.simple_registry(registry).is_some()
+            || (self.neoforge_game_classes == Some(true)
+                && crate::neoforge_registries::is_built_in(registry))
+    }
+
+    /// Whether `registry` is one whose entries live for the whole run.
+    pub fn holds_for_the_run(&self, registry: &Value) -> bool {
+        crate::host_registry::registry_id(registry).is_some_and(|id| self.keeps_its_entries(id))
+    }
+
+    /// `Registry.register` and `registerForHolder` with an `Identifier` intern the same key as
+    /// `ResourceKey.create(registry.key(), identifier)` before delegating, and `registry` holds
+    /// that key for the run.
+    pub fn registration_key(&self, registry: &Value, identifier: &Value) -> Option<Value> {
+        let registry = crate::host_registry::registry_id(registry)?;
+        let location = host_ids::identifier_key(identifier)?;
+        self.keeps_its_entries(registry)
+            .then(|| host_ids::resource_key_named(registry, location))
+    }
+
+    /// Whether the row just written by `Registry.register`, `registerForHolder` or
+    /// `MappedRegistry#register` holds this very `object` in `registry`, which holds it for the
+    /// run. An equal key with another origin is not that allocation. A `Ref` has no origin here,
+    /// so equal text matches: the bridge refuses a Java `String` value before it gets this far.
     pub fn is_current_registration(&self, registry: &Value, object: &Value) -> bool {
-        let (Some(registry), Value::Host(object), Some(row)) = (
+        let (Some(registry), Some(row)) = (
             crate::host_registry::registry_id(registry),
-            object,
             self.registrations().last(),
         ) else {
             return false;
         };
-        crate::vanilla_registries::is_built_in(registry)
-            && registry == row.registry
-            && object.kind() == HostKind::JarObject
-            && matches!(&row.value, Value::Host(recorded)
-                if recorded == object && recorded.origin() == object.origin())
+        registry == row.registry
+            && self.keeps_its_entries(registry)
+            && match (&row.value, object) {
+                (Value::Host(recorded), Value::Host(object)) => {
+                    recorded == object && recorded.origin() == object.origin()
+                }
+                (Value::Ref(Some(recorded)), Value::Ref(Some(object))) => recorded == object,
+                _ => false,
+            }
     }
 }
 
@@ -1760,6 +1905,108 @@ mod tests {
             owner: "net/minecraft/core/Registry".into(),
             name: name.into(),
             descriptor: descriptor.into(),
+        }
+    }
+
+    /// The two directions of `Ingredient.CODEC` and of `BuiltInRegistries.ITEM.byNameCodec()`.
+    #[test]
+    fn an_ingredient_of_vanilla_items_is_its_names_and_back() {
+        use crate::recipe_models::IngredientSpec;
+        let mut host = StdHost::with_counted_history();
+        let items = crate::host_registry::registry("minecraft:item");
+        let spec =
+            |ids: &[&str]| IngredientSpec::Items(ids.iter().map(|id| (*id).into()).collect());
+        let names = |keys: Vec<Value>| -> Vec<String> {
+            keys.iter()
+                .map(|key| host_ids::identifier_key(key).unwrap().to_owned())
+                .collect()
+        };
+        let two = ["minecraft:stone", "minecraft:diamond_pickaxe"];
+        let ingredient = host.recipes.alloc_ingredient(spec(&two));
+        let keys = host.vanilla_ingredient_codec_keys(&ingredient).unwrap();
+        assert_eq!(names(keys.clone()), two);
+        let read = host.vanilla_ingredient_codec_value(&keys).unwrap();
+        let Value::Host(read) = read else { panic!() };
+        assert_eq!(host.recipes.ingredients[read.key()], spec(&two));
+        for (key, id) in keys.iter().zip(two) {
+            let item = host.vanilla_item_codec_value(&items, key).unwrap();
+            assert_eq!(Some(item.clone()), vanilla_value("minecraft:item", id));
+            assert_eq!(
+                names(vec![host.vanilla_item_codec_key(&items, &item).unwrap()]),
+                [id]
+            );
+        }
+
+        // Air, an empty list, a tag and a name that is not vanilla have no answer here.
+        for other in [
+            spec(&["minecraft:stone", "minecraft:air"]),
+            spec(&["demo:gem"]),
+            spec(&[]),
+            IngredientSpec::Tag("minecraft:planks".into()),
+        ] {
+            let ingredient = host.recipes.alloc_ingredient(other.clone());
+            assert_eq!(
+                host.vanilla_ingredient_codec_keys(&ingredient),
+                None,
+                "{other:?}"
+            );
+        }
+        let name = |id: &str| host_ids::identifier_of_text(id);
+        for ids in [&["minecraft:air"][..], &["demo:gem"], &[]] {
+            let ids: Vec<_> = ids.iter().map(|id| name(id)).collect();
+            assert_eq!(host.vanilla_ingredient_codec_value(&ids), None, "{ids:?}");
+        }
+        assert_eq!(
+            host.vanilla_item_codec_value(&items, &name("demo:gem")),
+            None
+        );
+        let blocks = crate::host_registry::registry("minecraft:block");
+        assert_eq!(
+            host.vanilla_item_codec_value(&blocks, &name("minecraft:stone")),
+            None
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    #[test]
+    fn a_counted_field_access_ends_the_item_and_ingredient_answers() {
+        use crate::recipe_models::IngredientSpec;
+        let items = crate::host_registry::registry("minecraft:item");
+        for (owner, name, descriptor, holders) in [
+            (
+                "net/minecraft/world/item/crafting/Ingredient",
+                "values",
+                "Lnet/minecraft/core/HolderSet;",
+                false,
+            ),
+            (
+                "net/minecraft/core/Holder$Reference",
+                "value",
+                "Ljava/lang/Object;",
+                true,
+            ),
+        ] {
+            let mut host = StdHost::with_counted_history();
+            let ingredient = host
+                .recipes
+                .alloc_ingredient(IngredientSpec::Items(vec!["minecraft:stone".into()]));
+            let keys = host.vanilla_ingredient_codec_keys(&ingredient).unwrap();
+            let item = host.vanilla_item_codec_value(&items, &keys[0]).unwrap();
+            host.note_state_access(&MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            });
+            assert_eq!(host.vanilla_ingredient_codec_keys(&ingredient), None);
+            assert_eq!(host.vanilla_ingredient_codec_value(&keys), None);
+            assert_eq!(
+                host.vanilla_item_codec_value(&items, &keys[0]).is_none(),
+                holders
+            );
+            assert_eq!(
+                host.vanilla_item_codec_key(&items, &item).is_none(),
+                holders
+            );
         }
     }
 
@@ -2694,6 +2941,33 @@ mod tests {
         host.record_observed_registry("probe:custom", "probe:tile".into(), first.clone());
         assert!(!host.is_current_registration(&custom, &first));
         assert!(!host.is_current_registration(&blocks, &first));
+        let location = host_ids::identifier("probe", "tile");
+        assert!(host.registration_key(&custom, &location).is_none());
+        // One a mod put in the root lives for the run, and so do its entries and their keys.
+        host.jar_registries.insert("probe:custom".into());
+        assert_eq!(
+            host.registration_key(&custom, &location),
+            Some(host_ids::resource_key_named("probe:custom", "probe:tile"))
+        );
+        assert!(host.is_current_registration(&custom, &first));
+        assert!(!host.is_current_registration(&custom, &object("probe/Tile#01")));
+        // Many registries hold functional interfaces: the entry is a lambda.
+        let lambda = |key: &str| Value::Host(HostRef::new(HostKind::Callback, key));
+        let supplier = lambda("@probe:one");
+        let answer = host
+            .invoke(
+                &register,
+                &[
+                    custom.clone(),
+                    host_ids::identifier("probe", "lambda"),
+                    supplier.clone(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(answer, supplier);
+        assert!(host.is_current_registration(&custom, &supplier));
+        assert!(!host.is_current_registration(&custom, &lambda("@probe:one")));
+        assert!(!host.is_current_registration(&custom, &first));
     }
 
     #[test]
@@ -3029,6 +3303,22 @@ mod tests {
             Value::Ref(Some("enum/net/minecraft/core/Holder$Kind/DIRECT".into()))
         );
         assert!(host.unknown_host_calls().is_empty());
+    }
+
+    #[test]
+    fn changed_block_rows_stop_recipe_holder_resolution() {
+        let mut host = StdHost::new();
+        let block = holder(
+            crate::host_ids::registry_key_of("minecraft:block"),
+            crate::host_ids::identifier("minecraft", "stone"),
+            crate::game_object::server_value("game/block/minecraft:stone".into()),
+            true,
+            true,
+        );
+        let id = crate::recipe_models::resolve_item_id;
+        assert_eq!(id(&host, &block).as_deref(), Some("minecraft:stone"));
+        host.note_block_item_map_replaced();
+        assert_eq!(id(&host, &block), None);
     }
 
     #[test]

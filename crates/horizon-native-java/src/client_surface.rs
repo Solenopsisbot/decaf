@@ -80,7 +80,9 @@ pub(super) mod text;
 // library dispatch.
 #[path = "client_registrations.rs"]
 mod client_registrations;
-pub(crate) use client_registrations::{IdMapper, id_mapper_registrations, is_id_mapper_handle};
+pub(crate) use client_registrations::{
+    IdMapper, id_mapper_registrations, is_id_mapper_handle, simple_particle,
+};
 #[path = "client_config.rs"]
 mod config;
 // `Font.width` / `Font.split`: the glyph model and the embedder's answers.
@@ -1498,6 +1500,9 @@ pub(crate) struct ClientState {
     /// The keys of the default `Language`, when the launch could name every file it may have
     /// been read from ([`crate::default_language`]).
     pub(crate) default_language: Option<crate::DefaultLanguage>,
+    /// What the mods' language files put into a dedicated server's `Language`
+    /// ([`crate::server_language`]).
+    pub(crate) mod_language: Option<crate::ModLanguage>,
 }
 
 #[derive(Clone, Debug)]
@@ -2771,6 +2776,9 @@ impl StdHost {
         {
             return Some(Ok(tooltip_context_empty()));
         }
+        if let Some(language) = self.mod_language_instance(r) {
+            return Some(Ok(language));
+        }
         if !self.client_environment() {
             return None;
         }
@@ -2887,6 +2895,9 @@ impl StdHost {
                 return None;
             }
             return Some(Err(NativeError::UnknownHostCall(r.clone())));
+        }
+        if let Some(there) = self.mod_language_has(r, receiver, args) {
+            return Some(Ok(there));
         }
         if !self.client_environment() {
             return None;

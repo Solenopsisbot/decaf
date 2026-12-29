@@ -832,6 +832,9 @@ fn failed_open_discards_the_previous_facade_before_each_stopped_listener() {
             let mut prior = {
                 let mut state = java.state.lock().unwrap();
                 populate_attempt(&mut state, 613, 2);
+                // The previous attempt can have an uncertain order. Its own stopped
+                // listener must still see it, but no later attempt may inherit it.
+                state.players_unordered = stopping;
                 state.facade()
             };
             if stopping {
@@ -857,6 +860,7 @@ fn failed_open_discards_the_previous_facade_before_each_stopped_listener() {
                     *actual,
                     EventFacade {
                         dedicated,
+                        players_in_order: true,
                         ..Default::default()
                     }
                 );

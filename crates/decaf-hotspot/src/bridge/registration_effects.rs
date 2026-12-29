@@ -148,7 +148,11 @@ impl Backend {
         if field_read(route) {
             return;
         }
+        if super::registry_views::writes_registry(&route.member) {
+            self.registry_write_ends(receiver.or_else(|| args.first()));
+        }
         if self.host().unknown_host_call_count() != counted_before {
+            self.note_counted_operands(&route.member, args);
             self.host().note_counted_registry_operands(
                 &route.member,
                 receiver,
@@ -206,7 +210,9 @@ impl Backend {
 
     /// `poi_types.rs`: a call that may write `PoiTypes`' map unseen ends what its entries say.
     /// `block_enums.rs`: so does one that writes `BlockFamilies`' map. `registry_keys.rs`: and one
-    /// that may take an id out of a registry. `dispenser.rs`: and one that may register the brush.
+    /// that may take an id out of a registry, `registry_views.rs`: or put one in. `dispenser.rs`: and one that may register the brush.
+    /// `valid_blocks.rs`: and one that may change BEEHIVE's set. `beacon_effects.rs`: and one that
+    /// may change the beacon's effect tables.
     pub(super) fn note_poi_map_exposed(&mut self, member: &MethodRef) {
         if super::poi_types::exposes(member) {
             self.poi_map_exposed = true;
@@ -217,8 +223,20 @@ impl Backend {
         if super::registry_keys::exposes(member) {
             self.registry_keys_exposed = true;
         }
+        if super::registry_views::writes_registry(member) {
+            self.registry_write_begins();
+        }
+        if super::registry_views::adds_alias(member) {
+            self.registry_writes.alias_added();
+        }
         if super::dispenser::exposes(member) {
             self.brush_behavior_exposed = true;
+        }
+        if super::valid_blocks::changes(member) {
+            self.valid_blocks_unseen = true;
+        }
+        if super::beacon_effects::changes(member) {
+            self.beacon_effects_unseen = true;
         }
     }
 
@@ -281,6 +299,7 @@ impl State {
     ) -> Result<Arc<Route>, Fail> {
         self.ensure_models_bound()?;
         let route = Arc::clone(self.route(id)?);
+        self.translations.enter(&route.member);
         if kind.is_some_and(|kind| kind != route.kind)
             || (kind.is_none() && !matches!(route.kind, RouteKind::Static | RouteKind::Virtual))
         {
@@ -288,7 +307,13 @@ impl State {
         }
         let unseen = self.backend.poi_map_exposed;
         let brush_unseen = self.backend.brush_behavior_exposed;
+        let set_unseen = self.backend.valid_blocks_unseen;
         self.backend.note_hooked_route_entry(&route);
+        if !set_unseen && super::valid_blocks::adds(&route.member) {
+            // `boxed_answer` marks it, unless the receiver turns out to be another type.
+            self.backend.valid_blocks_unseen = false;
+            self.backend.valid_block_add_open = true;
+        }
         if !brush_unseen && super::dispenser::registers(&route.member) {
             // `boxed_answer` marks it, unless the item turns out to be another one.
             self.backend.brush_behavior_exposed = false;
@@ -308,6 +333,7 @@ impl State {
     pub(super) fn enter_object_lane(&mut self, id: i32) -> Result<Arc<Route>, Fail> {
         self.ensure_models_bound()?;
         let route = Arc::clone(self.route(id)?);
+        self.translations.close();
         if !route.reference_result() {
             return Err(Fail::Refuse(
                 "scalar route through reference result entry point".into(),
@@ -338,6 +364,7 @@ impl State {
     /// hooked rule is per launch (`game_mixin_hooks.rs`: any game target hooks every game
     /// member). A narrower rule must name the members that really fire `event`.
     pub(crate) fn note_firing_hooks(&mut self, event: horizon_native_java::events::GameEvent) {
+        self.translations.close();
         self.backend.note_hooked_member(&MethodRef {
             owner: FIRING_OWNER.into(),
             name: format!("<firing {event:?}>"),
@@ -400,6 +427,36 @@ pub(super) const VANILLA_ITEM_KEY_MEMBERS: &[(&str, &str, &str)] = &[
         "net/minecraft/resources/ResourceKey",
         "identifier",
         "()Lnet/minecraft/resources/Identifier;",
+    ),
+];
+
+/// What `root_stream::vanilla_item` answers, the same codec's decode: the registry's `get` and
+/// the reference's `value()`.
+pub(super) const VANILLA_ITEM_READ_MEMBERS: &[(&str, &str, &str)] = &[
+    (
+        "net/minecraft/core/Registry",
+        "byNameCodec",
+        "()Lcom/mojang/serialization/Codec;",
+    ),
+    (
+        "net/minecraft/core/Registry",
+        "get",
+        "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+    ),
+    (
+        "net/minecraft/core/MappedRegistry",
+        "get",
+        "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+    ),
+    (
+        "net/minecraft/core/DefaultedMappedRegistry",
+        "get",
+        "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+    ),
+    (
+        "net/minecraft/core/Holder$Reference",
+        "value",
+        "()Ljava/lang/Object;",
     ),
 ];
 
@@ -858,10 +915,12 @@ mod tests {
         );
         let iterable =
             format!("(Lnet/minecraft/resources/Identifier;IILjava/lang/Iterable;){TYPE}");
+        let unknown = format!("(Lnet/minecraft/resources/Identifier;IILjava/util/Set;){TYPE}");
         for (owner, name, desc, waits) in [
             (POI, "register", key.as_str(), true),
             (HELPER, "register", blocks.as_str(), true),
-            (HELPER, "register", iterable.as_str(), false),
+            (HELPER, "register", iterable.as_str(), true),
+            (HELPER, "register", unknown.as_str(), false),
             (
                 POI,
                 "registerBlockStates",
@@ -997,17 +1056,17 @@ mod tests {
         );
     }
 
-    /// Dispatches the recorded registry members, each counted by the host, then a lookup on a
-    /// placeholder registry, which counts nothing. Answers what the bridge answered, the counts,
-    /// the epoch's cause and the record.
-    fn registry_calls(
-        record: bool,
-    ) -> (
+    type RegistryCallResults = (
         Vec<String>,
         Vec<(String, usize)>,
         Option<String>,
         Option<Box<horizon_native_java::registry_attempts::RegistryAttempts>>,
-    ) {
+    );
+
+    /// Dispatches the recorded registry members, each counted by the host, then a lookup on a
+    /// placeholder registry, which counts nothing. Answers what the bridge answered, the counts,
+    /// the epoch's cause and the record.
+    fn registry_calls(record: bool) -> RegistryCallResults {
         use horizon_native_java::Host;
         const REGISTRY: &str = "net/minecraft/core/Registry";
         const CREATE: &str = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;";

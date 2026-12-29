@@ -1,7 +1,8 @@
 use super::{fabric, real};
 use crate::{
-    Args, bridge, crossings, extract_nested, facts, java_error, jstrings, ms, rss, sandbox,
-    tick_bench,
+    Args, bridge, crossings, extract_nested, facts,
+    game_init_trace::{self, Phase},
+    java_error, jstrings, ms, rss, sandbox, tick_bench,
 };
 use decaf_hotspot::vm::Vm;
 use jni::objects::JValue;
@@ -102,14 +103,13 @@ fn epoch_ladder_json(
                 .collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     });
-    // Absent on a server, whose ladder has no such list.
     if let Some(causes) = causes {
         report["causes"] = causes;
     }
     report
 }
 
-/// A client ladder's `causes`: every distinct reason the files are unknown, hidden ones included.
+/// The ladder's `causes`: every distinct reason the files are unknown, hidden ones included.
 fn causes_json(causes: &horizon_native_java::epoch_ladder::Causes) -> serde_json::Value {
     use horizon_native_java::epoch_ladder::{CAUSES, DETAILED_CAUSES, SITES, Site};
     json!({
@@ -610,11 +610,15 @@ pub(crate) fn run<'vm>(
                     s.entity_refusals = Some(bridge::entity_refusals::Refusals::at("open"));
                     s.backend.host().record_registry_attempts("open");
                 });
+                game_init_trace::start(bridge::active_facts());
+                crate::first_touch::start(env, "before open");
+                game_init_trace::stage(env, Phase::Open, "before open");
             }
             let opened = plan.open(env, &jfacts).and_then(|()| {
                 if args.fabric_config.declared_tmpdir {
                     verify_tmpdir(env, args.fabric_config.launch.get(), client)?;
                 }
+                game_init_trace::stage(env, Phase::Open, "loader open returned");
                 // w1220 P5 review (P1-3, P2-1): what the selected game-target Mixins hook, for
                 // the host's answers and registration verdicts. `?` (not computed, or unknown)
                 // hooks every game member.
@@ -626,6 +630,7 @@ pub(crate) fn run<'vm>(
                 })
                 .map_err(|e| format!("{e:?}"))
             });
+            game_init_trace::stage(env, Phase::Open, "game Mixin hooks settled");
             // w1220 P5 review (P1-1, P1-2): selection is done (or failed). What the bootstrap
             // pass did before it, which real Fabric's `Bootstrap.bootStrap()` does after it, is
             // accounted now, before slot 0: the file epoch it set (`loader/fabric.rs` held it)
@@ -734,6 +739,10 @@ pub(crate) fn run<'vm>(
                 }
             }
             enter_pre_launch(env, &mut pre_launch, kind == "preLaunch")?;
+            let _ = bridge::try_with(|s| {
+                s.next_entrypoint();
+                s.note_launch_failures(&failures);
+            });
             if args.fabric_config.epoch_ladder {
                 diagnostic_slot(&index.to_string());
                 horizon_native_java::epoch_ladder::stage(&format!("{kind} {}", entry.class));
@@ -754,6 +763,11 @@ pub(crate) fn run<'vm>(
                 bridge::try_with(|s| s.begin_client_entrypoints()).map_err(|e| format!("{e:?}"))?;
             }
             let cls = env.new_string(&entry.class).map_err(|e| e.to_string())?;
+            if kind == "preLaunch" {
+                let label = format!("slot {index} {kind} {}", entry.class);
+                game_init_trace::stage(env, Phase::PreLaunch, &label);
+            }
+            bridge::launch_notes::entrypoint(Some(format!("{kind} {}", entry.class)));
             let outcome = fabric::invoke(
                 env,
                 &cls,
@@ -761,6 +775,7 @@ pub(crate) fn run<'vm>(
                 kind,
                 fabric.as_ref().unwrap().slots[index],
             );
+            bridge::launch_notes::entrypoint(None);
             match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
                 Ok(o) if o.is_null() => {
                     returned[index] = true;
@@ -833,6 +848,10 @@ pub(crate) fn run<'vm>(
         // declaration in the same early stage succeeds.
         let mut failed_prelaunch = false;
         let mut after_failed_prelaunch = false;
+        // Hooks.startClient/startServer invoke main before the side-specific
+        // stage. Fabric collects failures across the whole stage, then throws.
+        let mut failed_main = false;
+        let mut after_failed_main = false;
         let mut results = Vec::with_capacity(returned.len());
         for (index, ((stage, entry), returned)) in entrypoints.iter().zip(returned).enumerate() {
             if stage == "preLaunch" {
@@ -844,6 +863,29 @@ pub(crate) fn run<'vm>(
                 "stage": stage, "class": entry.class, "returned": returned,
                 "after_failed_prelaunch": after_failed_prelaunch,
             });
+            if fabric.is_some() && stage == "main" {
+                failed_main |= !returned;
+            }
+            let behind_main = failed_main && matches!(stage.as_str(), "server" | "client");
+            if behind_main {
+                after_failed_main = true;
+                result["after_failed_main"] = true.into();
+            }
+            if after_failed_prelaunch || behind_main {
+                result["hypothetical"] = true.into();
+            }
+            // Earlier entrypoints that failed inside code of this one's jar. What that code left half
+            // done can be why this one returned, which the launch cannot tell.
+            if let Some(plan) = &fabric {
+                let unfinished: Vec<usize> = fabric::unfinished_by(env, plan.slots[index])?
+                    .into_iter()
+                    .filter_map(|slot| plan.slots.iter().position(|at| *at == slot))
+                    .filter(|failed| *failed < index)
+                    .collect();
+                if !unfinished.is_empty() {
+                    result["jar_left_unfinished_by"] = unfinished.into();
+                }
+            }
             if added.contains(&index) {
                 // In no mod's metadata: a mod put it in the loader's storage.
                 result["added"] = true.into();
@@ -852,6 +894,7 @@ pub(crate) fn run<'vm>(
         }
         let add_results = |report: &mut serde_json::Value| {
             report["after_failed_prelaunch"] = after_failed_prelaunch.into();
+            report["after_failed_main"] = after_failed_main.into();
             report["entrypoint_results"] = results.into();
             super::report_undrained_client_tasks(report, undrained);
         };
@@ -890,6 +933,7 @@ pub(crate) fn run<'vm>(
         };
 
         // 4. The report, in the probe's terms.
+        let (mut random_sources, mut timing_dependent) = (json!([]), json!([]));
         let mut report = bridge::try_with(|s| {
             bridge::seal_report(s, &mut failures);
             // Re-verify mapped facts.bin and read the jar first: a mutated facts.bin or
@@ -910,6 +954,8 @@ pub(crate) fn run<'vm>(
                 None => horizon_native_java::verdict::verdict(ran, failures.len(), counted),
             };
             let (registrations, unordered) = bridge::registration_order::report(s);
+            // Counted nowhere (`bridge/launch_notes.rs`).
+            (random_sources, timing_dependent) = bridge::launch_notes::report(s);
             json!({
                 "status": "ok",
                 "runtime": "hotspot",
@@ -972,6 +1018,8 @@ pub(crate) fn run<'vm>(
                 },
             })
         }).map_err(|fail| format!("report session: {fail:?}"))?;
+        report["random_sources"] = random_sources;
+        report["timing_dependent"] = timing_dependent;
         add_results(&mut report);
         if let Some(plan) = &fabric {
             if plan.empty_server_arguments {
@@ -989,6 +1037,11 @@ pub(crate) fn run<'vm>(
                     .ok()
                     .flatten();
                 report["fabric_registry_attempts"] = registry_attempts_json(attempts.as_deref());
+                report["fabric_first_game_touch"] = crate::first_touch::report(env);
+                report["fabric_game_initialization"] = game_init_trace::report(|id| {
+                    bridge::try_with(|s| s.member_text(id))
+                        .unwrap_or_else(|_| format!("route {id}"))
+                });
             }
             if args.fabric_config.game_effects.is_some() {
                 report["game_file_selection_sha256"] =
@@ -1000,6 +1053,14 @@ pub(crate) fn run<'vm>(
                         .map_err(|e| format!("{e:?}"))?
                         .into();
             }
+            report["block_registry_unknown"] = bridge::try_with(|s| s.block_registry_unknown())
+                .map_err(|e| format!("{e:?}"))?
+                .as_deref()
+                .into();
+            report["unordered_registry_walks"] =
+                bridge::try_with(|s| bridge::registration_order::walks(s))
+                    .map_err(|e| format!("{e:?}"))?
+                    .into();
             report["fabric_boot"] = fabric_boot.into();
             report["nested_entrypoints"] = json!(plan.nested_entrypoints);
             report["mixin_configs"] = json!(plan.configs);
@@ -1076,6 +1137,7 @@ fn run_launch_main(
     pre_launch: &mut bool,
     report: &mut Option<fabric::LaunchMain>,
 ) -> Result<Option<String>, String> {
+    game_init_trace::close(env);
     let hooks = report.insert(fabric::launch_main_hooks(env)?);
     if !hooks.ready() {
         return Ok(None);
@@ -1341,7 +1403,7 @@ mod epoch_ladder_tests {
         );
         assert!(
             report.get("causes").is_none(),
-            "a server's report is as it was"
+            "no cause list was requested"
         );
     }
 

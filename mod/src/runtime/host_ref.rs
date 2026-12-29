@@ -380,6 +380,8 @@ pub enum HostKind {
     Aabb,
     /// A canonical Minecraft 26.3 `BooleanOp` constant (`voxel_shape.rs`).
     BooleanOp,
+    /// The function a block's builder starts with for its loot table (`default_drops.rs`).
+    DefaultDrops,
     /// A modelled Minecraft 26.3 `CollisionContext` (`CollisionContext.empty()`).
     CollisionContext,
     /// `net.minecraft.references.BlockItemId`: key the block and item ids'
@@ -1387,10 +1389,10 @@ fn particle_identity_equals(
     })
 }
 
-const PARTICLE_TYPE: &str = "net/minecraft/core/particles/ParticleType";
-const SIMPLE_PARTICLE_TYPE: &str = "net/minecraft/core/particles/SimpleParticleType";
+pub(crate) const PARTICLE_TYPE: &str = "net/minecraft/core/particles/ParticleType";
+pub(crate) const SIMPLE_PARTICLE_TYPE: &str = "net/minecraft/core/particles/SimpleParticleType";
 const PARTICLE_OPTIONS: &str = "net/minecraft/core/particles/ParticleOptions";
-const FABRIC_SIMPLE_PARTICLE_TYPE: &str =
+pub(crate) const FABRIC_SIMPLE_PARTICLE_TYPE: &str =
     "net/fabricmc/fabric/api/particle/v1/FabricParticleTypes$1";
 const FABRIC_COMPLEX_PARTICLE_TYPE: &str =
     "net/fabricmc/fabric/api/particle/v1/FabricParticleTypes$2";
@@ -1732,6 +1734,16 @@ const KINDS: &[KindInfo] = &[
         },
         canonical: always_canonical,
         methods: &crate::runtime::voxel_shape::BOOLEAN_OP_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::DefaultDrops,
+        tag: "ddrop",
+        class: ClassRule::Unknown {
+            declared: crate::runtime::default_drops::declared_types,
+        },
+        // One lambda that captures nothing: its call site makes one object.
+        canonical: always_canonical,
+        methods: &crate::runtime::host_events::DECLARED_TYPE_METHODS,
     },
     KindInfo {
         kind: HostKind::CollisionContext,

@@ -1162,6 +1162,17 @@ fn client_stage_report(
     opts: Option<&str>,
     kind: &str,
 ) -> Value {
+    client_stage_report_flags(i, work, jars, opts, kind, &[])
+}
+
+fn client_stage_report_flags(
+    i: &Inputs,
+    work: &Path,
+    jars: &[&Path],
+    opts: Option<&str>,
+    kind: &str,
+    flags: &[&str],
+) -> Value {
     let report = work.join("report.json");
     let mut cli = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
     if let Some(opts) = opts {
@@ -1173,6 +1184,7 @@ fn client_stage_report(
         .arg(&i.facts)
         .args(["--cp", &i.cp, "--report-file"])
         .arg(&report)
+        .args(flags)
         .arg(&i.api)
         .args(jars)
         .output()
@@ -2491,6 +2503,310 @@ public class Packs {
         .collect();
     assert_eq!(probe.len(), 1, "{failed:?}");
     assert!(probe[0].contains("getResourcePackRepository"), "{probe:?}");
+}
+
+/// Only BCLib's own initializer may use its `ItemAccessor`. The same cast, and an `instanceof`, in
+/// another mod's class are refused by the filtered Mixin's name.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS with bclib-26.302.2.jar, Fabric API, runtime and release shims"]
+fn bclib_item_accessor_is_refused_outside_its_initializer() {
+    let mut i = inputs();
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let bclib = dir.join("bclib-26.302.2.jar");
+    let w = tempfile::tempdir().unwrap();
+    let runtime = i.cp.clone();
+    i.cp.push_str(&format!(":{}", bclib.display()));
+    let probe = r#"package fx;
+import net.minecraft.world.item.Items;
+import org.betterx.bclib.mixin.common.ItemAccessor;
+public class Remainders {
+    public static void cast() {
+        Object potion = Items.POTION;
+        ((ItemAccessor) potion).bcl_craftingRemainingItem();
+    }
+    public static void test() {
+        Object potion = Items.POTION;
+        if (potion instanceof ItemAccessor) throw new AssertionError("instance");
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "remainderprobe",
+        None,
+        Some(("fx/Remainders.java", probe)),
+        json!({"main":["fx.Remainders::cast", "fx.Remainders::test"]}),
+    );
+    i.cp = runtime;
+    // BCLib requires WorldWeaver, which also supplies WunderLib.
+    let wover = dir.join("worldweaver-26.302.2.jar");
+    let r = server_report(&i, w.path(), &[&bclib, &wover, &jar]);
+    assert!(r["failed"].is_array(), "{r}");
+    let failed: Vec<&str> = r["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .filter(|line| line.contains("fx.Remainders"))
+        .collect();
+    assert_eq!(failed.len(), 2, "{}", r["failed"]);
+    for line in failed {
+        assert!(
+            line.contains(
+                "unwoven game interface: mod=bclib mixin=org.betterx.bclib.mixin.common.ItemAccessor"
+            ),
+            "{line}"
+        );
+    }
+}
+
+/// How [`remainder_cells`] departs from the shipped launch.
+enum RemainderCase {
+    Shipped,
+    /// The probe has a Mixin on `Item` with its own setter of the field.
+    RivalMixin,
+    /// The probe's access widener makes the field mutable.
+    MutableField,
+    /// One more newline in `bclib.mixins.common.json`.
+    ChangedConfig,
+}
+
+const BCLIB: &str = "org.betterx.bclib.BCLib";
+const REMAINDER_GET: &str = "net/minecraft/world/item/Item#bcl_craftingRemainingItem()Lnet/minecraft/world/item/ItemStackTemplate;";
+const REMAINDER_SET: &str = "net/minecraft/world/item/Item#bcl_setCraftingRemainingItem(Lnet/minecraft/world/item/ItemStackTemplate;)V";
+
+/// The real BCLib and WorldWeaver after Fabric API, with a probe whose main entrypoint is
+/// `fx.RemainderCellsMod::entry`. Mods start in the order of their ids, so `id` decides whether
+/// that is before or after BCLib. The probe reaches the natives through a class of the parent's.
+fn remainder_cells(id: &str, entry: &str, case: RemainderCase, client: bool) -> Value {
+    let mut i = inputs();
+    let mods = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let mut bclib = mods.join("bclib-26.302.2.jar");
+    let wover = mods.join("worldweaver-26.302.2.jar");
+    let w = tempfile::tempdir().unwrap();
+    let work = w.path();
+    // Not `javac` above: the runtime's classes are newer than its release.
+    let compile = |cp: &str, sources: &[PathBuf], out: &Path| {
+        fs::create_dir_all(out).unwrap();
+        let output = Command::new("javac")
+            .args(["--release", "25", "-proc:none", "-cp", cp, "-d"])
+            .arg(out)
+            .args(sources)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    let support = work.join("support");
+    let cells = write(
+        &work.join("support-src/fixture/RemainderCells.java"),
+        include_str!("fixtures/gamemixins/RemainderCells.java"),
+    );
+    compile(&i.cp, &[cells], &support);
+    i.cp.push_str(&format!(":{}", support.display()));
+
+    let mut meta = json!({
+        "schemaVersion": 1, "id": id, "version": "1", "depends": {"fabric-api": "*"},
+        "entrypoints": {"main": [format!("fx.RemainderCellsMod::{entry}")]},
+    });
+    let mut sources = vec![write(
+        &work.join("probe-src/fx/RemainderCellsMod.java"),
+        include_str!("fixtures/gamemixins/RemainderCellsMod.java"),
+    )];
+    let mut files = Vec::new();
+    match case {
+        RemainderCase::Shipped => {}
+        RemainderCase::RivalMixin => {
+            sources.push(write(
+                &work.join("probe-src/fx/mixin/Rival.java"),
+                r#"package fx.mixin;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStackTemplate;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
+import org.spongepowered.asm.mixin.gen.Accessor;
+@Mixin(value = Item.class, remap = false)
+public interface Rival {
+    @Mutable @Accessor("craftingRemainingItem") void rival$set(ItemStackTemplate template);
+}"#,
+            ));
+            meta["mixins"] = json!(["fx.mixins.json"]);
+            files.push((
+                "fx.mixins.json".to_owned(),
+                json!({"required":true, "package":"fx.mixin",
+                    "compatibilityLevel":"JAVA_21", "mixins":["Rival"]})
+                .to_string()
+                .into_bytes(),
+            ));
+        }
+        RemainderCase::MutableField => {
+            meta["accessWidener"] = json!("fx.accesswidener");
+            files.push((
+                "fx.accesswidener".to_owned(),
+                b"accessWidener v2 official\nmutable field net/minecraft/world/item/Item craftingRemainingItem Lnet/minecraft/world/item/ItemStackTemplate;\n".to_vec(),
+            ));
+        }
+        RemainderCase::ChangedConfig => {
+            let mut archive = ZipArchive::new(fs::File::open(&bclib).unwrap()).unwrap();
+            let mut entries = Vec::new();
+            let mut changed = 0;
+            for index in 0..archive.len() {
+                let mut entry = archive.by_index(index).unwrap();
+                if entry.is_dir() {
+                    continue;
+                }
+                let name = entry.name().unwrap().into_owned();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                if name == "bclib.mixins.common.json" {
+                    bytes.push(b'\n');
+                    changed += 1;
+                }
+                entries.push((name, bytes));
+            }
+            assert_eq!(changed, 1);
+            bclib = work.join("bclib-26.302.2.jar");
+            fs::write(&bclib, zip(entries)).unwrap();
+        }
+    }
+    let classes = work.join("probe-classes");
+    compile(&i.cp, &sources, &classes);
+    for path in walk(&classes) {
+        let name = path.strip_prefix(&classes).unwrap().to_str().unwrap();
+        files.push((name.to_owned(), fs::read(&path).unwrap()));
+    }
+    files.push(("fabric.mod.json".into(), meta.to_string().into_bytes()));
+    let probe = work.join("probe.jar");
+    fs::write(&probe, zip(files)).unwrap();
+
+    let jars: [&Path; 3] = [&wover, &bclib, &probe];
+    if client {
+        // BCLib checks fabric-api.datagen right after the setter. Only a declared
+        // play launch guarantees that it is absent on a client.
+        client_stage_report_flags(
+            &i,
+            work,
+            &jars,
+            None,
+            "fabric-client",
+            &["--fabric-play-client"],
+        )
+    } else {
+        server_report(&i, work, &jars)
+    }
+}
+
+/// The counted calls about `Item.craftingRemainingItem` and about making a template of an item.
+fn remainder_calls(r: &Value) -> BTreeMap<String, u64> {
+    r["unknown_host_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row[0].as_str().unwrap(), row[1].as_u64().unwrap()))
+        .filter(|(call, _)| {
+            call.starts_with("net/minecraft/world/item/Item#")
+                && call.to_lowercase().contains("craftingremain")
+                || call.starts_with("net/minecraft/world/item/ItemStackTemplate#<init>(Lnet/minecraft/world/item/Item;)")
+        })
+        .map(|(call, count)| (call.to_owned(), count))
+        .collect()
+}
+
+/// The probe's entrypoint ran to its end, and BCLib's returned or not as `returned` says.
+/// Hands back BCLib's failure, empty when there is none.
+fn remainder_mains(r: &Value, returned: bool, what: &str) -> String {
+    assert_eq!(
+        fixture_rows(r, "fx.RemainderCellsMod"),
+        (vec![], vec![true]),
+        "{what}: {}",
+        r["failed"]
+    );
+    let (failed, ran) = fixture_rows(r, BCLIB);
+    assert_eq!(ran, [returned], "{what}: {}", r["failed"]);
+    assert_eq!(failed.len(), usize::from(!returned), "{what}: {failed:?}");
+    failed.concat()
+}
+
+/// BCLib's own initializer reads the potion's empty remainder and writes the glass bottle. The
+/// write is kept for the session and counted once, for the game does not get it.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
+fn bclib_potion_remainder_is_kept_and_counted_once() {
+    for client in [false, true] {
+        let what = if client { "client" } else { "server" };
+        let r = remainder_cells("zremainder", "shipped", RemainderCase::Shipped, client);
+        remainder_mains(&r, true, what);
+        assert_eq!(
+            remainder_calls(&r),
+            BTreeMap::from([(REMAINDER_SET.to_owned(), 1)]),
+            "{what}"
+        );
+    }
+}
+
+/// BCLib writes only when its getter answers null or air. With a template there already it reads
+/// that and leaves it, so the getter's answer passes through the lowered call.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
+fn bclib_getter_sees_a_template_written_before_it() {
+    let r = remainder_cells("aaremainder", "seeded", RemainderCase::Shipped, false);
+    remainder_mains(&r, true, "seeded");
+    // The native itself counts nothing.
+    assert_eq!(remainder_calls(&r), BTreeMap::new());
+}
+
+/// A template of another item, and an object that is no template. Each has a launch of its own,
+/// since a refused write may leave the remainder unknown.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
+fn bclib_remainder_setter_refuses_other_operands() {
+    for entry in ["refusedTemplate", "refusedObject"] {
+        let r = remainder_cells("aaremainder", entry, RemainderCase::Shipped, false);
+        // Whether BCLib may still write after it is the bridge's to decide.
+        assert_eq!(
+            fixture_rows(&r, "fx.RemainderCellsMod"),
+            (vec![], vec![true]),
+            "{entry}: {}",
+            r["failed"]
+        );
+    }
+}
+
+/// Another writer of the field, or BCLib files that are not the pinned ones: its initializer stops
+/// at the getter, and nothing is written.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
+fn bclib_remainder_stays_refused_when_unverified() {
+    for (what, entry, case) in [
+        ("rival mixin", "unknown", RemainderCase::RivalMixin),
+        ("mutable field", "nothing", RemainderCase::MutableField),
+    ] {
+        let r = remainder_cells("zremainder", entry, case, false);
+        let failed = remainder_mains(&r, false, what);
+        assert!(
+            failed.contains("unverified BCLib crafting remainder")
+                && failed.contains(REMAINDER_GET),
+            "{what}: {failed}"
+        );
+        assert_eq!(
+            remainder_calls(&r),
+            BTreeMap::from([(REMAINDER_GET.to_owned(), 1)]),
+            "{what}"
+        );
+    }
+    let r = remainder_cells("zremainder", "nothing", RemainderCase::ChangedConfig, false);
+    let failed = remainder_mains(&r, false, "changed config");
+    assert!(
+        failed.contains(
+            "unwoven game interface: mod=bclib mixin=org.betterx.bclib.mixin.common.ItemAccessor"
+        ),
+        "{failed}"
+    );
+    assert_eq!(remainder_calls(&r), BTreeMap::new());
 }
 
 /// The real plugin reaches Platform before touching the utility. Read the same
@@ -4234,6 +4550,374 @@ public final class PlainBlock {
     }
 }
 
+const ADD_VALID: &str = "net/minecraft/world/level/block/entity/BlockEntityType#addValidBlock(Lnet/minecraft/world/level/block/Block;)V";
+const NOT_DELIVERED: &str = "decaf/BlockEntityType#<valid block not delivered>()V";
+
+/// javac must emit invokevirtual on the game class, as Farmer's Delight does.
+/// Only javac sees this signature. The fixture jar contains just the mod.
+fn sign_probe(body: &str, fabric: bool, extra_mixin: bool) -> Value {
+    block_entity_type_probe(body, fabric, extra_mixin, None)
+}
+
+/// `widener` is the body of the mod's access widener. The stub has the field as Loom's widened jar
+/// does.
+fn block_entity_type_probe(
+    body: &str,
+    fabric: bool,
+    extra_mixin: bool,
+    widener: Option<&str>,
+) -> Value {
+    let inputs = inputs();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stub = write(
+        &root.join("BlockEntityType.java"),
+        r#"package net.minecraft.world.level.block.entity;
+public class BlockEntityType<T extends BlockEntity> {
+    public java.util.Set<net.minecraft.world.level.block.Block> validBlocks;
+    public native void addValidBlock(net.minecraft.world.level.block.Block block);
+    public native boolean isValid(net.minecraft.world.level.block.state.BlockState state);
+}"#,
+    );
+    let stubs = root.join("stubs");
+    javac(&inputs.cp, &[stub], &stubs);
+    let classes = root.join("classes");
+    let mut sources = vec![write(
+        &root.join("fx/Probe.java"),
+        &r#"package fx;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.*;
+import net.minecraft.resources.*;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.entity.BlockEntityTypes;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+public class Probe implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        var id = Identifier.fromNamespaceAndPath("entityprobe", "added");
+        var props = BlockBehaviour.Properties.of().setId(ResourceKey.create(Registries.BLOCK, id));
+        var sign = BlockEntityTypes.SIGN;
+        BODY
+    }
+}"#
+        .replace("BODY", body),
+    )];
+    let mut meta = json!({"schemaVersion":1,"id":"entityprobe","version":"1","entrypoints":{"main":["fx.Probe"]}});
+    let mut files = Vec::new();
+    if extra_mixin {
+        sources.push(write(
+            &root.join("fx/mixin/Edit.java"),
+            r#"package fx.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(net.minecraft.world.level.block.entity.BlockEntityType.class)
+public class Edit {
+    @Inject(method = "isValid", at = @At("HEAD"), cancellable = true)
+    private void never(CallbackInfoReturnable<Boolean> info) { info.setReturnValue(false); }
+}"#,
+        ));
+        meta["mixins"] = json!(["edit.json"]);
+        files.push((
+            "edit.json".into(),
+            br#"{"required":true,"package":"fx.mixin","mixins":["Edit"]}"#.to_vec(),
+        ));
+    }
+    if let Some(widener) = widener {
+        meta["accessWidener"] = json!("probe.accesswidener");
+        files.push((
+            "probe.accesswidener".into(),
+            format!("accessWidener v2 official\n{widener}").into_bytes(),
+        ));
+    }
+    javac(
+        &format!("{}:{}", stubs.display(), inputs.cp),
+        &sources,
+        &classes,
+    );
+    files.push(("fabric.mod.json".into(), meta.to_string().into_bytes()));
+    for entry in walk(&classes) {
+        let name = entry.strip_prefix(&classes).unwrap().to_str().unwrap();
+        assert!(name.starts_with("fx/"));
+        files.push((name.into(), fs::read(&entry).unwrap()));
+    }
+    let jar = root.join("probe.jar");
+    fs::write(&jar, zip(files)).unwrap();
+    let sync = if fabric {
+        inputs.api.clone()
+    } else {
+        registry_sync(&inputs, root)
+    };
+    run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync))
+}
+
+fn sign_count(r: &Value, member: &str) -> u64 {
+    r["unknown_host_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row[0] == member)
+        .map(|row| row[1].as_u64().unwrap())
+        .sum()
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn vanilla_sign_additions_return_but_are_not_delivered() {
+    let r = sign_probe(
+        r#"
+        var block = Registry.register(BuiltInRegistries.BLOCK, id, new Block(props));
+        sign.addValidBlock(block);
+        sign.addValidBlock(block);
+        BlockEntityTypes.HANGING_SIGN.addValidBlock(block);
+        try {
+            sign.addValidBlock(null);
+            throw new AssertionError("missing null check");
+        } catch (NullPointerException expected) {
+            if (!"block".equals(expected.getMessage())) throw expected;
+        }"#,
+        true,
+        false,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        sign_count(&r, NOT_DELIVERED),
+        3,
+        "{}",
+        r["unknown_host_calls"]
+    );
+    assert_eq!(sign_count(&r, ADD_VALID), 0);
+    let r = sign_probe(
+        r#"
+        var block = Registry.register(BuiltInRegistries.BLOCK, id, new Block(props));
+        sign.addValidBlock(block);
+        sign.isValid(block.defaultBlockState());"#,
+        true,
+        false,
+    );
+    assert_eq!(sign_count(&r, NOT_DELIVERED), 1);
+    assert_eq!(
+        sign_count(
+            &r,
+            "net/minecraft/world/level/block/entity/BlockEntityType#isValid(Lnet/minecraft/world/level/block/state/BlockState;)Z"
+        ),
+        1,
+        "{}",
+        r["failed"]
+    );
+    assert_eq!(probe_results(&r), [false]);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn vanilla_sign_additions_require_the_exact_extension_and_key() {
+    let add = "sign.addValidBlock(new Block(props));";
+    for (body, fabric, hook) in [
+        (
+            "sign.addValidBlock(new Block(props) { @Override public int hashCode() { return 1; } });",
+            true,
+            false,
+        ),
+        (
+            "BlockEntityTypes.CHEST.addValidBlock(new Block(props));",
+            true,
+            false,
+        ),
+        (add, true, true),
+        (add, false, false),
+    ] {
+        let r = sign_probe(body, fabric, hook);
+        assert_eq!(sign_count(&r, NOT_DELIVERED), 0, "{body}");
+        assert_eq!(sign_count(&r, ADD_VALID), 1, "{body}: {}", r["failed"]);
+        assert_eq!(probe_results(&r), [false]);
+    }
+}
+
+const VALID_BLOCKS: &str =
+    "net/minecraft/world/level/block/entity/BlockEntityType#validBlocks:Ljava/util/Set;";
+const EXPOSED: &str = "decaf/BlockEntityType#<valid blocks exposed>()V";
+const SET_NOT_DELIVERED: &str = "decaf/BlockEntityType#<valid blocks not delivered>()V";
+
+/// Friends & Foes' two lines.
+const OPEN_VALID_BLOCKS: &str = "accessible field net/minecraft/world/level/block/entity/BlockEntityType validBlocks Ljava/util/Set;
+mutable field net/minecraft/world/level/block/entity/BlockEntityType validBlocks Ljava/util/Set;
+";
+
+fn beehive_probe(body: &str, fabric: bool, extra_mixin: bool) -> Value {
+    let body = format!("var type = BlockEntityTypes.BEEHIVE;\n{body}");
+    block_entity_type_probe(&body, fabric, extra_mixin, Some(OPEN_VALID_BLOCKS))
+}
+
+/// The four rows a probe of the set may count: the widened sites, the answered reads, the kept
+/// writes, and `addValidBlock`.
+fn beehive_counts(r: &Value) -> [u64; 4] {
+    [VALID_BLOCKS, EXPOSED, SET_NOT_DELIVERED, ADD_VALID].map(|row| sign_count(r, row))
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn the_beehive_set_is_read_copied_and_stored_as_the_same_objects() {
+    // `FriendsAndFoesBlockEntityTypes.lateInit`, with its steps checked.
+    let r = beehive_probe(
+        r#"
+        var added = Registry.register(BuiltInRegistries.BLOCK, id, new BeehiveBlock(props));
+        java.util.Set<Block> first = type.validBlocks;
+        if (first.getClass() != java.util.HashSet.class || first.size() != 2) throw new AssertionError("set");
+        if (!first.contains(Blocks.BEE_NEST) || !first.contains(Blocks.BEEHIVE)) throw new AssertionError("vanilla");
+        if (first.contains(added)) throw new AssertionError("added");
+        if (type.validBlocks != first) throw new AssertionError("identity");
+        java.util.Set<Block> valid = new java.util.HashSet<>(type.validBlocks);
+        valid.addAll(java.util.stream.Stream.of(added).filter(block -> block instanceof BeehiveBlock)
+            .collect(java.util.stream.Collectors.toSet()));
+        type.validBlocks = valid;
+        if (type.validBlocks != valid || valid.size() != 3) throw new AssertionError("stored");
+        if (!valid.contains(Blocks.BEE_NEST) || !valid.contains(added)) throw new AssertionError("copied");
+        if (first.size() != 2) throw new AssertionError("copy is not separate");"#,
+        true,
+        false,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beehive_counts(&r),
+        [0, 4, 1, 0],
+        "{}",
+        r["unknown_host_calls"]
+    );
+
+    // A change through the reference is there on the next read. A missing receiver throws before
+    // anything is asked or counted.
+    let r = beehive_probe(
+        r#"
+        var added = Registry.register(BuiltInRegistries.BLOCK, id, new BeehiveBlock(props));
+        type.validBlocks.add(added);
+        if (!type.validBlocks.contains(added)) throw new AssertionError("alias");
+        net.minecraft.world.level.block.entity.BlockEntityType<?> none = null;
+        try {
+            none.validBlocks.size();
+            throw new AssertionError("read");
+        } catch (NullPointerException expected) {}
+        try {
+            none.validBlocks = new java.util.HashSet<>();
+            throw new AssertionError("write");
+        } catch (NullPointerException expected) {}
+        if (type.validBlocks.size() != 3) throw new AssertionError("size");"#,
+        true,
+        false,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beehive_counts(&r),
+        [0, 3, 0, 0],
+        "{}",
+        r["unknown_host_calls"]
+    );
+}
+
+/// Farmer's Delight adds to the signs before Friends & Foes reads BEEHIVE's set.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn accesses_of_another_type_count_and_leave_the_beehive_set_known() {
+    let r = beehive_probe(
+        r#"
+        var block = Registry.register(BuiltInRegistries.BLOCK, id, new Block(props));
+        sign.addValidBlock(block);
+        var unread = sign.validBlocks;
+        BlockEntityTypes.CHEST.validBlocks = new java.util.HashSet<>();
+        if (type.validBlocks.size() != 2) throw new AssertionError("size");"#,
+        true,
+        false,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beehive_counts(&r),
+        [2, 1, 0, 0],
+        "{}",
+        r["unknown_host_calls"]
+    );
+    assert_eq!(sign_count(&r, NOT_DELIVERED), 1);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn the_beehive_set_is_not_answered_once_it_may_have_changed_unseen() {
+    // An unsupported add throws. Catch it so the following field read is
+    // actually exercised. The count below also checks that the add ran.
+    const ADD: &str =
+        "try { type.addValidBlock(new BeehiveBlock(props)); } catch (Error refused) {}";
+    let read_then_add = format!("type.validBlocks.size(); {ADD}");
+    let mut failures = Vec::new();
+    // The setup, and what it and the read after it count.
+    for (before, fabric, hook, counts) in [
+        (ADD, true, false, [1, 0, 0, 1]),
+        // An answered read does not outlive an unseen change either.
+        (read_then_add.as_str(), true, false, [1, 1, 0, 1]),
+        ("type.validBlocks = null;", true, false, [2, 0, 0, 0]),
+        (
+            "type.validBlocks = java.util.Set.of();",
+            true,
+            false,
+            [2, 0, 0, 0],
+        ),
+        // A kept write before a lost one.
+        (
+            "type.validBlocks = new java.util.HashSet<>(); type.validBlocks = new java.util.LinkedHashSet<>();",
+            true,
+            false,
+            [2, 0, 1, 0],
+        ),
+        (
+            r#"try {
+                net.minecraft.world.level.block.entity.BlockEntityType.class
+                    .getDeclaredField("validBlocks").setAccessible(true);
+            } catch (Throwable refused) {}"#,
+            true,
+            false,
+            [1, 0, 0, 0],
+        ),
+        ("", true, true, [1, 0, 0, 0]),
+        ("", false, false, [1, 0, 0, 0]),
+    ] {
+        // The report retains the first refusal, which may be the add or
+        // reflection. Only issue a second read if the first one produced
+        // a placeholder and its use failed at the expected site.
+        let after = r#"
+            try { type.validBlocks.size(); }
+            catch (Error e) {
+                if (e.getMessage() != null && e.getMessage().contains("BlockEntityType#validBlocks")) {
+                    type.validBlocks.size();
+                }
+                throw e;
+            }"#;
+        let r = beehive_probe(&format!("{before}\n{after}"), fabric, hook);
+        let mut expected = counts;
+        expected[0] += 1;
+        let actual = beehive_counts(&r);
+        if actual != expected || probe_results(&r) != [false] {
+            failures.push(format!(
+                "{before} fabric={fabric} hook={hook}: {actual:?} expected {expected:?}, {}",
+                r["failed"]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn the_beehive_set_stays_closed_without_a_widener() {
+    let r = block_entity_type_probe(
+        r#"
+        try {
+            BlockEntityTypes.BEEHIVE.validBlocks.size();
+            throw new AssertionError("open");
+        } catch (IllegalAccessError expected) {}"#,
+        true,
+        false,
+        None,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(beehive_counts(&r), [0; 4], "{}", r["unknown_host_calls"]);
+}
+
 fn conflict_jar(
     inputs: &Inputs,
     root: &Path,
@@ -4923,6 +5607,108 @@ fn door_probe_direct_template() {
         let row = rows.iter().find(|row| row["id"] == name).unwrap();
         assert_eq!(row["registry"], "minecraft:block");
         assert_eq!(row["typed"], true, "{row} {}", report["unknown_host_calls"]);
+    }
+}
+
+/// Fabric's `BlockItemTracker` hands a registered item `Item.BY_BLOCK`. An item's own
+/// `registerBlocks` (Farmer's Delight's tomato seeds) runs inside the registration and may file
+/// other blocks of its mod. Any other use of the map is refused, and vanilla's rows with it.
+#[test]
+#[ignore = "needs pinned Fabric and Minecraft inputs"]
+fn an_items_own_register_blocks_runs_when_it_is_registered() {
+    const MEMBERS: &str = r#"
+    static net.minecraft.world.level.block.Block block(String name) {
+        return new net.minecraft.world.level.block.Block(
+            net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().setId(
+                ResourceKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("entityprobe", name))));
+    }
+    static final net.minecraft.world.level.block.Block FIRST = block("first"), SECOND = block("second");
+    static final java.util.List<String> RAN = new java.util.ArrayList<>();
+    static class Seeds extends net.minecraft.world.item.BlockItem {
+        Seeds() {
+            super(FIRST, new net.minecraft.world.item.Item.Properties().setId(ResourceKey.create(
+                Registries.ITEM, Identifier.fromNamespaceAndPath("entityprobe", "seeds"))));
+        }
+        void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {}
+        @Override public void registerBlocks(
+                java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map,
+                net.minecraft.world.item.Item item) {
+            super.registerBlocks(map, item);
+            if (item != this) throw new AssertionError("another item");
+            more(map);
+            RAN.add("rows");
+        }
+    }
+    static void add(Seeds seeds) {
+        Registry.register(BuiltInRegistries.ITEM, Identifier.fromNamespaceAndPath("entityprobe", "seeds"), seeds);
+        RAN.add("registered");
+    }
+    static void melon() {
+        if (net.minecraft.world.level.block.Blocks.MELON.asItem() != net.minecraft.world.item.Items.MELON)
+            throw new AssertionError("melon");
+    }"#;
+    let run = |body: &str| entity_probe_with(body, "", MEMBERS, "");
+
+    let filed = run(r#"
+        Seeds seeds = new Seeds() {
+            @Override void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {
+                if (map.put(SECOND, this) != null) throw new AssertionError("a row before");
+            }
+        };
+        add(seeds);
+        if (!RAN.equals(java.util.List.of("rows", "registered"))) throw new AssertionError(RAN);
+        if (FIRST.asItem() != seeds || SECOND.asItem() != seeds) throw new AssertionError("rows");
+        melon();
+    "#);
+    assert_eq!(probe_results(&filed), [true], "{filed}");
+    assert_eq!(filed["failed"], json!([]), "{filed}");
+    let calls = probe_calls(&filed);
+    assert!(
+        !calls
+            .iter()
+            .any(|(call, _)| call.contains("BY_BLOCK") || call.contains("asItem")),
+        "{calls:?}"
+    );
+
+    // The game's exception is the mod's own.
+    let thrown = run(r#"
+        try {
+            add(new Seeds() {
+                @Override void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {
+                    throw new IllegalStateException("own");
+                }
+            });
+        } catch (IllegalStateException e) {
+            if (!"own".equals(e.getMessage())) throw e;
+            RAN.add("thrown");
+        }
+        if (!RAN.equals(java.util.List.of("thrown"))) throw new AssertionError(RAN);
+    "#);
+    assert_eq!(probe_results(&thrown), [true], "{thrown}");
+
+    for (more, used) in [
+        (
+            "map.put(net.minecraft.world.level.block.Blocks.MELON, this);",
+            "Item.BY_BLOCK.put of a row the host cannot keep",
+        ),
+        (
+            "if (map.size() == 0) RAN.clear();",
+            "java/util/Map#size()I: unknown value from counted host call net/minecraft/world/item/Item#BY_BLOCK",
+        ),
+        (
+            "if (map.put(FIRST, this) == this) RAN.clear();",
+            "unknown value from counted host call net/minecraft/world/item/Item#BY_BLOCK.put",
+        ),
+    ] {
+        let seeds = format!(
+            "new Seeds() {{ @Override void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {{ {more} }} }}"
+        );
+        let refused = run(&format!("add({seeds});"));
+        assert_eq!(probe_results(&refused), [false], "{more}: {refused}");
+        assert!(
+            refused["failed"][0].as_str().unwrap().contains(used),
+            "{more}: {refused}"
+        );
     }
 }
 
@@ -7767,6 +8553,88 @@ public final class Versions {
     }
 }
 
+/// `WorkerAnswers.java`: a mod thread gets the launch's loader and the pinned game's version name.
+/// The version object, and a version a mod jar shadows, keep their refusal.
+#[test]
+#[ignore = "requires real Fabric API, runtime and release shims"]
+fn a_mod_thread_reads_the_loader_and_the_detected_version() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "workerreads",
+        None,
+        Some((
+            "fx/Workers.java",
+            r#"package fx;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.DetectedVersion;
+import net.minecraft.WorldVersion;
+public final class Workers {
+    interface Body { void run() throws Throwable; }
+    private static void onThread(Body body) throws Throwable {
+        Throwable[] failed = new Throwable[1];
+        Thread t = new Thread(() -> { try { body.run(); } catch (Throwable e) { failed[0] = e; } });
+        t.start();
+        t.join();
+        if (failed[0] != null) throw failed[0];
+    }
+    public static void loader() throws Throwable {
+        FabricLoader mine = FabricLoader.getInstance();
+        onThread(() -> {
+            FabricLoader loader = FabricLoader.getInstance();
+            if (loader != mine || !loader.isModLoaded("workerreads") || loader.isModLoaded("absent")
+                    || loader.getEntrypoints("absent", Object.class).size() != 0) throw new AssertionError();
+        });
+    }
+    public static void version() throws Throwable {
+        onThread(() -> {
+            String name = DetectedVersion.tryDetectVersion().name();
+            if (!name.equals("26.3") || name == "26.3") throw new AssertionError(name);
+        });
+    }
+    public static void object() throws Throwable {
+        onThread(() -> {
+            WorldVersion version = DetectedVersion.tryDetectVersion();
+            version.name();
+        });
+    }
+}"#,
+        )),
+        json!({"main":["fx.Workers::loader","fx.Workers::version","fx.Workers::object"]}),
+    );
+    let failures = |jar: &Path| {
+        let r = server_report(&i, w.path(), &[jar]);
+        let failed: Vec<String> = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            failed
+                .iter()
+                .all(|f| f.contains("bridge call from mod thread")),
+            "{failed:?}"
+        );
+        failed.len()
+    };
+    let exact = failures(&jar);
+    let mut files = vec![("version.json".to_owned(), br#"{"name":"other"}"#.to_vec())];
+    let mut archive = zip::ZipArchive::new(fs::File::open(&jar).unwrap()).unwrap();
+    for at in 0..archive.len() {
+        let mut entry = archive.by_index(at).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+        files.push((entry.name().unwrap().into_owned(), bytes));
+    }
+    let shadowed = w.path().join("shadowed.jar");
+    fs::write(&shadowed, zip(files)).unwrap();
+    // The stored object fails in both. The adjacent read fails only beside the mod's own file.
+    assert_eq!(failures(&shadowed), 2 * exact);
+}
+
 const POI_STATES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes#registerBlockStates(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";
 
 fn poi_calls(r: &Value) -> u64 {
@@ -8578,7 +9446,7 @@ public class Poi {
 }
 
 /// `PoiTypes.register` (Magnum Torch, through Puzzles Lib) and Fabric API's `PoiHelper.register`
-/// (Chef's Delight) on a mod's own blocks. The map's puts hand back what the calls left there.
+/// (Chef's Delight, and Beautify with the states themselves) on a mod's own blocks. The map's puts hand back what the calls left there.
 #[test]
 #[ignore = "requires Fabric API, runtime and release shims"]
 fn poi_type_registrations_keep_the_registrys_holder_and_every_state() {
@@ -8676,6 +9544,15 @@ public class Poi {
         for (BlockState state : states(first)) held(state, holder("helper"), "first");
         for (BlockState state : states(second)) held(state, holder("helper"), "second");
     }
+    // Beautify and Better Archeology pass the states themselves.
+    public static void given() {
+        var states = states(stone("given"));
+        PoiType type = PoiHelper.register(id("given"), 6, 7, ImmutableSet.copyOf(states));
+        check(type.matchingStates().equals(Set.copyOf(states)), "given states");
+        check(type.maxTickets() == 6 && type.validRange() == 7, "given numbers");
+        check(BuiltInRegistries.POINT_OF_INTEREST_TYPE.getValue(id("given")) == type, "given type");
+        for (BlockState state : states) held(state, holder("given"), "given");
+    }
     // The second type is registered, takes the state before the duplicate and the duplicate, and
     // never reaches the last one.
     public static void twice() {
@@ -8694,6 +9571,12 @@ public class Poi {
         held(old.get(0), holder("fresh"), "the duplicate");
         held(fresh.get(1), null, "after the duplicate");
     }
+    // An iterable of the mod's own runs the mod's code in the game. The host counts the call.
+    public static void own() {
+        var states = states(stone("own"));
+        PoiHelper.register(id("own"), 1, 1, (Iterable<BlockState>) states::iterator).maxTickets();
+        throw new AssertionError("answered");
+    }
     // The game throws on a second registration of a key. The host counts it, and the map is unseen.
     public static void again() {
         register("one", Set.copyOf(states(stone("again"))));
@@ -8706,27 +9589,46 @@ public class Poi {
     );
     let metadata = json!({"schemaVersion":1, "id":"poireg", "version":"1",
         "accessWidener":"poi.accesswidener",
-        "entrypoints":{"main":["fx.Poi::registers", "fx.Poi::helper", "fx.Poi::twice", "fx.Poi::again"]}});
-    let mut files = vec![
-        (
-            "fabric.mod.json".to_owned(),
-            metadata.to_string().into_bytes(),
-        ),
-        (
-            "poi.accesswidener".to_owned(),
-            format!(
-                "accessWidener v2 official\naccessible field {POI} TYPE_BY_STATE Ljava/util/Map;\n"
-            )
-            .into_bytes(),
-        ),
-    ];
+        "entrypoints":{"main":["fx.Poi::registers", "fx.Poi::helper", "fx.Poi::given",
+            "fx.Poi::twice", "fx.Poi::again"]}});
+    let mut own = metadata.clone();
+    own["entrypoints"]["main"] = json!(["fx.Poi::own"]);
+    let mut files = vec![(
+        "poi.accesswidener".to_owned(),
+        format!(
+            "accessWidener v2 official\naccessible field {POI} TYPE_BY_STATE Ljava/util/Map;\n"
+        )
+        .into_bytes(),
+    )];
     for name in ["Poi", "Poi$Stone", "Poi$Held"] {
         let name = format!("fx/{name}.class");
         let bytes = fs::read(classes.join(&name)).unwrap();
         files.push((name, bytes));
     }
-    let jar = w.path().join("poireg.jar");
-    fs::write(&jar, zip(files)).unwrap();
+    let [jar, own] = [("poireg.jar", metadata), ("poiown.jar", own)].map(|(name, metadata)| {
+        let jar = w.path().join(name);
+        let mut files = files.clone();
+        files.push((
+            "fabric.mod.json".to_owned(),
+            metadata.to_string().into_bytes(),
+        ));
+        fs::write(&jar, zip(files)).unwrap();
+        jar
+    });
+    let given = "net/fabricmc/fabric/api/object/builder/v1/world/poi/PoiHelper#register(Lnet/minecraft/resources/Identifier;IILjava/lang/Iterable;)Lnet/minecraft/world/entity/ai/village/poi/PoiType;";
+    let r = server_report(&i, w.path(), &[&own]);
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].as_str().unwrap().contains(given), "{failed:?}");
+    let calls = r["unknown_host_calls"].as_array().unwrap();
+    assert!(calls.contains(&json!([given, 1])), "{calls:?}");
+    // Nothing was registered or written for it.
+    assert!(
+        !calls
+            .iter()
+            .any(|row| row[0].as_str().unwrap().starts_with("decaf/PoiTypes#")),
+        "{calls:?}"
+    );
     for r in [
         server_report(&i, w.path(), &[&jar]),
         client_report(&i, w.path(), &[&jar]),
@@ -8759,10 +9661,10 @@ public class Poi {
         );
         let read = format!("{POI}#TYPE_BY_STATE:Ljava/util/Map;");
         let mut wanted = vec![
-            // Four answered registrations and ten puts.
-            ("decaf/PoiTypes#<states not delivered>()V", 14),
-            ("decaf/PoiTypes#<type not delivered>()V", 4),
-            (read.as_str(), 10),
+            // Five answered registrations and twelve puts.
+            ("decaf/PoiTypes#<states not delivered>()V", 17),
+            ("decaf/PoiTypes#<type not delivered>()V", 5),
+            (read.as_str(), 12),
             (register.as_str(), 1),
             (put.as_str(), 1),
         ];
@@ -9235,4 +10137,249 @@ fn a_mixin_on_the_pack_files_refuses_them() {
         );
         assert_eq!(l.counted(PACK_CREATE), 0, "{label}");
     }
+}
+
+const BEACON_READ: &str =
+    "net/minecraft/world/level/block/entity/BeaconBlockEntity#BEACON_EFFECTSLjava/util/List;";
+const BEACON_ACCESSOR: &str =
+    "com/faboslav/friendsandfoes/common/mixin/BeaconBlockEntityAccessor.class";
+
+/// The rows a probe of the beacon's effect tables may count: the plain read, the kept writes of the
+/// list and the set, the answered reads of the set and of a stored list, and the two writes that
+/// were not kept.
+fn beacon_counts(r: &Value) -> [u64; 7] {
+    [
+        BEACON_READ,
+        "decaf/BeaconBlockEntity#<beacon effects not delivered>()V",
+        "decaf/BeaconBlockEntity#<valid effects not delivered>()V",
+        "decaf/BeaconBlockEntity#<valid effects exposed>()V",
+        "decaf/BeaconBlockEntity#<beacon effects exposed>()V",
+        "net/minecraft/world/level/block/entity/BeaconBlockEntity#BEACON_EFFECTS:Ljava/util/List;",
+        "net/minecraft/world/level/block/entity/BeaconBlockEntity#VALID_EFFECTS:Ljava/util/Set;",
+    ]
+    .map(|row| sign_count(r, row))
+}
+
+/// `body` in an entrypoint beside a jar with the original accessor of Friends & Foes 5.0.6 alone.
+/// `changed` makes its bytes other than the pinned ones. `hook` adds a Mixin on the block entity.
+fn beacon_probe(body: &str, client: bool, changed: bool, hook: bool) -> Value {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let mut bytes = Vec::new();
+    ZipArchive::new(fs::File::open(dir.join("friendsandfoes-fabric-5.0.6+mc26.3.jar")).unwrap())
+        .unwrap()
+        .by_name(BEACON_ACCESSOR)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let config = "friendsandfoes-common.mixins.json";
+    let jar = |bytes: Vec<u8>| {
+        zip(vec![
+            (
+                "fabric.mod.json".to_owned(),
+                json!({"schemaVersion":1, "id":"friendsandfoes", "version":"1", "mixins":[config]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                config.to_owned(),
+                json!({"required":true, "package":"com.faboslav.friendsandfoes.common.mixin",
+                    "compatibilityLevel":"JAVA_25", "mixins":["BeaconBlockEntityAccessor"]})
+                .to_string()
+                .into_bytes(),
+            ),
+            (BEACON_ACCESSOR.to_owned(), bytes),
+        ])
+    };
+    let owner = w.path().join("friendsandfoes.jar");
+    fs::write(&owner, jar(bytes.clone())).unwrap();
+    let runtime = i.cp.clone();
+    i.cp.push_str(&format!(":{}", owner.display()));
+    let source = r#"package fx;
+import com.faboslav.friendsandfoes.common.mixin.BeaconBlockEntityAccessor;
+import java.util.*;
+import net.minecraft.core.Holder;
+import net.minecraft.world.effect.*;
+import net.minecraft.world.level.block.entity.BeaconBlockEntity;
+public class Beacon {
+    static final class Extra extends MobEffect {
+        Extra() { super(MobEffectCategory.BENEFICIAL, 0x119922); }
+    }
+    static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
+    public static void run() {
+        Holder<MobEffect> added = MobEffects.GLOWING;
+        BODY
+    }
+}"#
+    .replace("BODY", body);
+    let probe = fixture_mod(
+        w.path(),
+        &i,
+        "beaconprobe",
+        hook.then_some("mixin net.minecraft.world.level.block.entity.BeaconBlockEntity"),
+        Some(("fx/Beacon.java", source.as_str())),
+        json!({"main":["fx.Beacon::run"]}),
+    );
+    i.cp = runtime;
+    if changed {
+        let text = b"beaconEffects";
+        let at = bytes.windows(text.len()).position(|v| v == text).unwrap();
+        bytes[at] = b'x';
+        fs::write(&owner, jar(bytes)).unwrap();
+    }
+    if client {
+        client_report(&i, w.path(), &[&owner, &probe])
+    } else {
+        server_report(&i, w.path(), &[&owner, &probe])
+    }
+}
+
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn the_beacon_effect_tables_keep_a_mod_registered_holder() {
+    let r = beacon_probe(
+        r#"
+        var id = net.minecraft.resources.Identifier.fromNamespaceAndPath("beaconprobe", "extra");
+        var effect = new Extra();
+        Holder<MobEffect> mine = net.minecraft.core.Registry.registerForHolder(
+                net.minecraft.core.registries.BuiltInRegistries.MOB_EFFECT, id, (MobEffect)effect);
+        check(mine.value() == effect, "registered value");
+        var tiers = new ArrayList<>(BeaconBlockEntity.BEACON_EFFECTS);
+        var first = new ArrayList<>(tiers.get(0));
+        first.add(mine);
+        tiers.set(0, List.copyOf(first));
+        BeaconBlockEntityAccessor.friendsandfoes$setBeaconEffects(List.copyOf(tiers));
+        var valid = new HashSet<>(BeaconBlockEntityAccessor.friendsandfoes$getValidEffects());
+        check(valid.add(mine), "new holder");
+        BeaconBlockEntityAccessor.friendsandfoes$setValidEffects(valid);
+        check(BeaconBlockEntity.BEACON_EFFECTS.get(0).get(2) == mine, "list holder");
+        boolean found = false;
+        for (var h : BeaconBlockEntityAccessor.friendsandfoes$getValidEffects()) found |= h == mine;
+        check(found, "set holder");"#,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beacon_counts(&r),
+        [0, 1, 1, 2, 1, 0, 0],
+        "{}",
+        r["unknown_host_calls"]
+    );
+}
+
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn the_beacon_effect_tables_refuse_to_copy_an_unproven_set() {
+    let r = beacon_probe(
+        "new HashSet<>(BeaconBlockEntityAccessor.friendsandfoes$getValidEffects());",
+        false,
+        false,
+        true,
+    );
+    let field =
+        "net/minecraft/world/level/block/entity/BeaconBlockEntity#VALID_EFFECTSLjava/util/Set;";
+    assert_eq!(probe_results(&r), [false], "{}", r["failed"]);
+    assert_eq!(sign_count(&r, field), 1, "{}", r["unknown_host_calls"]);
+    let failed = r["failed"].to_string();
+    assert!(
+        failed.contains(field) && !failed.contains("ClassCastException"),
+        "{failed}"
+    );
+    assert_eq!(beacon_counts(&r), [0; 7], "{}", r["unknown_host_calls"]);
+}
+
+/// `FriendsAndFoesStatusEffects.registerBeaconEffects`, with its steps checked.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn the_beacon_effect_tables_are_read_copied_and_stored_as_the_same_objects() {
+    for client in [false, true] {
+        let r = beacon_probe(
+            r#"
+        List<List<Holder<MobEffect>>> first = BeaconBlockEntity.BEACON_EFFECTS;
+        check(first.equals(List.of(List.of(MobEffects.SPEED, MobEffects.HASTE),
+            List.of(MobEffects.RESISTANCE, MobEffects.JUMP_BOOST),
+            List.of(MobEffects.STRENGTH), List.of(MobEffects.REGENERATION))), "vanilla");
+        check(first == BeaconBlockEntity.BEACON_EFFECTS, "identity");
+        try { first.add(List.of()); throw new AssertionError("mutable"); }
+        catch (UnsupportedOperationException expected) {}
+        var tiers = new ArrayList<>(BeaconBlockEntity.BEACON_EFFECTS);
+        var tier = new ArrayList<>(tiers.get(0));
+        check(!tier.contains(added), "absent");
+        tier.add(added);
+        tiers.set(0, List.copyOf(tier));
+        var stored = List.copyOf(tiers);
+        BeaconBlockEntityAccessor.friendsandfoes$setBeaconEffects(stored);
+        // The set was made from vanilla's list, whatever the list's field holds now.
+        Set<Holder<MobEffect>> vanilla = BeaconBlockEntityAccessor.friendsandfoes$getValidEffects();
+        check(vanilla.getClass() == HashSet.class && vanilla.size() == 6, "set");
+        for (var row : first) check(vanilla.containsAll(row), "members");
+        check(vanilla == BeaconBlockEntityAccessor.friendsandfoes$getValidEffects(), "set identity");
+        var valid = new HashSet<>(vanilla);
+        valid.add(added);
+        var view = Collections.unmodifiableSet(valid);
+        BeaconBlockEntityAccessor.friendsandfoes$setValidEffects(view);
+        check(BeaconBlockEntity.BEACON_EFFECTS == stored, "stored list");
+        check(BeaconBlockEntityAccessor.friendsandfoes$getValidEffects() == view, "stored set");
+        check(vanilla.size() == 6 && view.size() == 7, "copies");"#,
+            client,
+            false,
+            false,
+        );
+        assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+        assert_eq!(
+            beacon_counts(&r),
+            [0, 1, 1, 3, 1, 0, 0],
+            "{}",
+            r["unknown_host_calls"]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn the_beacon_effect_tables_are_not_answered_once_they_may_have_changed_unseen() {
+    const READ: &str = "BeaconBlockEntity.BEACON_EFFECTS.size();";
+    let mut failures = Vec::new();
+    for (body, changed, hook, counts) in [
+        // Another Mixin on the class, and accessor bytes nobody read.
+        (READ, false, true, [1, 0, 0, 0, 0, 0, 0]),
+        (READ, true, false, [1, 0, 0, 0, 0, 0, 0]),
+        // A write that is not kept refuses, and ends the answers when a mod catches that.
+        (
+            "try { BeaconBlockEntityAccessor.friendsandfoes$setBeaconEffects(null); } catch (Error refused) {}
+             BeaconBlockEntity.BEACON_EFFECTS.size();",
+            false,
+            false,
+            [1, 0, 0, 0, 0, 1, 0],
+        ),
+        (
+            "BeaconBlockEntity.BEACON_EFFECTS.size();
+             try { BeaconBlockEntityAccessor.friendsandfoes$setValidEffects(null); } catch (Error refused) {}
+             BeaconBlockEntity.BEACON_EFFECTS.size();",
+            false,
+            false,
+            [1, 0, 0, 0, 0, 0, 1],
+        ),
+        (
+            r#"try { BeaconBlockEntity.class.getDeclaredField("VALID_EFFECTS").setAccessible(true); }
+             catch (Throwable refused) {}
+             BeaconBlockEntity.BEACON_EFFECTS.size();"#,
+            false,
+            false,
+            [1, 0, 0, 0, 0, 0, 0],
+        ),
+    ] {
+        let r = beacon_probe(body, false, changed, hook);
+        let actual = beacon_counts(&r);
+        if actual != counts || probe_results(&r) != [false] {
+            failures.push(format!(
+                "{body} changed={changed} hook={hook}: {actual:?} expected {counts:?}, {}",
+                r["failed"]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

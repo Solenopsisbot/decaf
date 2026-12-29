@@ -267,6 +267,22 @@ impl State {
     }
 }
 
+/// The host value behind a shim object, unless Java made the object.
+fn game_value<'l>(
+    s: &mut State,
+    env: &mut JNIEnv<'l>,
+    object: &JObject,
+) -> Result<Option<Value>, Fail> {
+    let Answer::Long(id) = s.upcall(env, Upcall::Describe, &[JValue::Object(object).as_jni()])?
+    else {
+        return Err(Fail::Jni);
+    };
+    Ok(s.handles
+        .get(id)
+        .filter(|_| !s.handles.java_origin(id))
+        .cloned())
+}
+
 // Registry.byNameCodec encodes registered values through wrapAsHolder,
 // reference.key().identifier() and RegistrationInfo.BUILT_IN. The private
 // DFU graph only needs that identifier. Never call mod equality or follow
@@ -289,22 +305,8 @@ pub(super) extern "system" fn vanilla_item_key<'l>(
             {
                 return Ok(std::ptr::null_mut());
             }
-            let describe = |s: &mut State,
-                            env: &mut JNIEnv<'l>,
-                            object: &JObject|
-             -> Result<Option<Value>, Fail> {
-                let Answer::Long(id) =
-                    s.upcall(env, Upcall::Describe, &[JValue::Object(object).as_jni()])?
-                else {
-                    return Err(Fail::Jni);
-                };
-                Ok(s.handles
-                    .get(id)
-                    .filter(|_| !s.handles.java_origin(id))
-                    .cloned())
-            };
             let (Some(registry), Some(item)) =
-                (describe(s, env, &registry)?, describe(s, env, &item)?)
+                (game_value(s, env, &registry)?, game_value(s, env, &item)?)
             else {
                 return Ok(std::ptr::null_mut());
             };
@@ -317,6 +319,123 @@ pub(super) extern "system" fn vanilla_item_key<'l>(
                 s.encode_value(env, key, "Lnet/minecraft/resources/Identifier;")?
                     .into_raw(),
             )
+        },
+    )
+}
+
+// The decode of the same codec for a vanilla name: Registry.get(Identifier)
+// finds the bound reference and the codec hands out its value.
+pub(super) extern "system" fn vanilla_item<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    registry: JObject<'l>,
+    id: JObject<'l>,
+) -> jobject {
+    native_call(
+        &mut env,
+        std::ptr::null_mut(),
+        |_| "registry codec item".into(),
+        |s, env| {
+            if registry.is_null()
+                || id.is_null()
+                || !s.facts.pinned_fabric_surface()
+                || !s.routes.uses_facts(&s.facts)
+            {
+                return Ok(std::ptr::null_mut());
+            }
+            let (Some(registry), Some(id)) =
+                (game_value(s, env, &registry)?, game_value(s, env, &id)?)
+            else {
+                return Ok(std::ptr::null_mut());
+            };
+            let Some(item) = s.backend.host().vanilla_item_codec_value(&registry, &id) else {
+                return Ok(std::ptr::null_mut());
+            };
+            s.backend
+                .note_hooked_members(super::registration_effects::VANILLA_ITEM_READ_MEMBERS);
+            Ok(
+                s.encode_value(env, item, "Lnet/minecraft/world/item/Item;")?
+                    .into_raw(),
+            )
+        },
+    )
+}
+
+/// The names `Ingredient.CODEC` writes for a list of vanilla items, or null.
+pub(super) extern "system" fn ingredient_keys<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    ingredient: JObject<'l>,
+) -> jobject {
+    native_call(
+        &mut env,
+        std::ptr::null_mut(),
+        |_| "ingredient codec keys".into(),
+        |s, env| {
+            if ingredient.is_null()
+                || !s.facts.pinned_fabric_surface()
+                || !s.routes.uses_facts(&s.facts)
+            {
+                return Ok(std::ptr::null_mut());
+            }
+            let Some(ingredient) = game_value(s, env, &ingredient)? else {
+                return Ok(std::ptr::null_mut());
+            };
+            let Some(keys) = s.backend.host().vanilla_ingredient_codec_keys(&ingredient) else {
+                return Ok(std::ptr::null_mut());
+            };
+            s.backend
+                .note_hooked_members(super::registration_effects::VANILLA_ITEM_KEY_MEMBERS);
+            let out =
+                env.new_object_array(keys.len() as i32, "java/lang/Object", JObject::null())?;
+            for (i, key) in keys.into_iter().enumerate() {
+                let key = s.encode_value(env, key, "Lnet/minecraft/resources/Identifier;")?;
+                env.set_object_array_element(&out, i as i32, &key)?;
+                env.delete_local_ref(key)?;
+            }
+            Ok(out.into_raw())
+        },
+    )
+}
+
+/// The ingredient `Ingredient.CODEC` reads from a list of names, or null.
+pub(super) extern "system" fn ingredient_of_keys<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    keys: JObjectArray<'l>,
+) -> jobject {
+    native_call(
+        &mut env,
+        std::ptr::null_mut(),
+        |_| "ingredient codec value".into(),
+        |s, env| {
+            if keys.is_null() || !s.facts.pinned_fabric_surface() || !s.routes.uses_facts(&s.facts)
+            {
+                return Ok(std::ptr::null_mut());
+            }
+            let mut ids = Vec::new();
+            for i in 0..env.get_array_length(&keys)? {
+                let key = env.get_object_array_element(&keys, i)?;
+                if key.is_null() {
+                    return Ok(std::ptr::null_mut());
+                }
+                let Some(id) = game_value(s, env, &key)? else {
+                    return Ok(std::ptr::null_mut());
+                };
+                env.delete_local_ref(key)?;
+                ids.push(id);
+            }
+            let Some(ingredient) = s.backend.host().vanilla_ingredient_codec_value(&ids) else {
+                return Ok(std::ptr::null_mut());
+            };
+            s.backend
+                .note_hooked_members(super::registration_effects::VANILLA_ITEM_READ_MEMBERS);
+            Ok(s.encode_value(
+                env,
+                ingredient,
+                "Lnet/minecraft/world/item/crafting/Ingredient;",
+            )?
+            .into_raw())
         },
     )
 }

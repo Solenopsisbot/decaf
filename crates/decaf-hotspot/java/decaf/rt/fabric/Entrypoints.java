@@ -60,6 +60,7 @@ public final class Entrypoints {
         containerFactory = null;
         containerClass = null;
         realLoader = null;
+        UNFINISHED.clear();
         LoaderStorage.reset();
         auditNeedsWeaver = false;
         decaf.rt.sandbox.JarRoots.reset();
@@ -179,19 +180,27 @@ public final class Entrypoints {
         decaf.rt.DfuCodecs.resetSession();
         Driver.loader = loader;
         Thread.currentThread().setContextClassLoader(loader);
+        if (decaf.rt.mixin.Counted.isBound()) decaf.rt.WorkerAnswers.readyLoader();
         // H7: Mixin selects every config (and runs plugin onLoad) before the first mod class.
         // A plugin that fails (a refused host answer, an exception) stops the launch like a
         // failed bootstrap: mixinFailure() reports it and no entrypoint runs.
         if (loader.weaving != null) {
+            decaf.rt.sandbox.ModThreads.openSelection();
             try {
-                loader.startWeaving();
-            } catch (Throwable t) {
-                // Recorded by the weaver; nothing else to do here.
+                try {
+                    loader.startWeaving();
+                } catch (Throwable t) {
+                    // Recorded by the weaver; nothing else to do here.
+                }
+                // M1: the host's Mixin index follows the launch's selection before anything asks it
+                // (the deferred handlers below, and whatever checks the selection before slot 0).
+                // Null when selection failed: the launch reports that, and nothing is installed.
+                loader.weaving.publishDecisions();
+            } finally {
+                // Publish all decisions before waiting for delayed config saves.
+                // The bootstrap file epoch is applied only after this open.
+                decaf.rt.sandbox.ModThreads.closeSelection();
             }
-            // M1: the host's Mixin index follows the launch's selection before anything asks it
-            // (the deferred handlers below, and whatever checks the selection before slot 0).
-            // Null when selection failed: the launch reports that, and nothing is installed.
-            loader.weaving.publishDecisions();
             // realpack-r16: the deferred async-write handlers config selection queued
             // (zfastnoise's plugin saves through nightconfig), before the first entrypoint.
             if (DRAIN != null) {
@@ -978,6 +987,10 @@ public final class Entrypoints {
                 && (!auditNeedsWeaver || fabric.weaving != null) && fabric.entityOwnerKnown(owner));
     }
 
+    private static boolean beaconAccessorRouted(String mixin) {
+        return Driver.loader instanceof FabricClassLoader fabric && fabric.beaconAccessorRouted(mixin);
+    }
+
     private static boolean entityOwnerBounded(String owner) {
         return Driver.loader instanceof FabricClassLoader fabric && fabric.entityOwnerBounded(owner);
     }
@@ -1393,7 +1406,54 @@ public final class Entrypoints {
             }
             return null;
         } catch (Throwable t) {
+            leftUnfinished(slot, t);
             return Driver.describe(t);
         }
+    }
+
+    /**
+     * The jars whose code each failed entrypoint was running when it threw, by slot, in the order
+     * they failed: the jar of each class with a frame in the throwable or one of its causes.
+     *
+     * <p>That code did not run to its end, and may have left what it keeps half done: a flag set
+     * before the work, a class whose initializer failed. An entrypoint of the same jar that runs
+     * later can return for that reason alone (WorldWeaver's block entrypoint does, after Better End
+     * failed inside WorldWeaver's block loader). Nothing here says that it did.
+     */
+    private static final Map<Integer, java.util.Set<String>> UNFINISHED = new java.util.LinkedHashMap<>();
+
+    private static void leftUnfinished(int slot, Throwable t) {
+        var classes = new java.util.LinkedHashSet<String>();
+        var seen = Collections.newSetFromMap(new java.util.IdentityHashMap<Throwable, Boolean>());
+        for (Throwable at = t; at != null && seen.add(at); at = at.getCause()) {
+            for (var frame : at.getStackTrace()) {
+                if (frame.getModuleName() == null) classes.add(frame.getClassName());
+            }
+        }
+        var jars = new java.util.TreeSet<String>();
+        for (String name : classes) {
+            String jar = jarOf(name);
+            if (jar != null) jars.add(jar);
+        }
+        UNFINISHED.put(slot, jars);
+    }
+
+    /** The jar of the selected mods that has class {@code name}, or null. */
+    private static String jarOf(String name) {
+        if (!(Driver.loader instanceof java.net.URLClassLoader mods)) return null;
+        var url = mods.findResource(name.replace('.', '/') + ".class");
+        if (url == null) return null;
+        int end = url.toString().lastIndexOf("!/");
+        return end < 0 ? null : url.toString().substring(0, end);
+    }
+
+    /** The slots that failed while they ran code of the jar of {@code slot}'s class. */
+    private static int[] unfinishedBy(int slot) {
+        String jar = slot < 0 || slot >= declarations.length ? null : jarOf(declarations[slot].className);
+        var slots = new ArrayList<Integer>();
+        for (var failed : UNFINISHED.entrySet()) {
+            if (jar != null && failed.getValue().contains(jar)) slots.add(failed.getKey());
+        }
+        return slots.stream().mapToInt(Integer::intValue).toArray();
     }
 }

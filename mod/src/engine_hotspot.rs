@@ -4471,6 +4471,59 @@ mod tests {
         );
     }
 
+    /// LibWoverStory asks every online player's `blockPosition()` as a tick ends, so the firing the
+    /// pack receives carries both players' blocks, read again for each tick.
+    #[test]
+    fn a_tick_end_carries_every_online_players_block() {
+        use crate::live_menu_tests::{GUEST, UUID, two_player_host_in};
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::ServerTickEnd)];
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let blocks = Arc::clone(&seen);
+        install_mock_observed(listeners.clone(), usize::MAX, false, false, move |fire| {
+            if fire.boundary.is_none() {
+                let facade = &fire.firing.facade;
+                blocks
+                    .lock()
+                    .unwrap()
+                    .push(facade.player_block_positions.clone());
+            }
+        });
+        let java = crate::HorizonJava::default();
+        {
+            let mut state = java.state.lock().unwrap();
+            state.loaded = true;
+            state.jars.push(pack_jar("blocks.jar", listeners));
+        }
+        for blocks in [
+            [Some([1, 2, 3]), Some([-4, -5, -6])],
+            [Some([1, 2, 4]), Some([-4, -5, -6])],
+            [None, Some([7, 8, 9])],
+        ] {
+            let mut host = two_player_host_in(blocks);
+            java.fire_bridged(
+                Some(&mut host),
+                crate::Lifecycle::None,
+                GameEvent::ServerTickEnd,
+                false,
+                runtime::events::EventContext {
+                    server_ticks: Some(true),
+                    ..runtime::events::EventContext::default()
+                },
+                |_| true,
+            );
+        }
+        shutdown();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                BTreeMap::from([(UUID, [1, 2, 3]), (GUEST, [-4, -5, -6])]),
+                BTreeMap::from([(UUID, [1, 2, 4]), (GUEST, [-4, -5, -6])]),
+                BTreeMap::from([(GUEST, [7, 8, 9])]),
+            ]
+        );
+    }
+
     /// JourneyMap's next question of the same tick, `isInvisibleTo`: the firing the pack receives
     /// carries both players' own flags, read again for each tick.
     #[test]
@@ -4515,6 +4568,51 @@ mod tests {
         shutdown();
         let expected = ticks.map(|own| own.map(|invisible| Some((Some(false), invisible))));
         assert_eq!(*seen.lock().unwrap(), expected);
+    }
+
+    /// LibWoverStory asks `isSpectator()` as a tick ends: the firing the pack receives carries
+    /// each online player's own mode, read again for each tick, and an unread one stays unread.
+    #[test]
+    fn a_tick_end_carries_every_online_players_spectator_mode() {
+        use crate::live_menu_tests::{GUEST, UUID, spectating_players_host};
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::ServerTickEnd)];
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let modes = Arc::clone(&seen);
+        install_mock_observed(listeners.clone(), usize::MAX, false, false, move |fire| {
+            if fire.boundary.is_none() {
+                let facts = &fire.firing.facade.player_visibility;
+                let own = |uuid| facts.get(&uuid).map(|v| v.spectator);
+                modes.lock().unwrap().push([own(UUID), own(GUEST)]);
+            }
+        });
+        let java = crate::HorizonJava::default();
+        {
+            let mut state = java.state.lock().unwrap();
+            state.loaded = true;
+            state.jars.push(pack_jar("spectator.jar", listeners));
+        }
+        let ticks = [
+            [Some(true), Some(false)],
+            [Some(false), Some(true)],
+            [None, Some(true)],
+        ];
+        for spectators in ticks {
+            let mut host = spectating_players_host(spectators);
+            java.fire_bridged(
+                Some(&mut host),
+                crate::Lifecycle::None,
+                GameEvent::ServerTickEnd,
+                false,
+                runtime::events::EventContext {
+                    server_ticks: Some(true),
+                    ..runtime::events::EventContext::default()
+                },
+                |_| true,
+            );
+        }
+        shutdown();
+        assert_eq!(*seen.lock().unwrap(), ticks.map(|own| own.map(Some)));
     }
 
     /// Wave 1220 P11: a clone hands each HotSpot jar Fabric's attachment transfer

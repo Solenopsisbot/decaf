@@ -1783,6 +1783,10 @@ fn a_ticks_player_list_copies_to_the_same_players_in_order() {
             &collection_method("game/player-list", "getPlayers"),
             "Ljava/util/List;",
         );
+        let first = object_method(env, &view.object, "toArray", "()[Ljava/lang/Object;");
+        let second = object_method(env, &view.object, "toArray", "()[Ljava/lang/Object;");
+        assert!(!same(env, &first, &second));
+        drop((first, second));
         let copy = env
             .call_static_method(
                 "java/util/List",
@@ -1791,7 +1795,7 @@ fn a_ticks_player_list_copies_to_the_same_players_in_order() {
                 &[JValue::Object(view.object.as_obj())],
             )
             .and_then(|v| v.l())
-            .unwrap();
+            .map_err(|_| crate::java_error(env))?;
         let copy = env.new_global_ref(&copy).unwrap();
         let live = object_method(env, &view.object, "iterator", "()Ljava/util/Iterator;");
         let copied = object_method(env, &copy, "iterator", "()Ljava/util/Iterator;");
@@ -1804,6 +1808,20 @@ fn a_ticks_player_list_copies_to_the_same_players_in_order() {
         assert!(!more.z().unwrap());
         assert_eq!(refusals(), 0);
         assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
+        // A retained list cannot use the preceding tick's snapshot.
+        with(|s| s.backend.host().set_game_event_firing(None));
+        assert!(
+            env.call_method(
+                view.object.as_obj(),
+                "toArray",
+                "()[Ljava/lang/Object;",
+                &[]
+            )
+            .is_err()
+        );
+        let error = crate::java_error(env);
+        assert!(error.contains("Refused"), "{error}");
+        assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 1);
         drop((view, copy, live, copied));
         drop(session);
         Ok(())

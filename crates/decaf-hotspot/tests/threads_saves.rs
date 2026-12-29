@@ -16,7 +16,13 @@ public class Saves {
         ModThreads.pushDispatchOrigin("fixture", "main");
         try {
             mod = Class.forName("mod.Saver", true, Driver.loader);
+            // As `Entrypoints.open` has Mixin's selection. Mode 28 has the same calls outside it.
+            if (mode >= 25 && mode <= 29 && mode != 28) ModThreads.openSelection();
             mod.getMethod("run", int.class).invoke(null, mode);
+            if (mode >= 25 && mode <= 29) {
+                ModThreads.closeSelection();
+                mod.getMethod("selected", int.class).invoke(null, mode);
+            }
         } catch (java.lang.reflect.InvocationTargetException e) {
             throw e.getCause();
         } finally { ModThreads.popDispatchOrigin(); }
@@ -32,7 +38,10 @@ public class Saves {
 }"#;
 
 const MOD: &str = r#"package mod;
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -233,6 +242,58 @@ public class Saver {
         t.join();
         Files.exists(A);
     }
+    static void text(Path path, String text) {
+        try {
+            // Night Config's `ConfigWriter`: it flushes, and leaves the writer to be collected.
+            var out = Files.newBufferedWriter(path, StandardCharsets.UTF_8, StandardOpenOption.WRITE,
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            out.write(text);
+            out.flush();
+            out.close();
+        } catch (Throwable t) { failure = t; }
+    }
+    static ScheduledExecutorService saves;
+    static Future<?> save;
+    // A config plugin saves its file later, on a pool of its own.
+    static void plugin(boolean known) throws Exception {
+        Files.createDirectories(Path.of("config"));
+        // `FileNotFoundAction.CREATE_EMPTY`, then `ConfigParser.parse`.
+        if (known) {
+            check(Files.notExists(RACE));
+            Files.createFile(RACE);
+            try (InputStream in = Files.newInputStream(RACE)) {
+                var reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder()));
+                check(reader.read() == -1);
+            }
+        }
+        saves = Executors.newScheduledThreadPool(2);
+        save = saves.schedule(() -> {
+            try { Thread.sleep(300); } catch (InterruptedException e) { throw new AssertionError(e); }
+            text(RACE, "new");
+            done = true;
+        }, 0, TimeUnit.MILLISECONDS);
+    }
+    /** The launch after selection. */
+    public static void selected(int mode) throws Exception {
+        // Selection waited, although nothing here is ordered after the save.
+        if (mode != 28) check(done);
+        if (mode == 26) Files.exists(RACE);
+        if (mode == 27) {
+            Throwable caught = null;
+            try { Files.readString(RACE); } catch (Throwable e) { caught = e; }
+            check(caught != null && caught.getClass().getName().equals("decaf.rt.Refused"));
+        }
+        save.get();
+        if (mode == 25 || mode == 26) check(failure == null && "new".equals(Files.readString(RACE)));
+        saves.shutdown();
+    }
+    static void writers() throws Exception {
+        Files.createDirectories(DIR);
+        Thread t = new Thread(() -> text(A, "text"));
+        t.start();
+        t.join();
+        check(failure == null && "text".equals(Files.readString(A)));
+    }
     static void close() throws Exception {
         ExecutorService pool = Executors.newSingleThreadExecutor();
         pool.execute(() -> { save(A, "one"); done = true; });
@@ -269,6 +330,10 @@ public class Saver {
             case 21 -> refused(() -> Files.newOutputStream(A, StandardOpenOption.APPEND).close());
             case 22 -> refused(() -> Files.delete(A));
             case 23 -> folderLost();
+            case 25, 26, 27, 28 -> plugin(true);
+            case 29 -> plugin(false);
+            case 30 -> writers();
+            case 31 -> refused(() -> new java.io.FileWriter(A.toFile(), true).close());
             default -> close();
         }
     }
@@ -313,7 +378,8 @@ fn workers_save_known_files_in_order_or_are_counted() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in 0..=24 {
+            // 24 is last: it poisons the VM.
+            for mode in (0..24).chain(25..=31).chain([24]) {
                 let inst = rt::try_install_with_folder("saves")?;
                 let sid = rt::active_session_id();
                 let class = "decaf/rt/sandbox/Saves";
@@ -325,7 +391,7 @@ fn workers_save_known_files_in_order_or_are_counted() {
                 )
                 .map_err(|_| rt::java_error(env))?;
                 // The state a real launch saves in. `grandchild` needs `config` itself.
-                if mode != 18 {
+                if !matches!(mode, 18 | 25..=28) {
                     rt::mark_files_unknown()?;
                 }
                 env.call_static_method(class, "run", "(I)V", &[JValue::Int(mode)])
@@ -396,6 +462,22 @@ fn workers_save_known_files_in_order_or_are_counted() {
                     18 => {
                         let key = "concurrent file access (/horizon/game/config/race)";
                         assert_eq!((count, conflicts, row(key)), (2, 1, 1), "{shown}");
+                    }
+                    // The save selection waits for. 26 looks for a file which was always there.
+                    25 | 26 | 30 => {
+                        assert_eq!((count, conflicts, mutations), (1, 0, 0), "{shown}");
+                        assert!(unordered.is_empty(), "{unordered:?}");
+                        assert!(!host.io_file_unknown("/horizon/game/config/other") || mode == 30);
+                    }
+                    // Selection's wait orders nothing: a read beside the save is a race.
+                    27 => {
+                        let key = "concurrent file access (/horizon/game/config/race)";
+                        assert_eq!((conflicts, row(key), mutations), (1, 1, 0), "{shown}");
+                    }
+                    // Outside selection, or once files are unknown, rule E3 stands.
+                    28 | 29 | 31 => {
+                        assert_eq!(conflicts, 0, "{shown}");
+                        assert!(mutations > 0, "{shown}");
                     }
                     19..=22 => {
                         assert_eq!(conflicts, 0, "{shown}");
