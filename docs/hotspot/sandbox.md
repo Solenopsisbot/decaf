@@ -572,8 +572,9 @@ marked unknown in the default model, so calls on them are counted. See
    On the dispatch thread outside tasks, `Files.readAttributes(Path, Class, LinkOption...)`
    throws JDK 25's `NoSuchFileException` with the original path when the session can prove
    the file is missing. This requires a plain default filesystem path outside `mods/`,
-   exactly `BasicFileAttributes.class`, an empty options array, a known directory as the
-   nearest existing ancestor, no resource alias and no open stream. A global unknown mark
+   exactly `BasicFileAttributes.class`, a known directory as the nearest existing ancestor,
+   no resource alias and no open stream. The options array must be empty or contain only
+   one `NOFOLLOW_LINKS`. The virtual tree has no symbolic links. A global unknown mark
    prevents the answer except inside an explicitly declared session folder. Local unknown
    marks still apply, including those above or below the path. This does not make an
    undeclared folder known or establish that skipped callbacks left a folder alone.
