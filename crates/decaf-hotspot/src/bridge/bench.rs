@@ -10781,7 +10781,8 @@ public final class B4B5Scanner {
                         "java/util/function/Predicate#or(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
                         "java/util/function/Predicate#negate()Ljava/util/function/Predicate;"));
             } else {
-                checkNoUnguardedNonShimDefaults(cls, internal, "Object-overridden");
+                checkNoUnguardedNonShimDefaults(cls, internal, "Object-overridden",
+                        exempt.getOrDefault(internal, Set.of()));
             }
             for (String[] m : new String[][] {
                 {"toString", "()Ljava/lang/String;"},
