@@ -396,6 +396,22 @@ Branch `hotspot-ingame-r1`. What runs on HotSpot after the start, and what's sti
   `listener_omissions.unsupported_by_source` lists the first 64 distinct unsupported sources the
   runtime recorded before the filter, including client registrations on a server. The diagnostic
   leaves host counts unchanged. A missing section means the pack did not complete that check.
+- **`ServerPlayerEvents.LEAVE`** runs at the start of `PlayerList.remove`, where Sunrise reports
+  `player_logged_out` (v3). Networking `DISCONNECT` runs at a different point in Fabric. Decaf
+  continues to withhold it and both `JOIN` events.
+  - Sunrise identifies the player by UUID. `mod/src/logins.rs` checks for one open login and
+    a matching player entity. A missing login, overlapping logins, reconfiguration, a missing
+    player or a changed entity prevents delivery. Each withheld listener incurs a count.
+  - A login still open when its server stops incurs one `sunrise#player_logged_out:not_told`
+    count per listener, at the stop, at the next start or at client stopping, whichever comes first.
+  - Players log out after `server_stopping` writes the report. `server_stopped` therefore writes it
+    again, before a dedicated server's JVM shuts down. A later world's start moves the last world's
+    counts from the jar's row to its `earlier_servers`, which sums every earlier server of the
+    process. Read both for the process's total; no count is in both. A row's `summary` speaks for
+    the current server only. A process killed before `server_stopped` loses what came after the
+    last write.
+  - This relies on Sunrise reporting every transition. An unreported reconfiguration or a fake
+    player using an online player's UUID may be indistinguishable from a normal logout.
 - **How a listener runs.** The start records listeners as the JVM holds them
   (`game_listeners_in_jvm`): the callback is the mod's own Java object, whichever of the pack's jars
   declares its class. `embed::run_listeners` calls its interface method through JNI, with each

@@ -95,9 +95,9 @@ use mod_api::{
     LivingIncomingDamageEvent, PlayerChangedDimensionEvent, PlayerCloneEvent,
     PlayerDestroyedBlockEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerRef,
     PlayerRespawnedEvent, PlayerTickPostEvent, PlayerTickPreEvent, RegisterCommandsEvent,
-    Registrar, RegistrationContext, RightClickBlockEvent, RightClickItemEvent,
-    ServerAboutToStartEvent, ServerHost, ServerStartedEvent, ServerStartingEvent,
-    ServerStoppedEvent, ServerStoppingEvent, ServerTickEvent, ServerTickPhase,
+    RegisterConfigurationTasksEvent, Registrar, RegistrationContext, RightClickBlockEvent,
+    RightClickItemEvent, ServerAboutToStartEvent, ServerHost, ServerStartedEvent,
+    ServerStartingEvent, ServerStoppedEvent, ServerStoppingEvent, ServerTickEvent, ServerTickPhase,
     StateForPlacementEvent, Text,
 };
 use runtime::brigadier::{
@@ -423,6 +423,7 @@ mod level_random;
 mod live_menu;
 #[cfg(test)]
 mod live_menu_tests;
+mod logins;
 mod map_colors;
 #[cfg(test)]
 mod menu_screen_tests;
@@ -476,6 +477,10 @@ pub struct HorizonJava {
 /// (`HorizonJava::respawned_life`).
 const CLONE_MISSED: &str = "sunrise#player_clone:missed_before_respawn";
 
+/// The count a login whose logout was never told leaves for each `ServerPlayerEvents.LEAVE`
+/// listener ([`State::count_untold_logouts`]).
+const LOGOUT_UNTOLD: &str = "sunrise#player_logged_out:not_told";
+
 #[derive(Default)]
 struct State {
     /// Defaults for the tool items accepted by the registration hook. Retain JSON booleans
@@ -508,6 +513,9 @@ struct State {
     /// object by them (`FacadePlayer::session`/`life`, #156 P16b). A dimension change keeps the
     /// object, and the counts.
     lives: BTreeMap<u128, (u32, u32)>,
+    /// The logins of this server whose logout was not told yet: which one a logout ends
+    /// (`EventContext::leaver`). `lives` keeps its count after the logout, so it can't say.
+    logins: logins::Logins,
     /// Players whose respawn's clone moment (`player_clone`, the new `ServerPlayer`'s
     /// `restoreFrom`) was heard and whose `player_respawned` has not come yet. Sunrise fires the
     /// two in that order on its one respawn path (`place_cloned_player`), so a respawn with no
@@ -560,6 +568,12 @@ struct State {
     /// What each jar's command registration listeners did for the server now starting, by the
     /// jar's file name ([`State::fire_registrations`]), until `register_commands` takes it.
     registrations: HashMap<String, Registration>,
+    /// The config folder of the server now open, from its start until its stop rewrote the report.
+    /// `None` at the stop of a start that never got that far: the report stays as it is.
+    report_dir: Option<std::path::PathBuf>,
+    /// What each jar's row held for the servers before this one, by the jar's file name
+    /// ([`State::reset_server`]).
+    earlier_servers: BTreeMap<String, EarlierServers>,
 }
 
 /// One run of a jar's command registration listeners ([`fire_registration`]).
@@ -1019,6 +1033,10 @@ impl Hooks for HorizonJava {
         };
         state.dedicated = event.dedicated;
         state.stopping_told = false;
+        // The last server's, if it never told its stop, while its counts are still its own:
+        // `reset_server` keeps them under `earlier_servers`.
+        state.count_untold_logouts();
+        state.report_dir = Some(host.config_dir().to_path_buf());
         state.players.clear();
         state.players_unordered = false;
         state.levels.clear();
@@ -1093,7 +1111,8 @@ impl Hooks for HorizonJava {
 
     /// Teardown begins, worlds still loaded and players connected (Fabric's `SERVER_STOPPING`,
     /// NeoForge's `ServerStoppingEvent`). The report is rewritten here with the callback counts,
-    /// while the config service is still answering.
+    /// while the config service is still answering, and once more when the stop is over
+    /// ([`Self::report_stopped`]): players log out in between.
     fn server_stopping(&self, host: &mut dyn ServerHost, event: &mut ServerStoppingEvent) {
         self.fire_bridged(
             Some(&mut *host),
@@ -1130,6 +1149,7 @@ impl Hooks for HorizonJava {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.lock().begin_stopped(event.dedicated);
             self.count_untold_stopping();
+            self.lock().count_untold_logouts();
             self.fire_bridged(
                 Some(&mut *host),
                 Lifecycle::None,
@@ -1147,12 +1167,16 @@ impl Hooks for HorizonJava {
         }));
         // On HotSpot too: the next world's server is a new Java object (H10 in-game r4 M2).
         crate::engine::server_stopped(&mut self.lock().jars, event.dedicated);
+        // Before the JVM's shutdown, which may use up its whole bound; a panic here may not
+        // keep it from running.
+        let reported =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.report_stopped()));
         // A dedicated server's process ends with its server: stop the JVM, bounded.
         #[cfg(decaf_hotspot)]
         if event.dedicated {
             engine_hotspot::shutdown();
         }
-        if let Err(payload) = result {
+        if let Err(payload) = result.and(reported) {
             std::panic::resume_unwind(payload);
         }
     }
@@ -1529,6 +1553,17 @@ impl Hooks for HorizonJava {
         );
     }
 
+    /// A connecting profile is being configured. Decaf adds no task: a login of that player still
+    /// open here (a return from play to configuration, a relog) can't be told apart at its
+    /// logout (`logins.rs`).
+    fn register_configuration_tasks(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut RegisterConfigurationTasksEvent<'_>,
+    ) {
+        self.lock().logins.configured(event.player);
+    }
+
     /// A player joined (Fabric's `ServerPlayConnectionEvents.JOIN` and
     /// `ServerPlayerEvents.JOIN`, NeoForge's `PlayerLoggedInEvent`).
     fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
@@ -1580,6 +1615,13 @@ impl Hooks for HorizonJava {
         // The hook names the joining player; the host knows every player's level and entity id.
         // A level it cannot name stays `None`, never a guessed overworld.
         self.refresh_players(host);
+        {
+            let mut state = self.lock();
+            let state = &mut *state;
+            let session = state.lives.get(&event.player).map_or(0, |&(s, _)| s);
+            let placed = state.players.iter().find(|p| p.uuid == event.player);
+            state.logins.login(event.player, session, placed);
+        }
         let context = EventContext {
             player: Some(event.player),
             ..EventContext::default()
@@ -1650,14 +1692,18 @@ impl Hooks for HorizonJava {
             leaving
         };
         self.refresh_players(host);
-        {
+        let leaver = {
             let mut state = self.lock();
+            let state = &mut *state;
             // The leaver's entry is the firing's now, whether or not the refresh dropped them.
             state.forget_leaver(event.player);
             state.departed = leaving;
-        }
+            let listed = state.players.iter().find(|p| p.uuid == event.player);
+            state.logins.logout(event.player, listed)
+        };
         let context = EventContext {
             player: Some(event.player),
+            leaver: Some(leaver),
             ..EventContext::default()
         };
         self.fire_bridged(
@@ -2468,6 +2514,19 @@ impl HorizonJava {
         }
     }
 
+    /// The server is gone: rewrite its report with what was counted after `server_stopping` wrote
+    /// it, the logouts of the stop above all. Once per started server, so the stop of a start
+    /// that failed early never replaces the last server's report.
+    fn report_stopped(&self) {
+        let mut state = self.lock();
+        let Some(dir) = state.report_dir.take() else {
+            return;
+        };
+        if let Err(error) = write_report_in(&dir, &mut state, &self.lock_client()) {
+            log::warn!("{LOG}: {REPORT} could not be updated at server stopped: {error}");
+        }
+    }
+
     #[cfg(test)]
     fn on_client_setup(&self) {
         self.on_client_setup_with_version(None, None);
@@ -2508,6 +2567,9 @@ impl HorizonJava {
 
     fn on_client_stopping(&self, host: &mut dyn ClientHost) {
         let mut state = self.lock();
+        // The world was left before this: a login still open belongs to a server that never told
+        // its stop, and no later server's start will count it.
+        state.count_untold_logouts();
         let mut client = self.lock_client();
         let rows = client.report_rows().count();
         // One line per client jar, as the server's stop logs its rows: the counted calls and
@@ -4193,6 +4255,35 @@ impl State {
         }
     }
 
+    /// Fabric fires `LEAVE` for every player removed, so each login still open when its server is
+    /// gone is a firing the pack missed: counted once per `LEAVE` listener HotSpot would have
+    /// run, and logged. Closing the logins makes a second call count nothing.
+    fn count_untold_logouts(&mut self) {
+        let lost = self.logins.close();
+        if lost == 0 {
+            return;
+        }
+        let mut calls = 0;
+        for jar in &mut self.jars {
+            if engine::runs_on_interpreter(&jar.row.file) {
+                continue;
+            }
+            let listeners = (jar.listeners.iter())
+                .filter(|listener| {
+                    listener.loader == runtime::events::EventLoader::Fabric
+                        && listener.source == "ServerPlayerEvents.LEAVE"
+                })
+                .count();
+            for _ in 0..listeners * lost {
+                jar.host.note_unknown_game_hook(LOGOUT_UNTOLD);
+            }
+            calls += listeners * lost;
+        }
+        log::warn!(
+            "{LOG}: {lost} login(s) ended with their server and no logout: {calls} ServerPlayerEvents.LEAVE call(s) missed"
+        );
+    }
+
     /// The leaving player `uuid`'s last entry: from the online list, or kept since a refresh
     /// dropped them; it is no longer kept afterwards. Empty for a player never listed.
     fn take_leaver(&mut self, uuid: u128) -> Vec<FacadePlayer> {
@@ -4314,7 +4405,8 @@ impl State {
     }
 
     /// Counters are per server: the jars ran once at the content phase, and a second world this
-    /// process hosts starts its own report with zero callbacks and commands.
+    /// process hosts starts its own report with zero callbacks and commands. What a row held for
+    /// the last server moves to [`State::earlier_servers`], so no count is in both places.
     fn reset_server(&mut self) {
         let later_server = self.servers_started > 0 || self.server_views.ended;
         self.registrations.clear();
@@ -4329,6 +4421,10 @@ impl State {
             // call since the jar's start (nothing runs Java between the two but the game's
             // content and command registration, whose calls belong in this report).
             if later_server {
+                let counted = counted_since(&jar.host, &jar.row.counted_baseline);
+                (self.earlier_servers.entry(jar.row.file.clone()))
+                    .or_default()
+                    .add(&jar.row, counted);
                 jar.row.counted_baseline = counted_by_name(&jar.host);
                 // A resident jar can retain state even across a complete teardown. Count
                 // each later start once. HotSpot drains its own marker on the owner thread.
@@ -4443,6 +4539,51 @@ struct JarRow {
     /// nothing was. A pack member's row keeps the pack's.
     #[cfg(decaf_hotspot)]
     client_tasks: Option<engine_hotspot::ClientTasks>,
+}
+
+/// The per-server counts of a jar's row, summed over the servers before the current one. Summed,
+/// not listed: a client may open any number of worlds.
+#[derive(Default)]
+struct EarlierServers {
+    callbacks_ran: usize,
+    callbacks_failed: usize,
+    callback_unknown_host_calls: usize,
+    commands_ran: usize,
+    commands_refused: usize,
+    command_unknown_host_calls: usize,
+    counted: BTreeMap<String, usize>,
+}
+
+impl EarlierServers {
+    /// Add the ending server's `row`, with every call it `counted`.
+    fn add(&mut self, row: &JarRow, counted: BTreeMap<String, usize>) {
+        self.callbacks_ran += row.callbacks_ran;
+        self.callbacks_failed += row.callbacks_failed;
+        self.callback_unknown_host_calls += row.callback_unknown_host_calls;
+        self.commands_ran += row.commands_ran;
+        self.commands_refused += row.commands_refused;
+        self.command_unknown_host_calls += row.command_unknown_host_calls;
+        for (name, count) in counted {
+            *self.counted.entry(name).or_default() += count;
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        json!({
+            "callbacks": {
+                "ran": self.callbacks_ran,
+                "failed": self.callbacks_failed,
+                "unknown_host_call_count": self.callback_unknown_host_calls,
+            },
+            "commands": {
+                "ran": self.commands_ran,
+                "refused": self.commands_refused,
+                "unknown_host_call_count": self.command_unknown_host_calls,
+            },
+            "counted": self.counted,
+            "counted_count": self.counted.values().sum::<usize>(),
+        })
+    }
 }
 
 /// A host's counted calls by name.
@@ -4981,6 +5122,10 @@ fn report_json(state: &State, client: &client::State) -> serde_json::Value {
             if stats.types > 0 {
                 row["attachments"] = attachments::stats_json(&stats);
             }
+            // On the pack's own row only, so its members' rows don't repeat it.
+            if let Some(earlier) = state.earlier_servers.get(&jar.row.file) {
+                row["earlier_servers"] = earlier.json();
+            }
             row
         })
         .chain(state.member_rows().map(|(row, member)| {
@@ -5007,15 +5152,36 @@ fn write_report(
     state: &mut State,
     client: &client::State,
 ) -> std::io::Result<String> {
-    let path = host.config_dir().join(REPORT);
+    write_report_in(host.config_dir(), state, client)
+}
+
+/// [`write_report`] in a known config folder. The old report is replaced only by a whole new one:
+/// a write that fails leaves it as it was.
+fn write_report_in(
+    config_dir: &std::path::Path,
+    state: &mut State,
+    client: &client::State,
+) -> std::io::Result<String> {
+    let path = config_dir.join(REPORT);
     state.sync_counted();
-    let report = report_json(state, client);
-    let mut bytes = serde_json::to_vec_pretty(&report).unwrap_or_default();
-    bytes.push(b'\n');
+    use std::io::{BufWriter, Write};
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, &bytes)?;
+    let partial = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let file = std::fs::File::create_new(&partial)?;
+    let written = (|| -> std::io::Result<()> {
+        let mut out = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut out, &report_json(state, client))?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        drop(out);
+        std::fs::rename(&partial, &path)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&partial);
+        return Err(error);
+    }
     Ok(format!("config/{REPORT}"))
 }
 

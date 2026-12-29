@@ -1039,13 +1039,25 @@ impl GameListener {
     #[doc(hidden)]
     pub fn fabric_in_jvm(event: GameEvent, registered: Value) -> Option<Self> {
         let row = FABRIC_FIELDS.iter().find(|row| row.event == event)?;
+        Some(Self::of_fabric_row(row, registered))
+    }
+
+    /// [`Self::fabric_in_jvm`] for the field `source` names (`ServerPlayerEvents.LEAVE`), where
+    /// several fields share one event.
+    #[doc(hidden)]
+    pub fn fabric_source_in_jvm(source: &str, registered: Value) -> Option<Self> {
+        let row = (FABRIC_FIELDS.iter()).find(|row| fabric_source(row) == source)?;
+        Some(Self::of_fabric_row(row, registered))
+    }
+
+    fn of_fabric_row(row: &FabricField, registered: Value) -> Self {
         let combine = match return_desc(row.descriptor) {
             "Z" => Combine::Allow,
             "V" => Combine::Void,
             _ => Combine::Interaction,
         };
-        Some(Self {
-            event,
+        Self {
+            event: row.event,
             loader: EventLoader::Fabric,
             source: fabric_source(row),
             callback: ListenerCallback::Object {
@@ -1062,7 +1074,7 @@ impl GameListener {
             combine,
             registered: Some(registered),
             interface: Some((row.method, row.descriptor)),
-        })
+        }
     }
 
     /// The first half of running this listener for `firing` on `host`, whichever engine runs
@@ -1954,6 +1966,10 @@ pub struct EventContext {
     /// An `AttackEntity`'s `entity`, when it is a `minecraft:item_frame` or a
     /// `minecraft:glow_item_frame`. `None` refuses the reads of it (counted).
     pub frame: Option<FacadeFrame>,
+    /// A `PlayerLeave`'s login, as `(session, entity id)` of the `ServerPlayer` it placed, or why
+    /// this logout can't be matched to one. `None`: the embedder did not say. Only the HotSpot
+    /// engine reads it ([`EventFiring::unproven_leaver`]).
+    pub leaver: Option<Result<(u32, i32), &'static str>>,
 }
 
 /// One firing of one event, carried across every listener of every jar.
@@ -2013,6 +2029,26 @@ pub struct EventFiring {
 }
 
 impl EventFiring {
+    /// Why the `ServerPlayer` this logout would hand over is not known to be the leaver's own, or
+    /// `None` when it is the one its login placed (in whatever life and level it is now). An
+    /// engine asks before it runs a listener that is given that player.
+    pub fn unproven_leaver(&self) -> Option<&'static str> {
+        let uuid = match self.context.player {
+            Some(uuid) if self.event == GameEvent::PlayerLeave => uuid,
+            _ => return Some("no leaving player"),
+        };
+        let (session, entity) = match self.context.leaver {
+            Some(Ok(login)) => login,
+            Some(Err(why)) => return Some(why),
+            None => return Some("the login it ends is not known"),
+        };
+        // The row `player_value` keys the argument by.
+        let handed = crate::game_object::facade_player(&self.facade, uuid)
+            .map(|player| (player.session, player.entity_id));
+        (session == 0 || handed != Some((session, Some(entity))))
+            .then_some("the leaver is not its login's ServerPlayer")
+    }
+
     /// Whether this is an attack on a `minecraft:item_frame` or `minecraft:glow_item_frame`.
     pub fn attacks_frame(&self) -> bool {
         self.event == GameEvent::AttackEntity
@@ -5574,6 +5610,70 @@ mod tests {
             &[],
         );
         assert!(matches!(name, Some(Err(NativeError::UnknownHostCall(_)))));
+    }
+
+    /// A logout is proven only when the row its argument is keyed by is its login's `ServerPlayer`.
+    /// A respawn and a dimension change keep the login, the id and so the proof.
+    #[test]
+    fn a_logout_is_proven_by_its_logins_player_alone() {
+        let row = FacadePlayer {
+            uuid: 42,
+            level: Some("minecraft:the_nether".into()),
+            entity_id: Some(7),
+            session: 2,
+            life: 1,
+            ..FacadePlayer::default()
+        };
+        let why = |online: Option<&FacadePlayer>, departed: Option<&FacadePlayer>, leaver| {
+            let facade = EventFacade {
+                players: online.into_iter().cloned().collect(),
+                departed: departed.into_iter().cloned().collect(),
+                ..EventFacade::default()
+            };
+            let context = EventContext {
+                player: Some(42),
+                leaver,
+                ..EventContext::default()
+            };
+            EventFiring::new(GameEvent::PlayerLeave, Arc::new(facade), context).unproven_leaver()
+        };
+        let login = Some(Ok((2, 7)));
+        assert_eq!(why(Some(&row), Some(&row), login), None);
+        assert_eq!(why(None, Some(&row), login), None);
+        let elsewhere = FacadePlayer {
+            level: None,
+            life: 5,
+            ..row.clone()
+        };
+        assert_eq!(why(Some(&elsewhere), Some(&row), login), None);
+        assert_eq!(why(Some(&row), Some(&row), Some(Err("why"))), Some("why"));
+        assert!(why(Some(&row), Some(&row), None).is_some(), "not said");
+        assert!(why(None, None, login).is_some(), "not listed");
+        for other in [
+            FacadePlayer {
+                session: 3,
+                ..row.clone()
+            },
+            FacadePlayer {
+                entity_id: Some(8),
+                ..row.clone()
+            },
+            FacadePlayer {
+                entity_id: None,
+                ..row.clone()
+            },
+        ] {
+            // The online row is read first: another login's is never handed out.
+            assert!(why(Some(&other), Some(&row), login).is_some(), "{other:?}");
+        }
+        let never = FacadePlayer {
+            session: 0,
+            ..row.clone()
+        };
+        assert!(
+            why(Some(&never), None, Some(Ok((0, 7)))).is_some(),
+            "no session"
+        );
     }
 
     /// Fabric `PlayerBlockBreakEvents.AFTER` gets `destroyBlock`'s `this.level`, the player, the

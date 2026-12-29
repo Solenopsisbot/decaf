@@ -701,6 +701,29 @@ pub(crate) fn two_player_host(shift_keys: [Option<bool>; 2]) -> impl ServerHost 
     MenuTestHost::with_guest(shift_keys)
 }
 
+/// A server whose list a test sets, for the logins and logouts of the HotSpot engine's tests.
+#[cfg(decaf_hotspot)]
+pub(crate) trait ListedHost: ServerHost {
+    /// The player [`UUID`] is listed with this entity id, beside the guest; `None` lists nobody.
+    fn list(&mut self, entity: Option<u32>);
+}
+
+#[cfg(decaf_hotspot)]
+impl ListedHost for MenuTestHost {
+    fn list(&mut self, entity: Option<u32>) {
+        self.present = entity.is_some();
+        self.pair = entity.map(|id| {
+            let player = |id, uuid| test_player(test_entity(WorldEpoch::new(1), id), uuid);
+            PlayerPair([player(id, UUID), player(GUEST_ENTITY_ID, GUEST)])
+        });
+    }
+}
+
+#[cfg(decaf_hotspot)]
+pub(crate) fn listed_host() -> impl ListedHost {
+    MenuTestHost::with_guest([Some(false); 2])
+}
+
 /// The same two players in these blocks.
 #[cfg(decaf_hotspot)]
 pub(crate) fn two_player_host_in(blocks: [Option<[i32; 3]>; 2]) -> impl ServerHost {

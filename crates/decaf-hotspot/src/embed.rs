@@ -896,13 +896,28 @@ pub const DECIDING_EVENTS: [GameEvent; 6] = [
     GameEvent::BlockBreakBefore,
 ];
 
+/// Whether `listener` is on Fabric's `ServerPlayerEvents.LEAVE`, the one field of a login or a
+/// logout that is run: Fabric fires it at `PlayerList.remove` HEAD, where Sunrise tells
+/// `player_logged_out`. The event alone does not say: `ServerPlayConnectionEvents.DISCONNECT` is
+/// a `PlayerLeave` too, and Fabric fires it from the connection, at another time.
+fn fabric_leave(listener: &GameListener) -> bool {
+    listener.loader == EventLoader::Fabric
+        && listener.event == GameEvent::PlayerLeave
+        && listener.source == "ServerPlayerEvents.LEAVE"
+        && listener.fabric_interface_method()
+            == Some(("onLeave", "(Lnet/minecraft/server/level/ServerPlayer;)V"))
+}
+
 /// Whether [`run_listeners`] runs `listener`: a Fabric listener of one of
-/// [`DISPATCHED_EVENTS`] that returns nothing and is handed the server or one level, or a
+/// [`DISPATCHED_EVENTS`] that returns nothing and is handed the server or one level, one of
+/// `ServerPlayerEvents.LEAVE` (each firing must still prove its leaver,
+/// `EventFiring::unproven_leaver`), or a
 /// Fabric listener of one of [`DECIDING_EVENTS`] whose callback answers a `boolean` or an
 /// `InteractionResult`. An embedder counts every other listener the start recorded as not
 /// dispatched.
 pub fn dispatched(listener: &GameListener) -> bool {
     (listener.fabric_void_server_or_level() && DISPATCHED_EVENTS.contains(&listener.event))
+        || fabric_leave(listener)
         || (listener.loader == EventLoader::Fabric
             && listener.event == GameEvent::RegisterCommands
             && answer_of(listener) == Some(Answer::Nothing))
@@ -1154,6 +1169,16 @@ fn run_batch<'a>(
             if !dispatched(listener) {
                 return Err(count(format!(
                     "listener for {} not dispatched (not an event Decaf runs on HotSpot)",
+                    listener.source
+                )));
+            }
+            // A logout whose player may be another login's reaches no Java, counted for each
+            // listener that would have had it.
+            if fabric_leave(listener)
+                && let Some(why) = firing.unproven_leaver()
+            {
+                return Err(count(format!(
+                    "listener for {} not dispatched: {why}",
                     listener.source
                 )));
             }
@@ -1643,6 +1668,99 @@ mod tests {
             let mut neoforge = fabric(event);
             neoforge.loader = horizon_native_java::events::EventLoader::NeoForge;
             assert!(!dispatched(&neoforge), "{event:?}");
+        }
+        // Of the four Fabric fields of a login and a logout, one.
+        let field = |source: &str| {
+            GameListener::fabric_source_in_jvm(source, horizon_native_java::Value::Int(0)).unwrap()
+        };
+        for withheld in [
+            "ServerPlayConnectionEvents.DISCONNECT",
+            "ServerPlayConnectionEvents.JOIN",
+            "ServerPlayerEvents.JOIN",
+        ] {
+            assert!(!dispatched(&field(withheld)), "{withheld}");
+        }
+        let leave = field("ServerPlayerEvents.LEAVE");
+        assert!(dispatched(&leave));
+        let mut neoforge = leave.clone();
+        neoforge.loader = horizon_native_java::events::EventLoader::NeoForge;
+        assert!(!dispatched(&neoforge));
+        // DISCONNECT's callback under LEAVE's name.
+        let mut renamed = field("ServerPlayConnectionEvents.DISCONNECT");
+        renamed.source = leave.source;
+        assert!(!dispatched(&renamed));
+    }
+
+    /// A proven logout hands each `LEAVE` listener its login's player. Any other calls none of
+    /// them, each counted; a `DISCONNECT` listener of the same firing is never called.
+    #[test]
+    fn a_leave_listener_gets_its_logins_player_or_nothing() {
+        use horizon_native_java::Value;
+        use horizon_native_java::events::{EventContext, EventFacade, FacadePlayer};
+        let _installing = bridge::installing();
+        let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+        let state = bridge::State::try_new(StdHost::default(), facts).unwrap();
+        let _installation = bridge::install(state);
+        let field = |source: &str| GameListener::fabric_source_in_jvm(source, Value::Int(0));
+        let listeners = [
+            field("ServerPlayerEvents.LEAVE").unwrap(),
+            field("ServerPlayConnectionEvents.DISCONNECT").unwrap(),
+            field("ServerPlayerEvents.LEAVE").unwrap(),
+        ];
+        let withheld = || {
+            let calls = bridge::try_with(|state| state.backend.host().unknown_host_calls());
+            (calls.unwrap().into_iter())
+                .filter(|(call, _)| call.contains("LEAVE not dispatched"))
+                .map(|(_, n)| n)
+                .sum::<usize>()
+        };
+        let fire = |leaver| {
+            let row = FacadePlayer {
+                uuid: 42,
+                level: Some("minecraft:the_nether".into()),
+                entity_id: Some(7),
+                session: 3,
+                life: 1,
+                ..FacadePlayer::default()
+            };
+            let facade = EventFacade {
+                players: vec![row],
+                ..EventFacade::default()
+            };
+            let context = EventContext {
+                player: Some(42),
+                leaver,
+                ..EventContext::default()
+            };
+            let mut firing = EventFiring::new(GameEvent::PlayerLeave, facade.into(), context);
+            let mut handed = Vec::new();
+            let (ok, counted) = bridge::admitted(|| {
+                let before = withheld();
+                let outcomes = run_batch(&listeners, &mut firing, |_, arguments| {
+                    let [Value::Host(player)] = arguments else {
+                        panic!("{arguments:?}")
+                    };
+                    handed.push(player.key().to_owned());
+                    Ok(Decided::Nothing)
+                });
+                let ok: Vec<bool> = outcomes.iter().map(Result::is_ok).collect();
+                (ok, withheld() - before)
+            });
+            (ok, handed, counted)
+        };
+        let player = format!("game/player/{:032x}/3.1/7", 42);
+        assert_eq!(
+            fire(Some(Ok((3, 7)))),
+            (vec![true, false, true], vec![player.clone(), player], 0)
+        );
+        // Not said, refused by the embedder, another login's row, another body.
+        for leaver in [
+            None,
+            Some(Err("overlap")),
+            Some(Ok((2, 7))),
+            Some(Ok((3, 6))),
+        ] {
+            assert_eq!(fire(leaver), (vec![false; 3], vec![], 2), "{leaver:?}");
         }
     }
 
