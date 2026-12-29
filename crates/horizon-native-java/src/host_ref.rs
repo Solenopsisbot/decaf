@@ -527,6 +527,9 @@ pub enum HostKind {
     /// HotSpot's exact `V1ModMetadata#getLicense()` collection (`fabric_exact.rs`): values the mod
     /// id and then its `license` strings.
     FabricExactLicense,
+    /// HotSpot's exact `getName()` of the built-in `java` (`fabric_exact.rs`): no values. The
+    /// bridge answers this JVM's own `java.vm.name` `String` and keeps no handle for it.
+    FabricExactJavaName,
     /// HotSpot's exact answer to a jar mod's `getRootPaths`, `getRootPath`, `findPath` or `getPath`
     /// (`fabric_exact.rs`, realpack-r7): values the member, the mod id, the jar Fabric opens and,
     /// for the two lookups, the name asked and a serial. The bridge answers it with real JDK zip
@@ -2322,6 +2325,17 @@ const KINDS: &[KindInfo] = &[
         },
         // `V1ModMetadata.license`, a final field: one collection per metadata, never the
         // `provides` one.
+        canonical: always_canonical,
+        methods: &crate::fabric_exact::PROVIDES_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactJavaName,
+        tag: "fxjn",
+        // A JDK `String`, never a shim: HotSpot's bridge answers the JVM's own object.
+        class: ClassRule::Unknown {
+            declared: crate::fabric_exact::java_name_types,
+        },
+        // `BuiltinModMetadata.name`, a final field of the one `java` built-in.
         canonical: always_canonical,
         methods: &crate::fabric_exact::PROVIDES_METHODS,
     },

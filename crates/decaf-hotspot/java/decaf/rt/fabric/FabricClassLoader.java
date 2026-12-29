@@ -24,6 +24,10 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 
 /** One context loader for the entire selected set, including declared libraries and services. */
 final class FabricClassLoader extends ModClassLoader {
+    // ModDiscoverer.createJavaMod stores this intrinsic property before mod entrypoints run.
+    // Keep that launch's original String even if a later property write changes what mods read.
+    final String javaVmName = System.getProperty("java.vm.name");
+
     // As KnotClassLoader does. HotSpot then takes no monitor of this loader for a caller, so
     // `select` alone decides which loads wait for one.
     static {

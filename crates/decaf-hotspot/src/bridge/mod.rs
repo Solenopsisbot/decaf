@@ -6263,6 +6263,20 @@ impl State {
         if placeholder_call(&value).is_some() {
             return self.encode_placeholder(env, value, ty, false);
         }
+        // The built-in `java`'s name: the `String` object `System.getProperty("java.vm.name")`
+        // answers. No handle is kept, so a mod passing it back passes ordinary text.
+        if let Value::Host(handle) = &value
+            && handle.kind() == HostKind::FabricExactJavaName
+        {
+            if ty != "Ljava/lang/String;" {
+                return Err(Fail::Refuse(format!("{handle:?} as {ty}")));
+            }
+            return match self.upcall(env, Upcall::JavaVmName, &[])? {
+                Answer::Object(name) if !name.is_null() => Ok(name),
+                Answer::Object(_) => Err(Fail::Refuse("this JVM has no java.vm.name".into())),
+                Answer::Long(_) => Err(Fail::Jni),
+            };
+        }
         let value = match value {
             Value::Boxed(b) if ty.len() == 1 => match b {
                 Boxed::Boolean(z) => Value::Int(i32::from(z)),
@@ -9286,6 +9300,7 @@ enum Upcall {
     EmptyList,
     Provides,
     Authors,
+    JavaVmName,
     AllMods,
     ContainedMods,
     CustomValuesMap,
@@ -9360,6 +9375,11 @@ impl Upcall {
                 "decaf/rt/fabric/Provides",
                 "people",
                 "([Ljava/lang/Object;)Ljava/util/Collection;",
+            ),
+            Self::JavaVmName => (
+                "decaf/rt/fabric/Entrypoints",
+                "fabricJavaName",
+                "()Ljava/lang/String;",
             ),
             Self::CustomValuesMap => (
                 "decaf/rt/fabric/CustomValues",

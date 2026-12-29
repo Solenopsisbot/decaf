@@ -675,6 +675,19 @@ fn empty_provides() -> Value {
     Value::Host(HostRef::of_values(HostKind::FabricExactProvides, &[]))
 }
 
+/// What the built-in `java`'s `getName()` handle is declared as.
+pub(crate) fn java_name_types(_: &str) -> &'static [&'static str] {
+    &["java/lang/String"]
+}
+
+/// The built-in `java`'s `getName()`: `ModDiscoverer.createJavaMod` stores
+/// `System.getProperty("java.vm.name")` before any mod runs, and the getters are
+/// `getfield; areturn`. The host does not know the running JVM's name, so it answers a handle
+/// with no values, never text: HotSpot's bridge answers the JVM's own (not interned) `String`.
+fn java_name() -> Value {
+    Value::Host(HostRef::of_values(HostKind::FabricExactJavaName, &[]))
+}
+
 /// The class an author's handle crosses as, from its first value ([`authors`]).
 pub(crate) fn person_class(key: &str) -> &'static str {
     let contact = crate::runtime::split_capture_markers(key).is_ok_and(|markers| {
@@ -1492,9 +1505,8 @@ impl StdHost {
             // `BuiltinModMetadata` constants. When `set_exact_fabric_builtins` supplied the
             // resolver's verified version for `java`/`minecraft`, its `BuiltinMetadataWrapper`
             // answers the deterministic `BuiltinModMetadata` fields (`getVersion`, `getType`,
-            // `getDescription`, `getEnvironment`, `getSchemaVersion`, and `getName` for
-            // `minecraft` only; `java`'s `getName` reads `System.getProperty("java.vm.name")`
-            // and stays counted).
+            // `getDescription`, `getEnvironment`, `getSchemaVersion`, and `getName`: a literal
+            // for `minecraft`, the JVM's own `java.vm.name` for `java`, see [`java_name`]).
             let builtin_ver = builtin
                 .then(|| self.fabric_exact_builtins.get(id).cloned())
                 .flatten();
@@ -1510,6 +1522,11 @@ impl StdHost {
                     if builtin_ver.is_some() && id == "minecraft" =>
                 {
                     Ok(text("Minecraft"))
+                }
+                ("getName", "()Ljava/lang/String;", [])
+                    if builtin_ver.is_some() && id == "java" =>
+                {
+                    Ok(java_name())
                 }
                 ("getSchemaVersion", "()I", []) if builtin_ver.is_some() => {
                     Ok(Value::Int(i32::MAX))
@@ -4203,13 +4220,22 @@ mod tests {
             );
         }
         assert_eq!(host.unknown_host_call_count(), 0);
-        // `java` getName reads host `java.vm.name` and stays counted.
-        counted_once(
-            &mut host,
-            &jv,
-            call(BUILTIN_METADATA_WRAPPER, "getName", "()Ljava/lang/String;"),
-            &[],
-        );
+        // `java`'s name is the running JVM's: a handle for the bridge, never text made up here.
+        let get_name = || call(BUILTIN_METADATA_WRAPPER, "getName", "()Ljava/lang/String;");
+        let name = answer(&mut host, &jv, get_name(), &[]);
+        let Value::Host(handle) = &name else {
+            panic!("{name:?}")
+        };
+        assert_eq!(handle.kind(), HostKind::FabricExactJavaName);
+        assert_eq!(handle.class(), None);
+        assert_eq!(name, answer(&mut host, &jv, get_name(), &[]));
+        assert_eq!(host.unknown_host_call_count(), 0);
+        // Without the resolver's verified `java`, it stays counted.
+        host.set_exact_fabric_builtins(BTreeMap::from([(
+            "minecraft".to_owned(),
+            "26.3".to_owned(),
+        )]));
+        counted_once(&mut host, &jv, get_name(), &[]);
     }
 
     #[test]

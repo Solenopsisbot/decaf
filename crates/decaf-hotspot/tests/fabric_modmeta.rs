@@ -2187,8 +2187,40 @@ public class FieldEntry implements ModInitializer {
         }
     }
 
-    public static void javaNameCounted() {
-        kept = FabricLoader.getInstance().getModContainer("java").get().getMetadata().getName();
+    public static void javaName() {
+        var fl = FabricLoader.getInstance();
+        var meta = fl.getModContainer("java").get().getMetadata();
+        String name = meta.getName();
+        // The one object the loader stored, which is the property's own.
+        if (name == null || name.isEmpty() || name != System.getProperty("java.vm.name")
+                || name != meta.getName())
+            throw new AssertionError("java name: " + name);
+        // It goes back to the host as ordinary text.
+        if (fl.isModLoaded(name)) throw new AssertionError("java name as an id");
+        // FancyMenu's loop: every container's name.
+        int seen = 0;
+        for (var mod : fl.getAllMods()) {
+            String each = mod.getMetadata().getName();
+            if (each == null) throw new AssertionError(mod.toString());
+            if (mod.getMetadata().getId().equals("java")) {
+                seen++;
+                if (each != name) throw new AssertionError("java name in the loop: " + each);
+            }
+        }
+        if (seen != 1) throw new AssertionError("java containers: " + seen);
+    }
+
+    /** The loader read the property before any mod ran, so a mod's write comes too late. */
+    private static String beforeWrite;
+    public static void tryWrite() {
+        beforeWrite = System.getProperty("java.vm.name");
+        System.setProperty("java.vm.name", "Changed VM");
+    }
+
+    public static void javaNameAfterWrite() {
+        var meta = FabricLoader.getInstance().getModContainer("java").get().getMetadata();
+        if (beforeWrite == null || meta.getName() != beforeWrite)
+            throw new AssertionError("java name after a write");
     }
 }
 "#,
@@ -2251,22 +2283,45 @@ public class FieldEntry implements ModInitializer {
     };
     let ok_jar = make_jar(
         "ok.jar",
-        r#"{"schemaVersion":1,"id":"calls_probe","version":"1.0.0","entrypoints":{"main":["probe.FieldEntry::INSTANCE"],"server":["probe.FieldEntry::javaNameCounted"],"custom_field":["probe.FieldEntry::SUPPLIER"],"failing_stage":["probe.BoomA","probe.BoomB"]}}"#,
+        r#"{"schemaVersion":1,"id":"calls_probe","version":"1.0.0","entrypoints":{"main":["probe.FieldEntry::INSTANCE"],"server":["probe.FieldEntry::javaName"],"custom_field":["probe.FieldEntry::SUPPLIER"],"failing_stage":["probe.BoomA","probe.BoomB"]}}"#,
     );
     let report = launch(&inputs, "main", std::slice::from_ref(&ok_jar));
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
 
-    // `java` getName reads host `java.vm.name`, so it stays counted (and refuses at return on String).
+    // `java`'s getName is this JVM's own `java.vm.name`, an intrinsic key (sandbox.md, (a)).
     let server_report = launch(&inputs, "server", std::slice::from_ref(&ok_jar));
+    assert_eq!(server_report["verdict"], "ran-clean", "{server_report}");
+    assert_eq!(counted(&server_report), BTreeMap::new(), "{server_report}");
+
+    // A mod's write to the key is counted and does not reach the name.
+    let late_jar = make_jar(
+        "late.jar",
+        r#"{"schemaVersion":1,"id":"calls_probe","version":"1.0.0","entrypoints":{"server":["probe.FieldEntry::tryWrite","probe.FieldEntry::javaNameAfterWrite"]}}"#,
+    );
+    let late = launch(&inputs, "server", std::slice::from_ref(&late_jar));
+    // A refusal fails its entrypoint even if caught. A separate entrypoint
+    // must still see the same name, and the first failure must stay visible.
+    let results = late["entrypoint_results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{late}");
+    assert_eq!(results[0]["returned"], false, "{late}");
+    assert_eq!(results[1]["returned"], true, "{late}");
+    assert_eq!(late["failed"].as_array().unwrap().len(), 1, "{late}");
+    assert!(
+        late["failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("java/lang/System#setProperty"),
+        "{late}"
+    );
     assert_eq!(
-        counted(&server_report),
+        counted(&late),
         BTreeMap::from([(
-            "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper#getName()Ljava/lang/String;"
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
                 .to_owned(),
             1
         )]),
-        "{server_report}"
+        "{late}"
     );
 
     // Invalid static-field entrypoints fail with Fabric 0.20.1's DefaultLanguageAdapter messages.
