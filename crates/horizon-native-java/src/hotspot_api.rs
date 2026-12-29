@@ -572,6 +572,11 @@ pub fn block_item_key_matches(key: &Value, id: &Value) -> bool {
             && host_ids::identifier_key(id) == Some(location.as_str()))
 }
 
+/// Whether `key` is the `ResourceKey` named `registry` / `location`.
+pub fn names_resource_key(key: &Value, registry: &str, location: &str) -> bool {
+    host_ids::resource_key_parts(key).is_some_and(|(root, id)| root == registry && id == location)
+}
+
 /// Split a call's error into a Java exception and a refusal. Only
 /// [`NativeError::UncaughtException`] is a Java answer.
 ///
