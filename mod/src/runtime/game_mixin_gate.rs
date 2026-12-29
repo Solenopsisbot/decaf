@@ -276,9 +276,9 @@ pub struct SelectedMixin {
     /// It targets `Item` and its file, from the mods' own jars, is one of
     /// `item_fuel::CONSTRUCTOR_READ`. Only [`StdHost::item_constructor_read`] reads it.
     pub(crate) item_constructor_read: bool,
-    /// It targets `Item`, and its file and those of all it runs in the constructor, from the mods'
-    /// own jars, are one of `item_constructors::PINS`. Only [`StdHost::item_constructor_pinned`]
-    /// reads it.
+    /// It is the Mixin of one of `item_constructors::PINS` on that pin's target, and its file and
+    /// those of all the pin names, from the mods' own jars, are the ones read. Only
+    /// [`StdHost::item_constructor_pinned`] reads it.
     pub(crate) item_constructor_pinned: bool,
     /// Whether its field and static initializers do nothing the game could see.
     pub(crate) initializers: crate::runtime::inert_initializers::Initializers,
@@ -682,8 +682,11 @@ impl Selection {
                 item_constructor_read: targets.contains(crate::runtime::ITEM_CLASS)
                     && lookup(mixin)
                         .is_some_and(|file| crate::runtime::item_fuel::constructor_file_read(mixin, file)),
-                item_constructor_pinned: targets.contains(crate::runtime::ITEM_CLASS)
-                    && crate::runtime::item_constructors::pinned(mixin, lookup),
+                item_constructor_pinned: crate::runtime::item_constructors::pinned(
+                    mixin,
+                    &|target| targets.contains(target),
+                    lookup,
+                ),
                 initializers: lookup(mixin)
                     .map(|file| crate::runtime::inert_initializers::Initializers::of(file, lookup))
                     .unwrap_or_default(),
@@ -4280,11 +4283,11 @@ impl StdHost {
         }
     }
 
-    /// Whether `mixin` is selected for `Item`, and its file and those of all it runs in the
-    /// constructor are one of `item_constructors::PINS`.
-    pub(crate) fn item_constructor_pinned(&self, mixin: &str) -> bool {
+    /// Whether `mixin` is selected for `target`, and its file and those its pin names are one of
+    /// `item_constructors::PINS`.
+    pub(crate) fn item_constructor_pinned(&self, target: &str, mixin: &str) -> bool {
         matches!(&*self.game_mixins, GameMixins::Selected(selection) if selection
-            .on(crate::runtime::ITEM_CLASS)
+            .on(target)
             .iter()
             .any(|m| m.item_constructor_pinned && m.summary.mixin == mixin))
     }

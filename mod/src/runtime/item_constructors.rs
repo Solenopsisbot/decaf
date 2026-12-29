@@ -63,6 +63,7 @@ const fn row(class: &'static str) -> Row {
     }
 }
 
+const UTIL: &str = "net/minecraft/util/Util";
 const HASH: (&str, &str) = ("hashCode", "()I");
 
 /// The classes of the item itself. A row applies to a constructor of its class or a subclass.
@@ -278,7 +279,16 @@ const ROWS: &[Row] = &[
             "makeDescriptionId",
             "(Ljava/lang/String;Lnet/minecraft/resources/Identifier;)Ljava/lang/String;",
         )],
-        ..row("net/minecraft/util/Util")
+        ..row(UTIL)
+    },
+    // ModernFix may install a replacement background executor in Util.<clinit>.
+    // The pinned Mixin calls this record constructor. A hook there can add
+    // effects even when the caller's own bytes are unchanged.
+    Row {
+        methods: &[("<init>", "(Ljava/util/concurrent/ExecutorService;)V")],
+        makes: Makes::Helper,
+        fields: Some(&["service"]),
+        ..row("net/minecraft/TracingExecutor")
     },
     Row {
         methods: &[(
@@ -460,11 +470,13 @@ impl Row {
     }
 }
 
-/// A Mixin on `Item` that does reach the constructor and was read: what it does there leaves what
-/// the host records alone. The proof is of bytes, so every class whose code the constructor then
-/// runs is pinned with it, by the SHA-256 of its file in the mods' own jars, which real Fabric
-/// loads. Another version of any of them counts.
+/// A Mixin on a class of the closure that does reach the constructor and was read: what it does
+/// there leaves what the host records alone. The proof is of bytes, so every class whose code the
+/// constructor then runs is pinned with it, by the SHA-256 of its file in the mods' own jars, which
+/// real Fabric loads. Another version of any of them counts.
 struct Pin {
+    /// The row the pin holds on. Its Mixin counts as ever on any other.
+    target: &'static str,
     mixin: &'static str,
     holds: Holds,
     files: &'static [(&'static str, &'static str)],
@@ -484,6 +496,7 @@ const PINS: &[Pin] = &[
     // Fabric item API 14.8.3. At `RETURN`, `FabricItemInternals.onBuild` copies the equipment slot
     // provider and the damage handler kept for the builder into two fields this Mixin adds.
     Pin {
+        target: ITEM_CLASS,
         mixin: "net/fabricmc/fabric/mixin/item/ItemMixin",
         holds: Holds::Every,
         files: &[
@@ -505,6 +518,7 @@ const PINS: &[Pin] = &[
     // the item and `DataComponentPatch.EMPTY` in its own fields, and hashes both.
     // `ItemVariant.<clinit>` and `VariantCodecs.<clinit>` make codecs and store them in their own.
     Pin {
+        target: ITEM_CLASS,
         mixin: "net/fabricmc/fabric/mixin/transfer/ItemMixin",
         holds: Holds::PlainHash,
         files: &[
@@ -534,6 +548,7 @@ const PINS: &[Pin] = &[
     // (`arch$tab`, a method of the Mixin on the builder) is noted in Architectury's own multimap
     // of that tab's items. Any other item: nothing.
     Pin {
+        target: ITEM_CLASS,
         mixin: "dev/architectury/mixin/inject/MixinItem",
         holds: Holds::Every,
         files: &[
@@ -558,6 +573,7 @@ const PINS: &[Pin] = &[
     // SuperMartijn642's Core Lib 1.1.27: `@WrapWithCondition` on `DataComponentInitializers.add`,
     // false only for an instance of one of its own two item classes. The handler calls nothing.
     Pin {
+        target: ITEM_CLASS,
         mixin: item_fuel::OWN_ITEMS_ONLY.0,
         holds: Holds::ForeignItems,
         files: &[item_fuel::OWN_ITEMS_ONLY],
@@ -565,6 +581,7 @@ const PINS: &[Pin] = &[
     // AdventureZ 1.6.1. The static initializer asks Fabric Loader, through its platform service,
     // whether another mod is present, and stores the answer in a field this Mixin adds.
     Pin {
+        target: ITEM_CLASS,
         mixin: "net/adventurez/mixin/compat/EnchantedBookItemMixin",
         holds: Holds::Every,
         files: &[
@@ -586,14 +603,38 @@ const PINS: &[Pin] = &[
             ),
         ],
     },
+    // ModernFix 5.27.21 `cause_lag_by_disabling_threads`, off by default, which the selection
+    // cannot tell. Its initializer replaces `Util.BACKGROUND_EXECUTOR` with a `TracingExecutor`
+    // over a new single thread pool, which starts no thread before its first task. The
+    // constructor reads no static of `Util`, so the answer is the same with the Mixin and
+    // without it. `helper_mixins::PINS` has the same files.
+    Pin {
+        target: UTIL,
+        mixin: "org/embeddedt/modernfix/common/mixin/feature/cause_lag_by_disabling_threads/UtilMixin",
+        holds: Holds::Every,
+        files: &[
+            (
+                "org/embeddedt/modernfix/common/mixin/feature/cause_lag_by_disabling_threads/UtilMixin",
+                "567095dcbcd97d169db7059ce1e192c086ca5c11b8cbc50842fbb2764c00220b",
+            ),
+            (
+                "org/embeddedt/modernfix/util/SingleThreadedWorkerService",
+                "2c3c7d85e9d61259c7e32a296019f0ad07a2a81f763a87f5edb9f79c6890ce4b",
+            ),
+        ],
+    },
 ];
 
-/// Whether `lookup`, the mods' own classes, answers `mixin` and all its [`Pin`] names with the
-/// files that were read.
-pub(crate) fn pinned<'a>(mixin: &str, lookup: &dyn Fn(&str) -> Option<&'a ClassFile>) -> bool {
+/// Whether `mixin` has a [`Pin`] on one of its targets, and `lookup`, the mods' own classes,
+/// answers all the pin names with the files that were read.
+pub(crate) fn pinned<'a>(
+    mixin: &str,
+    targets: &dyn Fn(&str) -> bool,
+    lookup: &dyn Fn(&str) -> Option<&'a ClassFile>,
+) -> bool {
     PINS.iter()
         .find(|pin| pin.mixin == mixin)
-        .is_some_and(|pin| files_match(pin.files, lookup))
+        .is_some_and(|pin| targets(pin.target) && files_match(pin.files, lookup))
 }
 
 fn files_match<'a>(files: &[(&str, &str)], lookup: &dyn Fn(&str) -> Option<&'a ClassFile>) -> bool {
@@ -608,9 +649,12 @@ fn files_match<'a>(files: &[(&str, &str)], lookup: &dyn Fn(&str) -> Option<&'a C
 
 /// Feed what a stored selection depends on into a cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    for (name, hex) in PINS.iter().flat_map(|pin| pin.files) {
-        sink(name.as_bytes());
-        sink(hex.as_bytes());
+    for pin in PINS {
+        sink(pin.target.as_bytes());
+        for (name, hex) in pin.files {
+            sink(name.as_bytes());
+            sink(hex.as_bytes());
+        }
     }
 }
 
@@ -656,16 +700,17 @@ impl StdHost {
             .item_under_construction
             .as_ref()
             .filter(|item| item.marker == marker);
-        let read = |mixin: &str| {
-            self.item_constructor_pinned(mixin)
-                && PINS.iter().any(|pin| {
-                    pin.mixin == mixin
-                        && match pin.holds {
-                            Holds::Every => true,
-                            Holds::ForeignItems => offered.map_or(vanilla, |item| !item.own_item),
-                            Holds::PlainHash => offered.map_or(vanilla, |item| !item.own_hash),
-                        }
-                })
+        let read = |target: &str, mixin: &str| {
+            PINS.iter().any(|pin| {
+                pin.target == target
+                    && pin.mixin == mixin
+                    && self.item_constructor_pinned(target, mixin)
+                    && match pin.holds {
+                        Holds::Every => true,
+                        Holds::ForeignItems => offered.map_or(vanilla, |item| !item.own_item),
+                        Holds::PlainHash => offered.map_or(vanilla, |item| !item.own_hash),
+                    }
+            })
         };
         ITEMS.iter().any(|row| row.class == owner)
             && ITEMS
@@ -674,7 +719,7 @@ impl StdHost {
                 .chain(ROWS)
                 .all(|row| {
                     self.game_member_untouched(row.class, "<in an item's constructor>", &|m| {
-                        if row.class == ITEM_CLASS && read(&m.summary.mixin) {
+                        if read(row.class, &m.summary.mixin) {
                             return None;
                         }
                         row.reached(m)
@@ -1617,5 +1662,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// ModernFix's executor swap on `Util` leaves the constructor alone, with these files only.
+    /// Any other initializer there counts, as does this Mixin's name on another class.
+    #[test]
+    fn only_the_read_util_initializer_leaves_the_constructor() {
+        const NAME: &str =
+            "org/embeddedt/modernfix/common/mixin/feature/cause_lag_by_disabling_threads/UtilMixin";
+        const OTHER: &str = "demo/UtilMixin";
+        let body = "{ private static Object demo$executor = demo.Helper.make(); }";
+        for (name, target, pinned, kept) in [
+            (NAME, UTIL, true, true),
+            (NAME, UTIL, false, false),
+            (OTHER, UTIL, true, false),
+            (NAME, ITEM_CLASS, true, false),
+            (NAME, "net/minecraft/resources/Identifier", true, false),
+        ] {
+            let Some(classes) = compiled(&[(name, target, body)]) else {
+                return;
+            };
+            for owner in [ITEM_CLASS, BLOCK_ITEM, EGG] {
+                let mut selection = select(&classes, &[(name, target)]);
+                as_pinned(&mut selection, pinned);
+                let mixins = GameMixins::Selected(selection.into());
+                assert_eq!(
+                    answers(mixins, owner, owner, false),
+                    kept,
+                    "{owner} {name} {target} {pinned}"
+                );
+            }
+        }
+        // A class of the same name with other bytes is not pinned.
+        let Some(classes) = compiled(&[(NAME, UTIL, body)]) else {
+            return;
+        };
+        let lookup = |name: &str| classes.get(name);
+        assert!(!super::pinned(NAME, &|target| target == UTIL, &lookup));
     }
 }
