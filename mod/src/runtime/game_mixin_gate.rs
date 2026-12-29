@@ -215,6 +215,8 @@ pub struct Selection {
     /// Nothing in the pack but BCLib itself can store the potion's crafting remainder by name
     /// ([`PackScan::potion_remainder_unwritten`]). Unproved until a scan of the pack says so.
     pub(crate) potion_remainder_unwritten: bool,
+    /// What the mods' code may do while Mixins are applied ([`Self::judge_apply_code`]).
+    pub(crate) apply_code: crate::runtime::apply_code::ApplyCode,
     /// Both original category ordering classes in the selected Fabric module match.
     pub(crate) category_sort_verified: bool,
     /// The selected Mixins of `client_surface::KEY_MIXINS` whose original files match.
@@ -751,6 +753,7 @@ impl Selection {
             language_uninjected: false,
             brush_unwritten: false,
             potion_remainder_unwritten: false,
+            apply_code: Default::default(),
             category_sort_verified: crate::runtime::client_surface::category_sort_verified(selected, lookup),
             reviewed_key_mixins: crate::runtime::client_surface::reviewed_key_mixins(selected, lookup),
             launch_classes: None,
@@ -970,7 +973,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v35");
+        sink(b"game-mixin-selection-v36");
         crate::runtime::inert_initializers::feed_cache_schema(&mut sink);
         crate::runtime::item_constructors::feed_cache_schema(&mut sink);
         crate::runtime::facade_resource_manager::feed_cache_schema(&mut sink);
@@ -1034,6 +1037,7 @@ impl Selection {
         crate::runtime::dispenser_brush::feed_cache_schema(&mut sink);
         crate::runtime::potion_remainder::feed_cache_schema(&mut sink);
         crate::runtime::plugin_edits::feed_cache_schema(&mut sink);
+        crate::runtime::apply_code::feed_cache_schema(&mut sink);
     }
 
     /// Encode this settled selection into a compact, deterministic binary form for persistent
@@ -13447,6 +13451,12 @@ mod tests {
         original.language_uninjected = true;
         original.brush_unwritten = true;
         original.potion_remainder_unwritten = true;
+        original.apply_code = crate::runtime::apply_code::ApplyCode {
+            unproven: BTreeSet::new(),
+            folders: BTreeSet::from(["export".to_owned()]),
+            reflective: BTreeSet::from(["demo/Reads#it".to_owned()]),
+            methods: 7,
+        };
         original.arrays_kept.insert(ArrayAccessor {
             mixin: "demo/KeysAccess".into(),
             name: "keys".into(),
@@ -13503,6 +13513,7 @@ mod tests {
         assert!(decoded.language_uninjected);
         assert!(decoded.brush_unwritten);
         assert!(decoded.potion_remainder_unwritten);
+        assert_eq!(decoded.apply_code, original.apply_code);
         // Review P2-1: explicit cache-invariant opacity queries match cold vs decoded.
         for (target, mixin_name, want_opaque, want_harmless) in [
             (BLOCK_POS, "demo/Shared", true, false),
@@ -14109,6 +14120,11 @@ mod codec {
         enc.bool(selection.potion_remainder_unwritten);
         enc.bool(selection.category_sort_verified);
         enc.strings(&selection.reviewed_key_mixins);
+        let apply = &selection.apply_code;
+        for set in [&apply.unproven, &apply.folders, &apply.reflective] {
+            enc.strings(set);
+        }
+        enc.len(apply.methods);
         enc.finish()
     }
 
@@ -14657,6 +14673,12 @@ mod codec {
         let potion_remainder_unwritten = dec.bool()?;
         let category_sort_verified = dec.bool()?;
         let reviewed_key_mixins = dec.string_set()?;
+        let apply_code = crate::runtime::apply_code::ApplyCode {
+            unproven: dec.string_set()?,
+            folders: dec.string_set()?,
+            reflective: dec.string_set()?,
+            methods: dec.len()?,
+        };
         if dec.pos != dec.bytes.len() {
             return None;
         }
@@ -14671,6 +14693,7 @@ mod codec {
             language_uninjected,
             brush_unwritten,
             potion_remainder_unwritten,
+            apply_code,
             category_sort_verified,
             reviewed_key_mixins,
             launch_classes,

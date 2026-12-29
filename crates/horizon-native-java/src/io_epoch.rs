@@ -244,6 +244,24 @@ pub fn option_allowed(owner: &str, name: &str, descriptor: &str, option: &str) -
     }
 }
 
+/// Whether the counted member `key`, `owner#name` and its descriptor as the host's count lists it,
+/// runs no code of its caller's: [`file_inert_tier`] lists it, thread protocol aside. With richer
+/// operands than its entry allows the call set the epoch itself.
+pub fn counted_without_caller_code(key: &str) -> bool {
+    let Some((owner, rest)) = key.split_once('#') else {
+        return false;
+    };
+    let Some(at) = rest.find('(') else {
+        return false;
+    };
+    file_inert_tier(&MethodRef {
+        owner: owner.into(),
+        name: rest[..at].into(),
+        descriptor: rest[at..].into(),
+    })
+    .is_some_and(|tier| tier < OperandTier::Other)
+}
+
 /// Whether descriptor parameter `param` is an option varargs array.
 pub(crate) fn option_array_param(param: &str) -> bool {
     matches!(

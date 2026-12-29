@@ -3772,6 +3772,12 @@ public final class Boundary {
     static native int countFileInert(String owner, String name, String desc);
 
     /**
+     * A lookup by name found {@code internal} and would initialize it, but the caller gets it as it
+     * is. In the real game its initializer runs now ({@code bridge/bootstrap_hold.rs}).
+     */
+    static native void initializedByName(String internal);
+
+    /**
      * P2-3: whether {@code internal} is in a game or Fabric API package whose real classes live in
      * Minecraft's or Fabric API's jar rather than in a mod jar. Excludes Fabric Loader API
      * ({@code net/fabricmc/api/}, {@code net/fabricmc/loader/}), which Decaf serves verbatim.

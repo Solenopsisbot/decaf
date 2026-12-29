@@ -21341,8 +21341,10 @@ public class Main {
     }
 }
 
-/// `fabric_game_initialization` places a silent game initializer between two writes, and changes
-/// nothing: both writes stay counted under the held effect, with the flag and without it.
+/// A game class only loaded has run nothing: the write before its initializer is answered, the one
+/// after it is counted under the bootstrap pass's mark (`bridge/bootstrap_hold.rs`). A Mixin's
+/// `postApply` that writes a file runs at the load in real Fabric, so then neither is answered.
+/// `fabric_game_initialization` places the initializer between the two and changes nothing.
 #[test]
 fn the_epoch_ladder_places_a_silent_game_initializer_between_two_writes() {
     let work = work("prelaunch-status");
@@ -21366,8 +21368,17 @@ fn the_epoch_ladder_places_a_silent_game_initializer_between_two_writes() {
         F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n",
     )
     .unwrap();
+    let hooked = plugin("", "return true;").replace(
+        "void postApply(String t, ClassNode n, String m, IMixinInfo i) {",
+        r#"void postApply(String t, ClassNode n, String m, IMixinInfo i) {
+        try { java.nio.file.Files.writeString(java.nio.file.Path.of("config/hook.toml"), "x"); }
+        catch (java.io.IOException failed) { throw new AssertionError(failed); }
+    "#,
+    );
+    assert!(hooked.contains("hook.toml"));
     rt.compile_with(
         &[
+            ("demo/Plug.java", &hooked),
             (
                 "demo/mixin/Boot.java",
                 r#"package demo.mixin;
@@ -21407,30 +21418,30 @@ public class Main {
         ],
         std::slice::from_ref(&rt.classes),
     );
-    let jar = rt.jar(
-        "status.jar",
-        json!({"schemaVersion":1,"id":"status","version":"1","mixins":["boot.mixins.json"],
-               "entrypoints":{"preLaunch":["demo.Main::run"]}}),
-        &["demo/Main", "demo/mixin/Boot"],
-        vec![(
-            "boot.mixins.json",
-            br#"{"required":true,"package":"demo.mixin","mixins":["Boot"]}"#.to_vec(),
-        )],
+    let jar = |name: &str, plugin: &str| {
+        rt.jar(
+            name,
+            json!({"schemaVersion":1,"id":"status","version":"1","mixins":["boot.mixins.json"],
+                   "entrypoints":{"preLaunch":["demo.Main::run"]}}),
+            &["demo/Main", "demo/Plug", "demo/mixin/Boot"],
+            vec![(
+                "boot.mixins.json",
+                format!(r#"{{"required":true,"package":"demo.mixin",{plugin}"mixins":["Boot"]}}"#)
+                    .into_bytes(),
+            )],
+        )
+    };
+    let (jar, hooked) = (
+        jar("status.jar", ""),
+        jar("hooked.jar", r#""plugin":"demo.Plug","#),
     );
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
-    let launch = |args: &[&str]| {
-        rt.run_output(
-            &rt.work,
-            &[&jar],
-            "preLaunch,main,server",
-            &parent,
-            "",
-            args,
-        )
-        .0
+    let launch = |jar: &Path, args: &[&str]| {
+        rt.run_output(&rt.work, &[jar], "preLaunch,main,server", &parent, "", args)
+            .0
     };
-    let (plain, with) = (launch(&[]), launch(&["--fabric-epoch-ladder"]));
+    let (plain, with) = (launch(&jar, &[]), launch(&jar, &["--fabric-epoch-ladder"]));
     for field in [
         "status",
         "verdict",
@@ -21446,6 +21457,22 @@ public class Main {
         assert_eq!(plain[field], with[field], "{field}");
     }
     assert!(plain.get("fabric_game_initialization").is_none(), "{plain}");
+    let hold = &plain["fabric_bootstrap_hold"];
+    assert_eq!(hold["held"], true, "{hold}");
+    assert_eq!(
+        hold["released_by"], "net/minecraft/world/Difficulty is initialized",
+        "{hold}"
+    );
+    let hooked = launch(&hooked, &["--fabric-epoch-ladder"]);
+    let why = hooked["fabric_bootstrap_hold"]["not_held"].as_str();
+    assert!(
+        why.is_some_and(|why| why.contains("demo/Plug#postApply")),
+        "{hooked}"
+    );
+    let writes = &hooked["fabric_game_initialization"]["pre_launch_output_streams"];
+    for row in writes.as_array().unwrap() {
+        assert_eq!(row["counted"], true, "{writes}");
+    }
 
     assert!(plain.get("fabric_first_game_touch").is_none());
     let touch = &with["fabric_first_game_touch"];
@@ -21470,14 +21497,14 @@ public class Main {
     let trace = &with["fabric_game_initialization"];
     let writes = trace["pre_launch_output_streams"].as_array().unwrap();
     assert_eq!(writes.len(), 2, "{trace}");
-    for (row, name, state) in [
-        (&writes[0], "before.toml", "none_reported"),
-        (&writes[1], "after.toml", "initialized"),
+    for (row, name, state, counted) in [
+        (&writes[0], "before.toml", "none_reported", false),
+        (&writes[1], "after.toml", "initialized", true),
     ] {
         assert_eq!(row["path"], format!("/horizon/game/config/{name}"));
         assert_eq!(row["stage"], "slot 0 preLaunch demo.Main", "{trace}");
         assert_eq!(row["minecraft"], state, "{trace}");
-        assert_eq!(row["counted"], true, "the held effect stays: {trace}");
+        assert_eq!(row["counted"], counted, "{trace}");
         assert_eq!(row["worker"], false, "{trace}");
     }
     let samples = trace["samples"].as_array().unwrap();
@@ -21882,10 +21909,13 @@ fn bootstrap_tail_runs_before_main_and_keeps_its_count() {
             "{side}: {report}"
         );
         assert_eq!(bootstrap_counts(&report), 2, "{side}: {report}");
-        assert_eq!(
-            report["fabric_boot"]["after_open"]["root_unknown"], true,
-            "{side}: {report}"
-        );
+        // Not before the game's bootstrap, which starts after `preLaunch` (`bootstrap_hold.rs`).
+        for (at, unknown) in [("after_open", false), ("after_entrypoints", true)] {
+            assert_eq!(
+                report["fabric_boot"][at]["root_unknown"], unknown,
+                "{side} {at}: {report}"
+            );
+        }
         assert_ne!(report["verdict"], "ran-clean", "{side}: {report}");
     }
     // Alone in `Bootstrap`, the callback runs in the interpreter's pass: never a second time.

@@ -616,6 +616,7 @@ pub(crate) fn run<'vm>(
                 crate::first_touch::start(env, "before open");
                 game_init_trace::stage(env, Phase::Open, "before open");
             }
+            bridge::try_with(|s| s.begin_bootstrap_hold()).map_err(|e| format!("{e:?}"))?;
             let opened = plan.open(env, &jfacts).and_then(|()| {
                 if args.fabric_config.declared_tmpdir {
                     verify_tmpdir(env, args.fabric_config.launch.get(), client)?;
@@ -634,16 +635,15 @@ pub(crate) fn run<'vm>(
             });
             game_init_trace::stage(env, Phase::Open, "game Mixin hooks settled");
             // w1220 P5 review (P1-1, P1-2): selection is done (or failed). What the bootstrap
-            // pass did before it, which real Fabric's `Bootstrap.bootStrap()` does after it, is
-            // accounted now, before slot 0: the file epoch it set (`loader/fabric.rs` held it)
-            // and its registrations' listener verdicts, against the hooks just settled.
+            // pass did before it, which real Fabric does once it uses the game, is accounted
+            // here, or waits for that use (`bridge/bootstrap_hold.rs`): the file epoch it set
+            // (`loader/fabric.rs` held it) and its registrations' listener verdicts, against the
+            // hooks just settled.
             horizon_native_java::epoch_ladder::stage("bootstrap effects after Mixin selection");
-            bridge::try_with(|s| {
-                let mut context = s.backend.model_context();
-                context.apply_deferred_file_epoch();
-                context.account_pending_registration_effects();
-            })
-            .map_err(|e| format!("{e:?}"))?;
+            let pass = plan.bootstrap_pass;
+            let selected = opened.is_ok();
+            bridge::try_with(|s| s.backend.settle_bootstrap_effects(pass, selected))
+                .map_err(|e| format!("{e:?}"))?;
             opened?;
             if let Some(proofs) = &args.fabric_config.game_effects {
                 let selection = crate::game_file_effects::selection();
@@ -792,7 +792,13 @@ pub(crate) fn run<'vm>(
                 }
                 Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
             }
+            if !returned[index] {
+                // What it left out is not known.
+                use_the_game("an entrypoint that failed")?;
+            }
         }
+        // Also after a `break`, and for a launch that never booted.
+        use_the_game("the end of the entrypoints")?;
         if booted && fabric.is_some() {
             for kind in fabric::stages(&args.kind).1 {
                 // A stage no mod declares has no place in the loop above.
@@ -1024,6 +1030,9 @@ pub(crate) fn run<'vm>(
         report["timing_dependent"] = timing_dependent;
         add_results(&mut report);
         if let Some(plan) = &fabric {
+            report["fabric_bootstrap_hold"] =
+                bridge::try_with(|s| s.backend.bootstrap_hold_report())
+                    .map_err(|e| format!("{e:?}"))?;
             if plan.empty_server_arguments {
                 report["fabric_argument_source"] = json!("resolver");
             }
@@ -1120,6 +1129,30 @@ pub(crate) fn run<'vm>(
     Ok(report)
 }
 
+/// What the bootstrap pass did to the files waits no longer (`bridge/bootstrap_hold.rs`).
+fn use_the_game(why: &str) -> Result<(), String> {
+    bridge::try_with(|s| s.backend.release_bootstrap_effects(why)).map_err(|e| format!("{e:?}"))
+}
+
+/// The game folder's files for the report: length and digest, or null where unknown.
+fn game_files() -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+    let files = bridge::try_with(|s| s.backend.model_context().files_below("/horizon/game"));
+    let files = match files {
+        Ok(files) => files,
+        Err(why) => return json!({ "error": format!("{why:?}") }),
+    };
+    let rows = files.into_iter().map(|(path, bytes)| {
+        let known = bytes.map(|bytes| {
+            let digest = Sha256::digest(&bytes);
+            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            json!({ "length": bytes.len(), "sha256": hex })
+        });
+        (path, known.into())
+    });
+    serde_json::Value::Object(rows.collect())
+}
+
 /// Tell the host whether the code that runs next runs before the game's bootstrap.
 fn enter_pre_launch(env: &mut jni::JNIEnv, now: &mut bool, before: bool) -> Result<(), String> {
     if *now == before {
@@ -1140,7 +1173,9 @@ fn run_launch_main(
     pre_launch: &mut bool,
     report: &mut Option<fabric::LaunchMain>,
 ) -> Result<Option<String>, String> {
-    game_init_trace::close(env);
+    game_init_trace::close(env, game_files);
+    // The launch class starts the game's own bootstrap.
+    use_the_game("the end of preLaunch")?;
     let hooks = report.insert(fabric::launch_main_hooks(env)?);
     if !hooks.ready() {
         return Ok(None);

@@ -1449,6 +1449,39 @@ impl HostContext<'_, '_> {
         (unknown, cause.filter(|_| unknown))
     }
 
+    /// The files a stream still open writes to. Whoever holds it can change them without a path.
+    pub fn files_open_for_writing(&self) -> Vec<String> {
+        let sinks = self.runtime.io_writers.keys();
+        sinks
+            .filter_map(|key| key.strip_prefix("file:"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every file the model has below `folder`, with its bytes, or `None` where they are unknown.
+    /// For a report.
+    pub fn files_below(&mut self, folder: &str) -> BTreeMap<String, Option<Vec<u8>>> {
+        let rt = &*self.runtime;
+        let paths: BTreeSet<String> = (rt.io_files.keys().chain(rt.io_file_bytes.keys()))
+            .filter(|path| {
+                path.strip_prefix(folder)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .cloned()
+            .collect();
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                if self.runtime.io_file_unknown(&path) {
+                    return Some((path, None));
+                }
+                // A folder has a row of its own.
+                let bytes = self.stream_file_bytes(&path)?;
+                Some((path, Some(bytes)))
+            })
+            .collect()
+    }
+
     /// Test support (decaf-hotspot's probe tables run many independent probes in one
     /// session): drop every unknown mark, the epoch included, so one probe's counted call
     /// does not decide the next probe's answers. The bridge never calls it.
@@ -4244,6 +4277,7 @@ mod tests {
             }
             // Held, as by a reader: only a write goes ahead.
             assert!(ctx.stream_open_on_path(HELD) && !ctx.file_unknown(HELD));
+            assert_eq!(ctx.files_open_for_writing().is_empty(), collected);
             assert_eq!(open_text(&mut ctx), None);
             let new = open_stream(&mut ctx, "java/io/FileWriter", HELD).unwrap();
             assert!(write_text(&mut ctx, &new, Some("two")));
@@ -4257,6 +4291,11 @@ mod tests {
             assert_eq!(ctx.runtime.io_files[HELD], "two");
             close_stream(&mut ctx, "java/io/FileWriter", &new);
             assert!(!ctx.stream_open_on_path(HELD) && !ctx.file_unknown(HELD));
+            assert!(ctx.files_open_for_writing().is_empty());
+            assert_eq!(
+                ctx.files_below("/horizon/game")[HELD].as_deref(),
+                Some(&b"two"[..])
+            );
             assert_eq!(read_text_once(&mut ctx), Some(Value::Int(116)));
         }
     }

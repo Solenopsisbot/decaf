@@ -113,6 +113,8 @@ final class Models {
             if (Boundary.exposesStandardSystemProperty(type)) return Boundary.counted(owner, name, desc, Class.class);
             if (args.length == 1 || (boolean) args[1]) {
                 if (type.getClassLoader() == loader) return Class.forName(binaryName, true, loader);
+                // An array type has no initializer, and a lookup leaves its element's alone.
+                if (!type.isArray()) Boundary.initializedByName(type.getName().replace('.', '/'));
                 // Plugin lookups of game shims already count above. Only an
                 // initializing lookup can establish ownership of static keys.
                 if (!PluginCalls.inWindow() && !Bridge.observeKeyInitialization(loader, type)) {

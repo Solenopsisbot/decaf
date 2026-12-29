@@ -199,7 +199,11 @@ impl Backend {
     /// proof is active (`game_file_effects::Active::permits`): its closure was checked against
     /// the same Mixin changes and pins, so the counted rule decides it, as at the tail note.
     /// Once the root is unknown this is one lookup.
+    ///
+    /// It is also a use of the game, whatever Mixins hook: what the bootstrap pass did to the
+    /// files waits no longer (`bootstrap_hold.rs`).
     pub(super) fn note_hooked_route_entry(&mut self, route: &Route) {
+        self.use_game(&route.member.owner, &route.member.name);
         self.note_poi_map_exposed(&route.member);
         self.note_holder_rebinding(&route.member, false);
         if field_read(route) {
@@ -257,6 +261,7 @@ impl Backend {
     /// enters ([`Self::note_hooked_route_entry`]). An active game-file proof permits it.
     pub(super) fn note_hooked_member(&mut self, member: &MethodRef) {
         use crate::runtime::Host;
+        self.use_game(&member.owner, &member.name);
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -282,8 +287,13 @@ impl Backend {
     }
 
     /// Before anything can observe the session's files: the file epoch for a registration
-    /// recorded on a path no dispatch accounted (module docs).
+    /// recorded on a path no dispatch accounted (module docs). While the bootstrap pass's
+    /// effects wait there is none, and this is where they end when the game was used
+    /// (`bootstrap_hold.rs`).
     pub(super) fn settle_registration_effects(&mut self) {
+        if self.bootstrap_effects_wait() {
+            return;
+        }
         if let Some(session) = self.session.as_mut() {
             session.enter().account_pending_registration_effects();
         }

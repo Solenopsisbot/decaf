@@ -1,5 +1,6 @@
 //! Assemble one shared Fabric class path from Decaf's checked resolver. A selected JiJ
 //! archive is both a class path entry and an entrypoint provider.
+use crate::hotspot::bridge::bootstrap_hold::BootstrapPass;
 use crate::runtime::{
     BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactJar, FabricExactMod, FabricExactOrigin,
     FabricJarKind, Host, LinkedClassTable, MethodRef, MixinInjectionPlan, MixinSide,
@@ -121,6 +122,8 @@ pub struct Plan {
     /// interpreter's pass counted instead of running ([`left_at_bootstrap_tail`]): the only ones
     /// [`BootstrapTail`] may run.
     pub bootstrap_left: Vec<(String, String)>,
+    /// What the interpreter's bootstrap pass left in the host (`bridge/bootstrap_hold.rs`).
+    pub(crate) bootstrap_pass: BootstrapPass,
     pub entry_failures: BTreeMap<usize, String>,
     /// Resolve's steps, timed (`timing.resolve_steps` in the report).
     pub steps: crate::hotspot::scale::Steps,
@@ -290,6 +293,7 @@ impl Plan {
             nested_entrypoints: self.nested_entrypoints,
             bootstrap_failures: self.bootstrap_failures.to_vec(),
             bootstrap_left: self.bootstrap_left.to_vec(),
+            bootstrap_pass: self.bootstrap_pass,
             entry_failures: self
                 .entry_failures
                 .iter()
@@ -2003,7 +2007,7 @@ fn resolve(
         host.record_registry_attempts("bootstrap");
         crate::runtime::epoch_ladder::enable_causes("bootstrap callbacks");
     }
-    let files_before_bootstrap = config.epoch_ladder.then(|| host.files_snapshot());
+    let files_before_bootstrap = host.files_snapshot();
     let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {
             runner: primary,
@@ -2012,9 +2016,11 @@ fn resolve(
         }],
         &ExecutionBudget::UNBOUNDED,
     );
-    if let Some(before) = files_before_bootstrap {
-        // Before the epoch is held below: the root mark the pass made is one of its changes.
-        crate::hotspot::game_init_trace::bootstrap_changed(before.changed_since(&host.files_snapshot()));
+    // Before the epoch is held below: the root mark the pass made is one of its changes.
+    let changed = files_before_bootstrap.changed_since(&host.files_snapshot());
+    let bootstrap_pass = BootstrapPass::of(&host, &changed);
+    if config.epoch_ladder {
+        crate::hotspot::game_init_trace::bootstrap_changed(changed);
     }
     let bootstrap_left = left_at_bootstrap_tail(host.bootstrap_callbacks_left());
     // H7: static state that exists before the entrypoint checks came from bootstrap. What
@@ -2122,6 +2128,7 @@ fn resolve(
             nested_entrypoints,
             bootstrap_failures,
             bootstrap_left,
+            bootstrap_pass,
             entry_failures,
             steps,
             dormant,

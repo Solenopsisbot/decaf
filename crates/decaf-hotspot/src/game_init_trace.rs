@@ -43,6 +43,7 @@ const TEXT: usize = 512;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
+static FILES: Mutex<Value> = Mutex::new(Value::Null);
 static BOOTSTRAP: Mutex<Option<FilesChange>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,6 +418,34 @@ fn bounded(text: &str) -> String {
     text[..end.unwrap_or(0)].to_owned()
 }
 
+/// The first loaded class of the game's, or of Fabric API's shims, that is initialized or has a
+/// failed initializer. A class that cannot be asked counts as one. An initializer still running
+/// does not: what it does crosses the bridge, or initializes something itself.
+pub(crate) fn game_use(env: &mut JNIEnv, facts: &Facts) -> Option<String> {
+    first_used(&scan(env, Some(facts)))
+}
+
+fn first_used(scan: &Scan) -> Option<String> {
+    if !scan.listed() {
+        let why = scan.error.as_deref().unwrap_or("a class without a name");
+        return Some(format!("initialized classes unread: {why}"));
+    }
+    for found in [&scan.minecraft, &scan.other_shims] {
+        if found.status_unread > 0 {
+            return Some("a class whose state is unread".into());
+        }
+        if let Some(name) = found
+            .initialized
+            .iter()
+            .chain(&found.failed)
+            .find(|name| crate::bridge::bootstrap_hold::game_owner(name))
+        {
+            return Some(format!("{name} is initialized"));
+        }
+    }
+    None
+}
+
 fn trace() -> MutexGuard<'static, Option<Trace>> {
     TRACE
         .lock()
@@ -453,10 +482,11 @@ pub(crate) fn stage(env: &mut JNIEnv, phase: Phase, label: &str) {
     }
 }
 
-/// `preLaunch` is over: take the last sample and stop.
-pub(crate) fn close(env: &mut JNIEnv) {
+/// `preLaunch` is over: take the last sample and `files`, the game folder's, and stop.
+pub(crate) fn close(env: &mut JNIEnv, files: impl FnOnce() -> Value) {
     if on() {
         stage(env, Phase::PreLaunch, "end of preLaunch");
+        *FILES.lock().unwrap_or_else(|e| e.into_inner()) = files();
         crate::first_touch::stop(env);
         ON.store(false, Ordering::Release);
         if let Some(trace) = trace().as_mut() {
@@ -520,6 +550,8 @@ pub(crate) fn report(member: impl Fn(i32) -> String) -> Value {
     let mut report = taken.map_or(Value::Null, |trace| trace.json(member));
     if report.is_object() {
         report["bootstrap_pass_changed"] = bootstrap.as_ref().map(bootstrap_json).into();
+        report["files_at_end"] =
+            std::mem::take(&mut *FILES.lock().unwrap_or_else(|e| e.into_inner()));
     }
     report
 }
@@ -696,6 +728,32 @@ mod tests {
 
     fn minecraft(report: &Value, seq: usize) -> &Value {
         &report["samples"][seq]["minecraft"]["state"]
+    }
+
+    /// Only what is initialized, failed or unread ends the wait. A loaded class, and one of the
+    /// Loader's own, does not.
+    #[test]
+    fn a_loaded_class_is_no_use_and_an_initialized_one_is() {
+        const LOADED: jint = 3;
+        const INITIALIZED: jint = 7;
+        const FAILED: jint = 11;
+        let block = "net/minecraft/world/level/block/Block";
+        assert_eq!(first_used(&clean()), None);
+        assert_eq!(first_used(&with(block, Ok(LOADED))), None);
+        for status in [Ok(INITIALIZED), Ok(FAILED), Err(21)] {
+            assert!(first_used(&with(block, status)).is_some(), "{status:?}");
+        }
+        let mut shims = clean();
+        let mut add = |name: &str| {
+            shims.other_shims.add(name.to_owned(), Ok(INITIALIZED));
+            first_used(&shims)
+        };
+        assert_eq!(add("net/fabricmc/loader/api/FabricLoader"), None);
+        assert!(add("net/fabricmc/fabric/api/event/Event").is_some());
+        let mut unnamed = clean();
+        unnamed.names_unread = 1;
+        assert!(first_used(&unnamed).is_some());
+        assert!(first_used(&Scan::unavailable("no JVMTI".into())).is_some());
     }
 
     #[test]

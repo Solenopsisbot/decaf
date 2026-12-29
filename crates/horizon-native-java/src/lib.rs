@@ -29,6 +29,7 @@ pub(crate) fn take_test_stdout() -> String {
 
 mod annotation_proxy;
 mod annotation_values;
+mod apply_code;
 mod array_alias;
 mod array_copy;
 mod array_data;
@@ -204,7 +205,10 @@ mod io_text;
 pub use interface_mixins::MixinInterfacePlan;
 /// w1220 P5 stage 1.3: the opt-in first-mark ladder (`io_epoch::ladder`).
 pub use io_epoch::ladder as epoch_ladder;
-pub use io_epoch::{FILES_WRITE_LINE_SOURCES, JDK_DATA_CLASSES, OperandTier, option_allowed};
+pub use io_epoch::{
+    FILES_WRITE_LINE_SOURCES, JDK_DATA_CLASSES, OperandTier, counted_without_caller_code,
+    option_allowed,
+};
 mod bootstrap_constants;
 mod food_builder;
 mod host_array;
@@ -341,6 +345,7 @@ pub use live_menu::{
 };
 mod method_handles;
 mod mixin_class_loading;
+pub use apply_code::ApplyCode;
 pub use array_alias::{ArrayAccessor, PackScan};
 pub use game_mixin_gate::{
     CAPTURED_GAME_VERSION, GameMixins, SelectedMixin, SelectedRow, Selection,

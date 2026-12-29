@@ -288,6 +288,20 @@ impl PluginConfigs {
     pub fn watched(&self) -> impl Iterator<Item = (String, String)> + '_ {
         self.watched.iter().cloned()
     }
+
+    /// Every plugin of a selected Mixin's config, or a Mixin that is in no known config.
+    pub(crate) fn named(&self) -> Result<BTreeSet<&str>, &str> {
+        if let Some((mixin, _)) = self.plugins.iter().find(|(_, plugins)| plugins.is_none()) {
+            return Err(mixin);
+        }
+        Ok(self
+            .plugins
+            .values()
+            .flatten()
+            .flatten()
+            .map(String::as_str)
+            .collect())
+    }
 }
 
 /// One plugin that may change a selected Mixin's target, for the launch's log.
@@ -708,6 +722,19 @@ fn check_ancestors_in_pack<'a>(lookup: &Lookup<'a>, root: &str) -> Result<(), St
     Ok(())
 }
 
+/// What Mixin's calls of both of `plugin`'s hooks may run.
+pub(crate) fn plugin_hooks<'a>(
+    lookup: &Lookup<'a>,
+    plugin: &str,
+) -> Result<Vec<(&'a ClassFile, &'a Method)>, String> {
+    let judge = Judge::new(lookup, None);
+    let mut out = Vec::new();
+    for name in HOOKS {
+        out.extend(judge.hooks(plugin, name)?);
+    }
+    Ok(out)
+}
+
 /// `file`'s own `name` hook. A method of that name in another signature that takes a class is one
 /// Mixin may call by reflection (`PluginHandle`'s legacy hooks): not followed. Under JVMS 5.4.6,
 /// an `ACC_PRIVATE` (`0x0002`) superclass method does not override or implement
@@ -740,6 +767,28 @@ fn fold_name_guards(
     code: &[u8],
     (target, mixin): (&str, &str),
 ) -> Vec<u8> {
+    let names = [target, mixin].map(|name| name.replace('/', "."));
+    fold_name_tests(
+        file,
+        method,
+        code,
+        &[TARGET_SLOT, MIXIN_SLOT],
+        &|slot, text| {
+            let name = &names[usize::from(slot == MIXIN_SLOT)];
+            (text == name || text.replace('/', ".") != *name).then(|| text == name)
+        },
+    )
+}
+
+/// [`fold_name_guards`] for the names in the local `slots`: `decide` answers a test of the name in
+/// one of them against a literal, or `None` to leave it as it is.
+pub(crate) fn fold_name_tests(
+    file: &ClassFile,
+    method: &Method,
+    code: &[u8],
+    slots: &[u16],
+    decide: &dyn Fn(u16, &str) -> Option<bool>,
+) -> Vec<u8> {
     let mut out = code.to_vec();
     let Ok(handlers) = file.exception_handlers(&method.name, &method.descriptor) else {
         return out;
@@ -769,15 +818,12 @@ fn fold_name_guards(
             op.checked_sub(short).filter(|n| *n < 4).map(u16::from)
         }
     };
-    let names: Vec<(u16, String)> = [(TARGET_SLOT, target), (MIXIN_SLOT, mixin)]
-        .into_iter()
-        .filter(|(n, _)| !starts.iter().any(|&pc| slot(pc, 0x3a, 0x4b) == Some(*n)))
-        .map(|(n, name)| (n, name.replace('/', ".")))
+    let names: Vec<u16> = slots
+        .iter()
+        .copied()
+        .filter(|n| !starts.iter().any(|&pc| slot(pc, 0x3a, 0x4b) == Some(*n)))
         .collect();
-    let name = |pc: usize| {
-        let n = slot(pc, 0x19, 0x2a)?;
-        names.iter().find(|(m, _)| *m == n).map(|(_, name)| name)
-    };
+    let name = |pc: usize| slot(pc, 0x19, 0x2a).filter(|n| names.contains(n));
     let text = |pc: usize| {
         let index = match code[pc] {
             0x12 => u16::from(*code.get(pc + 1)?),
@@ -813,12 +859,14 @@ fn fold_name_guards(
         if !equals
             || !matches!(code[branch], 0x99 | 0x9a)
             || jumped.range(first + 1..=branch).next().is_some()
-            || (text != name && text.replace('/', ".") == *name)
         {
             continue;
         }
+        let Some(same) = decide(name, text) else {
+            continue;
+        };
         // `ifeq` jumps when the names differ, `ifne` when they are the same.
-        let jumps = (text == name) == (code[branch] == 0x9a);
+        let jumps = same == (code[branch] == 0x9a);
         out[first..branch].fill(0x00);
         if jumps {
             out[branch] = 0xa7;

@@ -297,7 +297,7 @@ To keep the root known, every row with `discarded: false` and a `source` other t
 
 | Field | Meaning |
 |---|---|
-| `source` | The rule: `counted_call`, `bootstrap_callback`, `held_bootstrap_mark` (the first of those, set again after selection), `registration_listeners`, `mixin_hooked_answer`, `direct_root_mark`, or `path_mark` (one path, not the root) |
+| `source` | The rule: `counted_call`, `bootstrap_callback`, `held_bootstrap_mark` (the first of those, set again when the hold ends), `registration_listeners`, `mixin_hooked_answer`, `direct_root_mark`, or `path_mark` (one path, not the root) |
 | `stage`, `slot` | What was running: the entrypoint's stage and class, config plugin checks, selection, bootstrap |
 | `site` | Up to eight Java frames, innermost first, without Decaf's own. Null for the interpreter's passes |
 | `site_limit` | The member reached 64 stacks in its slot or the launch reached 4096 detailed rows |
@@ -315,7 +315,7 @@ paths, with no further Java stack collection. These calls can share a row across
 The same flag adds `fabric_game_initialization`: which game classes the JVM had initialized, by JVMTI,
 up to the end of `preLaunch` (`crates/decaf-hotspot/src/game_init_trace.rs`). A shim's `<clinit>` does not
 cross the bridge, so the ladder cannot see one that an enum constant or a mod subclass starts. It is
-report only: the held bootstrap effects are applied where they always were.
+report only. The hold below asks the JVM itself and needs no flag.
 
 | Field | Meaning |
 |---|---|
@@ -326,9 +326,28 @@ report only: the held bootstrap effects are applied where they always were.
 | `pre_launch_output_streams` | Every scanned `Files.newOutputStream` in `preLaunch`, with the state just before it |
 | `crossings` | Members Java asked the bridge for, by stage. A fast path is also in `call`; `fast_call_unnamed` is `unnamed_fast_calls` by stage, in this window |
 | `bootstrap_pass_changed` | Virtual paths the interpreter's bootstrap pass changed or marked |
+| `files_at_end` | Length and SHA-256 of each file in the game directory at the end of `preLaunch`, null where unknown |
 | `gaps` | What was not scanned or read, and what no sample can show |
 
-The same flag adds `fabric_entity_factory_refusals`: the first 64 refused calls of
+The bootstrap pass's two effects on the files (its counted handlers make the root unknown, and so may
+the listeners of what it registered) wait until the game may have been used, because real Fabric runs
+those handlers when their game class is initialized. The conditions and the proof are the module
+documentation of `crates/decaf-hotspot/src/bridge/bootstrap_hold.rs`. They end at the first sign of a
+use, at a failed entrypoint, or at the end of `preLaunch`. Every report has `fabric_bootstrap_hold`:
+
+| Field | Meaning |
+|---|---|
+| `held` | Whether they waited past selection |
+| `not_held` | Why they did not |
+| `released_by` | The first use found, or the end of `preLaunch` |
+| `counted_before_release` | Calls counted while the loader was open and the effects waited. Each is one whose skipped code cannot use the game, except the one that released them |
+| `mixin_application.folders_unknown` | Folders in the game directory that mod code run while Mixins are applied may change. They are unknown from selection on |
+| `mixin_application.open_files_unknown` | Files a mod still had open for writing after selection, unknown from then on |
+| `mixin_application.reflection_not_followed` | Methods of that code that call by reflection. What they call is not proven |
+
+The embedded client path still applies both effects right after selection.
+
+`--fabric-epoch-ladder` also adds `fabric_entity_factory_refusals`: the first 64 refused calls of
 `EntityType$Builder.of` and `createNothing`, in the same slots, and the total. `check` is the first
 check that failed and `owner` the class it was about (null for a check of the whole selection or
 of the call's operands). `touched` lists every class the factory runs that a Mixin, a class tweak or

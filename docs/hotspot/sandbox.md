@@ -818,7 +818,9 @@ unclosed `newInputStream`). Only two kinds of row the shadow run made stay, sinc
 classes' interpreted statics may still reach those objects and the JVM never does: a path given to
 one of the interpreter's own `File` objects (no stream, it holds nothing) and a `?poisoned:` stream
 (it only ever counts more). The interpreter's bootstrap injectors run before the checks and keep
-their effects (the JVM does not rerun them). The shadow run's counted calls stay counted.
+their effects (the JVM does not rerun them). Their counted calls make the root unknown only once the
+game may have been used (`bridge/bootstrap_hold.rs`, `docs/hotspot/fabric.md`). The shadow run's
+counted calls stay counted.
 
 ### Properties.store (realpack-r18)
 

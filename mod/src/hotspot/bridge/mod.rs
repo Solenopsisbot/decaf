@@ -25,6 +25,7 @@ mod block_item_state;
 mod block_items;
 mod block_records;
 mod block_states;
+pub(crate) mod bootstrap_hold;
 mod chat_events;
 mod chat_values;
 mod colors;
@@ -626,6 +627,8 @@ pub struct Backend {
     pub neoforge_jar: Option<Arc<NativeJar>>,
     host_only: bool,
     pub(crate) game_effects: crate::hotspot::game_file_effects::Active,
+    /// What the bootstrap pass did to the files, while it waits (`bootstrap_hold.rs`).
+    hold: bootstrap_hold::Hold,
     /// Java-created builder identities admitted at the constructor's own linkage.
     /// No Java references are retained here. Releasing a handle removes its key.
     raw_component_builders: HashSet<String>,
@@ -2672,6 +2675,7 @@ impl State {
         let routes = Routes::from_facts(Arc::clone(&facts))?;
         let mut backend = Backend {
             game_effects: Default::default(),
+            hold: Default::default(),
             host_calls: 0,
             next_object: 1,
             session: None,
@@ -9790,7 +9794,9 @@ impl Backend {
         literal_rule: bool,
     ) -> Result<Value, Fail> {
         // w1220 P5: what an earlier path recorded is accounted before this call can observe.
-        self.settle_registration_effects();
+        if !self.bootstrap_effects_wait_for(&route.member.owner) {
+            self.settle_registration_effects();
+        }
         // #705: a placeholder receiver is a use. Every instruction that uses a receiver
         // refuses it before it dispatches (`invoke_host_instance`, `HostContext::call`), so
         // nothing runs and nothing more is counted. The refusal names the producing call.

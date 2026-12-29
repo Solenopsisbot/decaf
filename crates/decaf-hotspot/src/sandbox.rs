@@ -174,6 +174,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: count_file_inert as *mut c_void,
             },
             NativeMethod {
+                name: "initializedByName".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: initialized_by_name as *mut c_void,
+            },
+            NativeMethod {
                 name: "countValueNative".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J".into(),
                 fn_ptr: count_value as *mut c_void,
@@ -982,6 +987,19 @@ extern "system" fn count_file_inert<'l>(
     desc: JString<'l>,
 ) -> i32 {
     counted(env, owner, name, desc, FileEffect::Inert, |_, _, _| Ok(()))
+}
+
+/// `Boundary.initializedByName` (`bridge/bootstrap_hold.rs`). A name that cannot be read is one of
+/// the game's. It borrows no state, so any thread may call it.
+extern "system" fn initialized_by_name<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    internal: JString<'l>,
+) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        let name = env.get_string(&internal).map(String::from);
+        bridge::bootstrap_hold::initialized_by_name(name.as_deref().unwrap_or("net/minecraft/?"));
+    });
 }
 
 /// `Boundary.countValue`: [`count_file_inert`] for a call that then hands the mod a value of its
