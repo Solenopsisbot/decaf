@@ -356,8 +356,8 @@ public class Early implements PreLaunchEntrypoint {
             json!([
                 {"stage":"preLaunch","class":"Early$Bad","returned":false,"after_failed_prelaunch":false},
                 {"stage":"preLaunch","class":"Early$Later","returned":true,"after_failed_prelaunch":false},
-                {"stage":"main","class":"Early$Later","returned":true,"after_failed_prelaunch":true},
-                {"stage":"server","class":"Early$Later","returned":false,"after_failed_prelaunch":true}
+                {"stage":"main","class":"Early$Later","returned":true,"after_failed_prelaunch":true,"hypothetical":true},
+                {"stage":"server","class":"Early$Later","returned":false,"after_failed_prelaunch":true,"hypothetical":true}
             ])
         );
     }
@@ -376,6 +376,49 @@ public class Early implements PreLaunchEntrypoint {
     assert_eq!(failures.len(), 2, "{report}");
     assert!(failures[0].as_str().unwrap().contains("cannot be cast to"));
     assert!(failures[1].as_str().unwrap().contains("loadLibrary"));
+}
+
+/// Fabric finishes main across all mods and aborts before the side-specific stage.
+#[test]
+fn a_failed_main_makes_the_whole_next_stage_hypothetical() {
+    let work = work("failed-main");
+    let rt = runtime(&work);
+    let write_jar = |name: &str, class_name: &str, body: &str| {
+        let source = write(
+            &work.0.join(format!("{class_name}.java")),
+            &format!(
+                "public class {class_name} {{ public static void start() {{ {body} }} public static void later() {{}} }}"
+            ),
+        );
+        javac(&[], &[source], &rt.fixture);
+        let path = work.0.join(format!("{name}.jar"));
+        let metadata = json!({"schemaVersion":1,"id":name,"version":"1",
+        "entrypoints":{
+            "main":[format!("{class_name}::start")],
+            "server":[format!("{class_name}::later")],
+            "client":[format!("{class_name}::later")]
+        }});
+        let file = format!("{class_name}.class");
+        let bytes = class(&rt.fixture, &file);
+        fs::write(&path, jar(metadata, vec![(file.as_str(), bytes)])).unwrap();
+        path
+    };
+    let half = write_jar("half", "Half", "throw new AssertionError();");
+    let whole = write_jar("whole", "Whole", "");
+    for (side, census) in [("server", false), ("client", true)] {
+        let report = launch(&rt, &[&half, &whole], &format!("main,{side}"), census);
+        assert_eq!(report["after_failed_main"], true, "{report}");
+        let rows = report["entrypoint_results"].as_array().unwrap();
+        assert_eq!(rows.len(), 4, "{report}");
+        for (index, row) in rows.iter().enumerate() {
+            let later = index >= 2;
+            assert_eq!(row["stage"], if later { side } else { "main" });
+            assert_eq!(row["returned"], later || row["class"] == "Whole", "{row}");
+            assert_eq!(row["hypothetical"] == true, later, "{row}");
+            assert_eq!(row["after_failed_main"] == true, later, "{row}");
+            assert_eq!(row["after_failed_prelaunch"], false);
+        }
+    }
 }
 
 /// NewEntry.getOrCreate synchronizes on the individual entry. Two constructors

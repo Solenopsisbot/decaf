@@ -547,6 +547,13 @@ failed calls. It stays false throughout the early stage. The top-level
 `after_failed_prelaunch` is true when the verdict includes any such
 hypothetical results. Bootstrap failures leave the results list empty.
 
+A failed `main` ends Fabric startup after the remaining `main` calls. Decaf
+marks every subsequent `server` or `client` row with `after_failed_main: true`,
+including rows from other mods. The top-level `after_failed_main` indicates
+whether any such row exists. Rows after either failed stage carry
+`hypothetical: true`. Their `returned` flag still records the diagnostic
+call's outcome. Exclude those rows when measuring progress through startup.
+
 The synthetic `ticks` harness also recorded 119 successful entrypoints and
 110 failures. In three runs of 200 ticks each, 3,799 of 3,800 callbacks
 succeeded each time. The first server tick had one failed callback and five
