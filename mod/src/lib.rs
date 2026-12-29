@@ -626,6 +626,7 @@ impl PackMember {
         #[cfg(decaf_hotspot)]
         {
             row.placement = None;
+            row.listener_omissions = None;
         }
         row.file = self.file.clone();
         row.id = self.id.clone();
@@ -4403,6 +4404,9 @@ struct JarRow {
     /// the engine does not run. `None` when the engine does not check: the interpreter
     /// attaches block parts and runs some of it.
     block_code_not_run: Option<Vec<runtime::UndeliveredBlockCode>>,
+    /// Startup listener diagnostics belong to the primary HotSpot pack row only.
+    #[cfg(decaf_hotspot)]
+    listener_omissions: Option<Arc<serde_json::Value>>,
     /// All providers, including nested jars, once on the primary HotSpot pack row.
     filtered_game_mixins: Option<Arc<serde_json::Value>>,
     /// Game-class Mixin callbacks: bound or not, and what their firings did (`game_hooks.rs`).
@@ -4479,6 +4483,8 @@ impl JarRow {
             accepted: Arc::default(),
             content_skipped: BTreeMap::new(),
             block_code_not_run: None,
+            #[cfg(decaf_hotspot)]
+            listener_omissions: None,
             filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
@@ -4606,6 +4612,10 @@ impl JarRow {
                 }),
             },
         });
+        #[cfg(decaf_hotspot)]
+        if let Some(omissions) = &self.listener_omissions {
+            row["listener_omissions"] = omissions.as_ref().clone();
+        }
         #[cfg(decaf_hotspot)]
         if let Some(placement) = &self.placement {
             row["placement"] = placement.json();
@@ -4871,6 +4881,8 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             accepted: Arc::default(),
             content_skipped: BTreeMap::new(),
             block_code_not_run: None,
+            #[cfg(decaf_hotspot)]
+            listener_omissions: None,
             filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
@@ -4912,6 +4924,8 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             accepted: Arc::default(),
             content_skipped: BTreeMap::new(),
             block_code_not_run: None,
+            #[cfg(decaf_hotspot)]
+            listener_omissions: None,
             filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
