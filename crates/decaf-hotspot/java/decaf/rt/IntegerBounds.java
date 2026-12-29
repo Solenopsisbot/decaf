@@ -33,26 +33,29 @@ final class IntegerBounds {
             java.util.Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
     record Literal(String name, int min, int max) {}
     private final Map<Class<?>, Map<Integer, Literal>> callers = new ConcurrentHashMap<>();
-    /** Recorded here so that one pass over a class's constant pool serves all seven. */
+    /** Recorded here so that one pass over a class's constant pool serves all eight. */
     final BlockNumbers blockNumbers = new BlockNumbers();
     final ToolNumbers toolNumbers = new ToolNumbers();
+    final AttributeNumbers attributeNumbers = new AttributeNumbers();
     final TagLiterals tagLiterals = new TagLiterals();
     final EquipmentLiterals equipmentLiterals = new EquipmentLiterals();
     final StateLiterals stateLiterals = new StateLiterals();
     final ShapeTurns shapeTurns = new ShapeTurns();
 
-    void record(Class<?> type, byte[] bytes) {
+    /** {@code original} is the class as woven, before the loader's rewrite, and {@code bytes} what defineClass was given. */
+    void record(Class<?> type, byte[] original, byte[] bytes) {
         // --fabric-epoch-ladder only, and last: nothing it finds is evidence.
         boolean tracing = ShapeTurns.tracing();
         try {
             var model = ClassFile.of().parse(bytes);
-            boolean bounds = false, numbers = false, tools = false, tags = false, equipment = false, states = false, turns = false, writes = false;
+            boolean bounds = false, numbers = false, tools = false, attributes = false, tags = false, equipment = false, states = false, turns = false, writes = false;
             for (var entry : model.constantPool()) {
                 if (!(entry instanceof MethodRefEntry ref)) continue;
                 bounds |= ref.owner().asInternalName().equals(TYPE)
                         && ref.name().equalsString("create") && ref.type().equalsString(FACTORY);
                 numbers |= BlockNumbers.setter(ref);
                 tools |= ToolNumbers.relevant(ref);
+                attributes |= AttributeNumbers.relevant(ref);
                 tags |= TagLiterals.relevant(ref);
                 equipment |= EquipmentLiterals.relevant(ref);
                 states |= StateLiterals.relevant(ref);
@@ -65,6 +68,7 @@ final class IntegerBounds {
             }
             if (numbers) blockNumbers.record(type, model);
             if (tools) toolNumbers.record(type, model);
+            if (attributes) attributeNumbers.record(type, ClassFile.of().parse(original), model);
             if (tags) tagLiterals.record(type, model);
             if (equipment) equipmentLiterals.record(type, model);
             if (states) stateLiterals.record(type, model);

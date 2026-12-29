@@ -607,7 +607,7 @@ public class ModClassLoader extends URLClassLoader {
         refuseUntweakedDefinition(bytes);
         Class<?> defined = timedDefine(name, bytes, bytes != woven, url);
         rememberCodecName(defined, bytes);
-        integerBounds.record(defined, bytes);
+        integerBounds.record(defined, woven, bytes);
         if (unchanged && defined.isEnum()) {
             enumSources.put(defined, decaf.rt.sandbox.AsyncFiles.digest(woven));
         }
