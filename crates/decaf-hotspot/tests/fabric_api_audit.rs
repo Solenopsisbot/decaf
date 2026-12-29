@@ -2472,10 +2472,15 @@ public class Packs {
         json!({"client":["fx.Packs::source", "fx.Packs::cast"]}),
     );
     i.cp = runtime;
-    let r = client_report(&i, w.path(), &[&voice, &jar]);
+    // main-client selects a client environment but only runs main.
+    let r = client_stage_report(&i, w.path(), &[&voice, &jar], None, "fabric-client");
     let calls = r["unknown_host_calls"].as_array().unwrap();
     let add = format!("{PACKS}/PackRepository#voicechat$addSource(L{PACKS}/RepositorySource;)V");
-    assert!(calls.contains(&json!([add, 1])), "{calls:?}");
+    assert!(
+        calls.contains(&json!([add, 1])),
+        "failures: {}, calls: {calls:?}",
+        r["failed"]
+    );
     assert!(
         !r["unknown_host_calls"]
             .to_string()
