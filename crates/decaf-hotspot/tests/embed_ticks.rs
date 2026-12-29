@@ -55,6 +55,8 @@ mod kiwi_attack;
 mod kiwi_eval;
 #[path = "embed_ticks/lifecycle.rs"]
 mod lifecycle;
+#[path = "embed_ticks/prelaunch_hold.rs"]
+mod prelaunch_hold;
 
 struct Work(PathBuf);
 
