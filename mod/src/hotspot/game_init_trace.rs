@@ -93,6 +93,18 @@ impl Crossing {
 const INITIALIZED: jint = 4;
 const ERROR: jint = 8;
 
+/// The two types an Axiom launch asks the loader for, then each type their members, nests and inner
+/// classes name, by the pinned shims' bytes. Reflection should reach no further game class from the
+/// first two without loading one of the others. Report only: no decision reads which are loaded.
+const RELOAD_LISTENER: [&str; 6] = [
+    "net/fabricmc/fabric/api/resource/IdentifiableResourceReloadListener",
+    "net/minecraft/server/packs/resources/PreparableReloadListener",
+    "net/minecraft/resources/Identifier",
+    "net/minecraft/server/packs/resources/PreparableReloadListener$PreparationBarrier",
+    "net/minecraft/server/packs/resources/PreparableReloadListener$SharedState",
+    "net/minecraft/server/packs/resources/PreparableReloadListener$StateKey",
+];
+
 /// What one scan found in one set of classes.
 #[derive(Debug, Default)]
 struct Found {
@@ -137,9 +149,19 @@ struct Scan {
     facts: bool,
     minecraft: Found,
     other_shims: Found,
+    /// Which of [`RELOAD_LISTENER`] are loaded, whatever their status and loader.
+    reload_listener: BTreeSet<&'static str>,
 }
 
 impl Scan {
+    fn loaded(&mut self, signature: &str) {
+        let name = signature
+            .strip_prefix('L')
+            .and_then(|name| name.strip_suffix(';'));
+        self.reload_listener
+            .extend(RELOAD_LISTENER.iter().find(|known| Some(**known) == name));
+    }
+
     fn unavailable(why: String) -> Self {
         Self {
             error: Some(why),
@@ -380,6 +402,9 @@ impl Trace {
                     sample.scan.listed()),
                 "other_shims": found(&sample.scan.other_shims, &sample.new[1],
                     sample.new_total[1], sample.scan.listed() && sample.scan.facts),
+                // Null: the class list is incomplete, so an absent name proves nothing.
+                "reload_listener_loaded": sample.scan.listed()
+                    .then_some(&sample.scan.reload_listener),
             })).collect::<Vec<_>>(),
             // Null: no sample found one. That alone does not say that none was initialized.
             "first_minecraft": first.map(|seq| json!({
@@ -800,6 +825,7 @@ fn read_classes(env: &JNIEnv, facts: Option<&Facts>) -> Result<Scan, String> {
             scan.names_unread += 1;
             return true;
         };
+        scan.loaded(signature);
         let is_shim = |name: &str| facts.is_some_and(|facts| facts.contains_class(name));
         if let Some((minecraft, name)) = game_class(signature, is_shim) {
             let status = jvmti.status(class);
