@@ -94,6 +94,7 @@ pub(super) fn invoke<const N: usize>(
     // A route linked since the model session was built binds now, before the
     // route is read.
     state.ensure_models_bound()?;
+    state.translations.close();
     // w1220 P5 re-check (R-P1-2): before any answer path.
     if let Some(route) = state.routes.get(id) {
         state.backend.note_hooked_route_entry(route);

@@ -299,6 +299,7 @@ impl State {
     ) -> Result<Arc<Route>, Fail> {
         self.ensure_models_bound()?;
         let route = Arc::clone(self.route(id)?);
+        self.translations.enter(&route.member);
         if kind.is_some_and(|kind| kind != route.kind)
             || (kind.is_none() && !matches!(route.kind, RouteKind::Static | RouteKind::Virtual))
         {
@@ -332,6 +333,7 @@ impl State {
     pub(super) fn enter_object_lane(&mut self, id: i32) -> Result<Arc<Route>, Fail> {
         self.ensure_models_bound()?;
         let route = Arc::clone(self.route(id)?);
+        self.translations.close();
         if !route.reference_result() {
             return Err(Fail::Refuse(
                 "scalar route through reference result entry point".into(),
@@ -362,6 +364,7 @@ impl State {
     /// hooked rule is per launch (`game_mixin_hooks.rs`: any game target hooks every game
     /// member). A narrower rule must name the members that really fire `event`.
     pub(crate) fn note_firing_hooks(&mut self, event: crate::runtime::events::GameEvent) {
+        self.translations.close();
         self.backend.note_hooked_member(&MethodRef {
             owner: FIRING_OWNER.into(),
             name: format!("<firing {event:?}>"),

@@ -20,7 +20,8 @@
 //! **The text** ([`StdHost::mod_translation`]) is `Component.getString()` of a translation with no
 //! arguments, siblings or fallback, whose template has no `%`. `TranslatableContents` keeps the
 //! caller's argument array and reads it at the first `getString()`. The runtime has a copy of that
-//! array from when the component was made, so a translation with arguments stays counted.
+//! array from when the component was made, so a translation with arguments stays counted here. A
+//! caller that holds the live array fills [`StdHost::mod_translation_template`] from it.
 use crate::hotspot_api::blocks::sha256::sha256;
 use crate::{MethodRef, NativeJar, ResourceBytes, StdHost, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -381,24 +382,53 @@ impl StdHost {
 
     /// `getString()` of the component `value`, a translation whose text a mod's file decides.
     pub(crate) fn mod_translation_text(&self, value: &Value) -> Option<String> {
+        self.client.mod_language.as_ref()?;
+        let state = crate::host_component::state_of(value, Some(&self.component_states))?;
+        if state.args.is_some() || state.base.contains_key("with") {
+            return None;
+        }
+        self.mod_translation_template(value)
+            .filter(|text| !text.contains('%') && crate::facade_text::is_plain_string_arg(text))
+    }
+
+    /// The template of the translation `value` in this server's language, when a mod's file decides
+    /// it and `getString()` prints nothing beside it: no sibling, and no fallback that could
+    /// replace it. It says nothing of the arguments, which are the caller's live array.
+    pub fn mod_translation_template(&self, value: &Value) -> Option<String> {
         let language = self.client.mod_language.as_ref()?;
         let state = crate::host_component::state_of(value, Some(&self.component_states))?;
         let style = crate::host_component::CODEC_STYLE_KEYS;
         if !state.siblings.is_empty()
-            || state.args.is_some()
-            || !state
-                .base
-                .keys()
-                .all(|key| key == "translate" || style.contains(&key.as_str()))
+            || !state.base.keys().all(|key| {
+                matches!(key.as_str(), "translate" | "with") || style.contains(&key.as_str())
+            })
         {
             return None;
         }
-        let text = language.text(state.base.get("translate")?.as_str()?)?;
-        (!text.contains('%')
-            && crate::facade_text::is_plain_string_arg(&text)
-            && self.mod_language_exact()
-            && self.translation_contents_kept())
-        .then_some(text)
+        let template = language.text(state.base.get("translate")?.as_str()?)?;
+        (self.mod_language_exact() && self.translation_contents_kept()).then_some(template)
+    }
+
+    /// What `TranslatableContents.decompose` prints for `template` with `String` arguments. `None`
+    /// for a `%` that is no `%s` or `%<n>$s` (`Language` rewrites some, `%%` is a literal, others
+    /// are a format error) and for an index past the arguments (a format error too).
+    pub fn filled_translation(template: &str, args: &[String]) -> Option<String> {
+        let mut parts = template.split('%');
+        let mut text = parts.next()?.to_owned();
+        let mut next = 0;
+        for part in parts {
+            let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+            let (at, rest) = if digits == 0 {
+                next += 1;
+                (next - 1, part.strip_prefix('s')?)
+            } else {
+                let at = part[..digits].parse::<usize>().ok()?.checked_sub(1)?;
+                (at, part[digits..].strip_prefix("$s")?)
+            };
+            text.push_str(args.get(at)?);
+            text.push_str(rest);
+        }
+        crate::facade_text::is_plain_string_arg(&text).then_some(text)
     }
 }
 
@@ -804,6 +834,67 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_template_takes_strings_only_where_it_names_them() {
+        let args = ["a%s".to_owned(), "b".to_owned()];
+        for (template, filled) in [
+            ("Name: %s", Some("Name: a%s")),
+            ("%s, %s!", Some("a%s, b!")),
+            // An index does not move the next plain parameter.
+            ("%2$s %s %1$s %s", Some("b a%s a%s b")),
+            ("none", Some("none")),
+            ("%s %s %s", None),
+            ("%3$s", None),
+            ("%0$s", None),
+            ("%99999999999999999999$s", None),
+            ("100%%", None),
+            ("%d", None),
+            ("%1$d", None),
+            ("%1s", None),
+            ("%", None),
+            ("%S", None),
+        ] {
+            assert_eq!(
+                StdHost::filled_translation(template, &args).as_deref(),
+                filled,
+                "{template}"
+            );
+        }
+        // The host's own markers are no text.
+        let marker = ["string-builder/1".to_owned()];
+        assert_eq!(StdHost::filled_translation("%s", &marker), None);
+    }
+
+    /// The template is the component's own, and the host never fills it from its old copy.
+    #[test]
+    fn a_translation_with_arguments_has_a_template_and_no_text() {
+        let Some(compiled) = compiled() else {
+            return;
+        };
+        let mut host = Launch::new(&compiled).host();
+        let with = json!({"translate": "demo.name", "with": ["old"], "bold": true});
+        let named = crate::facade_text::from_json(&with);
+        assert_eq!(
+            host.mod_translation_template(&named).as_deref(),
+            Some("Name: %s")
+        );
+        assert_eq!(printed(&mut host, &named).1, 1);
+        for other in [
+            json!({"translate": "demo.name", "with": ["old"], "fallback": "F"}),
+            json!({"translate": "demo.name", "with": ["old"], "extra": ["a"]}),
+            json!({"translate": "demo.absent", "with": ["old"]}),
+            json!({"text": "demo.name"}),
+        ] {
+            let component = crate::facade_text::from_json(&other);
+            assert_eq!(host.mod_translation_template(&component), None, "{other}");
+        }
+        assert_eq!(host.mod_translation_template(&text("demo.name")), None);
+        let unproved = Launch::new(&compiled).with("demo/Prints", CONTENTS).host();
+        assert_eq!(unproved.mod_translation_template(&named), None);
+        host.withdraw_server_mod_language();
+        assert_eq!(host.mod_translation_template(&named), None);
     }
 
     #[test]

@@ -48,6 +48,7 @@ mod item_templates;
 mod item_values;
 mod lanes;
 pub mod launch_notes;
+mod live_translations;
 pub(crate) mod mining_speed;
 mod mob_categories;
 mod own_tag_ints;
@@ -266,6 +267,8 @@ pub struct State {
     /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
     /// `ItemAttributeModifiers.Display.Default` instance of the session.
     item_values: item_values::Session,
+    /// The translations with arguments whose text is known here (`live_translations.rs`).
+    translations: live_translations::Translations,
     /// The numbers of the `Vec3`s a mod built, by handle (`vec3_values.rs`).
     vec3: vec3_values::Coordinates,
     /// Whether a mod's `putInt` may still be kept (`own_tag_ints.rs`).
@@ -2698,6 +2701,7 @@ impl State {
             row_writers: Vec::new(),
             vanilla_materials: [None; 9],
             item_values: item_values::Session::default(),
+            translations: live_translations::Translations::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
             empty_stack: empty_stack::EmptyStack::default(),
@@ -3966,6 +3970,7 @@ impl State {
         self.stored_strings.remove(&id);
         self.stored_doubles.remove(&id);
         self.vec3.released(id);
+        self.translations.released(id);
         self.block_items.release(id);
         self.attachment_handlers
             .retain(|(builder, _), _| *builder != id);
@@ -8342,6 +8347,9 @@ impl State {
             }
             _ => None,
         };
+        if let Some(answer) = self.live_translation(env, &route, receiver.as_ref())? {
+            return Ok(answer);
+        }
         if self.root_walk == root_stream::Walk::Issued
             && root_stream::delegating(&route)
             && let Some(answer) = self.root_forward(env, &route, recv, args)?
@@ -8797,6 +8805,7 @@ impl State {
         self.backend.host().clear_tool_material();
         self.backend.account_registration_effects(&route);
         let answer = answer?;
+        self.translation_made(env, &route, raw_arguments, &answer)?;
         // Counted above, and still counted: only what the call returns is known.
         if self.place_settings_returns_receiver(&route, receiver.as_ref(), &args, &answer) {
             return Ok(Produced::GlobalObject(env.new_local_ref(recv)?));
@@ -13756,6 +13765,7 @@ extern "system" fn call<'l>(
         if mining_speed::measuring()
             && let Some(answer) = mining_speed::answer(&mut env, id, &recv, &args)
         {
+            live_translations::note_fast_call();
             return answer;
         }
         // w1220 P5 re-check (R-P1-2): a fast path is an answer path too. If the note cannot
@@ -13769,6 +13779,7 @@ extern "system" fn call<'l>(
             .is_ok()
         });
         if fast.is_some() {
+            live_translations::note_fast_call();
             let kind = if due {
                 Crossing::FastNoted
             } else {
