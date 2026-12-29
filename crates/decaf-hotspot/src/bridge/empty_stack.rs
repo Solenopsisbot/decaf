@@ -34,6 +34,28 @@ fn empty(value: &Value) -> bool {
     matches!(value, Value::Host(h) if h.kind() == HostKind::GameValue && h.key() == "client/stack/empty")
 }
 
+/// Whether the model answered `EMPTY.getOrDefault(type, fallback)` with a boxed fallback.
+///
+/// The host keeps only a box's value, and encoding it again makes another object. The game gives
+/// back the reference it was handed, so both transports do that instead. A counted or refused call
+/// has no such answer and stays as it was. Bits are compared, so a `NaN` is itself.
+pub(super) fn answered_boxed_fallback(
+    route: &Route,
+    receiver: Option<&Value>,
+    fallback: &Value,
+    answer: &Value,
+) -> bool {
+    route.member.name == "getOrDefault"
+        && route.member.descriptor
+            == "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;"
+        && receiver.is_some_and(empty)
+        && match (fallback, answer) {
+            (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
+            (Value::Int(_) | Value::Long(_) | Value::Boxed(_), _) => fallback == answer,
+            _ => false,
+        }
+}
+
 impl State {
     /// The field's object. `None` leaves the read to the host's answer, which has no Java class.
     pub(super) fn empty_stack_field<'l>(
@@ -81,6 +103,48 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_answered_box_of_the_empty_stack_keeps_its_reference() {
+        let mut state = State::new(StdHost::with_counted_history(), Facts::default());
+        let id = state
+            .routes
+            .link(RouteSpec {
+                kind: RouteKind::Virtual,
+                member: MethodRef {
+                    owner: ITEM_STACK.into(),
+                    name: "getOrDefault".into(),
+                    descriptor: "(Lnet/minecraft/core/component/DataComponentType;\
+                                 Ljava/lang/Object;)Ljava/lang/Object;"
+                        .into(),
+                },
+            })
+            .unwrap();
+        let route = state.route(id).unwrap();
+        let empty = Value::Host(HostRef::new(HostKind::GameValue, "client/stack/empty"));
+        let other = Value::Host(HostRef::new(HostKind::GameValue, "client/stack/other"));
+        let same = |receiver, fallback: &Value, answer: &Value| {
+            answered_boxed_fallback(route, Some(receiver), fallback, answer)
+        };
+        for value in [
+            Value::Int(100_000),
+            Value::Long(100_000),
+            Value::Float(f64::NAN),
+            Value::Boxed(Boxed::Integer(100_000)),
+            Value::Boxed(Boxed::Float(f32::NAN.to_bits())),
+            Value::Boxed(Boxed::Boolean(true)),
+            Value::Boxed(Boxed::Short(1000)),
+            Value::Boxed(Boxed::Byte(5)),
+            Value::Boxed(Boxed::Character(4096)),
+        ] {
+            assert!(same(&empty, &value, &value), "{value:?}");
+            assert!(!same(&other, &value, &value), "{value:?}");
+            assert!(!same(&empty, &value, &Value::Ref(None)), "{value:?}");
+        }
+        assert!(!same(&empty, &Value::Int(1), &Value::Int(2)));
+        assert!(!same(&empty, &Value::Float(0.0), &Value::Float(-0.0)));
+        assert!(!same(&empty, &Value::Ref(None), &Value::Ref(None)));
+    }
 
     #[test]
     fn only_the_field_gives_the_empty_stack_a_class() {

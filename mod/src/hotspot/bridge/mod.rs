@@ -8747,6 +8747,14 @@ impl State {
         {
             return Ok(listener);
         }
+        if let Some(original) = boxed
+            && let [_, fallback] = args.as_slice()
+            && empty_stack::answered_boxed_fallback(&route, receiver.as_ref(), fallback, &answer)
+        {
+            return Ok(Produced::GlobalObject(
+                env.get_object_array_element(original, 1)?,
+            ));
+        }
         Ok(produced(self, &route, id, stored, answer))
     }
 

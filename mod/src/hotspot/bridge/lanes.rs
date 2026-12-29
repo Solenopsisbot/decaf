@@ -504,6 +504,21 @@ macro_rules! lane {
                         return Ok(result);
                     }
                 }
+                if let &[_, fallback] = args.as_slice()
+                    && let Some(value) = s.handles.get(fallback)
+                    && super::empty_stack::answered_boxed_fallback(
+                        &route,
+                        s.handles.get(recv),
+                        value,
+                        &answer,
+                    )
+                {
+                    let original = object_for_id(env, fallback)?;
+                    if original.is_null() {
+                        return Err(Fail::Refuse("collected handle".into()));
+                    }
+                    return Ok(Produced::GlobalObject(original));
+                }
                 // The receiver arrives as its handle ID (0 for a static field).
                 Ok(super::produced(s, &route, id, Some(recv), answer))
             })

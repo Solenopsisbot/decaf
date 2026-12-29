@@ -34,6 +34,28 @@ fn empty(value: &Value) -> bool {
     matches!(value, Value::Host(h) if h.kind() == HostKind::GameValue && h.key() == "client/stack/empty")
 }
 
+/// Whether the model answered `EMPTY.getOrDefault(type, fallback)` with a boxed fallback.
+///
+/// The host keeps only a box's value, and encoding it again makes another object. The game gives
+/// back the reference it was handed, so both transports do that instead. A counted or refused call
+/// has no such answer and stays as it was. Bits are compared, so a `NaN` is itself.
+pub(super) fn answered_boxed_fallback(
+    route: &Route,
+    receiver: Option<&Value>,
+    fallback: &Value,
+    answer: &Value,
+) -> bool {
+    route.member.name == "getOrDefault"
+        && route.member.descriptor
+            == "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;"
+        && receiver.is_some_and(empty)
+        && match (fallback, answer) {
+            (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
+            (Value::Int(_) | Value::Long(_) | Value::Boxed(_), _) => fallback == answer,
+            _ => false,
+        }
+}
+
 impl State {
     /// The field's object. `None` leaves the read to the host's answer, which has no Java class.
     pub(super) fn empty_stack_field<'l>(
