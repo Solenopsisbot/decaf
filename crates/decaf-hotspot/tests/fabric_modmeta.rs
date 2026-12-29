@@ -2211,11 +2211,16 @@ public class FieldEntry implements ModInitializer {
     }
 
     /** The loader read the property before any mod ran, so a mod's write comes too late. */
+    private static String beforeWrite;
+    public static void tryWrite() {
+        beforeWrite = System.getProperty("java.vm.name");
+        System.setProperty("java.vm.name", "Changed VM");
+    }
+
     public static void javaNameAfterWrite() {
         var meta = FabricLoader.getInstance().getModContainer("java").get().getMetadata();
-        String before = System.getProperty("java.vm.name");
-        try { System.setProperty("java.vm.name", "Changed VM"); } catch (Error refused) {}
-        if (meta.getName() != before) throw new AssertionError("java name after a write");
+        if (beforeWrite == null || meta.getName() != beforeWrite)
+            throw new AssertionError("java name after a write");
     }
 }
 "#,
@@ -2292,10 +2297,23 @@ public class FieldEntry implements ModInitializer {
     // A mod's write to the key is counted and does not reach the name.
     let late_jar = make_jar(
         "late.jar",
-        r#"{"schemaVersion":1,"id":"calls_probe","version":"1.0.0","entrypoints":{"server":["probe.FieldEntry::javaNameAfterWrite"]}}"#,
+        r#"{"schemaVersion":1,"id":"calls_probe","version":"1.0.0","entrypoints":{"server":["probe.FieldEntry::tryWrite","probe.FieldEntry::javaNameAfterWrite"]}}"#,
     );
     let late = launch(&inputs, "server", std::slice::from_ref(&late_jar));
-    assert_eq!(late["failed"], serde_json::json!([]), "{late}");
+    // A refusal fails its entrypoint even if caught. A separate entrypoint
+    // must still see the same name, and the first failure must stay visible.
+    let results = late["entrypoint_results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{late}");
+    assert_eq!(results[0]["returned"], false, "{late}");
+    assert_eq!(results[1]["returned"], true, "{late}");
+    assert_eq!(late["failed"].as_array().unwrap().len(), 1, "{late}");
+    assert!(
+        late["failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("java/lang/System#setProperty"),
+        "{late}"
+    );
     assert_eq!(
         counted(&late),
         BTreeMap::from([(
