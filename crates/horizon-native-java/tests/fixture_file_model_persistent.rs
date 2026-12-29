@@ -191,6 +191,23 @@ public final class Probe {
     public static String watchDot() { return watch("/horizon/game/saves/B5/./serverconfig"); }
     public static String watchConfig() { return watch("/horizon/game/config"); }
 
+    public static String watchModified() {
+        try {
+            var service = java.nio.file.FileSystems.getDefault().newWatchService();
+            var modifier = new java.nio.file.WatchEvent.Modifier() {
+                public String name() { return "probe"; }
+            };
+            Path.of("/horizon/game/saves/B5/serverconfig").register(service,
+                new java.nio.file.WatchEvent.Kind<?>[] {java.nio.file.StandardWatchEventKinds.ENTRY_MODIFY},
+                modifier);
+            service.poll();
+            service.close();
+            return "asked";
+        } catch (IOException error) {
+            return "threw";
+        }
+    }
+
     public static String stat() {
         Files.exists(Path.of("/horizon/game/saves/B5/serverconfig"));
         Files.exists(Path.of("/horizon/game/saves"));
@@ -268,6 +285,18 @@ fn a_withheld_world_folder_is_counted_and_other_files_still_answer() {
         );
         assert_eq!(watching.unknown_host_call_count(), 2);
     }
+
+    // Modifiers are not modelled, so what such a registration reports is unknown too.
+    let mut modified = host();
+    modified.withhold_folder("/horizon/game/saves/B5");
+    assert_eq!(fixture.text_on(&mut modified, "watchModified"), "asked");
+    let calls = modified.unknown_host_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|(call, _)| call.starts_with("java/nio/file/WatchService#poll(")),
+        "{calls:?}"
+    );
 
     let mut host = host();
     host.withhold_folder("/horizon/game/saves/B5");
