@@ -311,7 +311,7 @@ Friends & Foes copies the public list, adds its effect to the first tier and sto
 
 This needs a main entrypoint before the registry freeze, the pinned Fabric surface and a settled selection. The pinned accessor is the only Mixin allowed on `BeaconBlockEntity`. A Mixin on `MobEffects` may only replace a `MobEffectCategory` in passing, as Debugify's two do. None may give `Holder.Reference` a `hashCode` or an `equals`.
 
-The game sees none of a mod's changes. Each kept write counts `decaf/BeaconBlockEntity#<beacon effects not delivered>()V` or `<valid effects not delivered>`. A read of the set counts `<valid effects exposed>`, and one of a stored list `<beacon effects exposed>`. Vanilla's lists are immutable, so reads of them count nothing. A write of null or of a counted value is counted and refused. After that, any counted or refused reflective access, or a counted access through a class tweaker, every later access counts for the rest of the session (`bridge/beacon_effects.rs`).
+The game sees none of a mod's changes. Each kept write counts `decaf/BeaconBlockEntity#<beacon effects not delivered>()V` or `<valid effects not delivered>`. A read of the set counts `<valid effects exposed>`, and one of a stored list `<beacon effects exposed>`. Vanilla's lists are immutable, so reads of them count nothing. A write of null or of a counted value is counted and refused. That refusal ends both answers for the session. So do counted or refused reflective access, a counted access through a class tweaker, an unanswered set read and any other refusal naming `BeaconBlockEntity` (`bridge/beacon_effects.rs`).
 
 #### Which calls refused a placement
 

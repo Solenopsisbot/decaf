@@ -10203,6 +10203,9 @@ import net.minecraft.core.Holder;
 import net.minecraft.world.effect.*;
 import net.minecraft.world.level.block.entity.BeaconBlockEntity;
 public class Beacon {
+    static final class Extra extends MobEffect {
+        Extra() { super(MobEffectCategory.BENEFICIAL, 0x119922); }
+    }
     static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
     public static void run() {
         Holder<MobEffect> added = MobEffects.GLOWING;
@@ -10230,6 +10233,62 @@ public class Beacon {
     } else {
         server_report(&i, w.path(), &[&owner, &probe])
     }
+}
+
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn the_beacon_effect_tables_keep_a_mod_registered_holder() {
+    let r = beacon_probe(
+        r#"
+        var id = net.minecraft.resources.Identifier.fromNamespaceAndPath("beaconprobe", "extra");
+        var effect = new Extra();
+        Holder<MobEffect> mine = net.minecraft.core.Registry.registerForHolder(
+                net.minecraft.core.registries.BuiltInRegistries.MOB_EFFECT, id, (MobEffect)effect);
+        check(mine.value() == effect, "registered value");
+        var tiers = new ArrayList<>(BeaconBlockEntity.BEACON_EFFECTS);
+        var first = new ArrayList<>(tiers.get(0));
+        first.add(mine);
+        tiers.set(0, List.copyOf(first));
+        BeaconBlockEntityAccessor.friendsandfoes$setBeaconEffects(List.copyOf(tiers));
+        var valid = new HashSet<>(BeaconBlockEntityAccessor.friendsandfoes$getValidEffects());
+        check(valid.add(mine), "new holder");
+        BeaconBlockEntityAccessor.friendsandfoes$setValidEffects(valid);
+        check(BeaconBlockEntity.BEACON_EFFECTS.get(0).get(2) == mine, "list holder");
+        boolean found = false;
+        for (var h : BeaconBlockEntityAccessor.friendsandfoes$getValidEffects()) found |= h == mine;
+        check(found, "set holder");"#,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beacon_counts(&r),
+        [0, 1, 1, 2, 1, 0, 0],
+        "{}",
+        r["unknown_host_calls"]
+    );
+}
+
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn the_beacon_effect_tables_refuse_to_copy_an_unproven_set() {
+    let r = beacon_probe(
+        "new HashSet<>(BeaconBlockEntityAccessor.friendsandfoes$getValidEffects());",
+        false,
+        false,
+        true,
+    );
+    let field =
+        "net/minecraft/world/level/block/entity/BeaconBlockEntity#VALID_EFFECTSLjava/util/Set;";
+    assert_eq!(probe_results(&r), [false], "{}", r["failed"]);
+    assert_eq!(sign_count(&r, field), 1, "{}", r["unknown_host_calls"]);
+    let failed = r["failed"].to_string();
+    assert!(
+        failed.contains(field) && !failed.contains("ClassCastException"),
+        "{failed}"
+    );
+    assert_eq!(beacon_counts(&r), [0; 7], "{}", r["unknown_host_calls"]);
 }
 
 /// `FriendsAndFoesStatusEffects.registerBeaconEffects`, with its steps checked.
