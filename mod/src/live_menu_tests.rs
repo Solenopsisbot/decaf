@@ -179,6 +179,8 @@ struct MenuTestHost {
     pair: Option<PlayerPair>,
     /// The shift-key flag of the player's body and of the guest's.
     shift_keys: [Option<bool>; 2],
+    /// `Entity.blockPosition` of the player's body and of the guest's.
+    block_positions: [Option<[i32; 3]>; 2],
     /// `is_spectator` and `is_invisible` of the player and of the guest.
     spectators: [Option<bool>; 2],
     invisible: [Option<bool>; 2],
@@ -259,6 +261,7 @@ impl MenuTestHost {
             present: true,
             pair: None,
             shift_keys: [Some(false); 2],
+            block_positions: [None; 2],
             spectators: [Some(false); 2],
             invisible: [Some(false); 2],
             creative: Some(false),
@@ -698,6 +701,14 @@ pub(crate) fn two_player_host(shift_keys: [Option<bool>; 2]) -> impl ServerHost 
     MenuTestHost::with_guest(shift_keys)
 }
 
+/// The same two players in these blocks.
+#[cfg(decaf_hotspot)]
+pub(crate) fn two_player_host_in(blocks: [Option<[i32; 3]>; 2]) -> impl ServerHost {
+    let mut host = MenuTestHost::with_guest([Some(false); 2]);
+    host.block_positions = blocks;
+    host
+}
+
 /// One player whose creative mode, pose and tags may be unavailable during a break.
 #[cfg(decaf_hotspot)]
 pub(crate) fn breaking_player_host(
@@ -1029,6 +1040,33 @@ fn shift_keys_are_each_online_players_own() {
     });
 }
 
+/// `blockPosition`'s facts: each online player's own block, and no entry for one the game gives
+/// none for.
+#[test]
+fn block_positions_are_each_online_players_own() {
+    use crate::server_facts::player_block_positions;
+    use std::collections::BTreeMap;
+
+    mod_api::testing::with_mods(Vec::<ModEntry>::new().into(), || {
+        for blocks in [
+            [Some([1, 2, 3]), Some([-4, -5, -6])],
+            [Some([1, 2, 3]), None],
+            [None, None],
+        ] {
+            let mut host = MenuTestHost::with_guest([Some(false); 2]);
+            host.block_positions = blocks;
+            let expected: BTreeMap<u128, [i32; 3]> = [UUID, GUEST]
+                .into_iter()
+                .zip(blocks)
+                .filter_map(|(uuid, pos)| Some((uuid, pos?)))
+                .collect();
+            assert_eq!(player_block_positions(&host), expected, "{blocks:?}");
+            host.present = false;
+            assert!(player_block_positions(&host).is_empty());
+        }
+    });
+}
+
 /// `isInvisibleTo`'s facts: each online player's own mode and flag, and their team once anybody is
 /// invisible. What the game does not settle stays unsettled, never `false` or "no team".
 #[test]
@@ -1230,6 +1268,9 @@ impl mod_api::prelude::EntitySightBackend for MenuTestHost {
 impl mod_api::prelude::EntityPositionBackend for MenuTestHost {
     fn entity_position(&self, _entity: EntityRef) -> Option<[f64; 3]> {
         Some([self.eye[0], self.eye[1] - 1.62, self.eye[2]])
+    }
+    fn entity_block_position(&self, entity: EntityRef) -> Option<[i32; 3]> {
+        self.block_positions[usize::from(entity_id(entity) == GUEST_ENTITY_ID)]
     }
 }
 impl mod_api::prelude::EntityLifetimeBackend for MenuTestHost {

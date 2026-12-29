@@ -146,6 +146,7 @@ mod fabric_resource_conditions;
 mod fabric_version;
 mod facade_abilities;
 mod facade_attributes;
+mod facade_block_position;
 mod facade_block_tags;
 mod facade_break_hand;
 mod facade_break_mode;
@@ -5556,6 +5557,8 @@ pub struct StdHost {
     /// callback receives (server, level, player, NeoForge event object) can
     /// answer from it. `None` outside [`NativeJar::run_game_listener`].
     game_event: Option<Box<events::EventFiring>>,
+    /// Block positions answered and not counted yet (`facade_block_position.rs`).
+    block_position_reads: usize,
     /// Identity of the last play login seen by this host. Clones of one JOIN share a token.
     last_client_join: Option<Arc<()>>,
     /// The client surface's registrations and current firing
@@ -5979,6 +5982,7 @@ impl StdHost {
             next_shape_extraction: 0,
             retained_shape_probes: false,
             game_event: None,
+            block_position_reads: 0,
             last_client_join: None,
             client: client_surface::ClientState::default(),
             render_objects: BTreeMap::new(),

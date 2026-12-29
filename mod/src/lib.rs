@@ -2605,13 +2605,14 @@ impl HorizonJava {
             }
             // The players' `Abilities` as they stand at this firing, for `getAbilities()`
             // (`server_facts::player_abilities`), who is an operator, for `isOp`, who holds
-            // sneak, for `isShiftKeyDown()`, and who is seen by whom, for `isInvisibleTo`. Not at
-            // a clone: whether Sunrise then reads the old body or the new one is not pinned, so
-            // the façade refuses those reads (counted).
+            // sneak, for `isShiftKeyDown()`, the block each is in, for `blockPosition()`, and who
+            // is seen by whom, for `isInvisibleTo`. Not at a clone: whether Sunrise then reads the
+            // old body or the new one is not pinned, so the façade refuses those reads (counted).
             if !matches!(lifecycle, Lifecycle::Cloned(..)) {
                 facade.player_abilities = server_facts::player_abilities(host);
                 facade.player_operators = server_facts::player_operators(host);
                 facade.player_shift_keys = server_facts::player_shift_keys(host);
+                facade.player_block_positions = server_facts::player_block_positions(host);
                 facade.player_visibility = server_facts::player_visibility(host);
             }
         }

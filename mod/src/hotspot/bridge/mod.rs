@@ -9520,6 +9520,8 @@ impl Backend {
             self.host()
                 .note_unanswered_world_call(&route.member, receiver, args);
         }
+        // Last: a count made earlier would take the position back (`facade_block_position.rs`).
+        self.host().count_block_position_reads();
         answer
     }
 

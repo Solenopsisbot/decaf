@@ -429,6 +429,119 @@ mod tests {
         env.call_method(player, "isShiftKeyDown", "()Z", &[])?.z()
     }
 
+    const BLOCK_POS: &str = "net/minecraft/core/BlockPos";
+
+    /// The same tick with these blocks.
+    fn set_blocks(blocks: &[(u128, [i32; 3])]) {
+        set_two_players(EventFacade {
+            player_block_positions: blocks.iter().copied().collect(),
+            ..EventFacade::default()
+        });
+    }
+
+    fn block_position<'l>(
+        env: &mut JNIEnv<'l>,
+        player: &JObject,
+    ) -> jni::errors::Result<JObject<'l>> {
+        env.call_method(player, "blockPosition", format!("()L{BLOCK_POS};"), &[])?
+            .l()
+    }
+
+    /// Whether the call gave no position: it threw, or its answer refuses every use (#705).
+    fn no_block(env: &mut JNIEnv, answer: jni::errors::Result<JObject>) -> bool {
+        match answer {
+            Ok(pos) if !pos.is_null() => {
+                let x = env.call_method(&pos, "getX", "()I", &[]);
+                refused(env, x)
+            }
+            answer => refused(env, answer),
+        }
+    }
+
+    fn coordinates(env: &mut JNIEnv, pos: &JObject) -> [i32; 3] {
+        ["getX", "getY", "getZ"]
+            .map(|name| env.call_method(pos, name, "()I", &[]).unwrap().i().unwrap())
+    }
+
+    /// Every count so far, and those of a block position's unknown identity.
+    fn block_counts() -> (usize, usize) {
+        with(|s| {
+            let host = s.backend.host();
+            let gaps = host
+                .unknown_host_calls()
+                .into_iter()
+                .find(|(key, _)| key == "bridge: Entity#blockPosition: object identity not known")
+                .map_or(0, |(_, count)| count);
+            (host.unknown_host_call_count(), gaps)
+        })
+    }
+
+    /// A counted read keeps its coordinates and the next one still answers. No JVM: the dispatch
+    /// alone, whose rule turns the answer of a reference call that counted into a placeholder.
+    #[test]
+    fn a_block_position_is_answered_and_its_identity_counted() {
+        const ENTITY: &str = "net/minecraft/world/entity/Entity";
+        let member = |name: &str, descriptor: &str| RouteSpec {
+            kind: RouteKind::Virtual,
+            member: MethodRef {
+                owner: ENTITY.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            },
+        };
+        let mut state = State::new(StdHost::new(), Facts::default())
+            .with_routes([
+                member("blockPosition", "()Lnet/minecraft/core/BlockPos;"),
+                member("teleportTo", "(DDD)V"),
+            ])
+            .unwrap();
+        state.ensure_models_bound().unwrap();
+        let facade = EventFacade {
+            players: vec![FacadePlayer {
+                uuid: ID,
+                name: "Alex".into(),
+                level: Some("minecraft:overworld".into()),
+                entity_id: Some(7),
+                session: 1,
+                life: 0,
+            }],
+            player_block_positions: [(ID, [-1, 64, 7])].into(),
+            ..EventFacade::default()
+        };
+        let firing = EventFiring::new(
+            GameEvent::ServerTickEnd,
+            facade.into(),
+            EventContext::default(),
+        );
+        state.backend.host().set_game_event_firing(Some(firing));
+        let alex = Value::Host(HostRef::new(
+            HostKind::GameEntity,
+            format!("game/player/{ID:032x}/1.0/7"),
+        ));
+        let read = Arc::clone(state.route(0).unwrap());
+        for reads in 1..=3 {
+            let answer = state.backend.dispatch(&read, Some(&alex), &[], &[]);
+            let Ok(Value::Host(pos)) = answer else {
+                panic!("read {reads} was not answered");
+            };
+            assert_eq!(pos.key(), "block-pos/-1,64,7");
+            assert_eq!(state.backend.host().unknown_host_call_count(), reads);
+        }
+        // The game never gets this call, so nothing reads past it, and no gap is counted.
+        let teleport = Arc::clone(state.route(1).unwrap());
+        let to = [Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)];
+        let _ = state.backend.dispatch(&teleport, Some(&alex), &to, &[]);
+        // Refused, or the placeholder of a counted call: no position either way.
+        let after = state.backend.dispatch(&read, Some(&alex), &[], &[]);
+        assert!(match &after {
+            Ok(value) => placeholder_call(value).is_some(),
+            Err(_) => true,
+        });
+        let calls = state.backend.host().unknown_host_calls();
+        let gap = "bridge: Entity#blockPosition: object identity not known";
+        assert_eq!(calls.iter().find(|(key, _)| key == gap).unwrap().1, 3);
+    }
+
     fn invisible_to(
         env: &mut JNIEnv,
         target: &JObject,
@@ -668,6 +781,29 @@ mod tests {
                 let answer = spectator(env, &sam);
                 assert!(refused(env, answer));
             }
+            // Its next one, `blockPosition()`: each player's own coordinates, and one count for
+            // each answer, whose identity nobody knows.
+            let (counted, gaps) = block_counts();
+            set_blocks(&[(ID, [-1, -64, 7]), (SAM, [30, 319, -8])]);
+            for (who, expected) in [(&alex, [-1, -64, 7]), (&sam, [30, 319, -8])] {
+                let pos = block_position(env, who).unwrap();
+                assert!(env.is_instance_of(&pos, BLOCK_POS).unwrap());
+                assert_eq!(coordinates(env, &pos), expected);
+            }
+            assert_eq!(block_counts(), (counted + 2, gaps + 2));
+            // A block the game did not give, and one after a write it never got.
+            set_blocks(&[(ID, [1, 2, 3])]);
+            let answer = block_position(env, &sam);
+            assert!(no_block(env, answer));
+            set_blocks(&[(ID, [1, 2, 3])]);
+            let pos = block_position(env, &alex).unwrap();
+            assert_eq!(coordinates(env, &pos), [1, 2, 3]);
+            let write = env.call_method(&alex, "setShiftKeyDown", "(Z)V", &[JValue::Bool(0)]);
+            refused(env, write);
+            let answer = block_position(env, &alex);
+            assert!(no_block(env, answer));
+            assert_eq!(block_counts().1, gaps + 3);
+
             // A mod's own task gets no player fact, even one the dispatch thread would.
             set_spectators(&[(ID, Some(true)), (SAM, Some(true))]);
             assert!(spectator(env, &alex).unwrap());
