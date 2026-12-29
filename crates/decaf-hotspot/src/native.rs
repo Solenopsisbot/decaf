@@ -17,6 +17,7 @@ pub fn catch<T>(body: impl FnOnce() -> T) -> Option<T> {
 #[cold]
 #[inline(never)]
 fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
+    crate::bridge::stack_window::panicked();
     // Even dropping a user-defined panic payload may unwind.
     if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
         std::mem::forget(second);
