@@ -337,12 +337,18 @@ impl StdHost {
     ///
     /// `false` while the selection is pending, incomplete or changed since it was read.
     pub(crate) fn item_components_kept(&self, item: &Value) -> bool {
+        self.item_components_kept_for(item, false)
+    }
+
+    /// The constructor's receiver check applies only to the pinned Core Lib handler.
+    pub(crate) fn item_components_kept_for(&self, item: &Value, outside_core_lib: bool) -> bool {
         let none = |_: &str| false;
         let vanilla_class = expect_ref(item)
             .and_then(|marker| jar_object::key_class(marker))
             .is_some_and(|class| class.starts_with("net/minecraft/"));
-        let constructor =
-            |mixin: &str| self.item_constructor_mixin_known(mixin, &|| !vanilla_class);
+        let constructor = |mixin: &str| {
+            self.item_constructor_mixin_known(mixin, &|| !vanilla_class && !outside_core_lib)
+        };
         !self.is_neoforge_game_classes()
             && METHODS
                 .iter()

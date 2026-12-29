@@ -375,6 +375,9 @@ pub(crate) struct BuilderSettings {
     /// The JSON of the `ItemAttributeModifiers` the last `attributes` was given, when all of it
     /// is known (`item_attributes.rs`). Not one of `entries`, so a full record keeps it too.
     item_attributes: Option<Box<str>>,
+    /// Only on a constructed item's copy of its attribute list. The JVM checked that
+    /// this receiver extends neither class whose initializer Core Lib skips.
+    pub(crate) attributes_outside_core_lib: bool,
     /// One-based serial of the original block factory builder, preserved by
     /// copy-on-write. `ofLegacyCopy` reads the source block's live properties.
     /// An ordinary registration still sees only the constructor snapshot.
@@ -455,6 +458,7 @@ impl BuilderSettings {
         if json.is_some() {
             self.unknown &= !facet::ATTRIBUTES;
         }
+        self.attributes_outside_core_lib = false;
         self.item_attributes = json;
     }
 
@@ -466,7 +470,7 @@ impl BuilderSettings {
     /// Forget every component [`Self::proves_component`] asks about.
     pub(crate) fn forget_proven_components(&mut self) {
         self.cooking_fuel = None;
-        self.item_attributes = None;
+        self.set_item_attributes(None);
     }
 
     /// The [`uncarried`] kinds the builder set.
