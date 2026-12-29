@@ -4556,6 +4556,17 @@ const NOT_DELIVERED: &str = "decaf/BlockEntityType#<valid block not delivered>()
 /// javac must emit invokevirtual on the game class, as Farmer's Delight does.
 /// Only javac sees this signature. The fixture jar contains just the mod.
 fn sign_probe(body: &str, fabric: bool, extra_mixin: bool) -> Value {
+    block_entity_type_probe(body, fabric, extra_mixin, None)
+}
+
+/// `widener` is the body of the mod's access widener. The stub has the field as Loom's widened jar
+/// does.
+fn block_entity_type_probe(
+    body: &str,
+    fabric: bool,
+    extra_mixin: bool,
+    widener: Option<&str>,
+) -> Value {
     let inputs = inputs();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -4563,6 +4574,7 @@ fn sign_probe(body: &str, fabric: bool, extra_mixin: bool) -> Value {
         &root.join("BlockEntityType.java"),
         r#"package net.minecraft.world.level.block.entity;
 public class BlockEntityType<T extends BlockEntity> {
+    public java.util.Set<net.minecraft.world.level.block.Block> validBlocks;
     public native void addValidBlock(net.minecraft.world.level.block.Block block);
     public native boolean isValid(net.minecraft.world.level.block.state.BlockState state);
 }"#,
@@ -4608,6 +4620,13 @@ public class Edit {
         files.push((
             "edit.json".into(),
             br#"{"required":true,"package":"fx.mixin","mixins":["Edit"]}"#.to_vec(),
+        ));
+    }
+    if let Some(widener) = widener {
+        meta["accessWidener"] = json!("probe.accesswidener");
+        files.push((
+            "probe.accesswidener".into(),
+            format!("accessWidener v2 official\n{widener}").into_bytes(),
         ));
     }
     javac(
@@ -4711,6 +4730,189 @@ fn vanilla_sign_additions_require_the_exact_extension_and_key() {
         assert_eq!(sign_count(&r, ADD_VALID), 1, "{body}: {}", r["failed"]);
         assert_eq!(probe_results(&r), [false]);
     }
+}
+
+const VALID_BLOCKS: &str =
+    "net/minecraft/world/level/block/entity/BlockEntityType#validBlocks:Ljava/util/Set;";
+const EXPOSED: &str = "decaf/BlockEntityType#<valid blocks exposed>()V";
+const SET_NOT_DELIVERED: &str = "decaf/BlockEntityType#<valid blocks not delivered>()V";
+
+/// Friends & Foes' two lines.
+const OPEN_VALID_BLOCKS: &str = "accessible field net/minecraft/world/level/block/entity/BlockEntityType validBlocks Ljava/util/Set;
+mutable field net/minecraft/world/level/block/entity/BlockEntityType validBlocks Ljava/util/Set;
+";
+
+fn beehive_probe(body: &str, fabric: bool, extra_mixin: bool) -> Value {
+    let body = format!("var type = BlockEntityTypes.BEEHIVE;\n{body}");
+    block_entity_type_probe(&body, fabric, extra_mixin, Some(OPEN_VALID_BLOCKS))
+}
+
+/// The four rows a probe of the set may count: the widened sites, the answered reads, the kept
+/// writes, and `addValidBlock`.
+fn beehive_counts(r: &Value) -> [u64; 4] {
+    [VALID_BLOCKS, EXPOSED, SET_NOT_DELIVERED, ADD_VALID].map(|row| sign_count(r, row))
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn the_beehive_set_is_read_copied_and_stored_as_the_same_objects() {
+    // `FriendsAndFoesBlockEntityTypes.lateInit`, with its steps checked.
+    let r = beehive_probe(
+        r#"
+        var added = Registry.register(BuiltInRegistries.BLOCK, id, new BeehiveBlock(props));
+        java.util.Set<Block> first = type.validBlocks;
+        if (first.getClass() != java.util.HashSet.class || first.size() != 2) throw new AssertionError("set");
+        if (!first.contains(Blocks.BEE_NEST) || !first.contains(Blocks.BEEHIVE)) throw new AssertionError("vanilla");
+        if (first.contains(added)) throw new AssertionError("added");
+        if (type.validBlocks != first) throw new AssertionError("identity");
+        java.util.Set<Block> valid = new java.util.HashSet<>(type.validBlocks);
+        valid.addAll(java.util.stream.Stream.of(added).filter(block -> block instanceof BeehiveBlock)
+            .collect(java.util.stream.Collectors.toSet()));
+        type.validBlocks = valid;
+        if (type.validBlocks != valid || valid.size() != 3) throw new AssertionError("stored");
+        if (!valid.contains(Blocks.BEE_NEST) || !valid.contains(added)) throw new AssertionError("copied");
+        if (first.size() != 2) throw new AssertionError("copy is not separate");"#,
+        true,
+        false,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beehive_counts(&r),
+        [0, 4, 1, 0],
+        "{}",
+        r["unknown_host_calls"]
+    );
+
+    // A change through the reference is there on the next read. A missing receiver throws before
+    // anything is asked or counted.
+    let r = beehive_probe(
+        r#"
+        var added = Registry.register(BuiltInRegistries.BLOCK, id, new BeehiveBlock(props));
+        type.validBlocks.add(added);
+        if (!type.validBlocks.contains(added)) throw new AssertionError("alias");
+        net.minecraft.world.level.block.entity.BlockEntityType<?> none = null;
+        try {
+            none.validBlocks.size();
+            throw new AssertionError("read");
+        } catch (NullPointerException expected) {}
+        try {
+            none.validBlocks = new java.util.HashSet<>();
+            throw new AssertionError("write");
+        } catch (NullPointerException expected) {}
+        if (type.validBlocks.size() != 3) throw new AssertionError("size");"#,
+        true,
+        false,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beehive_counts(&r),
+        [0, 3, 0, 0],
+        "{}",
+        r["unknown_host_calls"]
+    );
+}
+
+/// Farmer's Delight adds to the signs before Friends & Foes reads BEEHIVE's set.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn accesses_of_another_type_count_and_leave_the_beehive_set_known() {
+    let r = beehive_probe(
+        r#"
+        var block = Registry.register(BuiltInRegistries.BLOCK, id, new Block(props));
+        sign.addValidBlock(block);
+        var unread = sign.validBlocks;
+        BlockEntityTypes.CHEST.validBlocks = new java.util.HashSet<>();
+        if (type.validBlocks.size() != 2) throw new AssertionError("size");"#,
+        true,
+        false,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beehive_counts(&r),
+        [2, 1, 0, 0],
+        "{}",
+        r["unknown_host_calls"]
+    );
+    assert_eq!(sign_count(&r, NOT_DELIVERED), 1);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn the_beehive_set_is_not_answered_once_it_may_have_changed_unseen() {
+    // The setup, and what it and the read after it count.
+    for (before, fabric, hook, counts) in [
+        (
+            "type.addValidBlock(new BeehiveBlock(props));",
+            true,
+            false,
+            [1, 0, 0, 1],
+        ),
+        // An answered read does not outlive an unseen change either.
+        (
+            "type.validBlocks.size(); type.addValidBlock(new BeehiveBlock(props));",
+            true,
+            false,
+            [1, 1, 0, 1],
+        ),
+        ("type.validBlocks = null;", true, false, [2, 0, 0, 0]),
+        (
+            "type.validBlocks = java.util.Set.of();",
+            true,
+            false,
+            [2, 0, 0, 0],
+        ),
+        // A kept write before a lost one.
+        (
+            "type.validBlocks = new java.util.HashSet<>(); type.validBlocks = new java.util.LinkedHashSet<>();",
+            true,
+            false,
+            [2, 0, 1, 0],
+        ),
+        (
+            r#"try {
+                net.minecraft.world.level.block.entity.BlockEntityType.class
+                    .getDeclaredField("validBlocks").setAccessible(true);
+            } catch (Throwable refused) {}"#,
+            true,
+            false,
+            [1, 0, 0, 0],
+        ),
+        ("", true, true, [1, 0, 0, 0]),
+        ("", false, false, [1, 0, 0, 0]),
+    ] {
+        let r = beehive_probe(&format!("{before}\ntype.validBlocks.size();"), fabric, hook);
+        assert_eq!(
+            beehive_counts(&r),
+            counts,
+            "{before}: {}",
+            r["unknown_host_calls"]
+        );
+        assert_eq!(probe_results(&r), [false], "{before}");
+        assert!(
+            r["failed"]
+                .to_string()
+                .contains("BlockEntityType#validBlocks"),
+            "{before}: {}",
+            r["failed"]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn the_beehive_set_stays_closed_without_a_widener() {
+    let r = block_entity_type_probe(
+        r#"
+        try {
+            BlockEntityTypes.BEEHIVE.validBlocks.size();
+            throw new AssertionError("open");
+        } catch (IllegalAccessError expected) {}"#,
+        true,
+        false,
+        None,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(beehive_counts(&r), [0; 4], "{}", r["unknown_host_calls"]);
 }
 
 fn conflict_jar(

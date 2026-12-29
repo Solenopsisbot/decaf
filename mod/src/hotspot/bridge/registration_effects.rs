@@ -211,6 +211,7 @@ impl Backend {
     /// `poi_types.rs`: a call that may write `PoiTypes`' map unseen ends what its entries say.
     /// `block_enums.rs`: so does one that writes `BlockFamilies`' map. `registry_keys.rs`: and one
     /// that may take an id out of a registry, `registry_views.rs`: or put one in. `dispenser.rs`: and one that may register the brush.
+    /// `valid_blocks.rs`: and one that may change BEEHIVE's set.
     pub(super) fn note_poi_map_exposed(&mut self, member: &MethodRef) {
         if super::poi_types::exposes(member) {
             self.poi_map_exposed = true;
@@ -229,6 +230,9 @@ impl Backend {
         }
         if super::dispenser::exposes(member) {
             self.brush_behavior_exposed = true;
+        }
+        if super::valid_blocks::changes(member) {
+            self.valid_blocks_unseen = true;
         }
     }
 
@@ -298,7 +302,13 @@ impl State {
         }
         let unseen = self.backend.poi_map_exposed;
         let brush_unseen = self.backend.brush_behavior_exposed;
+        let set_unseen = self.backend.valid_blocks_unseen;
         self.backend.note_hooked_route_entry(&route);
+        if !set_unseen && super::valid_blocks::adds(&route.member) {
+            // `boxed_answer` marks it, unless the receiver turns out to be another type.
+            self.backend.valid_blocks_unseen = false;
+            self.backend.valid_block_add_open = true;
+        }
         if !brush_unseen && super::dispenser::registers(&route.member) {
             // `boxed_answer` marks it, unless the item turns out to be another one.
             self.backend.brush_behavior_exposed = false;

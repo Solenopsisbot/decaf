@@ -297,6 +297,14 @@ Fabric API's `BlockItemTracker` makes the same call for every `BlockItem` regist
 
 The constructor stores a lambda that captures nothing, so every builder starts with the same object. `Tweaks.counted` asks `Bridge.blockDrops` before it counts a tweaker-opened read of the field (Core Lib keeps the function in its own block classes). The answer is that object while the builder has all its rows, saw no `noLootTable`, `overrideLootTable`, `ofFullCopy` or unknown call, was made after the last counted access of a builder's field, and no selected Mixin may store the field. Its class and `get` stay counted.
 
+#### `BlockEntityType.validBlocks` of `BEEHIVE`
+
+Friends & Foes opens the field with an access widener, copies the set of `BlockEntityTypes.BEEHIVE`, adds its own beehives and stores the copy. `Tweaks.counted` asks `Bridge.validBlocks` or `Bridge.putValidBlocks` before it counts such a site. For BEEHIVE alone, the first read makes the `HashSet` of `Blocks.BEE_NEST` and `Blocks.BEEHIVE` that Fabric API's constructor hook leaves in the field. Later reads answer the same object, or the `HashSet` a mod stored.
+
+This needs a main entrypoint before the registry freeze, the pinned Fabric surface, Fabric's `BlockEntityTypeMixin` and no unaudited Mixin on the class, and a selection that leaves the BEEHIVE field, both blocks and the `hashCode` and `equals` of their classes alone.
+
+The game sees none of a mod's changes. Each answered read therefore counts `decaf/BlockEntityType#<valid blocks exposed>()V`, and each kept write `<valid blocks not delivered>`. `isValid` and `addValidBlock` of BEEHIVE count as before. After an `addValidBlock` that may be on BEEHIVE, any counted or refused reflective access, an unanswered access to the field, or a write that is not kept, the field may differ from the kept object, and every later access counts for the rest of the session (`bridge/valid_blocks.rs`). All other types count as before.
+
 #### Which calls refused a placement
 
 A `getStateForPlacement` or `updateShape` run that counted a call is refused, even when the mod ignored what the call answered. The reason then names the calls:

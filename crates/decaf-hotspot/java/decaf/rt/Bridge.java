@@ -315,6 +315,19 @@ public final class Bridge {
     public static native Object blockDrops(Object builder);
 
     /**
+     * The set {@code BlockEntityTypes.BEEHIVE} holds in {@code validBlocks}, the same object on each
+     * read, when {@code type} is that type and nothing may have changed the field unseen. Null when
+     * the read is to be counted.
+     */
+    public static native Object validBlocks(Object type);
+
+    /**
+     * Keep {@code set} as what {@link #validBlocks} answers. False when the write is to be counted:
+     * another type, a set that is no {@code HashSet}, or a field that may have changed unseen.
+     */
+    public static native boolean putValidBlocks(Object type, Object set);
+
+    /**
      * {@link decaf.rt.placeholder.BlockItemRows}: keep {@code item} as the item of the mod's own
      * {@code block}. Whether that block is known to have had no row; an operand the bridge does
      * not model is refused.

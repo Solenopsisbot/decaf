@@ -73,6 +73,7 @@ pub(crate) mod stack_window;
 mod state_predicates;
 mod stream_captures;
 mod transfer;
+mod valid_blocks;
 mod vanilla_statics;
 mod vec3_values;
 mod voxel_shapes;
@@ -196,6 +197,8 @@ pub struct State {
     stream_leaves: HashMap<i64, (Value, GlobalRef)>,
     /// The potion's `craftingRemainingItem`, for the verified BCLib accessor only.
     potion_remainder: item_templates::Remainder,
+    /// What BEEHIVE's `validBlocks` holds, once a mod read or stored it (`valid_blocks.rs`).
+    beehive_valid_blocks: Option<GlobalRef>,
     /// How many lambdas have crossed into the host.
     lambdas_crossed: usize,
     /// The key of each crossed lambda whose handle is still live, by handle.
@@ -617,6 +620,11 @@ pub struct Backend {
     /// The boxed call being answered registers a dispenser behavior, and its item is not known yet
     /// (`State::boxed_answer`).
     brush_register_open: bool,
+    /// Something may have changed BEEHIVE's `validBlocks` unseen (`valid_blocks.rs`). Never cleared.
+    valid_blocks_unseen: bool,
+    /// The boxed call being answered is an `addValidBlock`, and its receiver is not known to be
+    /// another type (`State::boxed_answer`).
+    valid_block_add_open: bool,
     /// Something called `BlockFamilies.familyBuilder`, so its map may hold families
     /// `block_enums.rs` does not know. Never cleared.
     block_family_added: bool,
@@ -1955,6 +1963,11 @@ impl Refusal {
         let stored = refused_store(&self.text)
             .and_then(|id| state.routes.get(id))
             .map(|route| route.member.clone());
+        if valid_blocks::refusal_hides(&self.text)
+            || stored.as_ref().is_some_and(valid_blocks::changes)
+        {
+            state.backend.valid_blocks_unseen = true;
+        }
         // A mod that reached for an interface only a woven Mixin gives has asked for a change
         // the host must know of (`StdHost::note_unwoven_interface`). It counts nothing.
         if let Some(session) = state.backend.session.as_mut()
@@ -2620,6 +2633,8 @@ impl State {
             registry_writes: registry_views::Writes::default(),
             brush_behavior_exposed: false,
             brush_register_open: false,
+            valid_blocks_unseen: false,
+            valid_block_add_open: false,
             block_family_added: false,
             facts: Arc::clone(&facts),
         };
@@ -2645,6 +2660,7 @@ impl State {
             enum_values: HashMap::new(),
             stream_leaves: HashMap::new(),
             potion_remainder: item_templates::Remainder::Initial,
+            beehive_valid_blocks: None,
             lambdas_crossed: 0,
             live_lambdas: HashMap::new(),
             attachment_handlers: HashMap::new(),
@@ -8155,6 +8171,10 @@ impl State {
         if std::mem::take(&mut self.backend.brush_register_open) {
             // Its item may be the brush.
             self.backend.brush_behavior_exposed = true;
+        }
+        if std::mem::take(&mut self.backend.valid_block_add_open) {
+            // Its receiver may be BEEHIVE, and no addition to that one is kept.
+            self.backend.valid_blocks_unseen = true;
         }
         if std::mem::take(&mut self.backend.poi_register_open)
             && !matches!(answer, Ok(Produced::PoiType(_)))
@@ -15717,6 +15737,16 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "blockDrops",
             "(Ljava/lang/Object;)Ljava/lang/Object;",
             default_drops::block_drops as *mut std::ffi::c_void,
+        ),
+        native(
+            "validBlocks",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            valid_blocks::read as *mut std::ffi::c_void,
+        ),
+        native(
+            "putValidBlocks",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            valid_blocks::put as *mut std::ffi::c_void,
         ),
         native(
             "putBlockItemRow",

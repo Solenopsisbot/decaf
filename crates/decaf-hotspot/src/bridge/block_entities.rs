@@ -31,7 +31,8 @@
 //!     intrusive holder (a client) it keeps its count, and so does `builtInRegistryHolder()`.
 //! * A direct `addValidBlock` on vanilla `SIGN` or `HANGING_SIGN` can return before the freeze
 //!   under the audited Fabric extension. The block must be an identity key. Each addition counts
-//!   as undelivered. There is no inferred vanilla set and `isValid` remains unanswered.
+//!   as undelivered. There is no inferred vanilla set and `isValid` remains unanswered. A widened
+//!   access to the set of `BEEHIVE` is `valid_blocks.rs`'s.
 
 use super::*;
 use horizon_native_java::MethodRef;
@@ -2623,6 +2624,7 @@ impl State {
         let Some(receiver) = receiver else {
             return Ok(None);
         };
+        self.settle_valid_block_add(r, receiver);
         let extended_targeted = self.mixin_targeted(env, &[EXTENDED])?
             || !owner_known(env, EXTENDED)
             || self.backend.host().entity_owner_hooked(EXTENDED);
@@ -2841,7 +2843,7 @@ impl State {
             )
             && !fabric_type_targeted
             && self.before_freeze
-            && self.vanilla_sign_extension_known(env)
+            && self.fabric_valid_blocks_known(env)
         {
             let block = env.get_object_array_element(args.unwrap(), 0)?;
             if block.is_null() {
@@ -2981,10 +2983,10 @@ impl State {
         self.count_entity_call(r)
     }
 
-    // The constructor audit allows a subset. For a vanilla sign we also
+    // The constructor audit allows a subset. For a vanilla type we also
     // need the pinned Fabric Mixin that installs the mutable set and the
     // method itself to be present in the settled selection.
-    fn vanilla_sign_extension_known(&mut self, env: &mut JNIEnv) -> bool {
+    pub(super) fn fabric_valid_blocks_known(&mut self, env: &mut JNIEnv) -> bool {
         let host = self.backend.host();
         owner_known(env, OWNER)
             && host.entity_mixins(OWNER).is_some_and(|edits| {
