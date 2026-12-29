@@ -91,7 +91,11 @@ public final class Oracle {
             Object candidate;
             if (kind.equals("plain")) {
                 Path jar = Path.of(args[i++]).toRealPath();
-                candidate = createPlain.invoke(null, List.of(jar), meta, false, List.of());
+                // ModDiscoverer copies the finder's paths to an ArrayList before ModScanTask
+                // creates a candidate. ModOriginImpl exposes that very list to the mod.
+                List<Path> paths = new ArrayList<>(1);
+                paths.add(jar);
+                candidate = createPlain.invoke(null, paths, meta, false, List.of());
             } else {
                 Object parentMeta = parse.invoke(null, new ByteArrayInputStream(Files.readAllBytes(Path.of(args[i++]))),
                         name + "-parent", new ArrayList<String>(), versionOverrides, depOverrides, false);

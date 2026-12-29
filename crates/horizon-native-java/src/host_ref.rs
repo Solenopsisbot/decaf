@@ -535,6 +535,10 @@ pub enum HostKind {
     /// for the two lookups, the name asked and a serial. The bridge answers it with real JDK zip
     /// file system paths over that jar.
     FabricExactRoot,
+    /// HotSpot's exact `ModOriginImpl#getPaths()` list of a placed root jar (`fabric_exact.rs`):
+    /// values the mod id and the presented jar path. The bridge answers it with the one mutable
+    /// JDK `ArrayList` the origin holds, which Java owns once it is handed out.
+    FabricExactOriginPaths,
     /// HotSpot's exact `CustomValueImpl$*` (`fabric_exact.rs`): key is `["bool", "true"|"false"]`
     /// or `["null"]` for the three global singletons, or `["obj"|"arr"|"str"|"num", id, ptr]` for
     /// a mod's own JSON node. Crosses as the exact `CustomValueImpl$*` shim class, pinned for the
@@ -2346,6 +2350,16 @@ const KINDS: &[KindInfo] = &[
         // HotSpot's bridge builds itself, never a shim.
         class: ClassRule::Unknown {
             declared: crate::fabric_exact::root_types,
+        },
+        canonical: always_canonical,
+        methods: &crate::fabric_exact::PROVIDES_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactOriginPaths,
+        tag: "fxop",
+        // A JDK `ArrayList` that HotSpot's bridge keeps, never a shim.
+        class: ClassRule::Unknown {
+            declared: crate::fabric_exact::origin_paths_types,
         },
         canonical: always_canonical,
         methods: &crate::fabric_exact::PROVIDES_METHODS,

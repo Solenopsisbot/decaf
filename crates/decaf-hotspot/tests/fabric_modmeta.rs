@@ -902,6 +902,129 @@ public class Counted implements DedicatedServerModInitializer {
     );
 }
 
+/// `ModOriginImpl.getPaths()` end to end on HotSpot: Xaero's jar lookup, the list against the zip
+/// root, and what stays unanswered. Fabric's `toString()` and first root opening read the same
+/// mutable list, so each refuses after a mod changes it. The real loader's own answers are
+/// compared line by line by the test above (`Lines.java`).
+#[test]
+fn a_root_jars_origin_paths_are_one_mutable_list_of_the_presented_jar() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("origin-paths");
+    let get_paths = "net/fabricmc/loader/impl/metadata/ModOriginImpl#getPaths()Ljava/util/List;";
+    let changed = "a mod changed the origin path list of origin_paths";
+    let cases = [
+        (
+            "known",
+            r#"
+        if (origin.getKind() != ModOrigin.Kind.PATH) throw new AssertionError("kind");
+        Path path = (Path) origin.getPaths().get(0);
+        if (!path.getFileName().toString().endsWith(".jar")
+                || !path.toFile().getPath().equals("/horizon/game/mods/known.jar"))
+            throw new AssertionError("jar " + path);
+        if (origin.getPaths() != self.getOrigin().getPaths()
+                || origin.getPaths().getClass() != java.util.ArrayList.class)
+            throw new AssertionError("list");
+        Path root = self.getRootPaths().get(0);
+        if (root.getClass() == path.getClass() || root.equals(path) || root.getFileName() != null)
+            throw new AssertionError("zip root");
+        if (!origin.toString().equals(path.toString())) throw new AssertionError("text");"#,
+            None,
+            "",
+        ),
+        (
+            "text",
+            "origin.getPaths().clear(); kept = origin.toString();",
+            None,
+            changed,
+        ),
+        (
+            "roots",
+            "origin.getPaths().set(0, Path.of(\"/other.jar\")); kept = self.getRootPaths();",
+            None,
+            changed,
+        ),
+        (
+            "opened",
+            // Roots Fabric already opened are cached, so a later change does not reach them.
+            "Object before = self.getRootPaths(); origin.getPaths().clear();\
+             if (before != self.getRootPaths()) throw new AssertionError(\"roots\");",
+            None,
+            "",
+        ),
+        (
+            "nested",
+            "kept = FabricLoader.getInstance().getModContainer(\"origin_child\").get()\
+             .getOrigin().getPaths();",
+            Some(get_paths),
+            "",
+        ),
+    ];
+    for (name, body, count, refusal) in cases {
+        let src = work.0.join(name);
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("Paths.java"),
+            format!(
+                r#"package probe;
+import java.nio.file.Path;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.metadata.ModOrigin;
+public class Paths implements ModInitializer {{
+    public static Object kept;
+    @Override public void onInitialize() {{
+        var self = FabricLoader.getInstance().getModContainer("origin_paths").get();
+        var origin = self.getOrigin();
+        {body}
+    }}
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let classes = src.join("classes");
+        javac(
+            &["-cp", inputs.loader.to_str().unwrap()],
+            &[src.join("Paths.java")],
+            &classes,
+        );
+        let child = jar(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"origin_child","version":"1.0.0"}"#.to_vec(),
+        )]);
+        let path = src.join(format!("{name}.jar"));
+        fs::write(
+            &path,
+            jar(&[
+                (
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"origin_paths","version":"1.0.0","jars":[{"file":"child.jar"}],"entrypoints":{"main":["probe.Paths"]}}"#.to_vec(),
+                ),
+                ("child.jar", child),
+                (
+                    "probe/Paths.class",
+                    fs::read(classes.join("probe/Paths.class")).unwrap(),
+                ),
+            ]),
+        )
+        .unwrap();
+        let report = launch(&inputs, "main", &[path]);
+        let text = report.to_string();
+        assert!(text.contains("probe.Paths"), "{name}: {report}");
+        assert!(!text.contains("AssertionError"), "{name}: {report}");
+        let counts: BTreeMap<String, u64> = count.into_iter().map(|c| (c.to_owned(), 1)).collect();
+        assert_eq!(counted(&report), counts, "{name}: {report}");
+        if !refusal.is_empty() {
+            assert_ne!(report["verdict"], "ran-clean", "{name}: {report}");
+            assert!(text.contains(refusal), "{name}: {report}");
+        } else if count.is_none() {
+            assert_eq!(report["verdict"], "ran-clean", "{name}: {report}");
+        }
+    }
+}
+
 /// Review round 4, end to end: a nested jar whose entry name Fabric picks by a discovery
 /// thread race. `pa` nests `leaf` at `from-pa.jar`; `carrier` nests `pb 1.0.0`, which nests the
 /// same `leaf` bytes at another name; the root `pb 2.0.0` wins, so `pb 1.0.0` is dropped and
