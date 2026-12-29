@@ -933,7 +933,7 @@ fn a_root_jars_origin_paths_are_one_mutable_list_of_the_presented_jar() {
         alias.getOrigin().getPaths().add(path);
         if (!origin.toString().equals(path.toString())) throw new AssertionError("restored");
         Path root = self.getRootPaths().get(0);
-        if (root.getClass() == path.getClass() || root.equals(path) || root.getFileName() != null)
+        if (((Object) root).getClass() == ((Object) path).getClass() || root.equals(path) || root.getFileName() != null)
             throw new AssertionError("zip root");
         if (!origin.toString().equals(path.toString())) throw new AssertionError("text");"#,
             None,
