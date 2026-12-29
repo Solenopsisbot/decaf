@@ -98,6 +98,9 @@ const COLLECT: &str = "DECAF_HOTSPOT_COLLECT";
 const OWNER_STACK: usize = 32 * 1024 * 1024;
 /// An explicit per-pack start deadline in seconds. No effect on later listener or shutdown waits.
 const START_SECONDS: &str = "DECAF_HOTSPOT_START_SECONDS";
+/// Only an explicit per-pack override may wait this long. Large cold starts can exceed five
+/// minutes on the game thread even while entrypoints are still progressing.
+const MAX_START_SECONDS: u64 = 600;
 /// Opt-in: while the game waits for a pack's start, log how far it is every this many seconds.
 const START_PROGRESS_SECONDS: &str = "DECAF_HOTSPOT_START_PROGRESS_SECONDS";
 /// How long the game normally waits for a pack's start: the interpreter's per-jar bound for the jar's own
@@ -141,9 +144,9 @@ fn start_budget(env: Env<'_>, default: Duration) -> Result<Duration, String> {
         return Ok(default);
     };
     match value.parse::<u64>() {
-        Ok(seconds @ 1..=300) => Ok(Duration::from_secs(seconds)),
+        Ok(seconds @ 1..=MAX_START_SECONDS) => Ok(Duration::from_secs(seconds)),
         _ => Err(format!(
-            "{START_SECONDS} must be a whole number of seconds from 1 to 300"
+            "{START_SECONDS} must be a whole number of seconds from 1 to {MAX_START_SECONDS}"
         )),
     }
 }
@@ -3742,10 +3745,16 @@ mod tests {
                 START_BUDGET,
             )
         };
-        for (text, seconds) in [("1", 1), ("180", 180), ("300", 300)] {
+        for (text, seconds) in [
+            ("1", 1),
+            ("180", 180),
+            ("300", 300),
+            ("301", 301),
+            ("600", 600),
+        ] {
             assert_eq!(read(text), Ok(Duration::from_secs(seconds)));
         }
-        for bad in ["", "0", "-1", "1.2", "301", "18446744073709551616"] {
+        for bad in ["", "0", "-1", "1.2", "601", "18446744073709551616"] {
             assert!(read(bad).unwrap_err().contains(START_SECONDS), "{bad}");
         }
     }
@@ -3837,7 +3846,7 @@ mod tests {
                 .contains(START_SECONDS)
         );
         assert!(state.refused.is_empty() && state.jars.is_empty());
-        let (result, state) = start(&[(ENGINE, "hotspot"), (START_SECONDS, "301")], main());
+        let (result, state) = start(&[(ENGINE, "hotspot"), (START_SECONDS, "601")], main());
         assert!(result.is_ok());
         assert_eq!(state.refused.len(), 1);
         assert!(

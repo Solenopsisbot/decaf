@@ -209,7 +209,10 @@ running. Reading it makes no JVM or host call, and the start budget is unchanged
 **The start budget.** By default the game thread waits up to `START_BUDGET`, the interpreter's per-jar
 `JAR_BUDGET` (30 s) for the jar's own code, plus 30 s for the resolver, JVM creation and class loading
 on a cold archive. For a large pack, set `DECAF_HOTSPOT_START_SECONDS=180` to give the whole
-pack three minutes. Values must be whole seconds from 1 through 300. An invalid value makes
+pack three minutes. Values must be whole seconds from 1 through 600. Use the upper end only
+for a large pack that shows continuing progress at five minutes. This setting keeps the game
+thread waiting for up to ten minutes if a mod stalls. The default remains 60 seconds.
+An invalid value makes
 `auto` decline before JVM startup and `hotspot` refuse the pack. Resolution and entrypoints
 share one deadline. Listener, shutdown and interpreter time limits stay the same. A longer
 deadline can hold up the game thread for that full interval. When it expires the engine
