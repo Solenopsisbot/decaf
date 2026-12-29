@@ -756,12 +756,7 @@ public final class Placeholders {
         if (call.equals(CLIMATE_CODEC)) return makeClimateList(key, call, source);
         if (call.equals(RANGE_CODEC)) return makeRange(key, call, source, epoch);
         if (call.equals(COMPACT_CODEC)) return makeCompactList(key, call, source);
-        if (call.equals(FIXED_HOLDER)) {
-            Object result = make("com/mojang/serialization/Codec", key, call, false);
-            if (result != null) captures(result, new FixedHolder(result, source,
-                    new WeightScope(epoch, new WeakReference<>(Driver.loader))));
-            return result;
-        }
+        if (call.equals(FIXED_HOLDER)) return makeFixedHolder(key, call, source, epoch);
         if (call.equals(HOLDER_SET_CHECK)) return makeNonEmptyHolderSet(key, call, source);
         if (call.equals(EFFECT_CODEC)) return makeEffectCodec(key, call, source);
         // RecordCodecBuilder.mapCodec's result: a non-null MapCodec, whose final forGetter
@@ -799,6 +794,17 @@ public final class Placeholders {
                     WEIGHTED_SCOPES.put(new Mark(result, UNMARKED), scope);
                 }
             }
+            return result;
+        } catch (Exception | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    private static Object makeFixedHolder(String key, String call, Object source, long epoch) {
+        try {
+            Object result = make("com/mojang/serialization/Codec", key, call, false);
+            if (result != null) captures(result, new FixedHolder(result, source,
+                    new WeightScope(epoch, new WeakReference<>(Driver.loader))));
             return result;
         } catch (Exception | LinkageError unavailable) {
             return null;
