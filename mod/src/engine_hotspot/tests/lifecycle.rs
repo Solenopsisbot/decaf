@@ -28,6 +28,9 @@ struct TestHost {
     world: Option<PathBuf>,
     /// The server-data stack is there: it holds every file opened and two weapon files.
     server_data: bool,
+    weapons: std::collections::BTreeMap<mod_api::Identifier, Vec<u8>>,
+    probe_key: Option<mod_api::ItemKey>,
+    probe_reads: std::cell::Cell<usize>,
 }
 
 impl TestHost {
@@ -39,6 +42,9 @@ impl TestHost {
             finish: Finish::Complete,
             world: None,
             server_data: false,
+            weapons: Default::default(),
+            probe_key: None,
+            probe_reads: Default::default(),
         }
     }
     fn report(&self) -> serde_json::Value {
@@ -101,8 +107,13 @@ impl mod_api::prelude::ResourcesHost for TestHost {
     fn open_resource(
         &self,
         _: mod_api::PackType,
-        _: &mod_api::Identifier,
+        id: &mod_api::Identifier,
     ) -> Result<Option<Box<dyn std::io::Read + '_>>, mod_api::ResourceOpenError> {
+        if self.server_data
+            && let Some(bytes) = self.weapons.get(id)
+        {
+            return Ok(Some(Box::new(bytes.as_slice())));
+        }
         Ok(self
             .server_data
             .then(|| Box::new(&b"{}"[..]) as Box<dyn std::io::Read>))
@@ -116,6 +127,9 @@ impl mod_api::prelude::ResourcesHost for TestHost {
         let ids: &[&str] = match folder {
             _ if !self.server_data => &[],
             "damage_type" => &["minecraft:damage_type/generic.json"],
+            "weapon_attributes" if !self.weapons.is_empty() => {
+                return self.weapons.keys().cloned().collect();
+            }
             "weapon_attributes" => &[
                 "bettercombat:weapon_attributes/axe.json",
                 "minecraft:weapon_attributes/iron_sword.json",
@@ -137,7 +151,24 @@ impl mod_api::prelude::EntitiesHost for TestHost {
             .find(|level| level.dimension_id() == dimension)
     }
 }
-mod_api::impl_host_areas!(TestHost, except(config, entities, keys, resources));
+impl mod_api::prelude::ItemsHost for TestHost {
+    fn item_key(&self, id: &mod_api::Identifier) -> Option<mod_api::ItemKey> {
+        self.probe_reads.set(self.probe_reads.get() + 1);
+        self.probe_key
+            .filter(|_| id.as_str() == "minecraft:iron_axe")
+    }
+
+    fn item_default_component(&self, key: mod_api::ItemKey, id: &str) -> Option<mod_api::Tag> {
+        self.probe_reads.set(self.probe_reads.get() + 1);
+        assert_eq!(Some(key), self.probe_key);
+        Some(match id {
+            "minecraft:max_stack_size" => mod_api::Tag::Int(1),
+            "minecraft:attribute_modifiers" => mod_api::Tag::List(vec![]),
+            _ => unreachable!(),
+        })
+    }
+}
+mod_api::impl_host_areas!(TestHost, except(config, entities, items, keys, resources));
 impl ServerHost for TestHost {
     fn backend_mut(&mut self) -> Option<mod_api::BackendMutRef<'_>> {
         None
@@ -423,6 +454,7 @@ fn server_data_is_read_at_the_start_and_until_a_level_load_finds_it() {
                 if diagnosed {
                     let state = java.state.lock().unwrap();
                     assert_eq!(state.server_data, Readings { start, level });
+                    assert!(state.item_defaults.is_none());
                 }
             };
             report_start(host, false, false);
@@ -445,6 +477,91 @@ fn server_data_is_read_at_the_start_and_until_a_level_load_finds_it() {
         })
     };
     assert_eq!(run(true), run(false));
+}
+
+/// The full path through the mod's game hooks, using the released data but a test item host.
+/// Keep the files local to the test. Neither mod jar nor any data from them is checked in.
+#[test]
+#[ignore = "requires DECAF_BETTER_COMBAT_JAR and DECAF_FARMERS_DELIGHT_JAR"]
+fn item_component_probe_runs_only_on_verified_first_start_and_first_level() {
+    use std::io::Read;
+    let _serial = serial();
+    let mut files = std::collections::BTreeMap::new();
+    for name in ["DECAF_BETTER_COMBAT_JAR", "DECAF_FARMERS_DELIGHT_JAR"] {
+        let file = std::fs::File::open(std::env::var_os(name).expect(name)).unwrap();
+        let mut jar = zip::ZipArchive::new(file).unwrap();
+        for &(path, _) in crate::weapon_data_pack::reviewed_files() {
+            let Some(relative) = path.strip_prefix("data/") else {
+                continue;
+            };
+            let Ok(entry) = jar.by_name(path) else {
+                continue;
+            };
+            let (namespace, path) = relative.split_once('/').unwrap();
+            let key = mod_api::Identifier::from_parts(namespace, path).unwrap();
+            let mut data = Vec::new();
+            entry.take(4097).read_to_end(&mut data).unwrap();
+            assert!(files.insert(key, data).is_none());
+        }
+    }
+    assert_eq!(files.len(), 42);
+    let axe = mod_api::Identifier::parse("minecraft:iron_axe").unwrap();
+    let mut fake = mod_api::testing::FakeHost::new();
+    fake.registries.resolve_items([axe.clone()]).unwrap();
+    let key = mod_api::prelude::ItemsHost::item_key(&fake, &axe).unwrap();
+    for (verified_start, verified_level) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let listeners = vec![listener(GameEvent::ServerStarting)];
+        let (tx, rx) = mpsc::channel();
+        let log = install_mock_observed(listeners.clone(), usize::MAX, false, false, move |fire| {
+            if fire.firing.event == GameEvent::ServerStarting && !fire.slots.is_empty() {
+                tx.send(fire.firing.facade.weapon_files.clone()).unwrap();
+            }
+        });
+        exercise_mock(listeners, log, |host, java| {
+            host.server_data = true;
+            host.probe_key = Some(key);
+            let supply = |host: &mut TestHost, verified: bool| {
+                host.weapons = files.clone();
+                if !verified {
+                    host.weapons.values_mut().next().unwrap().push(b' ');
+                }
+            };
+            supply(host, verified_start);
+            report_start(host, false, false);
+            let carried = rx.try_recv().unwrap();
+            assert_eq!(carried.is_some(), verified_start);
+            if let Some(carried) = carried {
+                assert_eq!(carried.len(), files.len());
+                for ((path, bytes), (id, expected)) in carried.iter().zip(&files) {
+                    assert_eq!(path, id.as_str());
+                    assert_eq!(bytes, expected);
+                }
+            }
+            assert_eq!(
+                java.state.lock().unwrap().item_defaults.is_some(),
+                verified_start
+            );
+            // 14 key lookups and two component reads for the only known item.
+            let mut expected = if verified_start { 16 } else { 0 };
+            assert_eq!(host.probe_reads.get(), expected);
+            supply(host, verified_level);
+            mod_api::dispatch_level_load(host, OVER);
+            if verified_level {
+                expected += 16;
+            }
+            assert_eq!(host.probe_reads.get(), expected);
+            supply(host, true);
+            mod_api::dispatch_level_load(host, NETHER);
+            mod_api::dispatch_server_stopped(host, false);
+            report_start(host, false, true);
+            assert_eq!(rx.try_recv().unwrap().unwrap().len(), 42);
+            assert!(java.state.lock().unwrap().item_defaults.is_none());
+            mod_api::dispatch_level_load(host, OVER);
+            assert_eq!(host.probe_reads.get(), expected);
+        });
+    }
 }
 
 /// The verified files cross to the owner thread in the firing they are given to. The mod keeps

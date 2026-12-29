@@ -416,6 +416,7 @@ mod game_hooks;
 /// docs/hotspot/mod-integration.md). Generated and not committed; the default build never reads it.
 #[cfg(decaf_hotspot)]
 mod hotspot;
+mod item_component_probe;
 mod item_fuels;
 mod item_parts;
 mod level_random;
@@ -549,6 +550,9 @@ struct State {
     /// Whether the server-data stack was readable when those facts were read: logged, and read by
     /// nothing else (`server_data_probe.rs`).
     server_data: server_data_probe::Readings,
+    /// The canary items' default components at this server's start, where they were read: logged
+    /// again at its first level load, and read by nothing else (`item_component_probe.rs`).
+    item_defaults: Option<item_component_probe::Items>,
     /// Servers this process has started ([`State::reset_server`]): the first keeps the counted
     /// calls made since the jars' start, a later one counts from its own start.
     servers_started: u32,
@@ -1001,7 +1005,10 @@ impl Hooks for HorizonJava {
             "{LOG}: server data at server start: {}",
             server_data_probe::describe(Some(&server_data))
         );
+        let first_server = self.lock().servers_started == 0;
+        let item_defaults = item_component_probe::at_server_start(host, first_server, &server_data);
         let mut state = self.lock();
+        state.item_defaults = item_defaults;
         state.server_data = server_data_probe::Readings {
             start: Some(server_data),
             level: None,
@@ -1451,9 +1458,14 @@ impl Hooks for HorizonJava {
             state.server = Arc::new(facts);
         }
         let wants_server_data = state.server_data.wants_level();
+        let first_level = state.servers_started == 1 && state.server_data.level.is_none();
+        let item_defaults = state.item_defaults;
         drop(state);
         if wants_server_data {
             let reading = server_data_probe::read(host);
+            if first_level {
+                item_component_probe::at_first_level(host, &reading, item_defaults.as_ref());
+            }
             let mut state = self.lock();
             state.server_data.level = Some(reading);
             log::info!(
