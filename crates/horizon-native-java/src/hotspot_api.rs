@@ -3216,6 +3216,43 @@ mod tests {
     }
 
     #[test]
+    fn known_absence_waits_for_streams_on_the_same_path() {
+        for owner in ["java/io/FileReader", "java/io/FileWriter"] {
+            let mut session = held_session();
+            let stream = {
+                let mut ctx = session.enter();
+                let stream = open_stream(&mut ctx, owner, HELD).unwrap();
+                // Isolate the stat guard from the separate checks on Java deletes.
+                assert_eq!(
+                    ctx.runtime.delete_path(HELD),
+                    file_attributes::Deletion::Deleted
+                );
+                assert!(!ctx.file_known_absent("config/held.json"));
+                assert!(ctx.file_known_absent("config/sibling.json"));
+                stream
+            };
+            let mut ctx = session.enter();
+            assert!(!ctx.file_known_absent(HELD));
+            close_stream(&mut ctx, owner, &stream);
+            assert!(ctx.file_known_absent(HELD));
+        }
+    }
+
+    #[test]
+    fn known_absence_keeps_unicode_spelling_and_checks_byte_lengths() {
+        let mut session = held_session();
+        let mut ctx = session.enter();
+        assert!(ctx.file_known_absent("config/é-gone"));
+        ctx.mark_path_unknown("/horizon/game/config/é-gone");
+        assert!(!ctx.file_known_absent("config/é-gone"));
+        assert!(ctx.file_known_absent("config/e\u{301}-gone"));
+        let prefix = "é".repeat(127);
+        assert!(ctx.file_known_absent(&format!("config/{prefix}x")));
+        assert!(!ctx.file_known_absent(&format!("config/{prefix}é")));
+        assert!(!ctx.file_known_absent("config/\u{fffd}"));
+    }
+
+    #[test]
     fn known_absence_stops_after_an_unconfined_mutation() {
         let mut host = StdHost::new();
         host.declare_session_folders(&BTreeSet::from(["config/fresh".into()]))
