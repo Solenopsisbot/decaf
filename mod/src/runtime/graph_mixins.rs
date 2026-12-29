@@ -3341,6 +3341,49 @@ mod tests {
         }
     }
 
+    /// The kept shape verdicts answer for the selection they were proved from only: each one
+    /// installed later in the same session is judged again, and every closed call is counted.
+    #[test]
+    fn reinstalling_a_selection_rechecks_shape_answers() {
+        use crate::runtime::hotspot_api::Access;
+        const OPEN: [bool; 5] = [true, true, true, false, true];
+        const SHUT: [bool; 5] = [false, false, false, false, true];
+        let Some(good) = shape_launch() else { return };
+        let edited = good.with(|l| l.configs[0] = config("fast", Some("fast.EditingPlugin"), None));
+        let selected = |launch: &Launch| GameMixins::Selected(Arc::new(launch.judge().0));
+        let mut session = good.session();
+        let check = |session: &mut HostSession, open: [bool; 5], proofs: usize, why: &str| {
+            for _ in 0..2 {
+                assert_eq!(open_shape_calls(session), open, "{why}");
+                let mut ctx = session.enter();
+                let before = ctx.host_for_test().unknown_host_call_count();
+                let call = shape_method(SHAPES, "box", "(DDDDDD)Shape;");
+                let sides = [0.0, 0.0, 0.0, 1.0, 0.5, 1.0].map(Value::Float);
+                let _ = ctx.call_member(Access::Static, call, None, &sides);
+                let counted = ctx.host_for_test().unknown_host_call_count() - before;
+                assert_eq!(counted, usize::from(!open[2]), "{why}");
+                let kept = &ctx.runtime_for_test().mixin_index.shape_verdicts;
+                assert_eq!(kept.proofs(), proofs, "{why}");
+            }
+        };
+        // Both verdicts once, for all calls of all rounds.
+        check(&mut session, OPEN, 2, "pinned");
+        session.host_mut().install_game_mixins(selected(&edited));
+        check(&mut session, SHUT, 4, "an editing plugin");
+        session.host_mut().install_game_mixins(selected(&good));
+        check(&mut session, OPEN, 6, "pinned again");
+        session.host_mut().install_game_mixins(GameMixins::Pending);
+        check(&mut session, [false; 5], 6, "pending");
+        session.host_mut().install_game_mixins(selected(&good));
+        check(&mut session, OPEN, 8, "selected after pending");
+        // The launch changes its mind: pending first, then closed for the target it doubts.
+        let doubt = LaunchMixinDecisions::parse(&[format!("?\t{SHAPES}")]).unwrap();
+        session.follow_launch_mixin_decisions(doubt);
+        check(&mut session, [false; 5], 8, "changed decisions");
+        session.host_mut().install_game_mixins(selected(&good));
+        check(&mut session, SHUT, 10, "an uncertain target");
+    }
+
     /// The runtime's own index can find a plugin the prepared configs do not name. One that may
     /// edit a shape class closes the gate even through a Mixin that only adds accessors.
     #[test]

@@ -66,6 +66,10 @@
 //!
 //! The collision contexts in the same package are not geometry and are not checked.
 
+mod memo;
+
+pub(crate) use memo::ShapeVerdicts;
+
 use crate::runtime::voxel_shape::{BOOLEAN_OP, SHAPES, VOXEL_SHAPE};
 use crate::runtime::{AnnotationValue, ClassFile, Host, MethodRef, Runtime, Value};
 
@@ -373,8 +377,13 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// Whether the geometry rule is closed only by Mixins that were compared with vanilla: the
-    /// calls of [`proven_call`] are then answered all the same (module docs).
+    /// calls of [`proven_call`] are then answered all the same (module docs). Kept while what it
+    /// was proved from is installed (`memo`).
     fn shape_geometry_proven(&self) -> bool {
+        self.kept_shape_verdict(memo::Verdict::Proven, Self::prove_shape_geometry_proven)
+    }
+
+    fn prove_shape_geometry_proven(&self) -> bool {
         self.only_compared_mixins(SHAPE_GEOMETRY_CLASSES)
             && self.only_compared_mixins(&[DIRECTION_AXIS])
             && self
@@ -406,8 +415,13 @@ impl<H: Host> Runtime<'_, H> {
     /// The geometry rule (module docs): a selected Mixin may rewrite the shape package, `AABB`,
     /// `Direction$Axis` or the `Util` members the modelled bodies call. Every shape value the host
     /// holds came out of this package, so this also decides whether such a value may be handed
-    /// out at all ([`crate::runtime::hotspot_api`]'s `dispatch` backstop).
+    /// out at all ([`crate::runtime::hotspot_api`]'s `dispatch` backstop). Kept while what it was proved
+    /// from is installed (`memo`).
     pub(crate) fn shape_geometry_blocked(&self) -> bool {
+        self.kept_shape_verdict(memo::Verdict::Blocked, Self::prove_shape_geometry_blocked)
+    }
+
+    fn prove_shape_geometry_blocked(&self) -> bool {
         self.any_rewriting_mixin(SHAPE_GEOMETRY_CLASSES)
             || self.any_rewriting_mixin(&[DIRECTION_AXIS])
             || self.any_mixin_touching(&[UTIL], UTIL_CALLEES)
@@ -857,6 +871,83 @@ mod tests {
             assert!(session.enter().shape_answer_open(&create));
             assert!(session.enter().shape_answer_open(&bounds));
         }
+    }
+
+    /// Everything the kept geometry verdict was proved from makes it unusable when replaced, even
+    /// by something equal, and nothing is kept while the selection is pending. Needs no javac.
+    #[test]
+    fn a_kept_geometry_verdict_ends_with_what_it_was_proved_from() {
+        use crate::runtime::{GameMixins, LaunchMixinDecisions, RunLoader, Selection};
+        type Change = fn(&mut HostSession);
+        let changes: [(&str, Change); 9] = [
+            ("nothing before", |_| {}),
+            ("first empty decisions", |s| {
+                s.follow_launch_mixin_decisions(LaunchMixinDecisions::default());
+            }),
+            ("decisions cleared", |s| s.clear_launch_mixin_decisions()),
+            ("selection", |s| {
+                let selection = Selection::default();
+                s.host_mut()
+                    .install_game_mixins(GameMixins::Selected(selection.into()));
+            }),
+            ("equal selection", |s| {
+                let selection = Selection::default();
+                s.host_mut()
+                    .install_game_mixins(GameMixins::Selected(selection.into()));
+            }),
+            ("linked classes", |s| {
+                Arc::make_mut(&mut s.host_mut().linked_classes).bump_cache_id();
+            }),
+            ("mixin index", |s| {
+                s.enter().runtime_mut_for_test().mixin_index.cache = Arc::default();
+            }),
+            ("loader", |s| s.host_mut().run_loader = RunLoader::Fabric),
+            ("own loader classes", |s| {
+                let own = &mut s.host_mut().own_loader_classes;
+                own.insert("net/neoforged/demo/Own".into());
+            }),
+        ];
+        let create = shape_call(SHAPES, "create", BOX);
+        let ask = |session: &mut HostSession| {
+            let ctx = session.enter();
+            let open = ctx.shape_answer_open(&create);
+            let proofs = ctx.runtime_for_test().mixin_index.shape_verdicts.proofs();
+            (open, proofs)
+        };
+        let mut session =
+            HostSession::new(empty_jar(), StdHost::new(), Arc::new(Routes::default()));
+        for (i, (name, change)) in changes.into_iter().enumerate() {
+            change(&mut session);
+            assert_eq!(ask(&mut session), (true, i + 1), "{name}");
+            assert_eq!(ask(&mut session), (true, i + 1), "{name}: kept");
+        }
+
+        let host = session.host_mut();
+        host.install_game_mixins(GameMixins::Pending);
+        assert_eq!(ask(&mut session), (false, 9), "pending");
+        assert_eq!(ask(&mut session), (false, 9), "pending again");
+        let selection = GameMixins::Selected(Selection::default().into());
+        session.host_mut().install_game_mixins(selection);
+        assert_eq!(ask(&mut session), (true, 10), "selected after pending");
+
+        // The launch is not sure of a target. No earlier decisions are there to differ from, so
+        // the selection stays installed; both verdicts are proved again (blocked, not proven).
+        session.follow_launch_mixin_decisions(
+            LaunchMixinDecisions::parse(&[format!("?\t{SHAPES}")]).unwrap(),
+        );
+        assert_eq!(ask(&mut session), (false, 12), "uncertain target");
+        assert_eq!(ask(&mut session), (false, 12), "uncertain target: kept");
+        // Changed decisions take the selection away until the launch installs another.
+        session.follow_launch_mixin_decisions(LaunchMixinDecisions::default());
+        assert_eq!(ask(&mut session), (false, 12), "late change: pending");
+        let selection = GameMixins::Selected(Selection::default().into());
+        session.host_mut().install_game_mixins(selection);
+        assert_eq!(ask(&mut session), (true, 13), "late selection");
+
+        // Rebuilding the runtime must discard the old proofs even with the same selection.
+        session.collection_point().unwrap();
+        assert_eq!(ask(&mut session), (true, 1), "new runtime");
+        assert_eq!(ask(&mut session), (true, 1), "new runtime: kept");
     }
 
     const T: bool = true;
