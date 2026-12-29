@@ -664,6 +664,21 @@ public final class Carriers {
         }
     }
 
+    // The game's two records and Fabric API's builders of them, whose private fields
+    // bridge/wood_builders.rs fills as their constructors and setters do.
+    static boolean isWoodBuilderSurface() {
+        try {
+            String pkg = "net/fabricmc/fabric/api/object/builder/v1/block/type/";
+            var set = load(pkg + "BlockSetTypeBuilder");
+            var wood = load(pkg + "WoodTypeBuilder");
+            return isWoodSurface() && isShim(set) && isShim(wood)
+                    && pinnedClass(set, "8cfe8cee34739d4b9bd554dc7572144a615d5c7efb511f32830f517968a80c0b")
+                    && pinnedClass(wood, "fb31488f17fb3d5c38202c9538a28a411407f80b2996107d86196f4c549f5fb2");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // w1220-p1: the 26.3 BlockItemTags statics and their BlockItemTagId record, from the
     // pinned fdcd7c055 shims. The record's canonical constructor is plain field stores
     // (javap of the 26.3 class), so block_records.rs may restore its two components.

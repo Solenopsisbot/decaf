@@ -15,6 +15,8 @@ const GET_MEMBER: &str =
     "(Lnet/minecraft/data/BlockFamily$Variant;)Lnet/minecraft/world/level/block/Block;";
 const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorType";
 const DYE: &str = "net/minecraft/world/item/DyeColor";
+const REPRESENTABLE: &str = "net/minecraft/util/StringRepresentable";
+const ENUM_CODEC: &str = "net/minecraft/util/StringRepresentable$EnumCodec";
 const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
 const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
 const PACK: &str = "net/minecraft/server/packs/PackType";
@@ -211,6 +213,64 @@ impl State {
                     return Ok(None);
                 };
                 boxed_int(env, id)?
+            }
+            // `aload_0; getfield mapColor` (and `terracottaColor`), stored once from the `MapColor`
+            // constant `<clinit>` passes fifth and sixth.
+            (
+                RouteKind::Virtual,
+                DYE,
+                "getMapColor" | "getTerracottaColor",
+                "()Lnet/minecraft/world/level/material/MapColor;",
+                0,
+            ) if self.backend.host().game_class_exact(DYE) => {
+                let Some(name) = self.block_enum_name(env, recv, DYE)? else {
+                    return Ok(None);
+                };
+                let terracotta = r.name == "getTerracottaColor";
+                let Some(color) = self.backend.host().dye_map_color(&name, terracotta) else {
+                    return Ok(None);
+                };
+                self.encode_value(env, color, "Lnet/minecraft/world/level/material/MapColor;")?
+            }
+            // `CODEC.byName(name)`, or the second argument for its null. The codec of an enum with
+            // no more than 16 constants walks `values()` for `getSerializedName().equals(name)`,
+            // so a null or unknown name gives the fallback.
+            (
+                RouteKind::Static,
+                DYE,
+                "byName",
+                "(Ljava/lang/String;Lnet/minecraft/world/item/DyeColor;)Lnet/minecraft/world/item/DyeColor;",
+                2,
+            ) if recv.is_null()
+                && [DYE, REPRESENTABLE, ENUM_CODEC]
+                    .iter()
+                    .all(|class| self.backend.host().game_class_exact(class)) =>
+            {
+                let args = args.expect("two arguments");
+                let name = env.get_object_array_element(args, 0)?;
+                let fallback = env.get_object_array_element(args, 1)?;
+                if !fallback.is_null() && self.block_enum_name(env, &fallback, DYE)?.is_none() {
+                    return Ok(None);
+                }
+                let known = if name.is_null() {
+                    None
+                } else {
+                    let name = string_value(env, &JString::from(name))?;
+                    StdHost::DYE_COMPONENTS
+                        .into_iter()
+                        .find(|(_, literal, _)| *literal == name)
+                };
+                match known {
+                    Some((constant, _, _)) => {
+                        let desc = format!("L{DYE};");
+                        if !self.routes.fact_static_field(DYE, constant, &desc) {
+                            return Ok(None);
+                        }
+                        self.require_initialized(DYE)?;
+                        env.get_static_field(DYE, constant, desc)?.l()?
+                    }
+                    None => fallback,
+                }
             }
             // The body is `aload_0; getfield directory; areturn`. The constructor's 6..8 is the
             // only store of that final field, from the literal <clinit> passes third (`ldc

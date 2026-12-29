@@ -1023,10 +1023,87 @@ impl StdHost {
             return None;
         }
         let id = vanilla_value_id("minecraft:item", item)?;
-        if self.observed_registry_entry("minecraft:item", id).is_some() {
+        if !self.derived_kept(crate::runtime::derived_answers::Derived::ItemEntries)
+            || self.observed_registry_entry("minecraft:item", id).is_some()
+        {
             return None;
         }
         self.owned_key_location(&host_ids::resource_key_named("minecraft:item", id))
+    }
+
+    /// The 26.3 item `registry` holds under `id`, the way back from
+    /// [`Self::vanilla_item_codec_key`]. `None` for an id that is not vanilla: whether a mod
+    /// registered it by now, and with what, is not answered here.
+    pub fn vanilla_item_codec_value(&self, registry: &Value, id: &Value) -> Option<Value> {
+        if registry != &crate::runtime::host_registry::registry("minecraft:item") {
+            return None;
+        }
+        self.vanilla_item_named(host_ids::identifier_key(id)?)
+    }
+
+    fn vanilla_item_named(&self, id: &str) -> Option<Value> {
+        if !self.derived_kept(crate::runtime::derived_answers::Derived::ItemEntries)
+            || self.observed_registry_entry("minecraft:item", id).is_some()
+        {
+            return None;
+        }
+        vanilla_value("minecraft:item", id)
+    }
+
+    /// The names of the items in `ingredient`, in its order, as `Ingredient.CODEC` writes them.
+    /// `None` unless it is a list of vanilla items other than air and no selected game Mixin
+    /// changes what the codec does with it ([`Self::game_ingredient_codec_kept`]).
+    pub fn vanilla_ingredient_codec_keys(&mut self, ingredient: &Value) -> Option<Vec<Value>> {
+        let Value::Host(handle) = ingredient else {
+            return None;
+        };
+        if handle.kind() != HostKind::Ingredient
+            || !self.derived_kept(crate::runtime::derived_answers::Derived::Ingredients)
+            || !self.game_ingredient_codec_kept()
+        {
+            return None;
+        }
+        let crate::runtime::recipe_models::IngredientSpec::Items(ids) =
+            self.recipes.ingredients.get(handle.key())?
+        else {
+            return None;
+        };
+        let ids = ids.clone();
+        if !self.plain_item_names(ids.iter().map(String::as_str)) {
+            return None;
+        }
+        ids.iter()
+            .map(|id| self.owned_key_location(&host_ids::resource_key_named("minecraft:item", id)))
+            .collect()
+    }
+
+    /// The ingredient `Ingredient.CODEC` reads from the names `ids`, on the terms of
+    /// [`Self::vanilla_ingredient_codec_keys`].
+    pub fn vanilla_ingredient_codec_value(&mut self, ids: &[Value]) -> Option<Value> {
+        let ids: Vec<String> = ids
+            .iter()
+            .map(|id| host_ids::identifier_key(id).map(str::to_owned))
+            .collect::<Option<_>>()?;
+        (self.derived_kept(crate::runtime::derived_answers::Derived::Ingredients)
+            && self.game_ingredient_codec_kept()
+            && self.plain_item_names(ids.iter().map(String::as_str)))
+        .then(|| {
+            self.recipes
+                .alloc_ingredient(crate::runtime::recipe_models::IngredientSpec::Items(ids))
+        })
+    }
+
+    /// Whether `ids` is a list `Ingredient`'s codec takes both ways: not empty, every name a
+    /// vanilla item's, none of them air.
+    fn plain_item_names<'a>(&self, ids: impl Iterator<Item = &'a str>) -> bool {
+        let mut any = false;
+        for id in ids {
+            any = true;
+            if id == "minecraft:air" || self.vanilla_item_named(id).is_none() {
+                return false;
+            }
+        }
+        any
     }
 }
 
@@ -1791,6 +1868,108 @@ mod tests {
             owner: "net/minecraft/core/Registry".into(),
             name: name.into(),
             descriptor: descriptor.into(),
+        }
+    }
+
+    /// The two directions of `Ingredient.CODEC` and of `BuiltInRegistries.ITEM.byNameCodec()`.
+    #[test]
+    fn an_ingredient_of_vanilla_items_is_its_names_and_back() {
+        use crate::runtime::recipe_models::IngredientSpec;
+        let mut host = StdHost::with_counted_history();
+        let items = crate::runtime::host_registry::registry("minecraft:item");
+        let spec =
+            |ids: &[&str]| IngredientSpec::Items(ids.iter().map(|id| (*id).into()).collect());
+        let names = |keys: Vec<Value>| -> Vec<String> {
+            keys.iter()
+                .map(|key| host_ids::identifier_key(key).unwrap().to_owned())
+                .collect()
+        };
+        let two = ["minecraft:stone", "minecraft:diamond_pickaxe"];
+        let ingredient = host.recipes.alloc_ingredient(spec(&two));
+        let keys = host.vanilla_ingredient_codec_keys(&ingredient).unwrap();
+        assert_eq!(names(keys.clone()), two);
+        let read = host.vanilla_ingredient_codec_value(&keys).unwrap();
+        let Value::Host(read) = read else { panic!() };
+        assert_eq!(host.recipes.ingredients[read.key()], spec(&two));
+        for (key, id) in keys.iter().zip(two) {
+            let item = host.vanilla_item_codec_value(&items, key).unwrap();
+            assert_eq!(Some(item.clone()), vanilla_value("minecraft:item", id));
+            assert_eq!(
+                names(vec![host.vanilla_item_codec_key(&items, &item).unwrap()]),
+                [id]
+            );
+        }
+
+        // Air, an empty list, a tag and a name that is not vanilla have no answer here.
+        for other in [
+            spec(&["minecraft:stone", "minecraft:air"]),
+            spec(&["demo:gem"]),
+            spec(&[]),
+            IngredientSpec::Tag("minecraft:planks".into()),
+        ] {
+            let ingredient = host.recipes.alloc_ingredient(other.clone());
+            assert_eq!(
+                host.vanilla_ingredient_codec_keys(&ingredient),
+                None,
+                "{other:?}"
+            );
+        }
+        let name = |id: &str| host_ids::identifier_of_text(id);
+        for ids in [&["minecraft:air"][..], &["demo:gem"], &[]] {
+            let ids: Vec<_> = ids.iter().map(|id| name(id)).collect();
+            assert_eq!(host.vanilla_ingredient_codec_value(&ids), None, "{ids:?}");
+        }
+        assert_eq!(
+            host.vanilla_item_codec_value(&items, &name("demo:gem")),
+            None
+        );
+        let blocks = crate::runtime::host_registry::registry("minecraft:block");
+        assert_eq!(
+            host.vanilla_item_codec_value(&blocks, &name("minecraft:stone")),
+            None
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    #[test]
+    fn a_counted_field_access_ends_the_item_and_ingredient_answers() {
+        use crate::runtime::recipe_models::IngredientSpec;
+        let items = crate::runtime::host_registry::registry("minecraft:item");
+        for (owner, name, descriptor, holders) in [
+            (
+                "net/minecraft/world/item/crafting/Ingredient",
+                "values",
+                "Lnet/minecraft/core/HolderSet;",
+                false,
+            ),
+            (
+                "net/minecraft/core/Holder$Reference",
+                "value",
+                "Ljava/lang/Object;",
+                true,
+            ),
+        ] {
+            let mut host = StdHost::with_counted_history();
+            let ingredient = host
+                .recipes
+                .alloc_ingredient(IngredientSpec::Items(vec!["minecraft:stone".into()]));
+            let keys = host.vanilla_ingredient_codec_keys(&ingredient).unwrap();
+            let item = host.vanilla_item_codec_value(&items, &keys[0]).unwrap();
+            host.note_state_access(&MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            });
+            assert_eq!(host.vanilla_ingredient_codec_keys(&ingredient), None);
+            assert_eq!(host.vanilla_ingredient_codec_value(&keys), None);
+            assert_eq!(
+                host.vanilla_item_codec_value(&items, &keys[0]).is_none(),
+                holders
+            );
+            assert_eq!(
+                host.vanilla_item_codec_key(&items, &item).is_none(),
+                holders
+            );
         }
     }
 

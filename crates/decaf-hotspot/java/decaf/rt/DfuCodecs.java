@@ -19,7 +19,9 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.function.BiFunction;
@@ -219,6 +221,7 @@ public final class DfuCodecs {
             "net/minecraft/advancements/predicates/CollectionPredicate";
     private static final String MOB_EFFECT = "net/minecraft/world/effect/MobEffect";
     private static final String MOB_EFFECT_INSTANCE = "net/minecraft/world/effect/MobEffectInstance";
+    private static final String CONSUME_EFFECT = "net/minecraft/world/item/consume_effects/ConsumeEffect";
 
     private static final ClassDesc DFU_CODECS_DESC = ClassDesc.ofInternalName("decaf/rt/DfuCodecs");
     private static final ClassDesc FN_DESC = ClassDesc.of("java.util.function.Function");
@@ -350,7 +353,8 @@ public final class DfuCodecs {
         Object patchNameCodec;
         Supplier<String> notTag;
         Object blockStateNameCodec;
-        Object particleNameCodec;
+        /** By owner, the codec whose name a registry-dispatched {@code CODEC} field has. */
+        final Map<String, Object> dispatchNameCodecs = new HashMap<>();
         Object conditionNameCodec;
         Object processorNameCodec;
         String rgbName;
@@ -1683,6 +1687,14 @@ public final class DfuCodecs {
             if ("hashCode".equals(mn) && method.getParameterCount() == 0) {
                 return System.identityHashCode(proxy);
             }
+            // ExtraCodecs.overrideLifecycle sets the lifecycle of a result, and
+            // leaves an error as it is.
+            if (byName && "apply".equals(mn) && args.length == 3) {
+                if (!(boolean) invokeUnwrapped(dataResultCls.getMethod("isSuccess"), args[2])) return args[2];
+                Class<?> lifecycle = Class.forName("com.mojang.serialization.Lifecycle", false, parent);
+                Object stable = invokeUnwrapped(lifecycle.getMethod("stable"), null);
+                return invokeUnwrapped(dataResultCls.getMethod("setLifecycle", lifecycle), args[2], stable);
+            }
             if (byName && "coApply".equals(mn) && args.length == 3) {
                 Class<?> lifecycle = Class.forName("com.mojang.serialization.Lifecycle", false, parent);
                 Object stable = invokeUnwrapped(lifecycle.getMethod("stable"), null);
@@ -1692,9 +1704,21 @@ public final class DfuCodecs {
         };
         Object withLifecycle = Proxy.newProxyInstance(
                 resultFnCls.getClassLoader(), new Class<?>[] {resultFnCls}, withLcHandler);
-        Object refCodec = invokeUnwrapped(comapFlatMap, idCodec, refuseDecode, Function.identity());
+        // The decode of a vanilla name is the reference's value. The reference stays
+        // out of this graph too, so the first function answers the item itself.
+        Function<Object, Object> entry = raw -> {
+            if (byName && Bridge.isDispatchThread() && !decaf.rt.sandbox.ModThreads.inTaskWindow()) {
+                Object item = Bridge.vanillaItem(registry, raw);
+                if (item != null) {
+                    try { return invokeUnwrapped(dataResultCls.getMethod("success", Object.class), null, item); }
+                    catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
+                }
+            }
+            return refuseDecode.apply(raw);
+        };
+        Object refCodec = invokeUnwrapped(comapFlatMap, idCodec, entry, Function.identity());
         Object lcCodec = invokeUnwrapped(mapResult, refCodec, withLifecycle);
-        return invokeUnwrapped(flatComapMap, lcCodec, refuseDecode, entryKey);
+        return invokeUnwrapped(flatComapMap, lcCodec, byName ? Function.identity() : refuseDecode, entryKey);
     }
 
     /**
@@ -3276,24 +3300,74 @@ public final class DfuCodecs {
      *
      * <p>Produces exact runtime class {@code Codec$2}, exact {@code Object} {@code equals}/{@code hashCode},
      * and exact {@code toString()} ({@code net.minecraft.core.registries.codec.HolderSetCodec@<hex>[flatXmapped][xmapped]}).
-     * {@code decode} hits {@code HolderSetCodec}'s shim stub (counted + #705 placeholder); {@code encode}
-     * counts and refuses {@code Ingredient#CODEC} before reading private shim fields.
+     * An ingredient that lists vanilla items is written as their names, one alone as its own name,
+     * and those names are read back ({@code HolderSetCodec} over {@code Item.CODEC}, compact
+     * lists). For a tag, any other name and any bad input {@code decode} is {@code HolderSetCodec}'s
+     * shim stub (counted, with a placeholder), and {@code encode} counts and refuses
+     * {@code Ingredient#CODEC}.
      */
     private static Object buildIngredientCodec(Class<?> codecCls, ClassLoader parent) throws Throwable {
         Object holderSet = allocateShimCodec(HOLDER_SET_CODEC, codecCls, parent);
-        if (holderSet == null) return null;
+        Class<?> resultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
+        Object idCodec = getOrBuildIdentifierCodec(codecCls, resultCls);
+        if (holderSet == null || idCodec == null) return null;
+        Class<?> opsCls = Class.forName("com.mojang.serialization.DynamicOps", true, parent);
+        Class<?> pairCls = Class.forName("com.mojang.datafixers.util.Pair", true, parent);
         Method validate = codecCls.getMethod("validate", Function.class);
         Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
-        Function<Object, Object> refuseDecode = raw -> {
-            throw Bridge.countAndRefuse(
-                    INGREDIENT, "CODEC", "Lcom/mojang/serialization/Codec;", "com/mojang/serialization/Decoder#decode");
+        Method encode = codecCls.getMethod("encode", Object.class, opsCls, Object.class);
+        Method decode = codecCls.getMethod("decode", opsCls, Object.class);
+        Method success = resultCls.getMethod("success", Object.class);
+        Method map = resultCls.getMethod("map", Function.class);
+        Method isSuccess = resultCls.getMethod("isSuccess");
+        Method getOrThrow = resultCls.getMethod("getOrThrow");
+        Method getFirst = pairCls.getMethod("getFirst");
+        Method mapFirst = pairCls.getMethod("mapFirst", Function.class);
+        String decoder = "com/mojang/serialization/Decoder#decode";
+        String encoder = "com/mojang/serialization/Encoder#encode";
+        // Names stand for the holders between the two ends. Neither they nor the ingredient made
+        // from them can be empty, which is all nonEmptyHolderSet checks.
+        Object names = compactListCodec(idCodec);
+        InvocationHandler handler = (proxy, method, args) -> switch (method.isDefault() ? "" : method.getName()) {
+            case "toString" -> holderSet.toString();
+            case "equals" -> proxy == args[0];
+            case "hashCode" -> System.identityHashCode(proxy);
+            case "encode" -> invokeUnwrapped(encode, names, args);
+            case "decode" -> {
+                Object read = invokeUnwrapped(decode, names, args);
+                Object made = null;
+                if ((boolean) invokeUnwrapped(isSuccess, read) && onOwner()) {
+                    Object pair = invokeUnwrapped(getOrThrow, read);
+                    java.util.List<?> keys = (java.util.List<?>) invokeUnwrapped(getFirst, pair);
+                    made = Bridge.ingredientOfKeys(keys.toArray());
+                }
+                // The set's own decode, which Decaf does not have: counted, with a placeholder.
+                if (made == null) yield invokeUnwrapped(decode, holderSet, args);
+                Object ingredient = made;
+                Function<Object, Object> first = pair -> invokeUnwrapped(mapFirst, pair, (Function<Object, Object>) raw -> ingredient);
+                yield invokeUnwrapped(map, read, first);
+            }
+            default -> {
+                if (!method.isDefault()) throw ingredientRefusal(decoder);
+                yield InvocationHandler.invokeDefault(proxy, method, args);
+            }
         };
-        Function<Object, Object> refuseEncode = raw -> {
-            throw Bridge.countAndRefuse(
-                    INGREDIENT, "CODEC", "Lcom/mojang/serialization/Codec;", "com/mojang/serialization/Encoder#encode");
+        Object set = Proxy.newProxyInstance(codecCls.getClassLoader(), new Class<?>[] {codecCls}, handler);
+        Function<Object, Object> notEmpty = value -> invokeUnwrapped(success, null, value);
+        Function<Object, Object> values = raw -> {
+            Object[] keys = raw != null && onOwner() ? Bridge.ingredientKeys(raw) : null;
+            if (keys == null) throw ingredientRefusal(encoder);
+            return java.util.List.of(keys);
         };
-        Object validated = invokeUnwrapped(validate, holderSet, refuseDecode);
-        return invokeUnwrapped(xmap, validated, refuseDecode, refuseEncode);
+        return invokeUnwrapped(xmap, invokeUnwrapped(validate, set, notEmpty), Function.identity(), values);
+    }
+
+    private static Refused ingredientRefusal(String site) {
+        return Bridge.countAndRefuse(INGREDIENT, "CODEC", "Lcom/mojang/serialization/Codec;", site);
+    }
+
+    private static boolean onOwner() {
+        return Bridge.isDispatchThread() && !decaf.rt.sandbox.ModThreads.inTaskWindow();
     }
 
     /**
@@ -5107,14 +5181,16 @@ public final class DfuCodecs {
                 }
                 return state.conditionNameCodec.toString();
             }
-            case "net/minecraft/core/particles/ParticleTypes" -> {
-                if (state.particleNameCodec == null) {
-                    // 26.3 ParticleTypes.<clinit> 1466..1489.
+            case "net/minecraft/core/particles/ParticleTypes", CONSUME_EFFECT -> {
+                // 26.3 ParticleTypes.<clinit> 1466..1489 and ConsumeEffect.<clinit> 0..23.
+                Object named = state.dispatchNameCodecs.get(owner);
+                if (named == null) {
                     Object type = buildRegistryByNameLazyCodec(codec, result, parent, owner, "CODEC", desc);
-                    state.particleNameCodec = invokeUnwrapped(codec.getMethod("dispatch", Function.class, Function.class),
+                    named = invokeUnwrapped(codec.getMethod("dispatch", Function.class, Function.class),
                             type, unused, unused);
+                    state.dispatchNameCodecs.put(owner, named);
                 }
-                return state.particleNameCodec.toString();
+                return named.toString();
             }
             default -> { return null; }
         }

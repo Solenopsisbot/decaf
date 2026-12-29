@@ -152,14 +152,16 @@ impl<'l> Call<'l> {
     }
 }
 
-/// The keys of the static ColorCollection roots: the two `Items` fields Fabric transfer uses,
-/// and every captured `Blocks` ColorCollection field (w1220-p1). Only these may be pinned as
+/// The keys of the static ColorCollection roots: every captured ColorCollection field of `Items`
+/// and `Blocks` (w1220-p1). Only these may be pinned as
 /// static records; a record from a constructor, `create`, `map` or `prefixWithColor` never is.
 pub(super) fn static_root_key(key: &str) -> bool {
-    matches!(key, "Items.DYED_BUNDLE" | "Items.DYED_SHULKER_BOX")
-        || key
-            .strip_prefix("Blocks.")
-            .is_some_and(|name| StdHost::block_color_ids(name).is_some())
+    let ids = match key.split_once('.') {
+        Some(("Items", name)) => StdHost::item_color_ids(name),
+        Some(("Blocks", name)) => StdHost::block_color_ids(name),
+        _ => None,
+    };
+    ids.is_some()
 }
 
 impl State {

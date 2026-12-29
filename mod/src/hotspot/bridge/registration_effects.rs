@@ -413,6 +413,36 @@ pub(super) const VANILLA_ITEM_KEY_MEMBERS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// What `root_stream::vanilla_item` answers, the same codec's decode: the registry's `get` and
+/// the reference's `value()`.
+pub(super) const VANILLA_ITEM_READ_MEMBERS: &[(&str, &str, &str)] = &[
+    (
+        "net/minecraft/core/Registry",
+        "byNameCodec",
+        "()Lcom/mojang/serialization/Codec;",
+    ),
+    (
+        "net/minecraft/core/Registry",
+        "get",
+        "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+    ),
+    (
+        "net/minecraft/core/MappedRegistry",
+        "get",
+        "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+    ),
+    (
+        "net/minecraft/core/DefaultedMappedRegistry",
+        "get",
+        "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+    ),
+    (
+        "net/minecraft/core/Holder$Reference",
+        "value",
+        "()Ljava/lang/Object;",
+    ),
+];
+
 /// What `note_enum_read` accounts for: a `StringRepresentable.fromEnum` codec's `decode`, the
 /// `ExtraCodecs.orCompressed` codec it holds, and the lookup by name.
 pub(super) const ENUM_READ_MEMBERS: &[(&str, &str, &str)] = &[

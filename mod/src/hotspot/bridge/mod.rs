@@ -30,6 +30,7 @@ mod colors;
 pub(crate) mod command_source;
 mod component_fields;
 mod consumables;
+mod default_drops;
 mod dispenser;
 mod effect_proofs;
 mod empty_stack;
@@ -74,6 +75,7 @@ mod transfer;
 mod vanilla_statics;
 mod vec3_values;
 mod voxel_shapes;
+mod wood_builders;
 mod worker_answers;
 mod worker_files;
 pub use attachment_targets::player_cloned;
@@ -245,6 +247,12 @@ pub struct State {
     worker_loader_ready: bool,
     /// The mods whose objects dispatch made then, by `WorkerAnswers`' row.
     worker_mods: Vec<crate::runtime::FabricModRow>,
+    /// Registered items whose own `registerBlocks` runs once the state is released
+    /// (`block_item_put.rs`).
+    row_writers: Vec<GlobalRef>,
+    /// The record made for each `ArmorMaterials` constant read so far, by its pinned handle
+    /// (`equipment.rs`).
+    vanilla_materials: [Option<i64>; 9],
     /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
     /// `ItemAttributeModifiers.Display.Default` instance of the session.
     item_values: item_values::Session,
@@ -1929,14 +1937,30 @@ struct Refusal {
     counted: bool,
 }
 
+/// The route of the field a `Bridge.putStatic` or `putField` refusal stores: its text has only
+/// the number.
+fn refused_store(text: &str) -> Option<jint> {
+    text.strip_prefix("putstatic member ")
+        .or_else(|| text.strip_prefix("putfield member "))?
+        .parse()
+        .ok()
+}
+
 impl Refusal {
     fn record(self, state: &mut State) {
+        let stored = refused_store(&self.text)
+            .and_then(|id| state.routes.get(id))
+            .map(|route| route.member.clone());
         // A mod that reached for an interface only a woven Mixin gives has asked for a change
         // the host must know of (`StdHost::note_unwoven_interface`). It counts nothing.
         if let Some(session) = state.backend.session.as_mut()
             && session.host().is_some()
         {
             session.host_mut().note_unwoven_interface(&self.text);
+            session.host_mut().note_refused_access(&self.text);
+            if let Some(field) = &stored {
+                session.host_mut().note_refused_store(field);
+            }
         }
         if let Some(thread) = launch_notes::mod_thread() {
             state.thread_raised += 1;
@@ -2636,6 +2660,8 @@ impl State {
             session_pins: BTreeMap::new(),
             worker_loader_ready: false,
             worker_mods: vec![],
+            row_writers: Vec::new(),
+            vanilla_materials: [None; 9],
             item_values: item_values::Session::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
@@ -5170,6 +5196,8 @@ impl State {
     /// So does `ExtraCodecs.compactListCodec` for the live `StructureProcessorType.SINGLE_CODEC`
     /// placeholder. A codec that is no placeholder takes the exact DFU factory instead.
     /// So does `ExtraCodecs.nonEmptyHolderSet` for the live `PlacedFeature.LIST_CODEC` placeholder.
+    /// So does `ConditionalEffect.codec` for the live `EnchantmentValueEffect.CODEC` placeholder,
+    /// and `SingleItemRecipe.simpleMapCodec` for any factory of a mod.
     /// Any other operand takes the ordinary counted call.
     fn counted_weighted<'l>(
         &mut self,
@@ -5251,6 +5279,36 @@ impl State {
                 {
                     return Ok(None);
                 }
+                arg
+            }
+            (RouteKind::Static, "codec", Some(arg)) if r.owner == CONDITIONAL_EFFECT => {
+                // The game asks the effect codec for a field inside this call.
+                // Vanilla's own codec runs no mod code.
+                if !recv.is_null()
+                    || !self.backend.host().conditional_effect_codec_exact()
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/Placeholders",
+                            "effectElement",
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&arg)],
+                        )?
+                        .z()?
+                {
+                    return Ok(None);
+                }
+                arg
+            }
+            (RouteKind::Static, "simpleMapCodec", Some(arg)) => {
+                // The game only captures the factory (a null one throws there)
+                // and names no codec. No mod code runs before data is read.
+                if !recv.is_null()
+                    || arg.is_null()
+                    || !self.backend.host().simple_recipe_codec_exact()
+                {
+                    return Ok(None);
+                }
+                self.refuse_if_placeholder_jobject(env, &arg)?;
                 arg
             }
             (RouteKind::Static, "nonEmptyHolderSet", Some(arg)) => {
@@ -7216,6 +7274,14 @@ impl State {
         // StructurePoolElement 0..25 stores byNameCodec().dispatch, a
         // MapCodecCodec. C2ME may put its SynchronizedCodec around that. Neither
         // class declares a registration default.
+        // ConsumeEffect 0..23 stores byNameCodec().dispatch and FoodProperties
+        // and Consumable 0..8 RecordCodecBuilder.create, all MapCodecCodecs.
+        // ItemUseAnimation 230..238 stores fromEnum's EnumCodec, ArmorType
+        // 106..114 and Rarity 82..90 fromValues' StringRepresentableCodec, the
+        // class it extends. BlockSetType and WoodType 10..31 store
+        // Codec.stringResolver, a Codec$2 from STRING.flatXmap.
+        // EnchantmentValueEffect 0..21 stores byNameCodec().dispatch, a
+        // MapCodecCodec.
         // A selected Mixin that could change the stored codec leaves the
         // read an ordinary counted placeholder.
         let biome = field.owner == "net/minecraft/world/level/biome/Biome"
@@ -7278,6 +7344,18 @@ impl State {
                         "CODEC"
                     )
                     | ("net/minecraft/world/timeline/Timeline", "CODEC")
+                    | (
+                        "net/minecraft/world/item/consume_effects/ConsumeEffect"
+                            | "net/minecraft/world/item/component/Consumable"
+                            | "net/minecraft/world/item/ItemUseAnimation"
+                            | "net/minecraft/world/item/Rarity"
+                            | "net/minecraft/world/item/enchantment/effects/EnchantmentValueEffect"
+                            | "net/minecraft/world/item/equipment/ArmorType"
+                            | "net/minecraft/world/level/block/state/properties/BlockSetType"
+                            | "net/minecraft/world/level/block/state/properties/WoodType",
+                        "CODEC"
+                    )
+                    | ("net/minecraft/world/food/FoodProperties", "DIRECT_CODEC")
                     | (
                         "net/minecraft/world/attribute/EnvironmentAttributeMap",
                         "CODEC"
@@ -7431,6 +7509,8 @@ impl State {
                 | CLIMATE_LIST_CALL
                 | INCLUSIVE_RANGE_CALL
                 | COMPACT_LIST_CALL
+                | CONDITIONAL_EFFECT_CALL
+                | SIMPLE_RECIPE_CALL
                 | NONEMPTY_HOLDER_SET_CALL
         ) && let Some(id) = self.handles.id(&value)
         {
@@ -8334,6 +8414,11 @@ impl State {
         }
         if let Some(answer) =
             self.block_item_state_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
+            return Ok(answer);
+        }
+        if let Some(answer) =
+            self.wood_builder_answer(env, &route, receiver.as_ref(), recv, args)?
         {
             return Ok(answer);
         }
@@ -9825,8 +9910,12 @@ impl Backend {
                 return Err(Fail::NullRegistryTest);
             }
         }
-        // `new OptionInstance` in an entrypoint stores its two and observes neither.
-        if result.is_ok() && !self.host().captures_option_arguments(r, receiver, args) {
+        // `new OptionInstance` in an entrypoint stores its two and observes neither, and so does
+        // `new RecipeSerializer`.
+        if result.is_ok()
+            && !self.host().captures_option_arguments(r, receiver, args)
+            && !self.host().stores_recipe_codecs(r, receiver)
+        {
             door.refuse_placeholder_arguments(args)?;
         }
         result
@@ -10300,6 +10389,7 @@ pub(crate) enum Produced<'l> {
     PossibleStates(Value, JObject<'l>),
     BlockRecord(block_records::Read),
     Equipment(equipment::Call<'l>),
+    WoodBuilder(wood_builders::Call<'l>),
     /// JVM-owned item values (`item_values.rs`), run with the state released.
     ItemValue(item_values::Call<'l>),
     /// A mod's own `Holder$Reference` (`holder_references.rs`), run with the state released.
@@ -11207,6 +11297,10 @@ const CONTEXT_FLOAT_PROVIDERS: &str =
     "net/minecraft/world/level/storage/loot/providers/number/floats/ContextFloatProviders";
 const INCLUSIVE_RANGE: &str = "net/minecraft/util/InclusiveRange";
 const INCLUSIVE_RANGE_CALL: &str = "net/minecraft/util/InclusiveRange#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const CONDITIONAL_EFFECT: &str = "net/minecraft/world/item/enchantment/ConditionalEffect";
+const CONDITIONAL_EFFECT_CALL: &str = "net/minecraft/world/item/enchantment/ConditionalEffect#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const SINGLE_ITEM_RECIPE: &str = "net/minecraft/world/item/crafting/SingleItemRecipe";
+const SIMPLE_RECIPE_CALL: &str = "net/minecraft/world/item/crafting/SingleItemRecipe#simpleMapCodec(Lnet/minecraft/world/item/crafting/SingleItemRecipe$Factory;)Lcom/mojang/serialization/MapCodec;";
 const COMPACT_LIST_CALL: &str = "net/minecraft/util/ExtraCodecs#compactListCodec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const NONEMPTY_HOLDER_SET_CALL: &str = "net/minecraft/util/ExtraCodecs#nonEmptyHolderSet(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_DESC: &str =
@@ -11234,22 +11328,27 @@ fn weighted_method(route: &Route) -> bool {
             CLIMATE_LIST,
             "codec",
             "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
-        ) | (INCLUSIVE_RANGE, "codec", WEIGHTED_ELEMENTS_DESC)
-            | (
-                "net/minecraft/util/ExtraCodecs",
-                "compactListCodec" | "nonEmptyHolderSet",
-                WEIGHTED_ELEMENTS_DESC
-            )
-            | (
-                WEIGHTED_LIST,
-                "builder",
-                "()Lnet/minecraft/util/random/WeightedList$Builder;"
-            )
-            | (
-                WEIGHTED_BUILDER,
-                "build",
-                "()Lnet/minecraft/util/random/WeightedList;"
-            )
+        ) | (
+            INCLUSIVE_RANGE | CONDITIONAL_EFFECT,
+            "codec",
+            WEIGHTED_ELEMENTS_DESC
+        ) | (
+            SINGLE_ITEM_RECIPE,
+            "simpleMapCodec",
+            "(Lnet/minecraft/world/item/crafting/SingleItemRecipe$Factory;)Lcom/mojang/serialization/MapCodec;"
+        ) | (
+            "net/minecraft/util/ExtraCodecs",
+            "compactListCodec" | "nonEmptyHolderSet",
+            WEIGHTED_ELEMENTS_DESC
+        ) | (
+            WEIGHTED_LIST,
+            "builder",
+            "()Lnet/minecraft/util/random/WeightedList$Builder;"
+        ) | (
+            WEIGHTED_BUILDER,
+            "build",
+            "()Lnet/minecraft/util/random/WeightedList;"
+        )
     )
 }
 
@@ -11388,7 +11487,11 @@ fn native_object<'l>(
         let mut stream = None;
         let mut attachment = None;
         let mut float_factory = None;
-        let (answer, ty, pin, counted_static_field) = match retrying(env, call) {
+        let produced = retrying(env, call).and_then(|produced| {
+            block_item_put::write_rows(env)?;
+            Ok(produced)
+        });
+        let (answer, ty, pin, counted_static_field) = match produced {
             Ok(Produced::FromEnum(value, ty, supplier)) => {
                 if !env
                     .get_static_field("decaf/rt/sandbox/Rewrite", "GUARDED", "Z")
@@ -11535,6 +11638,15 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::Equipment(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::WoodBuilder(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
@@ -12251,7 +12363,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: COLOR_COLLECTION,
         pin: PinPolicy::WhenHostStronglyReachable(
-            "only Items.DYED_BUNDLE, Items.DYED_SHULKER_BOX and the 18 captured Blocks ColorCollection statics (colors::static_root_key), never an instance created by a constructor, create, map or prefixWithColor",
+            "only the 20 captured Items and 18 captured Blocks ColorCollection statics (colors::static_root_key), never an instance created by a constructor, create, map or prefixWithColor",
         ),
         why: "Fabric fdcd7c055 only, final Record, no interfaces, routed Object methods, verified by Carriers.isColorCollectionShim",
     },
@@ -12427,7 +12539,10 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
 fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
     matches!(
         kind,
-        HostKind::FabricLoaderInstance | HostKind::FabricMappingResolver
+        HostKind::FabricLoaderInstance
+            | HostKind::FabricMappingResolver
+            // The one lambda object its call site keeps for the run.
+            | HostKind::DefaultDrops
     ) || (loader_exact
         && (crate::hotspot::loader::exact::is_loader_singleton_kind(kind)
             || kind == HostKind::FabricExactCustomValues
@@ -14748,6 +14863,7 @@ extern "system" fn count_and_refuse<'l>(
             };
             s.backend.note_poi_map_exposed(&member);
             s.backend.note_holder_rebinding(&member, true);
+            s.backend.host().note_used_unknown_value(&member);
             s.backend
                 .session()
                 .enter()
@@ -15495,6 +15611,21 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             root_stream::vanilla_item_key as *mut std::ffi::c_void,
         ),
         native(
+            "vanillaItem",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            root_stream::vanilla_item as *mut std::ffi::c_void,
+        ),
+        native(
+            "ingredientKeys",
+            "(Ljava/lang/Object;)[Ljava/lang/Object;",
+            root_stream::ingredient_keys as *mut std::ffi::c_void,
+        ),
+        native(
+            "ingredientOfKeys",
+            "([Ljava/lang/Object;)Ljava/lang/Object;",
+            root_stream::ingredient_of_keys as *mut std::ffi::c_void,
+        ),
+        native(
             "setComponentCodec",
             "(Ljava/lang/Object;I)Z",
             set_component_codec as *mut std::ffi::c_void,
@@ -15528,6 +15659,16 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "countAndRefuse",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ldecaf/rt/Refused;",
             count_and_refuse as *mut std::ffi::c_void,
+        ),
+        native(
+            "blockDrops",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            default_drops::block_drops as *mut std::ffi::c_void,
+        ),
+        native(
+            "putBlockItemRow",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            block_item_put::put_row as *mut std::ffi::c_void,
         ),
         native(
             "recordPoiStates",

@@ -104,8 +104,10 @@ mod concurrent_sync;
 pub mod content;
 mod data_fix_references;
 mod declarations_content;
+mod default_drops;
 mod default_language;
 pub mod dependencies;
+mod derived_answers;
 mod description_id;
 mod dfu_codec;
 pub use dfu_codec::DfuCodecResult;
@@ -452,6 +454,7 @@ mod tim_sort;
 mod tree_map;
 mod type_switch;
 mod value_class;
+pub mod vanilla_block_item;
 mod vanilla_block_items;
 mod vanilla_block_order;
 mod vanilla_block_shapes;
@@ -466,6 +469,7 @@ mod vanilla_holders;
 mod vanilla_holders_table;
 mod vanilla_item_data;
 mod vanilla_items;
+mod vanilla_map_colors;
 mod vanilla_poi_types;
 mod vanilla_registries;
 mod vanilla_registry_keys;
@@ -5001,6 +5005,8 @@ pub struct StdHost {
     /// `block`. The item keeps the block reachable (`heap.rs`); [`block_item_links`] names it in
     /// the item's declaration.
     item_blocks: BTreeMap<String, Value>,
+    /// What a mod may have done to the rows vanilla gave its own blocks (`vanilla_block_item.rs`).
+    vanilla_rows: vanilla_block_item::VanillaRows,
     /// How many registrations `NativeJar::link_block_items` has handled: registrations only
     /// append, so each pass takes the ones after.
     block_items_linked: usize,
@@ -5192,6 +5198,10 @@ pub struct StdHost {
     /// can then change, so from then on a copy of any block is unknown
     /// (`vanilla_copy_sources.rs`, `hotspot_api/blocks/plain_copies.rs`).
     pub(crate) block_properties_exposed: bool,
+    /// `next_property_builder` at the last such call: a builder made later was not in its reach.
+    pub(crate) block_properties_exposed_at: usize,
+    /// The exact answers that ended (`derived_answers.rs`).
+    derived_ended: derived_answers::Ended,
     /// The call the interpreter is about to dispatch and the numeric arguments it proved do not
     /// come from a counted call (bit `i` for argument `i`, `primitive_origin.rs`): the one call
     /// that may write them as known after [`Self::counted_numeric_answered`]. Taken by the call.
@@ -5760,6 +5770,7 @@ impl StdHost {
             game_block_classes: Arc::default(),
             constructed_items: BTreeSet::new(),
             constructed_blocks: BTreeSet::new(),
+            vanilla_rows: Default::default(),
             block_items: BTreeMap::new(),
             item_blocks: BTreeMap::new(),
             block_items_linked: 0,
@@ -5824,6 +5835,8 @@ impl StdHost {
             counted_value_answered: false,
             item_under_construction: None,
             block_properties_exposed: false,
+            block_properties_exposed_at: 0,
+            derived_ended: Default::default(),
             clean_primitive_args: None,
             tool_inputs: None,
             counted_sites: std::collections::HashSet::new(),
@@ -6509,13 +6522,7 @@ impl StdHost {
         if is_numeric_descriptor(answered) || answered == "Z" {
             self.counted_numeric_answered = true;
         }
-        // HotSpot spells a field with a `:` before its descriptor. A widened write of a builder
-        // field changes that builder, and its count names none.
-        if r.owner == BLOCK_PROPERTIES_CLASS {
-            self.block_properties_exposed |= !r.descriptor.starts_with('(');
-        } else if answered.strip_prefix(':').unwrap_or(answered) == BLOCK_PROPERTIES_DESC {
-            self.block_properties_exposed = true;
-        }
+        self.note_state_access(r);
     }
 
     pub(crate) fn unknown_host_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
@@ -7457,12 +7464,19 @@ impl StdHost {
     /// for it. An unregistered jar block stays unknown so the host counts the
     /// call instead of inventing Items.AIR.
     fn item_like_call(&mut self, r: &MethodRef, receiver: &Value, args: &[Value]) -> Option<Value> {
+        if let Some(item) = self.vanilla_as_item(r, receiver) {
+            return Some(item);
+        }
+        if let Some(color) = self.vanilla_map_color(r, receiver) {
+            return Some(color);
+        }
         // Only objects the runtime actually allocated can be recorded as a
         // mod's Item/Block.  Game handles (the P16 representation of
         // vanilla Items/Blocks) are left for the game-object/client surface;
         // a String that merely spells an object key is never an object.
         let marker = jar_object::object_key(receiver)?.to_owned();
         if r.name == "<init>" {
+            self.note_block_item_blocks(r, args);
             match r.owner.as_str() {
                 "net/minecraft/world/item/Item" | "net/minecraft/world/item/BlockItem" => {
                     self.constructed_items.insert(marker.clone());
@@ -7511,7 +7525,11 @@ impl StdHost {
             // A jar-owned block with no observed BlockItem registration has
             // unknown mapping state. Vanilla would fall back to AIR, but the
             // bounded host must count rather than invent that answer.
-            return self.block_items.get(&marker).cloned();
+            return self
+                .block_items
+                .get(&marker)
+                .filter(|_| !self.block_item_map_replaced())
+                .cloned();
         }
         None
     }
@@ -8538,10 +8556,16 @@ impl StdHost {
                 return Some(value.clone());
             }
             if let Some(block_id) = key.strip_prefix("game/block/") {
+                if self.vanilla_row_replaced(block_id) {
+                    return None;
+                }
                 let item_id = vanilla_block_items::item_id(block_id)?;
                 return Some(game_object::server_value(format!("game/item/{item_id}")));
             }
             if let Some(block_id) = key.strip_prefix("client/block/") {
+                if self.vanilla_row_replaced(block_id) {
+                    return None;
+                }
                 let item_id = vanilla_block_items::item_id(block_id)?;
                 return Some(game_object::client_value(format!("client/item/{item_id}")));
             }
@@ -8553,7 +8577,11 @@ impl StdHost {
             return Some(value.clone());
         }
         if self.constructed_blocks.contains(marker) {
-            return self.block_items.get(marker).cloned();
+            return self
+                .block_items
+                .get(marker)
+                .filter(|_| !self.block_item_map_replaced())
+                .cloned();
         }
         None
     }
@@ -11968,6 +11996,9 @@ impl Host for StdHost {
         if let Some(value) = voxel_shape::get_field(receiver, r) {
             return value;
         }
+        if let Some(value) = self.default_drops(receiver, r) {
+            return Ok(value);
+        }
         // A block's centre (`facade_distance.rs`): answered or refused, never neutral.
         if facade_distance::is_made_center(receiver) {
             return self
@@ -13139,6 +13170,7 @@ impl Host for StdHost {
     }
 
     fn get_static(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        self.note_block_item_map_read(r);
         // `ItemStack.EMPTY` is one object on every side: the same typed value the client surface
         // answers (`client_surface.rs`), so the client item model's `isEmpty` and the menu models
         // agree on it, server side too.
@@ -15534,6 +15566,7 @@ impl Host for StdHost {
                             (None, None) => row.mark_unknown(copied),
                         }
                         row.mark_uncarried(omissions);
+                        row.drops_copied = r.name == "ofFullCopy";
                     }
                 }
                 Ok(Value::Ref(Some(marker)))
@@ -15590,7 +15623,9 @@ impl Host for StdHost {
         if matches!(r.name.as_str(), "fabric_getAddObjectEvent" | "addAlias") {
             self.expose_registry_hooks(receiver);
         }
-        if self.captures_option_arguments(r, Some(receiver), args) {
+        if self.captures_option_arguments(r, Some(receiver), args)
+            || self.stores_recipe_codecs(r, Some(receiver))
+        {
             // It stores its two unknown arguments and observes neither.
             unknown_observation::note(self, Some(receiver), args);
         } else {
@@ -75335,6 +75370,8 @@ mod vendored_game_rules_oracle_tsv;
 mod vendored_generated_nested_real_java25_txt;
 #[path = "graph_mixins_26_3.tsv.rs"]
 mod vendored_graph_mixins_26_3_tsv;
+#[path = "item_color_collections_26_3.tsv.rs"]
+mod vendored_item_color_collections_26_3_tsv;
 #[path = "item_stack_members_26_3.tsv.rs"]
 mod vendored_item_stack_members_26_3_tsv;
 #[path = "jarjar_version_java25.txt.rs"]
@@ -75379,6 +75416,8 @@ mod vendored_vanilla_entity_data_subclass_txt;
 mod vendored_vanilla_host_methods_tsv;
 #[path = "vanilla_item_ids_java25.txt.rs"]
 mod vendored_vanilla_item_ids_java25_txt;
+#[path = "vanilla_map_colors_26_3.tsv.rs"]
+mod vendored_vanilla_map_colors_26_3_tsv;
 #[path = "vanilla_sound_events_26_3.tsv.rs"]
 mod vendored_vanilla_sound_events_26_3_tsv;
 #[path = "vanilla_sound_holders_26_3.tsv.rs"]

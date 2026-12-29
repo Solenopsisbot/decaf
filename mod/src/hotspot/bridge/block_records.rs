@@ -2,7 +2,8 @@
 //! Each edge names a public static final field found by **identity**, including
 //! WoodType.setType. The names are interned string constants. Only the five
 //! canonical constructors (plain field stores in javap) may restore components.
-//! No registry enumeration, custom type registration or codec is inferred.
+//! No registry enumeration or codec is inferred. A mod's own set and wood types, and their
+//! registration, are `wood_builders.rs`.
 use super::*;
 
 const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
@@ -16,12 +17,12 @@ const GROUP_FIELDS: Fields = &[
     ("oxidized", OBJECT),
 ];
 const PAIR: Fields = &[("weathering", GROUP), ("waxed", GROUP)];
-const SET: &str = "net/minecraft/world/level/block/state/properties/BlockSetType";
-const WOOD: &str = "net/minecraft/world/level/block/state/properties/WoodType";
-const PRESSURE: &str =
+pub(super) const SET: &str = "net/minecraft/world/level/block/state/properties/BlockSetType";
+pub(super) const WOOD: &str = "net/minecraft/world/level/block/state/properties/WoodType";
+pub(super) const PRESSURE: &str =
     "net/minecraft/world/level/block/state/properties/BlockSetType$PressurePlateSensitivity";
-const EVENT: &str = "net/minecraft/sounds/SoundEvent";
-const SOUND: &str = "net/minecraft/world/level/block/SoundType";
+pub(super) const EVENT: &str = "net/minecraft/sounds/SoundEvent";
+pub(super) const SOUND: &str = "net/minecraft/world/level/block/SoundType";
 const STRING: &str = "java/lang/String";
 const TABLE: &str = "BlockSetType	IRON	iron	false	false	false	EVERYTHING	IRON	IRON_DOOR_CLOSE	IRON_DOOR_OPEN	IRON_TRAPDOOR_CLOSE	IRON_TRAPDOOR_OPEN	METAL_PRESSURE_PLATE_CLICK_OFF	METAL_PRESSURE_PLATE_CLICK_ON	STONE_BUTTON_CLICK_OFF	STONE_BUTTON_CLICK_ON
 BlockSetType	COPPER	copper	true	true	false	EVERYTHING	COPPER	COPPER_DOOR_CLOSE	COPPER_DOOR_OPEN	COPPER_TRAPDOOR_CLOSE	COPPER_TRAPDOOR_OPEN	METAL_PRESSURE_PLATE_CLICK_OFF	METAL_PRESSURE_PLATE_CLICK_ON	STONE_BUTTON_CLICK_OFF	STONE_BUTTON_CLICK_ON
@@ -55,8 +56,8 @@ WoodType	WARPED	warped	WARPED	NETHER_WOOD	NETHER_WOOD_HANGING_SIGN	NETHER_WOOD_F
 WoodType	MANGROVE	mangrove	MANGROVE	WOOD	HANGING_SIGN	FENCE_GATE_CLOSE	FENCE_GATE_OPEN
 WoodType	BAMBOO	bamboo	BAMBOO	BAMBOO_WOOD	BAMBOO_WOOD_HANGING_SIGN	BAMBOO_WOOD_FENCE_GATE_CLOSE	BAMBOO_WOOD_FENCE_GATE_OPEN
 ";
-type Fields = &'static [(&'static str, &'static str)];
-const SET_FIELDS: Fields = &[
+pub(super) type Fields = &'static [(&'static str, &'static str)];
+pub(super) const SET_FIELDS: Fields = &[
     ("name", STRING),
     ("canOpenByHand", "Z"),
     ("canOpenByWindCharge", "Z"),
@@ -79,7 +80,7 @@ const TAG_ID: &str = "net/minecraft/tags/BlockItemTagId";
 const TAG_IDS: &str = "net/minecraft/tags/BlockItemTags";
 const TAG_KEY: &str = "net/minecraft/tags/TagKey";
 const TAG_FIELDS: Fields = &[("block", TAG_KEY), ("item", TAG_KEY)];
-const WOOD_FIELDS: Fields = &[
+pub(super) const WOOD_FIELDS: Fields = &[
     ("name", STRING),
     ("setType", SET),
     ("soundType", SOUND),
@@ -88,7 +89,7 @@ const WOOD_FIELDS: Fields = &[
     ("fenceGateOpen", EVENT),
 ];
 
-fn descriptor(ty: &str) -> String {
+pub(super) fn descriptor(ty: &str) -> String {
     if ty == "Z" {
         ty.into()
     } else {
@@ -96,7 +97,7 @@ fn descriptor(ty: &str) -> String {
     }
 }
 
-fn constructor(fields: Fields) -> String {
+pub(super) fn constructor(fields: Fields) -> String {
     let params: String = fields.iter().map(|(_, ty)| descriptor(ty)).collect();
     format!("({params})V")
 }
@@ -491,6 +492,15 @@ impl State {
                 };
                 env.set_field(recv, field, descriptor(ty), value)?;
             }
+            // A mod's own set or wood type answers for its components from here on, unless one
+            // is a boolean that a counted call may have given (its `false` is not the game's).
+            if matches!(owner, SET | WOOD)
+                && let Some(id) = self.handles.id(object)
+                && (fields.iter().all(|&(_, ty)| ty != "Z")
+                    || !self.backend.host().is_counted_numeric_answered())
+            {
+                self.handles.mark_equipment(id, true);
+            }
             self.backend.host_calls += 1;
             return Ok(Some(Produced::Value(
                 Value::Void,
@@ -498,10 +508,10 @@ impl State {
             )));
         }
         if arity == 0
-            && self
-                .handles
-                .id(object)
-                .is_some_and(|id| self.block_record_roots.values().any(|&root| root == id))
+            && self.handles.id(object).is_some_and(|id| {
+                self.handles.equipment(id)
+                    || self.block_record_roots.values().any(|&root| root == id)
+            })
             && let Some(&(field, ty)) = fields.iter().find(|&&(field, ty)| {
                 field == r.name && r.descriptor == format!("(){}", descriptor(ty))
             })
