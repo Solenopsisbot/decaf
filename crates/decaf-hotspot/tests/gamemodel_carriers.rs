@@ -19065,6 +19065,13 @@ fn value_type_serializers_are_the_games_lambda_and_their_registration_counts() {
             if (pose.codec() != (Object) Serializers.CODEC) throw new AssertionError("codec");
             if (pose.copy(Pose.WAVE) != Pose.WAVE || pose.copy(null) != null)
                 throw new AssertionError("copy");
+            // Use boxes outside the JDK caches and a mutable object. An equality check would
+            // miss a round trip through the host's primitive representation.
+            {SYNCHER}.EntityDataSerializer raw = pose;
+            for (Object value : new Object[] {{Integer.valueOf(100_000), Long.valueOf(100_000L),
+                    Boolean.TRUE, Float.valueOf(-0.0f), new java.util.ArrayList<>()}}) {{
+                if (raw.copy(value) != value) throw new AssertionError("copy identity");
+            }}
             if ({SYNCHER}.EntityDataSerializer.forValueType(({STREAM}) null).codec() != null)
                 throw new AssertionError("null codec");
             if (Golem.POSE.id() != 0 || Golem.CLIMBING.id() != 1 || Golem.POSE.serializer() != pose)
