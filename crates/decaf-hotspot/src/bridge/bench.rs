@@ -963,19 +963,21 @@ mod tests {
         } else if let Some(dir) = shims {
             cp.push(dir.join("shims.jar"));
             let libs = std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap();
-            // This isolated loader test compiles no logging/impl (see
-            // java_sources). Give it only its API dependencies. A partial
+            // These isolated loader tests compile no logging/impl (see
+            // java_sources). Give them only their API dependencies. A partial
             // logging stack is correctly rejected by GameLogging.ensure.
             cp.extend(std::env::split_paths(&libs).filter(|path| {
-                test != "game_rule_literal_sites"
-                    || path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            ["brigadier-", "datafixerupper-", "fastutil-", "guava-"]
-                                .iter()
-                                .any(|prefix| name.starts_with(prefix))
-                        })
+                !matches!(
+                    test,
+                    "game_rule_literal_sites" | "attribute_modifier_numbers"
+                ) || path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        ["brigadier-", "datafixerupper-", "fastutil-", "guava-"]
+                            .iter()
+                            .any(|prefix| name.starts_with(prefix))
+                    })
             }));
         }
         if test == "voxel_shape_for_all_boxes" {
