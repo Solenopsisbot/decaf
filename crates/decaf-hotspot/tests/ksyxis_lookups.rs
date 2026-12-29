@@ -5,7 +5,7 @@ use decaf_hotspot::threads_test_support as rt;
 use decaf_hotspot::vm::{Vm, VmConfig};
 use jni::objects::JValue;
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::{fs, path::Path, process::Command, time::Duration};
 
 const DRIVER: &str = r#"package decaf.rt.sandbox;
@@ -131,6 +131,31 @@ fn linked_jar(path: &Path) {
     zip.finish().unwrap();
 }
 
+/// Change only the plugin's class-file version from 52 to 53. Its calls, name,
+/// target list and code are the same, but its class digest must no longer match.
+fn changed_plugin(jar: &str, output: &Path) {
+    let mut input = zip::ZipArchive::new(fs::File::open(jar).unwrap()).unwrap();
+    let mut zip = zip::ZipWriter::new(fs::File::create(output).unwrap());
+    let mut changed = 0;
+    for index in 0..input.len() {
+        let mut file = input.by_index(index).unwrap();
+        if file.name() == "ru/vidtu/ksyxis/platform/KPlugin.class" {
+            let mut bytes = vec![];
+            file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(&bytes[4..8], &[0, 0, 0, 52]);
+            bytes[7] = 53;
+            zip.start_file(file.name(), zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&bytes).unwrap();
+            changed += 1;
+        } else {
+            zip.raw_copy_file(file).unwrap();
+        }
+    }
+    assert_eq!(changed, 1);
+    zip.finish().unwrap();
+}
+
 /// The released plugin on the pinned dedicated server: its 21 lookups close nothing, unless a jar's
 /// `Class-Path` leaves the search open. Neither changes a count or a decision.
 #[test]
@@ -147,24 +172,33 @@ fn the_released_plugins_lookups_close_nothing_while_the_search_is_known() {
     let tmp = tempfile::tempdir().unwrap();
     let linked = tmp.path().join("linked.jar");
     linked_jar(&linked);
-    let launch = |hold: bool, link: bool, declared: bool| -> Value {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
-        command
-            .current_dir(tmp.path())
-            .env_remove("TMPDIR")
-            .args(["run", "--fabric-epoch-ladder"])
-            .args(hold.then_some("--fabric-hold-bootstrap-effects"))
-            .args((!declared).then_some("--fabric-undeclared"))
-            .args(["--kind", "preLaunch,main,server", "--facts", &facts])
-            .args(["--cp", &cp, &jar])
-            .args(link.then_some(&linked));
-        let out = command.output().unwrap();
-        out.stdout
-            .split(|&b| b == b'\n')
-            .rev()
-            .find_map(|line| serde_json::from_slice(line).ok())
-            .unwrap_or_else(|| panic!("no report: {}", String::from_utf8_lossy(&out.stderr)))
-    };
+    let changed = tmp.path().join("changed.jar");
+    changed_plugin(&jar, &changed);
+    let launch =
+        |hold: bool, link: bool, declared: bool, plugin: &Path, override_path: bool| -> Value {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+            command
+                .current_dir(tmp.path())
+                .env_remove("TMPDIR")
+                .args(["run", "--fabric-epoch-ladder"])
+                .args(hold.then_some("--fabric-hold-bootstrap-effects"))
+                .args((!declared).then_some("--fabric-undeclared"))
+                .args(["--kind", "preLaunch,main,server", "--facts", &facts])
+                .args(["--cp", &cp])
+                .arg(plugin)
+                .args(link.then_some(&linked));
+            if override_path {
+                command.env("JDK_JAVA_OPTIONS", "-Dfabric.gameJarPath=other.jar");
+            } else {
+                command.env_remove("JDK_JAVA_OPTIONS");
+            }
+            let out = command.output().unwrap();
+            out.stdout
+                .split(|&b| b == b'\n')
+                .rev()
+                .find_map(|line| serde_json::from_slice(line).ok())
+                .unwrap_or_else(|| panic!("no report: {}", String::from_utf8_lossy(&out.stderr)))
+        };
     let causes = |report: &Value| -> u64 {
         let rows = report["fabric_hold_causes"]["rust"].as_array().unwrap();
         rows.iter()
@@ -185,15 +219,25 @@ fn the_released_plugins_lookups_close_nothing_while_the_search_is_known() {
         let signals = |r: &Value| r["fabric_game_initialization"]["count_signals"].clone();
         assert_eq!(signals(a), signals(b));
     };
-    let (plain, held) = (launch(false, false, true), launch(true, false, true));
+    let (plain, held) = (
+        launch(false, false, true, Path::new(&jar), false),
+        launch(true, false, true, Path::new(&jar), false),
+    );
     let counted = &plain["mixin"]["plugin_decisions"]["counted"];
     assert_eq!(counted["ru.vidtu.ksyxis.platform.KPlugin"], 21, "{plain}");
     assert_eq!(causes(&plain), 21, "{plain}");
     assert_eq!(causes(&held), 0, "{held}");
     same(&held, &plain);
-    let undeclared = launch(true, false, false);
+    let undeclared = launch(true, false, false, Path::new(&jar), false);
     assert_eq!(causes(&undeclared), 21);
-    let (plain, open) = (launch(false, true, true), launch(true, true, true));
+    let altered = launch(true, false, true, &changed, false);
+    assert_eq!(causes(&altered), 21);
+    let overridden = launch(true, false, true, Path::new(&jar), true);
+    assert_eq!(causes(&overridden), 21);
+    let (plain, open) = (
+        launch(false, true, true, Path::new(&jar), false),
+        launch(true, true, true, Path::new(&jar), false),
+    );
     assert_eq!(causes(&open), 21, "{open}");
     same(&open, &plain);
 }

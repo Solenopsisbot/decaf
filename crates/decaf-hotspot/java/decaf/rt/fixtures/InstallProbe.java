@@ -275,7 +275,8 @@ public final class InstallProbe {
         String sha = "0".repeat(64);
         String good = FabricInstall.HEADER + "\ndir .\ndir mods\n";
         var install = new FabricInstall(text(good), new String[0], new String[0]);
-        for (String path : new String[] {"libraries", "libraries/foo.jar", "versions", "versions/a/b.jar"}) {
+        for (String path : new String[] {"libraries", "libraries/foo.jar", "versions", "versions/a/b.jar",
+                ".fabric/server", ".fabric/server/launch.jar"}) {
             URL url = java.net.URI.create("file:/horizon/game/" + path).toURL();
             if (install.absent(url, true) || !install.absent(url, false)) throw new AssertionError(path);
         }

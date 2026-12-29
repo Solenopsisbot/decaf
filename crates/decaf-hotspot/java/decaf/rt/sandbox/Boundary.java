@@ -2429,12 +2429,15 @@ public final class Boundary {
                         && !DecafNames.isDecafName(className) && !DecafNames.unsupportedMixinBytes(className)
                         && gameOrShimBytes(lookup.lookupClass().getClassLoader(), className)) {
                     try {
-                        awaitedNode = ModThreads.holdAsked() && PluginCalls.inWindow() && !InlineExecutor.inTask()
+                        awaitedNode = ModThreads.holdAsksLookupNative() && PluginCalls.inWindow() && !InlineExecutor.inTask()
                                 && decaf.rt.fabric.KsyxisLookups.asks(lookup.lookupClass(), owner, name, desc, args)
                                 && decaf.rt.fabric.KsyxisLookups.supplied(className);
-                    } catch (Throwable failedProof) {
+                    } catch (VirtualMachineError | ThreadDeath fatal) {
                         countInert(owner, name, desc);
-                        throw failedProof;
+                        throw fatal;
+                    } catch (Throwable unproven) {
+                        // A failed check cannot replace the provider's own result or exception.
+                        awaitedNode = false;
                     }
                     if (awaitedNode) countLookup(owner, name, desc);
                     else countInert(owner, name, desc);

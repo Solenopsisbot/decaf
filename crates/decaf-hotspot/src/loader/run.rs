@@ -617,7 +617,8 @@ pub(crate) fn run<'vm>(
             }
             prelaunch_hold::arm(
                 plan.bootstrap_pass.is_some(),
-                args.fabric_config.declared_server(),
+                args.fabric_config.declared_server()
+                    && crate::declared_launch::reference_search_path(),
             );
             let opened = plan.open(env, &jfacts).and_then(|()| {
                 if args.fabric_config.declared_tmpdir {

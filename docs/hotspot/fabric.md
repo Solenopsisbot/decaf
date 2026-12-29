@@ -460,7 +460,8 @@ bundle, inner game, bundled libraries (in bundle index order, numbered from zero
 Loader, its libraries and nested MixinExtras, and the two reference instrumentation jars.
 None adds a manifest link or supplies any of the 17 missing names. These are assumptions
 about the reference, since Decaf runs with shims and cannot inspect the reference server
-at runtime. Recheck the list when changing that launch. A proven lookup keeps its `count_signals` entry and has no row in
+at runtime. Recheck the list when changing that launch. A launcher override through
+`JDK_JAVA_OPTIONS`, a Fabric path override, agent or bundler override prevents the proof. A proven lookup keeps its `count_signals` entry and has no row in
 `fabric_hold_causes`.
 
 It needs `decaf.rt.sandbox.GameTouch.possible()`. Without that method nothing is held.
@@ -905,8 +906,8 @@ python3 crates/decaf-hotspot/scripts/fabric_install_view.py "$GAME_DIR" > instal
 
 Add `--fabric-install-view install.txt` to a client with `--fabric-client-version-jar`
 or a declared dedicated server `run` with `--kind fabric` or `--kind preLaunch,main,server`.
-Take the listing before launch. The server bundler can create files under `libraries` and
-`versions`, so neither tree proves a link absent. Session folders remain client-only. `mods` must hold the jars given to this launch and no
+Take the listing before launch. The server launcher can create files under `libraries`,
+`versions` and `.fabric/server`, so these trees cannot prove a link absent. Session folders remain client-only. `mods` must hold the jars given to this launch and no
 others. Make a new list whenever the folder changes.
 
 The list is UTF-8 text. Every line ends in a newline, and a folder's line

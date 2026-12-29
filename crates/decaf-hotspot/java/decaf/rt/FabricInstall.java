@@ -168,7 +168,8 @@ final class FabricInstall {
         path = path.substring(GAME.length());
         // The server bundler writes below these roots after the listing is taken.
         if (bundledServer && (path.equals("libraries") || path.startsWith("libraries/")
-                || path.equals("versions") || path.startsWith("versions/"))) return false;
+                || path.equals("versions") || path.startsWith("versions/")
+                || path.equals(".fabric/server") || path.startsWith(".fabric/server/"))) return false;
         if (!plain(path) || !path.chars().allMatch(c -> c > ' ' && c < 0x7f && c != '%' && c != '\\')
                 || placed.contains(path)) return false;
         for (int slash = path.indexOf('/');; slash = path.indexOf('/', slash + 1)) {

@@ -68,6 +68,36 @@ const NETTY_INPUTS: [&str; 4] = [
 /// The JVM options of this process's declared launch, as [`declare_options`] left them.
 static OPTIONS: OnceLock<Vec<String>> = OnceLock::new();
 
+/// The reference launcher reads JDK_JAVA_OPTIONS even when JNI does not. A game
+/// path or bundler override also makes the reviewed class path inapplicable.
+pub(crate) fn reference_search_path() -> bool {
+    std::env::var_os("JDK_JAVA_OPTIONS").is_none()
+        && options().iter().all(|s| search_option(s))
+        && ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"]
+            .iter()
+            .all(|key| match std::env::var(key) {
+                Ok(flags) => search_option(&flags.replace(['\'', '"'], "")),
+                Err(std::env::VarError::NotPresent) => true,
+                Err(_) => false,
+            })
+}
+
+fn search_option(s: &str) -> bool {
+    ![
+        "-Dfabric.",
+        "-DbundlerRepoDir",
+        "-DbundlerMainClass",
+        "-Djava.system.class.loader",
+        "-Xbootclasspath",
+        "--patch-module",
+        "-javaagent:",
+        "-agentpath:",
+        "-agentlib:",
+    ]
+    .iter()
+    .any(|flag| s.contains(flag))
+}
+
 /// The kinds that run a whole dedicated server launch: `fabric` (the `main` and `server` stages,
 /// as measured since H7) and the same launch with its `preLaunch` stage. Which stages run changes
 /// no declared input, so both have the same reference. Any other list of stages is a probe.

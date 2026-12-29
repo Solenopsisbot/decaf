@@ -313,6 +313,11 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: mt_file_awaited as *mut c_void,
             },
             NativeMethod {
+                name: "holdAsksLookupNative".into(),
+                sig: "()Z".into(),
+                fn_ptr: mt_hold_asks_lookup as *mut c_void,
+            },
+            NativeMethod {
                 name: "holdAsksAwaitedNative".into(),
                 sig: "()Z".into(),
                 fn_ptr: mt_hold_asks_awaited as *mut c_void,
@@ -698,6 +703,13 @@ extern "system" fn mt_hold_asks_awaited<'l>(
     _: JClass<'l>,
 ) -> jni::sys::jboolean {
     native::boundary(&mut env, 0, |_| prelaunch_hold::asks_awaited().into())
+}
+
+extern "system" fn mt_hold_asks_lookup<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jni::sys::jboolean {
+    native::boundary(&mut env, 0, |_| prelaunch_hold::asks_lookup().into())
 }
 
 /// The count of a delayed task that Mixin's selection waits for.

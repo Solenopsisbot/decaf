@@ -448,12 +448,16 @@ fn is_lookup(call: &MethodRef) -> bool {
         .eq(LOOKUP)
 }
 
+/// Check eligibility before Java examines the provider or opens any manifests.
+pub(crate) fn asks_lookup() -> bool {
+    asks_awaited() && DECLARED_SERVER.load(Ordering::Acquire)
+}
+
 /// Let the count of the lookup `call`, which is about to run, wait for its end. False if it may
 /// not: count it as any other. Like every proof here it is the dispatch thread's alone, and it
 /// comes during selection, when nothing is held.
 pub(crate) fn await_lookup(call: &MethodRef) -> bool {
-    let waits = ARMED.load(Ordering::Acquire)
-        && DECLARED_SERVER.load(Ordering::Acquire)
+    let waits = asks_lookup()
         && !ACTIVE.load(Ordering::Acquire)
         && !super::in_task_window()
         && super::THREAD_CONTEXT.get() == ThreadContext::Ready
