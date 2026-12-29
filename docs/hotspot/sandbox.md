@@ -1451,11 +1451,12 @@ call before the interpreter sees it.
   | `FileWriter(String\|File[, boolean])`, `FileWriter(…, UTF_8[, boolean])` | as `FileOutputStream`, and an append starts from a known file whose bytes are UTF-8 |
   | `Files.newBufferedReader(p[, UTF_8])` | a `BufferedReader` over the `FileReader` stand-in for `p` (a missing file answers the model's `NoSuchFileException`) |
   | `Files.newBufferedWriter(p[, UTF_8][, CREATE, TRUNCATE_EXISTING, …])` | a `BufferedWriter` over the `FileWriter` stand-in for `p`, with the options `newOutputStream` takes (round 11: night-config's `WRITE, CREATE, TRUNCATE_EXISTING` is the default open, `Models.createOrTruncate`) |
-  | `Files.newInputStream(p[, CREATE])` | no options or just `CREATE`, under the same conditions as `FileInputStream`. With `CREATE` alone a known missing file in a known directory throws `NoSuchFileException` with the given path and stays absent (`FileProbe.channelCreateMissing`). |
+  | `Files.newInputStream(p[, CREATE])` | Existing files follow the `FileInputStream` rules. With no options, a proven missing file throws `NoSuchFileException` with the given path, even below missing directories. The nearest existing ancestor must be a known directory. With `CREATE` alone the immediate parent must be known. Neither open creates a file (`FileProbe.channelDefaultMissing`, `FileProbe.channelCreateMissing`). |
   | `Files.newOutputStream(p[, CREATE, TRUNCATE_EXISTING, …])` | no options, or `CREATE` and `TRUNCATE_EXISTING` with only `WRITE`/`SYNC`/`DSYNC`/`SPARSE` (Sound Physics' configs), under the `FileOutputStream` conditions; over a file only readers hold, the readers are retired (rule 4) |
   | `write(int)`, `write(byte[])`, `write(byte[], int, int)` on a byte stream | the stream is open, its file known, the array non-null and the range valid |
   | `FileWriter.write(int\|String\|String, int, int\|char[]\|char[], int, int)` | open, known file, valid range, and no surrogate anywhere in the text written |
   | `read()`, `read(byte[])`, `read(byte[], int, int)`, `readAllBytes()`, `available()` | open, known file, valid range |
+  | `readNBytes(int)` | open `Files.newInputStream` channel on a known file, nonnegative length. A fresh array holds at most the remaining bytes, including an empty array at EOF |
   | `skip(long)` | `0 ≤ n ≤` what is left (byte streams), `n ≥ 0` (`FileReader`) |
   | `FileReader.read()`, `ready()` | open, known file |
   | `FileReader.read(char[], int, int)`, `read(char[])` | open, known file, non-null array, valid range (then composed from `read()`) |

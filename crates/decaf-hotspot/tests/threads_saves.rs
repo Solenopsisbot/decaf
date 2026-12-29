@@ -26,6 +26,23 @@ public class Saves {
                 String expected = "saves/a.properties" + (mode == 40 ? "/child" : "");
                 if (!expected.equals(absent.getMessage())) throw new AssertionError(absent);
             }
+            // `Files.newInputStream` of a known absent file. Checked here for the same reason.
+            if (mode >= 42 && mode <= 54) {
+                java.nio.file.NoSuchFileException absent = (java.nio.file.NoSuchFileException) mod.getField("observed").get(null);
+                String expected = switch (mode) {
+                    case 43 -> "/horizon/game/saves/mezz/absent.ini";
+                    case 44 -> "saves/mezz/client/default/settings.ini";
+                    case 47, 48, 52, 53, 54 -> null;
+                    default -> "saves/a.properties";
+                };
+                if (expected == null) {
+                    if (absent != null) throw new AssertionError(absent);
+                } else if (absent == null || absent.getClass() != java.nio.file.NoSuchFileException.class
+                        || !expected.equals(absent.getMessage()) || !expected.equals(absent.getFile())
+                        || absent.getOtherFile() != null || absent.getReason() != null) {
+                    throw new AssertionError("expected " + expected, absent);
+                }
+            }
             if (mode >= 25 && mode <= 29) {
                 ModThreads.closeSelection();
                 mod.getMethod("selected", int.class).invoke(null, mode);
@@ -178,6 +195,108 @@ public class Saver {
         }
     }
 
+    // A mod's own option. None of its methods may run.
+    public static class Mine implements OpenOption {
+        static volatile boolean ran;
+        @Override public int hashCode() { ran = true; return 1; }
+        @Override public boolean equals(Object other) { ran = true; return this == other; }
+        @Override public String toString() { ran = true; return "mine"; }
+    }
+    static boolean missingStream(Path path, OpenOption... options) throws Exception {
+        try {
+            Files.newInputStream(path, options);
+            return false; // Perhaps the counted placeholder. Do not use it.
+        } catch (NoSuchFileException absent) {
+            observed = absent;
+            return true;
+        }
+    }
+    // JEI's `ConfigFileUtil.hasSameContents`: an absent file is just a different one.
+    static boolean hasSameContents(Path path, String text) {
+        byte[] expected = text.getBytes(StandardCharsets.UTF_8);
+        try (InputStream in = Files.newInputStream(path)) {
+            byte[] bytes = in.readNBytes(expected.length + 1);
+            return text.equals(new String(bytes, StandardCharsets.UTF_8));
+        } catch (java.io.IOException e) {
+            return false;
+        }
+    }
+    static void saveIfChanged(Path path, String text) throws Exception {
+        check(!hasSameContents(path, text));
+        save(path, text);
+        check(failure == null && hasSameContents(path, text) && !hasSameContents(path, "other"));
+        check(text.equals(Files.readString(path)));
+    }
+    static void streams(int mode) throws Exception {
+        switch (mode) {
+            // The first two have no parent folder yet, the third has none of three.
+            case 42 -> { check(missingStream(A)); saveIfChanged(A, "settings"); }
+            case 43 -> check(missingStream(Path.of("/horizon/game/saves/mezz/absent.ini")));
+            case 44 -> {
+                Path deep = DIR.resolve("mezz/client/default/settings.ini");
+                check(missingStream(deep));
+                saveIfChanged(deep, "settings");
+            }
+            case 50 -> {
+                Thread reader = new Thread(() -> {
+                    try { check(missingStream(A)); saveIfChanged(A, "worker"); }
+                    catch (Throwable e) { failure = e; }
+                });
+                reader.start();
+                reader.join();
+                check(failure == null && hasSameContents(A, "worker"));
+            }
+            case 51 -> {
+                Files.createDirectories(DIR);
+                Thread reader = new Thread(() -> {
+                    try { check(missingStream(A)); } catch (Throwable e) { failure = e; }
+                    done = true;
+                });
+                reader.start();
+                waitUntilDone();
+                check(failure == null);
+                save(A, "dispatch"); // Nothing orders this after the worker's look.
+                reader.join();
+            }
+            case 52 -> {
+                check(!missingStream(A, new Mine()));
+                check(!Mine.ran);
+            }
+            case 53 -> {
+                save(A, "file");
+                check(failure == null);
+                // JDK 25's open is ENOTDIR here: a plain FileSystemException, or a count.
+                try { check(!missingStream(A.resolve("child"))); }
+                catch (FileSystemException notDirectory) {}
+            }
+            case 54 -> check(!missingStream(Path.of("elsewhere/absent.ini")));
+            default -> besideSaver(mode);
+        }
+    }
+    static void besideSaver(int mode) throws Exception {
+        Files.createDirectories(DIR);
+        if (mode == 49) check(missingStream(A)); // Ordered before start.
+        CountDownLatch go = new CountDownLatch(1);
+        Thread worker = saver(mode == 45 ? B : A, "worker", go);
+        try {
+            if (mode == 47 || mode == 48) {
+                go.countDown();
+                if (mode == 48) worker.join();
+                else waitUntilDone();
+                check(failure == null);
+            }
+            if (mode == 45 || mode == 46) check(missingStream(A));
+            if (mode == 47) check(!missingStream(A));
+            if (mode == 48) check(hasSameContents(A, "worker"));
+        } finally {
+            go.countDown();
+            worker.join();
+        }
+        if (mode == 46) check(failure != null);
+        if (mode == 45 || mode == 49) {
+            check(failure == null && hasSameContents(mode == 45 ? B : A, "worker"));
+        }
+    }
     static void joined() throws Exception {
         CountDownLatch go = new CountDownLatch(0);
         saver(A, "one", go).join();
@@ -392,6 +511,7 @@ public class Saver {
             case 30 -> writers();
             case 31 -> refused(() -> new java.io.FileWriter(A.toFile(), true).close());
             case 32, 33, 34, 35, 36, 37, 38, 39, 40, 41 -> attributes(mode);
+            case 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54 -> streams(mode);
             default -> close();
         }
     }
@@ -437,7 +557,7 @@ fn workers_save_known_files_in_order_or_are_counted() {
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
             // 24 is last: it poisons the VM.
-            for mode in (0..24).chain(25..=41).chain([24]) {
+            for mode in (0..24).chain(25..=54).chain([24]) {
                 let inst = rt::try_install_with_folder("saves")?;
                 let sid = rt::active_session_id();
                 let class = "decaf/rt/sandbox/Saves";
@@ -551,6 +671,38 @@ fn workers_save_known_files_in_order_or_are_counted() {
                             assert!(host.io_file_unknown(A), "{shown}");
                             assert_eq!(mutations > 0, mode == 33, "{shown}");
                         }
+                    }
+                    // `Files.newInputStream` of a known absent file: answered, never counted.
+                    // The one count is the folder declaration's own.
+                    42..=45 | 48..=50 => {
+                        assert_eq!((count, conflicts, mutations), (1, 0, 0), "{shown}");
+                        assert!(unordered.is_empty(), "{unordered:?}");
+                        assert!(!host.io_file_unknown(A), "{shown}");
+                    }
+                    // 46, 47: a worker's unordered save, after and before the look. 51: the
+                    // worker looks, and the dispatch thread saves.
+                    46 | 47 | 51 => {
+                        let open = keys
+                            .iter()
+                            .filter(|(k, _)| k.contains("Files#newInputStream"))
+                            .map(|(_, n)| *n)
+                            .sum::<usize>();
+                        assert_eq!(open, usize::from(mode == 47), "{shown}");
+                        let key = format!("concurrent file access ({A})");
+                        assert_eq!((conflicts, row(&key)), (1, 1), "{shown}");
+                        assert!(host.io_file_unknown(A), "{shown}");
+                        assert_eq!(mutations > 0, mode == 46, "{shown}");
+                    }
+                    // A mod's option, a path below a regular file, and a path nothing is
+                    // known about: no absence is claimed.
+                    52..=54 => {
+                        let open = keys
+                            .iter()
+                            .filter(|(k, _)| k.contains("Files#newInputStream"))
+                            .map(|(_, n)| *n)
+                            .sum::<usize>();
+                        assert_eq!(open, 1, "{shown}");
+                        assert_eq!((conflicts, mutations), (0, 0), "{shown}");
                     }
                     19..=22 => {
                         assert_eq!(conflicts, 0, "{shown}");

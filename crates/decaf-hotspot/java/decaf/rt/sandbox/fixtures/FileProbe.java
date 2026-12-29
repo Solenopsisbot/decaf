@@ -202,6 +202,43 @@ public final class FileProbe {
         return props.getProperty("flag") + "|" + Files.readString(path);
     }
 
+    public static String channelDefaultMissing() throws Exception {
+        Path relative = Path.of("config/h6-fs-default-missing");
+        Path absolute = Path.of("/horizon/game/config/h6-fs-default-dir/deep/settings.ini");
+        String result = "";
+        for (Path path : new Path[] {relative, absolute}) {
+            try (InputStream in = Files.newInputStream(path)) {
+                return "opened";
+            } catch (java.nio.file.NoSuchFileException missing) {
+                result += failure(missing) + "|";
+            }
+        }
+        Files.writeString(relative, "kept");
+        return result + Files.readString(relative);
+    }
+
+    public static String channelDefaultControls() throws Exception {
+        Path path = Path.of("config/h6-fs-regular-parent");
+        Files.writeString(path, "regular");
+        Files.newInputStream(path.resolve("child"));
+        Files.newInputStream(Path.of("config/h6-fs-unseen"), StandardOpenOption.READ);
+        return "done";
+    }
+
+    public static String channelReadNBytes() throws Exception {
+        Path path = Path.of("config/h6-fs-read-n.bin");
+        Files.write(path, new byte[] {0, -1, 42, 11});
+        try (InputStream in = Files.newInputStream(path)) {
+            byte[] empty = in.readNBytes(0);
+            byte[] first = in.readNBytes(2);
+            byte[] last = in.readNBytes(Integer.MAX_VALUE);
+            byte[] end = in.readNBytes(1);
+            return empty.length + "|" + Arrays.toString(first) + "|" + Arrays.toString(last)
+                    + "|" + end.length + "|" + (end == in.readNBytes(1)) + "|" + (end == empty)
+                    + "|" + in.read();
+        }
+    }
+
     public static String channelCreateMissing() throws Exception {
         Path path = Path.of("config/h6-fs-create-missing");
         try (InputStream in = Files.newInputStream(path, StandardOpenOption.CREATE)) {
