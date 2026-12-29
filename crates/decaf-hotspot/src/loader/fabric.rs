@@ -1992,6 +1992,7 @@ fn resolve(
         host.record_registry_attempts("bootstrap");
         horizon_native_java::epoch_ladder::enable_causes("bootstrap callbacks");
     }
+    let files_before_bootstrap = config.epoch_ladder.then(|| host.files_snapshot());
     let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {
             runner: primary,
@@ -2000,6 +2001,10 @@ fn resolve(
         }],
         &ExecutionBudget::UNBOUNDED,
     );
+    if let Some(before) = files_before_bootstrap {
+        // Before the epoch is held below: the root mark the pass made is one of its changes.
+        crate::game_init_trace::bootstrap_changed(before.changed_since(&host.files_snapshot()));
+    }
     let bootstrap_left = left_at_bootstrap_tail(host.bootstrap_callbacks_left());
     // H7: static state that exists before the entrypoint checks came from bootstrap. What
     // the checks add came from interpreted config plugins, which the real Mixin reruns in

@@ -1,7 +1,8 @@
 use super::{fabric, real};
 use crate::hotspot::{
-    Args, bridge, crossings, extract_nested, facts, java_error, jstrings, ms, rss, sandbox,
-    tick_bench,
+    Args, bridge, crossings, extract_nested, facts,
+    game_init_trace::{self, Phase},
+    java_error, jstrings, ms, rss, sandbox, tick_bench,
 };
 use crate::hotspot::vm::Vm;
 use jni::objects::JValue;
@@ -609,11 +610,14 @@ pub(crate) fn run<'vm>(
                     s.entity_refusals = Some(bridge::entity_refusals::Refusals::at("open"));
                     s.backend.host().record_registry_attempts("open");
                 });
+                game_init_trace::start(bridge::active_facts());
+                game_init_trace::stage(env, Phase::Open, "before open");
             }
             let opened = plan.open(env, &jfacts).and_then(|()| {
                 if args.fabric_config.declared_tmpdir {
                     verify_tmpdir(env, args.fabric_config.launch.get(), client)?;
                 }
+                game_init_trace::stage(env, Phase::Open, "loader open returned");
                 // w1220 P5 review (P1-3, P2-1): what the selected game-target Mixins hook, for
                 // the host's answers and registration verdicts. `?` (not computed, or unknown)
                 // hooks every game member.
@@ -625,6 +629,7 @@ pub(crate) fn run<'vm>(
                 })
                 .map_err(|e| format!("{e:?}"))
             });
+            game_init_trace::stage(env, Phase::Open, "game Mixin hooks settled");
             // w1220 P5 review (P1-1, P1-2): selection is done (or failed). What the bootstrap
             // pass did before it, which real Fabric's `Bootstrap.bootStrap()` does after it, is
             // accounted now, before slot 0: the file epoch it set (`loader/fabric.rs` held it)
@@ -757,6 +762,10 @@ pub(crate) fn run<'vm>(
                 bridge::try_with(|s| s.begin_client_entrypoints()).map_err(|e| format!("{e:?}"))?;
             }
             let cls = env.new_string(&entry.class).map_err(|e| e.to_string())?;
+            if kind == "preLaunch" {
+                let label = format!("slot {index} {kind} {}", entry.class);
+                game_init_trace::stage(env, Phase::PreLaunch, &label);
+            }
             bridge::launch_notes::entrypoint(Some(format!("{kind} {}", entry.class)));
             let outcome = fabric::invoke(
                 env,
@@ -1027,6 +1036,10 @@ pub(crate) fn run<'vm>(
                     .ok()
                     .flatten();
                 report["fabric_registry_attempts"] = registry_attempts_json(attempts.as_deref());
+                report["fabric_game_initialization"] = game_init_trace::report(|id| {
+                    bridge::try_with(|s| s.member_text(id))
+                        .unwrap_or_else(|_| format!("route {id}"))
+                });
             }
             if args.fabric_config.game_effects.is_some() {
                 report["game_file_selection_sha256"] =
@@ -1122,6 +1135,7 @@ fn run_launch_main(
     pre_launch: &mut bool,
     report: &mut Option<fabric::LaunchMain>,
 ) -> Result<Option<String>, String> {
+    game_init_trace::close(env);
     let hooks = report.insert(fabric::launch_main_hooks(env)?);
     if !hooks.ready() {
         return Ok(None);

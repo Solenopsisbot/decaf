@@ -87,6 +87,7 @@ use stream_captures::StreamCaptures;
 pub(crate) use worker_files::{FileEffect, FileUse};
 
 use crate::facts::Facts;
+use crate::game_init_trace::{self, Crossing};
 use block_items::BLOCK_ITEM_ID;
 use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
 use command_source::COMMAND_SOURCE;
@@ -13595,7 +13596,7 @@ fn refused<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fail> {
 }
 
 impl State {
-    fn member_text(&self, id: jint) -> String {
+    pub(crate) fn member_text(&self, id: jint) -> String {
         self.routes.get(id).map_or_else(
             || format!("route {id}"),
             |r| {
@@ -13690,6 +13691,7 @@ extern "system" fn call<'l>(
     recv: JObject<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
+    game_init_trace::crossing(Crossing::Call, id);
     // Run 26.3's pure callback helpers in Java, with no bridge state borrowed.
     // A method reference can need a live JVM receiver such as an annotation proxy.
     //
@@ -13717,6 +13719,14 @@ extern "system" fn call<'l>(
             })
             .is_ok()
         });
+        if fast.is_some() {
+            let kind = if due {
+                Crossing::FastNoted
+            } else {
+                Crossing::FastUnnamed
+            };
+            game_init_trace::crossing(kind, id);
+        }
         if fast.is_some() && !due {
             horizon_native_java::epoch_ladder::note_unnamed_fast_call();
         }
@@ -14779,6 +14789,7 @@ extern "system" fn carrier_get_class<'l>(
 }
 
 extern "system" fn get_static<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, id: jint) -> jobject {
+    game_init_trace::crossing(Crossing::StaticRead, id);
     native_object(
         &mut env,
         |s| s.member_text(id),
@@ -14800,6 +14811,7 @@ extern "system" fn get_field<'l>(
     id: jint,
     recv: JObject<'l>,
 ) -> jobject {
+    game_init_trace::crossing(Crossing::FieldRead, id);
     native_object(
         &mut env,
         |s| s.member_text(id),
@@ -15477,6 +15489,14 @@ pub fn is_shim_class(internal: &str) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|facts| facts.contains_class(internal))
+}
+
+/// The active session's facts, for a diagnostic that asks about many classes.
+pub(crate) fn active_facts() -> Option<Arc<Facts>> {
+    ACTIVE_FACTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// `Carriers.isShimClass`: check whether `internal_name` is a shim class in the active

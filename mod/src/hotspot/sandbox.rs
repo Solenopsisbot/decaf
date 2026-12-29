@@ -1,7 +1,7 @@
 //! JNI entry points for rewritten JDK sites. Reuse the interpreter's host and
 //! virtual filesystem, including its count keys and persistent file state.
 
-use crate::hotspot::{bridge, facts::split_method};
+use crate::hotspot::{bridge, facts::split_method, game_init_trace};
 use crate::hotspot::native;
 use crate::runtime::{
     ClassFile, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, OperandTier, StdHost,
@@ -659,6 +659,9 @@ extern "system" fn mt_file_awaited<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, task:
         {
             bridge::reject(env, fail);
         }
+        if task.is_none() {
+            game_init_trace::stage(env, game_init_trace::Phase::Open, "selection closed");
+        }
     });
 }
 
@@ -1196,6 +1199,9 @@ extern "system" fn model<'l>(
                 FILE_CALLS.fetch_add(1, Ordering::SeqCst);
             }
             let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
+            let sample = (files && !pure_path_call(&call))
+                .then(|| game_init_trace::file_operation(env, &call, off_dispatch()))
+                .flatten();
             let Some(answer) = with_worker_model(env, |s| {
                 let access = (files && !pure_path_call(&call)).then(|| {
                     let ctx = s.model_context();
@@ -1234,6 +1240,8 @@ extern "system" fn model<'l>(
                 }
                 let answer = model_answer(s, &call, files, values);
                 let counted = s.host().unknown_host_call_count() > counted_before;
+                let named = access.as_ref().and_then(|(paths, _)| paths.first());
+                game_init_trace::file_result(sample, named.map(String::as_str), counted);
                 // Review round 5: a counted model call sets the epoch unless it is file-inert.
                 // `Models` hands this native only a `File`'s or `Path`'s text, a URI, a text
                 // or bytes payload and option bits (it refuses any other operand), so the
@@ -1531,6 +1539,7 @@ extern "system" fn io<'l>(
                     return Ok(JObject::null());
                 }
             };
+            let sample = game_init_trace::file_operation(env, &call, off_dispatch());
             // A poisoned session refuses (lazyjars): the streams answer from its model.
             let Some(outcome) = with_worker_model(env, |s| {
                 // `<session>|<marker>`: a marker from another session names nothing here.
@@ -1602,6 +1611,7 @@ extern "system" fn io<'l>(
                     s.model_context().withdraw_text_readers(path);
                 }
                 let counted = s.host().unknown_host_call_count() > before;
+                game_init_trace::file_result(sample, path.as_deref(), counted);
                 if counted {
                     bridge::attribute_member(s, &call);
                 }

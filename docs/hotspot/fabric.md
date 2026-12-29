@@ -301,6 +301,22 @@ bridge state then, so their members are not named. `attempts_dropped` is nonzero
 paths, with no further Java stack collection. These calls can share a row across sites. Paths marked before the bootstrap pass, such as the presented install's
 `mods` folder, are not listed.
 
+The same flag adds `fabric_game_initialization`: which game classes the JVM had initialized, by JVMTI,
+up to the end of `preLaunch` (`crates/decaf-hotspot/src/game_init_trace.rs`). A shim's `<clinit>` does not
+cross the bridge, so the ladder cannot see one that an enum constant or a mod subclass starts. It is
+report only: the held bootstrap effects are applied where they always were.
+
+| Field | Meaning |
+|---|---|
+| `samples` | Before open, after selection, after the hooks settle, before each `preLaunch` slot, at its end, and before each modelled file operation is decided (256 for each phase) |
+| `minecraft.state` | `initialized` (or its initializer failed), `none_reported`, or `unknown`. A status, name or list JVMTI did not give is `unknown`, never `none_reported` |
+| `other_shims` | The same for the other classes in the shim facts, such as Fabric's |
+| `first_minecraft` | The first sample that found one, and the last complete sample before it. The order inside a sample is not known |
+| `pre_launch_output_streams` | Every scanned `Files.newOutputStream` in `preLaunch`, with the state just before it |
+| `crossings` | Members Java asked the bridge for, by stage. A fast path is also in `call`; `fast_call_unnamed` is `unnamed_fast_calls` by stage, in this window |
+| `bootstrap_pass_changed` | Virtual paths the interpreter's bootstrap pass changed or marked |
+| `gaps` | What was not scanned or read, and what no sample can show |
+
 The same flag adds `fabric_entity_factory_refusals`: the first 64 refused calls of
 `EntityType$Builder.of` and `createNothing`, in the same slots, and the total. `check` is the first
 check that failed and `owner` the class it was about (null for a check of the whole selection or

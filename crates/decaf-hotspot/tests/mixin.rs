@@ -20738,6 +20738,316 @@ public class Main {
     }
 }
 
+/// `fabric_game_initialization` places a silent game initializer between two writes, and changes
+/// nothing: both writes stay counted under the held effect, with the flag and without it.
+#[test]
+fn the_epoch_ladder_places_a_silent_game_initializer_between_two_writes() {
+    let work = work("prelaunch-status");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let difficulty = write(
+        &work.0.join("shims/net/minecraft/world/Difficulty.java"),
+        "package net.minecraft.world; public enum Difficulty { EASY, HARD }",
+    );
+    let early = write(
+        &work.0.join("PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    javac(&[], &[difficulty, early], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x4031 net/minecraft/world/Difficulty java/lang/Enum\n\
+        E net/minecraft/world/Difficulty EASY 0\n\
+        E net/minecraft/world/Difficulty HARD 1\n\
+        F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n",
+    )
+    .unwrap();
+    rt.compile_with(
+        &[
+            (
+                "demo/mixin/Boot.java",
+                r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = "net.minecraft.world.Difficulty")
+public class Boot {
+    @Inject(method = "<clinit>", at = @At("HEAD"), remap = false)
+    private static void write(CallbackInfo ci) throws Exception {
+        java.nio.file.Files.writeString(java.nio.file.Path.of("config/first.toml"), "set");
+    }
+}"#,
+            ),
+            (
+                "demo/Main.java",
+                r#"package demo;
+import java.nio.file.*;
+public class Main {
+    static void open(String name) {
+        try { Files.newOutputStream(Path.of("config/" + name)); } catch (Throwable ignored) {}
+    }
+    public static void run() {
+        // A class literal loads the class and does not initialize it.
+        if (net.minecraft.world.Difficulty.class == null) throw new AssertionError();
+        open("before.toml");
+        if (net.minecraft.world.Difficulty.EASY == null) throw new AssertionError();
+        open("after.toml");
+    }
+}"#,
+            ),
+        ],
+        std::slice::from_ref(&rt.classes),
+    );
+    let jar = rt.jar(
+        "status.jar",
+        json!({"schemaVersion":1,"id":"status","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.Main::run"]}}),
+        &["demo/Main", "demo/mixin/Boot"],
+        vec![(
+            "boot.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","mixins":["Boot"]}"#.to_vec(),
+        )],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let launch = |args: &[&str]| {
+        rt.run_output(
+            &rt.work,
+            &[&jar],
+            "preLaunch,main,server",
+            &parent,
+            "",
+            args,
+        )
+        .0
+    };
+    let (plain, with) = (launch(&[]), launch(&["--fabric-epoch-ladder"]));
+    for field in [
+        "status",
+        "verdict",
+        "booted",
+        "failed",
+        "entrypoint_results",
+        "unknown_host_calls",
+        "unknown_host_call_count",
+        "bridge_refusals",
+        "outside_context_refusals",
+        "fabric_boot",
+    ] {
+        assert_eq!(plain[field], with[field], "{field}");
+    }
+    assert!(plain.get("fabric_game_initialization").is_none(), "{plain}");
+
+    let trace = &with["fabric_game_initialization"];
+    let writes = trace["pre_launch_output_streams"].as_array().unwrap();
+    assert_eq!(writes.len(), 2, "{trace}");
+    for (row, name, state) in [
+        (&writes[0], "before.toml", "none_reported"),
+        (&writes[1], "after.toml", "initialized"),
+    ] {
+        assert_eq!(row["path"], format!("/horizon/game/config/{name}"));
+        assert_eq!(row["stage"], "slot 0 preLaunch demo.Main", "{trace}");
+        assert_eq!(row["minecraft"], state, "{trace}");
+        assert_eq!(row["counted"], true, "the held effect stays: {trace}");
+        assert_eq!(row["worker"], false, "{trace}");
+    }
+    let samples = trace["samples"].as_array().unwrap();
+    let before = &samples[writes[0]["seq"].as_u64().unwrap() as usize]["minecraft"];
+    assert_eq!(before["initialized"], 0, "{trace}");
+    assert!(before["loaded"].as_u64().unwrap() >= 1, "{trace}");
+    let first = &trace["first_minecraft"];
+    assert_eq!(first["seq"], writes[1]["seq"], "{trace}");
+    assert_eq!(first["after_seq"], writes[0]["seq"], "{trace}");
+    assert_eq!(first["names"], json!(["net/minecraft/world/Difficulty"]));
+    let stages: Vec<&str> = samples
+        .iter()
+        .filter(|sample| sample["file_operation"].is_null())
+        .map(|sample| sample["stage"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "before open",
+            "selection closed",
+            "loader open returned",
+            "game Mixin hooks settled",
+            "slot 0 preLaunch demo.Main",
+            "end of preLaunch",
+        ],
+        "{trace}"
+    );
+    assert_eq!(trace["gaps"]["window_closed"], true, "{trace}");
+    assert_eq!(trace["gaps"]["incomplete_samples"], json!([]), "{trace}");
+    assert!(
+        trace["bootstrap_pass_changed"]["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["path"] == "/" && row["what"] == "path_unknown"),
+        "{trace}"
+    );
+}
+
+/// `preLaunch` can be the first code to initialize a game class (real Fabric has initialized
+/// only the bundler by then). The game's initializer would run the Mixin's file write. Decaf's
+/// shim does not, and tells nobody that it was initialized, so the bootstrap pass's held file
+/// epoch must be in force before `preLaunch` can look at the file.
+///
+/// The launch without the Mixin is what makes the count mean something: the same trigger and
+/// the same read answer `absent` there, which is the wrong answer with the Mixin (`set`).
+/// It does not pin *where* the held epoch is applied, only that it is before the read.
+#[test]
+fn a_held_bootstrap_epoch_is_in_force_before_prelaunch_reads_what_a_silent_initializer_wrote() {
+    let work = work("prelaunch-held-write");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let shims = work.0.join("shims");
+    let difficulty = write(
+        &shims.join("net/minecraft/world/Difficulty.java"),
+        "package net.minecraft.world; public enum Difficulty { EASY, HARD }",
+    );
+    let early = write(
+        &shims.join("net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    javac(&[], &[difficulty, early], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x4031 net/minecraft/world/Difficulty java/lang/Enum\n\
+        E net/minecraft/world/Difficulty EASY 0\n\
+        E net/minecraft/world/Difficulty HARD 1\n\
+        F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n",
+    )
+    .unwrap();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let callback = "demo/mixin/Boot#write";
+    // `HEAD`, not `TAIL`: the pass counts it and leaves its write undone.
+    let boot = r#"package demo.mixin;
+import java.nio.file.*;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = "net.minecraft.world.Difficulty")
+public class Boot {
+    @Inject(method = "<clinit>", at = @At("HEAD"), remap = false)
+    private static void write(CallbackInfo ci) throws Exception {
+        Files.writeString(Path.of("config/first.toml"), "set");
+    }
+}"#;
+    for (test, trigger) in [
+        ("constant", "net.minecraft.world.Difficulty.EASY"),
+        // Decaf answers this one without even initializing the shim (`Models.invoke`).
+        (
+            "by-name",
+            r#"Class.forName("net.minecraft.world.Difficulty")"#,
+        ),
+    ] {
+        let main = r#"package demo;
+import java.nio.file.*;
+public class Main {
+    public static void run() throws Exception {
+        Object token = TRIGGER;
+        if (token == null) throw new AssertionError("no token");
+        String seen;
+        try {
+            seen = Files.readString(Path.of("config/first.toml"));
+        } catch (NoSuchFileException e) {
+            seen = "absent";
+        }
+        throw new AssertionError("OBSERVED " + seen);
+    }
+}"#
+        .replace("TRIGGER", trigger);
+        rt.compile_with(
+            &[("demo/mixin/Boot.java", boot), ("demo/Main.java", &main)],
+            std::slice::from_ref(&rt.classes),
+        );
+        let launch = |mixed: bool| {
+            let mut metadata = json!({"schemaVersion":1,"id":"heldwrite","version":"1",
+                "entrypoints":{"preLaunch":["demo.Main::run"]}});
+            let mut classes = vec!["demo/Main"];
+            let mut extra = Vec::new();
+            if mixed {
+                metadata["mixins"] = json!(["boot.mixins.json"]);
+                classes.push("demo/mixin/Boot");
+                extra.push((
+                    "boot.mixins.json",
+                    br#"{"required":true,"package":"demo.mixin","mixins":["Boot"]}"#.to_vec(),
+                ));
+            }
+            let jar = rt.jar(&format!("{test}-{mixed}.jar"), metadata, &classes, extra);
+            let kind = "preLaunch,main,server";
+            let flags = &["--fabric-epoch-ladder"];
+            rt.run_output(&rt.work, &[&jar], kind, &parent, "", flags).0
+        };
+
+        // Nothing but the Mixin can make the read unknown, and `absent` is what it says then.
+        let plain = launch(false);
+        assert_eq!(observed(&plain), "absent", "{test}: {plain}");
+        let ladder = &plain["fabric_epoch_ladder"];
+        assert_eq!(ladder["transitions"], json!([]), "{test}: {plain}");
+        assert_eq!(
+            ladder["causes"]["counted_reads"],
+            json!([]),
+            "{test}: {plain}"
+        );
+
+        let mixed = launch(true);
+        assert_ne!(
+            observed(&mixed),
+            "absent",
+            "{test}: preLaunch was told the initializer's file is missing: {mixed}"
+        );
+        let causes = &mixed["fabric_epoch_ladder"]["causes"];
+        assert_eq!(causes["attempts_dropped"], 0, "{test}: {causes}");
+        let reads = causes["counted_reads"].as_array().unwrap();
+        assert_eq!(reads.len(), 1, "{test}: {causes}");
+        assert_eq!(
+            reads[0]["path"], "/horizon/game/config/first.toml",
+            "{test}: {causes}"
+        );
+        assert_eq!(reads[0]["slot"], "0", "{test}: {causes}");
+        assert_eq!(reads[0]["stage"], "preLaunch demo.Main", "{test}: {causes}");
+
+        // The pass counted the callback, and its mark was held across Mixin selection.
+        let rows = causes["rows"].as_array().unwrap();
+        assert!(
+            rows.iter().any(|row| row["slot"] == "bootstrap"
+                && row["source"] == "bootstrap_callback"
+                && row["member"].as_str().unwrap().contains(callback)),
+            "{test}: {causes}"
+        );
+        let opened = &mixed["fabric_boot"];
+        assert_eq!(
+            opened["before_open"]["root_unknown"], false,
+            "{test}: {opened}"
+        );
+        // From open to the end of the entrypoint the held mark is the only cause, so it is what
+        // the read met. Another row in slot 0 would be a trigger that marks the files itself.
+        let live: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row["slot"] == "open" || row["slot"] == "0")
+            .collect();
+        assert_eq!(live.len(), 1, "{test}: {causes}");
+        assert_eq!(live[0]["source"], "held_bootstrap_mark", "{test}: {causes}");
+        assert!(
+            live[0]["member"].as_str().unwrap().contains(callback),
+            "{test}: {causes}"
+        );
+        assert_eq!(live[0]["already_unknown"], false, "{test}: {causes}");
+        // Applied during open, it is already there when the first entrypoint starts.
+        let after = &opened["after_open"];
+        assert_eq!(
+            after["root_unknown"],
+            live[0]["slot"] == "open",
+            "{test}: {opened}"
+        );
+    }
+}
+
 /// The ladder is a diagnostic of a run, on either side, and brings no other flag with it.
 #[test]
 fn the_epoch_ladder_flag_is_refused_outside_a_fabric_run() {
