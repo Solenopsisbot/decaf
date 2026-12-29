@@ -734,6 +734,10 @@ pub(crate) fn run<'vm>(
                 }
             }
             enter_pre_launch(env, &mut pre_launch, kind == "preLaunch")?;
+            let _ = bridge::try_with(|s| {
+                s.next_entrypoint();
+                s.note_launch_failures(&failures);
+            });
             if args.fabric_config.epoch_ladder {
                 diagnostic_slot(&index.to_string());
                 horizon_native_java::epoch_ladder::stage(&format!("{kind} {}", entry.class));
@@ -858,6 +862,18 @@ pub(crate) fn run<'vm>(
             }
             if after_failed_prelaunch || behind_main {
                 result["hypothetical"] = true.into();
+            }
+            // Earlier entrypoints that failed inside code of this one's jar. What that code left half
+            // done can be why this one returned, which the launch cannot tell.
+            if let Some(plan) = &fabric {
+                let unfinished: Vec<usize> = fabric::unfinished_by(env, plan.slots[index])?
+                    .into_iter()
+                    .filter_map(|slot| plan.slots.iter().position(|at| *at == slot))
+                    .filter(|failed| *failed < index)
+                    .collect();
+                if !unfinished.is_empty() {
+                    result["jar_left_unfinished_by"] = unfinished.into();
+                }
             }
             if added.contains(&index) {
                 // In no mod's metadata: a mod put it in the loader's storage.
@@ -1016,6 +1032,14 @@ pub(crate) fn run<'vm>(
                         .map_err(|e| format!("{e:?}"))?
                         .into();
             }
+            report["block_registry_unknown"] = bridge::try_with(|s| s.block_registry_unknown())
+                .map_err(|e| format!("{e:?}"))?
+                .as_deref()
+                .into();
+            report["unordered_registry_walks"] =
+                bridge::try_with(|s| bridge::registration_order::walks(s))
+                    .map_err(|e| format!("{e:?}"))?
+                    .into();
             report["fabric_boot"] = fabric_boot.into();
             report["nested_entrypoints"] = json!(plan.nested_entrypoints);
             report["mixin_configs"] = json!(plan.configs);

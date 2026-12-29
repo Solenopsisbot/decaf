@@ -18631,6 +18631,19 @@ data/minecraft/zombie_nautilus_variant/temperate.json
 data/minecraft/zombie_nautilus_variant/warm.json
 ";
 
+/// Whether the 26.3 server's game jar holds the class `name` (`net/minecraft/...`). Its names are
+/// the launch's own only on the surface that [`server_game_jar`] knows.
+pub(crate) fn server_class(name: &str) -> bool {
+    static CLASSES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            SERVER_26_3_ENTRIES
+                .lines()
+                .filter_map(|line| line.strip_suffix(".class"))
+                .collect()
+        });
+    CLASSES.contains(name)
+}
+
 /// SHA-256 of the one game jar [`SERVER_26_3_ENTRIES`] was taken from, as the index's header
 /// names it (`versions/26.3/server-26.3.jar`, the bundler's extracted 26.3 server game jar).
 /// The names root is attached for this jar only ([`builtin_roots`]).

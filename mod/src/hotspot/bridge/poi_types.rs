@@ -72,6 +72,8 @@ const REGISTER_DESC: &str = "(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";
 const TYPE_DESC: &str = "Lnet/minecraft/world/entity/ai/village/poi/PoiType;";
 const TYPE_REGISTER_DESC: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/util/Set;II)Lnet/minecraft/world/entity/ai/village/poi/PoiType;";
 const HELPER_REGISTER_DESC: &str = "(Lnet/minecraft/resources/Identifier;II[Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/world/entity/ai/village/poi/PoiType;";
+/// The overload that takes the states themselves (Beautify, Better Archeology).
+const HELPER_REGISTER_STATES_DESC: &str = "(Lnet/minecraft/resources/Identifier;IILjava/lang/Iterable;)Lnet/minecraft/world/entity/ai/village/poi/PoiType;";
 const BLOCK_DESC: &str = "Lnet/minecraft/world/level/block/Block;";
 const HOLDER_GETTER: &str = "net/minecraft/core/HolderGetter";
 const GET_OR_THROW: &str =
@@ -141,13 +143,16 @@ pub(super) fn exposes(member: &MethodRef) -> bool {
     }
 }
 
-/// The two calls [`State::poi_register`] may answer. Their note at the route's entry waits for
+/// The calls [`State::poi_register`] may answer. Their note at the route's entry waits for
 /// that (`State::enter_boxed_route`, `State::boxed_answer`).
 pub(super) fn registers(member: &MethodRef) -> bool {
     member.name == "register"
         && match member.owner.as_str() {
             POI_TYPES => member.descriptor == TYPE_REGISTER_DESC,
-            POI_HELPER => member.descriptor == HELPER_REGISTER_DESC,
+            POI_HELPER => {
+                member.descriptor == HELPER_REGISTER_DESC
+                    || member.descriptor == HELPER_REGISTER_STATES_DESC
+            }
             _ => false,
         }
 }
@@ -335,7 +340,7 @@ pub(crate) enum Call<'l> {
     ForState { holder: JObject<'l> },
     /// `PoiTypes.hasPoi(state)` of an entry.
     HasPoi,
-    /// `PoiTypes.register`, or `PoiHelper.register` of blocks.
+    /// `PoiTypes.register`, or `PoiHelper.register` of blocks or of states.
     Register(Registration<'l>),
 }
 
@@ -347,11 +352,16 @@ enum Named<'l> {
         key: JObject<'l>,
         states: JObject<'l>,
     },
-    /// `PoiHelper.register(id, .., blocks)`: the verified definition of each block, in order.
-    Id {
-        id: JObject<'l>,
-        definitions: Vec<Value>,
-    },
+    /// `PoiHelper.register(id, .., blocks)` or `(id, .., states)`.
+    Id { id: JObject<'l>, added: Added<'l> },
+}
+
+/// What `PoiHelper` adds to its set.
+enum Added<'l> {
+    /// The verified definition of each block, in order.
+    Blocks(Vec<Value>),
+    /// The verified states of the call's own collection, as a list in its order.
+    States(JObject<'l>),
 }
 
 /// One call of [`registers`] whose operands passed [`State::poi_register`]. Nothing is written yet.
@@ -405,8 +415,8 @@ impl<'l> Registration<'l> {
                 env.new_local_ref(key)?,
                 env.new_local_ref(states)?,
             ),
-            Named::Id { id, definitions } => {
-                let states = block_set(env, definitions)?;
+            Named::Id { id, added } => {
+                let states = helper_set(env, added)?;
                 let registry = env
                     .call_static_method(
                         "net/minecraft/core/registries/BuiltInRegistries",
@@ -509,8 +519,21 @@ fn listed_states<'l>(env: &mut JNIEnv<'l>, definition: &Value) -> Result<JObject
     })
 }
 
-/// `PoiHelper`'s set: `ImmutableSet.builder()`, `addAll` of each block's states, `build()`.
-fn block_set<'l>(env: &mut JNIEnv<'l>, definitions: &[Value]) -> Result<JObject<'l>, Fail> {
+/// `Arrays.asList(states)`.
+fn listed<'l>(env: &mut JNIEnv<'l>, states: &JObjectArray) -> Result<JObject<'l>, Fail> {
+    Ok(env
+        .call_static_method(
+            "java/util/Arrays",
+            "asList",
+            "([Ljava/lang/Object;)Ljava/util/List;",
+            &[JValue::Object(states)],
+        )?
+        .l()?)
+}
+
+/// `PoiHelper`'s set: `ImmutableSet.builder()`, `addAll` of each block's states or of the given
+/// ones, `build()`.
+fn helper_set<'l>(env: &mut JNIEnv<'l>, added: &Added<'l>) -> Result<JObject<'l>, Fail> {
     let builder = env
         .call_static_method(
             "com/google/common/collect/ImmutableSet",
@@ -519,18 +542,15 @@ fn block_set<'l>(env: &mut JNIEnv<'l>, definitions: &[Value]) -> Result<JObject<
             &[],
         )?
         .l()?;
-    for definition in definitions {
-        let states = listed_states(env, definition)?;
-        let same = env
-            .call_method(
-                &builder,
-                "addAll",
-                "(Ljava/lang/Iterable;)Lcom/google/common/collect/ImmutableSet$Builder;",
-                &[JValue::Object(&states)],
-            )?
-            .l()?;
-        env.delete_local_ref(same)?;
-        env.delete_local_ref(states)?;
+    match added {
+        Added::Blocks(definitions) => {
+            for definition in definitions {
+                let states = listed_states(env, definition)?;
+                add_all(env, &builder, &states)?;
+                env.delete_local_ref(states)?;
+            }
+        }
+        Added::States(states) => add_all(env, &builder, states)?,
     }
     Ok(env
         .call_method(
@@ -540,6 +560,20 @@ fn block_set<'l>(env: &mut JNIEnv<'l>, definitions: &[Value]) -> Result<JObject<
             &[],
         )?
         .l()?)
+}
+
+/// `ImmutableSet.Builder.addAll(states)`.
+fn add_all(env: &mut JNIEnv, builder: &JObject, states: &JObject) -> Result<(), Fail> {
+    let same = env
+        .call_method(
+            builder,
+            "addAll",
+            "(Ljava/lang/Iterable;)Lcom/google/common/collect/ImmutableSet$Builder;",
+            &[JValue::Object(states)],
+        )?
+        .l()?;
+    env.delete_local_ref(same)?;
+    Ok(())
 }
 
 /// Refuse an answer built from a call that was counted while it ran.
@@ -778,15 +812,7 @@ impl State {
         ) {
             return Ok(Some(set));
         }
-        let snapshot = env
-            .call_static_method(
-                "java/util/Arrays",
-                "asList",
-                "([Ljava/lang/Object;)Ljava/util/List;",
-                &[JValue::Object(&states)],
-            )?
-            .l()?;
-        Ok(Some(snapshot))
+        Ok(Some(listed(env, &states)?))
     }
 
     /// The session, when a read of `TYPE_BY_STATE` whose value only a `put` with a dropped result
@@ -947,7 +973,7 @@ impl State {
         Ok(duplicate.map_or(Recorded::All, Recorded::Duplicate))
     }
 
-    /// `PoiTypes.register`, or `PoiHelper.register` of blocks ([`registers`]), when every step of
+    /// `PoiTypes.register`, or either `PoiHelper.register` ([`registers`]), when every step of
     /// it can be answered. `None` keeps the counted call. Nothing is written here.
     ///
     /// It is not answered once the map may hold unseen states, for its last step acts on the holder
@@ -1010,39 +1036,28 @@ impl State {
             }
             [id, Value::Int(tickets), Value::Int(range), _] => {
                 let host = self.backend.host();
-                if !host.game_method_exact(POI_HELPER, "register", HELPER_REGISTER_DESC)
+                if !host.game_method_exact(POI_HELPER, "register", &r.descriptor)
                     || !host.jvm_poi_registration(None, id)
                 {
                     return Ok(None);
                 }
-                let blocks: JObjectArray = env.get_object_array_element(objects, 3)?.into();
-                if blocks.is_null() {
-                    return Ok(None);
-                }
-                // What the helper adds for a block is the list `getBlockStates` copies.
-                let listed = MethodRef {
-                    owner: POI_TYPES.into(),
-                    name: "getBlockStates".into(),
-                    descriptor: format!("({BLOCK_DESC}){SET_DESC}"),
-                };
-                let mut definitions = Vec::new();
-                for i in 0..env.get_array_length(&blocks)? {
-                    let block = env.get_object_array_element(&blocks, i)?;
-                    if block.is_null() {
-                        return Ok(None);
-                    }
-                    let value = self.decode_value(env, &block, BLOCK_DESC)?;
-                    env.delete_local_ref(block)?;
-                    let Some(definition) =
-                        self.backend.host().jvm_poi_block_states(&listed, &[value])
-                    else {
+                let operand = env.get_object_array_element(objects, 3)?;
+                let added = if r.descriptor == HELPER_REGISTER_STATES_DESC {
+                    // One walk of a collection whose iterator runs no mod code, so the list of
+                    // what it held at the call stands for it.
+                    let Some((_, states)) = self.verified_elements(env, &operand)? else {
                         return Ok(None);
                     };
-                    definitions.push(definition);
-                }
+                    Added::States(listed(env, &states)?)
+                } else {
+                    let Some(definitions) = self.block_definitions(env, operand.into())? else {
+                        return Ok(None);
+                    };
+                    Added::Blocks(definitions)
+                };
                 let named = Named::Id {
                     id: env.get_object_array_element(objects, 0)?,
-                    definitions,
+                    added,
                 };
                 (named, [*tickets, *range])
             }
@@ -1055,6 +1070,38 @@ impl State {
             named,
             numbers,
         }))))
+    }
+
+    /// The verified definition of each block `PoiHelper.register` was given, in order.
+    fn block_definitions(
+        &mut self,
+        env: &mut JNIEnv,
+        blocks: JObjectArray,
+    ) -> Result<Option<Vec<Value>>, Fail> {
+        if blocks.is_null() {
+            return Ok(None);
+        }
+        // What the helper adds for a block is the list `getBlockStates` copies.
+        let listed = MethodRef {
+            owner: POI_TYPES.into(),
+            name: "getBlockStates".into(),
+            descriptor: format!("({BLOCK_DESC}){SET_DESC}"),
+        };
+        let mut definitions = Vec::new();
+        for i in 0..env.get_array_length(&blocks)? {
+            let block = env.get_object_array_element(&blocks, i)?;
+            if block.is_null() {
+                return Ok(None);
+            }
+            let value = self.decode_value(env, &block, BLOCK_DESC)?;
+            env.delete_local_ref(block)?;
+            let Some(definition) = self.backend.host().jvm_poi_block_states(&listed, &[value])
+            else {
+                return Ok(None);
+            };
+            definitions.push(definition);
+        }
+        Ok(Some(definitions))
     }
 
     /// `PoiTypes.forState(state)` and `hasPoi(state)` of a state with an entry. `None` keeps the

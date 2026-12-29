@@ -2439,6 +2439,27 @@ impl BootstrapTail {
     }
 }
 
+/// The slots that failed while they ran code of the jar of `slot`'s class
+/// (`Entrypoints.unfinishedBy`).
+pub fn unfinished_by(env: &mut JNIEnv, slot: i32) -> Result<Vec<i32>, String> {
+    let array = env
+        .call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "unfinishedBy",
+            "(I)[I",
+            &[JValue::Int(slot)],
+        )
+        .and_then(|v| v.l())
+        .map(jni::objects::JIntArray::from)
+        .map_err(|_| crate::hotspot::java_error(env))?;
+    let length = env.get_array_length(&array).map_err(|e| e.to_string())?;
+    let mut slots = vec![0; length as usize];
+    env.get_int_array_region(&array, 0, &mut slots)
+        .map_err(|e| e.to_string())?;
+    env.delete_local_ref(array).map_err(|e| e.to_string())?;
+    Ok(slots)
+}
+
 pub fn invoke<'l>(
     env: &mut JNIEnv<'l>,
     class: &JObject,

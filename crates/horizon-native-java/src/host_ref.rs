@@ -1387,10 +1387,10 @@ fn particle_identity_equals(
     })
 }
 
-const PARTICLE_TYPE: &str = "net/minecraft/core/particles/ParticleType";
-const SIMPLE_PARTICLE_TYPE: &str = "net/minecraft/core/particles/SimpleParticleType";
+pub(crate) const PARTICLE_TYPE: &str = "net/minecraft/core/particles/ParticleType";
+pub(crate) const SIMPLE_PARTICLE_TYPE: &str = "net/minecraft/core/particles/SimpleParticleType";
 const PARTICLE_OPTIONS: &str = "net/minecraft/core/particles/ParticleOptions";
-const FABRIC_SIMPLE_PARTICLE_TYPE: &str =
+pub(crate) const FABRIC_SIMPLE_PARTICLE_TYPE: &str =
     "net/fabricmc/fabric/api/particle/v1/FabricParticleTypes$1";
 const FABRIC_COMPLEX_PARTICLE_TYPE: &str =
     "net/fabricmc/fabric/api/particle/v1/FabricParticleTypes$2";

@@ -554,6 +554,18 @@ whether any such row exists. Rows after either failed stage carry
 `hypothetical: true`. Their `returned` flag still records the diagnostic
 call's outcome. Exclude those rows when measuring progress through startup.
 
+A row also has `jar_left_unfinished_by` when an earlier entrypoint threw while code of this
+entrypoint's jar was on the stack: the indexes of those entrypoints in the same list. That code did
+not run to its end. It may have set a flag before the work that failed, or be a static initializer
+that the JVM never runs again, and then this entrypoint can return without doing what it does in the
+game. The driver sees only the throwable's frames. It does not say that the result depends on them,
+and a row without the field can still depend on an earlier failure in another way (what the failed
+entrypoint did not register, say).
+
+`block_registry_unknown` gives the first observed gap in the block registry.
+When no gap has been observed, it reports that completeness is still unproved.
+Every walk and every lookup of a missing block stays counted.
+
 The synthetic `ticks` harness also recorded 119 successful entrypoints and
 110 failures. In three runs of 200 ticks each, 3,799 of 3,800 callbacks
 succeeded each time. The first server tick had one failed callback and five

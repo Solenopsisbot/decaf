@@ -32,6 +32,7 @@ mod component_fields;
 mod consumables;
 mod dispenser;
 mod effect_proofs;
+mod empty_stack;
 mod entity_data;
 mod entity_freeze;
 pub(crate) mod entity_refusals;
@@ -47,6 +48,7 @@ pub(crate) mod mining_speed;
 mod mob_categories;
 mod own_tag_ints;
 pub mod owner_shutdown;
+mod particles;
 mod place_settings;
 pub(crate) mod placement;
 mod player_identity;
@@ -55,6 +57,7 @@ mod registration_effects;
 mod registration_lookup;
 pub(crate) mod registration_order;
 mod registry_keys;
+mod registry_views;
 mod reload_listeners;
 mod root_stream;
 mod routes;
@@ -243,6 +246,8 @@ pub struct State {
     vec3: vec3_values::Coordinates,
     /// Whether a mod's `putInt` may still be kept (`own_tag_ints.rs`).
     own_tag_ints: own_tag_ints::Numbers,
+    /// Whether `ItemStack.EMPTY` has its Java object (`empty_stack.rs`).
+    empty_stack: empty_stack::EmptyStack,
     /// The mod block's placement that runs now (`placement.rs`).
     placement: Option<placement::Open>,
     /// A counted public static final Holder, or `MANIPULATORS`, has one root per verified
@@ -403,6 +408,8 @@ pub struct SessionLedger {
     // Unlike the per-task windows, a registry observation must survive
     // destructive reads, task completion and off-thread refusals.
     registry_window: Option<Arc<AtomicBool>>,
+    /// Some call was refused, on any thread. Never cleared (`registry_views.rs`).
+    refused: bool,
     /// Per-execution-context counted-call totals read by `Counted.total()` (B8).
     pub context_counted: HashMap<ExecContextId, u64>,
     /// Attributed off-thread refusals raised during the active session.
@@ -430,6 +437,9 @@ impl SessionLedger {
     }
 
     fn close_registry_window(&mut self) {
+        if !std::mem::replace(&mut self.refused, true) {
+            registry_views::changed();
+        }
         if let Some(valid) = self.registry_window.take() {
             valid.store(false, Ordering::Release);
         }
@@ -461,6 +471,7 @@ impl SessionLedger {
             teardown_targets: None,
             context_refusals: HashMap::new(),
             registry_window: None,
+            refused: false,
             context_counted: HashMap::new(),
             off_thread_refusals: Vec::new(),
             off_thread_counts: BTreeMap::new(),
@@ -574,6 +585,8 @@ pub struct Backend {
     poi_map_replaced: bool,
     /// Something may have taken an id out of a registry (`registry_keys.rs`). Never cleared.
     registry_keys_exposed: bool,
+    /// What the session may have written to the block registry unseen (`registry_views.rs`).
+    registry_writes: registry_views::Writes,
     /// Something may have replaced the brush's dispenser behavior (`dispenser.rs`). Never cleared.
     brush_behavior_exposed: bool,
     /// The boxed call being answered registers a dispenser behavior, and its item is not known yet
@@ -2552,6 +2565,7 @@ impl State {
             default_writes_open: None,
             poi_map_replaced: false,
             registry_keys_exposed: false,
+            registry_writes: registry_views::Writes::default(),
             brush_behavior_exposed: false,
             brush_register_open: false,
             block_family_added: false,
@@ -2599,6 +2613,7 @@ impl State {
             item_values: item_values::Session::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
+            empty_stack: empty_stack::EmptyStack::default(),
             placement: None,
             counted_holder_fields: BTreeMap::new(),
             player_list_class: None,
@@ -3344,6 +3359,14 @@ impl State {
         if server_objects::is_root(handle) {
             return self.pinned_fabric_surface().then_some(LEVEL_RESOURCE);
         }
+        // So is ItemStack.EMPTY.
+        if self.reads_empty_stack(handle) {
+            return self
+                .facts
+                .class(ITEM_STACK)
+                .is_some_and(|shim| !shim.needs_adapter)
+                .then_some(ITEM_STACK);
+        }
         if self.server_stopped {
             return None;
         }
@@ -3729,6 +3752,7 @@ impl State {
         // object is held per life instead (`pin_current_player`), never for the session.
         if self.exact_server_class(handle).is_some()
             || (server_objects::is_root(handle) && self.exact_game_class(handle).is_some())
+            || self.reads_empty_stack(handle)
             || (handle.kind() == HostKind::GameSingleton && self.exact_game_class(handle).is_some())
         {
             return true;
@@ -5073,6 +5097,12 @@ impl State {
         {
             return None;
         }
+        // Only what `FabricParticleTypes.simple` made. No mod can construct one.
+        if exact == hotspot_api::FABRIC_SIMPLE_PARTICLE
+            && (!self.pinned_fabric_surface() || !hotspot_api::fabric_simple_particle(handle))
+        {
+            return None;
+        }
         if !is_verified_exact_shim(exact) {
             return None;
         }
@@ -6041,6 +6071,12 @@ impl State {
                 crate::hotspot::embed::commands::server_dispatcher(env).map_err(Fail::Refuse)?;
             return Ok(env.new_local_ref(dispatcher.as_obj())?);
         }
+        // Before reuse: the field's object may be live.
+        if self.other_empty_stack(&value) {
+            return Err(Fail::Refuse(
+                "an empty stack that may not be ItemStack.EMPTY".into(),
+            ));
+        }
         // Check before reuse as well as allocation, including direct host
         // crossings outside a producing route.
         if let Value::Host(handle) = &value
@@ -6696,6 +6732,18 @@ impl State {
                     .z()?
             {
                 return Err(Fail::Refuse("unaudited registry builder shim".into()));
+            }
+            if carrier == hotspot_api::FABRIC_SIMPLE_PARTICLE
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isFabricSimpleParticleShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited Fabric particle type shim".into()));
             }
             let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
             (obj, class.class == declared)
@@ -8147,6 +8195,44 @@ impl State {
             self.registration_lookup_answer(env, &route, receiver.as_ref(), recv, args)?
         {
             return Ok(answer);
+        }
+        if registry_views::candidate(&route) {
+            let arity = args
+                .filter(|a| !a.is_null())
+                .map_or(Ok(0), |a| env.get_array_length(a))? as usize;
+            let argument = match (arity, route.params.as_slice()) {
+                (1, [ty]) => {
+                    let argument = env.get_object_array_element(args.unwrap(), 0)?;
+                    Some(self.decode_value(env, &argument, ty)?)
+                }
+                _ => None,
+            };
+            if arity == route.params.len()
+                && let Some(answer) =
+                    self.registry_view(env, &route, receiver.as_ref(), argument.as_ref())?
+            {
+                return Ok(answer);
+            }
+        }
+        if empty_stack::candidate(&route)
+            && let Some(answer) = self.empty_stack_field(env, &route)?
+        {
+            return Ok(answer);
+        }
+        if particles::candidate(&route) {
+            let args = args.filter(|a| !a.is_null());
+            let arity = args.map_or(Ok(0), |a| env.get_array_length(a))?;
+            let mut values = Vec::with_capacity(route.params.len());
+            for (index, ty) in (0..arity).zip(&route.params) {
+                let argument = env.get_object_array_element(args.unwrap(), index)?;
+                values.push(self.decode_value(env, &argument, ty)?);
+                env.delete_local_ref(argument)?;
+            }
+            if arity as usize == route.params.len()
+                && let Some(answer) = self.fabric_particle(&route, &values)
+            {
+                return Ok(answer);
+            }
         }
         if let Some(answer) = self.poi_type_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
@@ -9617,7 +9703,19 @@ impl Backend {
         // #705, step for step as the interpreter's `finish_host_call`. A value that is
         // already a placeholder keeps its own call. It crosses to Java as a placeholder
         // object that refuses every use (`State::encode_placeholder`).
-        if matches!(&result, Ok(answer) if placeholder_call(answer).is_some()) {
+        if let Ok(answer) = &result
+            && let Some(call) = placeholder_call(answer)
+        {
+            if let [arg @ Value::Host(_)] = args
+                && registers_block_type(r)
+                && call == format!("{}#{}{}", r.owner, r.name, r.descriptor)
+                && placeholder_call(arg).is_none()
+                && self
+                    .host()
+                    .game_method_exact(&r.owner, &r.name, &r.descriptor)
+            {
+                return Ok(arg.clone());
+            }
             return result;
         }
         // A call that did answer can count a different operation while doing
@@ -9626,6 +9724,9 @@ impl Backend {
         if let (Ok(answer), Some(before)) = (&result, before)
             && before != self.host().unknown_host_call_count()
             && !route.returns_registered_object(answer, args)
+            // The model counted the codec it was given, and answered `return this`.
+            && !(receiver == Some(answer)
+                && crate::runtime::ContentBuilderEvent::is_codec_setter(r))
             && !self.omission_only_registration(
                 route,
                 args,
@@ -10034,11 +10135,28 @@ fn retrying<'l, T>(
     mut body: impl FnMut(&mut State, &mut JNIEnv<'l>) -> Result<T, Fail>,
 ) -> Result<T, Fail> {
     loop {
+        let mut write = false;
         match access(|state| {
             state.refuse_if_poisoned()?;
-            body(state, env)
+            let open = state.backend.registry_writes.open();
+            let answer = body(state, env);
+            if matches!(answer, Err(Fail::Initialize(_))) {
+                // The same call comes again, so it is no second write.
+                write = state.backend.registry_writes.taken_back(open);
+            }
+            answer
         }) {
-            Err(Fail::Initialize(class)) => initialize_class(env, &class)?,
+            Err(Fail::Initialize(class)) => {
+                if let Err(fail) = initialize_class(env, &class) {
+                    if write {
+                        let _ = access(|state| {
+                            state.backend.registry_writes.lost();
+                            Ok(())
+                        });
+                    }
+                    return Err(fail);
+                }
+            }
             other => return other,
         }
     }
@@ -12354,6 +12472,13 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
         why: "26.3's one anonymous DSL.TypeReference -> Object, equals and hashCode inherited, typeName and toString routed, DFU's own TypeReference.in inherited by both",
     },
     ExactShimEntry {
+        class: hotspot_api::FABRIC_SIMPLE_PARTICLE,
+        pin: PinPolicy::Always(
+            "one per FabricParticleTypes.simple call, which a registry row holds as the game's registry does",
+        ),
+        why: "Fabric fdcd7c055 only, super=SimpleParticleType -> ParticleType -> Object, ifaces=[ParticleOptions] (shim, no default method); inherits Object toString/equals/hashCode; all four files verified by Carriers.isFabricSimpleParticleShim",
+    },
+    ExactShimEntry {
         class: COPPER_CHEST,
         pin: PinPolicy::Always("four registered waxed copper chests owned by Blocks.COPPER_CHEST"),
         why: "Fabric fdcd7c055, registry capture only. Inherits Object identity and routed Block.toString. All ancestors and interfaces byte-pinned in Carriers.isCopperChest.",
@@ -13184,6 +13309,18 @@ const MANIPULATORS: (&str, &str, &str) = (
 fn placeholder_key(call: &MethodRef) -> String {
     serde_json::to_string(&[&call.owner, &call.name, &call.descriptor])
         .expect("a placeholder key is three strings")
+}
+
+/// `WoodType.register` and `BlockSetType.register`: 26.3 (`javap`) runs `TYPES.put(type.name(),
+/// type)` and returns `type`. The write to the map is counted, and the answer is the argument.
+fn registers_block_type(r: &MethodRef) -> bool {
+    r.name == "register"
+        && matches!(
+            r.owner.as_str(),
+            "net/minecraft/world/level/block/state/properties/WoodType"
+                | "net/minecraft/world/level/block/state/properties/BlockSetType"
+        )
+        && r.descriptor == format!("(L{0};)L{0};", r.owner)
 }
 
 fn placeholder_value(call: &MethodRef) -> Value {
@@ -14171,6 +14308,7 @@ extern "system" fn carrier_instance_of<'l>(
     _c: JClass<'l>,
     operand: JObject<'l>,
     target: JString<'l>,
+    injected: JString<'l>,
 ) -> jboolean {
     native_call(
         &mut env,
@@ -14188,9 +14326,9 @@ extern "system" fn carrier_instance_of<'l>(
             // The carrier is a plain `Block`, so `GameMixins.checkName` can't see that the block
             // it names has a class a selected Mixin adds the interface to.
             // Unknown when a selected Mixin on `Blocks` may have changed that class.
-            if let Some((id, exact)) = hotspot_api::blocks::named_vanilla_block(&value) {
-                let exact = exact.filter(|_| s.backend.host().game_block_class_exact(id));
-                let exact: JObject = match exact {
+            if let Some((id, _)) = hotspot_api::blocks::named_vanilla_block(&value) {
+                let known = s.backend.host().vanilla_block_class(id);
+                let exact: JObject = match known {
                     Some(class) => env.new_string(class)?.into(),
                     None => JObject::null(),
                 };
@@ -14205,6 +14343,27 @@ extern "system" fn carrier_instance_of<'l>(
                 if !row.is_null() {
                     let row: String = env.get_string(&JString::from(row))?.into();
                     return Err(Fail::Refuse(row));
+                }
+                if known.is_some() {
+                    let injected: Option<String> = if injected.is_null() {
+                        None
+                    } else {
+                        Some(env.get_string(&injected)?.into())
+                    };
+                    let in_game = s.pinned_fabric_surface()
+                        && crate::hotspot::loader::builtin_roots::server_class(&wanted)
+                        // The client's jar lacks some of the dedicated server's classes.
+                        && (s.backend.host().is_dedicated_server()
+                            || !wanted.starts_with("net/minecraft/server/"));
+                    let instance = s
+                        .backend
+                        .session()
+                        .enter()
+                        .carrier_block_instance(&value, &wanted, injected.as_deref(), in_game)
+                        .map_err(native_fail)?;
+                    if let Some(instance) = instance {
+                        return Ok(jboolean::from(instance));
+                    }
                 }
             }
             let answer = s
@@ -15221,7 +15380,7 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
         ),
         native(
             "carrierInstanceOf",
-            "(Ljava/lang/Object;Ljava/lang/String;)Z",
+            "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Z",
             carrier_instance_of as *mut std::ffi::c_void,
         ),
         native(
@@ -15368,6 +15527,21 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "registryKeyPresent",
             "(JLjava/lang/Object;Ljava/lang/Object;)Z",
             registry_keys::key_present as *mut std::ffi::c_void,
+        ),
+        native(
+            "registryWrites",
+            "()J",
+            registry_views::writes as *mut std::ffi::c_void,
+        ),
+        native(
+            "registryViewCurrent",
+            "(JI)Z",
+            registry_views::view_current as *mut std::ffi::c_void,
+        ),
+        native(
+            "registryWalkUnordered",
+            "(J)Z",
+            registry_views::walk_unordered as *mut std::ffi::c_void,
         ),
         native(
             "exposeRegistryKeys",

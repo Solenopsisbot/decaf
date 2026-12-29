@@ -595,6 +595,8 @@ pub fn start_prepared(
                     failures.push(text);
                 }
             }
+            bridge::try_with(|s| s.note_launch_failures(&failures))
+                .map_err(|e| format!("{e:?}"))?;
             if let Some(reason) = plan.entry_failures.get(&index) {
                 failures.push(format!("{kind} {}: {reason}", entry.class));
                 causes.push(FailureCause::NotRun);
