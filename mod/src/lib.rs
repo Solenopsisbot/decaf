@@ -975,6 +975,7 @@ impl Hooks for HorizonJava {
         state.dedicated = event.dedicated;
         state.stopping_told = false;
         state.players.clear();
+        state.players_unordered = false;
         state.levels.clear();
         state.tick_count = 0;
         state.server = Arc::new(server_facts::server_facts(host));
