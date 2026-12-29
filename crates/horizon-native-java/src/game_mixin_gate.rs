@@ -3756,6 +3756,18 @@ impl StdHost {
         })
     }
 
+    /// In 26.3 the single-key RegistryCodecs.holder calls RegistryFixedCodec.create,
+    /// which allocates and stores the key. A merged method or an added interface
+    /// could replace a Codec default, even without an injector on the factory.
+    pub fn fixed_holder_codec_exact(&self) -> bool {
+        [
+            "net/minecraft/core/registries/codec/RegistryCodecs",
+            "net/minecraft/core/registries/codec/RegistryFixedCodec",
+            "com/mojang/serialization/Codec",
+        ]
+        .into_iter()
+        .all(|class| self.game_class_untargeted(class))
+    }
     /// Whether no selected game Mixin has code in `ExtraCodecs.nonEmptyHolderSet(Codec)` or in the
     /// two lambdas its result keeps (javap of 26.3). The rest is `Codec.validate`. `Absent`: true;
     /// `Pending`: false.
@@ -9146,6 +9158,48 @@ mod tests {
         let mut pending = StdHost::new();
         pending.install_game_mixins(GameMixins::Pending);
         assert!(!pending.nonempty_holder_set_codec_exact());
+    }
+
+    #[test]
+    fn fixed_holder_checks_the_factory_and_inherited_defaults() {
+        const FACTORY: &str = "net/minecraft/core/registries/codec/RegistryCodecs";
+        const FIXED: &str = "net/minecraft/core/registries/codec/RegistryFixedCodec";
+        let cases = [
+            ("FixedFactory", FACTORY, "holder", false),
+            ("FixedCreate", FIXED, "create", false),
+            ("FixedDefault", FIXED, "fieldOf", false),
+            (
+                "CodecDefault",
+                "com/mojang/serialization/Codec",
+                "listOf",
+                false,
+            ),
+            (
+                "OtherCodec",
+                "net/minecraft/util/ExtraCodecs",
+                "holder",
+                true,
+            ),
+        ];
+        let Some(classes) = classes(&cases.map(|(name, target, method, _)| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        })) else {
+            return;
+        };
+        for (name, target, _, exact) in cases {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.fixed_holder_codec_exact(), exact, "{name}");
+        }
+        assert!(StdHost::new().fixed_holder_codec_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.fixed_holder_codec_exact());
     }
 
     /// Lithostitched's own accessor makes `PlacedFeature.feature` mutable, which does not reach

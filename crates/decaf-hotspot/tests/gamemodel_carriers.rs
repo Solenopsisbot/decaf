@@ -20010,6 +20010,186 @@ fn counted_compact_lists_only_permit_a_required_field_of_the_processor_codec() {
     });
 }
 
+/// Lithostitched's `WrapDensityFunctionModifier` and `BandlandsRule`: `RegistryCodecs.holder(key)`,
+/// a fresh `RegistryFixedCodec` per call, as a required record field. Every call counts once. Its
+/// placeholder takes only DFU's lazy wrappers, exactly as `Timeline.CODEC` does; its name, its data
+/// and every mapping stay refused, and so do the element overload and unpinned facts.
+#[test]
+fn counted_fixed_holder_fields() {
+    const HOLDER: &str = "net.minecraft.core.registries.codec.RegistryCodecs.holder";
+    const KEY: &str = "(net.minecraft.resources.ResourceKey) null";
+    const DENSITY: &str =
+        "net.minecraft.world.level.levelgen.densityfunction.DensityFunction.CODEC";
+    let call = "net/minecraft/core/registries/codec/RegistryCodecs#holder(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;";
+    let overload = "net/minecraft/core/registries/codec/RegistryCodecs#holder(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+    let density = "densityfunction/DensityFunction#CODEC";
+    registration_probe("fixed-holder", |launch, facts| {
+        let dir = surface().dir.join("fixed-holder");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let fixed = format!("{HOLDER}({KEY})");
+        let registry =
+            format!("{HOLDER}(net.minecraft.core.registries.Registries.DENSITY_FUNCTION)");
+        let element = format!("{HOLDER}({KEY}, (Codec) Codec.STRING)");
+        // Two stand-ins for the mod's predicate and priority precede the two game codecs.
+        let wrap = format!(
+            r#"Codec<Object> density = (Codec<Object>) (Codec) {DENSITY};
+               record Wrap(String predicate, int priority, Object target, Object wrapper) {{}}
+               MapCodec<Wrap> map = RecordCodecBuilder.mapCodec(i -> i.group(
+                       Codec.STRING.fieldOf("predicate").forGetter(Wrap::predicate),
+                       Codec.INT.optionalFieldOf("priority", 0).forGetter(Wrap::priority),
+                       codec.fieldOf("target_function").forGetter(v -> {{ throw new AssertionError("eager getter"); }}),
+                       density.fieldOf("wrapper_function").forGetter(v -> {{ throw new AssertionError("eager getter"); }}))
+                       .apply(i, Wrap::new));
+               if (!map.keys(JavaOps.INSTANCE).distinct().toList()
+                       .equals(List.of("predicate", "priority", "target_function", "wrapper_function")))
+                   throw new AssertionError("record");"#
+        );
+        let wrap_data = format!(
+            r#"{wrap} map.codec().parse(JavaOps.INSTANCE,
+                       Map.of("predicate", "p", "target_function", "a:b"));"#
+        );
+        // Each call returns its own admitted codec, and a later call leaves the earlier one usable.
+        let twice = format!(
+            r#"Codec<Object> second = (Codec<Object>) (Codec) {fixed};
+               for (var field : List.of(second.fieldOf("options"), codec.fieldOf("options")))
+                   if (!field.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("options")))
+                       throw new AssertionError("options");"#
+        );
+        let once = [(call, 1)];
+        let both = [(call, 1), (density, 1)];
+        let pair = [(call, 2)];
+        let other = [(overload, 1)];
+        for (name, source, body, failure, expected, surface) in [
+            (
+                "fixed_record",
+                &registry,
+                wrap.as_str(),
+                None,
+                &both[..],
+                facts,
+            ),
+            (
+                "fixed_twice",
+                &fixed,
+                twice.as_str(),
+                None,
+                &pair[..],
+                facts,
+            ),
+            (
+                "fixed_list",
+                &fixed,
+                r#"if (!codec.listOf().parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty())
+                       throw new AssertionError("list");"#,
+                None,
+                &once[..],
+                facts,
+            ),
+            (
+                "fixed_optional",
+                &fixed,
+                r#"if (!codec.optionalFieldOf("m").codec().parse(JavaOps.INSTANCE, Map.of())
+                           .getOrThrow().isEmpty())
+                       throw new AssertionError("optional");"#,
+                None,
+                &once[..],
+                facts,
+            ),
+            (
+                "fixed_record_data",
+                &fixed,
+                wrap_data.as_str(),
+                Some(call),
+                &both[..],
+                facts,
+            ),
+            (
+                "fixed_encode",
+                &fixed,
+                "codec.encodeStart(JavaOps.INSTANCE, null);",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "fixed_decode",
+                &fixed,
+                r#"codec.parse(JavaOps.INSTANCE, "a:b");"#,
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "fixed_list_data",
+                &fixed,
+                r#"codec.listOf().parse(JavaOps.INSTANCE, List.of("a:b"));"#,
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "fixed_optional_data",
+                &fixed,
+                r#"codec.optionalFieldOf("m").codec().parse(JavaOps.INSTANCE, Map.of("m", "a:b"));"#,
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "fixed_default",
+                &fixed,
+                r#"codec.optionalFieldOf("m", 1);"#,
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "fixed_map",
+                &fixed,
+                "codec.xmap(x -> x, x -> x);",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "fixed_name",
+                &fixed,
+                "codec.toString();",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "fixed_overload",
+                &element,
+                r#"codec.fieldOf("m");"#,
+                Some(overload),
+                &other[..],
+                facts,
+            ),
+            (
+                "fixed_unpinned",
+                &fixed,
+                r#"codec.fieldOf("m");"#,
+                Some(call),
+                &once[..],
+                changed.as_path(),
+            ),
+        ] {
+            let report = launch(
+                name,
+                &format!("Codec<Object> codec = (Codec<Object>) (Codec) {source}; {body}"),
+                surface,
+            );
+            assert_registration(name, &report, failure, expected);
+        }
+    });
+}
+
 /// Repurposed Structures' `OceanTemperatureRandomSelector`: `nonEmptyHolderSet` over
 /// `PlacedFeature.LIST_CODEC` as two required record fields. Each read and each call counts, and
 /// only `fieldOf(String)` accepts the result.
