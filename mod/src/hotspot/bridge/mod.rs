@@ -5717,7 +5717,10 @@ impl State {
                     TRUNK,
                     "com/mojang/serialization/Codec",
                     "com/mojang/serialization/MapCodec",
+                    "com/mojang/serialization/codecs/RecordCodecBuilder",
                     INSTANCE,
+                    "com/mojang/datafixers/kinds/App",
+                    "com/mojang/datafixers/kinds/Applicative",
                     "com/mojang/datafixers/Products$P3",
                     "com/mojang/datafixers/kinds/Kind1",
                 ]

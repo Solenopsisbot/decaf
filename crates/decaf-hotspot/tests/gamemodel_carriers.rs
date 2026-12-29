@@ -8159,6 +8159,13 @@ public class LootFields {{
     fs::write(&changed, text).unwrap();
     for (name, code, member, surface) in [
         ("trunk_unpinned", "Tree.parts(i);", trunk, &changed),
+        ("trunk_null", "Tree.parts(null);", trunk, &facts),
+        (
+            "trunk_lane_wrong",
+            r#"LootTransport.lane("TrunkPlacer", new Object());"#,
+            trunk,
+            &facts,
+        ),
         (
             "trunk_wrong",
             r#"LootTransport.boxed("TrunkPlacer", new Object());"#,
