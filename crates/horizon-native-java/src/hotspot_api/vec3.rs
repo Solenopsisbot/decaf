@@ -35,37 +35,60 @@ impl HostContext<'_, '_> {
     /// See the module docs. Asked for every constructor and every read: a selection that arrives
     /// or changes in between closes it for a `Vec3` built before.
     pub fn vec3_coordinates_open(&self) -> bool {
+        self.vec3_coordinates_gate().is_ok()
+    }
+
+    /// [`Self::vec3_coordinates_open`], or the first check that closes it, for
+    /// `--fabric-epoch-ladder`. A caller decides by `is_ok` alone.
+    pub fn vec3_coordinates_gate(&self) -> Result<(), &'static str> {
         let host = &*self.runtime.host;
         // `None` while the selection is pending, incomplete for `Vec3`, or no longer the one read.
         let Some(edits) = host.possible_mixins(VEC3) else {
-            return false;
+            return Err("gate_selection_unknown");
         };
         let GameMixins::Selected(selection) = host.game_mixins() else {
             // No launch handed a selection over: the runtime's own index is all there is.
-            return self.runtime.proof_mixins_targeting(VEC3).is_empty();
+            return if self.runtime.proof_mixins_targeting(VEC3).is_empty() {
+                Ok(())
+            } else {
+                Err("gate_runtime_index_has_a_mixin")
+            };
         };
         if !host.target_unedited(VEC3) {
-            return false;
+            return Err("gate_plugin_may_edit");
         }
-        edits.iter().all(|edit| {
+        edits.iter().try_for_each(|edit| {
             let mixin = edit.summary.mixin.as_str();
             let Some(classes) = &selection.launch_classes else {
-                return false;
+                return Err("gate_no_launch_classes");
             };
             let Some((digest, _)) = classes.mixins.get(mixin) else {
-                return false;
+                return Err("gate_mixin_file_unknown");
             };
             if mixin == CICADA {
                 // Making a `Vec3` initializes an added interface that has default methods.
-                return *digest == CICADA_SHA256
-                    && classes
-                        .interfaces
-                        .get(CICADA_DUCK)
-                        .is_some_and(|duck| duck.parents.is_empty() && !duck.default_initializer);
+                if *digest != CICADA_SHA256 {
+                    return Err("gate_known_mixin_changed");
+                }
+                return if classes
+                    .interfaces
+                    .get(CICADA_DUCK)
+                    .is_some_and(|duck| duck.parents.is_empty() && !duck.default_initializer)
+                {
+                    Ok(())
+                } else {
+                    Err("gate_known_mixin_interface")
+                };
             }
-            self.runtime
+            if self
+                .runtime
                 .mixin_class(mixin)
                 .is_some_and(|file| sha256(&file.raw) == *digest && only_adds_accessors(file))
+            {
+                Ok(())
+            } else {
+                Err("gate_another_mixin")
+            }
         })
     }
 }

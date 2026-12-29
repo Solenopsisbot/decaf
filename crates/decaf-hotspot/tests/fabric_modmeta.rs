@@ -4705,6 +4705,8 @@ struct Vec3Probe<'a> {
     classes: &'a [(String, Vec<u8>)],
     /// `(path, text)` of more sources of the jar.
     sources: &'a [(&'a str, &'a str)],
+    /// Launch as a client with these flags, not `--kind main`.
+    client: Option<&'a [&'a str]>,
 }
 
 /// The launch's report for a mod whose main entrypoint runs `body`, with `members` beside it.
@@ -4865,7 +4867,18 @@ public class Main implements net.fabricmc.api.ModInitializer {
         .collect();
     let path = work.0.join("probe.jar");
     fs::write(&path, jar(&entries)).unwrap();
-    launch(inputs, "main", &[path])
+    let Some(flags) = with.client else {
+        return launch(inputs, "main", &[path]);
+    };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    command
+        .args(["run", "--kind", "fabric-client", "--facts"])
+        .arg(&inputs.facts)
+        .arg("--cp")
+        .arg(&inputs.cp)
+        .args(flags)
+        .arg(path);
+    report_of(command)
 }
 
 const VEC3_NEW: &str = "net/minecraft/world/phys/Vec3#<init>(DDD)V";
@@ -5424,6 +5437,182 @@ fn another_copy_of_the_turn_refuses_after_a_counted_number() {
         assert_eq!(counted(&rep).get(COUNTED_HEAP), Some(&1), "{what}: {rep}");
         assert_vec3_unknown(what, &rep, "x");
     }
+}
+
+/// A client's report with `--fabric-epoch-ladder`, after a check that the flag changed no answer
+/// and that nothing is said without it.
+fn traced_vec3_probe(
+    inputs: &Inputs,
+    tag: &str,
+    members: &str,
+    body: &str,
+    with: &Vec3Probe,
+) -> Value {
+    let run = |flags: &[&str]| {
+        let with = Vec3Probe {
+            mixins: with.mixins,
+            cicada: with.cicada.clone(),
+            tweaker: with.tweaker,
+            classes: with.classes,
+            sources: with.sources,
+            client: Some(flags),
+        };
+        vec3_probe(inputs, &format!("trace-{tag}"), members, body, &with)
+    };
+    let (plain, traced) = (run(&[]), run(&["--fabric-epoch-ladder"]));
+    assert!(plain.get("fabric_vec3_corners").is_none(), "{tag}: {plain}");
+    assert_eq!(counted(&plain), counted(&traced), "{tag}");
+    for field in ["failed", "timing_dependent"] {
+        assert_eq!(plain[field], traced[field], "{tag}: {field}");
+    }
+    let corners = &traced["fabric_vec3_corners"];
+    assert!(corners["rows"].is_array(), "{tag}: {traced}");
+    // Decaf's own words only.
+    let said = corners.to_string();
+    for name in ["probe", "Main", "Turned", "lunaz", "/", "."] {
+        assert!(!said.contains(name), "{tag}: {name}: {said}");
+    }
+    corners.clone()
+}
+
+/// `--fabric-epoch-ladder` tells apart why a corner is unknown after a launch that refuses it.
+#[test]
+fn the_ladder_names_what_left_a_vec3_unknown_and_changes_no_answer() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let copy = [(
+        "com/lunazstudios/cobblefurnies/util/block/ShapeUtil.java",
+        COBBLE_COPY,
+    )];
+    let named = [(
+        "Named",
+        "@Mixin(Vec3.class) public abstract class Named {
+            @Shadow @Final @Mutable public double x;
+            public void moveTo(double to) { x = to; }
+        }",
+    )];
+    let first = |corners: &Value, member: &str| -> Value {
+        let rows = corners["rows"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["member"] == member);
+        row.unwrap_or_else(|| panic!("no {member}: {corners}"))
+            .clone()
+    };
+
+    // The mod's own turn after a counted number: no caller is proved, so no frame is read.
+    let own = traced_vec3_probe(
+        &inputs,
+        "own-turn",
+        VEC3_ROTATE,
+        "java.lang.Runtime.getRuntime().maxMemory(); rotate();",
+        &Vec3Probe::default(),
+    );
+    let made = first(&own, "constructor");
+    assert_eq!(made["reason"], "not_proven", "{own}");
+    assert_eq!(made["proof"]["check"], "no_proved_caller", "{own}");
+    assert_eq!(first(&own, "read")["numbers"], "not_proven", "{own}");
+    assert!(own["counted_number"].is_object(), "{own}");
+    assert!(own["closed"].is_null(), "{own}");
+
+    // Every frame is right, and the turner is another file.
+    let other = traced_vec3_probe(
+        &inputs,
+        "another-turner",
+        &turned(TANK, &format!("{COBBLE_TURN}(NORTH, Direction.EAST)")),
+        "throw new AssertionError(\"leaked \" + Turned.EAST);",
+        &Vec3Probe {
+            sources: &copy,
+            ..Default::default()
+        },
+    );
+    let made = first(&other, "constructor");
+    assert_eq!(made["proof"]["check"], "turner_digest", "{other}");
+    assert_eq!(made["proof"]["detail"], "another_file", "{other}");
+    assert_eq!(other["shape_turns"]["site"]["proved"], 1, "{other}");
+
+    // A write past the bridge closes the module, whatever is made after it.
+    let closed = traced_vec3_probe(
+        &inputs,
+        "closed",
+        "",
+        "Vec3 v = new Vec3(1, 2, 3); same(1, v.x);
+         try { v.x = 9; } catch (Throwable denied) {}
+         lost(new Vec3(1, 2, 3));",
+        &Vec3Probe::default(),
+    );
+    assert_eq!(
+        first(&closed, "constructor")["reason"],
+        "closed",
+        "{closed}"
+    );
+    assert_eq!(closed["closed"]["by"], "field_store", "{closed}");
+    assert_eq!(
+        closed["writes_past_the_bridge"]["since_open"], 1,
+        "{closed}"
+    );
+    assert_eq!(closed["constructors"]["kept"], 1, "{closed}");
+
+    // Known numbers a counted call took.
+    let lost = traced_vec3_probe(
+        &inputs,
+        "lost",
+        "",
+        "Vec3 v = new Vec3(1, 2, 3); same(1, v.x);
+         boolean ide = net.minecraft.SharedConstants.IS_RUNNING_IN_IDE; lost(v);",
+        &Vec3Probe::default(),
+    );
+    let read = first(&lost, "read");
+    assert_eq!(read["reason"], "numbers_not_known", "{lost}");
+    assert_eq!(read["numbers"], "lost_to_a_counted_call", "{lost}");
+
+    // A Mixin that was not read shuts the gate.
+    let gate = traced_vec3_probe(
+        &inputs,
+        "gate",
+        "",
+        "lost(new Vec3(1, 2, 3));",
+        &Vec3Probe {
+            mixins: &named,
+            ..Default::default()
+        },
+    );
+    let made = first(&gate, "constructor");
+    let reason = made["reason"].as_str().unwrap();
+    assert!(reason.starts_with("gate_"), "{gate}");
+    assert!(gate["closed"].is_null(), "{gate}");
+}
+
+/// CobbleFurnies' own turns are proved with the trace on, and it has nothing to explain.
+#[test]
+fn the_ladder_finds_no_refused_corner_in_cobblefurnies_constant_shapes() {
+    let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
+        return;
+    };
+    let sources = [(
+        "com/lunazstudios/cobblefurnies/block/DecafProbe.java",
+        COBBLE_PROBE,
+    )];
+    let corners = traced_vec3_probe(
+        &inputs,
+        "cobble-blocks",
+        "",
+        "java.lang.Runtime.getRuntime().maxMemory();
+         com.lunazstudios.cobblefurnies.block.DecafProbe.blocks();",
+        &Vec3Probe {
+            classes: &classes,
+            sources: &sources,
+            cicada: Some(cicada_vec3_mixin()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(corners["unanswered"], 0, "{corners}");
+    let proven = corners["constructors"]["kept_by_proof"].as_u64().unwrap();
+    assert!(proven > 0, "{corners}");
+    assert_eq!(
+        corners["shape_turns"]["proof"]["proved"], proven,
+        "{corners}"
+    );
+    assert!(corners["shape_turns"]["refused"].is_null(), "{corners}");
 }
 
 /// The numbers belong to the object: every alias finds them, no other object does, and they are

@@ -354,6 +354,20 @@ An operand is `registry`, `id`, `key`, `placeholder` (the counted call that made
 has no row, so the list is not a full log of writes. The first 512 rows are kept. `attempts`,
 `counted`, `refused` and `threw` count every call.
 
+It also adds `fabric_vec3_corners`: why a `Vec3` a mod built from three numbers, or a read of one, was
+left to the host (`crates/decaf-hotspot/src/bridge/vec3_trace.rs`). It holds counts, slots and fixed
+words only, no name or number of a mod's, and takes no stack.
+
+| Field | Meaning |
+|---|---|
+| `rows`, `by_slot` | The first 64 unanswered calls in order, and every one counted by slot |
+| `reason` | The check that left the call to the host. `closed`: a mod wrote past the bridge earlier. `gate_...`: the Mixins on `Vec3`. `not_proven`: a counted number came before, and `ShapeTurns` did not prove this corner. `numbers_not_known`: a read of an object with no numbers |
+| `numbers` | For that last reason, what became of the numbers: the constructor's own `reason`, `lost_to_...`, or `constructor_not_seen` (made another way) |
+| `proof` | For `not_proven`, the `check` that failed. `found` is the kind of class at an unexpected frame. `detail` is the state of a pinned file, or why the caller's call was not proved: an operand, `scan_stopped_at_...` before it, `caller_not_scanned`, or `no_turn_at_this_offset` |
+| `closed` | The slot the module closed in. `by` is the kind of write when the classes defined hold only one, else `one_of_several_kinds`: the bridge is not told which instruction ran |
+| `known_then_lost` | Known objects whose numbers were forgotten, by cause |
+| `shape_turns` | What `decaf.rt.ShapeTurns` found: how each scanned caller's initializer ended (`caller`), its turns (`site`), the proofs asked, proved and refused, and the write instructions in the classes defined (`write`) |
+
 ### Declaring a client (experiment)
 
 `run --kind fabric-client` is never declared by default. `--fabric-tmpdir /tmp` declares it when a

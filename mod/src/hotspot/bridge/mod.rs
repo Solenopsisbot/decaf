@@ -77,6 +77,7 @@ mod stream_captures;
 mod transfer;
 mod valid_blocks;
 mod vanilla_statics;
+pub(crate) mod vec3_trace;
 mod vec3_values;
 mod villager_gifts;
 mod voxel_shapes;

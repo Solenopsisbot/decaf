@@ -63,6 +63,7 @@
 //!
 //! A read asks for the launch's Mixins again, so a selection that arrives late or changes takes
 //! the answers with it.
+use super::vec3_trace::Trace;
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -89,6 +90,9 @@ pub(super) struct Coordinates {
     lost: HashMap<i64, Arc<str>>,
     /// [`WRITES`] when the session opened. Another value closes the module.
     writes: u64,
+    /// `--fabric-epoch-ladder`: why a call was left to the host. `None` otherwise, and never asked
+    /// for an answer.
+    trace: Option<Box<Trace>>,
 }
 
 impl Default for Coordinates {
@@ -102,6 +106,7 @@ impl Default for Coordinates {
             thread_counts: 0,
             lost: HashMap::new(),
             writes: WRITES.load(Ordering::SeqCst),
+            trace: None,
         }
     }
 }
@@ -111,6 +116,14 @@ impl Coordinates {
     fn look(&mut self, now: (usize, usize)) -> bool {
         let moved = self.seen != now;
         if moved {
+            if let Some(trace) = &mut self.trace {
+                let why = match (self.seen.0 != now.0, self.seen.1 != now.1) {
+                    (true, false) => "lost_to_a_counted_call",
+                    (false, true) => "lost_to_a_refusal",
+                    _ => "lost_to_a_counted_call_and_a_refusal",
+                };
+                trace.lose(self.live.keys().copied(), why);
+            }
             self.forget();
             self.seen = now;
         }
@@ -123,6 +136,9 @@ impl Coordinates {
         let moved = self.threads != now;
         if moved {
             self.threads = now;
+            if let Some(trace) = &mut self.trace {
+                trace.lose(self.live.keys().copied(), "lost_to_a_mod_thread");
+            }
             if !self.live.is_empty() {
                 let event: Arc<str> = event().into();
                 self.lost
@@ -160,17 +176,63 @@ impl Coordinates {
     pub(super) fn released(&mut self, id: i64) {
         self.live.remove(&id);
         self.lost.remove(&id);
+        if let Some(trace) = &mut self.trace {
+            trace.released(id);
+        }
     }
 
     pub(super) fn closed(&self) -> bool {
         self.writes != WRITES.load(Ordering::SeqCst)
     }
+
+    /// Trace only: `member` is left to the host. `id` is its object, once that is known.
+    fn trace_left(&mut self, member: Member, id: Option<i64>, why: &'static str) {
+        if let Some(trace) = &mut self.trace {
+            match member {
+                Member::New => trace.not_kept(id, why, None),
+                Member::Read(_) => trace.not_read(why),
+            }
+        }
+    }
+
+    /// Trace only: a read found no numbers for `id`.
+    fn trace_unread(&mut self, id: i64) {
+        let closed = self.closed();
+        if let Some(trace) = &mut self.trace {
+            if closed {
+                trace.not_read("closed_during_the_call");
+            } else {
+                trace.unknown(id);
+            }
+        }
+    }
+
+    /// Trace only: the slot of the ladder ends, and `next` begins when there is one.
+    fn trace_slot(&mut self, next: Option<&str>) {
+        let closed = self.closed();
+        if let Some(trace) = &mut self.trace {
+            trace.end_slot(closed);
+            if let Some(label) = next {
+                trace.slot(label);
+            }
+        }
+    }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Member {
     New,
     Read(usize),
+}
+
+impl Member {
+    /// Its word in the trace.
+    fn word(self) -> &'static str {
+        match self {
+            Self::New => "constructor",
+            Self::Read(_) => "read",
+        }
+    }
 }
 
 /// `route`'s place in this module: the constructor, a field, or the `final` accessor of one.
@@ -187,6 +249,25 @@ fn member(kind: RouteKind, constructor: bool, r: &MethodRef) -> Option<Member> {
 }
 
 impl State {
+    /// Keep why a `Vec3` stays unknown, for `--fabric-epoch-ladder` (`vec3_trace.rs`).
+    pub(super) fn trace_vec3(&mut self, slot: &str) {
+        self.vec3.trace = Some(Box::new(Trace::at(slot)));
+    }
+
+    /// Name the slot of what follows. Nothing without the trace.
+    pub(crate) fn vec3_trace_slot(&mut self, label: &str) {
+        self.vec3.trace_slot(Some(label));
+    }
+
+    /// The trace so far, which ends it.
+    pub(super) fn take_vec3_trace(&mut self) -> Option<Trace> {
+        self.vec3.trace_slot(None);
+        let mut trace = *self.vec3.trace.take()?;
+        let writes = self.vec3.writes;
+        trace.writes = (writes, WRITES.load(Ordering::SeqCst).wrapping_sub(writes));
+        Some(trace)
+    }
+
     /// `None` leaves the call to the host, which counts it.
     pub(super) fn vec3_answer<'l>(
         &mut self,
@@ -198,16 +279,31 @@ impl State {
         let Some(member) = member(route.kind, route.is_constructor, &route.member) else {
             return Ok(None);
         };
+        if let Some(trace) = &mut self.vec3.trace {
+            trace.asked(member.word());
+        }
         let Some(receiver) = receiver else {
+            self.vec3.trace_left(member, None, "no_receiver");
             return Ok(None);
         };
-        if self.vec3.closed()
-            || self.backend.host_only
-            || !self.facts.pinned_fabric_surface()
-            || !self.routes.uses_facts(&self.facts)
-            || !java_allocated(receiver)
-            || !matches!(receiver, Value::Host(h) if h.class() == Some(VEC3))
-        {
+        // The words are for the trace. The checks and their order are the rule.
+        let unmet = if self.vec3.closed() {
+            Some("closed")
+        } else if self.backend.host_only {
+            Some("host_only")
+        } else if !self.facts.pinned_fabric_surface() {
+            Some("not_the_pinned_surface")
+        } else if !self.routes.uses_facts(&self.facts) {
+            Some("other_facts")
+        } else if !java_allocated(receiver) {
+            Some("not_made_by_java")
+        } else if !matches!(receiver, Value::Host(h) if h.class() == Some(VEC3)) {
+            Some("another_class")
+        } else {
+            None
+        };
+        if let Some(why) = unmet {
+            self.vec3.trace_left(member, None, why);
             return Ok(None);
         }
         let Some(id) = self
@@ -215,11 +311,13 @@ impl State {
             .id(receiver)
             .filter(|id| self.handles.java_origin(*id))
         else {
+            self.vec3.trace_left(member, None, "no_handle");
             return Ok(None);
         };
         let args = args.filter(|a| !a.is_null());
         let arity = args.map_or(Ok(0), |a| env.get_array_length(a))? as usize;
         if arity != route.params.len() {
+            self.vec3.trace_left(member, Some(id), "operand_count");
             return Ok(None);
         }
         // A `Math.random()` has no operand, so it writes no `Vec3`.
@@ -241,9 +339,18 @@ impl State {
             self.vec3.number = self.vec3.number || host.counted_call_gave_a_number();
             self.vec3.thread_number = self.vec3.number && !host.dispatch_call_gave_a_number();
         }
+        if self.vec3.number
+            && let Some(trace) = &mut self.vec3.trace
+        {
+            trace.number(self.vec3.thread_number);
+        }
         // After `look`: what a closed gate leaves behind must not answer once it opens.
-        if !self.backend.model_context().vec3_coordinates_open() {
+        if let Err(why) = self.backend.model_context().vec3_coordinates_gate() {
+            if let Some(trace) = &mut self.vec3.trace {
+                trace.lose(self.vec3.live.keys().copied(), "lost_to_the_gate");
+            }
             self.vec3.forget();
+            self.vec3.trace_left(member, Some(id), why);
             return Ok(None);
         }
         let answer = match (member, args) {
@@ -252,11 +359,26 @@ impl State {
                 for (index, slot) in (0..).zip(&mut coordinates) {
                     *slot = self.record_operand(env, args, index, "D")?.d()?;
                 }
+                let proof = match &mut self.vec3.trace {
+                    Some(trace) if self.vec3.number => Some(trace.proof()),
+                    _ => None,
+                };
+                let mut proven = false;
                 let recorded = if self.vec3.number {
-                    turned_corner(env)? && self.vec3.record_proven(id, coordinates)
+                    proven = turned_corner(env)?;
+                    proven && self.vec3.record_proven(id, coordinates)
                 } else {
                     self.vec3.record(id, coordinates)
                 };
+                if let Some(trace) = &mut self.vec3.trace {
+                    if recorded {
+                        trace.kept(id, proven);
+                    } else if self.vec3.number && !proven {
+                        trace.not_kept(Some(id), "not_proven", proof);
+                    } else {
+                        trace.not_kept(Some(id), "closed_during_the_call", proof);
+                    }
+                }
                 if !recorded {
                     if self.vec3.thread_number && !self.vec3.closed() {
                         self.note_lost_to_a_thread(&route.member, &self.thread_event);
@@ -271,11 +393,18 @@ impl State {
                     if let Some(event) = self.vec3.lost.get(&id) {
                         self.note_lost_to_a_thread(&route.member, event);
                     }
+                    self.vec3.trace_unread(id);
                     return Ok(None);
                 }
             },
-            (Member::New, None) => return Ok(None),
+            (Member::New, None) => {
+                self.vec3.trace_left(member, Some(id), "no_operands");
+                return Ok(None);
+            }
         };
+        if let Some(trace) = &mut self.vec3.trace {
+            trace.answered(member.word());
+        }
         self.backend.host_calls += 1;
         Ok(Some(Produced::Value(answer, Arc::clone(&route.result))))
     }

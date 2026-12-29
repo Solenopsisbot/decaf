@@ -42,9 +42,11 @@ final class IntegerBounds {
     final ShapeTurns shapeTurns = new ShapeTurns();
 
     void record(Class<?> type, byte[] bytes) {
+        // --fabric-epoch-ladder only, and last: nothing it finds is evidence.
+        boolean tracing = ShapeTurns.tracing();
         try {
             var model = ClassFile.of().parse(bytes);
-            boolean bounds = false, numbers = false, tools = false, tags = false, equipment = false, states = false, turns = false;
+            boolean bounds = false, numbers = false, tools = false, tags = false, equipment = false, states = false, turns = false, writes = false;
             for (var entry : model.constantPool()) {
                 if (!(entry instanceof MethodRefEntry ref)) continue;
                 bounds |= ref.owner().asInternalName().equals(TYPE)
@@ -55,6 +57,7 @@ final class IntegerBounds {
                 equipment |= EquipmentLiterals.relevant(ref);
                 states |= StateLiterals.relevant(ref);
                 turns |= ShapeTurns.relevant(ref);
+                writes |= tracing && ShapeTurns.writeMark(ref);
             }
             if (bounds) {
                 var sites = initializers(model);
@@ -66,8 +69,10 @@ final class IntegerBounds {
             if (equipment) equipmentLiterals.record(type, model);
             if (states) stateLiterals.record(type, model);
             if (turns) shapeTurns.record(type, model);
+            if (writes) ShapeTurns.traceWrites(model);
         } catch (RuntimeException unsupported) {
             // No evidence. The normal counted-numeric gate still applies.
+            if (tracing) ShapeTurns.traceUnreadable();
         }
     }
 

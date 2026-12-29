@@ -9,6 +9,7 @@ import java.lang.classfile.constantpool.MemberRefEntry;
 import java.lang.classfile.instruction.BranchInstruction;
 import java.lang.classfile.instruction.ConstantInstruction;
 import java.lang.classfile.instruction.FieldInstruction;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.LabelTarget;
 import java.lang.classfile.instruction.NewReferenceArrayInstruction;
@@ -18,8 +19,10 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -107,18 +110,29 @@ public final class ShapeTurns {
     }
 
     void record(Class<?> type, ClassModel model) {
-        var sites = sites(model);
+        var on = trace;
+        var scan = on == null ? null : on.scan(type);
+        var sites = sites(model, scan);
         if (!sites.isEmpty()) callers.put(type, sites);
     }
 
     /** The offsets of those calls whose shape and direction are both known. */
     static Set<Integer> sites(ClassModel model) {
+        return sites(model, null);
+    }
+
+    /** {@code seen}: where to note how the walk went, or null. It has no part in the answer. */
+    private static Set<Integer> sites(ClassModel model, Scan seen) {
         var sites = new HashSet<Integer>();
+        if (seen != null) seen.stop = "no_initializer";
         for (var method : model.methods()) {
             if (method.methodName().equalsString("<clinit>") && method.methodType().equalsString("()V")) {
-                scan(model, method, sites);
+                // Stays when the walk throws.
+                if (seen != null) seen.stop = "unreadable";
+                scan(model, method, sites, seen);
             }
         }
+        if (seen != null) seen.proved = sites.size();
         return Set.copyOf(sites);
     }
 
@@ -127,7 +141,7 @@ public final class ShapeTurns {
      * allowed is the loader's own check of a static read ({@link BlockNumbers#guardEnd}). An
      * instruction this does not follow ends the walk.
      */
-    private static void scan(ClassModel model, MethodModel method, Set<Integer> sites) {
+    private static void scan(ClassModel model, MethodModel method, Set<Integer> sites, Scan seen) {
         var code = method.code().orElse(null);
         if (code == null) return;
         // Since class file version 53 only the initializer can store to these (JVMS 6.5 putstatic).
@@ -146,8 +160,13 @@ public final class ShapeTurns {
         int offset = 0;
         for (int at = 0; at < elements.size(); at++) {
             var element = elements.get(at);
-            if (element instanceof LabelTarget label && joins.contains(label.label())) return;
+            if (element instanceof LabelTarget label && joins.contains(label.label())) {
+                if (seen != null) seen.join(offset);
+                return;
+            }
             if (!(element instanceof Instruction ins)) continue;
+            // A return below ends the walk at this instruction.
+            if (seen != null) seen.at(offset, ins);
             switch (ins) {
                 case BranchInstruction branch -> {
                     int end = BlockNumbers.guardEnd(elements, at, branch);
@@ -193,6 +212,7 @@ public final class ShapeTurns {
                     boolean known = isStatic && !call.isInterface() && knownShape(call, operands);
                     if (isStatic && relevant(call.method()) && operands.get(0) == Operand.KNOWN_SHAPE
                             && operands.get(1) == Operand.KNOWN_DIRECTION) sites.add(offset);
+                    else if (seen != null && isStatic && relevant(call.method())) seen.unproved(offset, operands);
                     reach(operands);
                     if (!call.typeSymbol().returnType().descriptorString().equals("V")) {
                         stack.add(known ? Operand.KNOWN_SHAPE : Operand.UNKNOWN);
@@ -262,8 +282,13 @@ public final class ShapeTurns {
 
     /** Called by Rust. Whether the {@code Vec3(DDD)} the bridge is answering is one of these corners. */
     static boolean verified() {
+        var on = trace;
+        if (on != null) on.asked();
         ModClassLoader loader = Driver.loader;
-        return loader != null && loader.integerBounds.shapeTurns.corner(loader);
+        if (loader == null) return no("no_loader");
+        boolean proved = loader.integerBounds.shapeTurns.corner(loader);
+        if (proved && on != null) on.proved();
+        return proved;
     }
 
     /**
@@ -273,35 +298,42 @@ public final class ShapeTurns {
      * call of a block's {@code <clinit>}.
      */
     private boolean corner(ModClassLoader loader) {
-        if (callers.isEmpty()) return false;
+        if (callers.isEmpty()) return no("no_proved_caller");
         var frames = WALK.walk(all -> all.dropWhile(f -> f.getDeclaringClass() != Bridge.class)
                 .dropWhile(f -> f.getDeclaringClass() == Bridge.class).limit(12).toList());
         int at = 0;
-        if (!is(frames, at++, "net.minecraft.world.phys.Vec3", "<init>", "(DDD)V")) return false;
+        if (!is(frames, at++, "net.minecraft.world.phys.Vec3", "<init>", "(DDD)V")) {
+            return no("constructor_frame", frames, 0);
+        }
         boolean turned = is(frames, at, UTIL, "rotateVec3", TURN_CORNER);
         if (turned) at++;
-        if (!is(frames, at, UTIL, "lambda$rotateShape$0", TURN_BOX)) return false;
+        if (!is(frames, at, UTIL, "lambda$rotateShape$0", TURN_BOX)) {
+            return no(turned ? "box_frame_of_a_turned_corner" : "box_frame", frames, at);
+        }
         Class<?> util = frames.get(at++).getDeclaringClass();
-        if (at >= frames.size()) return false;
+        if (at >= frames.size()) return no("consumer_frame", frames, at);
         var consumer = frames.get(at++);
         if (!consumer.getDeclaringClass().isHidden() || consumer.getDeclaringClass().getNestHost() != util
                 || !consumer.getMethodName().equals("consume") || !consumer.getDescriptor().equals("(DDDDDD)V")) {
-            return false;
+            return no("consumer_frame", frames, at - 1);
         }
         int bridge = at;
         while (at < frames.size() && frames.get(at).getDeclaringClass() == Bridge.class) at++;
-        if (at == bridge || !is(frames, at++, SHAPE.replace('/', '.'), "forAllBoxes",
-                "(L" + SHAPES + "$DoubleLineConsumer;)V")) return false;
-        if (!is(frames, at, UTIL, "rotateShape", TURN) || frames.get(at++).getDeclaringClass() != util) return false;
-        if (at >= frames.size()) return false;
+        if (at == bridge) return no("bridge_frame", frames, at);
+        if (!is(frames, at++, SHAPE.replace('/', '.'), "forAllBoxes",
+                "(L" + SHAPES + "$DoubleLineConsumer;)V")) return no("boxes_frame", frames, at - 1);
+        if (!is(frames, at, UTIL, "rotateShape", TURN)) return no("turn_frame", frames, at);
+        if (frames.get(at++).getDeclaringClass() != util) return no("turn_frame_of_another_class");
+        if (at >= frames.size()) return no("caller_frame", frames, at);
         var block = frames.get(at);
-        if (!block.getMethodName().equals("<clinit>")
-                || !callers.getOrDefault(block.getDeclaringClass(), Set.of()).contains(block.getByteCodeIndex())) {
-            return false;
+        if (!block.getMethodName().equals("<clinit>")) return no("caller_not_an_initializer", frames, at);
+        if (!callers.getOrDefault(block.getDeclaringClass(), Set.of()).contains(block.getByteCodeIndex())) {
+            return noSite(block);
         }
         // Null for a class a Mixin changed.
-        return util.getClassLoader() == loader && UTIL_SHA256.equals(loader.sourceDigest(UTIL))
-                && (!turned || switchKnown(loader));
+        if (util.getClassLoader() != loader) return no("turner_loader");
+        if (!UTIL_SHA256.equals(loader.sourceDigest(UTIL))) return noDigest(loader, UTIL);
+        return !turned || switchKnown(loader);
     }
 
     private static boolean is(List<StackWalker.StackFrame> frames, int at, String owner, String name, String type) {
@@ -311,17 +343,219 @@ public final class ShapeTurns {
 
     /** Whether {@code rotateVec3}, which has just read the table, found javac's cases in it. */
     private static boolean switchKnown(ModClassLoader loader) {
-        if (!SWITCH_SHA256.equals(loader.sourceDigest(SWITCH))) return false;
+        if (!SWITCH_SHA256.equals(loader.sourceDigest(SWITCH))) return noDigest(loader, SWITCH);
         try {
             Class<?> type = Class.forName(SWITCH, false, loader);
-            if (type.getClassLoader() != loader) return false;
+            if (type.getClassLoader() != loader) return no("switch_loader");
             var field = type.getDeclaredField(SWITCH_FIELD);
             field.setAccessible(true);
             // Longer when a class tweaker adds a constant to the enum.
             return field.get(null) instanceof int[] cases && cases.length >= SWITCH_CASES.length
-                    && Arrays.equals(Arrays.copyOf(cases, SWITCH_CASES.length), SWITCH_CASES);
+                    && Arrays.equals(Arrays.copyOf(cases, SWITCH_CASES.length), SWITCH_CASES) || no("switch_cases");
         } catch (ReflectiveOperationException | LinkageError unavailable) {
-            return false;
+            return no("switch_unavailable");
+        }
+    }
+
+    // ---- --fabric-epoch-ladder only ----------------------------------------------------------
+    //
+    // Why a corner was not proved, for the report's fabric_vec3_corners (bridge/vec3_trace.rs).
+    // Nothing above reads any of it. A row holds counts and the fixed words written here, never a
+    // name, an offset, a digest or a number of a mod's. It takes no stack of its own: it looks at
+    // the frames corner() had already read.
+
+    /** Null unless the launch asked for the trace. */
+    private static volatile Trace trace;
+
+    /** Called by Rust before the loader opens. */
+    static void traceStart() {
+        trace = new Trace();
+    }
+
+    /** Called by Rust for the report, and stops. Tab-separated rows; none when never started. */
+    static String[] traceRows() {
+        var on = trace;
+        trace = null;
+        return on == null ? new String[0] : on.rows();
+    }
+
+    static boolean tracing() {
+        return trace != null;
+    }
+
+    /** A class whose bytes {@link IntegerBounds#record} could not follow to the end. */
+    static void traceUnreadable() {
+        var on = trace;
+        if (on != null) on.count("classes", "unreadable");
+    }
+
+    static boolean writeMark(MemberRefEntry ref) {
+        return ref.owner().asInternalName().equals("decaf/rt/Bridge") && ref.name().equalsString("vec3Written");
+    }
+
+    /**
+     * What each {@code Bridge.vec3Written()} of a class about to run stands before. The marks are
+     * in the bytes given to defineClass, so a class from the rewrite cache has them too. A mark
+     * found here may never run.
+     */
+    static void traceWrites(ClassModel model) {
+        var on = trace;
+        if (on == null) return;
+        try {
+            for (var method : model.methods()) {
+                var code = method.code().orElse(null);
+                if (code == null) continue;
+                boolean open = false;
+                for (var element : code) {
+                    if (element instanceof InvokeInstruction call && writeMark(call.method())) {
+                        if (open) on.count("write", "other");
+                        open = true;
+                    } else if (open) {
+                        String kind = switch (element) {
+                            case FieldInstruction field when field.opcode() == Opcode.PUTFIELD -> "field_store";
+                            case InvokeInstruction call when call.name().equalsString("fromVector3d") -> "added_method_call";
+                            case InvokeDynamicInstruction site -> "added_method_reference";
+                            default -> null;
+                        };
+                        if (kind == null) continue;
+                        on.count("write", kind);
+                        open = false;
+                    }
+                }
+                if (open) on.count("write", "other");
+            }
+        } catch (RuntimeException unsupported) {
+            on.count("write", "unreadable");
+        }
+    }
+
+    /** Always false: the answer of the check that calls it. */
+    private static boolean no(String why) {
+        var on = trace;
+        if (on != null) on.reject(why, "-", "-");
+        return false;
+    }
+
+    private static boolean no(String why, List<StackWalker.StackFrame> frames, int at) {
+        var on = trace;
+        if (on != null) on.reject(why, found(frames, at), "-");
+        return false;
+    }
+
+    private static boolean noDigest(ModClassLoader loader, String name) {
+        var on = trace;
+        if (on != null) {
+            on.reject(name.equals(UTIL) ? "turner_digest" : "switch_digest", "-",
+                    loader.sourceDigest(name) != null ? "another_file"
+                            : loader.wovenDigest(name) != null ? "changed_by_a_mixin" : "not_recorded");
+        }
+        return false;
+    }
+
+    private static boolean noSite(StackWalker.StackFrame block) {
+        var on = trace;
+        if (on != null) on.reject("caller_site", "-", on.site(block.getDeclaringClass(), block.getByteCodeIndex()));
+        return false;
+    }
+
+    /** What kind of class stands where another was expected. */
+    private static String found(List<StackWalker.StackFrame> frames, int at) {
+        if (at >= frames.size()) return "nothing";
+        Class<?> type = frames.get(at).getDeclaringClass();
+        String name = type.getName();
+        if (type.isHidden()) return "hidden_class";
+        if (name.equals(UTIL)) return "turner";
+        if (type == Bridge.class) return "bridge";
+        if (name.startsWith("decaf.")) return "decaf";
+        if (name.startsWith("net.minecraft.")) return "game";
+        ClassLoader from = type.getClassLoader();
+        if (from == null || from == ClassLoader.getPlatformClassLoader()) return "jdk";
+        return from instanceof ModClassLoader ? "mod" : "other";
+    }
+
+    /** How {@link #scan} went for one class. */
+    private static final class Scan {
+        volatile String stop = "unreadable";
+        private volatile int end;
+        volatile int proved;
+        private final Map<Integer, String> unproved = new ConcurrentHashMap<>();
+
+        void at(int offset, Instruction ins) {
+            end = offset;
+            stop = ins.opcode() == Opcode.RETURN ? "end"
+                    : "stopped_at_" + ins.opcode().kind().name().toLowerCase(Locale.ROOT);
+        }
+
+        void join(int offset) {
+            end = offset;
+            stop = "stopped_at_a_join";
+        }
+
+        void unproved(int offset, List<Object> operands) {
+            boolean shape = operands.get(0) == Operand.KNOWN_SHAPE;
+            unproved.put(offset, shape ? "direction_unknown"
+                    : operands.get(1) == Operand.KNOWN_DIRECTION ? "shape_unknown" : "shape_and_direction_unknown");
+        }
+
+        /** Why the call at {@code offset} is not among the proved ones. */
+        String why(int offset) {
+            String operand = unproved.get(offset);
+            // A walk that stopped never came to the calls after it.
+            return operand != null ? operand : offset >= end ? "scan_" + stop : "no_turn_at_this_offset";
+        }
+    }
+
+    private static final class Trace {
+        /** Refused calls kept in order. The counts go on. */
+        private static final int ROWS = 64;
+        private final Map<Class<?>, Scan> scans = new HashMap<>();
+        private final Map<String, Long> counts = new TreeMap<>();
+        private final List<String> refused = new ArrayList<>();
+        private long asked;
+
+        synchronized Scan scan(Class<?> type) {
+            var scan = new Scan();
+            scans.put(type, scan);
+            return scan;
+        }
+
+        synchronized String site(Class<?> type, int offset) {
+            var scan = scans.get(type);
+            return scan == null ? "caller_not_scanned" : scan.why(offset);
+        }
+
+        synchronized void count(String group, String what) {
+            counts.merge(group + "\t" + what, 1L, Long::sum);
+        }
+
+        synchronized void asked() {
+            asked++;
+        }
+
+        synchronized void proved() {
+            count("proof", "proved");
+        }
+
+        synchronized void reject(String why, String found, String detail) {
+            count("refused", why);
+            // The number of the call, from 0, which Rust counts too.
+            if (refused.size() < ROWS) {
+                refused.add("row\t" + (asked - 1) + "\t" + why + "\t" + found + "\t" + detail);
+            }
+        }
+
+        synchronized String[] rows() {
+            var rows = new ArrayList<String>();
+            rows.add("count\tproof\tasked\t" + asked);
+            var all = new TreeMap<>(counts);
+            for (var scan : scans.values()) {
+                all.merge("caller\t" + scan.stop, 1L, Long::sum);
+                if (scan.proved > 0) all.merge("site\tproved", (long) scan.proved, Long::sum);
+                for (var why : scan.unproved.values()) all.merge("site\t" + why, 1L, Long::sum);
+            }
+            all.forEach((what, count) -> rows.add("count\t" + what + "\t" + count));
+            rows.addAll(refused);
+            return rows.toArray(String[]::new);
         }
     }
 }
