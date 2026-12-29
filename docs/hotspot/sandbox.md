@@ -1456,6 +1456,7 @@ call before the interpreter sees it.
   | `write(int)`, `write(byte[])`, `write(byte[], int, int)` on a byte stream | the stream is open, its file known, the array non-null and the range valid |
   | `FileWriter.write(int\|String\|String, int, int\|char[]\|char[], int, int)` | open, known file, valid range, and no surrogate anywhere in the text written |
   | `read()`, `read(byte[])`, `read(byte[], int, int)`, `readAllBytes()`, `available()` | open, known file, valid range |
+  | `readNBytes(int)` | open `Files.newInputStream` channel on a known file, nonnegative length. A fresh array holds at most the remaining bytes, including an empty array at EOF |
   | `skip(long)` | `0 ≤ n ≤` what is left (byte streams), `n ≥ 0` (`FileReader`) |
   | `FileReader.read()`, `ready()` | open, known file |
   | `FileReader.read(char[], int, int)`, `read(char[])` | open, known file, non-null array, valid range (then composed from `read()`) |
