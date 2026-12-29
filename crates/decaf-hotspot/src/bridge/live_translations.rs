@@ -28,6 +28,9 @@ const OBJECTS: &str = "[Ljava/lang/Object;";
 
 /// The arrays held at once. A caller that makes more components without reading one loses the first.
 const MAX_OPEN: usize = 16;
+// Work limits on this optional answer. Larger inputs follow the ordinary counted path.
+const MAX_ARGUMENTS: i32 = 64;
+const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
 
 /// The calls the `call` native handed to a [`Fast`] path, which enters no route. One of them may
 /// run mod code or give a component to the game.
@@ -57,8 +60,8 @@ struct Open {
 #[derive(Default)]
 pub(super) struct Translations {
     open: Vec<Open>,
-    /// The text of each component that was read here, by its handle.
-    texts: HashMap<i64, String>,
+    /// The proven template and first expansion of each component, by its handle.
+    texts: HashMap<i64, (String, String)>,
     /// The template a test gives every component, in place of the launch's language.
     #[cfg(test)]
     template: Option<String>,
@@ -145,7 +148,10 @@ impl State {
             return Ok(());
         }
         let array = env.get_object_array_element(args, 1)?;
-        if !array.is_null() && self.is_instance_of(env, &array, OBJECTS)? {
+        if !array.is_null()
+            && self.is_instance_of(env, &array, OBJECTS)?
+            && env.get_array_length(<&JObjectArray>::from(&array))? <= MAX_ARGUMENTS
+        {
             let skipped = self.skipped();
             let open = &mut self.translations.open;
             if open.len() == MAX_OPEN {
@@ -189,7 +195,8 @@ impl State {
             return Ok(None);
         };
         let text = match (known, at) {
-            (Some(text), _) => text,
+            (Some((original, text)), _) if original == template => text,
+            (Some(_), _) => return Ok(None),
             (None, Some(at)) => {
                 let held = open.swap_remove(at);
                 if held.skipped != self.skipped() {
@@ -201,7 +208,7 @@ impl State {
                 let Some(text) = StdHost::filled_translation(&template, &args) else {
                     return Ok(None);
                 };
-                self.translations.texts.insert(id, text.clone());
+                self.translations.texts.insert(id, (template, text.clone()));
                 text
             }
             (None, None) => return Ok(None),
@@ -222,15 +229,30 @@ impl State {
     ) -> Result<Option<Vec<String>>, Fail> {
         let array = JObjectArray::from(env.new_local_ref(array)?);
         let mut texts = Vec::new();
+        let mut remaining = MAX_ARGUMENT_BYTES;
         for index in 0..env.get_array_length(&array)? {
             let element = env.get_object_array_element(&array, index)?;
             if element.is_null() || !self.is_instance_of(env, &element, "java/lang/String")? {
+                return Ok(None);
+            }
+            // Each UTF-16 unit needs at least one byte in UTF-8. Bound the temporary
+            // allocation before decoding, then charge the actual UTF-8 length.
+            let raw = env.get_raw();
+            // SAFETY: element is a live local reference to a non-null java.lang.String.
+            let units = unsafe {
+                (**raw).GetStringLength.expect("JNI GetStringLength")(raw, element.as_raw())
+            };
+            if units as usize > remaining {
                 return Ok(None);
             }
             // An unpaired surrogate has no text here.
             let Ok(text) = string_value(env, <&JString>::from(&element)) else {
                 return Ok(None);
             };
+            let Some(left) = remaining.checked_sub(text.len()) else {
+                return Ok(None);
+            };
+            remaining = left;
             texts.push(text);
             env.delete_local_ref(element)?;
         }

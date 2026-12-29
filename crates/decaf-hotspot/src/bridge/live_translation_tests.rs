@@ -232,6 +232,15 @@ fn unknown_texts(env: &mut JNIEnv) {
         .unwrap();
     assert_eq!(read(env, &fallback), None);
 
+    // Arguments can grow after the factory. Avoid decoding an unbounded String.
+    let many = array(env, &[&a; MAX_ARGUMENTS as usize + 1]);
+    let oversized = translatable(env, &many);
+    assert_eq!(read(env, &oversized), None);
+    let changed = array(env, &[&a]);
+    let oversized = translatable(env, &changed);
+    store(env, &changed, &"x".repeat(MAX_ARGUMENT_BYTES + 1));
+    assert_eq!(read(env, &oversized), None);
+
     // Only so many arrays are held.
     let made: Vec<JObject> = (0..=MAX_OPEN).map(|_| translatable(env, &args)).collect();
     is(env, &made[MAX_OPEN], "Name: A");
@@ -249,6 +258,11 @@ fn unknown_texts(env: &mut JNIEnv) {
     let template = with(|s| s.translations.template.take());
     assert_eq!(read(env, &component), None);
     with(|s| s.translations.template = template);
+
+    // Restoring a language with different text cannot reuse a previous expansion.
+    with(|s| s.translations.template = Some("Other: %s".into()));
+    assert_eq!(read(env, &component), None);
+    with(|s| s.translations.template = Some("Name: %s".into()));
 
     // The text leaves with the component's handle.
     let component = translatable(env, &args);

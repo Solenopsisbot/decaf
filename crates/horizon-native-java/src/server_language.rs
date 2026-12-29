@@ -413,6 +413,11 @@ impl StdHost {
     /// for a `%` that is no `%s` or `%<n>$s` (`Language` rewrites some, `%%` is a literal, others
     /// are a format error) and for an index past the arguments (a format error too).
     pub fn filled_translation(template: &str, args: &[String]) -> Option<String> {
+        // Repeated indexed arguments can expand a small template many times over.
+        const MAX_TEXT: usize = 64 * 1024;
+        if template.len() > MAX_TEXT {
+            return None;
+        }
         let mut parts = template.split('%');
         let mut text = parts.next()?.to_owned();
         let mut next = 0;
@@ -425,7 +430,11 @@ impl StdHost {
                 let at = part[..digits].parse::<usize>().ok()?.checked_sub(1)?;
                 (at, part[digits..].strip_prefix("$s")?)
             };
-            text.push_str(args.get(at)?);
+            let arg = args.get(at)?;
+            if text.len().checked_add(arg.len())?.checked_add(rest.len())? > MAX_TEXT {
+                return None;
+            }
+            text.push_str(arg);
             text.push_str(rest);
         }
         crate::facade_text::is_plain_string_arg(&text).then_some(text)
@@ -862,6 +871,14 @@ mod tests {
                 "{template}"
             );
         }
+        let large = ["a".repeat(32768)];
+        assert_eq!(
+            StdHost::filled_translation("%1$s%1$s", &large)
+                .unwrap()
+                .len(),
+            65536
+        );
+        assert_eq!(StdHost::filled_translation("%1$s%1$s!", &large), None);
         // The host's own markers are no text.
         let marker = ["string-builder/1".to_owned()];
         assert_eq!(StdHost::filled_translation("%s", &marker), None);
