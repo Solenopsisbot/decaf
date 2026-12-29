@@ -1413,7 +1413,8 @@ fn model_answer(
 }
 
 /// `Files.readAttributes(Path, Class, LinkOption...)`. `Models` sends it only for exactly
-/// `BasicFileAttributes.class` and no options, with the path's text as the one operand.
+/// `BasicFileAttributes.class` with no options or only `NOFOLLOW_LINKS`. The virtual
+/// file model has no symlinks, so both checks use the same path text as their sole operand.
 fn attributes_read(call: &MethodRef) -> bool {
     call.owner == "java/nio/file/Files"
         && call.name == "readAttributes"

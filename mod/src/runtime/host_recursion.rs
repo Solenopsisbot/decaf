@@ -9,9 +9,9 @@
 //! Every walk that can nest on jar-controlled depth enters one [`Level`] per nesting step. A
 //! level is refused, with Java's `StackOverflowError` (an ordinary throw: the nearest jar
 //! handler for it, or for `Error`/`Throwable`, catches it), once less than
-//! [`frame_bound::FRAME_STACK_FLOOR`] of the thread's stack is left: the floor a new jar frame
-//! needs, so a refused walk always leaves room for the handler that catches it and for the host
-//! work beneath it. Where the platform does not report the stack, [`UNKNOWN_STACK_DEPTH`]
+//! [`WALK_STACK_FLOOR`] of the thread's stack is left. This leaves room to unwind the walk
+//! and deliver the exception. Any call back into a jar still requires a separate frame
+//! admission. Where the platform does not report the stack, [`UNKNOWN_STACK_DEPTH`]
 //! levels; on any stack, at most [`MAX_HOST_WALK_DEPTH`].
 //!
 //! The cyclic cases Java prints instead of recursing (`(this Collection)`, `(this Map)`,
@@ -30,8 +30,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use crate::runtime::NativeError;
-use crate::runtime::frame_bound::FRAME_STACK_FLOOR;
 use crate::runtime::java_regex::stack;
+
+// Keep the existing reserve for walking host values. The larger debug reserve for
+// starting a jar frame includes the interpreter instruction loop. Charging it again
+// inside that loop refuses even the first map lookup in a proxy's default method.
+#[cfg(debug_assertions)]
+const WALK_STACK_FLOOR: usize = 512 << 10;
+#[cfg(not(debug_assertions))]
+const WALK_STACK_FLOOR: usize = 256 << 10;
 
 /// The most nested walk levels on any stack: a cycle on a very large stack is refused here
 /// rather than filling it.
@@ -79,7 +86,7 @@ pub(crate) fn enter() -> Result<Level, NativeError> {
     let depth = DEPTH.with(Cell::get);
     let spent = depth >= MAX_HOST_WALK_DEPTH
         || match stack::remaining(stack_position()) {
-            Some(left) => left < FRAME_STACK_FLOOR,
+            Some(left) => left < WALK_STACK_FLOOR,
             None => depth >= UNKNOWN_STACK_DEPTH,
         };
     if spent {
