@@ -62,7 +62,7 @@ public class Delayed {
     public static void run(int mode) {
         if (mode == 6) {
             timer = new Timer("selection timer", true);
-            timer.schedule(new TimerTask() { @Override public void run() { ran++; } }, 20L);
+            timer.schedule(new TimerTask() { @Override public void run() { ran++; } }, 20L, 1000L);
             return;
         }
         pool = mode == 10 ? Executors.newSingleThreadScheduledExecutor()
