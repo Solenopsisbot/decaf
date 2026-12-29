@@ -668,7 +668,9 @@ If the reference launcher starts the client in its game directory, add
 For Sunrise, set `DECAF_FABRIC_CLIENT_GAME_CWD=1` with
 `DECAF_FABRIC_PRODUCTION_CLIENT=1` or `play`. Leave the variable unset or set it to
 `0` if the working directory differs or is unknown. The caller supplies this fact.
-Decaf never reads or displays the host working directory.
+This option uses only the virtual game path. A separate declared launch with
+`--fabric-tmpdir` still records the JVM's real `user.dir` in the launch report.
+Treat that report as local data when sharing test results.
 
 With this declaration, a direct `System.getProperty("user.dir")` with or without a
 default returns the virtual `/horizon/game` that `getGameDir` names. The report includes
