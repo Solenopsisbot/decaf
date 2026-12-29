@@ -208,7 +208,7 @@ impl State {
     }
 
     /// Whether a `HashMap` finds `block` by its identity alone, running none of a mod's code.
-    fn plain_key(&mut self, env: &mut JNIEnv, block: &JObject) -> Result<bool, Fail> {
+    pub(super) fn plain_key(&mut self, env: &mut JNIEnv, block: &JObject) -> Result<bool, Fail> {
         let object = env.find_class("java/lang/Object")?;
         // A full bucket orders `Comparable` keys by their own `compareTo`.
         let plain = !overrides(env, block, &object, &KEY_METHODS)?

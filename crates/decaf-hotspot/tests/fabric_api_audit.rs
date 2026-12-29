@@ -4234,6 +4234,169 @@ public final class PlainBlock {
     }
 }
 
+const ADD_VALID: &str = "net/minecraft/world/level/block/entity/BlockEntityType#addValidBlock(Lnet/minecraft/world/level/block/Block;)V";
+const NOT_DELIVERED: &str = "decaf/BlockEntityType#<valid block not delivered>()V";
+
+/// javac must emit invokevirtual on the game class, as Farmer's Delight does.
+/// Only javac sees this signature. The fixture jar contains just the mod.
+fn sign_probe(body: &str, fabric: bool, extra_mixin: bool) -> Value {
+    let inputs = inputs();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stub = write(
+        &root.join("BlockEntityType.java"),
+        r#"package net.minecraft.world.level.block.entity;
+public class BlockEntityType<T extends BlockEntity> {
+    public native void addValidBlock(net.minecraft.world.level.block.Block block);
+    public native boolean isValid(net.minecraft.world.level.block.state.BlockState state);
+}"#,
+    );
+    let stubs = root.join("stubs");
+    javac(&inputs.cp, &[stub], &stubs);
+    let classes = root.join("classes");
+    let mut sources = vec![write(
+        &root.join("fx/Probe.java"),
+        &r#"package fx;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.*;
+import net.minecraft.resources.*;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.entity.BlockEntityTypes;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+public class Probe implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        var id = Identifier.fromNamespaceAndPath("entityprobe", "added");
+        var props = BlockBehaviour.Properties.of().setId(ResourceKey.create(Registries.BLOCK, id));
+        var sign = BlockEntityTypes.SIGN;
+        BODY
+    }
+}"#
+        .replace("BODY", body),
+    )];
+    let mut meta = json!({"schemaVersion":1,"id":"entityprobe","version":"1","entrypoints":{"main":["fx.Probe"]}});
+    let mut files = Vec::new();
+    if extra_mixin {
+        sources.push(write(
+            &root.join("fx/mixin/Edit.java"),
+            r#"package fx.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(net.minecraft.world.level.block.entity.BlockEntityType.class)
+public class Edit {
+    @Inject(method = "isValid", at = @At("HEAD"), cancellable = true)
+    private void never(CallbackInfoReturnable<Boolean> info) { info.setReturnValue(false); }
+}"#,
+        ));
+        meta["mixins"] = json!(["edit.json"]);
+        files.push((
+            "edit.json".into(),
+            br#"{"required":true,"package":"fx.mixin","mixins":["Edit"]}"#.to_vec(),
+        ));
+    }
+    javac(
+        &format!("{}:{}", stubs.display(), inputs.cp),
+        &sources,
+        &classes,
+    );
+    files.push(("fabric.mod.json".into(), meta.to_string().into_bytes()));
+    for entry in walk(&classes) {
+        let name = entry.strip_prefix(&classes).unwrap().to_str().unwrap();
+        assert!(name.starts_with("fx/"));
+        files.push((name.into(), fs::read(&entry).unwrap()));
+    }
+    let jar = root.join("probe.jar");
+    fs::write(&jar, zip(files)).unwrap();
+    let sync = if fabric {
+        inputs.api.clone()
+    } else {
+        registry_sync(&inputs, root)
+    };
+    run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync))
+}
+
+fn sign_count(r: &Value, member: &str) -> u64 {
+    r["unknown_host_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row[0] == member)
+        .map(|row| row[1].as_u64().unwrap())
+        .sum()
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn vanilla_sign_additions_return_but_are_not_delivered() {
+    let r = sign_probe(
+        r#"
+        var block = Registry.register(BuiltInRegistries.BLOCK, id, new Block(props));
+        sign.addValidBlock(block);
+        sign.addValidBlock(block);
+        BlockEntityTypes.HANGING_SIGN.addValidBlock(block);
+        try {
+            sign.addValidBlock(null);
+            throw new AssertionError("missing null check");
+        } catch (NullPointerException expected) {
+            if (!"block".equals(expected.getMessage())) throw expected;
+        }"#,
+        true,
+        false,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        sign_count(&r, NOT_DELIVERED),
+        3,
+        "{}",
+        r["unknown_host_calls"]
+    );
+    assert_eq!(sign_count(&r, ADD_VALID), 0);
+    let r = sign_probe(
+        r#"
+        var block = Registry.register(BuiltInRegistries.BLOCK, id, new Block(props));
+        sign.addValidBlock(block);
+        sign.isValid(block.defaultBlockState());"#,
+        true,
+        false,
+    );
+    assert_eq!(sign_count(&r, NOT_DELIVERED), 1);
+    assert_eq!(
+        sign_count(
+            &r,
+            "net/minecraft/world/level/block/entity/BlockEntityType#isValid(Lnet/minecraft/world/level/block/state/BlockState;)Z"
+        ),
+        1,
+        "{}",
+        r["failed"]
+    );
+    assert_eq!(probe_results(&r), [false]);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn vanilla_sign_additions_require_the_exact_extension_and_key() {
+    let add = "sign.addValidBlock(new Block(props));";
+    for (body, fabric, hook) in [
+        (
+            "sign.addValidBlock(new Block(props) { @Override public int hashCode() { return 1; } });",
+            true,
+            false,
+        ),
+        (
+            "BlockEntityTypes.CHEST.addValidBlock(new Block(props));",
+            true,
+            false,
+        ),
+        (add, true, true),
+        (add, false, false),
+    ] {
+        let r = sign_probe(body, fabric, hook);
+        assert_eq!(sign_count(&r, NOT_DELIVERED), 0, "{body}");
+        assert_eq!(sign_count(&r, ADD_VALID), 1, "{body}: {}", r["failed"]);
+        assert_eq!(probe_results(&r), [false]);
+    }
+}
+
 fn conflict_jar(
     inputs: &Inputs,
     root: &Path,

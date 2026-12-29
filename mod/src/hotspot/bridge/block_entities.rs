@@ -20,7 +20,7 @@
 //!     unproven boolean read via `onlyOpCanSetNbt()` counts;
 //!   - Strict Mixin honesty: any selected Mixin on `FabricBlockEntityTypeBuilder`,
 //!     `ExtendedBlockEntityType`, or `FabricBlockEntityType` causes the call to count
-//!     (`Fail::Counted`). On `BlockEntityType`, any selected Mixin causes `isValid`,
+//!     (`Fail::Counted`). On mod-made types, a `BlockEntityType` Mixin causes `isValid`,
 //!     `addValidBlock`, `ExtendedBlockEntityType.<init>`, and `super.onlyOpCanSetNbt()` to count;
 //!     `build()` and a direct `BlockEntityType.<init>` proceed only if every selected Mixin
 //!     targeting `BlockEntityType` matches its audited SHA-256 digest and M1 confirms the same
@@ -29,6 +29,9 @@
 //!   - A direct `new BlockEntityType(factory, set)` proceeds only for that exact class, inside a
 //!     main initializer that pinned registry sync runs before the freeze. Without a modeled
 //!     intrusive holder (a client) it keeps its count, and so does `builtInRegistryHolder()`.
+//! * A direct `addValidBlock` on vanilla `SIGN` or `HANGING_SIGN` can return before the freeze
+//!   under the audited Fabric extension. The block must be an identity key. Each addition counts
+//!   as undelivered. There is no inferred vanilla set and `isValid` remains unanswered.
 
 use super::*;
 use crate::runtime::MethodRef;
@@ -2825,6 +2828,47 @@ impl State {
             return self.count_entity_call(r);
         }
 
+        // Fabric adds the method to BlockEntityType. A mod compiled against
+        // that class calls it directly. Do not infer the contents of either
+        // vanilla set or change what isValid, accessors or lookups can see.
+        if owner == OWNER
+            && name == "addValidBlock"
+            && desc == format!("({BLOCK_DESC})V")
+            && arity == 1
+            && matches!(
+                crate::runtime::StdHost::vanilla_block_entity_type(receiver),
+                Some("minecraft:sign" | "minecraft:hanging_sign")
+            )
+            && !fabric_type_targeted
+            && self.before_freeze
+            && self.vanilla_sign_extension_known(env)
+        {
+            let block = env.get_object_array_element(args.unwrap(), 0)?;
+            if block.is_null() {
+                self.backend.host_calls += 1;
+                return Err(npe("block"));
+            }
+            self.refuse_placeholder_object(env, &block, BLOCK_DESC)?;
+            // HashSet.add may run the block's methods, including compareTo
+            // in a tree bin. Check the full class chain and its Mixins.
+            if !self.is_instance_of(env, &block, BLOCK)? || !self.plain_key(env, &block)? {
+                return self.count_entity_call(r);
+            }
+            self.backend.host_calls += 1;
+            self.backend
+                .model_context()
+                .record_unknown_host_call(&MethodRef {
+                    owner: "decaf/BlockEntityType".into(),
+                    name: "<valid block not delivered>".into(),
+                    descriptor: "()V".into(),
+                })
+                .map_err(native_fail)?;
+            return Ok(Some(Produced::Value(
+                Value::Void,
+                Arc::clone(&route.result),
+            )));
+        }
+
         if !java_allocated(receiver) {
             if !route.reference_result() {
                 return self.count_entity_call(r);
@@ -2935,6 +2979,21 @@ impl State {
         // P2-2: Any other unmodeled method on a tracked `BlockEntityType` / `ExtendedBlockEntityType`
         // counts directly instead of falling through to `StdHost`.
         self.count_entity_call(r)
+    }
+
+    // The constructor audit allows a subset. For a vanilla sign we also
+    // need the pinned Fabric Mixin that installs the mutable set and the
+    // method itself to be present in the settled selection.
+    fn vanilla_sign_extension_known(&mut self, env: &mut JNIEnv) -> bool {
+        let host = self.backend.host();
+        owner_known(env, OWNER)
+            && host.entity_mixins(OWNER).is_some_and(|edits| {
+                edits.iter().any(|edit| {
+                    edit.summary.mixin.replace('/', ".")
+                        == "net.fabricmc.fabric.mixin.object.builder.BlockEntityTypeMixin"
+                })
+            })
+            && verified_block_entity_init_mixins(env, self.session_id, host)
     }
 
     fn build_fabric_block_entity<'l>(

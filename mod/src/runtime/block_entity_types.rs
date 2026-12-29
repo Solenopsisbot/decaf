@@ -99,6 +99,17 @@ pub(crate) fn vanilla_id(handle: &HostRef) -> Option<&str> {
         .then_some(id)
 }
 
+impl StdHost {
+    /// The id of the `BlockEntityTypes` singleton `value` is, when it still carries the root its
+    /// field read gave it. Marker text alone proves nothing.
+    pub fn vanilla_block_entity_type(value: &Value) -> Option<&str> {
+        match value {
+            Value::Host(handle) if handle.canonical() => vanilla_id(handle),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +203,17 @@ mod tests {
         assert_eq!(decoded.same_object(&copy), None);
         assert_eq!(real.same_object(&decoded), None);
         assert_eq!(copy.same_object(&real), None);
+        assert_eq!(
+            StdHost::vanilla_block_entity_type(&Value::Host(real.clone())),
+            Some("minecraft:chest")
+        );
+        let forged = HostRef::new(HostKind::GameRegistryObject, real.key());
+        for value in [forged, HostRef::decode(&real.encode()).unwrap()] {
+            assert_eq!(
+                StdHost::vanilla_block_entity_type(&Value::Host(value)),
+                None
+            );
+        }
         let get_key = MethodRef {
             owner: "net/minecraft/core/Registry".into(),
             name: "getKey".into(),
