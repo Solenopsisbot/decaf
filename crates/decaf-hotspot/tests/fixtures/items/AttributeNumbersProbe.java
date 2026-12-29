@@ -169,8 +169,7 @@ public final class AttributeNumbersProbe {
                 Files.delete(file);
             }
         }
-        Driver.loader = new ModClassLoader(new String[] {jar.toString()}, facts,
-                AttributeNumbersProbe.class.getClassLoader());
+        Driver.loader = decaf.rt.fabric.AttributeTestLoader.open(jar.toString(), facts);
         if (shape("Skillet").getClassLoader() != Driver.loader) throw new AssertionError("not the mod's loader");
     }
 

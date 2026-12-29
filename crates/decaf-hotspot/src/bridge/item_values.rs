@@ -20,6 +20,18 @@
 use super::*;
 use jni::objects::{GlobalRef, JValueOwned};
 
+#[cfg(test)]
+mod farmers_delight;
+
+// The SDK mirror excludes crate test modules, even in its own tests. Install the
+// observer only for the real-jar test on the thread dispatching its entrypoints.
+#[cfg(test)]
+type ListObserver = fn(&mut JNIEnv, Option<&JObject>) -> Result<(), Fail>;
+#[cfg(test)]
+thread_local! {
+    static OBSERVER: std::cell::Cell<Option<ListObserver>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) const MODIFIER: &str = "net/minecraft/world/entity/ai/attributes/AttributeModifier";
 const OPERATION: &str = "net/minecraft/world/entity/ai/attributes/AttributeModifier$Operation";
 const ATTRIBUTES: &str = "net/minecraft/world/entity/ai/attributes/Attributes";
@@ -295,7 +307,13 @@ fn counted_answer<'l>(env: &mut JNIEnv<'l>, before: usize) -> Result<JObject<'l>
 impl<'l> Call<'l> {
     pub(super) fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
         match self {
-            Self::NewBuilder => Ok(env.new_object(IAM_BUILDER, "()V", &[])?),
+            Self::NewBuilder => {
+                #[cfg(test)]
+                if let Some(observe) = OBSERVER.get() {
+                    observe(env, None)?;
+                }
+                Ok(env.new_object(IAM_BUILDER, "()V", &[])?)
+            }
             Self::InitBuilder {
                 receiver,
                 id,
@@ -378,6 +396,10 @@ impl<'l> Call<'l> {
                     return Err(Fail::Refuse(
                         "attribute modifiers record was counted".into(),
                     ));
+                }
+                #[cfg(test)]
+                if let Some(observe) = OBSERVER.get() {
+                    observe(env, Some(&built))?;
                 }
                 Ok(built)
             }

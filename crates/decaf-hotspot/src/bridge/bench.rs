@@ -929,6 +929,7 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/items/EquipmentLiteralsProbe.java"));
             } else if test == "attribute_modifier_numbers" {
                 javac.arg(crate_dir.join("tests/fixtures/items/AttributeNumbersProbe.java"));
+                javac.arg(crate_dir.join("tests/fixtures/items/AttributeTestLoader.java"));
                 javac.arg(crate_dir.join("tests/fixtures/items/SkilletShapes.java"));
             } else if test == "voxel_shape_for_all_boxes" {
                 javac.arg(crate_dir.join("tests/fixtures/shapes/BoxCollector.java"));
