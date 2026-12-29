@@ -20904,7 +20904,8 @@ fn crafting_category_codec_admits_only_its_lazy_declarations() {
                     .apply(i, Shaped::new));
             if (shaped == null) throw new AssertionError("record");
             MapCodec<{CATEGORY}> category = {CATEGORY}.CODEC.fieldOf("category").orElse({CATEGORY}.MISC);
-            if (!category.keys(JavaOps.INSTANCE).toList().equals(List.of("category")))
+            // DFU 10.0.21 concatenates the field encoder and decoder keys.
+            if (!category.keys(JavaOps.INSTANCE).toList().equals(List.of("category", "category")))
                 throw new AssertionError("keys");
             // DFU answers an absent field without reading the element codec.
             if (category.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != {CATEGORY}.MISC)
