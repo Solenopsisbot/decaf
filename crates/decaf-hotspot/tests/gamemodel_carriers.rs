@@ -7960,6 +7960,9 @@ fn counted_uniform_loot_fields_register_fresh_builders_and_refuse_data() {
 import decaf.rt.Bridge;
 public final class LootTransport {
     private static int route(String owner) {
+        if (owner.equals("LootItemConditionalFunction"))
+            return Bridge.declaredRoute("net/minecraft/world/level/storage/loot/functions/" + owner,
+                    "commonFields", "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P1;");
         String prefix = "net/minecraft/world/level/storage/loot/entries/";
         int declaration = Bridge.declaredRoute(prefix + "UniformContainerBase", "uniformFields",
                 "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P4;");
@@ -7997,6 +8000,8 @@ public final class LootTransport {
             &format!(
                 r#"package probe;
 import com.mojang.datafixers.Products.P4;
+import com.mojang.datafixers.Products.P1;
+import net.minecraft.world.level.storage.loot.functions.LootItemConditionalFunction;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.JavaOps;
 import com.mojang.serialization.MapCodec;
@@ -8016,6 +8021,17 @@ public class LootFields {{
         static P4<Mu<Entry>, Integer, Integer, Optional<?>, Optional<?>> fields(Instance<Entry> instance) {{
             return (P4) SingleEntryContainerBase.uniformFields((Instance) instance);
         }}
+    }}
+    private static final String CONDITIONAL = "LootItemConditionalFunction";
+    private record Conditional(Optional<?> condition) {{}}
+    private abstract static class LootFunction extends LootItemConditionalFunction {{
+        LootFunction() {{ super(Optional.empty()); }}
+        static P1<Mu<Conditional>, Optional<?>> fields(Instance<?> instance) {{
+            return (P1) LootItemConditionalFunction.commonFields((Instance) instance);
+        }}
+    }}
+    private static MapCodec<Conditional> conditional() {{
+        return RecordCodecBuilder.mapCodec(i -> LootFunction.fields(i).apply(i, Conditional::new));
     }}
     private static MapCodec<Entry> saved;
     private static MapCodec<Entry> registration() {{
@@ -8064,11 +8080,80 @@ public class LootFields {{
             "{report}"
         );
     }
+    let common = "LootItemConditionalFunction#commonFields";
+    let report = launch(
+        "conditional_registration",
+        r#"
+        var first = LootFunction.fields(i);
+        var second = LootFunction.fields(i);
+        if (first == second || first.t1() == second.t1() || first.t1().getClass() != RecordCodecBuilder.class)
+            throw new AssertionError("no fresh condition");
+        if (LootTransport.boxed(CONDITIONAL, i).getClass() != P1.class
+                || LootTransport.lane(CONDITIONAL, i).getClass() != P1.class)
+            throw new AssertionError("ABI");
+        if (!conditional().getClass().getName().equals("com.mojang.serialization.codecs.RecordCodecBuilder$2"))
+            throw new AssertionError("parent record");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let calls = hotspot_counts(&report);
+    assert_eq!(calls.len(), 1, "{report}");
+    assert!(calls[0].0.contains(common), "{report}");
+    assert_eq!(calls[0].1, 5, "{report}");
     let changed = s.dir.join(tag).join("changed.txt");
     let mut text = fs::read(&facts).unwrap();
     text.push(b'\n');
     fs::write(&changed, text).unwrap();
     for (name, code, member, surface) in [
+        (
+            "conditional_unpinned",
+            "LootFunction.fields(i);",
+            common,
+            &changed,
+        ),
+        (
+            "conditional_null",
+            "LootFunction.fields(null);",
+            common,
+            &facts,
+        ),
+        (
+            "conditional_wrong",
+            "LootTransport.boxed(CONDITIONAL, new Object());",
+            common,
+            &facts,
+        ),
+        (
+            "conditional_keys",
+            "conditional().keys(JavaOps.INSTANCE).toList();",
+            common,
+            &facts,
+        ),
+        (
+            "conditional_name",
+            "conditional().toString();",
+            common,
+            &facts,
+        ),
+        (
+            "conditional_missing",
+            "conditional().codec().parse(JavaOps.INSTANCE, java.util.Map.of());",
+            common,
+            &facts,
+        ),
+        (
+            "conditional_parse",
+            r#"conditional().codec().parse(JavaOps.INSTANCE, java.util.Map.of("condition", "x"));"#,
+            common,
+            &facts,
+        ),
+        (
+            "conditional_encode",
+            "conditional().codec().encodeStart(JavaOps.INSTANCE, new Conditional(Optional.empty()));",
+            common,
+            &facts,
+        ),
         ("uniform_unpinned", "Access.fields(i);", inherited, &changed),
         ("uniform_null", "Access.fields(null);", inherited, &facts),
         (

@@ -5600,12 +5600,32 @@ impl State {
         answer: &Value,
     ) -> Result<Option<Produced<'l>>, Fail> {
         const LOOT: &str = "net/minecraft/world/level/storage/loot/entries/UniformContainerBase";
+        const CONDITIONAL: &str =
+            "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction";
+        const CONDITION: &str =
+            "net/minecraft/world/level/storage/loot/predicates/LootItemCondition";
         const LOOT_ALIAS: &str =
             "net/minecraft/world/level/storage/loot/entries/SingleEntryContainerBase";
         const STRUCTURE: &str = "net/minecraft/world/level/levelgen/structure/Structure";
         const INSTANCE: &str = "com/mojang/serialization/codecs/RecordCodecBuilder$Instance";
         let member = &route.member;
         let (declaring, descriptor, factory) = match (member.owner.as_str(), member.name.as_str()) {
+            // 26.3 groups exactly one optional condition. A changed helper or
+            // codec initializer need not build that product at all.
+            (CONDITIONAL, "commonFields")
+                if [CONDITIONAL, CONDITION].iter().all(|owner| {
+                    self.backend
+                        .host()
+                        .entity_mixins(owner)
+                        .is_some_and(|rows| rows.is_empty())
+                }) =>
+            {
+                (
+                    CONDITIONAL,
+                    "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P1;",
+                    "makeCommonFields",
+                )
+            }
             (LOOT | LOOT_ALIAS, "uniformFields") => (
                 LOOT,
                 "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P4;",
@@ -8837,7 +8857,7 @@ impl State {
         }
         if matches!(
             route.member.name.as_str(),
-            "uniformFields" | "settingsCodec"
+            "uniformFields" | "commonFields" | "settingsCodec"
         ) && recv.is_null()
             && let Some(original) = boxed.filter(|args| !args.is_null())
             && env.get_array_length(original)? == 1

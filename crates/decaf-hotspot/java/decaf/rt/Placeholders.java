@@ -67,7 +67,7 @@ import java.util.Set;
  *       refuses at return, as before.
  * </ul>
  *
- * <p>The counted {@code StructureSettings.CODEC}, {@code settingsCodec} and {@code uniformFields} plans call the real parent
+ * <p>The counted {@code StructureSettings.CODEC}, {@code settingsCodec} and loot field plans call the real parent
  * {@code MapCodec} constructor and inherits the verified final {@code forGetter}.
  * Otherwise an object is allocated without a constructor ({@code Unsafe.allocateInstance}), so no
  * shim constructor route runs and nothing is counted again. A JDK or library class that is
@@ -284,18 +284,32 @@ public final class Placeholders {
      */
     private static Object makeUniformFields(Object instance, String key, String call) {
         try {
-            UniformPlan plan = UniformPlan.PINNED;
-            if (plan == null || Driver.loader == null || instance == null
-                    || instance.getClass() != plan.instance() || isPlaceholder(instance)) return null;
-            Object[] fields = new Object[4];
-            for (int index = 0; index < fields.length; index++) {
-                fields[index] = opaqueBuilder(plan.forGetter(), key, call);
-                if (fields[index] == null) return null;
-            }
-            return plan.group().invoke(instance, fields);
+            return makeLootFields(LootPlan.UNIFORM, instance, key, call);
         } catch (Throwable unavailable) {
             return null;
         }
+    }
+
+    /** 26.3 LootItemConditionalFunction.commonFields groups one optional condition.
+     * Only composition is supported. Even an absent condition must refuse decoding. */
+    private static Object makeCommonFields(Object instance, String key, String call) {
+        try {
+            return makeLootFields(LootPlan.COMMON, instance, key, call);
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    private static Object makeLootFields(LootPlan plan, Object instance, String key, String call)
+            throws ReflectiveOperationException {
+        if (plan == null || Driver.loader == null || instance == null
+                || instance.getClass() != plan.instance() || isPlaceholder(instance)) return null;
+        Object[] fields = new Object[plan.group().getParameterCount()];
+        for (int index = 0; index < fields.length; index++) {
+            fields[index] = opaqueBuilder(plan.forGetter(), key, call);
+            if (fields[index] == null) return null;
+        }
+        return plan.group().invoke(instance, fields);
     }
 
     /** A fresh DFU builder whose leaf and getter both refuse against the counted call. */
@@ -344,41 +358,49 @@ public final class Placeholders {
         }
     }
 
-    private record UniformPlan(Class<?> instance, Method forGetter, Method group) {
-        static final UniformPlan PINNED = load();
+    private record LootPlan(Class<?> instance, Method forGetter, Method group) {
+        static final LootPlan UNIFORM = load(false);
+        static final LootPlan COMMON = load(true);
 
-        private static UniformPlan load() {
+        private static LootPlan load(boolean common) {
             try {
                 ClassLoader parent = Placeholders.class.getClassLoader();
-                String loot = "net.minecraft.world.level.storage.loot.entries.";
-                Class<?> single = Class.forName(loot + "SingleEntryContainerBase", false, parent);
-                Class<?> uniform = Class.forName(loot + "UniformContainerBase", false, parent);
+                String loot = "net.minecraft.world.level.storage.loot.";
+                if (common) {
+                    if (!Carriers.pinnedClass(Class.forName(loot + "functions.LootItemConditionalFunction", false, parent),
+                            "2ab7b4a532601d0ebccd48a4f534c235a45e05e41bdbbe77445deed9a41ff0d4")) return null;
+                } else {
+                    Class<?> single = Class.forName(loot + "entries.SingleEntryContainerBase", false, parent);
+                    Class<?> uniform = Class.forName(loot + "entries.UniformContainerBase", false, parent);
+                    if (single.getSuperclass() != uniform
+                            || !Carriers.pinnedClass(single,
+                                    "5e75370829aa6e531a5cc28b0ab9b25c30306652f5701598e7a2c5d1a3f94721")
+                            || !Carriers.pinnedClass(uniform,
+                                    "dffa68cb092be0f2d94e4f7d1d9ded5a96c88ea46e8150bc2d222835b6c272ec")) return null;
+                }
                 String dfu = "com.mojang.datafixers.";
                 Class<?> app = Class.forName(dfu + "kinds.App", false, parent);
-                Class<?> product = Class.forName(dfu + "Products$P4", false, parent);
+                Class<?> product = Class.forName(dfu + (common ? "Products$P1" : "Products$P4"), false, parent);
                 Class<?> instance = Class.forName(
                         "com.mojang.serialization.codecs.RecordCodecBuilder$Instance", false, parent);
-                if (single.getSuperclass() != uniform
-                        || !Carriers.pinnedClass(single,
-                                "5e75370829aa6e531a5cc28b0ab9b25c30306652f5701598e7a2c5d1a3f94721")
-                        || !Carriers.pinnedClass(uniform,
-                                "dffa68cb092be0f2d94e4f7d1d9ded5a96c88ea46e8150bc2d222835b6c272ec")
-                        || !Carriers.pinnedClass(instance,
+                if (!Carriers.pinnedClass(instance,
                                 "694823519364866636d3bc6f1a34fe900433eebb7f0e173a16588abdcdf390a0")
                         || !Carriers.pinnedClass(app,
                                 "fc1b6a551065db7c0938651a1984e12dd21271ffb845eea50931fa218cb13ce1")
-                        || !Carriers.pinnedClass(product,
-                                "fe87f19c271d0428198f2e20731198b23e64e173ea91ac352d02b2cd7f78d641")
+                        || !Carriers.pinnedClass(product, common
+                                ? "823b5e8356e650e325be82b4a6109cbb808739cd16165bbfa7a4993916fa0e7f"
+                                : "fe87f19c271d0428198f2e20731198b23e64e173ea91ac352d02b2cd7f78d641")
                         || !Carriers.pinnedClass(Class.forName(dfu + "kinds.Applicative", false, parent),
                                 "cddba0e48f3ff7d5d9e64b3fa104a73a4fff0e680196a45a10c63d1317733355")
                         || CountedMapCodecPlan.CTOR == null) return null;
-                Method group = instance.getMethod("group", app, app, app, app);
+                Method group = common ? instance.getMethod("group", app)
+                        : instance.getMethod("group", app, app, app, app);
                 if (group.getReturnType() != product || !group.isDefault()
                         || !Carriers.pinnedClass(group.getDeclaringClass(),
                                 "2d68881a3811d52b610925b013c1261fac7614b08f4843f444a4f19431910b64")) return null;
                 Method getter = Class.forName("com.mojang.serialization.MapCodec", false, parent)
                         .getDeclaredMethod("forGetter", java.util.function.Function.class);
-                return new UniformPlan(instance, getter, group);
+                return new LootPlan(instance, getter, group);
             } catch (Exception | LinkageError unavailable) {
                 return null;
             }
