@@ -7128,12 +7128,7 @@ impl State {
         // SlotDisplay$AnyFuel.<clinit> 0..7 constructs INSTANCE. JEI's JeiSmeltingRecipe
         // passes it as the default of an optional field on SlotDisplay.CODEC. The
         // gate covers that codec too, since only the pair is ever admitted.
-        let fuel_default = (field.owner, field.name, field.desc)
-            == (
-                "net/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel",
-                "INSTANCE",
-                "Lnet/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel;",
-            )
+        let fuel_default = (field.owner, field.name, field.desc) == ANY_FUEL_INSTANCE
             && self.backend.host().fuel_slot_default_kept();
         // DfuCodecs.DEFAULT_*.
         let default_kind = if map_default {
@@ -10691,11 +10686,14 @@ fn produced<'l>(
             "Lcom/mojang/serialization/Codec;"
                 | "Lnet/minecraft/core/Holder;"
                 | "Lnet/minecraft/core/component/DataComponentMap;"
-        ) || (
-            route.member.owner.as_str(),
-            route.member.name.as_str(),
-            route.member.descriptor.as_str(),
-        ) == MANIPULATORS)
+        ) || matches!(
+            (
+                route.member.owner.as_str(),
+                route.member.name.as_str(),
+                route.member.descriptor.as_str(),
+            ),
+            MANIPULATORS | ANY_FUEL_INSTANCE
+        ))
         && matches!(&answer, Value::Host(h) if h.kind() == HostKind::UnknownValue
             && h.key() == placeholder_key(&route.member))
     {
@@ -13659,6 +13657,14 @@ const MANIPULATORS: (&str, &str, &str) = (
     "net/minecraft/world/level/storage/loot/ContainerComponentManipulators",
     "ALL_MANIPULATORS",
     "Ljava/util/Map;",
+);
+
+/// The counted default paired with SlotDisplay.CODEC. Route only this field
+/// through the post-encoding identity check in admit_counted_static_field.
+const ANY_FUEL_INSTANCE: (&str, &str, &str) = (
+    "net/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel",
+    "INSTANCE",
+    "Lnet/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel;",
 );
 
 fn placeholder_key(call: &MethodRef) -> String {
