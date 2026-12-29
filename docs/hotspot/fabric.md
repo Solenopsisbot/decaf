@@ -1126,7 +1126,7 @@ In short:
 | `V1ModMetadata.getAuthors` | Each string gives a `SimplePerson` and each object gives a `ContactInfoBackedPerson`. Each person keeps one name string. `getContact` is counted. |
 | `V1ModMetadata.getLicense` | A single string gives one entry. Lists retain order and duplicates. A missing field gives an empty collection. |
 | `getAuthors` and `getLicense` on verified Java and Minecraft metadata | Both are empty. Each metadata object keeps two separate unmodifiable collections, just as V1 metadata does. |
-| Unverified built-in authors and licenses, contributors, contact, dependencies, icon path, `getPaths` | Counted. |
+| Unverified built-in authors and licenses, contributors, contact, dependencies, icon path, `getPaths` of an origin that is not a placed root jar's | Counted. |
 | a member that throws on real Fabric for the origin's kind | counted |
 | `getRootPaths`, `getRootPath`, `findPath`, `getPath` of an exact jar mod | exact since realpack-r7 (root jars) and realpack-r8 (Jar-in-Jar mods): real JDK zip file system paths over the same jar, printing its path in the presented install; see "Mod roots" below |
 | those four on the built-ins (`fabricloader`, `mixinextras`, `java`, server `minecraft`) | exact since wave-1220 P2 with the parts that do not depend on where the launcher keeps a jar: see "Mod roots", "The built-ins" |
@@ -1280,7 +1280,8 @@ Every channel that could hand a mod a host path for a mod jar:
 | `Files.getFileStore` over a jar path, `FileSystem#getFileStores` | counted: zipfs's store asks the default file system for the archive's volume |
 | times and attributes of a jar path (`getLastModifiedTime`, `readAttributes`, `getAttribute`, `getPosixFilePermissions`, `walkFileTree`, `find`) | counted since r9: zipfs answers the root's and synthetic folders' times from the JVM's clock at open, converts entry DOS times in the host's time zone, and `Entry#toString` formats with the host's locale |
 | `ModOrigin#toString` of a root jar | fixed: `/horizon/game/mods/<file>` |
-| `ModOrigin#getPaths`, `ModContainer#getCodeSourcePaths` | counted: they hand out default-file-system `Path`s the VFS does not hold |
+| `ModOrigin#getPaths` of a placed root jar | The origin keeps one mutable `ArrayList` containing the presented jar path `/horizon/game/mods/<file>`. A file call on that path stays counted. While the list differs, the origin's `toString` and a first opening of its roots refuse. Roots already opened stay cached. Fabric can open roots earlier for an access widener or class tweaker, so Decaf can refuse a root Fabric has cached. |
+| `ModOrigin#getPaths` of any other origin, `ModContainer#getCodeSourcePaths` | counted |
 | `Class#getProtectionDomain`, `CodeSource#getLocation` | For a selected Fabric mod, the loader shares a domain and a `file:` location per archive. Nested locations name the extracted file under `.fabric/processedMods`. Unmapped domains are counted or refused. |
 | `Class#getResource`, `ClassLoader#getResource` URLs | Selected Fabric archive hits use fresh `jar:file:...!/name` URLs, including package-relative class lookups. No union URL occurs in Loader 0.20.1. Unrepresentable mod sources refuse. Non-mod resources retain the prior resource model. |
 | `new URL(String)` and `URL#openStream` on an archive manifest | Only the exact presented `jar:file:...!/META-INF/MANIFEST.MF` of a selected jar is admitted. The stream is the JDK's own stream on that archive. Other constructor inputs refuse. Other streams stay counted. |

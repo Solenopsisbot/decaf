@@ -76,6 +76,25 @@ public final class Lines {
             line(out, name, "origin.same", String.valueOf(origin == container.getOrigin()));
             line(out, name, "origin.kind", String.valueOf(origin.getKind()));
             line(out, name, "origin.toString", origin.toString());
+            if (origin.getKind() == ModOrigin.Kind.PATH) {
+                java.util.List<java.nio.file.Path> paths = origin.getPaths();
+                java.nio.file.Path path = paths.get(0);
+                line(out, name, "origin.paths.class", paths.getClass().getName());
+                line(out, name, "origin.paths.same", String.valueOf(paths == origin.getPaths()));
+                line(out, name, "origin.paths.size", String.valueOf(paths.size()));
+                line(out, name, "origin.paths.path.class", ((Object) path).getClass().getName());
+                line(out, name, "origin.paths.path.same", String.valueOf(path == origin.getPaths().get(0)));
+                line(out, name, "origin.paths.path", path.toString());
+                line(out, name, "origin.paths.file", path.toFile().getPath());
+                // Mutable, and the origin's own field: put back before anything else reads it.
+                // A built-in may hold another list class, which its class line shows.
+                if (paths instanceof java.util.ArrayList) {
+                    paths.add(path);
+                    line(out, name, "origin.paths.added", String.valueOf(origin.getPaths().size()));
+                    paths.remove(1);
+                    line(out, name, "origin.paths.removed", String.valueOf(origin.getPaths().size()));
+                }
+            }
             if (origin.getKind() == ModOrigin.Kind.NESTED) {
                 line(out, name, "origin.parentModId", origin.getParentModId());
                 line(out, name, "origin.parentSubLocation", origin.getParentSubLocation());

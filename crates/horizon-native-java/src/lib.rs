@@ -131,8 +131,9 @@ mod fabric_flammable;
 mod server_views;
 pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactModList,
-    FabricExactOrigin, FabricExactRoot, FabricJarKind, FabricModRow, fabric_exact_provides,
-    fabric_exact_root, fabric_version_display_class,
+    FabricExactOrigin, FabricExactRoot, FabricJarKind, FabricModRow, fabric_exact_origin_paths,
+    fabric_exact_path_origin, fabric_exact_provides, fabric_exact_root,
+    fabric_version_display_class,
 };
 mod fabric_game_rules;
 mod fabric_json;
