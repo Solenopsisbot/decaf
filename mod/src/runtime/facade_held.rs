@@ -714,7 +714,7 @@ mod tests {
                  import org.spongepowered.asm.mixin.injection.callback.*; \
                  @Mixin(targets = \"{}\") public class {class} {{ {field} \
                  @Inject(method = \"{on}\", at = @At(\"HEAD\")) \
-                 private void h(CallbackInfo ci) {{ {store} }}",
+                 private void h(CallbackInfo ci) {{ {store} }} }}",
                 target.replace('/', ".")
             )
         };
