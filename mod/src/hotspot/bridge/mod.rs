@@ -7880,7 +7880,8 @@ impl State {
         let arr = env.new_object_array(elements.len() as i32, class, JObject::null())?;
         for (i, v) in elements.into_iter().enumerate() {
             let o = self.encode_value(env, v, element)?;
-            env.set_object_array_element(&arr, i as i32, o)?;
+            env.set_object_array_element(&arr, i as i32, &o)?;
+            env.delete_local_ref(o)?;
         }
         Ok(arr.into())
     }
@@ -9841,8 +9842,17 @@ impl Backend {
             || (has_model && receiver.is_some_and(shim_class))
             || self.raw_component_call(route, receiver);
         let jar_object = !model_object && receiver.is_some_and(java_allocated);
+        // The host lends a fresh snapshot for this call. Let host_array copy it
+        // straight into the JVM. Running through the interpreter would first
+        // turn it into an array on a different heap, losing the host token.
+        // StdHost still checks the firing, view lifetime and membership order.
+        let player_array = r.name == "toArray"
+            && r.descriptor == "()[Ljava/lang/Object;"
+            && args.is_empty()
+            && matches!(receiver, Some(Value::Host(h))
+                if h.kind() == HostKind::ServerView && h.key().starts_with("players/"));
         Ok(match receiver {
-            Some(recv) if self.host_only || jar_object => Some(
+            Some(recv) if self.host_only || jar_object || player_array => Some(
                 self.host()
                     .invoke_instance(r, recv, args)
                     .map_err(native_fail),
