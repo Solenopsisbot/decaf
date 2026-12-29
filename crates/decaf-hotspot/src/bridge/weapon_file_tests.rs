@@ -95,6 +95,17 @@ fn a_window_is_one_listener_call_of_a_firing_with_files() {
     assert!(number(&state) > outer);
 }
 
+#[test]
+fn weapon_selector_marks_are_local_to_dispatch() {
+    let mut state = state();
+    let before = state.weapon_marks();
+    state.raised.push("worker".into());
+    state.thread_raised += 1;
+    assert_eq!(state.weapon_marks(), before);
+    state.raised.push("selector".into());
+    assert_ne!(state.weapon_marks(), before);
+}
+
 /// Only a running server's own handle is its manager.
 #[test]
 fn the_manager_is_the_running_servers() {
@@ -500,6 +511,46 @@ fn refuses(env: &mut JNIEnv, manager: &JObject) {
         });
         takes_its_route(env, manager, FOLDER, "manager retained after a reload");
         stays_closed(env, &file, "resource retained after a reload");
+    });
+    assert_eq!(log(env), "end\n");
+
+    // An inline task on the dispatch thread is refused before dispatch_checked
+    // has a receiver. Catch that refusal, then try both retained objects again.
+    fire(firing(STARTING, Some(two_files())));
+    during(env, |env| {
+        let map = list_folder(env, manager, FOLDER).unwrap();
+        let file = probe(env, "first", &map).unwrap();
+        assert_eq!(log(env), LISTED);
+        let server = retrying(env, |s, env| {
+            s.encode_value(
+                env,
+                Value::Host(HostRef::new(HostKind::GameSingleton, SERVER_KEY)),
+                "Lnet/minecraft/server/MinecraftServer;",
+            )
+        })
+        .unwrap();
+        let packs = env.new_object("java/util/ArrayList", "()V", &[]).unwrap();
+        let sid = active_session_id();
+        assert!(enter_task_window(
+            sid,
+            22,
+            vec!["demo".into()],
+            "starting".into(),
+            "inline".into()
+        ));
+        let reload = env.call_method(
+            &server,
+            "reloadResources",
+            "(Ljava/util/Collection;)Ljava/util/concurrent/CompletableFuture;",
+            &[JValue::Object(&packs)],
+        );
+        assert!(reload.is_err());
+        let why = crate::java_error(env);
+        exit_task_window(sid, 22).unwrap();
+        assert!(why.contains("bridge call from mod thread"), "{why}");
+        assert!(with(|s| s.backend.host().starting_weapon_files().is_none()));
+        takes_its_route(env, manager, FOLDER, "task reload");
+        stays_closed(env, &file, "task reload");
     });
     assert_eq!(log(env), "end\n");
 

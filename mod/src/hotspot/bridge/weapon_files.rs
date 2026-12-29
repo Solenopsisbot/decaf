@@ -295,6 +295,14 @@ impl State {
     /// [`Self::close_weapon_window`].
     fn open_weapon_window(&mut self) -> Option<Option<Window>> {
         self.backend.host().starting_weapon_files()?;
+        let valid = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .weapon_context
+            .get_or_insert_with(|| Arc::new(AtomicBool::new(true)))
+            .clone();
+        self.backend.host().watch_weapon_context(valid);
         let firing = NEXT_FIRING.fetch_add(1, Ordering::Relaxed);
         Some(self.weapon_window.replace(Window {
             firing,
@@ -325,9 +333,14 @@ impl State {
         host.stale_server(&unscoped) && !host.stale_server(value) && !host.server_views_stopped()
     }
 
-    /// What was counted or refused so far, on any thread.
+    /// Counts raised by this selector run on dispatch. A concurrent worker's
+    /// unrelated counts are still reported. Context refusals, even on a worker,
+    /// invalidate the observation independently of these totals.
     pub(super) fn weapon_marks(&mut self) -> (usize, usize) {
-        (self.unknown_count(), self.raised.len())
+        (
+            self.unknown_count() - self.backend.host().thread_total(),
+            self.raised.len() - self.thread_raised,
+        )
     }
 
     fn weapon_request(

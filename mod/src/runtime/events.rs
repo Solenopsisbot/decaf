@@ -1738,6 +1738,17 @@ pub struct FacadeRange {
 /// Verified resource ids and bytes in `Identifier` order (path, then namespace).
 pub type WeaponFiles = Arc<[(String, Vec<u8>)]>;
 
+/// A refusal outside the dispatch context can bypass the method model entirely.
+/// Copies of this listener's firing share one observation, never its successor's.
+#[derive(Clone, Debug)]
+struct WeaponObservation(Arc<std::sync::atomic::AtomicBool>);
+
+impl PartialEq for WeaponObservation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// The server state every firing exposes, snapshotted by the game.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EventFacade {
@@ -1976,6 +1987,7 @@ pub struct EventFiring {
     /// this, and [`GameListener::leave`] drops it: the call changed nothing in the live world,
     /// so the next listener's read is right again.
     world_call_unanswered: bool,
+    weapon_observation: Option<WeaponObservation>,
     /// The same for a call that could have moved or changed a player or their team, whose
     /// position, shift key and visibility the game read as the firing started
     /// (`facade_distance.rs`, `facade_stance.rs`, `facade_visibility.rs`).
@@ -2112,6 +2124,7 @@ impl EventFiring {
             dig_pos: None,
             break_state: None,
             world_call_unanswered: false,
+            weapon_observation: None,
             player_call_unanswered: false,
             hand_call_unanswered: false,
             click,
@@ -2506,6 +2519,16 @@ impl StdHost {
         }
     }
 
+    /// Attach the bridge's refusal flag to the current listener. Only the first
+    /// flag counts, so opening a nested window cannot restore an invalidated read.
+    pub fn watch_weapon_context(&mut self, valid: Arc<std::sync::atomic::AtomicBool>) {
+        if let Some(firing) = self.game_event.as_deref_mut() {
+            firing
+                .weapon_observation
+                .get_or_insert(WeaponObservation(valid));
+        }
+    }
+
     /// Read [`EventFacade::weapon_files`] during a server starting listener. Callers must
     /// refuse the request if the snapshot is unavailable, including outside that firing.
     ///
@@ -2516,6 +2539,13 @@ impl StdHost {
         // Invalidate a retained manager and any previously listed Resource at the same
         // time as the getter. A listener can catch a refused reload and keep calling us.
         if !crate::runtime::facade_resource_manager::holds_first(firing) || !self.world_calls_settled() {
+            return None;
+        }
+        if firing
+            .weapon_observation
+            .as_ref()
+            .is_some_and(|watch| !watch.0.load(std::sync::atomic::Ordering::Acquire))
+        {
             return None;
         }
         firing.facade.weapon_files.clone()

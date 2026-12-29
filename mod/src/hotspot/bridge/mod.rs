@@ -451,6 +451,9 @@ pub struct SessionLedger {
     // Unlike the per-task windows, a registry observation must survive
     // destructive reads, task completion and off-thread refusals.
     registry_window: Option<Arc<AtomicBool>>,
+    // A rejected task can be running inline on the dispatch thread. We have no
+    // route or receiver at context_refusal, so it could have attempted a reload.
+    weapon_context: Option<Arc<AtomicBool>>,
     /// Some call was refused, on any thread. Never cleared (`registry_views.rs`).
     refused: bool,
     /// Per-execution-context counted-call totals read by `Counted.total()` (B8).
@@ -479,6 +482,12 @@ impl SessionLedger {
             self.registry_window
                 .get_or_insert_with(|| Arc::new(AtomicBool::new(true))),
         )
+    }
+
+    fn close_weapon_context(&mut self) {
+        if let Some(valid) = self.weapon_context.take() {
+            valid.store(false, Ordering::Release);
+        }
     }
 
     fn close_registry_window(&mut self) {
@@ -516,6 +525,7 @@ impl SessionLedger {
             teardown_targets: None,
             context_refusals: HashMap::new(),
             registry_window: None,
+            weapon_context: None,
             refused: false,
             context_counted: HashMap::new(),
             off_thread_refusals: Vec::new(),
@@ -13839,6 +13849,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
         if let Some(ledger) = ledger_for_session(tag_sid) {
             let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
             l.close_registry_window();
+            l.close_weapon_context();
             let event = AttributedEvent {
                 mod_ids,
                 stage,
@@ -13871,6 +13882,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
     let ledger = active_or_bootstrap_ledger();
     let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
     l.close_registry_window();
+    l.close_weapon_context();
     if is_reentrant {
         l.reentrant_refusals += 1;
     } else {
