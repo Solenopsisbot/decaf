@@ -1584,19 +1584,29 @@ impl HostContext<'_, '_> {
         self.runtime.store_stream_copy(path, bytes).map(Some)
     }
 
+    /// The path for ordering a missing-file stat against worker creations. Use the path's
+    /// literal text even if it happens to spell an interpreter handle. A file that is
+    /// present now may have been created by an unordered worker.
+    pub fn attribute_path(&self, raw: &str) -> Option<String> {
+        if !host_path::strictly_spelled(raw)
+            || self.runtime.has_class("java/nio/file/Files")
+            || self.runtime.linked.contains_key("java/nio/file/Files")
+        {
+            return None;
+        }
+        let path = host_path::sandbox_canonical(raw);
+        (!path.starts_with(crate::library_dispatch::MOD_ROOT_PREFIX)).then_some(path)
+    }
+
     /// Whether the game file `raw` (a path's text as Java holds it) is known to be missing with
     /// a known directory as its nearest existing ancestor, so a stat of it fails with `ENOENT`.
     /// This uses the same unknown-path check as a file open. A session folder declared
     /// absent at launch is independent of the global comparison mark. Its own marks
     /// and marks on parent directories still apply.
     pub fn file_known_absent(&mut self, raw: &str) -> bool {
-        if !host_path::strictly_spelled(raw)
-            || self.runtime.has_class("java/nio/file/Files")
-            || self.runtime.linked.contains_key("java/nio/file/Files")
-        {
+        let Some(path) = self.attribute_path(raw) else {
             return false;
-        }
-        let path = host_path::sandbox_canonical(raw);
+        };
         let rt = &*self.runtime;
         let directory = |p: &str| file_attributes::known_directory(&rt.io_dirs, &rt.io_files, p);
         let file = |p: &str| {
@@ -1605,7 +1615,6 @@ impl HostContext<'_, '_> {
                 || rt.host.query_resource(p).is_some()
         };
         if (rt.io_file_unknown("/") && rt.host.session_folder_of(&path).is_none())
-            || path.starts_with(crate::library_dispatch::MOD_ROOT_PREFIX)
             || directory(&path)
             || file(&path)
             || rt.io_file_unknown(&path)

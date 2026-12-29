@@ -1376,7 +1376,7 @@ other creates or writes, or both write one file's contents.
 | `createDirectories(P)` | creates P and each ancestor not certainly there; two creations agree |
 | write-open of P | needs P's folder, creates P, writes its contents |
 | `write` on a stream | writes contents; `flush` and `close` write nothing unless an encoder buffers |
-| `exists` and the type and permission checks | reads whether P is there |
+| `exists`, the type and permission checks, and the dispatch check for missing `BasicFileAttributes` | reads whether P is there |
 | read-open, read, size, time | reads existence and contents |
 | listing or walk of D | reads the names below D, not their contents |
 | any other mutation | conflicts with every access at, above or below its paths |
@@ -1386,6 +1386,13 @@ path unknown, so that call is counted instead of answered. If that call is the w
 delivered: it keeps `worker file mutation` beside its own count. The `concurrent file access` count and
 its path are the same in both orders. Which call is counted is not (the residue of E2 and E4). A conflict
 without a worker write is still E2's: the read's own answer stands.
+
+For the missing-file check, an exact `NoSuchFileException` records an observation of
+absence. A present file yields no attributes and the call is counted. An unordered
+rewrite of an existing file does not conflict with this existence check. A worker
+creating a regular file at a missing ancestor leaves the requested path absent in
+either order. If that file already exists at the check, the model declines paths
+below it, so the read's own count may differ even though there is no creation at P.
 
 **Pool rule.** Tasks of `Executors.newSingleThreadExecutor` are ordered when their submissions are. The
 JDK gives no such order once the first worker is replaced (a command that threw out of `execute`, or a

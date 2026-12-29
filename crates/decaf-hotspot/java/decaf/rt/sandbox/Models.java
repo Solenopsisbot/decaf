@@ -333,7 +333,8 @@ final class Models {
         // (`readAttributes` stays outside `nioModel`: no attributes object is ever answered).
         if (owner.equals("java/nio/file/Files") && name.equals("readAttributes")
                 && desc.equals("(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;")
-                && ModThreads.onDispatchOutsideTask()
+                // The native orders this existence check against worker creations under STATE.
+                && ModThreads.onDispatch()
                 && args[0] != null && args[0].getClass() == DEFAULT_PATH
                 && args[1] == java.nio.file.attribute.BasicFileAttributes.class
                 && args[2] instanceof java.nio.file.LinkOption[] options

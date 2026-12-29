@@ -539,6 +539,11 @@ marked unknown in the default model, so calls on them are counted. See
    marks still apply, including those above or below the path. This does not make an
    undeclared folder known or establish that skipped callbacks left a folder alone.
 
+   An unrelated worker does not prevent this check. The session orders it as an
+   existence check before deciding absence. An unordered worker creation at the same
+   path conflicts in either order (see §7.2 of `threads.md`). Workers and tasks
+   themselves still count the call.
+
    Present files, paths below regular files and all other unproved cases retain their
    previous handling. This check supplies no timestamps or file keys. Archive roots still
    use the existing jar model.
