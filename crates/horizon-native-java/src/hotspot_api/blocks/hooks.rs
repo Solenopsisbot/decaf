@@ -1467,6 +1467,10 @@ mod tests {
             "package net.minecraft.world.level.block; public class TurtleEggBlock extends Block { public static final Object HATCH = null; public void fallOn() {} public boolean canDestroyEgg() { return false; } }",
         ),
         (
+            "net/minecraft/world/level/block/BeehiveBlock.java",
+            "package net.minecraft.world.level.block; public class BeehiveBlock extends Block { public static final net.minecraft.world.level.block.state.properties.IntegerProperty HONEY_LEVEL = null; public void useItemOn() {} }",
+        ),
+        (
             "net/minecraft/world/level/block/DirectionalBlock.java",
             "package net.minecraft.world.level.block; public abstract class DirectionalBlock extends Block {}",
         ),
@@ -3129,6 +3133,7 @@ mod tests {
             (super::super::bases::DOUBLE_PLANT, BLOCK_INIT.descriptor, 2),
             (super::super::bases::VEGETATION, BLOCK_INIT.descriptor, 1),
             (super::super::bases::LANTERN, BLOCK_INIT.descriptor, 2),
+            (super::super::bases::BEEHIVE, BLOCK_INIT.descriptor, 2),
             (super::super::bases::MULTIFACE, BLOCK_INIT.descriptor, 2),
             (
                 super::super::bases::MULTIFACE_SPREADEABLE,
@@ -3155,6 +3160,10 @@ mod tests {
             (
                 "net.minecraft.world.level.block.HorizontalDirectionalBlock",
                 super::super::bases::DOOR,
+            ),
+            (
+                "net.minecraft.world.level.block.HorizontalDirectionalBlock",
+                super::super::bases::BEEHIVE,
             ),
             (
                 "net.minecraft.world.level.block.HorizontalDirectionalBlock",
@@ -3220,6 +3229,81 @@ mod tests {
                 super::super::inherited_fence(&*ctx.runtime.host, &mixed).is_some(),
                 kept
             );
+        }
+    }
+
+    /// Subtle Effects and BCLib hook `BeehiveBlock.useItemOn`. No such code can store a
+    /// `static final`, so a beehive keeps its definition under it, in a settled selection only.
+    /// A Mixin that may change a static, the definition or the constructor leaves none.
+    #[test]
+    fn a_use_hook_keeps_a_beehives_definition() {
+        use super::super::bases;
+        const BUILDER: &str = "block/properties/3";
+        const USE: &str = "@Inject(method = \"useItemOn\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) ";
+        // The class-wide rule refuses any Mixin here: nobody pinned what the `<clinit>` runs.
+        let reads = format!(
+            "{USE}{{ Counter.bump(); Object o = net.minecraft.world.level.block.BeehiveBlock.HONEY_LEVEL; }}"
+        );
+        for (body, settled, harmless, kept) in [
+            (format!("{USE}{{ }}"), true, true, true),
+            (reads.clone(), true, true, true),
+            (reads.clone(), true, false, false),
+            (reads, false, true, false),
+            (
+                "@Shadow @Mutable @Final public static net.minecraft.world.level.block.state.properties.IntegerProperty HONEY_LEVEL;".to_owned(),
+                true,
+                true,
+                false,
+            ),
+            ("private static Object EXTRA;".to_owned(), true, true, false),
+            (
+                "@Inject(method = \"<clinit>\", at = @At(\"TAIL\"))\n\
+                 private static void h(CallbackInfo ci) { }"
+                    .to_owned(),
+                true,
+                true,
+                false,
+            ),
+            (
+                "protected void createBlockStateDefinition(Object builder) {}".to_owned(),
+                true,
+                true,
+                false,
+            ),
+        ] {
+            let target = "net.minecraft.world.level.block.BeehiveBlock";
+            let Some(mut session) = linked_session(target, "", &body) else {
+                return;
+            };
+            if settled {
+                install_selection(&mut session, harmless);
+            }
+            let mut ctx = session.enter();
+            let mut row = BuilderSettings::default();
+            row.set_id(Some(Value::Ref(Some("demo:hive".into()))));
+            ctx.runtime
+                .host
+                .block_property_builders
+                .insert(BUILDER.into(), row.into());
+            let ctor = MethodRef {
+                owner: bases::BEEHIVE.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            let chain = [ENTITY_BASE, BLOCK_CLASS, BEHAVIOUR].map(str::to_owned);
+            let hooks = ctx.block_hooks(&ctor, &chain).unwrap();
+            let object = Value::Host(HostRef::new(
+                HostKind::JarObject,
+                format!("{}#07", bases::BEEHIVE),
+            ));
+            let plan = ctx.block_declaration(
+                hooks,
+                &ctor,
+                &object,
+                &[Value::Ref(Some(BUILDER.into()))],
+            );
+            assert_eq!(plan.is_some(), kept, "{body} {settled} {harmless}");
         }
     }
 

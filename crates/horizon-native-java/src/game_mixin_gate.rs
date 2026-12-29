@@ -942,7 +942,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v29");
+        sink(b"game-mixin-selection-v33");
         crate::inert_initializers::feed_cache_schema(&mut sink);
         crate::item_constructors::feed_cache_schema(&mut sink);
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
@@ -4411,6 +4411,17 @@ impl StdHost {
             .into_iter()
             .all(|class| selection.complete(class) && selection.on(class).is_empty()),
         }
+    }
+
+    /// TagKey.streamCodec maps Identifier.STREAM_CODEC with two captured functions.
+    /// Wire operations on the resulting codec still count.
+    pub fn tag_key_stream_factory_exact(&self) -> bool {
+        const TAG: &str = "net/minecraft/tags/TagKey";
+        self.game_method_exact(TAG, "streamCodec", "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;")
+            && self.game_method_exact(TAG, "lambda$streamCodec$0", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/tags/TagKey;")
+            && self.game_static_exact("net/minecraft/resources/Identifier","STREAM_CODEC","Lnet/minecraft/network/codec/StreamCodec;")
+            && self.game_class_exact("net/minecraft/network/codec/StreamCodec")
+            && self.game_class_exact("net/minecraft/network/codec/StreamCodec$4")
     }
 
     /// Whether `EntityTypeTest.forClass(Class)` and the `EntityTypeTest$1` it makes run as in 26.3
@@ -10318,6 +10329,48 @@ mod tests {
     }
 
     #[test]
+    fn tag_key_stream_codec_requires_the_factory_and_its_inputs() {
+        assert!(StdHost::new().tag_key_stream_factory_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.tag_key_stream_factory_exact());
+        const TAG: &str = "net/minecraft/tags/TagKey";
+        let targets = [
+            ("TagFactory", TAG, "streamCodec", false),
+            ("TagLambda", TAG, "lambda$streamCodec$0", false),
+            ("OtherTag", TAG, "unrelated", true),
+            (
+                "TagBase",
+                "net/minecraft/resources/Identifier",
+                "<clinit>",
+                false,
+            ),
+            (
+                "TagMapper",
+                "net/minecraft/network/codec/StreamCodec",
+                "map",
+                false,
+            ),
+            (
+                "TagMapped",
+                "net/minecraft/network/codec/StreamCodec$4",
+                "<init>",
+                false,
+            ),
+        ];
+        let edits = targets.map(|(name, target, method, _)| {
+            mixin(name, &target.replace('/', "."), &format!(r#"public class {name} {{ @Inject(method = "{method}", at = @At("RETURN")) private static void edit(CallbackInfo ci) {{ }} }}"#))
+        });
+        let Some(classes) = classes(&edits) else {
+            return;
+        };
+        for (name, target, _, exact) in targets {
+            let h = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(h.tag_key_stream_factory_exact(), exact, "{name}");
+        }
+    }
+
+    #[test]
     fn stream_dfu_capture_depends_on_factory_constructor_and_ops() {
         assert!(StdHost::new().stream_dfu_factories_exact());
         let mut pending = StdHost::new();
@@ -12375,6 +12428,12 @@ mod tests {
         let mut v32 = valid.clone();
         v32[..8].copy_from_slice(b"DCGM0032");
         assert!(Selection::from_bytes(&v32).is_none());
+        // Earlier summaries lack the reviewed beehive handler closure.
+        for old in [b"DCGM0034", b"DCGM0035", b"DCGM0036", b"DCGM0037"] {
+            let mut stale = valid.clone();
+            stale[..8].copy_from_slice(old);
+            assert!(Selection::from_bytes(&stale).is_none());
+        }
         // Bad magic, truncated prefixes, and trailing garbage all return None cleanly.
         let mut bad_magic = valid.clone();
         bad_magic[0] ^= 0xff;
@@ -12405,7 +12464,7 @@ mod codec {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const MAGIC: &[u8; 8] = b"DCGM0034";
+    const MAGIC: &[u8; 8] = b"DCGM0038";
 
     struct Encoder {
         intern: HashMap<String, u32>,

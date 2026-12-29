@@ -1198,7 +1198,12 @@ impl HostContext<'_, '_> {
         {
             return None;
         }
-        let mixed = &self.mixed_sources();
+        let sources = self.mixed_sources();
+        // Subtle Effects' and BCLib's hooks in BeehiveBlock.useItemOn store neither static. What
+        // a Mixin does to the definition or a constructor is the graph's question, asked above.
+        let hive_kept =
+            ctor.owner == bases::BEEHIVE && bases::beehive_statics_kept(self.runtime.host);
+        let mixed = &|class: &str| !(hive_kept && class == bases::BEEHIVE) && sources(class);
         // AbstractBedBlock.<init> 16..35 sets its own PART and OCCUPIED. The
         // default in [`bases`] is that only while they are the game's, whatever
         // statics a subclass's own definition names.
@@ -1206,10 +1211,10 @@ impl HostContext<'_, '_> {
             bases::fields(self.runtime.host, mixed, bases::base(bases::BED)?)?;
         }
         // A mod may construct DoorBlock, SlabBlock, StairBlock, WallBlock, RotatedPillarBlock,
-        // FenceBlock or Block itself. Such a receiver has no mod classes to walk, but the base's own
-        // definition is what an inheriting subclass gets: a door's five proven properties
+        // FenceBlock, BeehiveBlock or Block itself. Such a receiver has no mod classes to walk,
+        // but the base's own definition is what an inheriting subclass gets: a door's five proven properties
         // (retain_door needs them), a slab's two, a stair's four, a wall's six, a fence's
-        // five, a pillar's axis and none for Block, whose
+        // five, a pillar's axis, a beehive's two and none for Block, whose
         // createBlockStateDefinition is empty (0) and whose constructor
         // registers any(), its only state (50..61). Keep other direct game
         // constructors outside the declaration path.
@@ -1221,6 +1226,18 @@ impl HostContext<'_, '_> {
                 self.loads_game_block_graph()
                     && !self.runtime.host.linked_classes.contains_key(FENCE)
                     && self.runtime.linked.get(FENCE).is_none()
+            }
+            bases::BEEHIVE => {
+                // Also check a mod subclass, which inherits the same two game constructors.
+                if !self.loads_game_block_graph()
+                    || [bases::BEEHIVE, ENTITY_BASE].into_iter().any(|class| {
+                        self.runtime.host.linked_classes.contains_key(class)
+                            || self.runtime.linked.get(class).is_some()
+                    })
+                {
+                    return None;
+                }
+                true
             }
             bases::DOOR => true,
             _ => false,
@@ -2896,6 +2913,12 @@ mod tests {
                 "IntegerProperty",
                 "LEVEL_HONEY",
             ),
+            (
+                bases::BEEHIVE,
+                "FACING",
+                "EnumProperty",
+                "HORIZONTAL_FACING",
+            ),
         ] {
             let field_ref = member(
                 owner,
@@ -3915,6 +3938,167 @@ mod tests {
             assert!(
                 declare(&mut session(host).enter(), made, "07", true).is_none(),
                 "{class} {made}"
+            );
+        }
+    }
+
+    /// Friends and Foes' beehives are each a `new BeehiveBlock(properties)`, whose states it hands
+    /// to `new PoiType` through `PoiTypes.getBlockStates`.
+    #[test]
+    fn verified_block_direct_beehive_has_its_own_states() {
+        const BUILDER: &str = "block/properties/3";
+        const POI: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+        let session = |host: StdHost| {
+            HostSession::new(
+                NativeJar::default(),
+                host,
+                std::sync::Arc::new(Routes::default()),
+            )
+        };
+        let construct = |ctx: &mut HostContext<'_, '_>,
+                         hooks: BlockHooks,
+                         owner: &str,
+                         serial: &str,
+                         id: bool| {
+            let mut row = BuilderSettings::default();
+            row.set_id(id.then(|| Value::Ref(Some("demo:hive".into()))));
+            ctx.runtime
+                .host
+                .block_property_builders
+                .insert(BUILDER.into(), row.into());
+            ctx.block_declaration(
+                hooks,
+                &member(bases::BEEHIVE, "<init>", PROPS_CTOR),
+                &Value::Host(HostRef::new(
+                    HostKind::JarObject,
+                    format!("{owner}#{serial}"),
+                )),
+                &[Value::Ref(Some(BUILDER.into()))],
+            )
+        };
+        let declare = |ctx: &mut HostContext<'_, '_>, hooks, serial: &str, id| {
+            construct(ctx, hooks, bases::BEEHIVE, serial, id)
+        };
+        let fields = ["LEVEL_HONEY", "HORIZONTAL_FACING"].map(property);
+        let get = member(BLOCK_CLASS, "defaultBlockState", &format!("(){STATE_DESC}"));
+        let states = member(
+            POI,
+            "getBlockStates",
+            "(Lnet/minecraft/world/level/block/Block;)Ljava/util/Set;",
+        );
+        for register in [false, true] {
+            let mut live = session(StdHost::with_counted_history());
+            let mut ctx = live.enter();
+            let hooks = BlockHooks {
+                register,
+                ..Default::default()
+            };
+            let plan = declare(&mut ctx, hooks, "07", true).unwrap();
+            let host = &mut ctx.runtime.host;
+            assert!(plan.finish(host, &fields));
+            let owner = format!("{}#07", bases::BEEHIVE);
+            let block = Value::Host(host.jvm_block_owners[&owner].block.clone());
+            // The states do not depend on the default, which an open hook may replace.
+            let Some(Value::Host(definition)) =
+                host.jvm_poi_block_states(&states, std::slice::from_ref(&block))
+            else {
+                panic!("typed definition")
+            };
+            assert_eq!(host.jvm_state_count(&definition), Some(24));
+            // `facing` sorts first, so `honey_level` varies fastest.
+            for (index, facing, honey) in [
+                (0, "north", "0"),
+                (5, "north", "5"),
+                (6, "south", "0"),
+                (23, "east", "5"),
+            ] {
+                let Some(Value::Host(state)) = host.jvm_possible_state(&definition, index) else {
+                    panic!("typed state")
+                };
+                let row = &host.block_states[state.key()].1;
+                assert_eq!(row.len(), 2);
+                assert_eq!((&*row["facing"], &*row["honey_level"]), (facing, honey));
+            }
+            let default = host.jvm_block_call(&get, &block, &[]).unwrap();
+            assert_eq!(default.is_some(), !register);
+            if let Some(default) = default {
+                assert_eq!(host.jvm_possible_state(&definition, 0), Some(default));
+            }
+            // It keeps no settings, so its registration declares no block that lacks its bees.
+            assert!(
+                host.inferred_declaration("minecraft:block", &block)
+                    .is_none()
+            );
+            assert_eq!(ctx.host().unknown_host_call_count(), 0);
+        }
+        let mut live = session(StdHost::new());
+        let graph = BlockHooks {
+            graph: true,
+            ..Default::default()
+        };
+        for (hooks, serial, id) in [
+            (graph, "07", true),
+            (BlockHooks::default(), "07", false),
+            (BlockHooks::default(), "7", true),
+        ] {
+            assert!(declare(&mut live.enter(), hooks, serial, id).is_none());
+        }
+        let mut neoforge = StdHost::new();
+        neoforge.neoforge_game_classes = Some(true);
+        let mut neoforge = session(neoforge);
+        assert!(declare(&mut neoforge.enter(), BlockHooks::default(), "07", true).is_none());
+        // A jar's own copy of a class the constructor runs.
+        let Some(classes) = crate::mixin_handlers::testing::javac(
+            "direct-beehive",
+            &[
+                (
+                    "net/minecraft/world/level/block/BaseEntityBlock.java",
+                    "package net.minecraft.world.level.block; public class BaseEntityBlock {}",
+                ),
+                (
+                    "net/minecraft/world/level/block/BeehiveBlock.java",
+                    "package net.minecraft.world.level.block; public class BeehiveBlock extends BaseEntityBlock {}",
+                ),
+                (
+                    "demo/Hive.java",
+                    "package demo; public class Hive extends net.minecraft.world.level.block.BeehiveBlock {}",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        for shadow in [None, Some(ENTITY_BASE), Some(bases::BEEHIVE)] {
+            let mut host = StdHost::new();
+            host.link_classes(
+                "fixture",
+                std::iter::once("demo/Hive")
+                    .chain(shadow)
+                    .map(|class| ClassFile::parse(&classes[class]).unwrap()),
+            )
+            .unwrap();
+            let mut live = session(host);
+            let plan = construct(
+                &mut live.enter(),
+                BlockHooks::default(),
+                "demo/Hive",
+                "07",
+                true,
+            );
+            assert_eq!(plan.is_some(), shadow.is_none(), "{shadow:?}");
+        }
+        for class in [ENTITY_BASE, bases::BEEHIVE] {
+            let mut host = StdHost::new();
+            host.link_classes("fixture", [ClassFile::parse(&classes[class]).unwrap()])
+                .unwrap();
+            assert!(
+                declare(
+                    &mut session(host).enter(),
+                    BlockHooks::default(),
+                    "07",
+                    true
+                )
+                .is_none(),
+                "{class}"
             );
         }
     }

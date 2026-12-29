@@ -378,6 +378,8 @@ On the paired Fabric facts and routes, `bridge/stream_captures.rs` fills the syn
 
 The four `fromCodec` factories only store their codec in 26.3 (`ByteBufCodecs$19`, or `$20` with registries), so building one no longer counts on the verified Fabric route. Selected Mixins on the factory, the tag or DFU wrappers or `NbtOps` keep it counted, as does NeoForge. `encode` and `decode` still count, and nothing is sent. The shim fills `val$codec` only; its NBT codec and `NbtOps` fields stay null. A codec that is itself a counted placeholder, and the overloads taking an accounter supplier or `DynamicOps`, keep the counted path.
 
+`TagKey.streamCodec` does not count on the pinned Fabric surface. 26.3 maps `Identifier.STREAM_CODEC` with a function that captures the registry key and with `TagKey::location`, so each call returns a fresh `StreamCodec$4`, as `ResourceKey.streamCodec` does. Farmer's Delight puts one in a two-part composite and passes that to `ConsumeEffect.Type`. The constructor, its accessors, `encode` and `decode` still count. A selected Mixin that may change the factory or its function leaves the call counted.
+
 A mod's own `StreamCodec` inherits the default `cast`, `map` and `dispatch`. These answer on the mod's object itself: `cast` returns it, and the built codec keeps it as `this$0`. `encode` and `decode` on the built codec still count.
 
 Three fields still count because their exact runtime classes are unknown. These are the `STREAM_CODEC` fields of `Vec3`, `SuspiciousStewEffects.Entry` and `DataComponentPatch`. For each, the session can retain the canonical host value together with its original guarded Java object. The bridge checks the static route, the pinned declaring classes, handle provenance, object identity and argument role. Only a codec parameter of a two- or five-part composite or a two-argument collection can use that association. The Java field retains the original guarded object. Mixed unknowns follow the ordinary counted path. Direct use of a leaf and unsupported wire operations still refuse.
@@ -648,7 +650,9 @@ and passes to that constructor, is
 `ImmutableSet.copyOf(block.getStateDefinition().getPossibleStates())` in 26.3.
 For a verified block whose class inherits `getStateDefinition()`, the parent's own
 Guava makes that copy from the definition's one list (below): the same state
-objects, in the game's order, and a new set for each call, as in the game. A
+objects, in the game's order, and a new set for each call, as in the game. A mod's
+own `new BeehiveBlock(properties)` (Friends and Foes) is such a block: its
+constructor stays counted, and its 24 states are `HONEY_LEVEL` and `FACING`. A
 vanilla block, an unverified one, one with its own getter, and `null` keep the
 count. For the private static method, the caller's access widener must specify
 `accessible` for exactly that descriptor. This lets the mod call the bridged

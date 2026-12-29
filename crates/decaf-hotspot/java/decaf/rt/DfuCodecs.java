@@ -327,6 +327,7 @@ public final class DfuCodecs {
         Function<Object, Object> resourceKeyIdentifierGetter;
         Function<Object, Object> streamKeyIdentifierGetter;
         Function<Object, Object> tagKeyLocationGetter;
+        Function<Object, Object> streamTagLocationGetter;
         Function<Object, Object> structurePoolElementProjectionGetter;
         Function<Object, Object> commonInfoShowNotificationGetter;
         Function<Object, Object> vec3iToIntStreamFn;
@@ -411,6 +412,7 @@ public final class DfuCodecs {
 
         // Cached hidden-lambda constructors (one class per owner/indy-site per session).
         MethodHandle streamKeyCtor;
+        MethodHandle streamTagCtor;
         MethodHandle ordinalZeroCtor;
         MethodHandle ordinalWrapCtor;
         MethodHandle byteBufListBoundedCtor;
@@ -908,27 +910,31 @@ public final class DfuCodecs {
     public static boolean isFactoryAvailable(String kind) {
         if (kind == null) return false;
         try {
-            if ("resourceKeyStreamCodec".equals(kind)) {
+            if ("resourceKeyStreamCodec".equals(kind) || "tagKeyStreamCodec".equals(kind)) {
                 if (Driver.loader == null) return false;
+                boolean tag = "tagKeyStreamCodec".equals(kind);
                 Class<?> key = Driver.classFor(RESOURCE_KEY);
+                Class<?> owner = tag ? Driver.classFor(TAG_KEY) : key;
                 Class<?> id = Driver.classFor(IDENTIFIER);
                 Class<?> stream = Driver.classFor(STREAM_CODEC);
                 if (!Carriers.pinnedClass(key,
                                 "c5a5405d0f5c74dd16a209f2ebb5d56c23fb0c9efd80539d93899d6e7adae19f")
+                        || tag && !Carriers.pinnedClass(owner,
+                                "0290d345b05624b8cf17d85c2410feb3ac14d672de0bb436247bf5d4c2bd1426")
                         || !Carriers.pinnedClass(id,
                                 "4ba62c19459f0540be61499fdc10469424ca4de7e1ad9a3146828e362aa86eae")
                         || !Carriers.pinnedClass(stream,
                                 "672b1755d78f5661b0b9a85ad8a9c1d047f93552e33823e2b2e9dbd115b00b95")
                         || !Carriers.pinnedClass(Driver.classFor(STREAM_CODEC + "$4"),
                                 "04227fdff477b04f96713bb7e5973983f08e632a990252c999cb51adbbbac582")) return false;
-                Method bind = key.getDeclaredMethod("lambda$streamCodec$0", key, id);
+                Method bind = owner.getDeclaredMethod("lambda$streamCodec$0", key, id);
                 Method base = id.getMethod("$decaf$get$STREAM_CODEC");
-                Method create = key.getMethod("create", key, id);
-                Method get = key.getMethod("identifier");
+                Method create = owner.getMethod("create", key, id);
+                Method get = owner.getMethod(tag ? "location" : "identifier");
                 Method map = stream.getMethod("map", Function.class, Function.class);
-                return bind.isSynthetic() && Modifier.isStatic(bind.getModifiers()) && bind.getReturnType() == key
+                return bind.isSynthetic() && Modifier.isStatic(bind.getModifiers()) && bind.getReturnType() == owner
                         && base.isSynthetic() && Modifier.isStatic(base.getModifiers()) && base.getReturnType() == stream
-                        && Modifier.isStatic(create.getModifiers()) && create.getReturnType() == key
+                        && Modifier.isStatic(create.getModifiers()) && create.getReturnType() == owner
                         && !Modifier.isStatic(get.getModifiers()) && get.getReturnType() == id
                         && !Modifier.isStatic(map.getModifiers()) && map.getReturnType() == stream;
             }
@@ -2083,6 +2089,43 @@ public final class DfuCodecs {
         }
         Object toKey = ctor.invoke(registryKey);
         return invokeUnwrapped(stream.getMethod("map", Function.class, Function.class), base, toKey, fromKey);
+    }
+
+    /** 26.3 TagKey.streamCodec: Identifier.STREAM_CODEC.map(id -> create(registry, id), TagKey::location).
+     * Both functions belong to this call site, so TagKey.codec's getter is a different object. */
+    private static Object tagKeyStreamCodec(Object registryKey) throws Throwable {
+        Class<?> tag = Driver.classFor(TAG_KEY);
+        Class<?> key = Driver.classFor(RESOURCE_KEY);
+        Class<?> id = Driver.classFor(IDENTIFIER);
+        Class<?> stream = Driver.classFor(STREAM_CODEC);
+        Object base = invokeUnwrapped(id.getMethod("$decaf$get$STREAM_CODEC"), null);
+        Placeholders.check(base, TAG_KEY + "#streamCodec");
+        MethodHandle ctor;
+        Function<Object, Object> fromTag;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.streamTagCtor == null) {
+                ClassDesc tagDesc = ClassDesc.ofInternalName(TAG_KEY);
+                ClassDesc keyDesc = ClassDesc.ofInternalName(RESOURCE_KEY);
+                ClassDesc idDesc = ClassDesc.ofInternalName(IDENTIFIER);
+                st.streamTagCtor = defineExactLambda(TAG_KEY, FN_DESC, "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        new ClassDesc[]{ keyDesc }, new Class<?>[]{ key },
+                        (self, mb) -> {
+                            mb.aload(0).getfield(self, "arg$1", keyDesc);
+                            mb.aload(1).checkcast(idDesc);
+                            mb.invokestatic(tagDesc, "create", MethodTypeDesc.of(tagDesc, keyDesc, idDesc));
+                            mb.areturn();
+                        }, true);
+            }
+            ctor = st.streamTagCtor;
+            if (st.streamTagLocationGetter == null) {
+                st.streamTagLocationGetter = defineMethodRefGetter(TAG_KEY, TAG_KEY, tag.getMethod("location"));
+            }
+            fromTag = st.streamTagLocationGetter;
+        }
+        Object toTag = ctor.invoke(registryKey);
+        return invokeUnwrapped(stream.getMethod("map", Function.class, Function.class), base, toTag, fromTag);
     }
 
     // ---- ByIdMap.continuous for enum ordinal tables --------------------------------------

@@ -5530,8 +5530,12 @@ impl State {
                 | "registryByNameCodec"
                 | "byIdMapContinuous"
                 | "resourceKeyStreamCodec"
+                | "tagKeyStreamCodec"
         ) && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
         {
+            return Ok(false);
+        }
+        if kind == "tagKeyStreamCodec" && !self.backend.host().tag_key_stream_factory_exact() {
             return Ok(false);
         }
         if kind == "compactListCodec"
@@ -5863,6 +5867,7 @@ impl State {
                 | DfuCodecCall::FromValues
                 | DfuCodecCall::ByIdMapContinuous
                 | DfuCodecCall::ResourceKeyStreamCodec
+                | DfuCodecCall::TagKeyStreamCodec
         ) && !recv.is_null()
         {
             return Err(Fail::Refuse("static route has a receiver".into()));
@@ -10928,6 +10933,7 @@ impl<'l> DfuCodecCallOp<'l> {
             | DfuCodecCall::ResourceKeyCodec
             | DfuCodecCall::ResourceKeyStreamCodec
             | DfuCodecCall::TagKeyCodec
+            | DfuCodecCall::TagKeyStreamCodec
             | DfuCodecCall::HashedTagKeyCodec => {
                 let [operand] = self.objs.as_slice() else {
                     return Err(Fail::Refuse(format!(

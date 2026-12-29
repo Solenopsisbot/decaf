@@ -11547,6 +11547,148 @@ public class OrdinalCodecs {{
     }
 }
 
+/// `TagKey.streamCodec` is `Identifier.STREAM_CODEC.map(..)`, so a composite can take it and
+/// the result can reach `ConsumeEffect.Type`. That constructor, its accessors and every wire
+/// operation stay counted.
+#[test]
+fn pinned_tag_stream_codec_reaches_a_counted_consume_effect_type() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "tag-stream-codec";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    let libs = real_libs_dir().unwrap();
+    for name in [
+        "brigadier-1.3.11.jar",
+        "netty-buffer-4.2.16.Final.jar",
+        "netty-common-4.2.16.Final.jar",
+        "joml-1.10.9.jar",
+    ] {
+        cp.push(libs.join(name));
+    }
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name: &str, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/TagStreams.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.MapCodec;
+import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.item.consume_effects.ConsumeEffect;
+public class TagStreams {{
+    record Rule(TagKey<Object> tag, boolean flag) {{
+        Rule {{ if (true) throw new AssertionError("constructor ran"); }}
+    }}
+    @SuppressWarnings({{"rawtypes", "unchecked"}})
+    static ConsumeEffect.Type type(StreamCodec stream) {{
+        return new ConsumeEffect.Type(MapCodec.unit("probe"), stream);
+    }}
+    public void onInitialize() {{
+        ResourceKey<net.minecraft.core.Registry<Object>> key =
+                ResourceKey.createRegistryKey(Identifier.parse("test:things"));
+        var tags = TagKey.streamCodec(key);
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    const PAIR: &str = r#"
+        var pair = StreamCodec.composite(tags, Rule::tag, ByteBufCodecs.BOOL, Rule::flag, Rule::new);
+        if (!pair.getClass().getName().endsWith("StreamCodec$8"))
+            throw new AssertionError("composite");
+    "#;
+    let built = launch(
+        "tag_stream_built",
+        &format!(
+            r#"
+        if (tags == TagKey.streamCodec(key) || !tags.getClass().getName().endsWith("StreamCodec$4"))
+            throw new AssertionError("fresh mapped codec");
+        {PAIR}
+        "#
+        ),
+        &facts,
+    );
+    assert_eq!(built["failed"], serde_json::json!([]), "{built}");
+    assert!(hotspot_counts(&built).is_empty(), "{built}");
+
+    let typed = launch("tag_stream_type", &format!("{PAIR} type(pair);"), &facts);
+    assert_eq!(typed["failed"], serde_json::json!([]), "{typed}");
+    let counts = hotspot_counts(&typed);
+    assert_eq!(counts.len(), 1, "{typed}");
+    assert!(
+        counts[0].0.contains("ConsumeEffect$Type#<init>") && counts[0].1 == 1,
+        "{typed}"
+    );
+
+    let altered = s.dir.join(tag).join("unverified.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&altered, text).unwrap();
+    for (name, body, member, surface) in [
+        (
+            "tag_stream_decode",
+            "tags.decode(null).getClass();".to_owned(),
+            "#decode",
+            &facts,
+        ),
+        (
+            "tag_stream_pair_decode",
+            format!("{PAIR} pair.decode(null).getClass();"),
+            "#decode",
+            &facts,
+        ),
+        (
+            "tag_stream_type_accessor",
+            format!("{PAIR} type(pair).streamCodec().getClass();"),
+            "ConsumeEffect$Type#streamCodec",
+            &facts,
+        ),
+        // The original failure: a counted component still stops at the constructor.
+        (
+            "tag_stream_unknown_type",
+            r#"type(StreamCodec.composite(net.minecraft.world.phys.Vec3.LP_STREAM_CODEC, r -> null,
+                ByteBufCodecs.BOOL, r -> null, (a, b) -> null));"#
+                .to_owned(),
+            "StreamCodec#composite",
+            &facts,
+        ),
+        (
+            "tag_stream_unpinned",
+            "tags.getClass();".to_owned(),
+            "TagKey#streamCodec",
+            &altered,
+        ),
+    ] {
+        let report = launch(name, &body, surface);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+        assert!(
+            hotspot_counts(&report)
+                .iter()
+                .any(|(key, _)| key.contains(member)),
+            "{report}"
+        );
+    }
+}
+
 /// REI builds `DisplaySyncPacket.STREAM_CODEC` from its own anonymous `StreamCodec`: `cast()`,
 /// `dispatch(..)`, a wrapping codec, a collection, `map` and `composite`. The defaults run on
 /// the mod's own object, which the built codec keeps.
