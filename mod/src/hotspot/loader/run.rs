@@ -833,6 +833,10 @@ pub(crate) fn run<'vm>(
         // declaration in the same early stage succeeds.
         let mut failed_prelaunch = false;
         let mut after_failed_prelaunch = false;
+        // Hooks.startClient/startServer invoke main before the side-specific
+        // stage. Fabric collects failures across the whole stage, then throws.
+        let mut failed_main = false;
+        let mut after_failed_main = false;
         let mut results = Vec::with_capacity(returned.len());
         for (index, ((stage, entry), returned)) in entrypoints.iter().zip(returned).enumerate() {
             if stage == "preLaunch" {
@@ -844,6 +848,17 @@ pub(crate) fn run<'vm>(
                 "stage": stage, "class": entry.class, "returned": returned,
                 "after_failed_prelaunch": after_failed_prelaunch,
             });
+            if fabric.is_some() && stage == "main" {
+                failed_main |= !returned;
+            }
+            let behind_main = failed_main && matches!(stage.as_str(), "server" | "client");
+            if behind_main {
+                after_failed_main = true;
+                result["after_failed_main"] = true.into();
+            }
+            if after_failed_prelaunch || behind_main {
+                result["hypothetical"] = true.into();
+            }
             if added.contains(&index) {
                 // In no mod's metadata: a mod put it in the loader's storage.
                 result["added"] = true.into();
@@ -852,6 +867,7 @@ pub(crate) fn run<'vm>(
         }
         let add_results = |report: &mut serde_json::Value| {
             report["after_failed_prelaunch"] = after_failed_prelaunch.into();
+            report["after_failed_main"] = after_failed_main.into();
             report["entrypoint_results"] = results.into();
             super::report_undrained_client_tasks(report, undrained);
         };
