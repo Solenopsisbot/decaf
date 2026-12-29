@@ -209,6 +209,13 @@ public final class ShapeTurns {
                     boolean isStatic = call.opcode() == Opcode.INVOKESTATIC;
                     var operands = pop(stack, call.typeSymbol().parameterCount() + (isStatic ? 0 : 1));
                     if (operands == null) return;
+                    if (isStatic && !call.isInterface()
+                            && call.owner().asInternalName().equals("decaf/rt/Placeholders")
+                            && call.name().equalsString("store")
+                            && call.type().equalsString("([Ljava/lang/Object;ILjava/lang/Object;)V")) {
+                        store(operands);
+                        break;
+                    }
                     boolean known = isStatic && !call.isInterface() && knownShape(call, operands);
                     if (isStatic && relevant(call.method()) && operands.get(0) == Operand.KNOWN_SHAPE
                             && operands.get(1) == Operand.KNOWN_DIRECTION) sites.add(offset);
@@ -230,15 +237,7 @@ public final class ShapeTurns {
                         case AASTORE -> {
                             var operands = pop(stack, 3);
                             if (operands == null) return;
-                            reach(operands.subList(2, 3));
-                            if (operands.get(0) instanceof Boxes boxes) {
-                                if (operands.get(1) instanceof Integer index && index >= 0
-                                        && index < boxes.known.length) {
-                                    boxes.known[index] = operands.get(2) == Operand.KNOWN_SHAPE;
-                                } else {
-                                    boxes.reached = true;
-                                }
-                            }
+                            store(operands);
                         }
                         case NOP -> {}
                         default -> {
@@ -248,6 +247,20 @@ public final class ShapeTurns {
                 }
             }
             offset += ins.sizeInBytes();
+        }
+    }
+
+    /** Both AASTORE and its checked replacement store the same value on normal return.
+     * The helper checks the element without retaining the array. */
+    private static void store(List<Object> operands) {
+        reach(operands.subList(2, 3));
+        if (operands.get(0) instanceof Boxes boxes) {
+            if (operands.get(1) instanceof Integer index && index >= 0
+                    && index < boxes.known.length) {
+                boxes.known[index] = operands.get(2) == Operand.KNOWN_SHAPE;
+            } else {
+                boxes.reached = true;
+            }
         }
     }
 

@@ -3,6 +3,11 @@ package decaf.rt;
 import com.lunazstudios.cobblefurnies.util.block.ShapeUtil;
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassTransform;
+import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.ArrayStoreInstruction;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
 import java.util.List;
 import java.util.TreeMap;
 import net.minecraft.core.Direction;
@@ -162,7 +167,23 @@ public final class ShapeTurnsProbe {
         var found = new TreeMap<String, Integer>();
         for (String name : expected.keySet()) {
             try (var stream = ShapeTurnsProbe.class.getResourceAsStream("ShapeTurnsProbe$" + name + ".class")) {
-                found.put(name, ShapeTurns.sites(ClassFile.of().parse(stream.readAllBytes())).size());
+                var cf = ClassFile.of();
+                var model = cf.parse(stream.readAllBytes());
+                found.put(name, ShapeTurns.sites(model).size());
+                // Repeat both the positive and negative cases after the sandbox's AASTORE rewrite.
+                for (String owner : List.of("decaf.rt.Placeholders", "other.Placeholders")) {
+                    var bytes = cf.transformClass(model, ClassTransform.transformingMethodBodies((code, element) -> {
+                        if (element instanceof ArrayStoreInstruction store && store.opcode() == Opcode.AASTORE) {
+                            code.invokestatic(ClassDesc.of(owner), "store",
+                                    MethodTypeDesc.ofDescriptor("([Ljava/lang/Object;ILjava/lang/Object;)V"));
+                        } else {
+                            code.with(element);
+                        }
+                    }));
+                    int count = ShapeTurns.sites(cf.parse(bytes)).size();
+                    int want = name.equals("Several") && owner.equals("other.Placeholders") ? 0 : expected.get(name);
+                    if (count != want) throw new AssertionError(name + " " + owner + " " + count);
+                }
             }
         }
         if (!found.equals(expected)) throw new AssertionError(found.toString());
