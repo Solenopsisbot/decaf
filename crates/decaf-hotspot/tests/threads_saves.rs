@@ -121,6 +121,52 @@ public class Saver {
         check(workerFirst || failure != null);
     }
 
+    static boolean missingAttributes(LinkOption... options) throws Exception {
+        try {
+            Files.readAttributes(A, java.nio.file.attribute.BasicFileAttributes.class, options);
+            return false; // The counted placeholder. Do not use it.
+        } catch (NoSuchFileException absent) {
+            check(A.toString().equals(absent.getMessage()));
+            return true;
+        }
+    }
+    static void attributes(int mode) throws Exception {
+        Files.createDirectories(DIR);
+        if (mode == 37) {
+            Thread worker = new Thread(() -> {
+                try { check(!missingAttributes()); } catch (Throwable e) { failure = e; }
+            });
+            worker.start();
+            worker.join();
+            check(failure == null);
+            return;
+        }
+        if (mode == 36) check(missingAttributes()); // Ordered before start.
+        if (mode >= 38) save(A, "existing");
+        CountDownLatch go = new CountDownLatch(1);
+        Thread worker = saver(mode == 32 ? B : A, "worker", go);
+        try {
+            if (mode == 34 || mode == 35 || mode == 39) {
+                go.countDown();
+                if (mode == 35) worker.join();
+                else waitUntilDone();
+                check(failure == null);
+            }
+            if (mode != 36) {
+                boolean absent = mode == 32 || mode == 33;
+                check(missingAttributes(LinkOption.NOFOLLOW_LINKS) == absent);
+                if (mode == 32) check(missingAttributes());
+            }
+        } finally {
+            go.countDown();
+            worker.join();
+        }
+        if (mode == 33) check(failure != null);
+        if (mode == 32 || mode == 36) {
+            check(failure == null && "worker".equals(Files.readString(mode == 32 ? B : A)));
+        }
+    }
+
     static void joined() throws Exception {
         CountDownLatch go = new CountDownLatch(0);
         saver(A, "one", go).join();
@@ -334,6 +380,7 @@ public class Saver {
             case 29 -> plugin(false);
             case 30 -> writers();
             case 31 -> refused(() -> new java.io.FileWriter(A.toFile(), true).close());
+            case 32, 33, 34, 35, 36, 37, 38, 39 -> attributes(mode);
             default -> close();
         }
     }
@@ -379,7 +426,7 @@ fn workers_save_known_files_in_order_or_are_counted() {
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
             // 24 is last: it poisons the VM.
-            for mode in (0..24).chain(25..=31).chain([24]) {
+            for mode in (0..24).chain(25..=39).chain([24]) {
                 let inst = rt::try_install_with_folder("saves")?;
                 let sid = rt::active_session_id();
                 let class = "decaf/rt/sandbox/Saves";
@@ -449,7 +496,7 @@ fn workers_save_known_files_in_order_or_are_counted() {
                         }
                     }
                     // The folder declaration's own count, and nothing else.
-                    12..=14 => {
+                    12..=14 | 32 | 36 => {
                         assert_eq!((count, conflicts, mutations), (1, 0, 0), "{shown}");
                         assert!(unordered.is_empty(), "{unordered:?}");
                         assert!(!host.io_file_unknown(A), "{shown}");
@@ -478,6 +525,21 @@ fn workers_save_known_files_in_order_or_are_counted() {
                     28 | 29 | 31 => {
                         assert_eq!(conflicts, 0, "{shown}");
                         assert!(mutations > 0, "{shown}");
+                    }
+                    33..=35 | 37..=39 => {
+                        let stat = keys
+                            .iter()
+                            .filter(|(k, _)| k.contains("Files#readAttributes"))
+                            .map(|(_, n)| *n)
+                            .sum::<usize>();
+                        assert_eq!(stat, usize::from(mode != 33), "{shown}");
+                        let key = format!("concurrent file access ({A})");
+                        let races = usize::from(matches!(mode, 33 | 34));
+                        assert_eq!((conflicts, row(&key)), (races, races), "{shown}");
+                        if races != 0 {
+                            assert!(host.io_file_unknown(A), "{shown}");
+                            assert_eq!(mutations > 0, mode == 33, "{shown}");
+                        }
                     }
                     19..=22 => {
                         assert_eq!(conflicts, 0, "{shown}");
