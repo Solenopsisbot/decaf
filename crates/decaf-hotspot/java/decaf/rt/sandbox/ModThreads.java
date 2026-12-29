@@ -1155,6 +1155,27 @@ public final class ModThreads {
         }
     }
 
+    /** Whether {@code factory} is one of {@code Executors.defaultThreadFactory()}. */
+    static boolean defaultFactory(Object factory) {
+        return factory != null && factory.getClass() == DEFAULT_THREAD_FACTORY_CLASS;
+    }
+
+    /**
+     * {@code newThread} of the JDK's default factory: its own {@code new Thread(group, r, name, 0)},
+     * made not daemon and of normal priority, tagged like a mod's {@code new Thread}. The name holds
+     * the number of a factory counted over the whole JVM, so it stays unregistered and a read of it
+     * is counted.
+     */
+    static Thread defaultFactoryThread(ThreadFactory factory, Runnable body) {
+        Thread created = factory.newThread(body);
+        Origin origin = resolveOrigin(null);
+        synchronized (STATE_LOCK) {
+            LOGICAL_DAEMON.put(created, Boolean.FALSE);
+            THREAD_TAGS.put(created, new ThreadTag(currentSessionId, NEXT_THREAD_KEY.getAndIncrement(), origin));
+        }
+        return created;
+    }
+
     /** {@code Thread#isDaemon()} model (B2'a, B4, m8): fail-closed, never falls back to JVM flag. */
     public static boolean isDaemon(Thread t) {
         if (t == null) throw new NullPointerException("Cannot invoke \"java.lang.Thread.isDaemon()\" because \"this\" is null");

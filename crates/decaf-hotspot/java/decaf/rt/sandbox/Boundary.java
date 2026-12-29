@@ -1785,6 +1785,10 @@ public final class Boundary {
                     return counted("java/util/concurrent/ForkJoinTask", name, desc, result);
                 return ModThreads.futureCall(owner, name, desc, result, originalArray, args);
             }
+            if (owner.equals("java/util/concurrent/ThreadFactory") && name.equals("newThread")
+                    && desc.equals("(Ljava/lang/Runnable;)Ljava/lang/Thread;")
+                    && ModThreads.defaultFactory(receiver))
+                return ModThreads.defaultFactoryThread((ThreadFactory) receiver, (Runnable) args[1]);
             if (receiver instanceof java.util.concurrent.ExecutorService pool && ModThreads.supervised(pool)) {
                 switch (name) {
                     case "getThreadFactory": return ModThreads.unwrapFactory(((ThreadPoolExecutor) pool).getThreadFactory());

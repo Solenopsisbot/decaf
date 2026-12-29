@@ -386,6 +386,36 @@ public class Real {
         check(timer.awaitTermination(10, TimeUnit.SECONDS));
         check(new File("missing").listFiles(f -> true) == null);
     }
+    // The JDK's own factory inside a mod's factory, as night-config's lazy save pool has it.
+    static void factories(int mode) throws Exception {
+        if (mode == 14) {
+            // The name counts the JVM's factories, which are not only this launch's.
+            Thread named = Executors.defaultThreadFactory().newThread(() -> {});
+            Throwable caught = null;
+            try { named.getName(); } catch (Throwable e) { caught = e; }
+            check(caught != null && caught.getClass().getName().equals("decaf.rt.Refused"));
+            return;
+        }
+        var made = new java.util.concurrent.atomic.AtomicInteger();
+        ScheduledExecutorService pool = Executors.newScheduledThreadPool(4, body -> {
+            Thread t = Executors.defaultThreadFactory().newThread(body);
+            made.incrementAndGet();
+            check(!t.isDaemon());
+            t.setDaemon(true);
+            return t;
+        });
+        check(made.get() == 0);
+        check("ran".equals(pool.schedule(() -> {
+            check(Thread.currentThread().isDaemon());
+            return "ran";
+        }, 0, TimeUnit.MILLISECONDS).get()) && made.get() >= 1);
+        pool.shutdown();
+        Thread raw = Executors.defaultThreadFactory().newThread(() -> result = "raw");
+        check(raw.getState() == Thread.State.NEW);
+        raw.start();
+        raw.join();
+        check("raw".equals(result));
+    }
     public static void run(int mode, Path jarEntry, Runnable links) throws Exception {
         archive = jarEntry;
         if (mode < 4) files(mode);
@@ -408,6 +438,7 @@ public class Real {
         else if (mode == 10) protocol();
         else if (mode == 11) poolPolls();
         else if (mode == 12) starts();
+        else if (mode == 13 || mode == 14) factories(mode);
         else opening();
     }
 }"#;
@@ -457,7 +488,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 5] {
+            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 5] {
                 let inst = rt::try_install_empty()?;
                 let sid = rt::active_session_id();
                 env.call_static_method(
@@ -485,7 +516,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                     (refused, outside),
                     (
                         match mode {
-                            4 | 8 => 1,
+                            4 | 8 | 14 => 1,
                             9 | 10 => 2,
                             _ => 0,
                         },
@@ -495,7 +526,11 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                 );
                 assert_eq!(poison.is_some(), mode == 5, "mode {mode}: {poison:?}");
                 match mode {
-                    0 | 12 => assert_eq!(count, 0, "{keys:?}"),
+                    0 | 12 | 13 => assert_eq!(count, 0, "{keys:?}"),
+                    14 => {
+                        assert_eq!(count, 1, "{keys:?}");
+                        assert!(keys[0].0.contains("Thread#getName"), "{keys:?}");
+                    }
                     1..=3 => {
                         let expected = if mode == 3 {
                             "worker file mutation"

@@ -831,6 +831,11 @@ tpeFactorySame=true
 ```
 
 Additional JDK 25 facts verified on the same build across 4 and 1 CPUs:
+- A direct `ThreadFactory.newThread(Runnable)` on the exact JDK default factory
+  creates an unstarted thread, including when NightConfig delegates to it. The
+  bridge tags the thread with the current session and origin. Starting it still
+  requires the normal supervision checks. Its initial logical daemon flag is
+  false. The generated name depends on a JVM-wide counter and stays counted.
 - A worker built by `Executors.defaultThreadFactory()` (even when the pool is created on a daemon
   thread) reads `isDaemon() == false` (because `DefaultThreadFactory` explicitly calls
   `t.setDaemon(false)`), whereas a raw `r -> new Thread(r)` factory run on a daemon thread inherits
