@@ -1182,7 +1182,7 @@ mod tests {
         // The wrong receiver, none, or an argument that is no string.
         assert!(!state.proves_exact(&metadata, Some(&loader), &[]));
         assert!(!state.proves_exact(&is_loaded, None, &[named("java")]));
-        assert!(!state.proves_exact(&is_loaded, Some(&loader), &[loader.clone()]));
+        assert!(!state.proves_exact(&is_loaded, Some(&loader), std::slice::from_ref(&loader)));
         assert!(!state.proves_exact(&is_loaded, Some(&loader), &[]));
         // A text where a `Class` belongs.
         let operands = [named("main"), named("java.lang.Object")];
