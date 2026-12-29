@@ -570,6 +570,7 @@ mod tests {
             )
         };
         let files = [
+            source(GSON[1], "public class JsonObject {}"),
             source(
                 "org/spongepowered/asm/mixin/injection/Redirect",
                 "public @interface Redirect { String[] method() default {}; At[] at(); }",
@@ -918,7 +919,7 @@ mod tests {
         assert!(answered(&alone));
 
         // A mod with its own Gson may read the files in another way.
-        let own = jar(&[(&format!("{}.class", GSON[1]), &compiled[FILES])]);
+        let own = jar(&[(&format!("{}.class", GSON[1]), &compiled[GSON[1]])]);
         assert!(
             ModLanguage::known(&[own], &[])
                 .unwrap_err()
