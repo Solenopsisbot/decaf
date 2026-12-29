@@ -9108,10 +9108,7 @@ impl State {
                 || matches!(
                     route.member.name.as_str(),
                     "getAllMods" | "getContainedMods"
-                )
-                || (route.member.name == "toString"
-                    && matches!(&receiver,
-                        Some(Value::Host(h)) if h.kind() == HostKind::FabricExactOrigin)),
+                ),
         ) {
             (_, false) => None,
             (None, true) => Some(0),
@@ -9178,6 +9175,18 @@ impl State {
         {
             return Ok(Produced::GlobalObject(
                 env.get_object_array_element(original, 1)?,
+            ));
+        }
+        // Check the actual receiver even when it has no stored-field identity.
+        if route.member.name == "toString"
+            && let Some(Value::Host(origin)) = &receiver
+            && let Some((id, path)) = crate::runtime::fabric_exact_path_origin(origin)
+        {
+            return Ok(Produced::OriginText(
+                answer,
+                Arc::clone(&route.result),
+                id,
+                path,
             ));
         }
         Ok(produced(self, &route, id, stored, answer))
@@ -10825,12 +10834,6 @@ fn produced<'l>(
                 .fabric_exact_mod_list(&route.member, value, &answer)
     {
         return Produced::FabricModList(answer, entries);
-    }
-    if route.member.name == "toString"
-        && let Some(Value::Host(origin)) = receiver.and_then(|h| state.handles.get(h))
-        && let Some((id, path)) = crate::runtime::fabric_exact_path_origin(origin)
-    {
-        return Produced::OriginText(answer, Arc::clone(&route.result), id, path);
     }
     // One immediately adjacent record registration may retain these two
     // unknown results. Keep the underlying producers separately counted.

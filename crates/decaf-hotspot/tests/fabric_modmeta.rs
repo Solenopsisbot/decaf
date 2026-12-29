@@ -926,6 +926,12 @@ fn a_root_jars_origin_paths_are_one_mutable_list_of_the_presented_jar() {
         if (origin.getPaths() != self.getOrigin().getPaths()
                 || origin.getPaths().getClass() != java.util.ArrayList.class)
             throw new AssertionError("list");
+        var alias = FabricLoader.getInstance().getModContainer("another_name").get();
+        if (origin.getPaths() != alias.getOrigin().getPaths())
+            throw new AssertionError("alias");
+        origin.getPaths().clear();
+        alias.getOrigin().getPaths().add(path);
+        if (!origin.toString().equals(path.toString())) throw new AssertionError("restored");
         Path root = self.getRootPaths().get(0);
         if (root.getClass() == path.getClass() || root.equals(path) || root.getFileName() != null)
             throw new AssertionError("zip root");
@@ -936,6 +942,18 @@ fn a_root_jars_origin_paths_are_one_mutable_list_of_the_presented_jar() {
         (
             "text",
             "origin.getPaths().clear(); kept = origin.toString();",
+            None,
+            changed,
+        ),
+        (
+            "cached_text",
+            "self.getRootPaths(); origin.getPaths().clear(); kept = origin.toString();",
+            None,
+            changed,
+        ),
+        (
+            "find",
+            "origin.getPaths().clear(); kept = self.findPath(\"fabric.mod.json\");",
             None,
             changed,
         ),
@@ -1000,7 +1018,7 @@ public class Paths implements ModInitializer {{
             jar(&[
                 (
                     "fabric.mod.json",
-                    br#"{"schemaVersion":1,"id":"origin_paths","version":"1.0.0","jars":[{"file":"child.jar"}],"entrypoints":{"main":["probe.Paths"]}}"#.to_vec(),
+                    br#"{"schemaVersion":1,"id":"origin_paths","version":"1.0.0","provides":["another_name"],"jars":[{"file":"child.jar"}],"entrypoints":{"main":["probe.Paths"]}}"#.to_vec(),
                 ),
                 ("child.jar", child),
                 (
