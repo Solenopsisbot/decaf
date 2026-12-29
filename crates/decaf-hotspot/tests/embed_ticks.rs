@@ -475,8 +475,18 @@ fn pack(work: &Path) -> [PathBuf; 2] {
 
 /// One `decaf-hotspot ticks` over the pack: its report.
 fn ticks(inputs: &Inputs, jars: &[PathBuf], n: usize, extra: &[&str]) -> Value {
+    ticks_with_kind(inputs, jars, n, extra, "fabric")
+}
+
+fn ticks_with_kind(
+    inputs: &Inputs,
+    jars: &[PathBuf],
+    n: usize,
+    extra: &[&str],
+    kind: &str,
+) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
-        .args(["ticks", "--kind", "fabric", "--facts"])
+        .args(["ticks", "--kind", kind, "--facts"])
         .arg(&inputs.facts)
         .arg("--cp")
         .arg(&inputs.cp)

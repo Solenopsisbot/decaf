@@ -111,7 +111,8 @@ fn launch(inputs: &Inputs, dir: &Path, body: &str, extra: &[&str]) -> (u64, u64)
         facts: inputs.facts.clone(),
         cp: format!("{}:{}", inputs.cp, dir.join("stubs").display()),
     };
-    let report = ticks(&inputs, &[jar], 1, extra);
+    // The ordinary "fabric" profile starts at main and would never ask the first question.
+    let report = ticks_with_kind(&inputs, &[jar], 1, extra, "preLaunch,main,server");
     eprintln!("{extra:?} {body:?}: {report}");
     assert_eq!(report["start"]["entrypoints"], 2, "{report}");
     assert_eq!(report["start"]["ran"], 2, "{report}");
