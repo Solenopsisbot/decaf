@@ -19,4 +19,14 @@ public final class Provides {
         for (String item : items) list.add(item);
         return Collections.unmodifiableCollection(list);
     }
+
+    /**
+     * {@code V1ModMetadata.getAuthors()}: the same two JDK objects, over the people
+     * {@code V1ModMetadataParser.readPeople} added. Built once per metadata as well.
+     */
+    public static Collection<Object> people(Object[] items) {
+        var list = new ArrayList<Object>();
+        for (Object item : items) list.add(item);
+        return Collections.unmodifiableCollection(list);
+    }
 }

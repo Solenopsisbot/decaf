@@ -56,6 +56,9 @@
 //! | `V1ModMetadata` | `getCustomValue` of a key `custom` lacks (`null` included) | `null` |
 //! | `V1ModMetadata` | `getCustomValues` | the map handle below, one per metadata |
 //! | `V1ModMetadata` | `getProvides` | the `provides` strings' handle, one per metadata (realpack-r6) |
+//! | `V1ModMetadata` | `getLicense` | the `license` strings' handle, one per metadata |
+//! | `V1ModMetadata` | `getAuthors` | the `authors` people's handle, one per metadata |
+//! | `SimplePerson`, `ContactInfoBackedPerson` (an author) | `getName` | the entry's name |
 //! | `BuiltinMetadataWrapper` | `containsCustomValue`, `getCustomValue`, `getCustomValues`, `getProvides` | `false`, `null`, the shared empty map, the shared empty list |
 //! | the `getCustomValues` map | `get`, `containsKey` of a `String` key it lacks, or `null`; `size`, `isEmpty` | |
 //! | `V1ModMetadata` | `getVersion` | the version handle, only where its class is exact |
@@ -83,9 +86,24 @@
 //! `getClass()` is the carrier's, not `Collections$UnmodifiableMap`: the residual every host
 //! collection has (`docs/hotspot/bridge.md`, F3).
 //!
-//! **Counted**: every other member (authors, contributors, contact, license, provides,
+//! **Authors**. `V1ModMetadataParser.readPeople` adds one object per `authors` entry to an
+//! `ArrayList`: `SimplePerson(text)` for a string, `ContactInfoBackedPerson(name, contact)` for
+//! an object. The constructor keeps `Collections.unmodifiableCollection` of the list in a final
+//! field, which `getAuthors()` returns. A person's `getContact` is counted, and so is
+//! `getAuthors` of a document whose `authors` that parser would refuse.
+//!
+//! **License**. `V1ModMetadataParser.readLicense` adds a string `license`, or each string of an
+//! array, to an `ArrayList` and throws on anything else. The constructor keeps
+//! `Collections.unmodifiableCollection` of the list (empty without the key) in a final field,
+//! which `getLicense()` returns.
+//!
+//! Loader 0.20.1's `ModDiscoverer` and `MinecraftGameProvider` build the Java and Minecraft
+//! entries without adding authors or licenses. `BuiltinModMetadata` wraps the two empty
+//! lists separately for each verified built-in, unlike the shared empty `getProvides` list.
+//!
+//! **Counted**: every other member (contributors, contact,
 //! dependencies, present custom values, icon paths, `getPaths`), each of which hands out an object of a
-//! loader class this module does not model (`SimplePerson`, `ContactInformationImpl`,
+//! loader class this module does not model (`ContactInformationImpl`,
 //! `CustomValueImpl$…`, `ModDependencyImpl`, the loader's own lists), and the members that throw
 //! on the origin's kind (`getPaths` on `NESTED`, the parent accessors on `PATH`). A metadata
 //! document whose `schemaVersion` is not `1` (Fabric's `V0ModMetadata`) is never handed out, nor
@@ -125,6 +143,14 @@ const CONTAINER_OWNERS: &[&str] = &[
     "net/fabricmc/loader/api/ModContainer",
     "net/fabricmc/loader/ModContainer",
     CONTAINER_IMPL,
+];
+pub(crate) const SIMPLE_PERSON: &str = "net/fabricmc/loader/impl/metadata/SimplePerson";
+pub(crate) const CONTACT_PERSON: &str = "net/fabricmc/loader/impl/metadata/ContactInfoBackedPerson";
+/// The owners a call on an author can name.
+const PERSON_OWNERS: &[&str] = &[
+    "net/fabricmc/loader/api/metadata/Person",
+    SIMPLE_PERSON,
+    CONTACT_PERSON,
 ];
 /// `V1ModMetadata`'s hierarchy: the owners a call on its object can name.
 const METADATA_OWNERS: &[&str] = &[
@@ -649,10 +675,83 @@ fn empty_provides() -> Value {
     Value::Host(HostRef::of_values(HostKind::FabricExactProvides, &[]))
 }
 
+/// The class an author's handle crosses as, from its first value ([`authors`]).
+pub(crate) fn person_class(key: &str) -> &'static str {
+    let contact = crate::split_capture_markers(key).is_ok_and(|markers| {
+        markers.first().is_some_and(|first| {
+            crate::parse_value_marker(first).is_ok_and(|tag| tag == text("contact"))
+        })
+    });
+    if contact {
+        CONTACT_PERSON
+    } else {
+        SIMPLE_PERSON
+    }
+}
+
+/// The people of `id`'s `authors` with their names, in document order (none without the key), or
+/// `None` for a value 0.20.1's `readPeople` or `readContactInfo` throws on. An unknown key of a
+/// person is only a warning there.
+fn authors(id: &str, document: &serde_json::Value) -> Option<Vec<(Value, String)>> {
+    let entries = match document.get("authors") {
+        None => return Some(Vec::new()),
+        Some(entries) => entries.as_array()?,
+    };
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let (tag, name) = match entry {
+                serde_json::Value::String(name) => ("simple", name.as_str()),
+                serde_json::Value::Object(person) => {
+                    if let Some(contact) = person.get("contact")
+                        && !contact.as_object()?.values().all(|v| v.is_string())
+                    {
+                        return None;
+                    }
+                    ("contact", person.get("name")?.as_str()?)
+                }
+                _ => return None,
+            };
+            let handle = HostRef::of_values(
+                HostKind::FabricExactPerson,
+                &[text(tag), text(id), text(&index.to_string())],
+            );
+            Some((Value::Host(handle), name.to_owned()))
+        })
+        .collect()
+}
+
+/// The collection `V1ModMetadata.getLicense()` returns for mod `id`, or `None` for a `license`
+/// 0.20.1's `readLicense` throws on. Its own kind: a mod with neither key still has two
+/// collections, `license` and `provides`.
+fn license(id: &str, document: &serde_json::Value) -> Option<Value> {
+    let mut values = vec![text(id)];
+    match document.get("license") {
+        None => {}
+        Some(serde_json::Value::String(one)) => values.push(text(one)),
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                values.push(text(item.as_str()?));
+            }
+        }
+        Some(_) => return None,
+    }
+    Some(Value::Host(HostRef::of_values(
+        HostKind::FabricExactLicense,
+        &values,
+    )))
+}
+
 /// realpack-r6: what a `getProvides()` handle crosses as: `Some(None)` for a built-in's shared
 /// `Collections.emptyList()`, `Some(Some(items))` for a mod's own collection of `items`, `None`
-/// for any other handle.
+/// for any other handle. A `getLicense()` handle is always a mod's own collection.
 pub fn fabric_exact_provides(handle: &HostRef) -> Option<Option<Vec<String>>> {
+    if let Some(values) = strings(&Value::Host(handle.clone()), HostKind::FabricExactLicense) {
+        return values
+            .split_first()
+            .map(|(_, licenses)| Some(licenses.to_vec()));
+    }
     let values = strings(&Value::Host(handle.clone()), HostKind::FabricExactProvides)?;
     match values.split_first() {
         None => Some(None),
@@ -1076,6 +1175,9 @@ impl StdHost {
         if let Some(parts) = strings(receiver, HostKind::FabricExactCustomValue) {
             return Some(self.exact_custom_value_call(r, receiver, &parts, args));
         }
+        if matches!(receiver, Value::Host(h) if h.kind() == HostKind::FabricExactPerson) {
+            return Some(self.exact_person_call(r, receiver, args));
+        }
         if self.fabric_exact_mode()
             && matches!(receiver, Value::Host(h) if h.kind() == HostKind::FabricLoaderInstance)
             && LOADER_OWNERS.contains(&r.owner.as_str())
@@ -1439,6 +1541,18 @@ impl StdHost {
                     Ok(empty_custom_values())
                 }
                 ("getProvides", "()Ljava/util/Collection;", []) if builtin => Ok(empty_provides()),
+                ("getAuthors" | "getLicense", "()Ljava/util/Collection;", [])
+                    if builtin_ver.is_some() && BUILTIN_WRAPPED_IDS.contains(&id) =>
+                {
+                    // Each builder starts with two distinct empty ArrayLists. Neither built-in
+                    // calls addAuthor or addLicense. The two fields have separate handle kinds.
+                    let kind = if r.name == "getAuthors" {
+                        HostKind::FabricExactAuthors
+                    } else {
+                        HostKind::FabricExactLicense
+                    };
+                    Ok(Value::Host(HostRef::of_values(kind, &[text(id)])))
+                }
                 _ => self.unknown_host_call(r),
             };
         };
@@ -1524,6 +1638,14 @@ impl StdHost {
                     .map(|items| provides(id, &items)),
                 Some(_) => None,
             },
+            ("getLicense", "()Ljava/util/Collection;", []) => license(id, &document),
+            // `readPeople`'s list, wrapped once by the constructor (module docs, "Authors").
+            ("getAuthors", "()Ljava/util/Collection;", []) => authors(id, &document).map(|_| {
+                Value::Host(HostRef::of_values(
+                    HostKind::FabricExactAuthors,
+                    &[text(id)],
+                ))
+            }),
             ("getVersion", "()Lnet/fabricmc/loader/api/Version;", []) => field("version")
                 .and_then(|v| v.as_str())
                 .and_then(|text| exact_version(id, text)),
@@ -1636,6 +1758,52 @@ impl StdHost {
                 Some(_) => None,
             },
             _ => None,
+        }
+    }
+
+    /// HotSpot bridge helper: the people of a `FabricExactAuthors` handle, in order, or `None`
+    /// for any other handle.
+    pub fn fabric_exact_authors(&self, handle: &HostRef) -> Option<Vec<Value>> {
+        let values = strings(&Value::Host(handle.clone()), HostKind::FabricExactAuthors)?;
+        let [id] = values.as_slice() else {
+            return None;
+        };
+        if BUILTIN_WRAPPED_IDS.contains(&id.as_str())
+            && self.fabric_exact_builtins.contains_key(id)
+            && self.exact_mod(id).is_none()
+        {
+            return Some(Vec::new());
+        }
+        let people = authors(id, &self.exact_mod(id)?.document)?;
+        Some(people.into_iter().map(|(person, _)| person).collect())
+    }
+
+    /// A call on an author: `getName` is the final field both classes answer from
+    /// (`SimplePerson.name`). The handle must be one its document's `authors` makes.
+    fn exact_person_call(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let name = strings(receiver, HostKind::FabricExactPerson)
+            .filter(|_| {
+                PERSON_OWNERS.contains(&r.owner.as_str())
+                    && r.name == "getName"
+                    && r.descriptor == "()Ljava/lang/String;"
+                    && args.is_empty()
+            })
+            .and_then(|parts| {
+                let [_, id, index] = parts.as_slice() else {
+                    return None;
+                };
+                let people = authors(id, &self.exact_mod(id)?.document)?;
+                let (person, name) = people.into_iter().nth(index.parse().ok()?)?;
+                (person == *receiver).then_some(name)
+            });
+        match name {
+            Some(name) => Ok(text(&name)),
+            None => self.unknown_host_call(r),
         }
     }
 
@@ -1917,7 +2085,7 @@ mod tests {
 
     /// `crates/decaf-hotspot/tests/modmeta/cases/full.json`, copied: the
     /// oracle printed `tests/modmeta/expected.txt` for that file.
-    pub(crate) const FULL: &str = r#"{"schemaVersion":1,"id":"modmeta_full","version":"1.2.3+build.4","name":"Mod Meta é Full","description":"A \"quoted\" description.\nSecond line.","environment":"*","authors":["A"],"contact":{"homepage":"https://example.invalid"},"license":"MIT","custom":{"modmenu":{"badges":["library"]},"a":1,"":null},"entrypoints":{"main":["probe.Probe"],"server":["probe.Counted"]},"jars":[{"file":"META-INF/jars/lib-0.3.0.jar"}]}"#;
+    pub(crate) const FULL: &str = r#"{"schemaVersion":1,"id":"modmeta_full","version":"1.2.3+build.4","name":"Mod Meta é Full","description":"A \"quoted\" description.\nSecond line.","environment":"*","authors":["A",{"name":"B"},"A"],"contact":{"homepage":"https://example.invalid"},"license":"MIT","custom":{"modmenu":{"badges":["library"]},"a":1,"":null},"entrypoints":{"main":["probe.Probe"],"server":["probe.Counted"]},"jars":[{"file":"META-INF/jars/lib-0.3.0.jar"}]}"#;
     /// `crates/decaf-hotspot/tests/modmeta/cases/minimal.json`, copied: the
     /// oracle printed `tests/modmeta/expected.txt` for that file.
     pub(crate) const MINIMAL: &str = r#"{"schemaVersion":1,"id":"modmeta_min","version":"1.0.0"}"#;
@@ -2268,13 +2436,11 @@ mod tests {
                 assert_eq!(host.unknown_host_call_count(), counted, "{r:?}");
             };
         for (name, descriptor) in [
-            ("getAuthors", "()Ljava/util/Collection;"),
             ("getContributors", "()Ljava/util/Collection;"),
             (
                 "getContact",
                 "()Lnet/fabricmc/loader/api/metadata/ContactInformation;",
             ),
-            ("getLicense", "()Ljava/util/Collection;"),
             ("getDependencies", "()Ljava/util/Collection;"),
             ("getIconPath", "(I)Ljava/util/Optional;"),
         ] {
@@ -3167,6 +3333,243 @@ mod tests {
         }
     }
 
+    /// `getAuthors()`: one person per `authors` entry, in order, each of the class
+    /// `V1ModMetadataParser.readPeople` builds. Only `getName` of a person is answered.
+    #[test]
+    fn get_authors_is_the_documents_people() {
+        const AUTHORS: &str = "()Ljava/util/Collection;";
+        const NAME: &str = "()Ljava/lang/String;";
+        const CONTACT: &str = "()Lnet/fabricmc/loader/api/metadata/ContactInformation;";
+        let mut host = StdHost::default();
+        let row = |id: &str, authors: &str| {
+            let json = format!(r#"{{"schemaVersion":1,"id":"{id}","version":"1"{authors}}}"#);
+            let origin = FabricExactOrigin::Path(format!("/srv/mods/{id}.jar"));
+            (id.to_owned(), exact(&json, origin))
+        };
+        // Values the real parser throws on (it would not load the mod).
+        let bad = [
+            ("bad_scalar", r#","authors":"A""#),
+            ("bad_null", r#","authors":null"#),
+            ("bad_number", r#","authors":["A",1]"#),
+            ("bad_no_name", r#","authors":[{"contact":{}}]"#),
+            ("bad_name", r#","authors":[{"name":1}]"#),
+            ("bad_contact", r#","authors":[{"name":"A","contact":"x"}]"#),
+            (
+                "bad_contact_value",
+                r#","authors":[{"name":"A","contact":{"irc":1}}]"#,
+            ),
+        ];
+        let mut mods = BTreeMap::from([
+            row(
+                "people",
+                r#","authors":["b",{"name":"a","contact":{"irc":"x"},"extra":1},{"name":""},"b"]"#,
+            ),
+            row("absent", ""),
+            row("empty", r#","authors":[]"#),
+        ]);
+        mods.extend(bad.iter().map(|(id, authors)| row(id, authors)));
+        host.set_exact_fabric_mods(mods);
+        let collection = |host: &mut StdHost, id: &str| {
+            let value = host
+                .fabric_exact_instance(
+                    &call(V1_MOD_METADATA, "getAuthors", AUTHORS),
+                    &metadata(id, false),
+                    &[],
+                )
+                .unwrap()
+                .unwrap();
+            let Value::Host(handle) = value else {
+                panic!("{id}: {value:?}")
+            };
+            assert_eq!(handle.kind(), HostKind::FabricExactAuthors);
+            handle
+        };
+        let handle = collection(&mut host, "people");
+        let again = collection(&mut host, "people");
+        assert_eq!(handle.same_object(&again), Some(true));
+        let people = host.fabric_exact_authors(&handle).unwrap();
+        // The same objects each time, and equal names are still two people.
+        assert_eq!(host.fabric_exact_authors(&again).unwrap(), people);
+        assert_ne!(people[0], people[3]);
+        let expected = [
+            (SIMPLE_PERSON, "b"),
+            (CONTACT_PERSON, "a"),
+            (CONTACT_PERSON, ""),
+            (SIMPLE_PERSON, "b"),
+        ];
+        assert_eq!(people.len(), expected.len());
+        for (person, (class, name)) in people.iter().zip(expected) {
+            let Value::Host(p) = person else {
+                panic!("{person:?}")
+            };
+            assert_eq!(p.class(), Some(class));
+            for owner in [PERSON_OWNERS[0], class] {
+                let answer = host
+                    .fabric_exact_instance(&call(owner, "getName", NAME), person, &[])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(answer, text(name));
+            }
+        }
+        for id in ["absent", "empty"] {
+            let handle = collection(&mut host, id);
+            assert_eq!(host.fabric_exact_authors(&handle), Some(vec![]), "{id}");
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        for person in &people[..2] {
+            counted_once(
+                &mut host,
+                person,
+                call(PERSON_OWNERS[0], "getContact", CONTACT),
+                &[],
+            );
+        }
+        counted_once(
+            &mut host,
+            &people[0],
+            call("example/Person", "getName", NAME),
+            &[],
+        );
+        // A person the documents do not have (index, class, spelling, mod) is never answered.
+        for values in [
+            ["simple", "people", "4"],
+            ["contact", "people", "0"],
+            ["simple", "people", "00"],
+            ["simple", "gone", "0"],
+        ] {
+            let forged = Value::Host(HostRef::of_values(
+                HostKind::FabricExactPerson,
+                &values.map(text),
+            ));
+            counted_once(
+                &mut host,
+                &forged,
+                call(PERSON_OWNERS[0], "getName", NAME),
+                &[],
+            );
+        }
+        for (id, _) in bad {
+            counted_once(
+                &mut host,
+                &metadata(id, false),
+                call(V1_MOD_METADATA, "getAuthors", AUTHORS),
+                &[],
+            );
+        }
+        counted_once(
+            &mut host,
+            &metadata("java", true),
+            call(BUILTIN_METADATA_WRAPPER, "getAuthors", AUTHORS),
+            &[],
+        );
+    }
+
+    /// `getLicense()`: a string is one entry, an array its entries in order, no key none.
+    #[test]
+    fn get_license_is_the_documents_strings() {
+        const COLLECTION: &str = "()Ljava/util/Collection;";
+        let row = |id: &str, license: &str| {
+            let json = format!(r#"{{"schemaVersion":1,"id":"{id}","version":"1"{license}}}"#);
+            let origin = FabricExactOrigin::Path(format!("/srv/mods/{id}.jar"));
+            (id.to_owned(), exact(&json, origin))
+        };
+        let good: [(&str, &str, &[&str]); 6] = [
+            ("absent", "", &[]),
+            ("single", r#","license":"MIT""#, &["MIT"]),
+            // The parser keeps an empty string.
+            ("blank", r#","license":"""#, &[""]),
+            ("none", r#","license":[]"#, &[]),
+            (
+                "list",
+                r#","license":["b, \"c\"","a","b, \"c\""]"#,
+                &["b, \"c\"", "a", "b, \"c\""],
+            ),
+            // Text that looks like a host marker is still text.
+            (
+                "marker",
+                r#","license":"enum/net/fabricmc/api/EnvType/SERVER""#,
+                &["enum/net/fabricmc/api/EnvType/SERVER"],
+            ),
+        ];
+        // Values the real parser throws on (it would not load the mod).
+        let bad = [
+            ("bad_null", r#","license":null"#),
+            ("bad_number", r#","license":1"#),
+            ("bad_object", r#","license":{"id":"MIT"}"#),
+            ("bad_entry", r#","license":["MIT",1]"#),
+            ("bad_null_entry", r#","license":[null]"#),
+            ("bad_nested", r#","license":[["MIT"]]"#),
+        ];
+        let mut host = StdHost::default();
+        let mut mods = BTreeMap::from(good.map(|(id, license, _)| row(id, license)));
+        mods.extend(bad.map(|(id, license)| row(id, license)));
+        host.set_exact_fabric_mods(mods);
+        let get = |host: &mut StdHost, owner: &str, name: &str, id: &str| {
+            let value = host
+                .fabric_exact_instance(&call(owner, name, COLLECTION), &metadata(id, false), &[])
+                .unwrap()
+                .unwrap();
+            let Value::Host(handle) = value else {
+                panic!("{id}: {value:?}")
+            };
+            handle
+        };
+        for (id, _, expected) in good {
+            let handle = get(&mut host, V1_MOD_METADATA, "getLicense", id);
+            assert_eq!(handle.kind(), HostKind::FabricExactLicense, "{id}");
+            // A JDK class, never a loader shim.
+            assert_eq!(handle.class(), None, "{id}");
+            let expected = expected.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+            assert_eq!(fabric_exact_provides(&handle), Some(Some(expected)), "{id}");
+            // One object per metadata, through the interface and the class.
+            for owner in [METADATA_OWNERS[0], V1_MOD_METADATA] {
+                let again = get(&mut host, owner, "getLicense", id);
+                assert_eq!(handle.same_object(&again), Some(true), "{id} {owner}");
+            }
+        }
+        // Equal contents are still separate wrappers: of another mod, and of `provides`.
+        let absent = get(&mut host, V1_MOD_METADATA, "getLicense", "absent");
+        let none = get(&mut host, V1_MOD_METADATA, "getLicense", "none");
+        assert_eq!(absent.same_object(&none), Some(false));
+        let provides = get(&mut host, V1_MOD_METADATA, "getProvides", "absent");
+        assert_ne!(absent, provides);
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        // A handle without its mod id is not the built-ins' shared empty list.
+        let forged = HostRef::of_values(HostKind::FabricExactLicense, &[]);
+        assert_eq!(fabric_exact_provides(&forged), None);
+        for (id, _) in bad {
+            counted_once(
+                &mut host,
+                &metadata(id, false),
+                call(V1_MOD_METADATA, "getLicense", COLLECTION),
+                &[],
+            );
+        }
+        // Off the list: another owner, a built-in, and the metadata still not modelled.
+        for (receiver, owner, name) in [
+            (metadata("single", false), "example/Metadata", "getLicense"),
+            (
+                metadata("java", true),
+                BUILTIN_METADATA_WRAPPER,
+                "getLicense",
+            ),
+            (
+                metadata("minecraft", true),
+                METADATA_OWNERS[0],
+                "getLicense",
+            ),
+            (
+                metadata("single", false),
+                V1_MOD_METADATA,
+                "getContributors",
+            ),
+        ] {
+            counted_once(&mut host, &receiver, call(owner, name, COLLECTION), &[]);
+        }
+    }
+
     #[test]
     fn get_provides_is_the_documents_strings() {
         const PROVIDES: &str = "()Ljava/util/Collection;";
@@ -3678,6 +4081,25 @@ mod tests {
         ]));
         let mc = metadata("minecraft", true);
         let jv = metadata("java", true);
+        let mut collections = Vec::new();
+        for entry in [&mc, &jv] {
+            for name in ["getAuthors", "getLicense"] {
+                let method = call(BUILTIN_METADATA_WRAPPER, name, "()Ljava/util/Collection;");
+                let value = answer(&mut host, entry, method.clone(), &[]);
+                assert_eq!(value, answer(&mut host, entry, method, &[]));
+                let Value::Host(handle) = &value else {
+                    panic!("{name} missing")
+                };
+                if name == "getAuthors" {
+                    assert_eq!(host.fabric_exact_authors(handle), Some(vec![]));
+                } else {
+                    assert_eq!(fabric_exact_provides(handle), Some(Some(vec![])));
+                }
+                assert!(!collections.contains(&value));
+                assert_ne!(value, empty_provides());
+                collections.push(value);
+            }
+        }
         assert_eq!(
             answer(
                 &mut host,
