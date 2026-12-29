@@ -3001,6 +3001,7 @@ public final class ModThreads {
             Object result = (Object) original.invokeExact(args);
             recordAttributedCountNative(st.tag.sessionId, st.tag.origin.modIdsArray(), "hotspot",
                     "scheduled delayed/periodic task", "()V", true);
+            GameTouch.outcome("scheduled task", args[1].getClass(), "timer");
             return result;
         } finally {
             synchronized (STATE_LOCK) { admissions--; }
@@ -3131,15 +3132,20 @@ public final class ModThreads {
                 }
                 future = selectionTasks.get(next);
             }
+            String outcome = "completed";
             try {
                 future.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
             } catch (InterruptedException e) {
+                outcome = "interrupted";
                 interrupted = true;
                 deadline = System.nanoTime();
             } catch (java.util.concurrent.ExecutionException | CancellationException
                     | java.util.concurrent.TimeoutException e) {
                 // Its owner's to see. The window's own refusals and counts are recorded already.
+                outcome = e instanceof java.util.concurrent.TimeoutException ? "timed_out"
+                        : e instanceof CancellationException ? "cancelled" : "failed";
             }
+            GameTouch.outcome("task awaited by selection", null, outcome);
         }
         fileAwaitedNative(0);
         GameTouch.stage("selection closed");
@@ -3204,6 +3210,9 @@ public final class ModThreads {
                     SESSION_SCHEDULED_TASKS.add(new TrackedScheduledTask(
                             task.sessionId, task.origin, future, periodic, delayed));
                 }
+                String kind = periodic ? "periodic" : awaited ? "once_awaited" : "once_not_awaited";
+                GameTouch.outcome("scheduled task", args[1].getClass(), kind);
+                GameTouch.outcome("scheduled task's pool", pool.getClass(), kind);
             }
             return future;
         } catch (RuntimeException | Error failure) {

@@ -1049,6 +1049,10 @@ pub(crate) fn run<'vm>(
                     bridge::try_with(|s| s.member_text(id))
                         .unwrap_or_else(|_| format!("route {id}"))
                 });
+                let touch = report["fabric_first_game_touch"].take();
+                report["fabric_hold_causes"] =
+                    bridge::hold_causes::report(&mut report["fabric_game_initialization"], &touch);
+                report["fabric_first_game_touch"] = touch;
             }
             if args.fabric_config.game_effects.is_some() {
                 report["game_file_selection_sha256"] =

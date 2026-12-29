@@ -42,6 +42,7 @@ mod equipment;
 mod fabric_attachment;
 mod file_to_id;
 mod handles;
+pub(crate) mod hold_causes;
 mod holder_references;
 mod item_templates;
 mod item_values;
@@ -94,6 +95,7 @@ use block_items::BLOCK_ITEM_ID;
 use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
 use command_source::COMMAND_SOURCE;
 use file_to_id::FILE_TO_ID;
+use hold_causes::{Door, Watch};
 use item_values::TOOL_MATERIAL;
 
 const BEES_COMPONENT: &str = "net/minecraft/world/item/component/Bees";
@@ -1501,6 +1503,7 @@ pub fn record_attributed_count(
     let key = format!("{owner}#{name}{descriptor}");
     game_init_trace::count_signal(|| format!("worker inert={file_inert} {key}"));
     prelaunch_hold::touch(|| format!("worker count of {owner}#{name}"));
+    let seen = hold_causes::thread_count(&owner, &name, &descriptor, file_inert);
     if is_lifecycle_active() && context_matches(session_id) {
         let recorded = with_active_state(|state| {
             if state.session_id != session_id {
@@ -1526,10 +1529,19 @@ pub fn record_attributed_count(
             Ok(())
         });
         if !matches!(recorded, Err(Fail::Inactive)) {
+            hold_causes::outcome(
+                seen,
+                if recorded.is_ok() {
+                    "counted"
+                } else {
+                    "failed"
+                },
+            );
             return;
         }
     }
-    record_late_count(session_id, mod_ids, key);
+    let late = record_late_count(session_id, mod_ids, key);
+    hold_causes::outcome(seen, if late { "late_count" } else { "no_session" });
 }
 
 /// The activity probe in Java is only advisory. If sealing wins admission
@@ -1950,6 +1962,7 @@ pub fn log_refusal(text: String) {
     prelaunch_hold::touch(|| format!("refusal: {text}"));
     game_init_trace::count_signal(|| "bridge refused".to_owned());
     let recorded = ALREADY_COUNTED.replace(false);
+    hold_causes::refusal(Door::Refused, &text, recorded);
     log_diagnostic(text, recorded, !recorded);
 }
 
@@ -2110,6 +2123,7 @@ impl Drop for StateCall<'_> {
 pub fn log_raised(text: String) {
     prelaunch_hold::touch(|| format!("refusal: {text}"));
     game_init_trace::count_signal(|| "bridge raised".to_owned());
+    hold_causes::refusal(Door::RefusedAgain, &text, true);
     log_diagnostic(text, true, true);
 }
 
@@ -13656,6 +13670,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
     // The state may be out of reach here, and a refused worker call can be a game member's.
     prelaunch_hold::touch(|| message.to_owned());
     game_init_trace::count_signal(|| "refusal outside dispatch".to_owned());
+    hold_causes::refusal(Door::RefusedOutside, message, false);
     if let Some((tag_sid, mod_ids, stage, thread_name)) = off_dispatch_origin() {
         // Stage 1 (B1''', B2, B3, B8): route strictly to the tagged session's durable ledger,
         // never to whatever session happens to be CURRENT_LEDGER.
@@ -13725,6 +13740,24 @@ pub(crate) fn reject(env: &mut JNIEnv, fail: Fail) {
     }
 }
 
+/// [`call`], and how it ended for `fabric_hold_causes`. Nothing in `call` can see that.
+extern "system" fn watched_call<'l>(
+    env: JNIEnv<'l>,
+    bridge: JClass<'l>,
+    id: jint,
+    recv: JObject<'l>,
+    args: JObjectArray<'l>,
+) -> jobject {
+    let Some(watch) = Watch::enter(&env, Some(&recv)) else {
+        return call(env, bridge, id, recv, args);
+    };
+    // SAFETY: the same thread's environment, used only after `call` has returned.
+    let after = unsafe { env.unsafe_clone() };
+    let answer = call(env, bridge, id, recv, args);
+    watch.finish(&after, Some(answer.is_null()));
+    answer
+}
+
 extern "system" fn call<'l>(
     mut env: JNIEnv<'l>,
     bridge: JClass<'l>,
@@ -13734,6 +13767,7 @@ extern "system" fn call<'l>(
 ) -> jobject {
     game_init_trace::crossing(Crossing::Call, id);
     prelaunch_hold::touch(|| format!("bridge call {id}"));
+    hold_causes::crossing(Door::Call, id);
     // Run 26.3's pure callback helpers in Java, with no bridge state borrowed.
     // A method reference can need a live JVM receiver such as an annotation proxy.
     //
@@ -14830,9 +14864,22 @@ extern "system" fn carrier_get_class<'l>(
     );
 }
 
+/// [`get_static`], as [`watched_call`].
+extern "system" fn watched_static<'l>(env: JNIEnv<'l>, class: JClass<'l>, id: jint) -> jobject {
+    let Some(watch) = Watch::enter(&env, Some(&JObject::null())) else {
+        return get_static(env, class, id);
+    };
+    // SAFETY: as in `watched_call`.
+    let after = unsafe { env.unsafe_clone() };
+    let answer = get_static(env, class, id);
+    watch.finish(&after, Some(answer.is_null()));
+    answer
+}
+
 extern "system" fn get_static<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, id: jint) -> jobject {
     game_init_trace::crossing(Crossing::StaticRead, id);
     prelaunch_hold::touch(|| format!("bridge static read {id}"));
+    hold_causes::crossing(Door::StaticRead, id);
     native_object(
         &mut env,
         |s| s.member_text(id),
@@ -14848,6 +14895,23 @@ extern "system" fn get_static<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, id: jint)
     )
 }
 
+/// [`get_field`], as [`watched_call`].
+extern "system" fn watched_field<'l>(
+    env: JNIEnv<'l>,
+    class: JClass<'l>,
+    id: jint,
+    recv: JObject<'l>,
+) -> jobject {
+    let Some(watch) = Watch::enter(&env, Some(&recv)) else {
+        return get_field(env, class, id, recv);
+    };
+    // SAFETY: as in `watched_call`.
+    let after = unsafe { env.unsafe_clone() };
+    let answer = get_field(env, class, id, recv);
+    watch.finish(&after, Some(answer.is_null()));
+    answer
+}
+
 extern "system" fn get_field<'l>(
     mut env: JNIEnv<'l>,
     _c: JClass<'l>,
@@ -14856,6 +14920,7 @@ extern "system" fn get_field<'l>(
 ) -> jobject {
     game_init_trace::crossing(Crossing::FieldRead, id);
     prelaunch_hold::touch(|| format!("bridge field read {id}"));
+    hold_causes::crossing(Door::FieldRead, id);
     native_object(
         &mut env,
         |s| s.member_text(id),
@@ -14937,6 +15002,8 @@ extern "system" fn count_and_refuse<'l>(
     site: JString<'l>,
 ) -> jobject {
     prelaunch_hold::touch(|| "a counted and refused member".into());
+    // The body runs again when a class had to be initialized first.
+    let named = Cell::new(false);
     worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         let text = retrying(env, |s, env| {
             let owner: String = env.get_string(&owner)?.into();
@@ -14948,6 +15015,9 @@ extern "system" fn count_and_refuse<'l>(
                 name: name.clone(),
                 descriptor: desc.clone(),
             };
+            if !named.replace(true) {
+                hold_causes::count_refused(&member);
+            }
             s.backend.note_poi_map_exposed(&member);
             s.backend.note_holder_rebinding(&member, true);
             s.backend.host().note_used_unknown_value(&member);
@@ -15101,6 +15171,7 @@ extern "system" fn refuse_constructor(
     parent: JString,
 ) -> jobject {
     prelaunch_hold::touch(|| format!("refused constructor {id}"));
+    hold_causes::constructor(id);
     worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         // The count is taken under the borrow. The exception is built after it,
         // since its constructor logs the refusal through a native.
@@ -15644,7 +15715,7 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
         native(
             "call",
             "(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
-            call as *mut std::ffi::c_void,
+            watched_call as *mut std::ffi::c_void,
         ),
         native(
             "linkVirtual",
@@ -15729,7 +15800,7 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
         native(
             "getStatic",
             "(I)Ljava/lang/Object;",
-            get_static as *mut std::ffi::c_void,
+            watched_static as *mut std::ffi::c_void,
         ),
         native(
             "storeSchemaFlag",
@@ -15744,7 +15815,7 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
         native(
             "getField",
             "(ILjava/lang/Object;)Ljava/lang/Object;",
-            get_field as *mut std::ffi::c_void,
+            watched_field as *mut std::ffi::c_void,
         ),
         native(
             "refuse",

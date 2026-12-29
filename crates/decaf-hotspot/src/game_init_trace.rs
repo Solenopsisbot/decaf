@@ -15,15 +15,17 @@
 //!   scanned or not. Only a class unloaded in between escapes it.
 //! - The order of the names within one sample is not known.
 
+use crate::bridge::hold_causes::{Cause, Causes, Seen};
 use crate::facts::Facts;
 use horizon_native_java::MethodRef;
 use horizon_native_java::cow_io::FilesChange;
 use jni::JNIEnv;
+use jni::objects::JObject;
 use jni::sys::{jclass, jint};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -42,6 +44,8 @@ const PATHS: usize = 256;
 const TEXT: usize = 512;
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// How many traces were started.
+static TRACES: AtomicU64 = AtomicU64::new(0);
 static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
 static BOOTSTRAP: Mutex<Option<FilesChange>> = Mutex::new(None);
 
@@ -192,6 +196,7 @@ struct Trace {
     java_signal: Option<(usize, String)>,
     count_signals: std::collections::BTreeMap<(usize, String), u64>,
     signals_dropped: u64,
+    causes: Causes,
     scanning: Duration,
     closed: bool,
 }
@@ -217,6 +222,7 @@ impl Trace {
             java_signal: None,
             count_signals: Default::default(),
             signals_dropped: 0,
+            causes: Causes::new(TRACES.fetch_add(1, Ordering::Relaxed)),
             scanning: Duration::ZERO,
             closed: false,
         }
@@ -403,6 +409,8 @@ impl Trace {
             "count_signals": self.count_signals.iter().map(|((at, why), n)| json!({
                 "stage": stage(*at), "reason": why, "count": n
             })).collect::<Vec<_>>(),
+            // `hold_causes::report` moves this to a report of its own.
+            "hold_triggers": self.causes.json(&self.stages, &member),
             "crossings": self.crossings.iter().map(|row| json!({
                 "stage": stage(row.stage),
                 "route": row.id,
@@ -538,6 +546,33 @@ pub(crate) fn count_signal(why: impl FnOnce() -> String) {
     }
 }
 
+/// Whether triggers are recorded now.
+#[inline]
+pub(crate) fn recording() -> bool {
+    on()
+}
+
+/// Something set the latch, or would have (`bridge/hold_causes.rs`).
+pub(crate) fn hold_cause(cause: &Cause) -> Seen {
+    let mut trace = trace();
+    let Some(trace) = trace.as_mut() else {
+        return Seen::default();
+    };
+    let stage = trace.stage_now();
+    trace
+        .causes
+        .add(stage, trace.phase, trace.facts.as_deref(), cause)
+}
+
+/// How a recorded trigger ended, also after the window closed.
+pub(crate) fn hold_outcome(seen: Seen, receiver: Option<&str>, outcome: &'static str) {
+    if let Some(trace) = trace().as_mut() {
+        trace
+            .causes
+            .finish(seen, trace.facts.as_deref(), receiver, outcome);
+    }
+}
+
 /// Java asked the bridge for route `id`.
 #[inline]
 pub(crate) fn crossing(kind: Crossing, id: jint) {
@@ -620,6 +655,33 @@ fn environment(env: &JNIEnv) -> Result<*mut c_void, String> {
         })
         .clone()
         .map(|jvmti| jvmti as *mut c_void)
+}
+
+/// The signature of `object`'s class. It runs no Java and initializes nothing.
+pub(crate) fn class_signature(env: &JNIEnv, object: &JObject) -> Option<String> {
+    let jvmti = environment(env).ok()?;
+    let class = env.get_object_class(object).ok()?;
+    let mut text: *mut c_char = std::ptr::null_mut();
+    // SAFETY: the function numbers are `read_classes`'s, and each is checked before its use.
+    // `class` is a live local reference, and JVMTI's terminated string is read before it is freed.
+    let name = unsafe {
+        let table = *(jvmti as *const *const *const c_void);
+        let (free, signature) = (*table.add(47 - 1), *table.add(48 - 1));
+        if free.is_null() || signature.is_null() {
+            None
+        } else {
+            let free = std::mem::transmute::<*const c_void, Deallocate>(free);
+            let signature = std::mem::transmute::<*const c_void, GetClassSignature>(signature);
+            let error = signature(jvmti, class.as_raw(), &mut text, std::ptr::null_mut());
+            (error == 0 && !text.is_null()).then(|| {
+                let name = CStr::from_ptr(text).to_string_lossy().into_owned();
+                free(jvmti, text.cast());
+                name
+            })
+        }
+    };
+    let _ = env.delete_local_ref(class);
+    name
 }
 
 type GetLoadedClasses = unsafe extern "system" fn(*mut c_void, *mut jint, *mut *mut jclass) -> jint;

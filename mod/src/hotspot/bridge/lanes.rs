@@ -2,6 +2,7 @@
 //! descriptor. No descriptor parsing, JNI object reads or heap argument
 //! buffers are needed for a warm primitive/handle call.
 
+use super::hold_causes::{self, Door, Watch};
 use super::{
     Backend, Fail, Produced, State, native_call, native_object, null_receiver, object_for_id,
 };
@@ -194,15 +195,23 @@ pub(super) fn invoke<const N: usize>(
 macro_rules! lane {
     ($scalar:ident, $object:ident; $($arg:ident),*) => {
         extern "system" fn $scalar(mut env: JNIEnv, _class: JClass, id: jint, recv: jlong, $($arg: jlong),*) -> jlong {
+            let watch = Watch::enter(&env, None);
             super::prelaunch_hold::touch(|| format!("bridge lane {id}"));
-            native_call(&mut env, 0, |s| s.member_text(id), |s, env| {
+            hold_causes::crossing(Door::Lane, id);
+            let answer = native_call(&mut env, 0, |s| s.member_text(id), |s, env| {
                 invoke(s, Some(env), id, recv, [$($arg),*])
-            })
+            });
+            if let Some(watch) = watch {
+                watch.finish(&env, None);
+            }
+            answer
         }
 
         extern "system" fn $object(mut env: JNIEnv, _class: JClass, id: jint, recv: jlong, $($arg: jlong),*) -> jobject {
+            let watch = Watch::enter(&env, None);
             super::prelaunch_hold::touch(|| format!("bridge object lane {id}"));
-            native_object(&mut env, |s| s.member_text(id), |s, env| {
+            hold_causes::crossing(Door::ObjectLane, id);
+            let answer = native_object(&mut env, |s| s.member_text(id), |s, env| {
                 // Binds models, checks the route and notes it (w1220 P5 re-check, R-P1-2).
                 let route = s.enter_object_lane(id)?;
                 let args = [$($arg),*];
@@ -523,7 +532,11 @@ macro_rules! lane {
                 }
                 // The receiver arrives as its handle ID (0 for a static field).
                 Ok(super::produced(s, &route, id, Some(recv), answer))
-            })
+            });
+            if let Some(watch) = watch {
+                watch.finish(&env, Some(answer.is_null()));
+            }
+            answer
         }
     }
 }

@@ -330,6 +330,25 @@ report only and does not decide when the held bootstrap effects are applied.
 | `bootstrap_pass_changed` | Virtual paths the interpreter's bootstrap pass changed or marked |
 | `gaps` | What was not scanned or read, and what no sample can show |
 
+The same flag adds `fabric_hold_causes`: every distinct cause that sets the Rust latch of the bootstrap
+hold, or would if it were still clear (`crates/decaf-hotspot/src/bridge/hold_causes.rs`). It is report
+only and covers selection and `preLaunch`, workers included.
+
+| Field | Meaning |
+|---|---|
+| `rust` | One row for each stage, `door`, `detail`, `thread` and `member`, in first-seen order. `count` is how often |
+| `door`, `detail` | Where the latch is set, and the operand tier of a count or the kind of a refusal. One refused call can have a row at several doors |
+| `thread` | `dispatch`, `task_window`, `mod_worker`, or `unbound` (also a mod worker's first crossing) |
+| `member` | A route's member, a compiled call's target, or a refusal's leading member if its class is the JDK's or a shim's. Otherwise null: no argument or message text is kept |
+| `receivers` | The receiver's class if it is the JDK's or a shim's, else `other_class`. A lane has only a `handle` |
+| `outcomes` | What the native did: `object`, `null_or_void`, `raised`, `counted` and so on. For a `file_inert` count it is not the mod's answer. `outcomes_unseen` triggers gave none |
+| `by_stage` | The `seq` of each new Rust row and each new Java reason (`fabric_first_game_touch.reasons`). `closed_by` says which latches have a cause by the end of that stage |
+| `gaps` | `java_complete` false means that `rust` or `none` in `closed_by` is not certain |
+
+`fabric_first_game_touch.outcomes` says how a counted `getClassNode` ended, with the provider's class,
+and which delayed tasks were scheduled, with the task's and the pool's class, and whether selection
+waited for them.
+
 The same flag adds `fabric_entity_factory_refusals`: the first 64 refused calls of
 `EntityType$Builder.of` and `createNothing`, in the same slots, and the total. `check` is the first
 check that failed and `owner` the class it was about (null for a check of the whole selection or

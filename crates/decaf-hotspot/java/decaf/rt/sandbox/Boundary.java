@@ -1814,6 +1814,8 @@ public final class Boundary {
 
         private Object guarded(Object[] args) throws Throwable {
             Object receiver = isStatic ? null : args[0];
+            // For the report only: a counted class-node request, which runs as written below.
+            boolean countedNode = false;
             if (owner.equals("java/util/Timer") && receiver instanceof java.util.Timer timer)
                 return ModThreads.timerCall(timer, name, originalArray, args);
             if (owner.equals("java/lang/Thread") && receiver instanceof Thread t) {
@@ -2425,6 +2427,7 @@ public final class Boundary {
                         && !DecafNames.isDecafName(className) && !DecafNames.unsupportedMixinBytes(className)
                         && gameOrShimBytes(lookup.lookupClass().getClassLoader(), className)) {
                     countInert(owner, name, desc);
+                    countedNode = true;
                 }
             } else if (owner.equals("org/apache/commons/lang3/SystemUtils")) {
                 String key = switch (name) {
@@ -2675,7 +2678,21 @@ public final class Boundary {
                 countInert(owner, name, desc);
                 countedClassLookup = true;
             }
-            Object answer = (Object) originalArray.invokeExact(args);
+            Object answer;
+            try {
+                answer = (Object) originalArray.invokeExact(args);
+            } catch (Throwable thrown) {
+                if (countedNode) {
+                    GameTouch.outcome(owner + "#" + name, receiver.getClass(),
+                            thrown instanceof ClassNotFoundException ? "class_not_found"
+                            : thrown instanceof decaf.rt.Refused ? "refused"
+                            : thrown instanceof java.io.IOException ? "io_exception" : "other_throwable");
+                }
+                throw thrown;
+            }
+            if (countedNode) {
+                GameTouch.outcome(owner + "#" + name, receiver.getClass(), answer == null ? "null" : "class_node");
+            }
             if (receiver instanceof Field field && name.equals("get")
                     && MixinNodes.models(field.getDeclaringClass(), field.getName())) {
                 answer = MixinNodes.exposed(answer, args[1]);

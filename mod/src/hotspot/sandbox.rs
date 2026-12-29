@@ -1,6 +1,7 @@
 //! JNI entry points for rewritten JDK sites. Reuse the interpreter's host and
 //! virtual filesystem, including its count keys and persistent file state.
 
+use crate::hotspot::bridge::hold_causes;
 use crate::hotspot::bridge::prelaunch_hold;
 use crate::hotspot::{bridge, facts::split_method, game_init_trace};
 use crate::hotspot::native;
@@ -1036,10 +1037,12 @@ fn counted<'l>(
     before: impl FnOnce(&mut bridge::State, &mut JNIEnv<'l>, &MethodRef) -> Result<(), bridge::Fail>,
 ) -> i32 {
     let t0 = crate::hotspot::scale::bridge_prof::enabled().then(std::time::Instant::now);
+    let seen = std::cell::Cell::new(hold_causes::Seen::default());
     let out = bridge::worker_boundary(&mut env, 0, |env| {
         let Ok(call) = member(env, owner, name, desc) else {
             // Nothing says what was skipped.
             prelaunch_hold::touch(|| "a counted call without a name".into());
+            seen.set(hold_causes::unnamed_count());
             return 0;
         };
         let tier = match &effect {
@@ -1047,6 +1050,7 @@ fn counted<'l>(
             FileEffect::Inert => None,
         };
         let permit = prelaunch_hold::counted(env, &call, tier);
+        seen.set(prelaunch_hold::count_seen(&call, tier));
         let body = |s: &mut bridge::State| {
             // A failed receiver lookup must not bypass the normal count or its effects.
             let compared = s.host().compared_numbers();
@@ -1102,6 +1106,7 @@ fn counted<'l>(
             }
         }
     });
+    hold_causes::count_shape(&env, seen.get(), out);
     if let Some(t0) = t0 {
         crate::hotspot::scale::bridge_prof::record_sandbox_count(t0.elapsed().as_nanos() as u64);
     }
@@ -1123,7 +1128,8 @@ extern "system" fn count_audited<'l>(
     property_set: jni::sys::jboolean,
     mixins: JObjectArray<'l>,
 ) -> jni::sys::jstring {
-    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    let seen = std::cell::Cell::new(hold_causes::Seen::default());
+    let out = native::boundary(&mut env, std::ptr::null_mut(), |env| {
         let Ok(call) = member(env, owner, name, desc) else {
             return std::ptr::null_mut();
         };
@@ -1144,6 +1150,7 @@ extern "system" fn count_audited<'l>(
         })();
         // The audit is about files. The entrypoint it skips may still have used the game.
         let permit = prelaunch_hold::counted(env, &call, None);
+        seen.set(prelaunch_hold::count_seen(&call, None));
         let Some((answer, verdict)) = with_model(env, |s| {
             s.with_held_effects(permit, |_| ());
             let digest = s.facts_digest().map(str::to_owned);
@@ -1175,7 +1182,9 @@ extern "system" fn count_audited<'l>(
                 .map(|s| s.into_raw())
                 .unwrap_or(std::ptr::null_mut()),
         }
-    })
+    });
+    hold_causes::audit_answer(&env, seen.get(), out.is_null());
+    out
 }
 
 extern "system" fn model<'l>(

@@ -47,6 +47,8 @@ public final class GameTouch {
     static final int TEXT = 512;
     /** Distinct reasons kept. */
     static final int REASONS = 1024;
+    /** Distinct outcomes kept. */
+    static final int OUTCOMES = 256;
 
     /** What a row's kind column says, by {@link #kind}. */
     private static final String[] KINDS = {"minecraft", "mojang", "fabric_api", "fabric_loader", "other"};
@@ -121,6 +123,9 @@ public final class GameTouch {
     /** Each distinct "door, tab, subject", in order, with the stage it was first seen in. */
     private static final LinkedHashMap<String, Integer> reasons = new LinkedHashMap<>();
     private static long reasonsDropped;
+    /** How often each "stage number, tab, what, tab, class, tab, outcome" was seen, in order. */
+    private static final LinkedHashMap<String, Integer> outcomes = new LinkedHashMap<>();
+    private static long outcomesDropped;
 
     /**
      * Forget any earlier launch's rows and record from here on, in {@code stage}. Call it on the
@@ -136,6 +141,8 @@ public final class GameTouch {
             unread = 0;
             reasons.clear();
             reasonsDropped = 0;
+            outcomes.clear();
+            outcomesDropped = 0;
             stages.add(bounded(stage));
             // A signal set before this trace: only its first cause is known.
             String earlier = cause;
@@ -256,6 +263,56 @@ public final class GameTouch {
             }
         }
         return rows.toArray(String[]::new);
+    }
+
+    /**
+     * How the calls and tasks that {@link #outcome} names ended, in first-seen order, or none if
+     * {@link #start} never ran.
+     *
+     * <pre>
+     * gap      outcomes_dropped  count
+     * outcome  stage label  what  class  outcome  count
+     * </pre>
+     */
+    public static String[] outcomes() {
+        if (!used) return new String[0];
+        var rows = new ArrayList<String>();
+        synchronized (LOCK) {
+            if (outcomesDropped != 0) rows.add("gap\toutcomes_dropped\t" + outcomesDropped);
+            for (var entry : outcomes.entrySet()) {
+                String key = entry.getKey();
+                int tab = key.indexOf('\t');
+                rows.add("outcome\t" + stages.get(Integer.parseInt(key.substring(0, tab))) + key.substring(tab)
+                        + "\t" + entry.getValue());
+            }
+        }
+        return rows.toArray(String[]::new);
+    }
+
+    /**
+     * Report only: {@code what} ended as {@code outcome}, both Decaf's own words or a member's name,
+     * never text a mod passed. {@code type} is the class it was about, or null. It sets no signal.
+     */
+    static void outcome(String what, Class<?> type, String outcome) {
+        if (!on) return;
+        String name = "-";
+        if (type != null) {
+            // A hidden class's name ends in an address, which differs in every launch.
+            name = type.getName();
+            int slash = name.indexOf('/');
+            if (slash >= 0) name = name.substring(0, slash);
+        }
+        String row = bounded(what).concat("\t").concat(bounded(name)).concat("\t").concat(bounded(outcome));
+        synchronized (LOCK) {
+            if (!on) return;
+            String key = number(stages.size() - 1).concat("\t").concat(row);
+            Integer count = outcomes.get(key);
+            if (count == null && outcomes.size() == OUTCOMES) {
+                outcomesDropped++;
+                return;
+            }
+            outcomes.put(key, count == null ? 1 : count + 1);
+        }
     }
 
     /** Whether a call's names still matter to the signal or the trace. */

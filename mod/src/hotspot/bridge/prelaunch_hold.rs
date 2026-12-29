@@ -143,11 +143,13 @@ fn untouched(env: &mut JNIEnv) -> bool {
         Ok(None) => true,
         Ok(Some(reason)) => {
             touch(|| reason);
+            super::hold_causes::java_latch(true);
             false
         }
         // A runtime without the method, or one that failed, proves nothing.
         Err(error) => {
             touch(|| format!("GameTouch.possible() did not answer: {error}"));
+            super::hold_causes::java_latch(false);
             false
         }
     }
@@ -198,6 +200,7 @@ fn indexed_resource(call: &MethodRef) -> bool {
 pub(crate) fn file(env: &mut JNIEnv, call: &MethodRef) -> Permit {
     if !plain_jdk(call) && !indexed_resource(call) {
         touch(|| format!("model of {}#{}", call.owner, call.name));
+        super::hold_causes::model(call);
     }
     keep_if_untouched(env)
 }
@@ -211,6 +214,15 @@ pub(crate) fn counted(env: &mut JNIEnv, call: &MethodRef, tier: Option<OperandTi
         touch(|| format!("count of {}#{}", call.owner, call.name));
     }
     keep_if_untouched(env)
+}
+
+/// Record a count for the report if [`counted`] would call it a possible game use. Decides nothing.
+pub(crate) fn count_seen(call: &MethodRef, tier: Option<OperandTier>) -> super::hold_causes::Seen {
+    if harmless_count(call, tier) {
+        super::hold_causes::Seen::default()
+    } else {
+        super::hold_causes::count(call, tier)
+    }
 }
 
 /// Selection is done (`opened`) or failed. Hold the bootstrap pass's effects if `pass` says the

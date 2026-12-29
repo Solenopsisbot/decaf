@@ -134,9 +134,20 @@ pub(crate) fn report(env: &mut JNIEnv) -> Value {
             _ => gaps.push(columns.join(" ")),
         }
     }
+    let mut outcomes = Vec::new();
+    for row in trace_rows(env, "outcomes") {
+        let columns: Vec<_> = row.split('\t').collect();
+        match columns[..] {
+            ["outcome", stage, what, class, outcome, count] => outcomes.push(json!({
+                "stage": stage, "what": what, "class": class, "outcome": outcome,
+                "count": count.parse::<u64>().ok(),
+            })),
+            _ => gaps.push(columns.join(" ")),
+        }
+    }
     let errors = ERRORS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     json!({"first": first, "touches": touches, "stages": stages, "gaps": gaps,
-           "window": window, "reasons": signals, "errors": errors})
+           "window": window, "reasons": signals, "outcomes": outcomes, "errors": errors})
 }
 
 fn trace_rows(env: &mut JNIEnv, method: &str) -> Vec<String> {

@@ -20978,6 +20978,24 @@ public class Main {
         assert_eq!(plain[field], with[field], "{field}");
     }
     assert!(plain.get("fabric_game_initialization").is_none(), "{plain}");
+    assert!(plain.get("fabric_hold_causes").is_none(), "{plain}");
+    // The slot's silent use is a cause of Java's, placed in the same stage as Rust's rows.
+    let causes = &with["fabric_hold_causes"];
+    assert!(causes["rust"].is_array(), "{causes}");
+    assert_eq!(causes["gaps"]["java_reasons_unplaced"], 0, "{causes}");
+    let slot = causes["by_stage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["stage"] == "slot 0 preLaunch demo.Main")
+        .unwrap_or_else(|| panic!("{causes}"));
+    assert!(!slot["java"].as_array().unwrap().is_empty(), "{causes}");
+    assert!(
+        with["fabric_game_initialization"]
+            .get("hold_triggers")
+            .is_none(),
+        "{with}"
+    );
 
     assert!(plain.get("fabric_first_game_touch").is_none());
     let touch = &with["fabric_first_game_touch"];

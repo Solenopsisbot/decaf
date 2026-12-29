@@ -147,6 +147,31 @@ public final class GameTouchProbe {
         same(touch("net/minecraft/Overflow")[5], "(more than " + GameTouch.STAGES + " stages)", "overflow stage");
     }
 
+    private static void outcomes() {
+        GameTouch.start("before open");
+        // An earlier signal leaves its cause here.
+        int reasons = GameTouch.reasons().length;
+        GameTouch.outcome("asked", GameTouchProbe.class, "found");
+        GameTouch.outcome("asked", GameTouchProbe.class, "found");
+        GameTouch.outcome("asked", null, "missing");
+        GameTouch.stage("slot 0");
+        Runnable hidden = () -> {};
+        GameTouch.outcome("asked", hidden.getClass(), "found");
+        String[] rows = GameTouch.outcomes();
+        same(rows.length, 3, "one row for each stage, class and outcome");
+        same(rows[0], "outcome\tbefore open\tasked\t" + GameTouchProbe.class.getName() + "\tfound\t2", "counted");
+        same(rows[1], "outcome\tbefore open\tasked\t-\tmissing\t1", "no class");
+        same(rows[2].startsWith("outcome\tslot 0\tasked\t" + GameTouchProbe.class.getName() + "$$Lambda"), true,
+                "a hidden class");
+        same(rows[2].contains("/"), false, "no address in a hidden class's name");
+        same(GameTouch.reasons().length, reasons, "an outcome is no reason");
+        for (int i = 0; i < GameTouch.OUTCOMES; i++) GameTouch.outcome("n" + i, null, "x");
+        same(GameTouch.outcomes()[0], "gap\toutcomes_dropped\t3", "outcomes are bounded");
+        GameTouch.stop();
+        GameTouch.outcome("late", null, "x");
+        same(GameTouch.outcomes().length, GameTouch.OUTCOMES + 1, "nothing after stop");
+    }
+
     private static void threads() throws InterruptedException {
         GameTouch.start("threads");
         var go = new CountDownLatch(1);
@@ -175,6 +200,7 @@ public final class GameTouchProbe {
 
     public static void main(String[] args) throws Exception {
         offByDefault();
+        outcomes();
         stickyAcrossStages();
         kinds();
         sources();
