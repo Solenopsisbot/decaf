@@ -354,6 +354,20 @@ An operand is `registry`, `id`, `key`, `placeholder` (the counted call that made
 has no row, so the list is not a full log of writes. The first 512 rows are kept. `attempts`,
 `counted`, `refused` and `threw` count every call.
 
+It also adds `fabric_vec3_corners`: why a `Vec3` a mod built from three numbers, or a read of one, was
+left to the host (`crates/decaf-hotspot/src/bridge/vec3_trace.rs`). It holds counts, slots and fixed
+words only, no name or number of a mod's, and takes no stack.
+
+| Field | Meaning |
+|---|---|
+| `rows`, `by_slot` | The first 64 unanswered calls in order, and every one counted by slot |
+| `reason` | The check that left the call to the host. `closed`: a mod wrote past the bridge earlier. `gate_...`: the Mixins on `Vec3`. `not_proven`: a counted number came before, and `ShapeTurns` did not prove this corner. `numbers_not_known`: a read of an object with no numbers |
+| `numbers` | For that last reason, what became of the numbers: the constructor's own `reason`, `lost_to_...`, or `constructor_not_seen` (made another way) |
+| `proof` | For `not_proven`, the `check` that failed. `found` is the kind of class at an unexpected frame. `detail` is the state of a pinned file, or why the caller's call was not proved: an operand, `scan_stopped_at_...` before it, `caller_not_scanned`, or `no_turn_at_this_offset` |
+| `closed` | The slot the module closed in. `by` is the kind of write when the classes defined hold only one, else `one_of_several_kinds`: the bridge is not told which instruction ran |
+| `known_then_lost` | Known objects whose numbers were forgotten, by cause |
+| `shape_turns` | What `decaf.rt.ShapeTurns` found: how each scanned caller's initializer ended (`caller`), its turns (`site`), the proofs asked, proved and refused, and the write instructions in the classes defined (`write`) |
+
 ### Declaring a client (experiment)
 
 `run --kind fabric-client` is never declared by default. `--fabric-tmpdir /tmp` declares it when a
@@ -1379,13 +1393,38 @@ bytes. Otherwise the call is counted as before.
   names the mixins known to be on it. One on `FileUtil` refuses only `getRootResource`.
 - Two mixins on `ModNioPackResources` are followed, only with their pinned bytes and a certain selection: Fusion 1.3.17's
   `ModNioPackResourcesMixin` and CreativeCore 2.14.25's `ModNioResourcePackAccessor`. The class keeps the interface and
-  the methods Mixin made. Fusion's handler runs where Mixin calls it, on the mod's root paths. It returns them unchanged
-  when no root has a `pack.mcmeta`. Otherwise it reads the game's `ResourceMetadata`, which has no answer, and `create`
-  fails. Any other difference between the woven and the pinned class refuses it.
+  the methods Mixin made. Fusion's handler runs where Mixin calls it, on the mod's root paths. Any other difference between
+  the woven and the pinned class refuses it.
+- Fusion's handler reads each root's `pack.mcmeta` with `ResourceMetadata.fromJsonStream` and asks for Fusion's section.
+  `PackMetadataGson` runs the two 26.3 bodies for these two calls alone: one strict JSON value, read with the game's own
+  Gson, and the stream closed after it. The exceptions are the game's, and Fusion catches them or not. Without a `fusion`
+  key the answer is `Optional.empty()`, as the game never asks for the codec then, and the roots stay unchanged.
+- A `fusion` key counts and refuses at `getSection`, also when its value is null: the game would run Fusion's codec. So
+  does, at `fromJsonStream` and before the read, a Mixin on `ResourceMetadata`, `MetadataSectionType`, `GsonHelper` or
+  Fusion's section class, other bytes of that class, another Gson, or a stream that is not from a mod's root.
+- Fusion's section class is initialized as on Fabric. Its `new MetadataSectionType` still counts, once.
 - **Nothing delivers the pack.** The game's pack repository never sees it, so `create` still counts once for each pack it
   answers. A `null` answer has nothing to deliver and does not count.
 - `location()` counts and refuses: the `PackLocationInfo` is not built. `getMetadataSection` and the default icon and
   metadata still reach counted Fabric or game calls.
+
+### Built-in packs on a sub-path
+
+PuzzlesLib 26.3.19 registers a mod's data pack with `ResourceLoader.registerBuiltinPack(id, subPath, container, name,
+activation)`. Resource Loader 3.1.2 has this method and 3.0.4, which the pinned shims come from, does not. The call would
+be a `NoSuchMethodError`. `BuiltinPacks.java` replaces such a direct call when the module's three classes and the shim
+of `ResourceLoader` have their pinned bytes. Any other call to it, and the overload without a name, stay as they were.
+
+- The answer is whether Fabric's own `ModNioPackResources.create` makes a client or a server pack ("Pack folders" above),
+  asked in Fabric's order. What it throws or refuses reaches the mod. Finding a namespace in the folder first would not be enough.
+- With Fusion, a mod whose root has a `pack.mcmeta` is answered when that file has no `fusion` key ("Pack folders" above).
+  Enchanting Infuser is one. What the handler throws comes before Fabric's answer, and reaches the mod.
+- **Nothing delivers the pack.** The call counts once for each pack made, besides `create`'s own count. `false` has nothing to
+  deliver.
+- It counts and refuses for a null, a mod's own container, roots which are not a jar's, and any name but an unstyled
+  literal: Fabric's set takes the name's hash, which can run a mod's code.
+- So does a Mixin or class tweaker on `ResourceLoader`, its entry record or the literal's classes. On `ResourceLoaderImpl`
+  only CristelLib 3.1.13's mixin passes, with its pinned bytes: it hooks the end of `registerBuiltinResourcePacks`.
 
 ### Voice Chat's pack source
 

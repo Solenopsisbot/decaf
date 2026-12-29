@@ -7960,6 +7960,9 @@ fn counted_uniform_loot_fields_register_fresh_builders_and_refuse_data() {
 import decaf.rt.Bridge;
 public final class LootTransport {
     private static int route(String owner) {
+        if (owner.equals("TrunkPlacer"))
+            return Bridge.declaredRoute("net/minecraft/world/level/levelgen/feature/trunkplacers/TrunkPlacer",
+                    "trunkPlacerParts", "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P3;");
         if (owner.equals("LootItemConditionalFunction"))
             return Bridge.declaredRoute("net/minecraft/world/level/storage/loot/functions/" + owner,
                     "commonFields", "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P1;");
@@ -7999,6 +8002,8 @@ public final class LootTransport {
             "probe/LootFields.java",
             &format!(
                 r#"package probe;
+import com.mojang.datafixers.Products.P3;
+import net.minecraft.world.level.levelgen.feature.trunkplacers.TrunkPlacer;
 import com.mojang.datafixers.Products.P4;
 import com.mojang.datafixers.Products.P1;
 import net.minecraft.world.level.storage.loot.functions.LootItemConditionalFunction;
@@ -8013,6 +8018,16 @@ import fixture.LootTransport;
 import net.minecraft.world.level.storage.loot.entries.SingleEntryContainerBase;
 @SuppressWarnings({{"rawtypes", "unchecked"}})
 public class LootFields {{
+    private record Trunk(int base, int a, int b) {{}}
+    private abstract static class Tree extends TrunkPlacer {{
+        Tree() {{ super(0, 0, 0); }}
+        static P3<Mu<Trunk>, Integer, Integer, Integer> parts(Instance<?> instance) {{
+            return (P3) trunkPlacerParts((Instance) instance);
+        }}
+    }}
+    private static MapCodec<Trunk> tree() {{
+        return RecordCodecBuilder.mapCodec(i -> Tree.parts(i).apply(i, Trunk::new));
+    }}
     private static final String SINGLE = "SingleEntryContainerBase";
     private static final String BASE = "UniformContainerBase";
     private record Entry(String item, int weight, int quality, Optional<?> condition, Optional<?> modifier) {{}}
@@ -8080,6 +8095,30 @@ public class LootFields {{
             "{report}"
         );
     }
+    let trunk = "TrunkPlacer#trunkPlacerParts";
+    let report = launch(
+        "trunk_registration",
+        r#"
+        var first = Tree.parts(i);
+        var second = Tree.parts(i);
+        if (first == second || first.getClass() != P3.class)
+            throw new AssertionError("shared or foreign trunk product");
+        for (Object field : java.util.Set.of(first.t1(), first.t2(), first.t3(),
+                second.t1(), second.t2(), second.t3()))
+            if (field.getClass() != RecordCodecBuilder.class) throw new AssertionError("builder");
+        if (LootTransport.boxed("TrunkPlacer", i).getClass() != P3.class
+                || LootTransport.lane("TrunkPlacer", i).getClass() != P3.class)
+            throw new AssertionError("ABI");
+        if (!tree().getClass().getName().equals("com.mojang.serialization.codecs.RecordCodecBuilder$2"))
+            throw new AssertionError("parent record");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let calls = hotspot_counts(&report);
+    assert_eq!(calls.len(), 1, "{report}");
+    assert!(calls[0].0.contains(trunk), "{report}");
+    assert_eq!(calls[0].1, 5, "{report}");
     let common = "LootItemConditionalFunction#commonFields";
     let report = launch(
         "conditional_registration",
@@ -8119,6 +8158,39 @@ public class LootFields {{
     text.push(b'\n');
     fs::write(&changed, text).unwrap();
     for (name, code, member, surface) in [
+        ("trunk_unpinned", "Tree.parts(i);", trunk, &changed),
+        ("trunk_null", "Tree.parts(null);", trunk, &facts),
+        (
+            "trunk_lane_wrong",
+            r#"LootTransport.lane("TrunkPlacer", new Object());"#,
+            trunk,
+            &facts,
+        ),
+        (
+            "trunk_wrong",
+            r#"LootTransport.boxed("TrunkPlacer", new Object());"#,
+            trunk,
+            &facts,
+        ),
+        (
+            "trunk_keys",
+            "tree().keys(JavaOps.INSTANCE).toList();",
+            trunk,
+            &facts,
+        ),
+        ("trunk_name", "tree().toString();", trunk, &facts),
+        (
+            "trunk_decode",
+            "tree().codec().parse(JavaOps.INSTANCE, java.util.Map.of());",
+            trunk,
+            &facts,
+        ),
+        (
+            "trunk_encode",
+            "tree().codec().encodeStart(JavaOps.INSTANCE, new Trunk(1, 2, 3));",
+            trunk,
+            &facts,
+        ),
         (
             "conditional_unpinned",
             "LootFunction.fields(i);",

@@ -481,7 +481,7 @@ macro_rules! lane {
                     }
                     return Ok(Produced::StreamCodec(answer, Arc::clone(&route.result), captures));
                 }
-                if matches!(route.member.name.as_str(), "uniformFields" | "commonFields" | "settingsCodec") && recv == 0
+                if matches!(route.member.name.as_str(), "uniformFields" | "commonFields" | "settingsCodec" | "trunkPlacerParts") && recv == 0
                     && let [instance] = args.as_slice()
                     && let Some(result) = s.counted_record_fields(env, &route, *instance, &answer)?
                 {

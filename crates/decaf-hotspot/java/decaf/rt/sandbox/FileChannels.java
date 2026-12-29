@@ -19,7 +19,9 @@ import java.nio.charset.CharsetEncoder;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -51,7 +53,8 @@ import java.util.Set;
  * <li>{@code write(ByteBuffer)} writes all its bytes through the stand-in, as a blocking file
  *     channel does, and returns their count;</li>
  * <li>{@code position()} is the bytes read or written so far, which is the channel's position
- *     when nothing else moved it (nothing else can: every other member is counted);</li>
+ *     while nothing else moved it. A skipped call that would have moved it leaves it unknown for
+ *     good ({@link #skipped}), and what depends on it is counted from then on;</li>
  * <li>{@code close} closes the stand-in; a read or write after it throws
  *     {@code ClosedChannelException}, a read on a write channel
  *     {@code NonReadableChannelException} and the reverse {@code NonWritableChannelException},
@@ -91,13 +94,15 @@ final class FileChannels {
             if (!(option instanceof StandardOpenOption standard)) return counted("open", OPEN, FileChannel.class, args);
             set.add(standard);
         }
+        // From here on every operand is the JDK's own, and `args[1]` was read once: the open
+        // reaches `path` and nothing else, whatever the options do to it (`countedAt`).
         // JDK 25 (`FileChannelImpl` via `UnixChannelFactory`): neither READ nor WRITE nor APPEND
         // means READ. Read-only: READ alone (CREATE and the like are ignored when only reading,
         // but are not modelled here). Write-only: WRITE with any of CREATE, CREATE_NEW,
         // TRUNCATE_EXISTING.
         boolean readOnly = set.isEmpty() || set.equals(EnumSet.of(StandardOpenOption.READ));
         boolean writeOnly = set.contains(StandardOpenOption.WRITE) && WRITE_EXTRAS.containsAll(without(set));
-        if (!readOnly && !writeOnly) return counted("open", OPEN, FileChannel.class, args);
+        if (!readOnly && !writeOnly) return countedAt(args);
         boolean create = set.contains(StandardOpenOption.CREATE);
         boolean createNew = set.contains(StandardOpenOption.CREATE_NEW);
         boolean truncate = set.contains(StandardOpenOption.TRUNCATE_EXISTING);
@@ -117,17 +122,17 @@ final class FileChannels {
         // Write-only without TRUNCATE_EXISTING (an in-place overwrite of an existing file) is
         // counted, as the model counts it.
         long before = Boundary.countedCalls();
-        if (before < 0) return counted("open", OPEN, FileChannel.class, args);
+        if (before < 0) return countedAt(args);
         int parent = parent(path, before);
-        if (parent == PARENT_UNKNOWN) return counted("open", OPEN, FileChannel.class, args);
+        if (parent == PARENT_UNKNOWN) return countedAt(args);
         if (parent == PARENT_FILE) throw new java.nio.file.FileSystemException(path.toString(), null, "Not a directory");
         if (parent == PARENT_MISSING) throw new java.nio.file.NoSuchFileException(path.toString());
         String text = Models.pathText(path);
         Boolean exists = kind(text, "exists");
-        if (exists == null || !clean(before)) return counted("open", OPEN, FileChannel.class, args);
+        if (exists == null || !clean(before)) return countedAt(args);
         if (writeOnly && createNew && exists) throw new java.nio.file.FileAlreadyExistsException(path.toString());
         if (!exists && (readOnly || !create && !createNew)) throw new java.nio.file.NoSuchFileException(path.toString());
-        if (writeOnly && exists && !truncate && !createNew) return counted("open", OPEN, FileChannel.class, args);
+        if (writeOnly && exists && !truncate && !createNew) return countedAt(args);
         Object stream = readOnly
                 ? FileStreams.openChannel("newInputStream", NEW_INPUT, path, new OpenOption[0])
                 : FileStreams.openChannel("newOutputStream", NEW_OUTPUT, path, new OpenOption[0]);
@@ -219,8 +224,22 @@ final class FileChannels {
                     break;
             }
         }
+        skipped(true, name, desc, args);
         return Boundary.counted("java/nio/channels/Channels", name, desc, result,
                 Boundary.operandTier("java/nio/channels/Channels", name, desc, args));
+    }
+
+    /**
+     * The counted {@link #open} of a default path whose options are all {@code StandardOpenOption}s.
+     * It creates, truncates, overwrites or deletes the file at that path at most, so it names the
+     * path to the session's declared files, and the other ones stay known. It is still counted and
+     * still sets the epoch. The answer is refused at its return ({@code FileChannel} has no
+     * placeholder), so the mod writes nothing through it here. The JDK's channel would write that
+     * same file later, even once renamed or linked: the epoch leaves such a call counted, and it
+     * taints its target, or every declared file.
+     */
+    private static Object countedAt(Object[] args) {
+        return Boundary.countedAt(OWNER, "open", OPEN, FileChannel.class, args, Models.plainPaths(args, 0, 1));
     }
 
     /** Counted, with the operand tier the COUNT plan these members had before gave it. */
@@ -232,19 +251,88 @@ final class FileChannels {
         return Boundary.counted(OWNER, name, desc, result);
     }
 
+    /** Whether {@link #open} ever answered a channel, so that no other launch looks for one. */
+    private static volatile boolean opened;
+
+    /**
+     * A counted or refused call was not run. On JDK 25 it could have moved the position of a
+     * channel {@link #open} answered: its receiver, or an operand (a transfer's other end, or the
+     * channel under a {@code Channels} stream, whose placeholder refuses every later read).
+     */
+    static void skipped(boolean isStatic, String name, String desc, Object[] args) {
+        if (!opened) return;
+        for (int i = 0; i < args.length; i++) {
+            if (i == 0 && !isStatic && args[0] instanceof Channel channel) {
+                if (channel.movedBy(name, desc)) channel.moved = true;
+            } else {
+                lose(args[i]);
+            }
+        }
+    }
+
+    /** The position of a channel that is {@code value}, or in it when it is an array, is unknown. */
+    static void lose(Object value) {
+        for (Channel channel : within(value, 0)) channel.moved = true;
+    }
+
+    /** Whether {@code value} is or holds a channel, as {@link #lose} looks for one. */
+    static boolean holds(Object value) {
+        return opened && !within(value, 0).isEmpty();
+    }
+
+    /** Only arrays are entered, so no mod code runs. {@code Method.invoke}'s operands are two deep. */
+    private static List<Channel> within(Object value, int depth) {
+        if (value instanceof Channel channel) return List.of(channel);
+        if (depth > 2 || !(value instanceof Object[] elements)) return List.of();
+        List<Channel> found = List.of();
+        for (Object element : elements) {
+            List<Channel> more = within(element, depth + 1);
+            if (more.isEmpty()) continue;
+            if (found.isEmpty()) found = new ArrayList<>();
+            found.addAll(more);
+        }
+        return found;
+    }
+
     /** The channel: one stand-in stream, read or written front to back. */
     static final class Channel extends FileChannel {
         private final InputStream in;
         private final OutputStream out;
         private long position;
+        /** A skipped call may have moved the position. Nothing the model answers sets it again. */
+        private volatile boolean moved;
 
         Channel(InputStream in, OutputStream out) {
             this.in = in;
             this.out = out;
+            opened = true;
         }
 
         /** The stand-in this channel wraps, for {@link FileStreams#poison}. */
         Object stream() { return in != null ? in : out; }
+
+        /**
+         * Whether JDK 25's {@code name desc} on this channel can change its position, or close it.
+         * Positioned I/O, transfers (they move the other channel) and the queries do not, and a
+         * read or a write in the wrong mode throws first. A member not named here can.
+         */
+        private boolean movedBy(String name, String desc) {
+            return switch (name) {
+                case "size", "force", "lock", "tryLock", "map", "isOpen", "transferTo", "transferFrom" -> false;
+                case "position" -> desc.startsWith("(J)");
+                case "read" -> in != null && !desc.equals("(Ljava/nio/ByteBuffer;J)I");
+                case "write" -> out != null && !desc.equals("(Ljava/nio/ByteBuffer;J)I");
+                case "truncate" -> out != null;
+                default -> true;
+            };
+        }
+
+        /** An override below that JDK or library code reached itself, not through a mod's call site. */
+        private Object skip(String name, String desc, Class<?> result, Object... operands) {
+            if (movedBy(name, desc)) moved = true;
+            lose(operands);
+            return countedHere(name, desc, result);
+        }
 
         // JDK 25's order (`FileChannelImpl.implRead`/`implWrite`/`position`, then
         // `IOUtil.read`/`write`): `ensureOpen` (ClosedChannelException), the mode
@@ -264,13 +352,26 @@ final class FileChannels {
             if (dst.isReadOnly()) throw new IllegalArgumentException("Read-only buffer");
             int len = dst.remaining();
             if (len == 0) return 0;
+            if (moved) {
+                // Which bytes come next is unknown. Refused, for the loop named below.
+                countedHere("read", "(Ljava/nio/ByteBuffer;)I", int.class);
+                throw decaf.rt.Bridge.refuse(OWNER
+                        + "#read(Ljava/nio/ByteBuffer;)I: a skipped call may have moved the position");
+            }
             byte[] bytes = new byte[len];
             // A read the model counts answers 0 bytes, which the JDK's `StreamDecoder` would
             // ask for again for ever: refused instead (the realpack-r16 B3 rule, never count and
             // return inside a loop only the answer could end).
             long before = Boundary.countedCalls();
-            int n = in.read(bytes, 0, len);
-            if (before < 0 || Boundary.countedCalls() != before) {
+            boolean answered = false;
+            int n;
+            try {
+                n = in.read(bytes, 0, len);
+                answered = before >= 0 && Boundary.countedCalls() == before;
+            } finally {
+                if (!answered) moved = true;
+            }
+            if (!answered) {
                 throw decaf.rt.Bridge.refuse(OWNER + "#read(Ljava/nio/ByteBuffer;)I: the file model counted the read");
             }
             if (n > 0) {
@@ -288,14 +389,27 @@ final class FileChannels {
             int len = src.remaining();
             byte[] bytes = new byte[len];
             src.get(bytes);
-            out.write(bytes, 0, len);
+            if (moved && len > 0) {
+                // The bytes land at an unknown offset: counted, which leaves the files unknown. A
+                // blocking file channel still takes them all, wherever it is, and
+                // `StreamEncoder` would ask for ever on a 0.
+                countedHere("write", "(Ljava/nio/ByteBuffer;)I", int.class);
+                return len;
+            }
+            boolean written = false;
+            try {
+                out.write(bytes, 0, len);
+                written = true;
+            } finally {
+                if (!written) moved = true;
+            }
             position += len;
             return len;
         }
 
         @Override public long position() throws IOException {
             if (!isOpen()) throw new ClosedChannelException();
-            if (interrupted()) return (long) countedHere("position", "()J", long.class);
+            if (interrupted() || moved) return (long) countedHere("position", "()J", long.class);
             return position;
         }
 
@@ -320,24 +434,24 @@ final class FileChannels {
         // ---- counted: what the model does not follow ----------------------------------------
 
         @Override public long read(ByteBuffer[] dsts, int offset, int length) {
-            return (long) countedHere("read", "([Ljava/nio/ByteBuffer;II)J", long.class);
+            return (long) skip("read", "([Ljava/nio/ByteBuffer;II)J", long.class);
         }
         @Override public long write(ByteBuffer[] srcs, int offset, int length) {
-            return (long) countedHere("write", "([Ljava/nio/ByteBuffer;II)J", long.class);
+            return (long) skip("write", "([Ljava/nio/ByteBuffer;II)J", long.class);
         }
         @Override public FileChannel position(long newPosition) {
-            return (FileChannel) countedHere("position", "(J)Ljava/nio/channels/FileChannel;", FileChannel.class);
+            return (FileChannel) skip("position", "(J)Ljava/nio/channels/FileChannel;", FileChannel.class);
         }
         @Override public long size() { return (long) countedHere("size", "()J", long.class); }
         @Override public FileChannel truncate(long size) {
-            return (FileChannel) countedHere("truncate", "(J)Ljava/nio/channels/FileChannel;", FileChannel.class);
+            return (FileChannel) skip("truncate", "(J)Ljava/nio/channels/FileChannel;", FileChannel.class);
         }
         @Override public void force(boolean metaData) { countedHere("force", "(Z)V", void.class); }
         @Override public long transferTo(long position, long count, WritableByteChannel target) {
-            return (long) countedHere("transferTo", "(JJLjava/nio/channels/WritableByteChannel;)J", long.class);
+            return (long) skip("transferTo", "(JJLjava/nio/channels/WritableByteChannel;)J", long.class, target);
         }
         @Override public long transferFrom(ReadableByteChannel src, long position, long count) {
-            return (long) countedHere("transferFrom", "(Ljava/nio/channels/ReadableByteChannel;JJ)J", long.class);
+            return (long) skip("transferFrom", "(Ljava/nio/channels/ReadableByteChannel;JJ)J", long.class, src);
         }
         @Override public int read(ByteBuffer dst, long position) {
             return (int) countedHere("read", "(Ljava/nio/ByteBuffer;J)I", int.class);

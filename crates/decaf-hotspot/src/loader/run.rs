@@ -256,6 +256,7 @@ fn diagnostic_slot(label: &str) {
         if let Some(refusals) = &mut s.entity_refusals {
             refusals.slot(label);
         }
+        s.vec3_trace_slot(label);
     });
 }
 
@@ -610,6 +611,7 @@ pub(crate) fn run<'vm>(
                     s.entity_refusals = Some(bridge::entity_refusals::Refusals::at("open"));
                     s.backend.host().record_registry_attempts("open");
                 });
+                bridge::vec3_trace::start(env);
                 game_init_trace::start(bridge::active_facts());
                 crate::first_touch::start(env, "before open");
                 game_init_trace::stage(env, Phase::Open, "before open");
@@ -1037,6 +1039,7 @@ pub(crate) fn run<'vm>(
                     .ok()
                     .flatten();
                 report["fabric_registry_attempts"] = registry_attempts_json(attempts.as_deref());
+                report["fabric_vec3_corners"] = bridge::vec3_trace::report(env);
                 report["fabric_first_game_touch"] = crate::first_touch::report(env);
                 report["fabric_game_initialization"] = game_init_trace::report(|id| {
                     bridge::try_with(|s| s.member_text(id))

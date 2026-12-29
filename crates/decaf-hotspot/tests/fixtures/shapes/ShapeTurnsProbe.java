@@ -3,6 +3,12 @@ package decaf.rt;
 import com.lunazstudios.cobblefurnies.util.block.ShapeUtil;
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassTransform;
+import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.ArrayStoreInstruction;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.util.List;
 import java.util.TreeMap;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.Block;
@@ -87,7 +93,69 @@ public final class ShapeTurnsProbe {
         }
     }
 
+    /** The marks {@code ModClassLoader} puts before a write, as the trace reads them. */
+    static class Marks {
+        double x;
+        void fromVector3d() {}
+        void store() { Bridge.vec3Written(); x = 1; }
+        void call() { Bridge.vec3Written(); fromVector3d(); }
+        Runnable reference() { Bridge.vec3Written(); return this::fromVector3d; }
+        void nothing() { Bridge.vec3Written(); }
+    }
+
     public static void verify() throws IOException {
+        // Without --fabric-epoch-ladder there is no trace, whatever is asked.
+        if (ShapeTurns.tracing()) throw new AssertionError("traced");
+        proofs();
+        if (ShapeTurns.traceRows().length != 0) throw new AssertionError("rows without a trace");
+        ShapeTurns.traceStart();
+        try {
+            // The answers are the same with one.
+            proofs();
+            trace();
+        } finally {
+            ShapeTurns.traceRows();
+        }
+        if (ShapeTurns.tracing()) throw new AssertionError("still traced");
+    }
+
+    private static void trace() throws IOException {
+        var turns = new ShapeTurns();
+        for (String name : new String[] {"One", "Joined", "Several", "MadeSide", "MadeSecond", "MadeElement",
+                "SharedArray", "OtherShape", "OtherDirection", "OpenField", "Chosen", "ChosenCall", "TurnedTwice",
+                "InMethod"}) {
+            Class<?> type;
+            try {
+                type = Class.forName("decaf.rt.ShapeTurnsProbe$" + name, false, ShapeTurnsProbe.class.getClassLoader());
+            } catch (ClassNotFoundException missing) {
+                throw new AssertionError(missing);
+            }
+            try (var stream = ShapeTurnsProbe.class.getResourceAsStream("ShapeTurnsProbe$" + name + ".class")) {
+                turns.record(type, ClassFile.of().parse(stream.readAllBytes()));
+            }
+        }
+        try (var stream = ShapeTurnsProbe.class.getResourceAsStream("ShapeTurnsProbe$Marks.class")) {
+            ShapeTurns.traceWrites(ClassFile.of().parse(stream.readAllBytes()));
+        }
+        var expected = List.of(
+                "count\tproof\tasked\t1",
+                "count\tcaller\tend\t11",
+                "count\tcaller\tno_initializer\t1",
+                "count\tcaller\tstopped_at_operator\t2",
+                "count\trefused\tno_loader\t1",
+                "count\tsite\tdirection_unknown\t1",
+                "count\tsite\tproved\t4",
+                "count\tsite\tshape_unknown\t8",
+                "count\twrite\tadded_method_call\t1",
+                "count\twrite\tadded_method_reference\t1",
+                "count\twrite\tfield_store\t1",
+                "count\twrite\tother\t1",
+                "row\t0\tno_loader\t-\t-");
+        var rows = List.of(ShapeTurns.traceRows());
+        if (!rows.equals(expected)) throw new AssertionError(rows.toString());
+    }
+
+    private static void proofs() throws IOException {
         var expected = new TreeMap<String, Integer>();
         expected.put("One", 2);
         expected.put("Joined", 1);
@@ -99,7 +167,23 @@ public final class ShapeTurnsProbe {
         var found = new TreeMap<String, Integer>();
         for (String name : expected.keySet()) {
             try (var stream = ShapeTurnsProbe.class.getResourceAsStream("ShapeTurnsProbe$" + name + ".class")) {
-                found.put(name, ShapeTurns.sites(ClassFile.of().parse(stream.readAllBytes())).size());
+                var cf = ClassFile.of();
+                var model = cf.parse(stream.readAllBytes());
+                found.put(name, ShapeTurns.sites(model).size());
+                // Repeat both the positive and negative cases after the sandbox's AASTORE rewrite.
+                for (String owner : List.of("decaf.rt.Placeholders", "other.Placeholders")) {
+                    var bytes = cf.transformClass(model, ClassTransform.transformingMethodBodies((code, element) -> {
+                        if (element instanceof ArrayStoreInstruction store && store.opcode() == Opcode.AASTORE) {
+                            code.invokestatic(ClassDesc.of(owner), "store",
+                                    MethodTypeDesc.ofDescriptor("([Ljava/lang/Object;ILjava/lang/Object;)V"));
+                        } else {
+                            code.with(element);
+                        }
+                    }));
+                    int count = ShapeTurns.sites(cf.parse(bytes)).size();
+                    int want = name.equals("Several") && owner.equals("other.Placeholders") ? 0 : expected.get(name);
+                    if (count != want) throw new AssertionError(name + " " + owner + " " + count);
+                }
             }
         }
         if (!found.equals(expected)) throw new AssertionError(found.toString());

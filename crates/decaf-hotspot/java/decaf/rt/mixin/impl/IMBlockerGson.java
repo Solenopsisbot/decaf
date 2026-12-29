@@ -33,8 +33,9 @@ public final class IMBlockerGson {
         }
     }
 
-    private static JsonObject parseValue(Reader reader) {
-        // Once per utility initialization, never a parent-static Gson shared between launches.
+    /** {@code GsonHelper.parse(Reader)}, uncounted. */
+    static JsonObject parseValue(Reader reader) {
+        // Once per call, never a parent-static Gson shared between launches.
         Gson gson;
         try {
             gson = new GsonBuilder().create();
