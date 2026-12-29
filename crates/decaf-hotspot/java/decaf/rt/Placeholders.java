@@ -694,6 +694,12 @@ public final class Placeholders {
     /** One result of ExtraCodecs.compactListCodec and the processor codec it was made from. */
     private record CompactList(Object codec, Object element) {}
 
+    private static final String FIXED_HOLDER = "net/minecraft/core/registries/codec/RegistryCodecs"
+            + "#holder(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;";
+    // Each RegistryFixedCodec retains its key. Keep the proof on this object alone
+    // so repeated calls do not accumulate in the static codec field table.
+    private record FixedHolder(Object codec, Object registry, WeightScope scope) {}
+
     private static final String PLACED_SET_FIELD =
             "net/minecraft/world/level/levelgen/placement/PlacedFeature"
             + "#LIST_CODECLcom/mojang/serialization/Codec;";
@@ -750,6 +756,12 @@ public final class Placeholders {
         if (call.equals(CLIMATE_CODEC)) return makeClimateList(key, call, source);
         if (call.equals(RANGE_CODEC)) return makeRange(key, call, source, epoch);
         if (call.equals(COMPACT_CODEC)) return makeCompactList(key, call, source);
+        if (call.equals(FIXED_HOLDER)) {
+            Object result = make("com/mojang/serialization/Codec", key, call, false);
+            if (result != null) captures(result, new FixedHolder(result, source,
+                    new WeightScope(epoch, new WeakReference<>(Driver.loader))));
+            return result;
+        }
         if (call.equals(HOLDER_SET_CHECK)) return makeNonEmptyHolderSet(key, call, source);
         if (call.equals(EFFECT_CODEC)) return makeEffectCodec(key, call, source);
         // RecordCodecBuilder.mapCodec's result: a non-null MapCodec, whose final forGetter
@@ -1299,6 +1311,9 @@ public final class Placeholders {
     }
 
     public static void checkCodecField(Object self, Object data, String site) {
+        // Only the three pinned DFU registration defaults call this guard.
+        if (data instanceof FixedHolder h && h.codec() == self
+                && h.scope().active(Carriers.factsEpoch())) return;
         if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)
                 && !mappedListField(self, data, site) && !weightedElementsField(self, data, site)
                 && !climateListField(self, data, site) && !compactListField(self, data, site)

@@ -5299,6 +5299,7 @@ impl State {
     /// So does `ExtraCodecs.compactListCodec` for the live `StructureProcessorType.SINGLE_CODEC`
     /// placeholder. A codec that is no placeholder takes the exact DFU factory instead.
     /// So does `ExtraCodecs.nonEmptyHolderSet` for the live `PlacedFeature.LIST_CODEC` placeholder.
+    /// The one-key `RegistryCodecs.holder` only stores its key, including null.
     /// So does `ConditionalEffect.codec` for the live `EnchantmentValueEffect.CODEC` placeholder,
     /// and `SingleItemRecipe.simpleMapCodec` for any factory of a mod.
     /// Any other operand takes the ordinary counted call.
@@ -5412,6 +5413,18 @@ impl State {
                     return Ok(None);
                 }
                 self.refuse_if_placeholder_jobject(env, &arg)?;
+                arg
+            }
+            (RouteKind::Static, "holder", Some(arg)) => {
+                if !recv.is_null() || !self.backend.host().fixed_holder_codec_exact() {
+                    return Ok(None);
+                }
+                if !arg.is_null() {
+                    self.refuse_if_placeholder_jobject(env, &arg)?;
+                    if !self.is_instance_of(env, &arg, "net/minecraft/resources/ResourceKey")? {
+                        return Ok(None);
+                    }
+                }
                 arg
             }
             (RouteKind::Static, "nonEmptyHolderSet", Some(arg)) => {
@@ -7723,6 +7736,7 @@ impl State {
                 | COMPACT_LIST_CALL
                 | CONDITIONAL_EFFECT_CALL
                 | SIMPLE_RECIPE_CALL
+                | FIXED_HOLDER_CALL
                 | NONEMPTY_HOLDER_SET_CALL
         ) && let Some(id) = self.handles.id(&value)
         {
@@ -11658,6 +11672,7 @@ const CONDITIONAL_EFFECT_CALL: &str = "net/minecraft/world/item/enchantment/Cond
 const SINGLE_ITEM_RECIPE: &str = "net/minecraft/world/item/crafting/SingleItemRecipe";
 const SIMPLE_RECIPE_CALL: &str = "net/minecraft/world/item/crafting/SingleItemRecipe#simpleMapCodec(Lnet/minecraft/world/item/crafting/SingleItemRecipe$Factory;)Lcom/mojang/serialization/MapCodec;";
 const COMPACT_LIST_CALL: &str = "net/minecraft/util/ExtraCodecs#compactListCodec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const FIXED_HOLDER_CALL: &str = "net/minecraft/core/registries/codec/RegistryCodecs#holder(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;";
 const NONEMPTY_HOLDER_SET_CALL: &str = "net/minecraft/util/ExtraCodecs#nonEmptyHolderSet(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_DESC: &str =
     "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
@@ -11692,6 +11707,10 @@ fn weighted_method(route: &Route) -> bool {
             SINGLE_ITEM_RECIPE,
             "simpleMapCodec",
             "(Lnet/minecraft/world/item/crafting/SingleItemRecipe$Factory;)Lcom/mojang/serialization/MapCodec;"
+        ) | (
+            "net/minecraft/core/registries/codec/RegistryCodecs",
+            "holder",
+            "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;"
         ) | (
             "net/minecraft/util/ExtraCodecs",
             "compactListCodec" | "nonEmptyHolderSet",
