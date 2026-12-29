@@ -8101,6 +8101,19 @@ public class LootFields {{
     assert_eq!(calls.len(), 1, "{report}");
     assert!(calls[0].0.contains(common), "{report}");
     assert_eq!(calls[0].1, 5, "{report}");
+    // A null instance reaches the existing counted NPE at Instance.group.
+    let report = launch("conditional_null", "LootFunction.fields(null);", &facts);
+    let failed = report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{report}");
+    let reason = failed[0].as_str().unwrap();
+    assert!(
+        reason.contains("java.lang.NullPointerException") && reason.contains("Instance.group"),
+        "{report}"
+    );
+    let calls = hotspot_counts(&report);
+    assert_eq!(calls.len(), 1, "{report}");
+    assert!(calls[0].0.contains(common), "{report}");
+    assert_eq!(calls[0].1, 1, "{report}");
     let changed = s.dir.join(tag).join("changed.txt");
     let mut text = fs::read(&facts).unwrap();
     text.push(b'\n');
@@ -8111,12 +8124,6 @@ public class LootFields {{
             "LootFunction.fields(i);",
             common,
             &changed,
-        ),
-        (
-            "conditional_null",
-            "LootFunction.fields(null);",
-            common,
-            &facts,
         ),
         (
             "conditional_wrong",
