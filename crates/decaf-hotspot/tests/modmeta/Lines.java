@@ -82,7 +82,7 @@ public final class Lines {
                 line(out, name, "origin.paths.class", paths.getClass().getName());
                 line(out, name, "origin.paths.same", String.valueOf(paths == origin.getPaths()));
                 line(out, name, "origin.paths.size", String.valueOf(paths.size()));
-                line(out, name, "origin.paths.path.class", path.getClass().getName());
+                line(out, name, "origin.paths.path.class", ((Object) path).getClass().getName());
                 line(out, name, "origin.paths.path.same", String.valueOf(path == origin.getPaths().get(0)));
                 line(out, name, "origin.paths.path", path.toString());
                 line(out, name, "origin.paths.file", path.toFile().getPath());
