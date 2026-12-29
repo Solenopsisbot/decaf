@@ -39,7 +39,7 @@ const KEY_CLASSES: [&str; 4] = [
     "net/minecraft/world/level/block/state/BlockBehaviour",
 ];
 /// Packages and classes that reach a private field of any class.
-const REFLECTION: [&str; 6] = [
+pub(super) const REFLECTION: [&str; 6] = [
     "java/lang/reflect/",
     "java/lang/invoke/",
     "kotlin/reflect/",
@@ -72,10 +72,14 @@ pub(super) fn changes(member: &MethodRef) -> bool {
 /// Whether a refused operation, by its text, may be one that changes the set in the game. A use of
 /// a counted value names the call that value came from last. That call was judged when it counted.
 pub(super) fn refusal_hides(text: &str) -> bool {
-    let site = text
-        .split_once(UNKNOWN_VALUE)
-        .map_or(text, |(site, _)| site);
+    let site = refused_site(text);
     site.contains("BlockEntityType") || REFLECTION.iter().any(|package| site.contains(package))
+}
+
+/// The operation a refusal's text names, without the counted call its value came from.
+pub(super) fn refused_site(text: &str) -> &str {
+    text.split_once(UNKNOWN_VALUE)
+        .map_or(text, |(site, _)| site)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

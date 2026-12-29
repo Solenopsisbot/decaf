@@ -1089,6 +1089,13 @@ either. `PoiTypes.registerBlockStates` is the one exception: with verified state
 Constructor invokers, instance invokers and every other shape stay filtered. Tested by
 `fabric_api_audit::static_invoker_proxies_refuse_at_the_call` and `balm_poi_invoker_refuses_at_the_call`.
 
+**Friends & Foes' beacon accessors.** `BeaconBlockEntityAccessor` in `friendsandfoes-common.mixins.json` has two
+static setters and a static getter of `BeaconBlockEntity`'s effect tables. `BeaconAccessor` accepts it by digest, on
+both sides, and only from that mod and config. Mixin selects it, plugin included, and generates the proxies. Each
+proxy's call to the synthetic target method becomes a call of `Bridge.putBeaconEffects` or `validBeaconEffects`
+([bridge.md](bridge.md)). Changed bytes keep the ordinary filter, and then neither table is answered.
+Tested by `fabric_api_audit::the_beacon_effect_tables_are_read_copied_and_stored_as_the_same_objects`.
+
 **Sodium debug entries.** On 26.3, Sodium attempts four writes and ignores their previous values.
 The game stores these entries in a `HashMap`. An `Identifier` hashes, compares and tests equality through its strings.
 Decaf counts each undelivered write under `DebugScreenEntries#ENTRIES_BY_ID.put`. A read, an observation of

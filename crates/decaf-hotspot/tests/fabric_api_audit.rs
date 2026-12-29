@@ -10138,3 +10138,189 @@ fn a_mixin_on_the_pack_files_refuses_them() {
         assert_eq!(l.counted(PACK_CREATE), 0, "{label}");
     }
 }
+
+const BEACON_READ: &str =
+    "net/minecraft/world/level/block/entity/BeaconBlockEntity#BEACON_EFFECTSLjava/util/List;";
+const BEACON_ACCESSOR: &str =
+    "com/faboslav/friendsandfoes/common/mixin/BeaconBlockEntityAccessor.class";
+
+/// The rows a probe of the beacon's effect tables may count: the plain read, the kept writes of the
+/// list and the set, the answered reads of the set and of a stored list, and the two writes that
+/// were not kept.
+fn beacon_counts(r: &Value) -> [u64; 7] {
+    [
+        BEACON_READ,
+        "decaf/BeaconBlockEntity#<beacon effects not delivered>()V",
+        "decaf/BeaconBlockEntity#<valid effects not delivered>()V",
+        "decaf/BeaconBlockEntity#<valid effects exposed>()V",
+        "decaf/BeaconBlockEntity#<beacon effects exposed>()V",
+        "net/minecraft/world/level/block/entity/BeaconBlockEntity#BEACON_EFFECTS:Ljava/util/List;",
+        "net/minecraft/world/level/block/entity/BeaconBlockEntity#VALID_EFFECTS:Ljava/util/Set;",
+    ]
+    .map(|row| sign_count(r, row))
+}
+
+/// `body` in an entrypoint beside a jar with the original accessor of Friends & Foes 5.0.6 alone.
+/// `changed` makes its bytes other than the pinned ones. `hook` adds a Mixin on the block entity.
+fn beacon_probe(body: &str, client: bool, changed: bool, hook: bool) -> Value {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let mut bytes = Vec::new();
+    ZipArchive::new(fs::File::open(dir.join("friendsandfoes-fabric-5.0.6+mc26.3.jar")).unwrap())
+        .unwrap()
+        .by_name(BEACON_ACCESSOR)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let config = "friendsandfoes-common.mixins.json";
+    let jar = |bytes: Vec<u8>| {
+        zip(vec![
+            (
+                "fabric.mod.json".to_owned(),
+                json!({"schemaVersion":1, "id":"friendsandfoes", "version":"1", "mixins":[config]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                config.to_owned(),
+                json!({"required":true, "package":"com.faboslav.friendsandfoes.common.mixin",
+                    "compatibilityLevel":"JAVA_25", "mixins":["BeaconBlockEntityAccessor"]})
+                .to_string()
+                .into_bytes(),
+            ),
+            (BEACON_ACCESSOR.to_owned(), bytes),
+        ])
+    };
+    let owner = w.path().join("friendsandfoes.jar");
+    fs::write(&owner, jar(bytes.clone())).unwrap();
+    let runtime = i.cp.clone();
+    i.cp.push_str(&format!(":{}", owner.display()));
+    let source = r#"package fx;
+import com.faboslav.friendsandfoes.common.mixin.BeaconBlockEntityAccessor;
+import java.util.*;
+import net.minecraft.core.Holder;
+import net.minecraft.world.effect.*;
+import net.minecraft.world.level.block.entity.BeaconBlockEntity;
+public class Beacon {
+    static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
+    public static void run() {
+        Holder<MobEffect> added = MobEffects.GLOWING;
+        BODY
+    }
+}"#
+    .replace("BODY", body);
+    let probe = fixture_mod(
+        w.path(),
+        &i,
+        "beaconprobe",
+        hook.then_some("mixin net.minecraft.world.level.block.entity.BeaconBlockEntity"),
+        Some(("fx/Beacon.java", source.as_str())),
+        json!({"main":["fx.Beacon::run"]}),
+    );
+    i.cp = runtime;
+    if changed {
+        let text = b"beaconEffects";
+        let at = bytes.windows(text.len()).position(|v| v == text).unwrap();
+        bytes[at] = b'x';
+        fs::write(&owner, jar(bytes)).unwrap();
+    }
+    if client {
+        client_report(&i, w.path(), &[&owner, &probe])
+    } else {
+        server_report(&i, w.path(), &[&owner, &probe])
+    }
+}
+
+/// `FriendsAndFoesStatusEffects.registerBeaconEffects`, with its steps checked.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn the_beacon_effect_tables_are_read_copied_and_stored_as_the_same_objects() {
+    for client in [false, true] {
+        let r = beacon_probe(
+            r#"
+        List<List<Holder<MobEffect>>> first = BeaconBlockEntity.BEACON_EFFECTS;
+        check(first.equals(List.of(List.of(MobEffects.SPEED, MobEffects.HASTE),
+            List.of(MobEffects.RESISTANCE, MobEffects.JUMP_BOOST),
+            List.of(MobEffects.STRENGTH), List.of(MobEffects.REGENERATION))), "vanilla");
+        check(first == BeaconBlockEntity.BEACON_EFFECTS, "identity");
+        try { first.add(List.of()); throw new AssertionError("mutable"); }
+        catch (UnsupportedOperationException expected) {}
+        var tiers = new ArrayList<>(BeaconBlockEntity.BEACON_EFFECTS);
+        var tier = new ArrayList<>(tiers.get(0));
+        check(!tier.contains(added), "absent");
+        tier.add(added);
+        tiers.set(0, List.copyOf(tier));
+        var stored = List.copyOf(tiers);
+        BeaconBlockEntityAccessor.friendsandfoes$setBeaconEffects(stored);
+        // The set was made from vanilla's list, whatever the list's field holds now.
+        Set<Holder<MobEffect>> vanilla = BeaconBlockEntityAccessor.friendsandfoes$getValidEffects();
+        check(vanilla.getClass() == HashSet.class && vanilla.size() == 6, "set");
+        for (var row : first) check(vanilla.containsAll(row), "members");
+        check(vanilla == BeaconBlockEntityAccessor.friendsandfoes$getValidEffects(), "set identity");
+        var valid = new HashSet<>(vanilla);
+        valid.add(added);
+        var view = Collections.unmodifiableSet(valid);
+        BeaconBlockEntityAccessor.friendsandfoes$setValidEffects(view);
+        check(BeaconBlockEntity.BEACON_EFFECTS == stored, "stored list");
+        check(BeaconBlockEntityAccessor.friendsandfoes$getValidEffects() == view, "stored set");
+        check(vanilla.size() == 6 && view.size() == 7, "copies");"#,
+            client,
+            false,
+            false,
+        );
+        assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+        assert_eq!(
+            beacon_counts(&r),
+            [0, 1, 1, 3, 1, 0, 0],
+            "{}",
+            r["unknown_host_calls"]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn the_beacon_effect_tables_are_not_answered_once_they_may_have_changed_unseen() {
+    const READ: &str = "BeaconBlockEntity.BEACON_EFFECTS.size();";
+    let mut failures = Vec::new();
+    for (body, changed, hook, counts) in [
+        // Another Mixin on the class, and accessor bytes nobody read.
+        (READ, false, true, [1, 0, 0, 0, 0, 0, 0]),
+        (READ, true, false, [1, 0, 0, 0, 0, 0, 0]),
+        // A write that is not kept refuses, and ends the answers when a mod catches that.
+        (
+            "try { BeaconBlockEntityAccessor.friendsandfoes$setBeaconEffects(null); } catch (Error refused) {}
+             BeaconBlockEntity.BEACON_EFFECTS.size();",
+            false,
+            false,
+            [1, 0, 0, 0, 0, 1, 0],
+        ),
+        (
+            "BeaconBlockEntity.BEACON_EFFECTS.size();
+             try { BeaconBlockEntityAccessor.friendsandfoes$setValidEffects(null); } catch (Error refused) {}
+             BeaconBlockEntity.BEACON_EFFECTS.size();",
+            false,
+            false,
+            [1, 0, 0, 0, 0, 0, 1],
+        ),
+        (
+            r#"try { BeaconBlockEntity.class.getDeclaredField("VALID_EFFECTS").setAccessible(true); }
+             catch (Throwable refused) {}
+             BeaconBlockEntity.BEACON_EFFECTS.size();"#,
+            false,
+            false,
+            [1, 0, 0, 0, 0, 0, 0],
+        ),
+    ] {
+        let r = beacon_probe(body, false, changed, hook);
+        let actual = beacon_counts(&r);
+        if actual != counts || probe_results(&r) != [false] {
+            failures.push(format!(
+                "{body} changed={changed} hook={hook}: {actual:?} expected {counts:?}, {}",
+                r["failed"]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

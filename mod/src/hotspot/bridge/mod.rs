@@ -16,6 +16,7 @@
 
 mod attachment_targets;
 mod attribute_builders;
+mod beacon_effects;
 pub(crate) mod bench;
 mod block_entities;
 mod block_enums;
@@ -199,6 +200,8 @@ pub struct State {
     potion_remainder: item_templates::Remainder,
     /// What BEEHIVE's `validBlocks` holds, once a mod read or stored it (`valid_blocks.rs`).
     beehive_valid_blocks: Option<GlobalRef>,
+    /// What the beacon's two effect tables hold, once a mod read or stored one (`beacon_effects.rs`).
+    beacon_effects: beacon_effects::Tables,
     /// How many lambdas have crossed into the host.
     lambdas_crossed: usize,
     /// The key of each crossed lambda whose handle is still live, by handle.
@@ -622,6 +625,9 @@ pub struct Backend {
     brush_register_open: bool,
     /// Something may have changed BEEHIVE's `validBlocks` unseen (`valid_blocks.rs`). Never cleared.
     valid_blocks_unseen: bool,
+    /// Something may have changed the beacon's effect tables unseen (`beacon_effects.rs`). Never
+    /// cleared.
+    beacon_effects_unseen: bool,
     /// The boxed call being answered is an `addValidBlock`, and its receiver is not known to be
     /// another type (`State::boxed_answer`).
     valid_block_add_open: bool,
@@ -1968,6 +1974,11 @@ impl Refusal {
         {
             state.backend.valid_blocks_unseen = true;
         }
+        if beacon_effects::refusal_hides(&self.text)
+            || stored.as_ref().is_some_and(beacon_effects::stores)
+        {
+            state.backend.beacon_effects_unseen = true;
+        }
         // A mod that reached for an interface only a woven Mixin gives has asked for a change
         // the host must know of (`StdHost::note_unwoven_interface`). It counts nothing.
         if let Some(session) = state.backend.session.as_mut()
@@ -2634,6 +2645,7 @@ impl State {
             brush_behavior_exposed: false,
             brush_register_open: false,
             valid_blocks_unseen: false,
+            beacon_effects_unseen: false,
             valid_block_add_open: false,
             block_family_added: false,
             facts: Arc::clone(&facts),
@@ -2661,6 +2673,7 @@ impl State {
             stream_leaves: HashMap::new(),
             potion_remainder: item_templates::Remainder::Initial,
             beehive_valid_blocks: None,
+            beacon_effects: Default::default(),
             lambdas_crossed: 0,
             live_lambdas: HashMap::new(),
             attachment_handlers: HashMap::new(),
@@ -10447,6 +10460,9 @@ pub(crate) enum Produced<'l> {
     ItemValue(item_values::Call<'l>),
     /// A mod's own `Holder$Reference` (`holder_references.rs`), run with the state released.
     HolderReference(holder_references::Call<'l>),
+    /// The first read of `BeaconBlockEntity.BEACON_EFFECTS` (`beacon_effects.rs`), made from the
+    /// `MobEffects` getters with the state released.
+    BeaconEffects,
     /// A built-in registry's registration lookup (`registration_lookup.rs`), made through its own
     /// constructor route with the state released.
     RegistrationLookup(registration_lookup::Call<'l>),
@@ -11738,6 +11754,15 @@ fn native_object<'l>(
             }
             Ok(Produced::RegistrationLookup(call)) => {
                 return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::BeaconEffects) => {
+                return match beacon_effects::first_read(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
                         native_failure(env, fail, encoding_site);
@@ -15747,6 +15772,16 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "putValidBlocks",
             "(Ljava/lang/Object;Ljava/lang/Object;)Z",
             valid_blocks::put as *mut std::ffi::c_void,
+        ),
+        native(
+            "readValidBeaconEffects",
+            "()Ljava/lang/Object;",
+            beacon_effects::read_valid as *mut std::ffi::c_void,
+        ),
+        native(
+            "keepBeaconEffects",
+            "(Ljava/lang/Object;Z)Z",
+            beacon_effects::keep as *mut std::ffi::c_void,
         ),
         native(
             "putBlockItemRow",

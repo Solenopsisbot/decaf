@@ -211,7 +211,8 @@ impl Backend {
     /// `poi_types.rs`: a call that may write `PoiTypes`' map unseen ends what its entries say.
     /// `block_enums.rs`: so does one that writes `BlockFamilies`' map. `registry_keys.rs`: and one
     /// that may take an id out of a registry, `registry_views.rs`: or put one in. `dispenser.rs`: and one that may register the brush.
-    /// `valid_blocks.rs`: and one that may change BEEHIVE's set.
+    /// `valid_blocks.rs`: and one that may change BEEHIVE's set. `beacon_effects.rs`: and one that
+    /// may change the beacon's effect tables.
     pub(super) fn note_poi_map_exposed(&mut self, member: &MethodRef) {
         if super::poi_types::exposes(member) {
             self.poi_map_exposed = true;
@@ -233,6 +234,9 @@ impl Backend {
         }
         if super::valid_blocks::changes(member) {
             self.valid_blocks_unseen = true;
+        }
+        if super::beacon_effects::changes(member) {
+            self.beacon_effects_unseen = true;
         }
     }
 

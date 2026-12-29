@@ -1911,6 +1911,63 @@ fn class_safe_beside(m: &SelectedMixin, beside: Option<&str>) -> bool {
         })
 }
 
+/// The target of [`beacon_accessor`].
+const BEACON_CLASS: &str = "net/minecraft/world/level/block/entity/BeaconBlockEntity";
+const MOB_EFFECTS_CLASS: &str = "net/minecraft/world/effect/MobEffects";
+/// Friends & Foes' accessors of the beacon's two effect tables.
+const BEACON_ACCESSOR: &str = "com/faboslav/friendsandfoes/common/mixin/BeaconBlockEntityAccessor";
+
+/// Whether `m` is [`BEACON_ACCESSOR`] and holds only static accessors of the two tables. They add
+/// no code to `<clinit>`. What a mod stores through them is the caller's to follow.
+fn beacon_accessor(m: &SelectedMixin) -> bool {
+    let table = |name: &str| matches!(name, "BEACON_EFFECTS" | "VALID_EFFECTS");
+    let s = &*m.summary;
+    s.mixin == BEACON_ACCESSOR
+        && s.opaque.is_none()
+        && s.targets.iter().all(|target| target == BEACON_CLASS)
+        && s.interfaces.is_empty()
+        && s.added_fields.is_empty()
+        && s.mutable.iter().all(|(name, _)| table(name))
+        && s.members.iter().all(|member| {
+            member.role == Role::Accessor
+                && member.access & 0x0008 != 0
+                && matches!(member.selectors.as_slice(),
+                    [Selector::Exact { name, .. }] if table(name))
+        })
+}
+
+/// Whether `m` leaves every `Holder` that `MobEffects.<clinit>` stores the one the registry
+/// answered. Debugify's two Mixins there give the bad omen effect another category. Such a handler
+/// only replaces a `MobEffectCategory`, which `MobEffect.<init>` stores without looking at it
+/// (javap of 26.3), so no store of a holder changes. It must do nothing besides.
+fn keeps_effect_holders(m: &SelectedMixin) -> bool {
+    let s = &*m.summary;
+    s.opaque.is_none()
+        && s.mutable.is_empty()
+        && s.interfaces.is_empty()
+        && s.added_fields.is_empty()
+        && s.members.iter().all(|member| match &member.role {
+            Role::Shadow => true,
+            Role::Initializer => initializer_safe(s, member),
+            Role::Injector(kind) => {
+                let e = &member.effects;
+                matches!(kind.as_str(), "ModifyArg" | "ModifyExpressionValue")
+                    && member
+                        .descriptor
+                        .ends_with(")Lnet/minecraft/world/effect/MobEffectCategory;")
+                    && e.complete()
+                    && !e.reflective()
+                    && !e.cut
+                    && !e.array_stores
+                    && e.writes.is_empty()
+                    && e.calls.is_empty()
+                    && e.instances.is_empty()
+                    && e.initializes.is_empty()
+            }
+            _ => false,
+        })
+}
+
 /// Whether `m` keeps `class`'s declared statics: P3's
 /// [`MixinSummary::keeps_declared_statics`] (w1220-p3 e841fbafb, the fix for its review P1-2)
 /// against the class's pinned [`ClinitReach`], or class-level: [`class_safe`] (only `@Unique`
@@ -3410,6 +3467,33 @@ impl StdHost {
     /// (module docs). `Absent`: true; `Pending`: false.
     pub fn game_static_exact(&self, owner: &str, field: &str, descriptor: &str) -> bool {
         self.static_exact(owner, field, descriptor, ExpressionRule::Each)
+    }
+
+    /// Whether `BeaconBlockEntity.<clinit>` still stores vanilla's `BEACON_EFFECTS` and
+    /// `VALID_EFFECTS`, built from vanilla's `MobEffects` holders, and nothing but
+    /// [`BEACON_ACCESSOR`] may store or hand them out later. `routed` says that the caller sees
+    /// every call of that Mixin. Weaker than [`Self::game_static_exact`], which its setters fail.
+    /// `Absent`: true; `Pending`: false.
+    pub fn game_beacon_effects_kept(&self, routed: bool) -> bool {
+        let selection = match &*self.game_mixins {
+            GameMixins::Absent => return true,
+            GameMixins::Pending => return false,
+            GameMixins::Selected(selection) => selection,
+        };
+        let known =
+            |class: &str| selection.complete(class) && !self.linked_classes.contains_key(class);
+        selection.unlisted.is_empty()
+            && !selection.late.load(Ordering::Relaxed)
+            && known(BEACON_CLASS)
+            && known(MOB_EFFECTS_CLASS)
+            && selection
+                .on(BEACON_CLASS)
+                .iter()
+                .all(|m| routed && beacon_accessor(m))
+            && selection
+                .on(MOB_EFFECTS_CLASS)
+                .iter()
+                .all(|m| keeps_effect_holders(m))
     }
 
     /// Whether `Biome.CODEC` or `Biome.LIST_CODEC` is still the non-null `RegistryFileCodec` or
@@ -8323,6 +8407,141 @@ mod tests {
             assert!(!host.game_biome_codec_kept("CODEC"), "{target}");
             assert!(!host.game_biome_codec_kept("LIST_CODEC"), "{target}");
         }
+    }
+
+    /// The beacon's tables beside Friends & Foes' accessors, whose calls the caller must see, and
+    /// Debugify's handlers in `MobEffects.<clinit>`. Anything else on either class ends the answer.
+    #[test]
+    fn beacon_effects_survive_the_routed_accessor_and_category_handlers_alone() {
+        const CATEGORY: &str = "net/minecraft/world/effect/MobEffectCategory";
+        let accessor = |package: &str, name: &str, extra: &str| {
+            format!(
+                "package {package}; import org.spongepowered.asm.mixin.*; \
+                 import org.spongepowered.asm.mixin.gen.*; import java.util.*; \
+                 @Mixin(targets = \"net.minecraft.world.level.block.entity.BeaconBlockEntity\") \
+                 public interface {name} {{ \
+                 @Mutable @Accessor(\"BEACON_EFFECTS\") static void setEffects(List<Object> v) {{ throw new AssertionError(); }} \
+                 @Accessor(\"VALID_EFFECTS\") static Set<Object> getValid() {{ throw new AssertionError(); }} \
+                 @Mutable @Accessor(\"VALID_EFFECTS\") static void setValid(Set<Object> v) {{ throw new AssertionError(); }} \
+                 {extra} }}"
+            )
+        };
+        let effects = |name: &str, body: &str| {
+            (
+                format!("demo/{name}.java"),
+                format!(
+                    "package demo; import org.spongepowered.asm.mixin.*; \
+                     import org.spongepowered.asm.mixin.injection.*; \
+                     import org.spongepowered.asm.mixin.injection.callback.*; \
+                     import com.llamalad7.mixinextras.injector.ModifyExpressionValue; \
+                     import net.minecraft.world.effect.MobEffectCategory; \
+                     @Mixin(targets = \"net.minecraft.world.effect.MobEffects\") \
+                     public class {name} {{ {body} }}"
+                ),
+            )
+        };
+        const AT: &str = "method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/world/effect/BadOmenMobEffect;<init>(Lnet/minecraft/world/effect/MobEffectCategory;I)V\")";
+        let (package, name) = BEACON_ACCESSOR.rsplit_once('/').unwrap();
+        let sources = [
+            (
+                format!("{CATEGORY}.java"),
+                "package net.minecraft.world.effect; public enum MobEffectCategory { HARMFUL }"
+                    .to_owned(),
+            ),
+            (
+                "com/llamalad7/mixinextras/injector/ModifyExpressionValue.java".to_owned(),
+                "package com.llamalad7.mixinextras.injector; \
+                 import org.spongepowered.asm.mixin.injection.At; \
+                 public @interface ModifyExpressionValue { String[] method(); At[] at(); }"
+                    .to_owned(),
+            ),
+            (
+                format!("{BEACON_ACCESSOR}.java"),
+                accessor(&package.replace('/', "."), name, ""),
+            ),
+            (
+                "demo/OtherAccessor.java".to_owned(),
+                accessor("demo", "OtherAccessor", ""),
+            ),
+            effects(
+                "Argument",
+                &format!(
+                    "@ModifyArg({AT}) private static MobEffectCategory c(MobEffectCategory c) {{ return MobEffectCategory.HARMFUL; }}"
+                ),
+            ),
+            effects(
+                "Expression",
+                &format!(
+                    "@ModifyExpressionValue({AT}) private static MobEffectCategory c(MobEffectCategory c) {{ return MobEffectCategory.HARMFUL; }}"
+                ),
+            ),
+            effects(
+                "HolderArgument",
+                &format!("@ModifyArg({AT}) private static Object c(Object c) {{ return null; }}"),
+            ),
+            effects(
+                "Calls",
+                &format!(
+                    "@ModifyArg({AT}) private static MobEffectCategory c(MobEffectCategory c) {{ Absent.call(); return c; }}"
+                ),
+            ),
+            effects(
+                "Opened",
+                "@Shadow @Mutable @Final public static Object SPEED;",
+            ),
+            effects(
+                "Tail",
+                "@Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void c(CallbackInfo ci) {}",
+            ),
+        ];
+        let Some(classes) = classes(&sources) else {
+            return;
+        };
+        let select = |mixins: &[(&str, &str)]| {
+            let selected: BTreeMap<String, BTreeSet<String>> = mixins
+                .iter()
+                .map(|(mixin, target)| ((*mixin).to_owned(), [(*target).to_owned()].into()))
+                .collect();
+            Selection::build(&selected, Vec::new(), &|name| classes.get(name))
+        };
+        // Answers whether the tables are kept, with the accessor's calls seen and unseen.
+        let kept = |selection: Selection| {
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            [true, false].map(|routed| host.game_beacon_effects_kept(routed))
+        };
+        let own = (BEACON_ACCESSOR, BEACON_CLASS);
+        let on = |mixin: &'static str| (mixin, MOB_EFFECTS_CLASS);
+        assert_eq!(kept(select(&[])), [true, true]);
+        assert_eq!(kept(select(&[own])), [true, false]);
+        assert_eq!(
+            kept(select(&[own, on("demo/Argument"), on("demo/Expression")])),
+            [true, false]
+        );
+        assert_eq!(
+            kept(select(&[own, ("demo/OtherAccessor", BEACON_CLASS)])),
+            [false, false]
+        );
+        for mixin in [
+            "demo/HolderArgument",
+            "demo/Calls",
+            "demo/Opened",
+            "demo/Tail",
+        ] {
+            assert_eq!(kept(select(&[on(mixin)])), [false, false], "{mixin}");
+        }
+        for target in [BEACON_CLASS, MOB_EFFECTS_CLASS] {
+            let mut selection = select(&[own]);
+            selection.mark_incomplete(&[target.to_owned()].into());
+            assert_eq!(kept(selection), [false, false], "{target}");
+        }
+        let mut edited = select(&[own]);
+        edited.replace_mixins(|_, m| Some(Arc::new(m.opaque("its plugin may edit it".into()))));
+        assert_eq!(kept(edited), [false, false]);
+        let mut host = StdHost::new();
+        assert!(host.game_beacon_effects_kept(false));
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.game_beacon_effects_kept(true));
     }
 
     /// `Ingredient.CODEC` beside Fabric API's own Mixin, which stores it anew: kept by that

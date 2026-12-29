@@ -305,6 +305,14 @@ This needs a main entrypoint before the registry freeze, the pinned Fabric surfa
 
 The game sees none of a mod's changes. Each answered read therefore counts `decaf/BlockEntityType#<valid blocks exposed>()V`, and each kept write `<valid blocks not delivered>`. `isValid` and `addValidBlock` of BEEHIVE count as before. After an `addValidBlock` that may be on BEEHIVE, any counted or refused reflective access, an unanswered access to the field, or a write that is not kept, the field may differ from the kept object, and every later access counts for the rest of the session (`bridge/valid_blocks.rs`). All other types count as before.
 
+#### `BeaconBlockEntity.BEACON_EFFECTS` and `VALID_EFFECTS`
+
+Friends & Foes copies the public list, adds its effect to the first tier and stores the copy through a `@Mutable` accessor, then does the same to the private set. 26.3's `<clinit>` stores nested `List.of` lists of six `MobEffects` holders, and a `HashSet` of the same six. The first read of either makes that object from the holders the `MobEffects` getters answer. Later reads answer the same object, or the one a mod stored. The accessor's calls reach the bridge through `BeaconAccessor` ([mixin.md](mixin.md)).
+
+This needs a main entrypoint before the registry freeze, the pinned Fabric surface and a settled selection. The pinned accessor is the only Mixin allowed on `BeaconBlockEntity`. A Mixin on `MobEffects` may only replace a `MobEffectCategory` in passing, as Debugify's two do. None may give `Holder.Reference` a `hashCode` or an `equals`.
+
+The game sees none of a mod's changes. Each kept write counts `decaf/BeaconBlockEntity#<beacon effects not delivered>()V` or `<valid effects not delivered>`. A read of the set counts `<valid effects exposed>`, and one of a stored list `<beacon effects exposed>`. Vanilla's lists are immutable, so reads of them count nothing. A write of null or of a counted value is counted and refused. After that, any counted or refused reflective access, or a counted access through a class tweaker, every later access counts for the rest of the session (`bridge/beacon_effects.rs`).
+
 #### Which calls refused a placement
 
 A `getStateForPlacement` or `updateShape` run that counted a call is refused, even when the mod ignored what the call answered. The reason then names the calls:

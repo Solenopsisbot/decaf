@@ -201,6 +201,8 @@ final class FabricClassLoader extends ModClassLoader {
     private final Map<String, ClientMapAccessor> accessors = new HashMap<>();
     /** Static invokers of parent shim methods, by {@link StaticInvoker#key} of the generated proxy. */
     private final Map<String, StaticInvoker> invokers = new HashMap<>();
+    /** Whether the calls of {@link BeaconAccessor}'s mixin go to the bridge. Set while the configs are read. */
+    private boolean beaconAccessor;
 
     private static boolean selectsIndigo(String side, String[] rows) {
         if (!"CLIENT".equals(side)) return false;
@@ -351,6 +353,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v3\nvoice-packs-v1" : "")
                         + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
                         + "\nstatic-invokers-v2"
+                        + "\nbeacon-accessor-v1"
                         + (transfer ? "\nmod-events-v1" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-v2-" + LatticeVersion.DIGEST : "")
@@ -413,6 +416,18 @@ final class FabricClassLoader extends ModClassLoader {
                         && owner(ClientKeyAccessor.MAPPING.replace('/', '.')) == Weaving.PARENT) {
                     kuma = ClientKeyAccessor.selected(FabricClassLoader.this, path);
                     return kuma;
+                }
+                if ((clientMods || serverMaps) && BeaconAccessor.named(mod, path, name)) {
+                    if (!isShim(BeaconAccessor.TARGET) || owner(name) != Weaving.MOD
+                            || owner(BeaconAccessor.TARGET.replace('/', '.')) != Weaving.PARENT) return false;
+                    URL file = findResource(BeaconAccessor.MIXIN + ".class");
+                    if (file == null) return false;
+                    try (var in = openResource(file)) {
+                        beaconAccessor = BeaconAccessor.pinned(in.readAllBytes());
+                    } catch (IOException unreadable) {
+                        return false;
+                    }
+                    return beaconAccessor;
                 }
                 ClientMapAccessor getter = clientMods || serverMaps ? ClientMapAccessor.named(name, clientMods) : null;
                 if (getter == null || !getter.mod().equals(mod) || !getter.config().equals(path)
@@ -485,6 +500,11 @@ final class FabricClassLoader extends ModClassLoader {
             "net/fabricmc/fabric/api/object/builder/v1/block/entity/FabricBlockEntityType";
     private static final String BUILDER_INTERFACE =
             "net/fabricmc/fabric/api/object/builder/v1/entity/FabricEntityType$Builder";
+
+    /** Whether every call of the pinned accessor {@code mixin} (internal name) reaches the bridge. */
+    boolean beaconAccessorRouted(String mixin) {
+        return beaconAccessor && BeaconAccessor.MIXIN.equals(mixin);
+    }
 
     boolean entityOwnerKnown(String owner) {
         if (reselected || gameFileTweaks.enums().containsKey(owner)
@@ -939,6 +959,7 @@ final class FabricClassLoader extends ModClassLoader {
         if (!(element instanceof InvokeInstruction call)) return false;
         return (!accessors.isEmpty() && ClientMapAccessor.proxyCall(call))
                 || (!invokers.isEmpty() && StaticInvoker.proxyCall(call))
+                || (beaconAccessor && BeaconAccessor.proxyCall(call))
                 || launchArgumentsQuery(call)
                 || entrypointQuery(call, "getEntrypoints")
                 || entrypointQuery(call, "getEntrypointContainers")
@@ -963,6 +984,7 @@ final class FabricClassLoader extends ModClassLoader {
                     return;
                 }
             }
+            if (siteOffset == 0 && beaconAccessor && BeaconAccessor.emit(code, call, source)) return;
             if (!invokers.isEmpty() && StaticInvoker.proxyCall(call)) {
                 var invoker = invokers.get(StaticInvoker.key(source, call.type().stringValue()));
                 if (invoker != null && invoker.target().equals(call.owner().asInternalName())) {

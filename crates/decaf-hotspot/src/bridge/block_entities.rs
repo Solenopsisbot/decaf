@@ -402,7 +402,7 @@ fn owner_injected(env: &mut JNIEnv, owner: &str, interface: &str) -> bool {
 }
 
 /// Ask one of `Entrypoints`' yes or no questions about a class. An exception answers no.
-fn entrypoints_say(env: &mut JNIEnv, question: &str, class: &str) -> bool {
+pub(super) fn entrypoints_say(env: &mut JNIEnv, question: &str, class: &str) -> bool {
     let mut check = || -> jni::errors::Result<bool> {
         let name = env.new_string(class)?;
         env.call_static_method(

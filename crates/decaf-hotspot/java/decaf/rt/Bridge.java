@@ -328,6 +328,36 @@ public final class Bridge {
     public static native boolean putValidBlocks(Object type, Object set);
 
     /**
+     * What {@code BeaconBlockEntity.VALID_EFFECTS} holds, for the pinned accessor of
+     * {@code fabric.BeaconAccessor}: the same object on each read, or a counted read's placeholder
+     * when the field may have changed unseen.
+     */
+    public static Object validBeaconEffects() {
+        Object set = readValidBeaconEffects();
+        return set != null ? set : decaf.rt.sandbox.Boundary.countedField(
+                "net/minecraft/world/level/block/entity/BeaconBlockEntity", "VALID_EFFECTS", "Ljava/util/Set;");
+    }
+
+    /**
+     * The write of the same accessor's proxy {@code site}: {@code VALID_EFFECTS} when {@code valid},
+     * else {@code BEACON_EFFECTS}. One that is not kept is counted and refused, because the
+     * game would have stored it.
+     */
+    public static void putBeaconEffects(Object effects, boolean valid, String site) {
+        if (Placeholders.isPlaceholder(effects) || !keepBeaconEffects(effects, valid)) {
+            throw countAndRefuse("net/minecraft/world/level/block/entity/BeaconBlockEntity",
+                    valid ? "VALID_EFFECTS" : "BEACON_EFFECTS",
+                    valid ? ":Ljava/util/Set;" : ":Ljava/util/List;", site);
+        }
+    }
+
+    /** Null, with nothing counted, when the set is not known. */
+    private static native Object readValidBeaconEffects();
+
+    /** False when the write is not kept. No later access is answered then. */
+    private static native boolean keepBeaconEffects(Object effects, boolean valid);
+
+    /**
      * {@link decaf.rt.placeholder.BlockItemRows}: keep {@code item} as the item of the mod's own
      * {@code block}. Whether that block is known to have had no row; an operand the bridge does
      * not model is refused.
