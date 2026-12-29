@@ -205,6 +205,9 @@ pub(crate) fn file(env: &mut JNIEnv, call: &MethodRef) -> Permit {
 /// The permit for a counted call. Ask before borrowing the state.
 pub(crate) fn counted(env: &mut JNIEnv, call: &MethodRef, tier: Option<OperandTier>) -> Permit {
     if !harmless_count(call, tier) {
+        crate::game_init_trace::count_signal(|| {
+            format!("{tier:?} {}#{}{}", call.owner, call.name, call.descriptor)
+        });
         touch(|| format!("count of {}#{}", call.owner, call.name));
     }
     keep_if_untouched(env)

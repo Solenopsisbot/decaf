@@ -1499,6 +1499,7 @@ pub fn record_attributed_count(
     file_inert: bool,
 ) {
     let key = format!("{owner}#{name}{descriptor}");
+    game_init_trace::count_signal(|| format!("worker inert={file_inert} {key}"));
     prelaunch_hold::touch(|| format!("worker count of {owner}#{name}"));
     if is_lifecycle_active() && context_matches(session_id) {
         let recorded = with_active_state(|state| {

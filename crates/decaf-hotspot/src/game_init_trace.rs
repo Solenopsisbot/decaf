@@ -189,6 +189,9 @@ struct Trace {
     crossings: Vec<CrossingRow>,
     crossing_index: HashMap<(usize, Crossing, jint), usize>,
     crossings_dropped: u64,
+    java_signal: Option<(usize, String)>,
+    count_signals: std::collections::BTreeMap<(usize, String), u64>,
+    signals_dropped: u64,
     scanning: Duration,
     closed: bool,
 }
@@ -211,6 +214,9 @@ impl Trace {
             crossings: Vec::new(),
             crossing_index: HashMap::new(),
             crossings_dropped: 0,
+            java_signal: None,
+            count_signals: Default::default(),
+            signals_dropped: 0,
             scanning: Duration::ZERO,
             closed: false,
         }
@@ -303,6 +309,17 @@ impl Trace {
         }
     }
 
+    fn count_signal(&mut self, why: &str) {
+        let key = (self.stage_now(), bounded(why));
+        if let Some(n) = self.count_signals.get_mut(&key) {
+            *n += 1;
+        } else if self.count_signals.len() < CROSSINGS {
+            self.count_signals.insert(key, 1);
+        } else {
+            self.signals_dropped += 1;
+        }
+    }
+
     fn json(&self, member: impl Fn(jint) -> String) -> Value {
         let state = |sample: &Sample| sample.scan.minecraft.state(sample.scan.listed());
         let stage = |at: usize| self.stages.get(at);
@@ -380,8 +397,15 @@ impl Trace {
                     "counted": file.counted,
                     "minecraft": state(sample),
                 })).collect::<Vec<_>>(),
+            "first_java_signal": self.java_signal.as_ref().map(|(at, cause)| json!({
+                "observed_by": stage(*at), "cause": cause
+            })),
+            "count_signals": self.count_signals.iter().map(|((at, why), n)| json!({
+                "stage": stage(*at), "reason": why, "count": n
+            })).collect::<Vec<_>>(),
             "crossings": self.crossings.iter().map(|row| json!({
                 "stage": stage(row.stage),
+                "route": row.id,
                 "kind": row.kind.text(),
                 "member": bounded(&member(row.id)),
                 "count": row.count,
@@ -394,6 +418,7 @@ impl Trace {
                 "file_operations_not_scanned": not_scanned,
                 "stage_samples_not_taken": self.stages_skipped,
                 "crossings_dropped": self.crossings_dropped,
+                "count_signals_dropped": self.signals_dropped,
                 "never_observed": [
                     "an initializer that is still running",
                     "the order of the names in one sample",
@@ -446,8 +471,14 @@ pub(crate) fn stage(env: &mut JNIEnv, phase: Phase, label: &str) {
     if on() {
         crate::native::catch(|| {
             crate::first_touch::stage(env, label);
+            let cause = crate::first_touch::possible_cause(env);
             if let Some(trace) = trace().as_mut() {
                 trace.stage(phase, label, |facts| scan(env, facts));
+                if let Some(cause) = cause {
+                    trace
+                        .java_signal
+                        .get_or_insert((trace.stage_now(), bounded(&cause)));
+                }
             }
         });
     }
@@ -494,6 +525,16 @@ pub(crate) fn file_result(sample: Option<usize>, path: Option<&str>, counted: bo
             .filter(|path| path.starts_with("/horizon/game/") && path.len() <= 4095)
             .map(str::to_owned);
         file.counted = Some(counted);
+    }
+}
+
+/// Counts that would trip the Rust latch, including those after the first crossing.
+pub(crate) fn count_signal(why: impl FnOnce() -> String) {
+    if on() {
+        let why = why();
+        if let Some(trace) = trace().as_mut() {
+            trace.count_signal(&why);
+        }
     }
 }
 
@@ -688,6 +729,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn count_signals_are_bounded_and_kept_apart_by_stage() {
+        let mut trace = Trace::new(None);
+        trace.stage(Phase::Open, "selection", |_| clean());
+        trace.count_signal("probe");
+        trace.count_signal("probe");
+        trace.stage(Phase::PreLaunch, "first slot", |_| clean());
+        trace.count_signal("probe");
+        for n in 0..CROSSINGS {
+            trace.count_signal(&n.to_string());
+        }
+        let report = trace.json(|_| unreachable!());
+        let signals = report["count_signals"].as_array().unwrap();
+        assert_eq!(signals.len(), CROSSINGS);
+        assert_eq!(
+            signals[0],
+            json!({"reason":"probe","stage":"selection","count":2})
+        );
+        assert!(signals.contains(&json!({"reason":"probe","stage":"first slot","count":1})));
+        assert_eq!(report["gaps"]["count_signals_dropped"], 2);
+    }
+
     fn with(name: &str, status: Result<jint, jint>) -> Scan {
         let mut scan = clean();
         scan.minecraft.add(name.to_owned(), status);
@@ -807,7 +870,7 @@ mod tests {
         assert_eq!(gaps["crossings_dropped"], 2);
         assert_eq!(
             report["crossings"][0],
-            json!({"stage": "slot 0 a.A", "kind": "call", "member": "m0", "count": 2})
+            json!({"stage": "slot 0 a.A", "route": 0, "kind": "call", "member": "m0", "count": 2})
         );
         assert_eq!(bounded(&"é".repeat(TEXT)).len(), TEXT);
         assert_eq!(bounded(&format!("a{}", "é".repeat(TEXT))).len(), TEXT - 1);

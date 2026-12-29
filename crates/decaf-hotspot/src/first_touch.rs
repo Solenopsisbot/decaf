@@ -52,6 +52,22 @@ pub(crate) fn start(env: &mut JNIEnv, label: &str) {
     labelled(env, "start", label);
 }
 
+/// Sample the Java latch even when an earlier Rust latch has already closed the hold.
+/// The caller records the sampling boundary, not an inferred time of first use.
+pub(crate) fn possible_cause(env: &mut JNIEnv) -> Option<String> {
+    call(env, "cause", |env| {
+        let cause = env
+            .call_static_method(CLASS, "cause", "()Ljava/lang/String;", &[])?
+            .l()?;
+        if cause.is_null() {
+            return Ok(None);
+        }
+        let value: String = env.get_string(&jni::objects::JString::from(cause))?.into();
+        Ok(Some(value))
+    })
+    .flatten()
+}
+
 pub(crate) fn stage(env: &mut JNIEnv, label: &str) {
     if ON.load(Ordering::Acquire) {
         labelled(env, "stage", label);
