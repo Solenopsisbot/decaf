@@ -5389,6 +5389,190 @@ fn cobblefurnies_turns_of_anything_else_refuse_after_a_counted_number() {
     }
 }
 
+const COBBLE_COUNTER: &str = "com.lunazstudios.cobblefurnies.util.block.ConnectedCounterShapes";
+
+/// A class that gives `north` to `new ConnectedCounterShapes` in its initializer, after a counted
+/// number.
+fn counter(north: &str) -> String {
+    format!(
+        "static double made = java.lang.Runtime.getRuntime().maxMemory() + 8.0;
+    static class Counter {{
+        static final VoxelShape NORTH = {north};
+        static final {COBBLE_COUNTER} ALL = new {COBBLE_COUNTER}(NORTH);
+    }}"
+    )
+}
+
+/// The sink and the stove turn their shapes through `ConnectedCounterShapes`. The sides below are
+/// the union of the turned tank with that class's own counter boxes, by hand from its bytecode.
+#[test]
+fn cobblefurnies_counters_turn_their_constant_shapes_after_a_counted_number() {
+    let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
+        return;
+    };
+    let sources = [(
+        "com/lunazstudios/cobblefurnies/block/DecafProbe.java",
+        COBBLE_PROBE,
+    )];
+    let sides = |way: &str, left: bool, right: bool, want: &str| {
+        format!(
+            "com.lunazstudios.cobblefurnies.block.DecafProbe.sides(\"{way} {left} {right}\",
+                 Counter.ALL.get(Direction.{way}, {left}, {right}), {want});\n"
+        )
+    };
+    let own = [
+        sides("NORTH", false, false, "0.0625, 0, 0.0625, 0.9375, 1.125, 1"),
+        sides("EAST", false, false, "0, 0, 0.0625, 0.9375, 1.125, 0.9375"),
+        sides("EAST", true, false, "0, 0, 0, 0.9375, 1.125, 0.9375"),
+        sides("EAST", false, true, "0, 0, 0.0625, 0.9375, 1.125, 1"),
+        sides("EAST", true, true, "0, 0, 0, 0.9375, 1.125, 1"),
+        sides("SOUTH", true, false, "0.0625, 0, 0, 1, 1.125, 0.9375"),
+        sides("WEST", true, false, "0.0625, 0, 0.0625, 1, 1.125, 1"),
+    ]
+    .concat();
+    let blocks = "java.lang.Runtime.getRuntime().maxMemory();
+         try {
+             Class.forName(\"com.lunazstudios.cobblefurnies.block.SinkBlock\");
+             Class.forName(\"com.lunazstudios.cobblefurnies.block.StoveBlock\");
+         } catch (ClassNotFoundException missing) { throw new AssertionError(missing); }";
+    let members = counter(TANK);
+    for (tag, members, body) in [
+        ("counter-blocks", "", blocks),
+        ("counter-own", members.as_str(), own.as_str()),
+    ] {
+        let with = Vec3Probe {
+            classes: &classes,
+            sources: &sources,
+            cicada: Some(cicada_vec3_mixin()),
+            ..Default::default()
+        };
+        let rep = vec3_probe(&inputs, tag, members, body, &with);
+        assert_eq!(counted(&rep).get(COUNTED_HEAP), Some(&1), "{tag}: {rep}");
+        assert_vec3_known(tag, &rep);
+    }
+    let corners = traced_vec3_probe(
+        &inputs,
+        "counter-traced",
+        "",
+        blocks,
+        &Vec3Probe {
+            classes: &classes,
+            cicada: Some(cicada_vec3_mixin()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(corners["unanswered"], 0, "{corners}");
+    assert!(corners["shape_turns"]["refused"].is_null(), "{corners}");
+    // One call in each of the two blocks.
+    assert_eq!(
+        corners["shape_turns"]["site"],
+        serde_json::json!({"proved": 2}),
+        "{corners}"
+    );
+}
+
+/// The real `ConnectedCounterShapes` proves nothing for another shape or caller, and neither does
+/// another file of that name.
+#[test]
+fn cobblefurnies_counters_of_anything_else_refuse_after_a_counted_number() {
+    let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
+        return;
+    };
+    let leak = "throw new AssertionError(\"leaked \" + Counter.ALL);";
+    let made = "static double made = java.lang.Runtime.getRuntime().maxMemory() + 8.0;";
+    let touch = [(
+        "Touch",
+        "@Mixin(com.lunazstudios.cobblefurnies.util.block.ConnectedCounterShapes.class)
+         public abstract class Touch { @Unique private static int touched; }",
+    )];
+    let copy = [(
+        "com/lunazstudios/cobblefurnies/util/block/ConnectedCounterShapes.java",
+        "package com.lunazstudios.cobblefurnies.util.block;
+import net.minecraft.core.Direction;
+import net.minecraft.world.phys.shapes.VoxelShape;
+public final class ConnectedCounterShapes {
+    public ConnectedCounterShapes(VoxelShape north) { rotate(north, Direction.EAST); }
+    private static VoxelShape rotate(VoxelShape shape, Direction direction) {
+        return ShapeUtil.rotateShape(shape, direction);
+    }
+}
+",
+    )];
+    let others: Vec<(String, Vec<u8>)> = classes
+        .iter()
+        .filter(|(name, _)| !name.contains("/ConnectedCounterShapes"))
+        .cloned()
+        .collect();
+    let no_mixins: &[(&str, &str)] = &[];
+    let no_sources: &[(&str, &str)] = &[];
+    for (what, members, body, classes, mixins, sources) in [
+        (
+            "a counted number in the box",
+            counter("Block.box(2, 9, 10, 14, made + 9, 16)"),
+            leak.to_owned(),
+            &classes,
+            no_mixins,
+            no_sources,
+        ),
+        (
+            "a call outside an initializer",
+            made.to_owned(),
+            format!(
+                "throw new AssertionError(\"leaked \"
+                     + new {COBBLE_COUNTER}(Block.box(2, 9, 10, 14, made + 9, 16)));"
+            ),
+            &classes,
+            no_mixins,
+            no_sources,
+        ),
+        (
+            // The first call is proved, so this one reaches the frame checks.
+            "a call the initializer makes through a method",
+            format!(
+                "{made}
+                 static class Counter {{
+                     static final VoxelShape NORTH = {TANK};
+                     static final {COBBLE_COUNTER} FIRST = new {COBBLE_COUNTER}(NORTH);
+                     static final {COBBLE_COUNTER} ALL = make(NORTH);
+                     static {COBBLE_COUNTER} make(VoxelShape shape) {{
+                         return new {COBBLE_COUNTER}(shape);
+                     }}
+                 }}"
+            ),
+            leak.to_owned(),
+            &classes,
+            no_mixins,
+            no_sources,
+        ),
+        (
+            "a Mixin on ConnectedCounterShapes",
+            counter(TANK),
+            leak.to_owned(),
+            &classes,
+            touch.as_slice(),
+            no_sources,
+        ),
+        (
+            "another ConnectedCounterShapes",
+            counter(TANK),
+            leak.to_owned(),
+            &others,
+            no_mixins,
+            copy.as_slice(),
+        ),
+    ] {
+        let with = Vec3Probe {
+            classes,
+            mixins,
+            sources,
+            ..Default::default()
+        };
+        let rep = vec3_probe(&inputs, "counter-refused", &members, &body, &with);
+        assert_eq!(counted(&rep).get(COUNTED_HEAP), Some(&1), "{what}: {rep}");
+        assert_vec3_unknown(what, &rep, "x");
+    }
+}
+
 /// The source of `ShapeUtil`, but for its switch: the turn is always east.
 const COBBLE_COPY: &str = r#"package com.lunazstudios.cobblefurnies.util.block;
 import java.util.concurrent.atomic.AtomicReference;

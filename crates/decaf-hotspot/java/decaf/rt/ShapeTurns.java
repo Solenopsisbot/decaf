@@ -12,6 +12,7 @@ import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.LabelTarget;
+import java.lang.classfile.instruction.NewObjectInstruction;
 import java.lang.classfile.instruction.NewReferenceArrayInstruction;
 import java.lang.reflect.AccessFlag;
 import java.util.ArrayList;
@@ -48,6 +49,13 @@ import java.util.concurrent.ConcurrentHashMap;
  * constructor to the block's {@code <clinit>} is checked, hidden ones included.
  * </ol>
  *
+ * <p>The sink and the stove turn theirs one call further away: their {@code <clinit>} gives the
+ * shape to {@code new ConnectedCounterShapes(shape)}. That constructor, matched by the SHA-256 of
+ * its file too, turns only its parameter and {@code Block.box} of six constants, through its own
+ * {@code rotate}, by each direction of {@code Direction.Plane.HORIZONTAL.iterator()}. The bridge
+ * gives that iterator over the live constants, or counts the call and refuses every use of what
+ * it gave ({@code bridge/block_enums.rs}), so no other direction reaches a turn.
+ *
  * <p>The box itself is the host's answer: {@code forAllBoxes} runs its consumer only for a shape
  * the host knows. Everything else, a shape that is a parameter included, proves nothing.
  */
@@ -61,7 +69,12 @@ public final class ShapeTurns {
     /** Its content, by the ordinals of 26.3: SOUTH is 1, WEST is 2, EAST is 3, the rest have no case. */
     private static final int[] SWITCH_CASES = {0, 0, 0, 1, 2, 3};
 
+    /** What turns a counter's shape for a block's initializer. */
+    private static final String COUNTER = "com.lunazstudios.cobblefurnies.util.block.ConnectedCounterShapes";
+    private static final String COUNTER_SHA256 = "c35354c375ead07b10e97e402e6861a67fe1182f51d0461dc5d91a62c3c1428f";
+
     private static final String UTIL_INTERNAL = UTIL.replace('.', '/');
+    private static final String COUNTER_INTERNAL = COUNTER.replace('.', '/');
     private static final String BLOCK = "net/minecraft/world/level/block/Block";
     private static final String SHAPES = "net/minecraft/world/phys/shapes/Shapes";
     private static final String SHAPE = "net/minecraft/world/phys/shapes/VoxelShape";
@@ -70,6 +83,7 @@ public final class ShapeTurns {
     private static final String OR = "(L" + SHAPE + ";L" + SHAPE + ";)L" + SHAPE + ";";
     private static final String OR_ALL = "(L" + SHAPE + ";[L" + SHAPE + ";)L" + SHAPE + ";";
     private static final String TURN = "(L" + SHAPE + ";L" + DIRECTION + ";)L" + SHAPE + ";";
+    private static final String NEW_COUNTER = "(L" + SHAPE + ";)V";
     private static final String TURN_CORNER =
             "(Lnet/minecraft/world/phys/Vec3;L" + DIRECTION + ";)Lnet/minecraft/world/phys/Vec3;";
     private static final String TURN_BOX =
@@ -96,17 +110,23 @@ public final class ShapeTurns {
         }
     }
 
-    /** The {@code rotateShape} calls of each class's {@code <clinit>} that {@link #sites} proved. */
+    /** The {@code rotateShape} and {@code new ConnectedCounterShapes} calls of each class's
+     * {@code <clinit>} that {@link #sites} proved. An offset holds one call, so one set serves both. */
     private final Map<Class<?>, Set<Integer>> callers = new ConcurrentHashMap<>();
 
     /** Whether {@link ModClassLoader} keeps the source digest of {@code binaryName} for {@link #verified}. */
     public static boolean watched(String binaryName) {
-        return binaryName.equals(UTIL) || binaryName.equals(SWITCH);
+        return binaryName.equals(UTIL) || binaryName.equals(SWITCH) || binaryName.equals(COUNTER);
     }
 
     static boolean relevant(MemberRefEntry ref) {
         return ref.owner().asInternalName().equals(UTIL_INTERNAL) && ref.name().equalsString("rotateShape")
                 && ref.type().equalsString(TURN);
+    }
+
+    static boolean makesCounter(MemberRefEntry ref) {
+        return ref.owner().asInternalName().equals(COUNTER_INTERNAL) && ref.name().equalsString("<init>")
+                && ref.type().equalsString(NEW_COUNTER);
     }
 
     void record(Class<?> type, ClassModel model) {
@@ -116,7 +136,7 @@ public final class ShapeTurns {
         if (!sites.isEmpty()) callers.put(type, sites);
     }
 
-    /** The offsets of those calls whose shape and direction are both known. */
+    /** The offsets of those calls whose shape, and direction if they take one, are known. */
     static Set<Integer> sites(ClassModel model) {
         return sites(model, null);
     }
@@ -185,6 +205,8 @@ public final class ShapeTurns {
                             && length.getFirst() instanceof Integer count && count >= 0 && count <= 256
                             ? new Boxes(count) : Operand.UNKNOWN);
                 }
+                case NewObjectInstruction made when made.className().asInternalName().equals(COUNTER_INTERNAL) ->
+                        stack.add(Operand.UNKNOWN);
                 case FieldInstruction field -> {
                     boolean isStatic = field.opcode() == Opcode.GETSTATIC || field.opcode() == Opcode.PUTSTATIC;
                     boolean read = field.opcode() == Opcode.GETSTATIC || field.opcode() == Opcode.GETFIELD;
@@ -220,6 +242,11 @@ public final class ShapeTurns {
                     if (isStatic && relevant(call.method()) && operands.get(0) == Operand.KNOWN_SHAPE
                             && operands.get(1) == Operand.KNOWN_DIRECTION) sites.add(offset);
                     else if (seen != null && isStatic && relevant(call.method())) seen.unproved(offset, operands);
+                    if (call.opcode() == Opcode.INVOKESPECIAL && !call.isInterface() && makesCounter(call.method())) {
+                        // Its first operand is the new object.
+                        if (operands.get(1) == Operand.KNOWN_SHAPE) sites.add(offset);
+                        else if (seen != null) seen.unproved(offset, List.of(operands.get(1), Operand.KNOWN_DIRECTION));
+                    }
                     reach(operands);
                     if (!call.typeSymbol().returnType().descriptorString().equals("V")) {
                         stack.add(known ? Operand.KNOWN_SHAPE : Operand.UNKNOWN);
@@ -307,13 +334,14 @@ public final class ShapeTurns {
     /**
      * The frames above the bridge's own, innermost first: the shim's constructor,
      * {@code rotateVec3} for a turned corner, the lambda's body, the lambda's hidden class, the
-     * bridge running {@code forAllBoxes}, the shim's method, {@code rotateShape}, and a recorded
-     * call of a block's {@code <clinit>}.
+     * bridge running {@code forAllBoxes}, the shim's method, {@code rotateShape}, for a counter
+     * {@code rotate} and the constructor of {@code ConnectedCounterShapes}, and a recorded call of
+     * a block's {@code <clinit>}.
      */
     private boolean corner(ModClassLoader loader) {
         if (callers.isEmpty()) return no("no_proved_caller");
         var frames = WALK.walk(all -> all.dropWhile(f -> f.getDeclaringClass() != Bridge.class)
-                .dropWhile(f -> f.getDeclaringClass() == Bridge.class).limit(12).toList());
+                .dropWhile(f -> f.getDeclaringClass() == Bridge.class).limit(14).toList());
         int at = 0;
         if (!is(frames, at++, "net.minecraft.world.phys.Vec3", "<init>", "(DDD)V")) {
             return no("constructor_frame", frames, 0);
@@ -337,6 +365,12 @@ public final class ShapeTurns {
                 "(L" + SHAPES + "$DoubleLineConsumer;)V")) return no("boxes_frame", frames, at - 1);
         if (!is(frames, at, UTIL, "rotateShape", TURN)) return no("turn_frame", frames, at);
         if (frames.get(at++).getDeclaringClass() != util) return no("turn_frame_of_another_class");
+        Class<?> counter = null;
+        if (is(frames, at, COUNTER, "rotate", TURN)) {
+            counter = frames.get(at++).getDeclaringClass();
+            if (!is(frames, at, COUNTER, "<init>", NEW_COUNTER)) return no("counter_frame", frames, at);
+            if (frames.get(at++).getDeclaringClass() != counter) return no("counter_frame_of_another_class");
+        }
         if (at >= frames.size()) return no("caller_frame", frames, at);
         var block = frames.get(at);
         if (!block.getMethodName().equals("<clinit>")) return no("caller_not_an_initializer", frames, at);
@@ -346,6 +380,10 @@ public final class ShapeTurns {
         // Null for a class a Mixin changed.
         if (util.getClassLoader() != loader) return no("turner_loader");
         if (!UTIL_SHA256.equals(loader.sourceDigest(UTIL))) return noDigest(loader, UTIL);
+        if (counter != null) {
+            if (counter.getClassLoader() != loader) return no("counter_loader");
+            if (!COUNTER_SHA256.equals(loader.sourceDigest(COUNTER))) return noDigest(loader, COUNTER);
+        }
         return !turned || switchKnown(loader);
     }
 
@@ -458,7 +496,7 @@ public final class ShapeTurns {
     private static boolean noDigest(ModClassLoader loader, String name) {
         var on = trace;
         if (on != null) {
-            on.reject(name.equals(UTIL) ? "turner_digest" : "switch_digest", "-",
+            on.reject(name.equals(UTIL) ? "turner_digest" : name.equals(COUNTER) ? "counter_digest" : "switch_digest", "-",
                     loader.sourceDigest(name) != null ? "another_file"
                             : loader.wovenDigest(name) != null ? "changed_by_a_mixin" : "not_recorded");
         }
