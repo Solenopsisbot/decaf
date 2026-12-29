@@ -3655,6 +3655,8 @@ public class Opens {
     public static void servercore() throws Exception {
         Files.createDirectories(file("servercore"));
         open(file("servercore").resolve("config.yml"), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+    }
+    public static void checkAll() throws Exception {
         for (String name : new String[] {"dir/inner.toml", "moved.toml", "named.toml", "safe.toml"}) check(name);
     }
     public static void named() throws Exception {
@@ -3673,6 +3675,10 @@ public class Opens {
                 StandardCopyOption.ATOMIC_MOVE);
         } catch (Throwable ignored) {}
         check("safe.toml");
+    }
+    public static void checkSafe() throws Exception { check("safe.toml"); }
+    public static void checkMine() {
+        if (Mine.ran) throw new AssertionError("option method called");
     }
     public static void checkNamed() throws Exception { check("named.toml"); }
     public static void checkInner() throws Exception { check("dir/inner.toml"); }
@@ -3752,19 +3758,32 @@ public class Opens {
     let (rep, known) = launch(&[
         "mark",
         "servercore",
+        "checkAll",
         "named",
         "above",
         "moved",
         "checkNamed",
         "checkInner",
         "checkMoved",
+        "checkSafe",
     ]);
-    for index in 0..8 {
-        let returned = index < 5;
+    // A caught refusal still fails its entrypoint. Observe the contents from fresh entries.
+    for index in 0..10 {
+        let returned = matches!(index, 0 | 2 | 9);
         assert_eq!(
             rep["entrypoint_results"][index]["returned"], returned,
             "entry {index}, {rep}"
         );
+    }
+    let failed = rep["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 7, "{rep}");
+    for (i, failure) in failed.iter().enumerate() {
+        let member = if i < 4 {
+            "FileChannel#open("
+        } else {
+            "Files#readString("
+        };
+        assert!(failure.as_str().unwrap().contains(member), "{rep}");
     }
     assert_eq!(known, ["/horizon/game/config/safe.toml"], "{rep}");
     assert_eq!(
@@ -3785,9 +3804,9 @@ public class Opens {
         "outside",
         "linked",
     ] {
-        let (rep, known) = launch(&["mark", method]);
+        let (rep, known) = launch(&["mark", method, "checkMine"]);
         assert_eq!(
-            rep["entrypoint_results"][1]["returned"], true,
+            rep["entrypoint_results"][2]["returned"], true,
             "{method}, {rep}"
         );
         assert!(known.is_empty(), "{method}, {known:?}");
@@ -3799,7 +3818,7 @@ public class Opens {
 
     // No earlier mark, so the open is answered. The skipped truncate is what loses the file.
     let (rep, known) = launch(&["truncated"]);
-    assert_eq!(rep["entrypoint_results"][0]["returned"], true, "{rep}");
+    assert_eq!(rep["entrypoint_results"][0]["returned"], false, "{rep}");
     assert!(known.is_empty(), "{known:?}");
     let counted = rep["unknown_host_calls"].to_string();
     assert!(
@@ -3810,7 +3829,7 @@ public class Opens {
     // The channel over an answered stream is a placeholder, so its write is refused before it
     // is counted. Making the channel is what loses the file, not left empty by the open.
     let (rep, known) = launch(&["wrapped"]);
-    assert_eq!(rep["entrypoint_results"][0]["returned"], true, "{rep}");
+    assert_eq!(rep["entrypoint_results"][0]["returned"], false, "{rep}");
     assert!(known.is_empty(), "{known:?}");
     assert!(
         rep["unknown_host_calls"]
@@ -3854,6 +3873,10 @@ public class Cursor {
         }
     }
     // The model stands at 2 after the first read. The JDK is elsewhere once `step` has run.
+    static boolean caught;
+    public static void checkRefused() {
+        if (!caught) throw new AssertionError("read did not refuse");
+    }
     static void lost(Step step) throws Exception {
         try (FileChannel channel = open(StandardOpenOption.READ)) {
             next(channel, "be", 2);
@@ -3861,7 +3884,7 @@ public class Cursor {
             if (channel.position() == 2) throw new AssertionError("old position");
             if (channel.read(ByteBuffer.allocate(0)) != 0) throw new AssertionError("empty buffer");
             int n;
-            try { n = channel.read(ByteBuffer.allocate(2)); } catch (Throwable refused) { return; }
+            try { n = channel.read(ByteBuffer.allocate(2)); } catch (Throwable refused) { caught = true; return; }
             throw new AssertionError("read " + n);
         }
     }
@@ -3886,7 +3909,7 @@ public class Cursor {
             Reader reader = Channels.newReader(channel, StandardCharsets.UTF_8);
             channel.read(new ByteBuffer[] {ByteBuffer.allocate(2)});
             int c;
-            try { c = reader.read(); } catch (Throwable refused) { return; }
+            try { c = reader.read(); } catch (Throwable refused) { caught = true; return; }
             throw new AssertionError("decoded " + c);
         }
     }
@@ -3935,11 +3958,14 @@ public class Cursor {
     // The counted calls, and whether `safe.toml` is still known at the end. One entrypoint a
     // launch: the first skipped call makes the root unknown, and a later open would be counted.
     let launch = |method: &str| {
+        let expects_refusal = !matches!(method, "kept" | "beside" | "gathered");
+        let mut entries = vec![format!("demo.Cursor::{method}")];
+        if expects_refusal {
+            entries.push("demo.Cursor::checkRefused".to_owned());
+        }
         let jar = rt.jar(
             &format!("cursor-{method}.jar"),
-            json!({"schemaVersion":1,"id":"cursor","version":"1","entrypoints":{"main":[
-                format!("demo.Cursor::{method}")
-            ]}}),
+            json!({"schemaVersion":1,"id":"cursor","version":"1","entrypoints":{"main":entries}}),
             &["demo/Cursor", "demo/Cursor$Step"],
             vec![],
         );
@@ -3952,9 +3978,15 @@ public class Cursor {
         let opts = "-Ddecaf.rewrite.cache=off";
         let rep = rt.run_output(&cwd, &[&jar], "main", &parent, opts, &args).0;
         assert_eq!(
-            rep["entrypoint_results"][0]["returned"], true,
+            rep["entrypoint_results"][0]["returned"], !expects_refusal,
             "{method}, {rep}"
         );
+        if expects_refusal {
+            assert_eq!(
+                rep["entrypoint_results"][1]["returned"], true,
+                "{method}, {rep}"
+            );
+        }
         let files = &rep["fabric_boot"]["after_entrypoints"]["session_files"];
         let safe = files
             .as_array()
