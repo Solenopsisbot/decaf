@@ -13,10 +13,10 @@
 //!   `transfer.rs` would: the `game/fluid/<id>` handle, one session-pinned JVM object
 //!   (`transfer::static_root`), carried as a subclass of its captured exact class
 //!   (`game_object::exact_registry_class`). Mods read these outside Fabric transfer too.
-//! * `TypedDataComponent.STREAM_CODEC` and `ItemEnchantments.STREAM_CODEC`
-//!   (`StdHost::static_stream_codec`): one session-pinned `TypedDataComponent$1` and one
-//!   `StreamCodec$7`. `apply`, `map` and the factories take that object. Its `encode` and
-//!   `decode` stay counted.
+//! * The `STREAM_CODEC` fields of `TypedDataComponent`, `ItemEnchantments` and `SlotDisplay`
+//!   have one object each per session. Their respective classes are `TypedDataComponent$1`,
+//!   `StreamCodec$7` and `StreamCodec$6` (see `StdHost::static_stream_codec`). The factories,
+//!   `apply` and `map` take those objects. Encoding and decoding still count.
 //! * `FluidVariant.PACKET_CODEC`, Fabric Transfer API 8.0.29's two-component composite
 //!   (`StdHost::fluid_variant_stream_codec`): one session-pinned `StreamCodec$8`. Its `encode` and
 //!   `decode` stay counted.
@@ -172,7 +172,7 @@ impl State {
         Ok(Some(Produced::Value(value, Arc::clone(&route.result))))
     }
 
-    /// `TypedDataComponent.STREAM_CODEC` and `ItemEnchantments.STREAM_CODEC`: see the module docs.
+    /// Static stream codecs listed in the module docs.
     /// A Mixin that may change the field, the codec's class or `StreamCodec` leaves the read an
     /// ordinary counted static field.
     fn static_stream_answer<'l>(
