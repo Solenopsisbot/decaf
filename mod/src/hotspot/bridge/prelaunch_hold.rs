@@ -14,6 +14,8 @@
 //!
 //! - [`TOUCHED`], set here when Java enters a routed native, is refused, or has a call counted
 //!   that may stand for game code. It takes no bridge lock, so a worker the bridge refuses sets it.
+//!   The one exception is [`exact_call`]: a crossing shown beforehand to be Fabric Loader's own
+//!   answer over its own objects.
 //! - `GameTouch.possible()` in Java, for what never crosses: enum constants, superclasses,
 //!   lookups by name. It must be set before the request that sets it can return. An answer that
 //!   cannot be had is a yes.
@@ -29,11 +31,19 @@
 //! Every way out of `preLaunch` releases too: the launch class's `main`, the end of the
 //! entrypoints, a failed step, the host leaving the session and the session's end.
 
-use super::{Backend, State};
+use super::hold_causes::{self, Door};
+use super::{Answer, Backend, Fail, Produced, Route, RouteKind, State, ThreadContext, Upcall};
+use crate::hotspot::loader::exact::{LOADER_EXACT_SHIMS, loader_exact_class};
 use crate::runtime::cow_io::FilesChange;
-use crate::runtime::{MethodRef, OperandTier, StdHost};
+use crate::runtime::{
+    FabricContainerLists, FabricExactCrossing, Host, HostKind, HostRef, MethodRef, OperandTier,
+    StdHost, Value as JavaValue,
+};
 use jni::JNIEnv;
+use jni::objects::{JObject, JObjectArray, JString, JValue};
+use jni::sys::jobject;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -45,6 +55,13 @@ static TOUCHED: AtomicBool = AtomicBool::new(false);
 static FIRST: Mutex<Option<String>> = Mutex::new(None);
 /// Mirrors [`Hold::active`], so that natives skip the question once nothing is held.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// This launch asked for the hold, so [`exact_call`] may prove a crossing. Never set otherwise.
+static ARMED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// This thread is inside a crossing [`exact_call`] permitted.
+    static EXACT: Cell<bool> = const { Cell::new(false) };
+}
 
 /// What the session holds.
 #[derive(Default)]
@@ -52,8 +69,12 @@ pub(super) struct Hold {
     active: bool,
     /// Set only inside [`State::with_held_effects`] with [`Permit::Keep`].
     keep: bool,
+    /// Set only inside [`State::with_exact_crossing`]: the routed member is no game use.
+    exact: bool,
     /// Whether this launch asked for the hold at all.
     asked: bool,
+    /// Loader's entrypoint container lists, as proven crossings answered them.
+    lists: FabricContainerLists,
     not_held: Option<&'static str>,
     released_by: Option<String>,
 }
@@ -93,6 +114,7 @@ impl BootstrapPass {
 /// A new session: nothing is known to have touched the game.
 pub(super) fn reset() {
     ACTIVE.store(false, Ordering::Release);
+    ARMED.store(false, Ordering::Release);
     FIRST.lock().unwrap_or_else(|e| e.into_inner()).take();
     TOUCHED.store(false, Ordering::Release);
 }
@@ -111,6 +133,217 @@ fn first_touch(why: String) {
     if !TOUCHED.swap(true, Ordering::AcqRel) {
         *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
     }
+}
+
+/// Say, before the loader opens, whether this launch asked for the hold.
+pub(crate) fn arm(asked: bool) {
+    ARMED.store(asked, Ordering::Release);
+}
+
+const API: &str = "net/fabricmc/loader/api/FabricLoader";
+const LEGACY_API: &str = "net/fabricmc/loader/FabricLoader";
+const CONTAINER: &str = "net/fabricmc/loader/impl/ModContainerImpl";
+const V1: &str = "net/fabricmc/loader/impl/metadata/V1ModMetadata";
+const ABSTRACT: &str = "net/fabricmc/loader/impl/metadata/AbstractModMetadata";
+const BUILTIN: &str = "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper";
+const ORIGIN: &str = "net/fabricmc/loader/impl/metadata/ModOriginImpl";
+const SEMANTIC: &str = "net/fabricmc/loader/impl/util/version/SemanticVersionImpl";
+const STRING_VERSION: &str = "net/fabricmc/loader/impl/util/version/StringVersion";
+const CUSTOM: &str = "net/fabricmc/loader/impl/metadata/CustomValueImpl";
+const CUSTOM_OBJECT: &str = "net/fabricmc/loader/impl/metadata/CustomValueImpl$ObjectImpl";
+const PREDICATE: &str = "net/fabricmc/loader/api/metadata/version/VersionPredicate";
+const ENTRYPOINT: &str = "net/fabricmc/loader/api/entrypoint/EntrypointContainer";
+const API_CONTAINER: &str = "net/fabricmc/loader/api/ModContainer";
+const LIST: &str = "java/util/List";
+const ITERATOR: &str = "java/util/Iterator";
+const ANY_PREDICATE: &str =
+    "net/fabricmc/loader/impl/util/version/VersionPredicateParser$AnyVersionPredicate";
+
+/// The members [`exact_call`] may prove, each read in Fabric Loader 0.20.1: its body runs Loader
+/// and JDK code only, given the receiver and arguments [`State::exact_crossing`] asks for. A
+/// member is not proven by being here, and one that is not here is never asked about.
+///
+/// Two sorts need more than a receiver of the right kind:
+///
+/// - `getEntrypointContainers` can construct a schema-0 mod's class, so every mod must be schema 1
+///   and the storage unseen by mods. Its list, that list's iterators and the containers in it are
+///   then known by origin ([`Hold::lists`]). Any other list, iterator or container is not proven.
+/// - `ModContainer.findPath` opens the jar after the host's answer, with the JDK alone. If that
+///   fails, the crossing is one that was not answered as said.
+///
+/// `getEntrypoint` and `getEntrypoints` run a mod's constructor and are not here.
+#[rustfmt::skip]
+const ROUTES: &[(RouteKind, &str, &str, &str)] = {
+    use RouteKind::{Static, StaticField, Virtual};
+    &[
+        (Static, API, "getInstance", "()Lnet/fabricmc/loader/api/FabricLoader;"),
+        (Virtual, API, "isDevelopmentEnvironment", "()Z"),
+        (Virtual, API, "isModLoaded", "(Ljava/lang/String;)Z"),
+        (Virtual, API, "getModContainer", "(Ljava/lang/String;)Ljava/util/Optional;"),
+        (Virtual, API, "getAllMods", "()Ljava/util/Collection;"),
+        (Virtual, API, "getEnvironmentType", "()Lnet/fabricmc/api/EnvType;"),
+        (Virtual, API, "getConfigDir", "()Ljava/nio/file/Path;"),
+        (Virtual, API, "getGameDir", "()Ljava/nio/file/Path;"),
+        (StaticField, LEGACY_API, "INSTANCE", "Lnet/fabricmc/loader/FabricLoader;"),
+        (Virtual, API, "getEntrypointContainers", "(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;"),
+        (Virtual, LIST, "iterator", "()Ljava/util/Iterator;"),
+        (Virtual, ITERATOR, "hasNext", "()Z"),
+        (Virtual, ITERATOR, "next", "()Ljava/lang/Object;"),
+        (Virtual, ENTRYPOINT, "getProvider", "()Lnet/fabricmc/loader/api/ModContainer;"),
+        (Virtual, API_CONTAINER, "findPath", "(Ljava/lang/String;)Ljava/util/Optional;"),
+        (Virtual, CONTAINER, "getMetadata", "()Lnet/fabricmc/loader/api/metadata/ModMetadata;"),
+        (Virtual, CONTAINER, "getOrigin", "()Lnet/fabricmc/loader/api/metadata/ModOrigin;"),
+        (Virtual, V1, "getId", "()Ljava/lang/String;"),
+        (Virtual, V1, "getVersion", "()Lnet/fabricmc/loader/api/Version;"),
+        (Virtual, V1, "getProvides", "()Ljava/util/Collection;"),
+        (Virtual, V1, "getCustomValues", "()Ljava/util/Map;"),
+        (Virtual, ABSTRACT, "containsCustomValue", "(Ljava/lang/String;)Z"),
+        (Virtual, ABSTRACT, "getCustomValue", "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;"),
+        (Virtual, BUILTIN, "containsCustomValue", "(Ljava/lang/String;)Z"),
+        (Virtual, BUILTIN, "getCustomValue", "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;"),
+        (Virtual, BUILTIN, "getCustomValues", "()Ljava/util/Map;"),
+        (Virtual, ORIGIN, "toString", "()Ljava/lang/String;"),
+        (Virtual, SEMANTIC, "getFriendlyString", "()Ljava/lang/String;"),
+        (Virtual, CUSTOM_OBJECT, "getType", "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvType;"),
+        (Virtual, CUSTOM_OBJECT, "iterator", "()Ljava/util/Iterator;"),
+        (Virtual, CUSTOM, "getAsObject", "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvObject;"),
+        (Static, PREDICATE, "parse", "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/version/VersionPredicate;"),
+        (Virtual, ANY_PREDICATE, "test", "(Ljava/lang/Object;)Z"),
+    ]
+};
+
+fn listed(kind: RouteKind, member: &MethodRef) -> bool {
+    ROUTES.iter().any(|(k, owner, name, descriptor)| {
+        *k == kind
+            && *owner == member.owner
+            && *name == member.name
+            && *descriptor == member.descriptor
+    })
+}
+
+/// Classes whose initializers a permitted answer may run: Loader's own, whose shims' run no code
+/// of a mod's or the game's.
+fn loader_initializer(class: &str) -> bool {
+    LOADER_EXACT_SHIMS.iter().any(|shim| shim.class == class)
+        || matches!(
+            class,
+            "net/fabricmc/api/EnvType"
+                | "net/fabricmc/loader/api/metadata/CustomValue$CvType"
+                | SEMANTIC
+                | STRING_VERSION
+                | ANY_PREDICATE
+                | ENTRYPOINT
+        )
+}
+
+/// Before the bridge runs `class`'s initializer, with no state borrowed. Every crossing but a
+/// permitted one has set the latch already.
+pub(super) fn initializing(class: &str) {
+    if EXACT.get() && !loader_initializer(class) {
+        possible_use(|| format!("initializer of {class}"));
+        hold_causes::initializer(class);
+    }
+}
+
+/// Set the latch, then apply what is held before any Java code runs. If the state cannot be had
+/// the latch alone makes the next file decision apply it.
+fn possible_use(why: impl FnOnce() -> String) {
+    touch(why);
+    let _ = release("a crossing that was not only the loader's");
+}
+
+/// Puts [`EXACT`] back, whatever happens in between.
+struct Permitted(bool);
+
+impl Permitted {
+    fn enter() -> Self {
+        Self(EXACT.replace(true))
+    }
+}
+
+impl Drop for Permitted {
+    fn drop(&mut self) {
+        EXACT.set(self.0);
+    }
+}
+
+/// What [`exact_call`] knows before the call.
+struct Proof {
+    /// The unknown calls so far.
+    counted: usize,
+    said: FabricExactCrossing,
+}
+
+/// Answer route `id` without calling it a possible game use, if everything about it is known
+/// first: the member ([`ROUTES`]), the receiver and arguments ([`State::exact_operands`]) and the
+/// answer (`StdHost::fabric_exact_crossing`). `None` ran nothing: the caller sets the latch and
+/// makes the call as it always did.
+///
+/// This clears no latch. An answer that turns out counted, refused, thrown or another than was
+/// said sets it and applies the held effects before Java sees the outcome. So does a class
+/// initializer that is not Loader's, before it runs. Both are causes in the report, like the
+/// crossings this declines. A crossing answered as said is none.
+pub(super) fn exact_call<'l>(
+    env: &mut JNIEnv<'l>,
+    id: i32,
+    kind: Option<RouteKind>,
+    recv: &JObject<'l>,
+    args: Option<&JObjectArray<'l>>,
+) -> Option<jobject> {
+    if !ARMED.load(Ordering::Acquire)
+        || TOUCHED.load(Ordering::Acquire)
+        // A worker, a task of one, and a call from inside the bridge are never proven.
+        || super::in_task_window()
+        || super::THREAD_CONTEXT.get() != ThreadContext::Ready
+        || env.exception_check().unwrap_or(true)
+        || !super::with_active_state_uncounted(|s| Ok(s.may_be_exact(id, kind))).unwrap_or(false)
+    {
+        return None;
+    }
+    let proven = super::access(|s| s.exact_crossing(env, id, recv, args));
+    if env.exception_check().unwrap_or(true) {
+        // Only this question's own JNI calls can have thrown: nothing was pending before.
+        let _ = env.exception_clear();
+        return None;
+    }
+    let Ok(Some(proof)) = proven else {
+        return None;
+    };
+    if ACTIVE.load(Ordering::Acquire) && !untouched(env) {
+        return None;
+    }
+    let (entered, unsaid) = (Cell::new(false), Cell::new(false));
+    let permitted = Permitted::enter();
+    let answer = super::native_object(
+        env,
+        |s| s.member_text(id),
+        |s, env| {
+            entered.set(true);
+            let (answer, as_said) =
+                s.answer_as_said(&proof, |s| s.boxed_answer(env, id, kind, recv, args));
+            if !as_said {
+                unsaid.set(true);
+            }
+            answer
+        },
+    );
+    drop(permitted);
+    if !entered.get() && kind.is_none() {
+        super::note_missed_call(id);
+    }
+    // Encoding the answer can fail or count too, and `findPath` opens its jar there.
+    let as_said = !unsaid.get()
+        && !env.exception_check().unwrap_or(true)
+        && super::access(|s| Ok(s.unknown_count())).is_ok_and(|now| now == proof.counted);
+    if !as_said {
+        possible_use(|| format!("bridge call {id}, not answered as the loader does"));
+        let door = match kind {
+            Some(RouteKind::StaticField) => Door::StaticRead,
+            _ => Door::Call,
+        };
+        hold_causes::crossing(door, id);
+    }
+    Some(answer)
 }
 
 /// Whether neither latch nor the JVM reports a possible game use. Never call it with the state
@@ -264,9 +497,18 @@ impl Backend {
             return;
         }
         self.hold.keep = false;
+        self.hold.exact = false;
         self.hold.released_by = Some(why.to_owned());
         ACTIVE.store(false, Ordering::Release);
         self.apply_bootstrap_effects();
+    }
+
+    /// A routed or answered member is a possible game use, unless [`exact_call`] proved the one
+    /// being answered is not.
+    pub(super) fn release_for_member(&mut self, why: &str) {
+        if !self.hold.exact {
+            self.release_held_effects(why);
+        }
     }
 
     fn apply_bootstrap_effects(&mut self) {
@@ -296,6 +538,236 @@ impl Backend {
 }
 
 impl State {
+    /// The cheap half of [`exact_call`]'s question: no JNI, and nothing changes.
+    fn may_be_exact(&self, id: i32, kind: Option<RouteKind>) -> bool {
+        self.loader_exact
+            && self.poisoned.is_none()
+            && self.backend.session.is_some()
+            && self.routes.get(id).is_some_and(|route| {
+                kind.map_or(route.kind != RouteKind::StaticField, |k| k == route.kind)
+                    && listed(route.kind, &route.member)
+            })
+    }
+
+    /// The other half: what the exact loader answers route `id` on these operands, if it does.
+    /// Decoding them here makes no handle and runs no method of theirs.
+    fn exact_crossing(
+        &mut self,
+        env: &mut JNIEnv,
+        id: i32,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Proof>, Fail> {
+        let route = std::sync::Arc::clone(self.route(id)?);
+        let Some((receiver, args)) = self.exact_operands(env, &route, recv, args)? else {
+            return Ok(None);
+        };
+        let said = self.foretell(&route, receiver.as_ref(), &args);
+        Ok(said.map(|said| Proof {
+            counted: self.unknown_count(),
+            said,
+        }))
+    }
+
+    /// The operands, if each is `null`, a `String`, a `Class` or the bridge's own object for a
+    /// host value.
+    #[allow(clippy::type_complexity)]
+    fn exact_operands(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<(Option<JavaValue>, Vec<JavaValue>)>, Fail> {
+        let receiver = if route.kind == RouteKind::Virtual {
+            match self.host_made(env, recv)? {
+                Some(value) => Some(value),
+                None => return Ok(None),
+            }
+        } else if recv.is_null() {
+            None
+        } else {
+            return Ok(None);
+        };
+        if route.kind == RouteKind::StaticField {
+            return Ok(args.is_none().then_some((receiver, Vec::new())));
+        }
+        let args = args.filter(|args| !args.is_null());
+        let arity = args.map_or(Ok(0), |args| env.get_array_length(args))?;
+        if arity as usize != route.params.len() {
+            return Ok(None);
+        }
+        let mut values = Vec::with_capacity(route.params.len());
+        for (index, ty) in (0..arity).zip(&route.params) {
+            let object = env.get_object_array_element(args.ok_or(Fail::Jni)?, index)?;
+            if object.is_null() {
+                values.push(JavaValue::Ref(None));
+            } else if ty == "Ljava/lang/String;" {
+                if !env.is_instance_of(&object, "java/lang/String")? {
+                    return Ok(None);
+                }
+                let string = JString::from(object);
+                let text = super::string_value(env, &string)?;
+                env.delete_local_ref(string)?;
+                values.push(JavaValue::Ref(Some(text)));
+            } else if ty == "Ljava/lang/Class;" {
+                if !env.is_instance_of(&object, "java/lang/Class")? {
+                    return Ok(None);
+                }
+                // Named as `Bridge`'s handle names it. This loads and initializes nothing.
+                let name = env
+                    .call_method(&object, "getName", "()Ljava/lang/String;", &[])?
+                    .l()?;
+                let name = JString::from(name);
+                let text = super::string_value(env, &name)?.replace('.', "/");
+                env.delete_local_ref(name)?;
+                env.delete_local_ref(object)?;
+                values.push(JavaValue::Host(HostRef::new(HostKind::Class, text)));
+            } else {
+                let Some(value) = self.host_made(env, &object)? else {
+                    return Ok(None);
+                };
+                env.delete_local_ref(object)?;
+                values.push(value);
+            }
+        }
+        Ok(Some((receiver, values)))
+    }
+
+    /// The host value `object` stands for, if the bridge made the object for it. A mod's object,
+    /// also one of a Loader type, was linked from Java or is not linked at all.
+    fn host_made(&mut self, env: &mut JNIEnv, object: &JObject) -> Result<Option<JavaValue>, Fail> {
+        if object.is_null() {
+            return Ok(None);
+        }
+        let described = self.upcall(env, Upcall::Describe, &[JValue::Object(object).as_jni()])?;
+        let Answer::Long(id) = described else {
+            return Ok(None);
+        };
+        if id < 0 || self.handles.java_origin(id) {
+            return Ok(None);
+        }
+        Ok(self
+            .handles
+            .get(id)
+            .filter(|value| matches!(value, JavaValue::Host(_)))
+            .cloned())
+    }
+
+    /// What the exact loader answers `route` on these values, if that is an object that crosses as
+    /// Loader's own class rather than being counted on the way out.
+    fn foretell(
+        &mut self,
+        route: &Route,
+        receiver: Option<&JavaValue>,
+        args: &[JavaValue],
+    ) -> Option<FabricExactCrossing> {
+        if !self.loader_exact || !listed(route.kind, &route.member) {
+            return None;
+        }
+        if receiver.is_some() != (route.kind == RouteKind::Virtual)
+            || !receiver
+                .into_iter()
+                .all(|value| self.crosses_exactly(value))
+        {
+            return None;
+        }
+        if self.backend.host().game_mixin_hooked(&route.member.owner) {
+            return None;
+        }
+        let host = self.backend.host_ref()?;
+        let said = host
+            .fabric_exact_crossing(&route.member, receiver, args)
+            .or_else(|| {
+                let lists = &self.backend.hold.lists;
+                host.fabric_containers_crossing(lists, &route.member, receiver, args)
+            })?;
+        let crosses = match &said {
+            FabricExactCrossing::Answer(answer) => self.crosses_exactly(answer),
+            _ => true,
+        };
+        crosses.then_some(said)
+    }
+
+    /// Whether a Loader object has its exact class here. Any other value is the JDK's or an enum
+    /// constant, which the host's answer already settled.
+    fn crosses_exactly(&mut self, value: &JavaValue) -> bool {
+        let JavaValue::Host(handle) = value else {
+            return true;
+        };
+        match handle.kind() {
+            HostKind::FabricLoaderInstance
+            | HostKind::FabricModContainer
+            | HostKind::FabricExactMetadata
+            | HostKind::FabricExactOrigin
+            | HostKind::FabricExactCustomValue => {
+                loader_exact_class(&self.facts, handle.kind(), handle.class()).is_some()
+            }
+            HostKind::FabricVersion
+            | HostKind::FabricStringVersion
+            | HostKind::FabricAnyVersionPredicate => self.exact_shim_class(handle).is_some(),
+            _ => true,
+        }
+    }
+
+    /// Run `f`, the dispatch of a crossing [`exact_call`] proved, with the held effects waiting.
+    fn with_exact_crossing<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let hold = &mut self.backend.hold;
+        let outer = (
+            std::mem::replace(&mut hold.keep, true),
+            std::mem::replace(&mut hold.exact, true),
+        );
+        let answer = f(self);
+        (self.backend.hold.keep, self.backend.hold.exact) = outer;
+        answer
+    }
+
+    /// Run `call`, the dispatch `proof` is about, and say whether it answered as foretold. If not,
+    /// the held effects are applied before this gives the state back. A class that must first be
+    /// initialized is no answer yet: the same call comes again.
+    fn answer_as_said<'l>(
+        &mut self,
+        proof: &Proof,
+        call: impl FnOnce(&mut Self) -> Result<Produced<'l>, Fail>,
+    ) -> (Result<Produced<'l>, Fail>, bool) {
+        let answer = self.with_exact_crossing(call);
+        let as_said = match &answer {
+            Err(Fail::Initialize(_)) => true,
+            Err(_) => false,
+            Ok(produced) => {
+                self.unknown_count() == proof.counted
+                    && self.produced_as_said(&proof.said, produced)
+            }
+        };
+        if !as_said {
+            self.backend
+                .release_held_effects("a crossing that was not only the loader's");
+        }
+        (answer, as_said)
+    }
+
+    fn produced_as_said(&mut self, said: &FabricExactCrossing, produced: &Produced) -> bool {
+        let stored;
+        let answer = match produced {
+            Produced::Value(value, _)
+            | Produced::LoaderDirectory(value, _)
+            | Produced::FabricModList(value, _) => Some(value),
+            // `V1ModMetadata.getId` reads a field, so its text crosses as that field's one object.
+            Produced::Stored { text, .. } => {
+                stored = JavaValue::Ref(Some(text.clone()));
+                Some(&stored)
+            }
+            _ => None,
+        };
+        let mut lists = std::mem::take(&mut self.backend.hold.lists);
+        let as_said = self
+            .backend
+            .host_ref()
+            .is_some_and(|host| host.fabric_crossing_answered(&mut lists, said, answer));
+        self.backend.hold.lists = lists;
+        as_said
+    }
+
     /// [`settle`] with both latches already asked.
     fn settle_bootstrap_effects(
         &mut self,

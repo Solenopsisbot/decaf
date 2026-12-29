@@ -557,6 +557,7 @@ pub fn start_prepared(
     let plan = &mut session._plan;
     let body = (|| -> Result<_, String> {
         let jfacts = env.new_string(facts).map_err(|e| e.to_string())?;
+        prelaunch_hold::arm(plan.bootstrap_pass.is_some());
         let opened = plan.open(env, &jfacts);
         // w1220 P5 review (P1-1), as `loader::run`: the bootstrap pass's file epoch and
         // registrations, held across selection, are accounted now (this path settles no Mixin

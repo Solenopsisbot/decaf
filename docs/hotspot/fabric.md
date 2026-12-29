@@ -385,6 +385,29 @@ They are applied right after selection, as without the flag, if selection failed
 already have been used, the pass changed any file, a registration is not the pass's own, or the
 files are unknown anyway. `crates/decaf-hotspot/src/bridge/prelaunch_hold.rs` has the rule.
 
+A routed call counts as a possible game use, with one exception: a crossing that is shown beforehand
+to be Fabric Loader's own answer. The member must be in `ROUTES` in that file, the launch must use the
+exact loader, and the call must be on the dispatch thread. The receiver must be the object the bridge
+made for Loader's own, every argument `null`, a `String`, a `Class` or such an object, and the host must
+know the answer beforehand. Everything else is as before. If the answer is then counted, refused,
+thrown or another one, the effects are applied before the mod sees it.
+
+Two answers need more than that:
+
+- `getEntrypointContainers` constructs a mod's class only for a schema-0 mod. So every mod must be schema
+  1 or a built-in, and no mod may hold the entrypoint map. The bridge then remembers the list it
+  answered. `List.iterator`, `Iterator.hasNext` and `next`, and `EntrypointContainer.getProvider` are
+  proven only on that list, its iterators and its containers, while the list is unchanged. A `next`
+  past the end is not proven.
+- `ModContainer.findPath` opens the mod's jar after the host has answered. It runs JDK code only, over a
+  jar the host names. A jar that does not open is a refusal, as above. The `java` container is not proven,
+  because Decaf refuses the names its JDK has.
+
+`getEntrypoint`, `getEntrypoints`, every other member of a list or iterator, and a list with any other origin
+always count as a possible game use. In `fabric_hold_causes` a proven crossing has no row. One that was
+not answered as said has the row it would have had without the proof, and a class initializer
+other than Loader's inside a crossing has the door `initializer`.
+
 It needs `decaf.rt.sandbox.GameTouch.possible()`. Without that method nothing is held.
 That signal sees a class only when something names it. A mod can also walk a class's method
 signatures to a game class and initialize it, for example with `Class#getEnumConstants`. So while

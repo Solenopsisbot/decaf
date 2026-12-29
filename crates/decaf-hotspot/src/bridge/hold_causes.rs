@@ -62,6 +62,8 @@ pub(crate) enum Door {
     /// A file model for a member that is not the JDK's.
     Model,
     Constructor,
+    /// A class initializer, not Loader's, inside a crossing `prelaunch_hold::exact_call` permitted.
+    Initializer,
     /// A `Refused` was built.
     Refused,
     /// The same, for a use that was counted before.
@@ -86,6 +88,7 @@ impl Door {
             Self::CountRefused => "count_and_refuse",
             Self::Model => "model",
             Self::Constructor => "refused_constructor",
+            Self::Initializer => "initializer",
             Self::Refused => "refused",
             Self::RefusedAgain => "refused_already_counted",
             Self::RefusedOutside => "refused_outside_dispatch",
@@ -635,6 +638,18 @@ pub(super) fn model(call: &MethodRef) {
     record(Door::Model, "-", counted_subject(call));
 }
 
+pub(super) fn initializer(class: &str) {
+    record(
+        Door::Initializer,
+        "-",
+        Subject::Counted {
+            owner: class,
+            name: "<clinit>",
+            descriptor: "()V",
+        },
+    );
+}
+
 pub(super) fn constructor(id: i32) {
     outcome(
         record(Door::Constructor, "-", Subject::Route(id)),
@@ -787,6 +802,18 @@ mod tests {
         assert_eq!(report["rows"][0]["detail"], "unknown_value_used");
         assert_eq!(report["rows"][0]["receivers"], json!({"other_class": 1}));
         assert_eq!(report["rows"][1]["member"], "route9");
+    }
+
+    #[test]
+    fn an_initializer_is_named_by_its_class() {
+        let mut causes = Causes::new(1);
+        let subject = counted("demo/Main", "<clinit>", "()V");
+        let first = cause(Door::Initializer, "-", subject);
+        causes.add(0, Phase::Open, None, &first);
+        let report = causes.json(&stages(), &|id| id.to_string());
+        assert_eq!(report["rows"][0]["door"], "initializer");
+        assert_eq!(report["rows"][0]["member"], "demo/Main#<clinit>()V");
+        assert_eq!(report["rows"][0]["outcomes_unseen"], 1);
     }
 
     #[test]

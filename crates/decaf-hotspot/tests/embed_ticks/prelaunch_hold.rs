@@ -123,8 +123,8 @@ fn launch(inputs: &Inputs, dir: &Path, body: &str, extra: &[&str]) -> (u64, u64)
     )
 }
 
-/// The positive control and the silent initializers are one test: a released answer means
-/// something only while the same pack without a game use is held.
+/// The positive controls, the silent initializers and the loader calls are one test: a released
+/// answer means something only while the same pack without a game use is held.
 #[test]
 fn held_bootstrap_effects_on_the_embedded_path() {
     let Some(inputs) = inputs() else { return };
@@ -137,7 +137,82 @@ fn held_bootstrap_effects_on_the_embedded_path() {
     assert_eq!(launch(&inputs, &work.0.join("off"), "", &[]), (1, 1));
     // With it, `preLaunch` reads known files and `main` does not.
     assert_eq!(launch(&inputs, &work.0.join("clean"), "", HOLD), (0, 1));
+    // Loader's own answers over its own objects run no game code.
     for (name, body) in [
+        (
+            "loader",
+            r#"if (!net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("held"))
+                throw new AssertionError();"#,
+        ),
+        (
+            "loader-metadata",
+            r#"if (!net.fabricmc.loader.api.FabricLoader.getInstance().getModContainer("held")
+                .get().getMetadata().getVersion().getFriendlyString().equals("1.0.0"))
+                throw new AssertionError();"#,
+        ),
+        (
+            // Two walks, one inside the other, and a key without entries.
+            "loader-entrypoints",
+            r#"var loader = net.fabricmc.loader.api.FabricLoader.getInstance();
+                if (!loader.getEntrypointContainers("absent", Object.class).isEmpty())
+                    throw new AssertionError();
+                int seen = 0;
+                for (var outer : loader.getEntrypointContainers("main", Object.class)) {
+                    for (var inner : loader.getEntrypointContainers("preLaunch", Runnable.class)) {
+                        if (inner.getProvider() != outer.getProvider()) throw new AssertionError();
+                        seen++;
+                    }
+                }
+                if (seen != 1) throw new AssertionError();"#,
+        ),
+        (
+            "loader-path",
+            r#"var held = net.fabricmc.loader.api.FabricLoader.getInstance()
+                    .getModContainer("held").get();
+                if (!held.findPath("fabric.mod.json").isPresent()
+                    || held.findPath("absent").isPresent()) throw new AssertionError();"#,
+        ),
+    ] {
+        assert_eq!(
+            launch(&inputs, &work.0.join(name), body, HOLD),
+            (0, 1),
+            "{name}"
+        );
+    }
+    for (name, body) in [
+        (
+            // The game is used between two steps of a proven walk.
+            "loader-entrypoints-then-game",
+            r#"var loader = net.fabricmc.loader.api.FabricLoader.getInstance();
+                for (var entry : loader.getEntrypointContainers("main", Object.class)) {
+                    net.minecraft.world.Difficulty.EASY.name();
+                    entry.getProvider();
+                }"#,
+        ),
+        (
+            // Its root is a folder of the JDK's, and Decaf may refuse the name.
+            "loader-java-path",
+            r#"var java = net.fabricmc.loader.api.FabricLoader.getInstance()
+                    .getModContainer("java").get();
+                try { java.findPath("decaf-absent-from-every-jdk"); } catch (Throwable refused) {}"#,
+        ),
+        (
+            // Answered, and not a member the hold has a proof for.
+            "loader-unlisted",
+            r#"net.fabricmc.loader.api.FabricLoader.getInstance().getModContainer("held")
+                .get().getMetadata().getName();"#,
+        ),
+        (
+            "loader-worker",
+            "try { Thread t = new Thread(() -> \
+             net.fabricmc.loader.api.FabricLoader.getInstance()); \
+             t.start(); t.join(); } catch (Throwable refused) {}",
+        ),
+        (
+            "loader-then-game",
+            r#"net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("held");
+                net.minecraft.world.Difficulty.EASY.name();"#,
+        ),
         (
             "enum",
             "if (net.minecraft.world.Difficulty.EASY == null) throw new AssertionError();",

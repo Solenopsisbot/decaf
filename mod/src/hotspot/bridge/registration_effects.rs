@@ -200,7 +200,7 @@ impl Backend {
     /// the same Mixin changes and pins, so the counted rule decides it, as at the tail note.
     /// Once the root is unknown this is one lookup.
     pub(super) fn note_hooked_route_entry(&mut self, route: &Route) {
-        self.release_held_effects("a routed member");
+        self.release_for_member("a routed member");
         self.note_poi_map_exposed(&route.member);
         self.note_holder_rebinding(&route.member, false);
         if field_read(route) {
@@ -252,7 +252,7 @@ impl Backend {
     pub(super) fn note_hooked_member(&mut self, member: &MethodRef) {
         use crate::runtime::Host;
         // Before this member's own mark, whether or not a Mixin hooks it.
-        self.release_held_effects("an answered game member");
+        self.release_for_member("an answered game member");
         let Some(session) = self.session.as_mut() else {
             return;
         };

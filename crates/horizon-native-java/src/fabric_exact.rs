@@ -862,15 +862,16 @@ fn origin_parts(value: &Value) -> Option<(String, String, Option<String>)> {
 /// `ModOriginImpl.toString`: a `PATH` origin's paths joined with `File.pathSeparator` (one path
 /// here), a `NESTED` one's `String.format("%s:%s", parentModId, parentSubLocation)`.
 fn origin_text(handle: &HostRef, _: &mut dyn Nested) -> Result<Option<String>, NativeError> {
-    Ok(
-        origin_parts(&Value::Host(handle.clone())).and_then(|(kind, first, second)| {
-            match kind.as_str() {
-                "PATH" => Some(first),
-                "NESTED" => second.map(|second| format!("{first}:{second}")),
-                _ => None,
-            }
-        }),
-    )
+    Ok(origin_string(&Value::Host(handle.clone())))
+}
+
+fn origin_string(origin: &Value) -> Option<String> {
+    let (kind, first, second) = origin_parts(origin)?;
+    match kind.as_str() {
+        "PATH" => Some(first),
+        "NESTED" => second.map(|second| format!("{first}:{second}")),
+        _ => None,
+    }
 }
 
 /// `V1ModMetadata` keeps `Object`'s `toString`, `hashCode` and `equals`. On HotSpot the JVM
@@ -890,6 +891,37 @@ pub enum FabricExactModList {
         entries: Vec<Value>,
         capacity: usize,
     },
+}
+
+/// What [`StdHost::fabric_exact_crossing`] knows of a call the exact loader answers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FabricExactCrossing {
+    /// The call answers this.
+    Answer(Value),
+    /// The call makes a new object of the JDK's over Loader's own.
+    Fresh,
+    /// `getEntrypointContainers`: the list holds exactly these, and no entrypoint is made.
+    Containers(Vec<Value>),
+    /// A new iterator, at its start, over this list of Loader's containers.
+    Walk(Value),
+    /// The JDK then looks the name up in Loader's own zip file system over this jar. It opens the
+    /// jar after the host answers, and that can still fail.
+    Opens(FabricExactRoot),
+}
+
+/// The lists that proven `getEntrypointContainers` crossings handed out, and what each held.
+/// A list or an iterator says nothing about where it came from, so
+/// [`StdHost::fabric_containers_crossing`] answers only for these.
+#[derive(Debug, Default)]
+pub struct FabricContainerLists(Vec<(Value, Vec<Value>)>);
+
+impl FabricContainerLists {
+    fn held(&self, list: &Value) -> Option<&[Value]> {
+        self.0
+            .iter()
+            .find(|(kept, _)| kept == list)
+            .map(|(_, held)| held.as_slice())
+    }
 }
 
 impl StdHost {
@@ -1097,12 +1129,9 @@ impl StdHost {
                 "getInfo",
                 "()Lnet/fabricmc/loader/impl/metadata/LoaderModMetadata;"
                 | "()Lnet/fabricmc/loader/metadata/LoaderModMetadata;",
-            ) => match self.exact_mod(&id) {
-                Some(_) => Ok(metadata(&id, false)),
-                None => match self.id_only_metadata_class(&id) {
-                    Some(builtin) => Ok(metadata(&id, builtin)),
-                    None => self.unknown_host_call(r),
-                },
+            ) => match self.exact_container_metadata(&id) {
+                Some(metadata) => Ok(metadata),
+                None => self.unknown_host_call(r),
             },
             ("getContainedMods", "()Ljava/util/Collection;") if args.is_empty() => {
                 match self.exact_contained_mods(&id) {
@@ -1136,6 +1165,354 @@ impl StdHost {
             }
             _ => return None,
         })
+    }
+
+    /// The metadata object container `id` holds, or `None` where its class is not certain.
+    fn exact_container_metadata(&self, id: &str) -> Option<Value> {
+        let builtin = match self.exact_mod(id) {
+            Some(_) => false,
+            None => self.id_only_metadata_class(id)?,
+        };
+        Some(metadata(id, builtin))
+    }
+
+    /// Whether the exact loader answers `r` from what it holds: no count, no exception, no
+    /// refusal, and nothing of a mod's or the game's run. Asked before the call and changes
+    /// nothing. `None` says only that this could not be shown, for a call that may well be
+    /// answered.
+    ///
+    /// It covers what the HotSpot bridge asks about (`bridge/prelaunch_hold.rs`), each member on
+    /// the receiver kind that stands for Loader's own object. A list, an iterator and an entrypoint
+    /// container are [`Self::fabric_containers_crossing`]'s. An answer other than
+    /// [`FabricExactCrossing::Answer`] is checked by [`Self::fabric_crossing_answered`].
+    pub fn fabric_exact_crossing(
+        &self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Option<FabricExactCrossing> {
+        use FabricExactCrossing::{Answer, Containers, Fresh, Opens};
+        if !self.fabric_exact_mode() {
+            return None;
+        }
+        let owner = r.owner.as_str();
+        let member = (r.name.as_str(), r.descriptor.as_str());
+        let Some(receiver) = receiver else {
+            return match (owner, member, args) {
+                (
+                    "net/fabricmc/loader/api/FabricLoader",
+                    ("getInstance", "()Lnet/fabricmc/loader/api/FabricLoader;"),
+                    [],
+                ) => Some(host_fabric_runtime::loader()),
+                (_, ("INSTANCE", _), []) => host_fabric_runtime::loader_static_field(r, true),
+                (
+                    crate::fabric_version::PREDICATE,
+                    (
+                        "parse",
+                        "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/version/VersionPredicate;",
+                    ),
+                    _,
+                ) => crate::fabric_version::parse_unbounded(args),
+                _ => None,
+            }
+            .map(Answer);
+        };
+        let Value::Host(handle) = receiver else {
+            return None;
+        };
+        match handle.kind() {
+            HostKind::FabricLoaderInstance if LOADER_OWNERS.contains(&owner) => {
+                match (member, args) {
+                    (("isModLoaded", "(Ljava/lang/String;)Z"), [Value::Ref(id)]) => {
+                        let present = id.as_ref().is_some_and(|id| self.fabric_mod_present(id));
+                        Some(Answer(Value::Int(i32::from(present))))
+                    }
+                    (
+                        ("getModContainer", "(Ljava/lang/String;)Ljava/util/Optional;"),
+                        [Value::Ref(id)],
+                    ) => Some(Answer(match id {
+                        Some(id) if self.fabric_mod_present(id) => {
+                            optional_wrap(self.fabric_container(id))
+                        }
+                        _ => empty_optional(),
+                    })),
+                    (("getAllMods", "()Ljava/util/Collection;"), []) => Some(Fresh),
+                    (
+                        (
+                            "getEntrypointContainers",
+                            "(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;",
+                        ),
+                        [Value::Ref(Some(kind)), requested],
+                    ) => self.exact_containers(kind, requested).map(Containers),
+                    (("getEnvironmentType", "()Lnet/fabricmc/api/EnvType;"), []) => {
+                        host_fabric_runtime::env_type(&self.environment_type).map(Answer)
+                    }
+                    (("isDevelopmentEnvironment", "()Z"), []) => {
+                        Some(Answer(Value::Int(i32::from(self.development_environment))))
+                    }
+                    (("getGameDir", "()Ljava/nio/file/Path;"), []) => {
+                        Some(Answer(path_value("/horizon/game")))
+                    }
+                    (("getConfigDir", "()Ljava/nio/file/Path;"), []) => {
+                        Some(Answer(path_value("/horizon/game/config")))
+                    }
+                    _ => None,
+                }
+            }
+            HostKind::FabricModContainer if CONTAINER_OWNERS.contains(&owner) => {
+                let id = loader::container_id(receiver)?;
+                match (member, args) {
+                    (("getMetadata", "()Lnet/fabricmc/loader/api/metadata/ModMetadata;"), []) => {
+                        self.exact_container_metadata(&id).map(Answer)
+                    }
+                    (("getOrigin", "()Lnet/fabricmc/loader/api/metadata/ModOrigin;"), []) => {
+                        let held = self.exact_mod(&id)?.origin.as_ref()?;
+                        Some(Answer(origin(&id, held)))
+                    }
+                    (("findPath", _), _) => {
+                        let (jar, name) = self.exact_root_jar(&id, r, args)?;
+                        // `java`'s root is a folder: Decaf refuses a name the JDK install has.
+                        (jar.kind != FabricJarKind::JavaHome).then(|| {
+                            Opens(FabricExactRoot {
+                                member: r.name.clone(),
+                                id,
+                                jar,
+                                name: name.map(str::to_owned),
+                            })
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            HostKind::FabricExactMetadata => self
+                .exact_metadata_answer(
+                    r,
+                    &metadata_id(receiver)?,
+                    metadata_is_builtin(receiver),
+                    args,
+                )
+                .map(Answer),
+            HostKind::FabricExactOrigin if ORIGIN_OWNERS.contains(&owner) => match (member, args) {
+                (("toString", "()Ljava/lang/String;"), []) => {
+                    origin_string(receiver).map(|shown| Answer(text(&shown)))
+                }
+                _ => None,
+            },
+            HostKind::FabricExactCustomValue if CUSTOM_VALUE_OWNERS.contains(&owner) => {
+                let parts = strings(receiver, HostKind::FabricExactCustomValue)?;
+                let [tag, id, pointer] = parts.as_slice() else {
+                    return None;
+                };
+                if tag != "obj" {
+                    return None;
+                }
+                match (member, args) {
+                    (
+                        ("getType", "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvType;"),
+                        [],
+                    ) => Some(Answer(cv_type_enum("OBJECT"))),
+                    (
+                        (
+                            "getAsObject",
+                            "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvObject;",
+                        ),
+                        [],
+                    ) => Some(Answer(receiver.clone())),
+                    // The bridge fills it from this node.
+                    (("iterator", "()Ljava/util/Iterator;"), []) => self
+                        .exact_mod(id)?
+                        .document
+                        .get("custom")?
+                        .pointer(pointer)?
+                        .is_object()
+                        .then_some(Fresh),
+                    _ => None,
+                }
+            }
+            HostKind::FabricVersion | HostKind::FabricAnyVersionPredicate => {
+                match crate::fabric_version::instance_call(r, receiver, args) {
+                    crate::fabric_version::Call::Answer(Ok(value)) => Some(Answer(value)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// What `EntrypointStorage.getEntrypointContainers` (0.20.1, offsets 22-194) puts in its new
+    /// list, in order. It calls `Entry.getOrCreate`, so a mod's code, only for an entry with
+    /// `isOptional()`. That is an `OldEntry`, which `addDeprecated` makes for
+    /// `getOldInitializers()` alone: empty but for `V0ModMetadata`. So `None` unless every mod's
+    /// metadata is schema 1 or a built-in's, and once a mod holds the map itself. The type is
+    /// only kept in the container.
+    fn exact_containers(&self, kind: &str, requested: &Value) -> Option<Vec<Value>> {
+        let requested = match requested {
+            Value::Ref(None) => None,
+            class => Some(host_class::class_name(class)?.to_owned()),
+        };
+        if self.fabric_entrypoint_storage_exposed || !self.no_schema_0_mod() {
+            return None;
+        }
+        self.fabric_entrypoints(kind)
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, (class, provider))| {
+                self.fabric_mod_present(&provider).then(|| {
+                    host_fabric_runtime::entrypoint_container(
+                        &host_fabric_runtime::ContainerParts {
+                            kind: kind.to_owned(),
+                            class,
+                            provider,
+                            ordinal,
+                            requested: requested.clone(),
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Whether each mod's metadata is known not to be a `V0ModMetadata`.
+    fn no_schema_0_mod(&self) -> bool {
+        let schema_1 = |exact: &FabricExactMod| {
+            exact
+                .document
+                .get("schemaVersion")
+                .and_then(serde_json::Value::as_i64)
+                == Some(1)
+        };
+        self.fabric_exact
+            .as_ref()
+            .is_some_and(|mods| mods.values().all(schema_1))
+            && self.fabric_containers().iter().all(|container| {
+                loader::container_id(container).is_some_and(|id| {
+                    self.exact_mod(&id).is_some() || self.id_only_metadata_class(&id).is_some()
+                })
+            })
+    }
+
+    /// What the host holds as `list`, if it is of the class 0.20.1 answers for `held`:
+    /// `Collections.emptyList()` for a key without entries, and otherwise an `ArrayList`.
+    fn container_list_holds(&self, list: &Value, held: &[Value]) -> bool {
+        let class = if held.is_empty() {
+            "java/util/Collections$EmptyList"
+        } else {
+            "java/util/ArrayList"
+        };
+        matches!(list, Value::Host(handle)
+            if handle.kind() == HostKind::Collection
+                && handle.class() == Some(class)
+                && self.mutable_collections.get(handle.key()).map(Vec::as_slice) == Some(held))
+    }
+
+    /// Where `iterator` stands in a list of `lists`, and what that list still holds.
+    fn container_walk<'a>(
+        &self,
+        lists: &'a FabricContainerLists,
+        iterator: &Value,
+    ) -> Option<(&'a [Value], usize)> {
+        let Value::Host(handle) = iterator else {
+            return None;
+        };
+        if handle.kind() != HostKind::Iterator {
+            return None;
+        }
+        let entry = self.iterators.get(handle.key())?;
+        // `Collections.emptyList()` has one iterator for all, which has no list of its own.
+        let (list, held) = if handle.key() == crate::host_iterator::EMPTY_ITERATOR {
+            lists
+                .0
+                .iter()
+                .find(|(_, held)| held.is_empty())
+                .map(|(list, held)| (list, held.as_slice()))?
+        } else {
+            let list = entry.origin.as_ref()?;
+            (list, lists.held(list)?)
+        };
+        (entry.values == held && self.container_list_holds(list, held))
+            .then_some((held, entry.index))
+    }
+
+    /// [`Self::fabric_exact_crossing`] for the walk over `getEntrypointContainers`' list, and
+    /// `getProvider` of what it holds. The receiver must come from one of `lists`, which must still
+    /// hold what it did: another list, iterator or container can be a mod's, whatever its kind.
+    pub fn fabric_containers_crossing(
+        &self,
+        lists: &FabricContainerLists,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Option<FabricExactCrossing> {
+        use FabricExactCrossing::{Answer, Walk};
+        let receiver = receiver.filter(|_| self.fabric_exact_mode() && args.is_empty())?;
+        match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+            ("java/util/List", "iterator", "()Ljava/util/Iterator;") => {
+                let held = lists.held(receiver)?;
+                self.container_list_holds(receiver, held)
+                    .then(|| Walk(receiver.clone()))
+            }
+            ("java/util/Iterator", "hasNext", "()Z") => {
+                let (held, index) = self.container_walk(lists, receiver)?;
+                Some(Answer(Value::Int(i32::from(index < held.len()))))
+            }
+            // Past the end it throws.
+            ("java/util/Iterator", "next", "()Ljava/lang/Object;") => {
+                let (held, index) = self.container_walk(lists, receiver)?;
+                held.get(index).cloned().map(Answer)
+            }
+            // `EntrypointContainerImpl.getProvider` reads its final `entry`, and `NewEntry` its
+            // final `mod`, so what became of the list does not matter.
+            (
+                "net/fabricmc/loader/api/entrypoint/EntrypointContainer",
+                "getProvider",
+                "()Lnet/fabricmc/loader/api/ModContainer;",
+            ) if lists.0.iter().any(|(_, held)| held.contains(receiver)) => {
+                let parts = host_fabric_runtime::entrypoint_container_parts(receiver)?;
+                self.fabric_mod_present(&parts.provider)
+                    .then(|| Answer(self.fabric_container(&parts.provider)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `answer`, the host value a call gave (`None` for anything else), is what `said`
+    /// foretold. A list that is becomes one of `lists`.
+    pub fn fabric_crossing_answered(
+        &self,
+        lists: &mut FabricContainerLists,
+        said: &FabricExactCrossing,
+        answer: Option<&Value>,
+    ) -> bool {
+        use FabricExactCrossing::{Answer, Containers, Fresh, Opens, Walk};
+        let Some(answer) = answer else {
+            return *said == Fresh;
+        };
+        match said {
+            Answer(said) => answer == said,
+            Fresh => true,
+            Containers(said) => {
+                let exact = self.container_list_holds(answer, said);
+                if exact && lists.held(answer).is_none() {
+                    lists.0.push((answer.clone(), said.clone()));
+                }
+                exact
+            }
+            Walk(list) => {
+                let empty = lists.held(list).is_some_and(<[Value]>::is_empty);
+                let own = matches!(answer, Value::Host(handle)
+                    if (handle.key() == crate::host_iterator::EMPTY_ITERATOR) == empty
+                        && (empty
+                            || self.iterators.get(handle.key()).and_then(|e| e.origin.as_ref())
+                                == Some(list)));
+                own && self
+                    .container_walk(lists, answer)
+                    .is_some_and(|(_, index)| index == 0)
+            }
+            Opens(root) => {
+                matches!(answer, Value::Host(handle)
+                    if fabric_exact_root(handle).as_ref() == Some(root))
+            }
+        }
     }
 
     /// ModContainerImpl.getContainedMods (0.20.1, offsets 16-96) resolves each candidate
@@ -1306,6 +1683,22 @@ impl StdHost {
     /// on [`StdHost::set_fabric_builtin_roots`]. `java`'s root is a folder of the default file
     /// system: only `findPath` of a plain relative name is answered ([`java_home_name`]).
     fn exact_root(&mut self, id: &str, r: &MethodRef, args: &[Value]) -> Option<Value> {
+        let (jar, name) = self.exact_root_jar(id, r, args)?;
+        let lookup = name.map(|name| {
+            self.fabric_exact_paths += 1;
+            (name, self.fabric_exact_paths)
+        });
+        Some(root(&r.name, id, &jar, lookup))
+    }
+
+    /// The jar and name [`Self::exact_root`] answers with, or `None` for a call it counts. It
+    /// changes nothing.
+    fn exact_root_jar<'a>(
+        &self,
+        id: &str,
+        r: &MethodRef,
+        args: &'a [Value],
+    ) -> Option<(FabricExactJar, Option<&'a str>)> {
         let jar = match self.exact_mod(id) {
             Some(exact) => exact.jar.clone()?,
             None => self.fabric_builtin_roots.get(id)?.clone(),
@@ -1317,34 +1710,20 @@ impl StdHost {
                     "findPath",
                     "(Ljava/lang/String;)Ljava/util/Optional;",
                     [Value::Ref(Some(name))],
-                ) if java_home_name(name) => {
-                    self.fabric_exact_paths += 1;
-                    Some(root(
-                        member,
-                        id,
-                        &jar,
-                        Some((name.as_str(), self.fabric_exact_paths)),
-                    ))
-                }
+                ) if java_home_name(name) => Some((jar, Some(name.as_str()))),
                 _ => None,
             };
         }
         match (member, r.descriptor.as_str(), args) {
             ("getRootPaths", "()Ljava/util/List;", [])
-            | ("getRootPath", "()Ljava/nio/file/Path;", []) => Some(root(member, id, &jar, None)),
+            | ("getRootPath", "()Ljava/nio/file/Path;", []) => Some((jar, None)),
             // A NUL is `ZipPath`'s `InvalidPathException`, and a U+FFFD may stand for a lone
             // surrogate the JDK cannot encode: Fabric throws, so both are counted.
             ("findPath", "(Ljava/lang/String;)Ljava/util/Optional;", [Value::Ref(Some(name))])
             | ("getPath", "(Ljava/lang/String;)Ljava/nio/file/Path;", [Value::Ref(Some(name))])
                 if !name.contains(['\0', '\u{FFFD}']) =>
             {
-                self.fabric_exact_paths += 1;
-                Some(root(
-                    member,
-                    id,
-                    &jar,
-                    Some((name.as_str(), self.fabric_exact_paths)),
-                ))
+                Some((jar, Some(name.as_str())))
             }
             _ => None,
         }
@@ -1381,8 +1760,23 @@ impl StdHost {
         builtin: bool,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        match self.exact_metadata_answer(r, id, builtin, args) {
+            Some(value) => Ok(value),
+            None => self.unknown_host_call(r),
+        }
+    }
+
+    /// [`Self::exact_metadata_call`]'s answer, or `None` for a call it counts. It changes nothing,
+    /// so [`Self::fabric_exact_crossing`] can ask it before the call.
+    fn exact_metadata_answer(
+        &self,
+        r: &MethodRef,
+        id: &str,
+        builtin: bool,
+        args: &[Value],
+    ) -> Option<Value> {
         if !METADATA_OWNERS.contains(&r.owner.as_str()) {
-            return self.unknown_host_call(r);
+            return None;
         }
         let Some(document) = self.exact_mod(id).map(|exact| exact.document.clone()) else {
             // A container that is not exact: `getId` is its id (`V1ModMetadata.getId`, or the
@@ -1397,53 +1791,52 @@ impl StdHost {
                 .then(|| self.fabric_exact_builtins.get(id).cloned())
                 .flatten();
             return match (r.name.as_str(), r.descriptor.as_str(), args) {
-                ("getId", "()Ljava/lang/String;", []) => Ok(text(id)),
+                ("getId", "()Ljava/lang/String;", []) => Some(text(id)),
                 ("getType", "()Ljava/lang/String;", []) if builtin_ver.is_some() => {
-                    Ok(text("builtin"))
+                    Some(text("builtin"))
                 }
                 ("getDescription", "()Ljava/lang/String;", []) if builtin_ver.is_some() => {
-                    Ok(text(""))
+                    Some(text(""))
                 }
                 ("getName", "()Ljava/lang/String;", [])
                     if builtin_ver.is_some() && id == "minecraft" =>
                 {
-                    Ok(text("Minecraft"))
+                    Some(text("Minecraft"))
                 }
                 ("getSchemaVersion", "()I", []) if builtin_ver.is_some() => {
-                    Ok(Value::Int(i32::MAX))
+                    Some(Value::Int(i32::MAX))
                 }
                 ("getEnvironment", "()Lnet/fabricmc/loader/api/metadata/ModEnvironment;", [])
                     if builtin_ver.is_some() =>
                 {
-                    Ok(Value::Ref(Some(
+                    Some(Value::Ref(Some(
                         "enum/net/fabricmc/loader/api/metadata/ModEnvironment/UNIVERSAL".into(),
                     )))
                 }
                 ("getVersion", "()Lnet/fabricmc/loader/api/Version;", []) => {
-                    match builtin_ver.as_deref().and_then(|v| exact_version(id, v)) {
-                        Some(version) => Ok(version),
-                        None => self.unknown_host_call(r),
-                    }
+                    builtin_ver.as_deref().and_then(|v| exact_version(id, v))
                 }
                 ("containsCustomValue" | "containsCustomElement", "(Ljava/lang/String;)Z", [_])
                     if builtin =>
                 {
-                    Ok(Value::Int(0))
+                    Some(Value::Int(0))
                 }
                 (
                     "getCustomValue" | "getCustomElement",
                     "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;",
                     [_],
-                ) if builtin => Ok(Value::Ref(None)),
+                ) if builtin => Some(Value::Ref(None)),
                 ("getCustomValues", "()Ljava/util/Map;", []) if builtin => {
-                    Ok(empty_custom_values())
+                    Some(empty_custom_values())
                 }
-                ("getProvides", "()Ljava/util/Collection;", []) if builtin => Ok(empty_provides()),
-                _ => self.unknown_host_call(r),
+                ("getProvides", "()Ljava/util/Collection;", []) if builtin => {
+                    Some(empty_provides())
+                }
+                _ => None,
             };
         };
         let field = |name: &str| document.get(name);
-        let answer = match (r.name.as_str(), r.descriptor.as_str(), args) {
+        match (r.name.as_str(), r.descriptor.as_str(), args) {
             ("getId", "()Ljava/lang/String;", []) => field("id").and_then(|v| v.as_str()).map(text),
             ("getType", "()Ljava/lang/String;", []) => Some(text("fabric")),
             ("getSchemaVersion", "()I", []) => Some(Value::Int(1)),
@@ -1528,10 +1921,6 @@ impl StdHost {
                 .and_then(|v| v.as_str())
                 .and_then(|text| exact_version(id, text)),
             _ => None,
-        };
-        match answer {
-            Some(value) => Ok(value),
-            None => self.unknown_host_call(r),
         }
     }
 
@@ -3450,6 +3839,660 @@ mod tests {
             };
             assert_eq!(handle.class(), Some(class), "{value:?}");
         }
+    }
+
+    /// What a crossing is said to answer is what the call then answers, with nothing counted.
+    #[test]
+    fn a_proven_crossing_is_answered_as_said() {
+        const MOD_ORIGIN: &str = "()Lnet/fabricmc/loader/api/metadata/ModOrigin;";
+        const META: &str = "()Lnet/fabricmc/loader/api/metadata/ModMetadata;";
+        const VERSION: &str = "()Lnet/fabricmc/loader/api/Version;";
+        const CUSTOM: &str = "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;";
+        const OBJECT: &str = "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvObject;";
+        const TYPE: &str = "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvType;";
+        const API: &str = "net/fabricmc/loader/api/FabricLoader";
+        const SEMANTIC: &str = "net/fabricmc/loader/impl/util/version/SemanticVersionImpl";
+        const TEXT: &str = "()Ljava/lang/String;";
+        let mut host = host();
+        host.set_exact_fabric_builtins(BTreeMap::from([("java".to_owned(), "25".to_owned())]));
+        let fabric = host_fabric_runtime::loader();
+        let full = metadata("modmeta_full", false);
+        let java = metadata("java", true);
+        let container = loader::container("modmeta_full", None);
+        let nested = origin(
+            "modmeta_lib",
+            &FabricExactOrigin::Nested {
+                parent: "modmeta_full".into(),
+                entry: Some("a.jar".into()),
+            },
+        );
+        let object = exact_custom_value(
+            "modmeta_full",
+            "/modmenu",
+            &serde_json::json!({"badges": ["library"]}),
+        );
+        let version = exact_version("modmeta_min", "1.0.0").unwrap();
+        let any = crate::fabric_version::parse_unbounded(&[text("*")]).unwrap();
+        let abstract_metadata = "net/fabricmc/loader/impl/metadata/AbstractModMetadata";
+        let rows: Vec<(&Value, MethodRef, Vec<Value>)> = vec![
+            (
+                &fabric,
+                call(API, "isModLoaded", "(Ljava/lang/String;)Z"),
+                vec![text("java")],
+            ),
+            (
+                &fabric,
+                call(API, "isModLoaded", "(Ljava/lang/String;)Z"),
+                vec![Value::Ref(None)],
+            ),
+            (
+                &fabric,
+                call(
+                    API,
+                    "getModContainer",
+                    "(Ljava/lang/String;)Ljava/util/Optional;",
+                ),
+                vec![text("java")],
+            ),
+            (
+                &fabric,
+                call(
+                    API,
+                    "getModContainer",
+                    "(Ljava/lang/String;)Ljava/util/Optional;",
+                ),
+                vec![text("absent")],
+            ),
+            (
+                &fabric,
+                call(API, "getAllMods", "()Ljava/util/Collection;"),
+                vec![],
+            ),
+            (
+                &fabric,
+                call(API, "getEnvironmentType", "()Lnet/fabricmc/api/EnvType;"),
+                vec![],
+            ),
+            (
+                &fabric,
+                call(API, "isDevelopmentEnvironment", "()Z"),
+                vec![],
+            ),
+            (
+                &fabric,
+                call(API, "getGameDir", "()Ljava/nio/file/Path;"),
+                vec![],
+            ),
+            (
+                &fabric,
+                call(API, "getConfigDir", "()Ljava/nio/file/Path;"),
+                vec![],
+            ),
+            (
+                &container,
+                call(CONTAINER_IMPL, "getMetadata", META),
+                vec![],
+            ),
+            (
+                &container,
+                call(CONTAINER_IMPL, "getOrigin", MOD_ORIGIN),
+                vec![],
+            ),
+            (&full, call(V1_MOD_METADATA, "getId", TEXT), vec![]),
+            (&full, call(V1_MOD_METADATA, "getVersion", VERSION), vec![]),
+            (
+                &full,
+                call(V1_MOD_METADATA, "getProvides", "()Ljava/util/Collection;"),
+                vec![],
+            ),
+            (
+                &full,
+                call(V1_MOD_METADATA, "getCustomValues", "()Ljava/util/Map;"),
+                vec![],
+            ),
+            (
+                &full,
+                call(abstract_metadata, "getCustomValue", CUSTOM),
+                vec![text("modmenu")],
+            ),
+            (
+                &full,
+                call(
+                    abstract_metadata,
+                    "containsCustomValue",
+                    "(Ljava/lang/String;)Z",
+                ),
+                vec![text("a")],
+            ),
+            (
+                &java,
+                call(BUILTIN_METADATA_WRAPPER, "getCustomValue", CUSTOM),
+                vec![text("a")],
+            ),
+            (
+                &java,
+                call(
+                    BUILTIN_METADATA_WRAPPER,
+                    "getCustomValues",
+                    "()Ljava/util/Map;",
+                ),
+                vec![],
+            ),
+            (&nested, call(MOD_ORIGIN_IMPL, "toString", TEXT), vec![]),
+            (&object, call(CUSTOM_VALUE_OBJECT, "getType", TYPE), vec![]),
+            (
+                &object,
+                call(CUSTOM_VALUE_IMPL, "getAsObject", OBJECT),
+                vec![],
+            ),
+            (
+                &object,
+                call(CUSTOM_VALUE_OBJECT, "iterator", "()Ljava/util/Iterator;"),
+                vec![],
+            ),
+            (&version, call(SEMANTIC, "getFriendlyString", TEXT), vec![]),
+            (
+                &any,
+                call(
+                    crate::fabric_version::ANY_PREDICATE,
+                    "test",
+                    "(Ljava/lang/Object;)Z",
+                ),
+                vec![version.clone()],
+            ),
+        ];
+        for (receiver, r, args) in rows {
+            let said = host
+                .fabric_exact_crossing(&r, Some(receiver), &args)
+                .unwrap_or_else(|| panic!("not proven: {r:?} {args:?}"));
+            let got = host.invoke_instance(&r, receiver, &args).unwrap();
+            assert_eq!(host.unknown_host_call_count(), 0, "{r:?}");
+            match said {
+                FabricExactCrossing::Answer(value) => assert_eq!(got, value, "{r:?}"),
+                FabricExactCrossing::Fresh => {
+                    assert!(
+                        matches!(r.name.as_str(), "getAllMods" | "iterator"),
+                        "{r:?}"
+                    );
+                    assert!(matches!(got, Value::Host(_)), "{r:?} {got:?}");
+                }
+                other => panic!("{r:?} {other:?}"),
+            }
+        }
+        let instance = call(
+            API,
+            "getInstance",
+            "()Lnet/fabricmc/loader/api/FabricLoader;",
+        );
+        let parse = call(
+            crate::fabric_version::PREDICATE,
+            "parse",
+            "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/version/VersionPredicate;",
+        );
+        for (r, args) in [(instance, vec![]), (parse, vec![text("*")])] {
+            let said = host.fabric_exact_crossing(&r, None, &args);
+            let got = host.invoke(&r, &args).unwrap();
+            assert_eq!(said, Some(FabricExactCrossing::Answer(got)), "{r:?}");
+        }
+        let field = call(
+            "net/fabricmc/loader/FabricLoader",
+            "INSTANCE",
+            "Lnet/fabricmc/loader/FabricLoader;",
+        );
+        assert_eq!(
+            host.fabric_exact_crossing(&field, None, &[]),
+            Some(FabricExactCrossing::Answer(
+                host.get_static(&field).unwrap()
+            ))
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    /// Every way the same members can count, throw, open a jar or meet a mod's own object.
+    #[test]
+    fn an_unproven_crossing_says_nothing() {
+        const API: &str = "net/fabricmc/loader/api/FabricLoader";
+        const VERSION: &str = "()Lnet/fabricmc/loader/api/Version;";
+        const CUSTOM: &str = "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;";
+        const TEXT: &str = "()Ljava/lang/String;";
+        let respelled = r#"{"schemaVersion":1,"id":"respelled","version":"2026.01.05"}"#;
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::from([(
+            "respelled".to_owned(),
+            FabricExactMod::from_bytes(
+                "respelled",
+                respelled.as_bytes(),
+                None::<FabricExactOrigin>,
+            )
+            .unwrap(),
+        )]));
+        let fabric = host_fabric_runtime::loader();
+        let meta = metadata("respelled", false);
+        let container = loader::container("respelled", None);
+        let any = crate::fabric_version::parse_unbounded(&[text("*")]).unwrap();
+        let uncertain = origin(
+            "respelled",
+            &FabricExactOrigin::Nested {
+                parent: "p".into(),
+                entry: None,
+            },
+        );
+        let string = exact_custom_value("respelled", "/s", &serde_json::json!("s"));
+        let gone = exact_custom_value("respelled", "/o", &serde_json::json!({}));
+        // A mod's own object, whatever Loader class it extends.
+        let foreign = Value::Host(HostRef::new(HostKind::JarObject, "demo/Mod#1"));
+        let list = "(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;";
+        let find = "(Ljava/lang/String;)Ljava/util/Optional;";
+        let origin_desc = "()Lnet/fabricmc/loader/api/metadata/ModOrigin;";
+        let as_object = "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvObject;";
+        let test = call(
+            crate::fabric_version::ANY_PREDICATE,
+            "test",
+            "(Ljava/lang/Object;)Z",
+        );
+        let rows: Vec<(&Value, MethodRef, Vec<Value>)> = vec![
+            // A text is no `Class`, and a `null` key is not asked for here.
+            (
+                &fabric,
+                call(API, "getEntrypointContainers", list),
+                vec![text("main"), text("t")],
+            ),
+            (
+                &fabric,
+                call(API, "getEntrypointContainers", list),
+                vec![Value::Ref(None), Value::Ref(None)],
+            ),
+            (
+                &fabric,
+                call(API, "getEntrypoints", list),
+                vec![text("main"), text("t")],
+            ),
+            (
+                &fabric,
+                call(API, "isModLoaded", "(Ljava/lang/String;)Z"),
+                vec![foreign.clone()],
+            ),
+            (
+                &container,
+                call(CONTAINER_IMPL, "getOrigin", origin_desc),
+                vec![],
+            ),
+            // The host holds no jar for it.
+            (
+                &container,
+                call(CONTAINER_IMPL, "findPath", find),
+                vec![text("a")],
+            ),
+            (&meta, call(V1_MOD_METADATA, "getVersion", VERSION), vec![]),
+            (
+                &meta,
+                call(V1_MOD_METADATA, "getCustomValue", CUSTOM),
+                vec![foreign.clone()],
+            ),
+            (&meta, call("demo/Metadata", "getId", TEXT), vec![]),
+            (&uncertain, call(MOD_ORIGIN_IMPL, "toString", TEXT), vec![]),
+            (
+                &string,
+                call(CUSTOM_VALUE_IMPL, "getAsObject", as_object),
+                vec![],
+            ),
+            (
+                &gone,
+                call(CUSTOM_VALUE_OBJECT, "iterator", "()Ljava/util/Iterator;"),
+                vec![],
+            ),
+            (&any, test, vec![foreign.clone()]),
+            (&foreign, call(V1_MOD_METADATA, "getId", TEXT), vec![]),
+            (
+                &foreign,
+                call("java/util/List", "iterator", "()Ljava/util/Iterator;"),
+                vec![],
+            ),
+        ];
+        for (receiver, r, args) in &rows {
+            assert_eq!(
+                host.fabric_exact_crossing(r, Some(receiver), args),
+                None,
+                "{r:?}"
+            );
+        }
+        let parse = call(
+            crate::fabric_version::PREDICATE,
+            "parse",
+            "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/version/VersionPredicate;",
+        );
+        for argument in [text(">=1"), text(">"), Value::Ref(None)] {
+            assert_eq!(host.fabric_exact_crossing(&parse, None, &[argument]), None);
+        }
+        // The members that count do so: the refusals above are not about spelling.
+        counted_once(
+            &mut host,
+            &meta,
+            call(V1_MOD_METADATA, "getVersion", VERSION),
+            &[],
+        );
+        // The interpreter's loader is not the exact one.
+        let instance = call(
+            API,
+            "getInstance",
+            "()Lnet/fabricmc/loader/api/FabricLoader;",
+        );
+        assert!(host.fabric_exact_crossing(&instance, None, &[]).is_some());
+        assert_eq!(
+            StdHost::default().fabric_exact_crossing(&instance, None, &[]),
+            None
+        );
+    }
+
+    const LOADER_API: &str = "net/fabricmc/loader/api/FabricLoader";
+    const LIST_OF: &str = "(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;";
+    const ENTRY: &str = "net/fabricmc/loader/api/entrypoint/EntrypointContainer";
+
+    fn next() -> MethodRef {
+        call("java/util/Iterator", "next", "()Ljava/lang/Object;")
+    }
+
+    fn has_next() -> MethodRef {
+        call("java/util/Iterator", "hasNext", "()Z")
+    }
+
+    fn iterate() -> MethodRef {
+        call("java/util/List", "iterator", "()Ljava/util/Iterator;")
+    }
+
+    fn provider() -> MethodRef {
+        call(
+            ENTRY,
+            "getProvider",
+            "()Lnet/fabricmc/loader/api/ModContainer;",
+        )
+    }
+
+    /// Two `main` entrypoints of two mods, declared out of mod-id order, and `json` as a third mod.
+    fn declaring(json: &str) -> StdHost {
+        let mut host = StdHost::new()
+            .with_real_fabric_selection()
+            .with_mod("aa", "1.0.0")
+            .with_mod("bb", "1.0.0")
+            .with_fabric_entrypoint("main", "demo.B", "bb")
+            .with_fabric_entrypoint("main", "demo.A", "aa");
+        let one = |id: &str| {
+            exact(
+                &format!(r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0"}}"#),
+                FabricExactOrigin::Path(format!("/srv/{id}.jar")),
+            )
+        };
+        // Not `from_bytes`, which refuses schema 0 before a launch gets here.
+        let third = FabricExactMod {
+            document: serde_json::from_str(json).unwrap(),
+            origin: None,
+            jar: None,
+        };
+        host.set_exact_fabric_mods(BTreeMap::from([
+            ("aa".to_owned(), one("aa")),
+            ("bb".to_owned(), one("bb")),
+            ("modmeta_min".to_owned(), third),
+        ]));
+        host
+    }
+
+    /// Make a call that must be proven and must answer as foretold.
+    fn proven(
+        host: &mut StdHost,
+        lists: &mut FabricContainerLists,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Value {
+        let said = host
+            .fabric_exact_crossing(r, Some(receiver), args)
+            .or_else(|| host.fabric_containers_crossing(lists, r, Some(receiver), args))
+            .unwrap_or_else(|| panic!("not proven: {r:?}"));
+        let before = host.unknown_host_call_count();
+        let got = host.invoke_instance(r, receiver, args).unwrap();
+        assert_eq!(host.unknown_host_call_count(), before, "{r:?}");
+        assert!(
+            host.fabric_crossing_answered(lists, &said, Some(&got)),
+            "{r:?}: {said:?} but {got:?}"
+        );
+        got
+    }
+
+    fn containers(host: &mut StdHost, lists: &mut FabricContainerLists, kind: &str) -> Value {
+        let class = host_class::class_value("net/fabricmc/api/ModInitializer");
+        proven(
+            host,
+            lists,
+            &call(LOADER_API, "getEntrypointContainers", LIST_OF),
+            &host_fabric_runtime::loader(),
+            &[text(kind), class],
+        )
+    }
+
+    #[test]
+    fn a_walk_over_the_loaders_containers_is_proven_to_its_end() {
+        let mut host = declaring(MINIMAL);
+        let mut lists = FabricContainerLists::default();
+        let list = containers(&mut host, &mut lists, "main");
+        let walk = proven(&mut host, &mut lists, &iterate(), &list, &[]);
+        // Another query and another walk in the middle of the first one.
+        let mut inner = None;
+        for id in ["aa", "bb"] {
+            assert_eq!(
+                proven(&mut host, &mut lists, &has_next(), &walk, &[]),
+                Value::Int(1)
+            );
+            let entry = proven(&mut host, &mut lists, &next(), &walk, &[]);
+            let mod_container = proven(&mut host, &mut lists, &provider(), &entry, &[]);
+            assert_eq!(loader::container_id(&mod_container).as_deref(), Some(id));
+            let again = containers(&mut host, &mut lists, "main");
+            assert_ne!(again, list);
+            let other = proven(&mut host, &mut lists, &iterate(), &again, &[]);
+            assert_eq!(proven(&mut host, &mut lists, &next(), &other, &[]), {
+                let first = inner.get_or_insert_with(|| entry.clone());
+                first.clone()
+            });
+        }
+        assert_eq!(
+            proven(&mut host, &mut lists, &has_next(), &walk, &[]),
+            Value::Int(0)
+        );
+        // The step that throws is not proven.
+        assert_eq!(
+            host.fabric_containers_crossing(&lists, &next(), Some(&walk), &[]),
+            None
+        );
+        assert!(host.invoke_instance(&next(), &walk, &[]).is_err());
+
+        // A key without entries: the JDK's one empty list and its one iterator.
+        let none = containers(&mut host, &mut lists, "absent");
+        assert_eq!(containers(&mut host, &mut lists, "absent"), none);
+        let walk = proven(&mut host, &mut lists, &iterate(), &none, &[]);
+        assert_eq!(
+            proven(&mut host, &mut lists, &has_next(), &walk, &[]),
+            Value::Int(0)
+        );
+        assert_eq!(
+            host.fabric_containers_crossing(&lists, &next(), Some(&walk), &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_list_is_proven_by_its_origin_and_not_its_contents() {
+        let mut host = declaring(MINIMAL);
+        let mut lists = FabricContainerLists::default();
+        let list = containers(&mut host, &mut lists, "main");
+        let walk = proven(&mut host, &mut lists, &iterate(), &list, &[]);
+        let entry = proven(&mut host, &mut lists, &next(), &walk, &[]);
+        // The same call without the ledger, and a list of the same containers made otherwise.
+        let unknown = FabricContainerLists::default();
+        let same = host.fresh_list(vec![entry.clone()]);
+        let same_walk = host.invoke_instance(&iterate(), &same, &[]).unwrap();
+        for (lists, r, receiver) in [
+            (&unknown, iterate(), &list),
+            (&unknown, has_next(), &walk),
+            (&unknown, next(), &walk),
+            (&unknown, provider(), &entry),
+            (&lists, iterate(), &same),
+            (&lists, has_next(), &same_walk),
+            (&lists, next(), &same_walk),
+            // The wrong kind of receiver, and a list no crossing answered.
+            (&lists, iterate(), &walk),
+            (&lists, next(), &list),
+            (&lists, provider(), &list),
+        ] {
+            assert_eq!(
+                host.fabric_containers_crossing(lists, &r, Some(receiver), &[]),
+                None,
+                "{r:?} {receiver:?}"
+            );
+        }
+        // Other members of the right receivers.
+        for (owner, name, desc, receiver) in [
+            ("java/util/List", "size", "()I", &list),
+            ("java/util/Iterator", "remove", "()V", &walk),
+            (ENTRY, "getEntrypoint", "()Ljava/lang/Object;", &entry),
+        ] {
+            let r = call(owner, name, desc);
+            assert_eq!(
+                host.fabric_containers_crossing(&lists, &r, Some(receiver), &[]),
+                None,
+                "{r:?}"
+            );
+        }
+        // Once the list changed, neither it nor its iterator is known any more.
+        let Value::Host(handle) = &list else { panic!() };
+        host.mutable_collections
+            .insert(handle.key().to_owned(), vec![entry.clone(), text("x")]);
+        for (r, receiver) in [(iterate(), &list), (has_next(), &walk), (next(), &walk)] {
+            assert_eq!(
+                host.fabric_containers_crossing(&lists, &r, Some(receiver), &[]),
+                None,
+                "{r:?}"
+            );
+        }
+        // The container still names its own mod.
+        proven(&mut host, &mut lists, &provider(), &entry, &[]);
+    }
+
+    #[test]
+    fn containers_need_schema_1_mods_and_an_unexposed_storage() {
+        let r = call(LOADER_API, "getEntrypointContainers", LIST_OF);
+        let fabric = host_fabric_runtime::loader();
+        let args = [text("main"), Value::Ref(None)];
+        let ask = |host: &StdHost| host.fabric_exact_crossing(&r, Some(&fabric), &args);
+        let mut host = declaring(MINIMAL);
+        assert!(matches!(
+            ask(&host),
+            Some(FabricExactCrossing::Containers(held)) if held.len() == 2
+        ));
+        host.expose_fabric_entrypoint_storage();
+        assert_eq!(ask(&host), None);
+        // Loader makes an `OldEntry` for a mod like these, and creates it in the query.
+        for json in [
+            r#"{"schemaVersion":0,"id":"modmeta_min","version":"1.0.0"}"#,
+            r#"{"id":"modmeta_min","version":"1.0.0"}"#,
+        ] {
+            assert_eq!(ask(&declaring(json)), None, "{json}");
+        }
+        // An entry whose mod is not loaded.
+        let host = declaring(MINIMAL).with_fabric_entrypoint("main", "demo.C", "gone");
+        assert_eq!(ask(&host), None);
+        assert_eq!(ask(&StdHost::new()), None, "not the exact loader");
+    }
+
+    #[test]
+    fn a_path_lookup_is_proven_up_to_the_open() {
+        const FIND: &str = "(Ljava/lang/String;)Ljava/util/Optional;";
+        const OWNER: &str = "net/fabricmc/loader/api/ModContainer";
+        let jar = |kind| FabricExactJar {
+            file: "/srv/min.jar".into(),
+            shown: "/horizon/game/mods/min.jar".into(),
+            kind,
+        };
+        let mut host = declaring(MINIMAL);
+        let with_jar = exact(MINIMAL, FabricExactOrigin::Path("/srv/min.jar".into()))
+            .with_jar(jar(FabricJarKind::Placed));
+        host.set_exact_fabric_mods(BTreeMap::from([("modmeta_min".to_owned(), with_jar)]));
+        host.set_fabric_builtin_roots(BTreeMap::from([(
+            "java".to_owned(),
+            jar(FabricJarKind::JavaHome),
+        )]));
+        let mut lists = FabricContainerLists::default();
+        let find = call(OWNER, "findPath", FIND);
+        let container = loader::container("modmeta_min", None);
+        for name in ["fabric.mod.json", "absent", "../a//b"] {
+            let got = proven(&mut host, &mut lists, &find, &container, &[text(name)]);
+            let Value::Host(got) = got else { panic!() };
+            assert_eq!(fabric_exact_root(&got).unwrap().name.as_deref(), Some(name));
+        }
+        // A name Loader throws for, the JDK's folder, a mod without a jar, and the other members.
+        let java = loader::container("java", None);
+        let bare = loader::container("aa", None);
+        for (container, r, args) in [
+            (&container, find.clone(), vec![Value::Ref(None)]),
+            (&container, find.clone(), vec![text("a\0")]),
+            (&container, find.clone(), vec![text("\u{FFFD}")]),
+            (&container, find.clone(), vec![]),
+            (&java, find.clone(), vec![text("absent")]),
+            (&bare, find.clone(), vec![text("a")]),
+            (
+                &container,
+                call(OWNER, "getRootPaths", "()Ljava/util/List;"),
+                vec![],
+            ),
+        ] {
+            assert_eq!(
+                host.fabric_exact_crossing(&r, Some(container), &args),
+                None,
+                "{r:?} {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_other_than_the_foretold_one_is_told_apart() {
+        use FabricExactCrossing::{Answer, Containers, Fresh, Opens, Walk};
+        let mut host = declaring(MINIMAL);
+        let mut lists = FabricContainerLists::default();
+        let list = containers(&mut host, &mut lists, "main");
+        let walk = proven(&mut host, &mut lists, &iterate(), &list, &[]);
+        let begun = proven(&mut host, &mut lists, &iterate(), &list, &[]);
+        let entry = proven(&mut host, &mut lists, &next(), &begun, &[]);
+        let other = host.fresh_list(vec![entry.clone()]);
+        let other_walk = host.invoke_instance(&iterate(), &other, &[]).unwrap();
+        let root = FabricExactRoot {
+            member: "findPath".into(),
+            id: "aa".into(),
+            jar: FabricExactJar {
+                file: "/a".into(),
+                shown: "/b".into(),
+                kind: FabricJarKind::Placed,
+            },
+            name: Some("x".into()),
+        };
+        let held = lists.0.len();
+        for (said, answer) in [
+            (Answer(Value::Int(1)), Some(&Value::Int(0))),
+            (Answer(Value::Int(1)), None),
+            (Containers(vec![entry.clone()]), Some(&list)),
+            (Containers(vec![]), Some(&other)),
+            (Containers(vec![entry.clone()]), None),
+            (Walk(list.clone()), Some(&begun)),
+            (Walk(list.clone()), Some(&other_walk)),
+            (Walk(other.clone()), Some(&other_walk)),
+            (Walk(list.clone()), None),
+            (Opens(root), Some(&list)),
+        ] {
+            assert!(
+                !host.fabric_crossing_answered(&mut lists, &said, answer),
+                "{said:?} {answer:?}"
+            );
+        }
+        assert_eq!(lists.0.len(), held, "a wrong list is not kept");
+        assert!(host.fabric_crossing_answered(&mut lists, &Walk(list), Some(&walk)));
+        assert!(host.fabric_crossing_answered(&mut lists, &Fresh, None));
     }
 
     /// Without the launcher's table (the interpreter) nothing changes.

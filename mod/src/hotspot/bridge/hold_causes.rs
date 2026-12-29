@@ -62,6 +62,8 @@ pub(crate) enum Door {
     /// A file model for a member that is not the JDK's.
     Model,
     Constructor,
+    /// A class initializer, not Loader's, inside a crossing `prelaunch_hold::exact_call` permitted.
+    Initializer,
     /// A `Refused` was built.
     Refused,
     /// The same, for a use that was counted before.
@@ -86,6 +88,7 @@ impl Door {
             Self::CountRefused => "count_and_refuse",
             Self::Model => "model",
             Self::Constructor => "refused_constructor",
+            Self::Initializer => "initializer",
             Self::Refused => "refused",
             Self::RefusedAgain => "refused_already_counted",
             Self::RefusedOutside => "refused_outside_dispatch",
@@ -633,6 +636,18 @@ pub(super) fn count_refused(call: &MethodRef) {
 
 pub(super) fn model(call: &MethodRef) {
     record(Door::Model, "-", counted_subject(call));
+}
+
+pub(super) fn initializer(class: &str) {
+    record(
+        Door::Initializer,
+        "-",
+        Subject::Counted {
+            owner: class,
+            name: "<clinit>",
+            descriptor: "()V",
+        },
+    );
 }
 
 pub(super) fn constructor(id: i32) {

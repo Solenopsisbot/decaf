@@ -10393,6 +10393,7 @@ fn retrying<'l, T>(
 /// Run a class's initializer on the owning thread, in the loader that defines it.
 /// A failing initializer surfaces as the JVM's own error, left pending.
 fn initialize_class(env: &mut JNIEnv, class: &str) -> Result<(), Fail> {
+    prelaunch_hold::initializing(class);
     let jclass = env.find_class(class)?;
     let loader = env
         .call_method(&jclass, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
@@ -13766,6 +13767,9 @@ extern "system" fn call<'l>(
     args: JObjectArray<'l>,
 ) -> jobject {
     game_init_trace::crossing(Crossing::Call, id);
+    if let Some(answer) = prelaunch_hold::exact_call(&mut env, id, None, &recv, Some(&args)) {
+        return answer;
+    }
     prelaunch_hold::touch(|| format!("bridge call {id}"));
     hold_causes::crossing(HoldDoor::Call, id);
     // Run 26.3's pure callback helpers in Java, with no bridge state borrowed.
@@ -14878,6 +14882,10 @@ extern "system" fn watched_static<'l>(env: JNIEnv<'l>, class: JClass<'l>, id: ji
 
 extern "system" fn get_static<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, id: jint) -> jobject {
     game_init_trace::crossing(Crossing::StaticRead, id);
+    let kind = Some(RouteKind::StaticField);
+    if let Some(answer) = prelaunch_hold::exact_call(&mut env, id, kind, &JObject::null(), None) {
+        return answer;
+    }
     prelaunch_hold::touch(|| format!("bridge static read {id}"));
     hold_causes::crossing(HoldDoor::StaticRead, id);
     native_object(
