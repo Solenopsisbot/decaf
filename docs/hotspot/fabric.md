@@ -324,7 +324,9 @@ report only and does not decide when the held bootstrap effects are applied.
 | `other_shims` | The same for the other classes in the shim facts, such as Fabric's |
 | `first_minecraft` | The first sample that found one, and the last complete sample before it. The order inside a sample is not known |
 | `pre_launch_output_streams` | Every scanned `Files.newOutputStream` in `preLaunch`, with the state just before it |
-| `crossings` | Members Java asked the bridge for, by stage. A fast path is also in `call`; `fast_call_unnamed` is `unnamed_fast_calls` by stage, in this window |
+| `crossings` | Bridge members grouped by stage and route ID. Compare the ID with `first_possible_game_use` in the same launch. Fast calls also appear under `call`. |
+| `first_java_signal` | First Java reason visible at a sampling boundary, even when Rust had already stopped the hold. `observed_by` names that boundary. A null result can also mean sampling failed. Check `fabric_first_game_touch.errors`. |
+| `count_signals` | Counted members that trip the Rust guard, including later counts while the guard is already closed. The trace keeps at most 512 distinct rows by stage and reason. `gaps.count_signals_dropped` counts omitted events. |
 | `bootstrap_pass_changed` | Virtual paths the interpreter's bootstrap pass changed or marked |
 | `gaps` | What was not scanned or read, and what no sample can show |
 
