@@ -3196,6 +3196,16 @@ mod tests {
             let mut ctx = session.enter();
             assert!(!ctx.file_known_absent(HELD));
             close_stream(&mut ctx, owner, &stream);
+            assert!(!ctx.stream_open_on_path(HELD));
+            // We bypassed the Java delete guard above. Closing a writer can publish
+            // its sink again. A published file must still prevent a missing answer.
+            if owner == "java/io/FileWriter" && ctx.runtime.io_files.contains_key(HELD) {
+                assert!(!ctx.file_known_absent(HELD));
+                assert_eq!(
+                    ctx.runtime.delete_path(HELD),
+                    file_attributes::Deletion::Deleted
+                );
+            }
             assert!(ctx.file_known_absent(HELD));
         }
     }
