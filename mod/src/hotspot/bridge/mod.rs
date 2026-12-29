@@ -2615,6 +2615,7 @@ impl State {
     /// 26.3 index.
     pub(crate) fn withdraw_unpinned_game_names(&mut self) {
         self.backend.host().withdraw_client_default_language();
+        self.backend.host().withdraw_server_mod_language();
         self.backend
             .host()
             .withdraw_fabric_builtin_root("minecraft");

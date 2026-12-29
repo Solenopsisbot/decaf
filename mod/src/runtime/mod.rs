@@ -382,6 +382,7 @@ mod reachable_taint;
 mod recipe_serializer;
 mod scanner_model;
 pub mod screen_models;
+mod server_language;
 mod server_values;
 mod tool_inputs;
 mod tool_material;
@@ -531,6 +532,7 @@ pub use mixin_plugins::ConfigPluginReport;
 use mixin_plugins::ConfigPlugins;
 pub use mixin_plugins::LaunchMixinDecisions;
 pub use recipe_models::{RuntimeComponentValue, StackComponents};
+pub use server_language::ModLanguage;
 pub use tool_inputs::{
     TOOL_BASE_SPEED, ToolMaterialInputs, measured_mining_speed, measured_mining_speeds,
     tool_with_mining_speed,
@@ -3365,6 +3367,12 @@ pub trait Host {
     }
 
     fn component_states_mut(&mut self) -> Option<&mut host_component::States> {
+        None
+    }
+
+    /// `getString()` of the translation `value`, when a mod's own language file decides it on
+    /// this server (`server_language.rs`). `None` keeps the call counted.
+    fn mod_translation(&self, _value: &Value) -> Option<String> {
         None
     }
 
@@ -11818,6 +11826,10 @@ impl Host for StdHost {
         Some(&mut self.component_states)
     }
 
+    fn mod_translation(&self, value: &Value) -> Option<String> {
+        self.mod_translation_text(value)
+    }
+
     fn feedback_calls_supplier(&self, source: &Value, broadcast: bool) -> Option<Option<bool>> {
         self.brigadier_feedback_calls_supplier(source, broadcast)
     }
@@ -19380,8 +19392,12 @@ impl Host for StdHost {
                     )));
                 }
                 match facade_text::json_now(receiver, Some(&self.component_states)) {
-                    // A translation's text is the server language's: counted.
+                    // A translation's text is the server language's: counted, unless a mod's
+                    // language file decides it (`server_language.rs`).
                     Some(json) if facade_text::has_translation(&json) => {
+                        if let Some(text) = self.mod_translation_text(receiver) {
+                            return Ok(Value::Ref(Some(text)));
+                        }
                         self.unknown_host_call(r)?;
                         Ok(Value::Ref(Some(facade_text::plain(&json))))
                     }

@@ -3,7 +3,7 @@
 use horizon_native_java::{
     BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactJar, FabricExactMod, FabricExactOrigin,
     FabricJarKind, Host, LinkedClassTable, MethodRef, MixinInjectionPlan, MixinSide,
-    MixinSkipReason, NativeJar, StdHost, dependencies, is_platform_class,
+    MixinSkipReason, ModLanguage, NativeJar, StdHost, dependencies, is_platform_class,
     run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
@@ -1850,6 +1850,14 @@ fn resolve(
         match input.language().beside(&providers) {
             Ok(language) => host.set_client_default_language(language),
             Err(why) => eprintln!("decaf: the default language stays counted: {why}"),
+        }
+    }
+    // What Fabric adds to a dedicated server's language from the selected mods' own files.
+    if side == "SERVER" && loader_exact {
+        match ModLanguage::of(&providers) {
+            Ok(Some(language)) => host.set_server_mod_language(language),
+            Ok(None) => {}
+            Err(why) => eprintln!("decaf: the mods' language files stay counted: {why}"),
         }
     }
     steps.mark("seed");

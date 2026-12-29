@@ -421,8 +421,12 @@ impl<H: Host> Runtime<'_, H> {
             ("getString", "()Ljava/lang/String;") => match self.component_now(receiver) {
                 // Java prints a translation in the server's language, with its
                 // arguments; the interpreter has no language table: counted,
-                // the key answered as before.
+                // the key answered as before. A server knows the text a mod's
+                // own language file gives (`server_language.rs`).
                 Some(json) if has_translation(&json) => {
+                    if let Some(text) = self.host.mod_translation(receiver) {
+                        return Ok(Some(Value::Ref(Some(text))));
+                    }
                     self.host.unknown_operand_call(r)?;
                     Ok(Some(Value::Ref(Some(plain(&json)))))
                 }

@@ -3295,6 +3295,87 @@ impl StdHost {
             && READERS.iter().all(|class| all(class, |_| false))
     }
 
+    /// Whether a dedicated server's `Language` holds what the mods' language files say: Fabric's
+    /// reviewed Mixin puts them in, the classes it finds them with are the reviewed ones, no other
+    /// Mixin that may apply changes the result, and nothing replaces it
+    /// ([`crate::runtime::server_language`]).
+    pub(crate) fn mod_language_exact(&self) -> bool {
+        use crate::runtime::default_language::{INJECT_DESCRIPTOR, LANGUAGE, READERS};
+        use crate::runtime::server_language::{FABRIC_MIXIN, FILES, GSON, NAMESPACES, NAMESPACES_INVOKERS};
+        let (Some(language), GameMixins::Selected(selection), Some(launch)) = (
+            self.client.mod_language.as_ref(),
+            self.game_mixins(),
+            self.launch_mixin_decisions(),
+        ) else {
+            return false;
+        };
+        let inject = MethodRef {
+            owner: LANGUAGE.into(),
+            name: "inject".into(),
+            descriptor: INJECT_DESCRIPTOR.into(),
+        };
+        // The selection holds game targets only: a mod class's Mixins are the launch's rows.
+        let mod_class_kept = |class: &str| {
+            launch.complete(class)
+                && launch.mixins_targeting(class).iter().all(|(name, _)| {
+                    class == NAMESPACES
+                        && name == NAMESPACES_INVOKERS
+                        && language.reviewed(NAMESPACES_INVOKERS)
+                })
+        };
+        self.is_dedicated_server()
+            && self.real_fabric_selection
+            && selection.language_uninjected
+            && crate::runtime::Host::counted_unknown_method_calls(self, &inject) == 0
+            && launch
+                .mixins_targeting(LANGUAGE)
+                .iter()
+                .any(|(name, certain)| *certain && name == FABRIC_MIXIN)
+            && self.possible_mixins(LANGUAGE).is_some_and(|mixins| {
+                mixins.iter().all(|m| {
+                    (m.summary.mixin == FABRIC_MIXIN && m.summary.opaque.is_none())
+                        || default_language_kept(m)
+                })
+            })
+            && READERS
+                .iter()
+                .chain(&["net/minecraft/server/packs/PackType"])
+                .all(|class| self.possible_mixins(class).is_some_and(<[_]>::is_empty))
+            && mod_class_kept(FILES)
+            && mod_class_kept(NAMESPACES)
+            && GSON.iter().all(|class| mod_class_kept(class))
+    }
+
+    /// Whether `Component.getString()` of a translation without arguments is its template: no
+    /// Mixin that may apply changes the classes that print it, but for the reviewed one that
+    /// resolves pool keys ([`crate::runtime::server_language`] asks for no such key).
+    pub(crate) fn translation_contents_kept(&self) -> bool {
+        use crate::runtime::server_language::{CONTENTS, POOL_MIXIN, POOLS};
+        let (Some(language), Some(launch)) = (
+            self.client.mod_language.as_ref(),
+            self.launch_mixin_decisions(),
+        ) else {
+            return false;
+        };
+        [
+            "net/minecraft/network/chat/Component",
+            "net/minecraft/network/chat/MutableComponent",
+            "net/minecraft/network/chat/FormattedText",
+            "net/minecraft/network/chat/ComponentContents",
+        ]
+        .iter()
+        .all(|class| self.possible_mixins(class).is_some_and(<[_]>::is_empty))
+            && self.possible_mixins(CONTENTS).is_some_and(|mixins| {
+                mixins.iter().all(|m| {
+                    m.summary.mixin == POOL_MIXIN
+                        && m.summary.opaque.is_none()
+                        && language.pools_reviewed()
+                        && launch.complete(POOLS)
+                        && launch.mixins_targeting(POOLS).is_empty()
+                })
+            })
+    }
+
     /// Whether no Mixin that may apply edits `Minecraft`'s method `name`.
     pub(crate) fn client_method_kept(&self, name: &str) -> bool {
         self.possible_mixins(MINECRAFT_CLASS)
