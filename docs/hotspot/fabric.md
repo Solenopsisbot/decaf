@@ -435,6 +435,15 @@ directory from the [pack measurements](scale.md). The helper reads the committed
 and SHA-512 before emitting any arguments. It works offline. Run from the
 repository root in Bash with `BIN`, `CP`, `FACTS` and `JARS_DIR` set.
 
+To compare with Fabric's default order, add `--no-load-late` to
+`fabric-198-args`. This removes only the `--fabric-load-late` pair, including
+the extra client override when `--client` is used. Keep results for the two
+orders separate. Delaying NightConfig core can select Iceberg's older copy,
+which lacks `WritingMode.REPLACE_ATOMIC`. In three reference runs on the
+26.3 dedicated server with Fabric Loader 0.20.1, that setting made four main
+entrypoints throw. All 238 entrypoints returned in three runs without the
+override. Those runs stopped at the EULA check and did not test gameplay.
+
 ```bash
 set -e
 args_file=$(mktemp)
