@@ -349,6 +349,16 @@ only and covers selection and `preLaunch`, workers included.
 and which delayed tasks were scheduled, with the task's and the pool's class, and whether selection
 waited for them.
 
+It also has a `resource query` row for each kind of resource URL request that reached the model, which
+`fabric_hold_causes` shows only as `java/lang/ClassLoader#getSystemResource`. `what` gives the member the
+mod called, the name, the receiver's loader, the thread and whether a config plugin was running. `class`
+is the calling mod class, or `-` if the mod loader did not define it or its name is not plain ASCII.
+`outcome` is `found`, `missing`, `refused` or `other_throwable`. Only names on the short list in
+`ResourceQueries.java` are given. Any other is `other_class_file`, `other_service` or `other`. A
+request answered from a mod's jar does not reach the model and has no row, nor has
+`getResourceAsStream`. At most 64 rows are kept, apart from the other outcomes' limit, and a last row
+with the stage `-` counts the rest. The rows are report only and do not make the crossing harmless.
+
 The same flag adds `fabric_entity_factory_refusals`: the first 64 refused calls of
 `EntityType$Builder.of` and `createNothing`, in the same slots, and the total. `check` is the first
 check that failed and `owner` the class it was about (null for a check of the whole selection or
