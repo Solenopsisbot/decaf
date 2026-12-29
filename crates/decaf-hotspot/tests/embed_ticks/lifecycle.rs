@@ -345,6 +345,48 @@ public class Views implements ModInitializer {
     ),
 ];
 
+#[test]
+fn use_block_reads_the_clicked_hand_on_the_server() {
+    probe_cases("use_block_reads_the_clicked_hand_on_the_server", &["click"]);
+}
+
+const CLICK: &[(&str, &str)] = &[
+    (
+        "net/minecraft/world/entity/player/Player",
+        "package net.minecraft.world.entity.player; public abstract class Player { \
+         public abstract net.minecraft.world.item.ItemStack getItemInHand(net.minecraft.world.InteractionHand hand); \
+         public abstract net.minecraft.world.item.ItemStack getMainHandItem(); \
+         public abstract net.minecraft.world.item.ItemStack getOffhandItem(); }",
+    ),
+    (
+        "net/minecraft/world/item/ItemStack",
+        "package net.minecraft.world.item; public abstract class ItemStack { \
+         public abstract boolean isEmpty(); public abstract int getCount(); }",
+    ),
+    (
+        "w/Views",
+        r#"package w;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+public class Views implements ModInitializer {
+    public static int clicks, empty, items;
+    public void onInitialize() {
+        UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
+            var held = player.getItemInHand(hand);
+            var direct = hand == InteractionHand.MAIN_HAND ? player.getMainHandItem() : player.getOffhandItem();
+            if (held != direct) throw new AssertionError("different hand stacks");
+            if (held.isEmpty()) empty++;
+            else items += held.getCount();
+            clicks++;
+            return InteractionResult.PASS;
+        });
+    }
+}"#,
+    ),
+];
+
 /// A server attack reaches its Fabric listener with the main hand and a null hit, and Kiwi's test
 /// of the held item (`KUtil.onAttackEntity` offsets 40-52) reads the live stack.
 #[test]
@@ -451,6 +493,8 @@ fn probe_cases(test: &str, cases: &[&str]) {
         .unwrap();
     let jar = if cases == ["dig"] {
         super::fixture(&work.0, DIG, "w", "Views")
+    } else if cases == ["click"] {
+        super::fixture(&work.0, CLICK, "w", "Views")
     } else if cases == ["attack"] {
         super::fixture(&work.0, ATTACK, "w", "Views")
     } else {
@@ -665,6 +709,79 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
     if tick_first {
         env.call_static_method(&class, "tickFirst", "()V", &[])
             .unwrap();
+    }
+    if case == "click" {
+        embed::server_boundary(&mut env, ServerBoundary::Start { dedicated }).unwrap();
+        embed::server_boundary(
+            &mut env,
+            ServerBoundary::Levels(Some(map(17, &[OVER, END]))),
+        )
+        .unwrap();
+        let batch = of(UseBlock);
+        assert_eq!(batch.len(), 1);
+        let facade = Arc::new(EventFacade {
+            players: vec![FacadePlayer {
+                uuid: 1,
+                session: 1,
+                life: 1,
+                level: Some(OVER.into()),
+                ..Default::default()
+            }],
+            levels: vec![FacadeLevel {
+                id: OVER.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let hands = HeldItems {
+            main_hand: Some(FacadeStack {
+                item: "minecraft:bread".into(),
+                count: 3,
+            }),
+            ..Default::default()
+        };
+        // The clicked off hand is known empty. With no inventory snapshot neither hand answers.
+        for (off, held, clicks, empty) in [
+            (false, Some(hands.clone()), 1, 0),
+            (true, Some(hands), 2, 1),
+            (false, None, 2, 1),
+        ] {
+            let expected = held.is_some();
+            let mut firing = EventFiring::new(
+                UseBlock,
+                facade.clone(),
+                EventContext {
+                    player: Some(1),
+                    level: Some(OVER.into()),
+                    pos: Some([4, 64, -2]),
+                    face: Some([0, 1, 0]),
+                    off_hand: Some(off),
+                    held,
+                    ..Default::default()
+                },
+            );
+            let before = counts(&mut session);
+            let result = embed::run_listeners(&mut env, batch.iter().copied(), &mut firing);
+            if expected {
+                assert!(
+                    matches!(result.as_slice(), [Ok(r)] if r.ran && !r.stop),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result.as_slice(), [Err(reason)] if reason.contains("getItemInHand")),
+                    "{result:?}"
+                );
+            }
+            delta(&mut session, &before, usize::from(!expected), "click");
+            assert_eq!(number(&mut env, "clicks"), clicks);
+            assert_eq!(number(&mut env, "empty"), empty);
+            assert_eq!(number(&mut env, "items"), 3);
+        }
+        session.close(&mut env);
+        att.detach().unwrap();
+        let _ = unsafe { vm.destroy() };
+        return;
     }
     if case == "attack" {
         embed::server_boundary(&mut env, ServerBoundary::Start { dedicated }).unwrap();
