@@ -20610,6 +20610,134 @@ public class Main {
     );
 }
 
+/// A preLaunch entrypoint can initialize a game enum or a mod subclass's game
+/// superclass without calling a game method. The shim won't run the injected
+/// initializer. Until such initialization is observable the held file effect
+/// must protect the very first read.
+#[test]
+fn the_epoch_ladder_keeps_silent_game_initializers_ahead_of_prelaunch_reads() {
+    let work = work("prelaunch-initializers");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let difficulty = write(
+        &work.0.join("shims/net/minecraft/world/Difficulty.java"),
+        "package net.minecraft.world; public enum Difficulty { EASY, HARD }",
+    );
+    let item = write(
+        &work.0.join("shims/net/minecraft/world/item/Item.java"),
+        "package net.minecraft.world.item; public class Item { static final Object X = new Object(); }",
+    );
+    let early = write(
+        &work.0.join("PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    javac(&[], &[difficulty, item, early], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x4031 net/minecraft/world/Difficulty java/lang/Enum\n\
+        E net/minecraft/world/Difficulty EASY 0\n\
+        E net/minecraft/world/Difficulty HARD 1\n\
+        F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n\
+        C 0x0021 net/minecraft/world/item/Item java/lang/Object\n",
+    )
+    .unwrap();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    for (test, target, trigger) in [
+        (
+            "enum",
+            "net.minecraft.world.Difficulty",
+            "net.minecraft.world.Difficulty.EASY",
+        ),
+        ("parent", "net.minecraft.world.item.Item", "Child.TOKEN"),
+    ] {
+        let boot = r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = "TARGET")
+public class Boot {
+    @Inject(method = "<clinit>", at = @At("HEAD"), remap = false)
+    private static void write(CallbackInfo ci) throws Exception {
+        java.nio.file.Files.writeString(java.nio.file.Path.of("config/first.toml"), "set");
+    }
+}"#
+        .replace("TARGET", target);
+        let main = r#"package demo;
+import java.nio.file.*;
+class Child extends net.minecraft.world.item.Item { static final Object TOKEN = new Object(); }
+public class Main {
+    public static void run() throws Exception {
+        Object token = TRIGGER;
+        if (token == null) throw new AssertionError("no token");
+        Files.exists(Path.of("config/first.toml"));
+    }
+}"#
+        .replace("TRIGGER", trigger);
+        rt.compile_with(
+            &[("demo/mixin/Boot.java", &boot), ("demo/Main.java", &main)],
+            std::slice::from_ref(&rt.classes),
+        );
+        for mixed in [false, true] {
+            let mut metadata = json!({"schemaVersion":1,"id":"preinit","version":"1","entrypoints":{"preLaunch":["demo.Main::run"]}});
+            let mut classes = vec!["demo/Main", "demo/Child"];
+            let mut extra = Vec::new();
+            if mixed {
+                metadata["mixins"] = json!(["boot.mixins.json"]);
+                classes.push("demo/mixin/Boot");
+                extra.push((
+                    "boot.mixins.json",
+                    br#"{"required":true,"package":"demo.mixin","mixins":["Boot"]}"#.to_vec(),
+                ));
+            }
+            let jar = rt.jar(&format!("{test}-{mixed}.jar"), metadata, &classes, extra);
+            let report = rt
+                .run_output(
+                    &rt.work,
+                    &[&jar],
+                    "preLaunch,main,server",
+                    &parent,
+                    "",
+                    &["--fabric-epoch-ladder"],
+                )
+                .0;
+            let ladder = &report["fabric_epoch_ladder"];
+            let reads = report["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c[0].as_str().unwrap().contains("Files#exists("))
+                .map(|c| c[1].as_u64().unwrap())
+                .sum::<u64>();
+            assert_eq!(
+                report["entrypoint_results"][0]["stage"], "preLaunch",
+                "{test}: {report}"
+            );
+            assert_eq!(reads, u64::from(mixed), "{test} mixed={mixed}: {report}");
+            if mixed {
+                assert!(
+                    ladder["causes"]["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["source"] == "held_bootstrap_mark"
+                            && row["member"]
+                                .as_str()
+                                .unwrap()
+                                .contains("demo/mixin/Boot#write")),
+                    "{test}: {ladder}"
+                );
+            } else {
+                assert_eq!(
+                    report["entrypoint_results"][0]["returned"], true,
+                    "{test}: {report}"
+                );
+            }
+        }
+    }
+}
+
 /// The ladder is a diagnostic of a run, on either side, and brings no other flag with it.
 #[test]
 fn the_epoch_ladder_flag_is_refused_outside_a_fabric_run() {
