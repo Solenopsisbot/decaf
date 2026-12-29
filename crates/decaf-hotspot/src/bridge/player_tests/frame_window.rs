@@ -122,16 +122,6 @@ fn a_frame_is_hit_again_after_a_listener_that_kept_no_stack() {
     });
 }
 
-/// Let go of every event stack, as a collection would.
-fn forget() {
-    with(|s| {
-        let ids = s
-            .handles
-            .ids_where(|value| matches!(value, Value::Host(h) if h.event_stack_item().is_some()));
-        s.release_server_handles(&ids);
-    });
-}
-
 #[test]
 fn a_window_other_code_ran_in_releases_nothing() {
     use crate::bridge::mod_call;
@@ -178,8 +168,27 @@ fn a_window_other_code_ran_in_releases_nothing() {
             get(env, &frame).is_none(),
             "a second stack beside a kept one"
         );
-        drop(kept);
-        forget();
+        drop((kept, frame));
+        drop(session);
+        Ok(())
+    });
+}
+
+#[test]
+fn a_caught_panic_keeps_the_stack() {
+    use crate::bridge::mod_call;
+    use crate::bridge::stack_window::begin_if_verified;
+    if in_child("bridge::player_tests::frame_window::a_caught_panic_keeps_the_stack") {
+        return;
+    }
+    with_vm("frame-window-panic", |env| {
+        let session = install(State::try_new(StdHost::with_counted_history(), facts())?);
+        let entity = Value::Host(HostRef::new(
+            HostKind::GameEntity,
+            format!("game/entity/{FRAME}/1"),
+        ));
+        attack();
+        let frame = cross(env, &entity, ENTITY_TYPE).object;
 
         // A panic that was caught before the listener returned.
         let kept = mod_call(|| {
