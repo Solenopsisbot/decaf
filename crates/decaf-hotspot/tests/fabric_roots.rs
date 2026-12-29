@@ -18,7 +18,7 @@
 //!    Decaf's private archive copies). The launch must be `ran-clean` with nothing counted.
 //! 3. `probe.Counted` takes what stays counted: the file system's `provider`, `getFileStore`
 //!    over a jar path, `Class#getProtectionDomain` on a parent shim,
-//!    the origin's `getPaths`, a `null` name, a `Files` call that
+//!    a nested origin's `getPaths`, a `null` name, a `Files` call that
 //!    leaves the archive (a copy to a default file-system path), a default path's
 //!    `getFileSystem` and `Files.probeContentType` (the host's type detectors). The launch must
 //!    count exactly those; the mod's own directory stream runs its own code, uncounted. Since
@@ -721,6 +721,10 @@ public class Probe implements ModInitializer {{
         // Every uncounted channel that could name a mod jar: none may hold a host path.
         List<String> texts = new ArrayList<>();
         texts.add(seen);
+        var paths = container.getOrigin().getPaths();
+        if (paths.size() != 1 || !paths.get(0).equals(loader.getGameDir().resolve("mods").resolve("{PROBE_FILE}")))
+            throw new AssertionError("unexpected origin " + paths);
+        texts.add(paths.get(0).toFile().getPath());
         try {{
             for (var mod : List.of(container, lib)) {{
                 Path root = mod.getRootPath();
@@ -1137,13 +1141,13 @@ public class Counted implements DedicatedServerModInitializer {
         Path json = root.resolve("fabric.mod.json");
         // Each would hand out a host object or path: the provider (its file systems are keyed
         // by host paths), the file stores (host volumes), a parent shim code source, the
-        // origin's and the container's code source paths; `close` would end the root.
+        // container's code source paths. Nested origins have no ordinary jar path.
         keep(() -> root.getFileSystem().provider());
         keep(() -> root.getFileSystem().getFileStores());
         keep(() -> { root.getFileSystem().close(); return null; });
         keep(() -> Files.getFileStore(json));
         keep(() -> net.fabricmc.api.ModInitializer.class.getProtectionDomain());
-        keep(() -> container.getOrigin().getPaths());
+        keep(() -> loader.getModContainer("roots_lib").get().getOrigin().getPaths());
         keep(() -> ((net.fabricmc.loader.impl.ModContainerImpl) container).getCodeSourcePaths());
         // wave-1220 P2: the built-ins' `findPath` answers (the probe's main entrypoint pins the
         // answers). What would print where the launcher keeps the loader jar, or read the game
