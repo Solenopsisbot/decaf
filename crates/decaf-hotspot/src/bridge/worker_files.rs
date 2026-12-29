@@ -37,6 +37,8 @@ pub(crate) enum FileEffect {
     Exists,
     /// Contents, size or time as well.
     Read,
+    /// A default input open also distinguishes ENOENT from ENOTDIR.
+    Input,
     /// The names directly below the path.
     List,
     /// The names at any depth below the path.
@@ -114,6 +116,7 @@ struct PathLog {
     written: Vec<Event>,
     /// Looked for while no creation was ordered before the look.
     absent: Vec<Event>,
+    missing_input: Vec<Event>,
     exists: Vec<Event>,
     read: Vec<Event>,
     listed: Vec<Listing>,
@@ -125,6 +128,7 @@ impl PathLog {
         self.ensured.len()
             + self.written.len()
             + self.absent.len()
+            + self.missing_input.len()
             + self.exists.len()
             + self.read.len()
             + self.listed.len()
@@ -534,7 +538,24 @@ impl FileOrder {
                 .unsettled(path, me, clock)
                 .iter()
                 .for_each(|event| hit(event, path, true)),
-            FileEffect::Read => {
+            FileEffect::Input | FileEffect::Read => {
+                if effect == FileEffect::Input {
+                    // A concurrent mkdir of a parent preserves ENOENT. Creating
+                    // a regular file there instead changes the exception.
+                    let mut at = parent(path);
+                    while let Some(folder) = at {
+                        if self
+                            .paths
+                            .get(folder)
+                            .is_some_and(|log| !log.written.is_empty())
+                        {
+                            for event in self.unsettled(folder, me, clock) {
+                                hit(event, folder, true);
+                            }
+                        }
+                        at = parent(folder);
+                    }
+                }
                 self.unsettled(path, me, clock)
                     .iter()
                     .for_each(|event| hit(event, path, true));
@@ -565,6 +586,13 @@ impl FileOrder {
                 }
             }
             FileEffect::Open | FileEffect::Bytes => {
+                if effect == FileEffect::Open && !made.is_empty() {
+                    for (_, log) in below(&self.paths, path) {
+                        for event in &log.missing_input {
+                            hit(event, path, false);
+                        }
+                    }
+                }
                 if effect == FileEffect::Open
                     && let Some(folder) = parent(path)
                 {
@@ -685,7 +713,7 @@ impl FileOrder {
         let added = match effect {
             FileEffect::Directories => latest(&mut log.ensured, event),
             FileEffect::Open | FileEffect::Bytes => latest(&mut log.written, event),
-            FileEffect::Read => latest(&mut log.read, event),
+            FileEffect::Input | FileEffect::Read => latest(&mut log.read, event),
             FileEffect::Exists if me != DISPATCH => latest(&mut log.exists, event),
             FileEffect::List | FileEffect::Walk => {
                 let listings = if effect == FileEffect::List {
@@ -712,6 +740,9 @@ impl FileOrder {
         self.events += usize::from(added);
         if !effect.writes() && !settled {
             self.events += usize::from(latest(&mut log.absent, event));
+            if effect == FileEffect::Input {
+                self.events += usize::from(latest(&mut log.missing_input, event));
+            }
         }
     }
 
@@ -1076,6 +1107,29 @@ mod tests {
             (Change, A),
         ] {
             assert_eq!(files.call(DISPATCH, effect, path), None, "{effect:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_input_observes_no_regular_file_above_it() {
+        for first in [true, false] {
+            for reader in [DISPATCH, U] {
+                for (effect, expected) in [(Open, Some(A.to_owned())), (Directories, None)] {
+                    let mut files = Files::new();
+                    assert_eq!(files.call(DISPATCH, Directories, DIR), None);
+                    files.order.start(DISPATCH, T);
+                    files.order.start(DISPATCH, U);
+                    let read = (reader, Input, "/g/saves/a/deep/file");
+                    let create = (T, effect, A);
+                    let [(me, op, p), (other, next, q)] = if first {
+                        [read, create]
+                    } else {
+                        [create, read]
+                    };
+                    assert_eq!(files.call(me, op, p), None);
+                    assert_eq!(files.call(other, next, q), expected);
+                }
+            }
         }
     }
 

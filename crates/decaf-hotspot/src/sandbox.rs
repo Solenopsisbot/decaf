@@ -1736,6 +1736,32 @@ fn stream_marker(value: &Value) -> Option<String> {
     }
 }
 
+/// Only the default open of a default-filesystem Path. FileStreams has already
+/// checked the filesystem. Use the very same path and options for ordering and
+/// for the missing-file answer, including on a worker.
+fn default_input_path<'a>(
+    access: i32,
+    call: &MethodRef,
+    operands: &'a [Operand<'_>],
+) -> Option<&'a str> {
+    if access == IO_STATIC
+        && call.owner == "java/nio/file/Files"
+        && call.name == "newInputStream"
+        && call.descriptor
+            == "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;"
+        && let [
+            Operand::Value(Value::Host(path)),
+            Operand::Array(_, options),
+        ] = operands
+        && path.kind() == HostKind::Path
+        && options.is_empty()
+    {
+        Some(path.key())
+    } else {
+        None
+    }
+}
+
 /// The call itself, under the session lock: import the operands, run the member in the
 /// session's runtime, read back what it wrote into array operands, and shape the answer.
 fn stream_call(
@@ -1758,6 +1784,18 @@ fn stream_call(
     let mut ctx = s.model_context();
     for marker in forgotten {
         ctx.forget_stream(&stream_object(marker.clone()));
+    }
+    // file_prepare has already checked conflicting creations. A missing parent
+    // is allowed here, a regular file in its place is not. No stream to retain.
+    if receiver.is_none()
+        && let Some(path) = default_input_path(access, call, operands)
+        && ctx.file_known_absent(path)
+    {
+        return Err(NativeError::UncaughtException {
+            class: "java/nio/file/NoSuchFileException".into(),
+            message: Some(path.to_owned()),
+            frame: None,
+        });
     }
     let table_key = match &receiver {
         Some(Value::Host(handle)) => Some(handle.key().to_owned()),
@@ -2339,6 +2377,9 @@ fn stream_effect(
             } else {
                 FileEffect::Read
             }
+        }
+        "newInputStream" if default_input_path(access, call, operands).is_some() => {
+            FileEffect::Input
         }
         "newOutputStream" => match operands.get(1) {
             Some(Operand::Array(_, options)) if s.model_context().truncating_options(options) => {
@@ -3293,6 +3334,18 @@ mod tests {
             ("channelOutput", "a=1\nb", &[], Some(&[])),
             ("channelInput", "chan-1", &[], Some(&[])),
             ("channelCreate", "false|flag=false\n", &[], Some(&[])),
+            (
+                "channelDefaultMissing",
+                "java.nio.file.NoSuchFileException: config/h6-fs-default-missing|java.nio.file.NoSuchFileException: /horizon/game/config/h6-fs-default-dir/deep/settings.ini|kept",
+                &[],
+                Some(&[]),
+            ),
+            (
+                "channelDefaultControls",
+                "done",
+                COUNTED_INPUTS,
+                Some(COUNTED_INPUTS),
+            ),
             (
                 "channelCreateMissing",
                 "java.nio.file.NoSuchFileException: config/h6-fs-create-missing|false",

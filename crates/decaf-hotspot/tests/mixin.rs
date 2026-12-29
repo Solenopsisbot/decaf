@@ -3641,6 +3641,24 @@ public class Reads {
         }
         throw new AssertionError("OBSERVED " + first + "/" + Files.readString(path));
     }
+    // JEI's first save: `hasSameContents` opens a file whose folders are missing too.
+    static boolean same(Path path, byte[] expected) {
+        try (InputStream in = Files.newInputStream(path)) {
+            byte[] bytes = in.readNBytes(expected.length + 1);
+            return java.util.Arrays.equals(bytes, expected);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+    public static void stream() throws Exception {
+        Path path = Path.of("config", "mezz", "client", "default", "settings.ini");
+        byte[] text = "written".getBytes(StandardCharsets.UTF_8);
+        String first = same(path, text) ? "same" : "different";
+        Files.createDirectories(path.getParent());
+        Files.writeString(path, "written");
+        String second = same(path, text) ? "same" : "different";
+        throw new AssertionError("OBSERVED " + first + "/" + second + "/" + Files.readString(path));
+    }
 }"#,
     )]);
     let cwd = work.0.join("cwd");
@@ -3697,6 +3715,13 @@ public class Reads {
     refused(&late, "Files#newInputStream", "java/lang/System#gc");
     let lost = launch("missing", true, false);
     refused(&lost, "Files#readString", "java/lang/System#gc");
+    // The same through `newInputStream`, with the parent folders missing as well.
+    let stream = launch("stream", false, false);
+    assert_eq!(observed(&stream), "different/same/written", "{stream}");
+    assert_eq!(end(&stream)["root_unknown"], false, "{stream}");
+    assert_eq!(stream["unknown_host_call_count"], 0, "{stream}");
+    let lost = launch("stream", true, false);
+    refused(&lost, "Files#newInputStream", "java/lang/System#gc");
 }
 
 /// H7 adversarial round: the Collective shape. A plugin's `shouldApplyMixin` sets state (on
