@@ -7312,6 +7312,8 @@ impl State {
         // Codec.stringResolver, a Codec$2 from STRING.flatXmap.
         // EnchantmentValueEffect 0..21 stores byNameCodec().dispatch, a
         // MapCodecCodec.
+        // SlotDisplay 0..23 stores byNameCodec().dispatch on the slot display registry.
+        // Its list, optional and field declarations need no slot data.
         // A selected Mixin that could change the stored codec leaves the
         // read an ordinary counted placeholder.
         let biome = field.owner == "net/minecraft/world/level/biome/Biome"
@@ -7379,6 +7381,7 @@ impl State {
                             | "net/minecraft/world/item/component/Consumable"
                             | "net/minecraft/world/item/ItemUseAnimation"
                             | "net/minecraft/world/item/Rarity"
+                            | "net/minecraft/world/item/crafting/display/SlotDisplay"
                             | "net/minecraft/world/item/enchantment/effects/EnchantmentValueEffect"
                             | "net/minecraft/world/item/equipment/ArmorType"
                             | "net/minecraft/world/level/block/state/properties/BlockSetType"

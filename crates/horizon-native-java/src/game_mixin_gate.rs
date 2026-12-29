@@ -4977,13 +4977,19 @@ impl StdHost {
                 || method_and_callees(CLINIT, "()V"))
     }
 
-    /// Additional sources of the two fixed stream codecs, beyond the declaring
+    /// Additional sources of the fixed stream codecs, beyond the declaring
     /// class, stream interface and concrete implementation. ItemEnchantments
     /// creates a map over Enchantment.STREAM_CODEC and ByteBufCodecs.VAR_INT.
     /// TypedDataComponent constructs its anonymous codec without inputs.
     pub fn static_stream_inputs_exact(&self, owner: &str) -> bool {
         match owner {
             "net/minecraft/core/component/TypedDataComponent" => true,
+            // Only the class of the result is used. The captured registry key and functions
+            // are opaque until a wire operation, which we never answer for this handle.
+            "net/minecraft/world/item/crafting/display/SlotDisplay" => {
+                self.game_class_exact("net/minecraft/network/codec/ByteBufCodecs")
+                    && self.game_class_exact("net/minecraft/network/codec/ByteBufCodecs$32")
+            }
             "net/minecraft/world/item/enchantment/ItemEnchantments" => {
                 self.game_class_exact("net/minecraft/network/codec/ByteBufCodecs")
                     && self.game_static_exact(
@@ -7690,7 +7696,17 @@ mod tests {
             assert!(!host.static_stream_inputs_exact("unknown"));
         }
 
+        let slot = "net/minecraft/world/item/crafting/display/SlotDisplay";
+        assert!(host(&classes, &[]).static_stream_inputs_exact(slot));
+        for source in [
+            "net/minecraft/network/codec/ByteBufCodecs",
+            "net/minecraft/network/codec/ByteBufCodecs$32",
+        ] {
+            let changed = host(&classes, &[("demo/StreamNew", source)]);
+            assert!(!changed.static_stream_inputs_exact(slot), "{source}");
+        }
         for class in [
+            "net/minecraft/network/codec/StreamCodec$6",
             "net/minecraft/core/component/TypedDataComponent$1",
             "net/minecraft/network/codec/StreamCodec$7",
             "net/minecraft/network/codec/StreamCodec",
@@ -8782,6 +8798,69 @@ mod tests {
         let mut pending = StdHost::new();
         pending.install_game_mixins(GameMixins::Pending);
         assert!(!pending.game_pool_element_codec_kept());
+    }
+
+    /// `SlotDisplay` has no pinned dataflow. A Mixin that may store its `CODEC` or that has code
+    /// in `<clinit>` closes the read, and so does a selection that may have missed one.
+    #[test]
+    fn slot_display_codec_survives_only_mixins_that_read() {
+        const SLOT: &str = "net/minecraft/world/item/crafting/display/SlotDisplay";
+        let slot = |name: &str, body: &str| mixin(name, &SLOT.replace('/', "."), body);
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            slot(
+                "SlotReader",
+                "public interface SlotReader { @Accessor(\"STREAM_CODEC\") Object demo$get(); }",
+            ),
+            slot(
+                "SlotSetter",
+                "public interface SlotSetter { @Mutable @Accessor(\"CODEC\") static void demo$set(com.mojang.serialization.Codec codec) { throw new AssertionError(); } }",
+            ),
+            slot(
+                "SlotMutable",
+                "public class SlotMutable { @Shadow @Mutable @Final public static com.mojang.serialization.Codec CODEC; }",
+            ),
+            slot(
+                "SlotStore",
+                "public class SlotStore { @Shadow public static com.mojang.serialization.Codec CODEC;\n\
+                 @Inject(method = \"<clinit>\", at = @At(\"RETURN\")) private static void hook(CallbackInfo ci) { CODEC = null; } }",
+            ),
+            slot(
+                "SlotDispatch",
+                "public class SlotDispatch { @ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lcom/mojang/serialization/Codec;dispatch(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;\"))\n\
+                 private static java.util.function.Function type(java.util.function.Function old) { return null; } }",
+            ),
+        ]) else {
+            return;
+        };
+        let exact = |host: &StdHost| host.game_static_exact(SLOT, "CODEC", BIOME_CODEC_DESC);
+        for (name, kept) in [
+            ("demo/SlotReader", true),
+            ("demo/SlotSetter", false),
+            ("demo/SlotMutable", false),
+            ("demo/SlotStore", false),
+            ("demo/SlotDispatch", false),
+        ] {
+            assert_eq!(exact(&host(&classes, &[(name, SLOT)])), kept, "{name}");
+        }
+        // Every selected Mixin has to pass, not one of them.
+        assert!(!exact(&host(
+            &classes,
+            &[("demo/SlotReader", SLOT), ("demo/SlotStore", SLOT)],
+        )));
+        assert!(exact(&StdHost::new()));
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!exact(&pending));
+        let mut selection =
+            Selection::build(&BTreeMap::new(), Vec::new(), &|name| classes.get(name));
+        selection.mark_incomplete(&[SLOT.to_owned()].into());
+        let mut unseen = StdHost::new();
+        unseen.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+        assert!(!exact(&unseen));
     }
 
     /// C2ME's Mixin replaces the field and passes by its bytes alone, never by its name, and only

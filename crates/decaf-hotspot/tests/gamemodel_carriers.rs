@@ -20796,6 +20796,82 @@ fn pool_element_codec_admits_only_its_lazy_declarations() {
     });
 }
 
+/// Farmer's Delight's `CookingPotRecipeDisplay.MAP_CODEC`: a record over `SlotDisplay.CODEC`, once
+/// as a list, once optional and twice as a field. Each read counts, and only DFU's lazy
+/// constructors can hold the unknown codec. No Mixin is selected here.
+#[test]
+fn slot_display_codec_admits_only_its_lazy_declarations() {
+    const SLOT: &str = "net.minecraft.world.item.crafting.display.SlotDisplay";
+    let member = "crafting/display/SlotDisplay#CODEC";
+    registration_probe("slot-display", |launch, facts| {
+        let dir = surface().dir.join("slot-display");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let read = format!("Codec<Object> codec = (Codec<Object>) (Codec) {SLOT}.CODEC;");
+        let result = launch(
+            "slot_record",
+            &format!(
+                r#"
+            record Cooking(List<{SLOT}> ingredients, java.util.Optional<{SLOT}> container,
+                    {SLOT} result, {SLOT} craftingStation, int duration, float experience) {{
+                Cooking {{ if (true) throw new AssertionError("eager record"); }}
+            }}
+            MapCodec<Cooking> cooking = RecordCodecBuilder.mapCodec(i -> i.group(
+                    {SLOT}.CODEC.listOf().fieldOf("ingredients").forGetter(Cooking::ingredients),
+                    {SLOT}.CODEC.optionalFieldOf("container").forGetter(Cooking::container),
+                    {SLOT}.CODEC.fieldOf("result").forGetter(Cooking::result),
+                    {SLOT}.CODEC.fieldOf("crafting_station").forGetter(Cooking::craftingStation),
+                    Codec.INT.fieldOf("duration").forGetter(Cooking::duration),
+                    Codec.FLOAT.fieldOf("experience").forGetter(Cooking::experience))
+                    .apply(i, Cooking::new));
+            if (!java.util.Set.copyOf(cooking.keys(JavaOps.INSTANCE).toList()).equals(java.util.Set.of(
+                    "ingredients", "container", "result", "crafting_station", "duration", "experience")))
+                throw new AssertionError("keys");
+            {read}
+            // DFU answers these without reading the element codec.
+            if (!codec.listOf().parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty()
+                    || codec.listOf().getClass() != Codec.INT.listOf().getClass())
+                throw new AssertionError("list");
+            if (codec.optionalFieldOf("container").codec().parse(JavaOps.INSTANCE, Map.of())
+                    .getOrThrow().isPresent())
+                throw new AssertionError("container");"#
+            ),
+            facts,
+        );
+        assert_registration("slot_record", &result, None, &[(member, 5)]);
+        for (name, code, surface) in [
+            ("name", "codec.toString();", facts),
+            ("list_name", "codec.listOf().toString();", facts),
+            ("decode", "codec.parse(JavaOps.INSTANCE, Map.of());", facts),
+            (
+                "encode",
+                "codec.encodeStart(JavaOps.INSTANCE, null);",
+                facts,
+            ),
+            (
+                "present",
+                "codec.fieldOf(\"m\").codec().parse(JavaOps.INSTANCE, Map.of(\"m\", Map.of()));",
+                facts,
+            ),
+            (
+                "element",
+                "codec.listOf().parse(JavaOps.INSTANCE, List.of(Map.of()));",
+                facts,
+            ),
+            ("map", "codec.xmap(x -> x, x -> x);", facts),
+            ("default", "codec.optionalFieldOf(\"m\", 1);", facts),
+            ("unpinned", "codec.listOf();", changed.as_path()),
+        ] {
+            let name = format!("slot_{name}");
+            let report = launch(&name, &format!("{read} {code}"), surface);
+            assert_registration(&name, &report, Some(member), &[(member, 1)]);
+        }
+    });
+}
+
 /// Lithostitched's modifiers from `RemoveStructureSetEntriesModifier` on: records over six more
 /// game codecs. Each read counts, and only DFU's lazy constructors can hold the unknown codec.
 /// `Codec.list` and `Codec.dispatchedMap` store theirs, so those two fields need no permission.
@@ -22339,12 +22415,17 @@ fn static_stream_codecs_take_an_applied_operation() {
     const CODECS: &str = r#"
         final class Shapes {
             static final net.minecraft.network.codec.StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf,
+                    net.minecraft.world.item.crafting.display.SlotDisplay> SLOT =
+                    net.minecraft.world.item.crafting.display.SlotDisplay.STREAM_CODEC;
+            static final net.minecraft.network.codec.StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf,
                     net.minecraft.world.item.enchantment.ItemEnchantments> ENCHANTMENTS =
                     net.minecraft.world.item.enchantment.ItemEnchantments.STREAM_CODEC;
             static final net.minecraft.network.codec.StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf,
                     net.minecraft.core.component.TypedDataComponent<?>> TYPED =
                     net.minecraft.core.component.TypedDataComponent.STREAM_CODEC;
         }
+        var ingredients = Shapes.SLOT.apply(net.minecraft.network.codec.ByteBufCodecs.list());
+        var container = Shapes.SLOT.apply(net.minecraft.network.codec.ByteBufCodecs::optional);
         record Message(int id, java.util.Optional<net.minecraft.world.item.enchantment.ItemEnchantments> held) {}
         net.minecraft.network.codec.StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf,
                 java.util.Optional<net.minecraft.world.item.enchantment.ItemEnchantments>> optional =
@@ -22368,9 +22449,13 @@ fn static_stream_codecs_take_an_applied_operation() {
                     || Shapes.TYPED != net.minecraft.core.component.TypedDataComponent.STREAM_CODEC
                     || (Object) Shapes.TYPED == Shapes.ENCHANTMENTS)
                 throw new AssertionError("static identity");
-            Object[] objects = {{Shapes.ENCHANTMENTS, Shapes.TYPED, optional, message, list, mapped}};
+            if (Shapes.SLOT != net.minecraft.world.item.crafting.display.SlotDisplay.STREAM_CODEC)
+                throw new AssertionError("slot display identity");
+            Object[] objects = {{Shapes.ENCHANTMENTS, Shapes.TYPED, optional, message, list, mapped,
+                    Shapes.SLOT, ingredients, container}};
             String[] names = {{"StreamCodec$7", "TypedDataComponent$1", "ByteBufCodecs$25",
-                    "StreamCodec$8", "ByteBufCodecs$26", "StreamCodec$4"}};
+                    "StreamCodec$8", "ByteBufCodecs$26", "StreamCodec$4",
+                    "StreamCodec$6", "ByteBufCodecs$26", "ByteBufCodecs$25"}};
             for (int i = 0; i < names.length; i++)
                 if (!objects[i].getClass().getName().endsWith(names[i]))
                     throw new AssertionError(names[i] + " is " + objects[i].getClass());
@@ -22403,6 +22488,16 @@ fn static_stream_codecs_take_an_applied_operation() {
                 "Shapes.ENCHANTMENTS.encode(null, null);",
                 "#encode",
             ),
+            (
+                "applied_slot_decode",
+                "Shapes.SLOT.decode(null);",
+                "#decode",
+            ),
+            (
+                "applied_slot_encode",
+                "Shapes.SLOT.encode(null, null);",
+                "#encode",
+            ),
             ("applied_list_decode", "list.decode(null);", "#decode"),
             (
                 "applied_message_encode",
@@ -22424,6 +22519,12 @@ fn static_stream_codecs_take_an_applied_operation() {
         text.push(b'\n');
         fs::write(&altered, text).unwrap();
         for (id, field, member, surface) in [
+            (
+                "applied_slot_unpinned",
+                "net.minecraft.world.item.crafting.display.SlotDisplay",
+                "SlotDisplay#STREAM_CODEC",
+                altered.as_path(),
+            ),
             (
                 "applied_enchantments_unpinned",
                 "net.minecraft.world.item.enchantment.ItemEnchantments",

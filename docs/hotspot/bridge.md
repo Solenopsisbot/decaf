@@ -224,6 +224,17 @@ The existing attachment model identifies `CompoundTag.CODEC` as a non-null base.
 
 `Structure.CODEC`, `Biome$TemperatureModifier.CODEC`, `BiomeSpecialEffects$GrassColorModifier.CODEC`, `Timeline.CODEC`, `EnvironmentAttributeMap.CODEC` and `MaterialRule.HOLDER_CODEC` (Lithostitched's modifiers, from `RemoveStructureSetEntriesModifier` on) admit the same three defaults and nothing else, with the `game_static_exact` check. Their 26.3 initializers store a `RegistryFileCodec` (structure, material rule), a `RegistryFixedCodec` (timeline), an `EnumCodec` (the two modifiers) and DFU's `RecursiveCodec`. None declares or inherits an override of a default. Each read counts. Names, mappings, default values and data refuse. `Structure` and `Timeline` have the pinned dataflow of `CODEC` in their `<clinit>`: Not Enough Crashes and Villages & Pillages wrap `Structure.generate`, and Lithostitched makes `Timeline.tracks` mutable. Neither reaches the codec. `PoolAliasBinding.CODEC` and `EnvironmentAttributes.CODEC` have no permission. Lithostitched passes them to `Codec.list` and `Codec.dispatchedMap`, whose record constructors only store them.
 
+Farmer's Delight builds its cooking pot recipe display with the same three lazy operations on
+`SlotDisplay.CODEC`. Kiwi and JEI also use this field. In 26.3, the initializer dispatches
+the registry's by-name codec. Each read still counts. Names, mappings, defaults and operations
+that need actual slot data refuse. The field must pass `game_static_exact`.
+
+The same initializer builds `SlotDisplay.STREAM_CODEC` with `ByteBufCodecs.registry` followed
+by `StreamCodec.dispatch`. The registry codec (`ByteBufCodecs$32`) inherits that method, which
+creates a `StreamCodec$6`. On the pinned surface we check the field, both classes, the factory
+and the stream interface for Mixin changes. This gives the static object its identity and class
+for composition. Encoding and decoding still count or refuse.
+
 `ExtraCodecs.compactListCodec(Codec)` returns the game's own value for any element codec that is no placeholder: the parent DFU's `either(element.listOf(), element).xmap(...)`, with 26.3's conversions. The element, a mod's too, is asked for its list codec once and then for its name twice, as in the game. Like the other exact codec factories, the call does not count. A counted codec inside the element refuses when DFU reads its name. A placeholder element keeps the counted call. Only the live, admitted `StructureProcessorType.SINGLE_CODEC` (Lithostitched's `ConditionProcessor`) then gives a result that `fieldOf(String)` can wrap. Its name, data, `optionalFieldOf`, `listOf` and mappings refuse, as does every use of the result for another placeholder. Other facts, or a selected Mixin with code in the factory, its overload or its three lambdas (`StdHost::compact_list_codec_exact`), leave the ordinary placeholder for every element.
 
 `ExtraCodecs.nonEmptyHolderSet(Codec)` always counts. For the live, admitted `PlacedFeature.LIST_CODEC` (Repurposed Structures' `OceanTemperatureRandomSelector`) the call gives a fresh result that `fieldOf(String)` can wrap. The game's method is `Codec.validate` alone, so its result is a non-null `Codec$2` that inherits that default. Its name holds the identity hash of a `HolderSetCodec`. The name, data, `optionalFieldOf`, `listOf` and mappings refuse, and the non-empty check never runs. Any other operand, other facts, or a selected Mixin with code in the factory or its two lambdas (`StdHost::nonempty_holder_set_codec_exact`) leaves the ordinary placeholder.

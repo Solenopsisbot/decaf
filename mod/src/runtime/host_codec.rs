@@ -335,7 +335,13 @@ const VERIFIED_STATIC: &str = "static-stream";
 /// `STREAM_CODEC` owners of 26.3 whose `<clinit>` stores an object of one known class (javap):
 /// `TypedDataComponent` 0..7 stores a new `TypedDataComponent$1`, and `ItemEnchantments` 52..79
 /// the one-component `StreamCodec.composite`, which only makes a `StreamCodec$7`.
+/// SlotDisplay 26..47 calls ByteBufCodecs.registry (a ByteBufCodecs$32) then
+/// StreamCodec.dispatch, which constructs a StreamCodec$6 without invoking either mapper.
 const STATIC_STREAMS: &[(&str, &str)] = &[
+    (
+        "net/minecraft/world/item/crafting/display/SlotDisplay",
+        "net/minecraft/network/codec/StreamCodec$6",
+    ),
     (
         "net/minecraft/core/component/TypedDataComponent",
         "net/minecraft/core/component/TypedDataComponent$1",
