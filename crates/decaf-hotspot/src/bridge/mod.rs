@@ -95,7 +95,7 @@ use block_items::BLOCK_ITEM_ID;
 use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
 use command_source::COMMAND_SOURCE;
 use file_to_id::FILE_TO_ID;
-use hold_causes::{Door, Watch};
+use hold_causes::{Door as HoldDoor, Watch};
 use item_values::TOOL_MATERIAL;
 
 const BEES_COMPONENT: &str = "net/minecraft/world/item/component/Bees";
@@ -1962,7 +1962,7 @@ pub fn log_refusal(text: String) {
     prelaunch_hold::touch(|| format!("refusal: {text}"));
     game_init_trace::count_signal(|| "bridge refused".to_owned());
     let recorded = ALREADY_COUNTED.replace(false);
-    hold_causes::refusal(Door::Refused, &text, recorded);
+    hold_causes::refusal(HoldDoor::Refused, &text, recorded);
     log_diagnostic(text, recorded, !recorded);
 }
 
@@ -2123,7 +2123,7 @@ impl Drop for StateCall<'_> {
 pub fn log_raised(text: String) {
     prelaunch_hold::touch(|| format!("refusal: {text}"));
     game_init_trace::count_signal(|| "bridge raised".to_owned());
-    hold_causes::refusal(Door::RefusedAgain, &text, true);
+    hold_causes::refusal(HoldDoor::RefusedAgain, &text, true);
     log_diagnostic(text, true, true);
 }
 
@@ -13670,7 +13670,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
     // The state may be out of reach here, and a refused worker call can be a game member's.
     prelaunch_hold::touch(|| message.to_owned());
     game_init_trace::count_signal(|| "refusal outside dispatch".to_owned());
-    hold_causes::refusal(Door::RefusedOutside, message, false);
+    hold_causes::refusal(HoldDoor::RefusedOutside, message, false);
     if let Some((tag_sid, mod_ids, stage, thread_name)) = off_dispatch_origin() {
         // Stage 1 (B1''', B2, B3, B8): route strictly to the tagged session's durable ledger,
         // never to whatever session happens to be CURRENT_LEDGER.
@@ -13767,7 +13767,7 @@ extern "system" fn call<'l>(
 ) -> jobject {
     game_init_trace::crossing(Crossing::Call, id);
     prelaunch_hold::touch(|| format!("bridge call {id}"));
-    hold_causes::crossing(Door::Call, id);
+    hold_causes::crossing(HoldDoor::Call, id);
     // Run 26.3's pure callback helpers in Java, with no bridge state borrowed.
     // A method reference can need a live JVM receiver such as an annotation proxy.
     //
@@ -14879,7 +14879,7 @@ extern "system" fn watched_static<'l>(env: JNIEnv<'l>, class: JClass<'l>, id: ji
 extern "system" fn get_static<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, id: jint) -> jobject {
     game_init_trace::crossing(Crossing::StaticRead, id);
     prelaunch_hold::touch(|| format!("bridge static read {id}"));
-    hold_causes::crossing(Door::StaticRead, id);
+    hold_causes::crossing(HoldDoor::StaticRead, id);
     native_object(
         &mut env,
         |s| s.member_text(id),
@@ -14920,7 +14920,7 @@ extern "system" fn get_field<'l>(
 ) -> jobject {
     game_init_trace::crossing(Crossing::FieldRead, id);
     prelaunch_hold::touch(|| format!("bridge field read {id}"));
-    hold_causes::crossing(Door::FieldRead, id);
+    hold_causes::crossing(HoldDoor::FieldRead, id);
     native_object(
         &mut env,
         |s| s.member_text(id),
