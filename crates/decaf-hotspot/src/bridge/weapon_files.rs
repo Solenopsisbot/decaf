@@ -405,5 +405,4 @@ impl State {
 }
 
 #[cfg(test)]
-#[path = "weapon_file_tests.rs"]
 mod tests;
