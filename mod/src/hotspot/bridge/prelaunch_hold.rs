@@ -185,9 +185,18 @@ fn keep_if_untouched(env: &mut JNIEnv) -> Permit {
     }
 }
 
+/// The resource model reads bytes from StdHost's index. Neither the
+/// JVM's system class loader nor a mod's resource handler is invoked.
+/// A counted call with the same name has no such guarantee.
+fn indexed_resource(call: &MethodRef) -> bool {
+    call.owner == "java/lang/ClassLoader"
+        && call.name == "getSystemResourceAsStream"
+        && call.descriptor == "(Ljava/lang/String;)Ljava/io/InputStream;"
+}
+
 /// The permit for a file member the sandbox models. Ask before borrowing the state.
 pub(crate) fn file(env: &mut JNIEnv, call: &MethodRef) -> Permit {
-    if !plain_jdk(call) {
+    if !plain_jdk(call) && !indexed_resource(call) {
         touch(|| format!("model of {}#{}", call.owner, call.name));
     }
     keep_if_untouched(env)
