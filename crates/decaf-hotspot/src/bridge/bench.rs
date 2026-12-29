@@ -5679,8 +5679,11 @@ mod tests {
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn attribute_modifier_numbers() {
         let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
-        let (vm, out) = bridge_fixture_with_shims("attribute_modifier_numbers", Some(&dir))
-            .expect("the attribute test requires javac and the pinned Fabric shims");
+        let Some((vm, out)) = bridge_fixture_with_shims("attribute_modifier_numbers", Some(&dir))
+        else {
+            // The parent already required a successful child with exactly one pass.
+            return;
+        };
         let mut attachment = vm.attach().unwrap();
         // SAFETY: JNI references stay within the attachment.
         let mut env = unsafe { attachment.raw_env() };

@@ -2,7 +2,7 @@
 //! `SkilletItem.createAttributes`, in a real Fabric launch: the mod's jar, the released shims, the
 //! bridge and the production `FabricClassLoader`. No class of the mod is copied or stood in for.
 //!
-//! The mod gives the list to `Item.Properties.attributes`, which is counted and keeps nothing. So
+//! The mod gives the list to `Item.Properties.attributes`. In addition to checking its registration,
 //! two hooks in this file's parent, which only test builds have, watch that one call chain:
 //! [`building`] sets the session's counted number flag before the first amount is made, and
 //! [`built`] keeps the list. Neither changes a value or an answer.
@@ -339,6 +339,62 @@ fn check(env: &mut JNIEnv, seen: &Seen, failures: &[String]) {
     };
     let after = with(|state| state.unknown_count());
     assert_eq!(after, before, "reading the list counted a call");
+
+    // Reaching the JVM builder alone does not prove that its data survived the
+    // remaining Item.Properties calls and registration of the block item.
+    with(|state| {
+        let host = state.backend.host();
+        let mut found = host
+            .registrations()
+            .iter()
+            .filter(|row| row.registry == "minecraft:item" && row.id == "farmersdelight:skillet");
+        let item = found.next().expect("no skillet item registration");
+        assert!(found.next().is_none(), "duplicate skillet registration");
+        let Some(horizon_native_java::RegistryDeclaration::Item { properties, .. }) =
+            &item.declaration
+        else {
+            panic!("skillet has no typed item declaration");
+        };
+        let text = properties
+            .get("component:minecraft:attribute_modifiers")
+            .unwrap_or_else(|| {
+                panic!(
+                    "skillet modifiers withheld at registration, properties {:?}",
+                    properties.keys()
+                )
+            });
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        let expected = [
+            (
+                "minecraft:attack_damage",
+                "minecraft:base_attack_damage",
+                7.0,
+            ),
+            (
+                "minecraft:attack_speed",
+                "minecraft:base_attack_speed",
+                f64::from(-3.1f32),
+            ),
+            (
+                "minecraft:attack_knockback",
+                "farmersdelight:base_attack_knockback",
+                1.0,
+            ),
+        ];
+        let rows = parsed.as_array().expect("modifier list");
+        assert_eq!(rows.len(), expected.len());
+        for (entry, (ty, id, amount)) in rows.iter().zip(expected) {
+            assert_eq!(entry["type"], ty);
+            assert_eq!(entry["id"], id);
+            assert_eq!(entry["operation"], "add_value");
+            assert_eq!(entry["slot"], "mainhand");
+            assert_eq!(
+                entry["amount"].as_f64().unwrap().to_bits(),
+                amount.to_bits()
+            );
+        }
+        assert!(host.item_attribute_type_known());
+    });
 
     let skillet = mod_class(env, SKILLET);
     let own_id = env
