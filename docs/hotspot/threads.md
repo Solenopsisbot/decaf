@@ -1412,6 +1412,12 @@ either order. JDK 25's Unix basic view maps `ENOTDIR` to `ENOENT` before raising
 `NoSuchFileException`. If that file already exists at the check, the model declines paths
 below it, so the read's own count may differ even though there is no creation at P.
 
+A default `Files.newInputStream` open distinguishes those two cases on JDK 25.
+The missing-file answer records the read at P. An unordered worker creating a
+regular file at an ancestor conflicts at that ancestor in either order, because
+the open would then fail with `FileSystemException` (ENOTDIR). Creating just the
+ancestor directories preserves the missing-file answer.
+
 **Pool rule.** Tasks of `Executors.newSingleThreadExecutor` are ordered when their submissions are. The
 JDK gives no such order once the first worker is replaced (a command that threw out of `execute`, or a
 factory that answered null), so the rule ends at the second factory call. No other pool has it: a fixed

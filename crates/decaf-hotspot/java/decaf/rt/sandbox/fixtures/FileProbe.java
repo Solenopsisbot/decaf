@@ -202,6 +202,29 @@ public final class FileProbe {
         return props.getProperty("flag") + "|" + Files.readString(path);
     }
 
+    public static String channelDefaultMissing() throws Exception {
+        Path relative = Path.of("config/h6-fs-default-missing");
+        Path absolute = Path.of("/horizon/game/config/h6-fs-default-dir/deep/settings.ini");
+        String result = "";
+        for (Path path : new Path[] {relative, absolute}) {
+            try (InputStream in = Files.newInputStream(path)) {
+                return "opened";
+            } catch (java.nio.file.NoSuchFileException missing) {
+                result += failure(missing) + "|";
+            }
+        }
+        Files.writeString(relative, "kept");
+        return result + Files.readString(relative);
+    }
+
+    public static String channelDefaultControls() throws Exception {
+        Path path = Path.of("config/h6-fs-regular-parent");
+        Files.writeString(path, "regular");
+        Files.newInputStream(path.resolve("child"));
+        Files.newInputStream(Path.of("config/h6-fs-unseen"), StandardOpenOption.READ);
+        return "done";
+    }
+
     public static String channelCreateMissing() throws Exception {
         Path path = Path.of("config/h6-fs-create-missing");
         try (InputStream in = Files.newInputStream(path, StandardOpenOption.CREATE)) {
