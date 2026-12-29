@@ -441,6 +441,14 @@ final class Policy {
                 case "iterator", "close", "forEach", "spliterator" -> Action.GUARD;
                 default -> Action.COUNT;
             };
+            // FileTime is a final, immutable value. Its operations need only the supplied
+            // operands. Files and attribute views still control access to file timestamps.
+            case "java/nio/file/attribute/FileTime" -> switch (name) {
+                case "fromMillis", "from", "to", "toMillis", "toInstant", "compareTo", "equals",
+                        "hashCode", "toString" -> Action.PASS;
+                case "<init>" -> Action.REFUSE;
+                default -> Action.COUNT;
+            };
             case "java/nio/file/Paths" -> type.startsWith("(Ljava/net/URI;") ? Action.REFUSE : Action.PASS;
             case "java/util/Scanner" -> name.equals("<init>") &&
                     (type.startsWith("(Ljava/io/File;") || type.startsWith("(Ljava/nio/file/Path;"))

@@ -122,6 +122,19 @@ public final class PolicyProbe {
                 throw new AssertionError("java/nio/file/Path#" + name);
             }
         }
+        String time = "java/nio/file/attribute/FileTime";
+        for (String name : new String[] {"fromMillis", "from", "to", "toMillis", "toInstant",
+                "compareTo", "equals", "hashCode", "toString"}) {
+            if (Policy.direct(time, name, "()Z") != Policy.Action.PASS) {
+                throw new AssertionError(time + "#" + name);
+            }
+        }
+        // Reading or setting a file's times stays where it was.
+        counted("java/nio/file/attribute/BasicFileAttributes", "lastModifiedTime",
+                "()Ljava/nio/file/attribute/FileTime;");
+        counted("java/nio/file/attribute/BasicFileAttributeView", "setTimes",
+                "(Ljava/nio/file/attribute/FileTime;Ljava/nio/file/attribute/FileTime;"
+                        + "Ljava/nio/file/attribute/FileTime;)V");
         for (String name : new String[] {"toString", "toExternalForm", "getProtocol", "getHost",
                 "getPort", "getDefaultPort", "getPath", "getFile", "getRef", "getQuery", "getAuthority",
                 "getUserInfo", "toURI"}) {
