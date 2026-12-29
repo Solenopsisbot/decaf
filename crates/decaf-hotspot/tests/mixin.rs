@@ -21019,6 +21019,113 @@ fn held_bootstrap_effects_wait_for_the_end_of_prelaunch() {
     assert_eq!(boot["after_entrypoints"]["root_unknown"], true, "{report}");
 }
 
+/// Which resource URL requests crossed to the model: `fabric_first_game_touch.outcomes` has each
+/// one that `fabric_hold_causes` counts, with its caller. It changes no answer, count or hold, and
+/// a name that is not on Decaf's list is nowhere in the row.
+#[test]
+fn resource_queries_are_traced_and_change_nothing() {
+    let work = work("resource-queries");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let body = r#"
+        ClassLoader own = Main.class.getClassLoader();
+        String player = "org/watermedia/api/player/PlayerAPI.class";
+        if (own.getResource(player) != null || own.getResource(player) != null) throw new AssertionError();
+        if (Main.class.getResource("/private/token.txt") != null) throw new AssertionError();
+        if (ClassLoader.getSystemResource("me/earth/mc_runtime_test/McRuntimeTest.class") != null) throw new AssertionError();
+        if (!own.getResources("boot.mixins.json").hasMoreElements()) throw new AssertionError();
+        // Decaf answers this one from the jar, so nothing crosses.
+        if (own.getResource("boot.mixins.json") == null) throw new AssertionError();
+"#;
+    let (plain, plain_counted) = launch_with_held_effects(&rt, "resources", body);
+    let (with, with_counted) =
+        launch_with_held_effects_and(&rt, "resources", body, &["--fabric-epoch-ladder"]);
+    // The body ran to its end, and a crossing still releases the held effects: both questions count.
+    assert_eq!((plain_counted, with_counted), (2, 2), "{with}");
+    for field in [
+        "status",
+        "verdict",
+        "booted",
+        "failed",
+        "entrypoint_results",
+        "unknown_host_calls",
+        "unknown_host_call_count",
+        "bridge_refusals",
+        "outside_context_refusals",
+        "fabric_boot",
+    ] {
+        assert_eq!(plain[field], with[field], "{field}");
+    }
+    for field in ["held", "released_by", "first_possible_game_use"] {
+        assert_eq!(
+            plain["fabric_bootstrap_hold"][field], with["fabric_bootstrap_hold"][field],
+            "{field}"
+        );
+    }
+    assert!(plain.get("fabric_first_game_touch").is_none(), "{plain}");
+
+    let touch = &with["fabric_first_game_touch"];
+    assert_eq!(touch["errors"], json!([]), "{touch}");
+    assert_eq!(touch["gaps"], json!([]), "{touch}");
+    let rows: Vec<_> = touch["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["what"].as_str().unwrap().starts_with("resource quer"))
+        .collect();
+    let brief: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            assert_eq!(row["stage"], "slot 0 preLaunch demo.Main", "{row}");
+            assert_eq!(row["class"], "demo.Main", "{row}");
+            let what = row["what"].as_str().unwrap();
+            let what = what.strip_prefix("resource query ").unwrap();
+            let what = what
+                .strip_suffix(" thread=dispatch window=none")
+                .unwrap_or_else(|| panic!("{row}"));
+            json!([what, row["outcome"], row["count"]])
+        })
+        .collect();
+    assert_eq!(
+        json!(brief),
+        json!([
+            [
+                "ClassLoader#getResource name=org/watermedia/api/player/PlayerAPI.class receiver=mod",
+                "missing",
+                2
+            ],
+            ["Class#getResource name=other receiver=mod", "missing", 1],
+            [
+                "ClassLoader#getSystemResource name=me/earth/mc_runtime_test/McRuntimeTest.class receiver=static",
+                "missing",
+                1
+            ],
+            [
+                "ClassLoader#getResources name=other receiver=mod",
+                "found",
+                1
+            ],
+        ]),
+        "{touch}"
+    );
+    let text = json!(rows).to_string();
+    assert!(!text.contains("token"), "{text}");
+    assert!(!text.contains("boot.mixins"), "{text}");
+
+    let crossed: u64 = with["fabric_hold_causes"]["rust"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            let member = row["member"].as_str().unwrap_or_default();
+            row["door"] == "model" && member.starts_with("java/lang/ClassLoader#getSystemResource(")
+        })
+        .map(|row| row["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(crossed, 5, "each crossing has its row: {with}");
+}
+
 /// `fabric_game_initialization` places a silent game initializer between two writes, and changes
 /// nothing: both writes stay counted under the held effect, with the flag and without it.
 #[test]

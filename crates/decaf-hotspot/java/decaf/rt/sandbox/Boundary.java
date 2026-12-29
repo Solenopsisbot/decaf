@@ -1739,7 +1739,7 @@ public final class Boundary {
                         ? GuavaSinks.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, result, args)
                         : CommonsFiles.modeled(owner, name, desc)
                         ? CommonsFiles.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, result, args)
-                        : Models.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args);
+                        : Models.invoke(lookup.lookupClass(), owner, name, desc, args);
                 case GUARD -> guarded(args);
                 case PASS, INIT, SELECT -> throw new AssertionError("unclassified sandbox site");
             };
@@ -1954,7 +1954,7 @@ public final class Boundary {
                             return (Object) originalArray.invokeExact(args);
                         }
                         try {
-                            return Models.invoke(lookup.lookupClass().getClassLoader(),
+                            return Models.invoke(lookup.lookupClass(),
                                     internal(method.getDeclaringClass()), method.getName(), descriptor(method),
                                     supplied.length == 0 ? new Object[]{target} : new Object[]{target, supplied[0]});
                         } catch (Throwable failure) {

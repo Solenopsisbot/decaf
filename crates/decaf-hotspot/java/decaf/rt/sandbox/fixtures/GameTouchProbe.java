@@ -172,6 +172,111 @@ public final class GameTouchProbe {
         same(GameTouch.outcomes().length, GameTouch.OUTCOMES + 1, "nothing after stop");
     }
 
+    /** One row's columns: outcome, stage, what, class, outcome, count. */
+    private static String[] onlyOutcome(String what) {
+        String[] rows = GameTouch.outcomes();
+        same(rows.length, 1, what + ": " + String.join("|", rows));
+        return rows[0].split("\t", -1);
+    }
+
+    private static void resourceNames() {
+        for (String known : ResourceQueries.KNOWN) {
+            same(ResourceQueries.name(known), known, "a listed name");
+            same(ResourceQueries.name("/" + known), "/" + known, "the slash is a different request");
+            same(ResourceQueries.name("//" + known), "other_class_file", "one slash only");
+            same(ResourceQueries.name("x" + known), "other_class_file", "the whole name is compared");
+            same(ResourceQueries.name(known + "x"), "other", "the whole name is compared");
+        }
+        same(ResourceQueries.name("com/qouteall/immersive_portals/private/words/RenderStates.class"),
+                ResourceQueries.PORTALS_LABEL, "the unread packages are not copied");
+        String[][] cases = {
+            {null, "null"},
+            {"", "other"},
+            {"private/Token.class", "other_class_file"},
+            {"META-INF/services/private.Token", "other_service"},
+            {"/home/private/token.txt", "other"},
+            {"private\ttoken\n", "other"},
+        };
+        for (String[] each : cases) same(ResourceQueries.name(each[0]), each[1], "a withheld name");
+
+        same(ResourceQueries.member(true, "getResource"), "Class#getResource", "member");
+        same(ResourceQueries.member(false, "getSystemResources"), "ClassLoader#getSystemResources", "member");
+        same(ResourceQueries.member(false, "private"), "ClassLoader#other", "another member");
+        same(ResourceQueries.loader(null), "bootstrap", "loader");
+        same(ResourceQueries.loader(ClassLoader.getSystemClassLoader()), "system", "loader");
+        same(ResourceQueries.loader(ClassLoader.getPlatformClassLoader()), "platform", "loader");
+        // A mod's loader can override these. None may run.
+        same(ResourceQueries.loader(new ClassLoader(null) {
+            @Override public String toString() { throw new AssertionError("toString"); }
+            @Override public int hashCode() { throw new AssertionError("hashCode"); }
+            @Override public boolean equals(Object other) { throw new AssertionError("equals"); }
+        }), "other", "loader");
+
+        String longest = "a".repeat(ResourceQueries.CALLER);
+        for (String plain : List.of("demo.Main", "demo.Main$1_a", longest, longest + "/0x1234")) {
+            same(ResourceQueries.plain(plain), true, plain);
+        }
+        for (String not : List.of("", "/0x1234", "demo.M\u00e9", "demo.a b", "demo\t", longest + "a")) {
+            same(ResourceQueries.plain(not), false, not);
+        }
+    }
+
+    private static void resourceRows() {
+        String known = ResourceQueries.KNOWN[0];
+        GameTouch.stop();
+        int before = GameTouch.outcomes().length;
+        ResourceQueries.record(null, false, "getResource", "mod", known, true, "missing");
+        same(GameTouch.outcomes().length, before, "nothing after stop");
+
+        GameTouch.start("before open");
+        boolean possible = GameTouch.possible();
+        int reasons = GameTouch.reasons().length;
+        int touches = GameTouch.rows().length;
+        ResourceQueries.record(GameTouchProbe.class, false, "getResource", "mod", known, true, "missing");
+        ResourceQueries.record(GameTouchProbe.class, false, "getResource", "mod", known, true, "missing");
+        same(String.join("|", onlyOutcome("repeated")), "outcome|before open|resource query ClassLoader#getResource name="
+                + known + " receiver=mod thread=dispatch window=none|" + GameTouchProbe.class.getName() + "|missing|2",
+                "one row for the same request");
+        // Not even a game class's name is a touch, a reason or a signal here.
+        ResourceQueries.record(null, true, "getResource", "mod", "net/minecraft/world/level/Level.class", false, "found");
+        same(GameTouch.possible(), possible, "no signal");
+        same(GameTouch.reasons().length, reasons, "no reason");
+        same(GameTouch.rows().length, touches, "no touch or gap");
+
+        GameTouch.start("before open");
+        PluginCalls.enter("demo.Plugin");
+        ResourceQueries.record(null, false, "getResources", "other", "private/token.txt", false, "refused");
+        PluginCalls.exit();
+        same(String.join("|", onlyOutcome("withheld")), "outcome|before open|resource query ClassLoader#getResources "
+                + "name=other receiver=other thread=other window=plugin|-|refused|1", "the name is withheld");
+    }
+
+    private static void resourceBounds() {
+        GameTouch.start("s0");
+        for (int i = 0; i < GameTouch.RESOURCES + 3; i++) {
+            GameTouch.stage("s" + i);
+            ResourceQueries.record(null, false, "getResource", "mod", "x" + i, true, "missing");
+        }
+        GameTouch.resource("one more", null, "x");
+        String[] rows = GameTouch.outcomes();
+        same(rows.length, GameTouch.RESOURCES + 1, "resource rows are bounded");
+        same(rows[GameTouch.RESOURCES], "outcome\t-\tresource queries past the limit\t-\tdropped\t4", "and say so");
+        for (int i = 0; i < GameTouch.OUTCOMES; i++) GameTouch.outcome("n" + i, null, "x");
+        rows = GameTouch.outcomes();
+        same(rows.length, GameTouch.RESOURCES + GameTouch.OUTCOMES + 1, "the other outcomes keep all their rows");
+        same(rows[0].startsWith("gap"), false, "so none was dropped");
+        GameTouch.outcome("one more", null, "x");
+        same(GameTouch.outcomes()[0], "gap\toutcomes_dropped\t1", "their limit is as before");
+        GameTouch.start("again");
+        same(GameTouch.outcomes().length, 0, "a new start forgets the last launch");
+        for (int i = 0; i < GameTouch.OUTCOMES; i++) GameTouch.outcome("n" + i, null, "x");
+        ResourceQueries.record(null, false, "getResource", "mod", "x", true, "missing");
+        rows = GameTouch.outcomes();
+        same(rows.length, GameTouch.OUTCOMES + 1, "other outcomes do not take a resource row");
+        same(rows[GameTouch.OUTCOMES].contains(ResourceQueries.PREFIX), true, "the resource row");
+        GameTouch.stop();
+    }
+
     private static void threads() throws InterruptedException {
         GameTouch.start("threads");
         var go = new CountDownLatch(1);
@@ -201,6 +306,9 @@ public final class GameTouchProbe {
     public static void main(String[] args) throws Exception {
         offByDefault();
         outcomes();
+        resourceNames();
+        resourceRows();
+        resourceBounds();
         stickyAcrossStages();
         kinds();
         sources();

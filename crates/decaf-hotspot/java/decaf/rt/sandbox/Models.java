@@ -91,7 +91,9 @@ final class Models {
         return Boundary.isMixinLogger(value) ? value.toString() : java.util.Objects.toIdentityString(value);
     }
 
-    static Object invoke(ClassLoader loader, String owner, String name, String desc, Object[] args) throws Throwable {
+    /** {@code caller} is the class whose call this is. Its loader decides; the class is for the trace. */
+    static Object invoke(Class<?> caller, String owner, String name, String desc, Object[] args) throws Throwable {
+        ClassLoader loader = caller.getClassLoader();
         if (owner.equals("java/util/Objects") && name.equals("toIdentityString")) return identityString(args[0]);
         if (name.equals("printStackTrace")) {
             ((Throwable) args[0]).printStackTrace(Boundary.console(true));
@@ -249,7 +251,7 @@ final class Models {
             return Boundary.counted(owner, name, desc, name.equals("getResource") ? URL.class : java.io.InputStream.class);
         }
         if (owner.endsWith("ClassLoader") || owner.equals("java/lang/Class") || args.length > 0 &&
-                args[0] instanceof ClassLoader) return resource(loader, owner, name, desc, args);
+                args[0] instanceof ClassLoader) return resource(caller, loader, owner, name, desc, args);
         if (args[0] instanceof File file) {
             // Review round 6 (R5-H6): only an exact `java.io.File` is answered. JDK 25's `File`
             // members read its private `path` field, but a mod's subclass may override
@@ -641,7 +643,33 @@ final class Models {
                 ? Class.forName(binaryName, true, loader) : type;
     }
 
-    private static Object resource(ClassLoader loader, String owner, String name, String desc, Object[] args) {
+    /**
+     * For the trace only, and nothing without it: how the model's answer to a resource URL request
+     * ended. {@code path} is what the model was given.
+     */
+    private static void queried(Class<?> caller, Class<?> type, String name, String path, Object[] args,
+            String outcome) {
+        if (!GameTouch.recording()) return;
+        String receiver;
+        if (type == null && !(args[0] instanceof ClassLoader)) {
+            receiver = "static";
+        } else {
+            ClassLoader asked = type == null ? (ClassLoader) args[0] : type.getClassLoader();
+            receiver = !(asked instanceof ModClassLoader) ? ResourceQueries.loader(asked)
+                    : decafs(asked) ? "mod" : "mod_subclass";
+        }
+        ResourceQueries.record(decafs(caller.getClassLoader()) ? caller : null, type != null, name, receiver, path,
+                ModThreads.onDispatch(), outcome);
+    }
+
+    /** Whether {@code loader} is a mod loader of Decaf's own class, not a mod's subclass of one. */
+    private static boolean decafs(ClassLoader loader) {
+        return loader instanceof ModClassLoader
+                && loader.getClass().getClassLoader() == ModClassLoader.class.getClassLoader();
+    }
+
+    private static Object resource(Class<?> caller, ClassLoader loader, String owner, String name, String desc,
+            Object[] args) {
         String path = (String) args[args.length - 1];
         Class<?> type = args.length > 0 && args[0] instanceof Class<?> c ? c : null;
         if (PluginCalls.inWindow() && path != null && !name.equals("resources")) {
@@ -686,8 +714,16 @@ final class Models {
                     && path.startsWith("/") && path.length() > 1 && path.indexOf('/', 1) < 0;
             return new ResourceStream(bytes, flat);
         }
-        String marker = (String) Boundary.model("java/lang/ClassLoader", "getSystemResource",
-                "(Ljava/lang/String;)Ljava/net/URL;", new String[] {path});
+        String marker;
+        try {
+            marker = (String) Boundary.model("java/lang/ClassLoader", "getSystemResource",
+                    "(Ljava/lang/String;)Ljava/net/URL;", new String[] {path});
+        } catch (Throwable thrown) {
+            queried(caller, type, name, path, args,
+                    thrown instanceof decaf.rt.Refused ? "refused" : "other_throwable");
+            throw thrown;
+        }
+        queried(caller, type, name, path, args, marker == null ? "missing" : "found");
         URL url = marker == null ? null : url(URI.create("decaf-resource:/"), marker);
         List<URL> urls = url == null ? List.of() : List.of(url);
         return switch (name) {

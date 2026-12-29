@@ -49,6 +49,8 @@ public final class GameTouch {
     static final int REASONS = 1024;
     /** Distinct outcomes kept. */
     static final int OUTCOMES = 256;
+    /** Distinct {@link #resource} outcomes kept, apart from {@link #OUTCOMES}. */
+    static final int RESOURCES = 64;
 
     /** What a row's kind column says, by {@link #kind}. */
     private static final String[] KINDS = {"minecraft", "mojang", "fabric_api", "fabric_loader", "other"};
@@ -126,6 +128,9 @@ public final class GameTouch {
     /** How often each "stage number, tab, what, tab, class, tab, outcome" was seen, in order. */
     private static final LinkedHashMap<String, Integer> outcomes = new LinkedHashMap<>();
     private static long outcomesDropped;
+    /** How many keys of {@link #outcomes} are {@link #resource}'s, and its requests with no row. */
+    private static int resources;
+    private static long resourcesDropped;
 
     /**
      * Forget any earlier launch's rows and record from here on, in {@code stage}. Call it on the
@@ -143,6 +148,8 @@ public final class GameTouch {
             reasonsDropped = 0;
             outcomes.clear();
             outcomesDropped = 0;
+            resources = 0;
+            resourcesDropped = 0;
             stages.add(bounded(stage));
             // A signal set before this trace: only its first cause is known.
             String earlier = cause;
@@ -273,6 +280,9 @@ public final class GameTouch {
      * gap      outcomes_dropped  count
      * outcome  stage label  what  class  outcome  count
      * </pre>
+     *
+     * <p>Requests past {@link #RESOURCES} are one last row with no stage. They are no gap: a gap
+     * says that a reason may be missing.
      */
     public static String[] outcomes() {
         if (!used) return new String[0];
@@ -285,6 +295,9 @@ public final class GameTouch {
                 rows.add("outcome\t" + stages.get(Integer.parseInt(key.substring(0, tab))) + key.substring(tab)
                         + "\t" + entry.getValue());
             }
+            if (resourcesDropped != 0) {
+                rows.add("outcome\t-\tresource queries past the limit\t-\tdropped\t" + resourcesDropped);
+            }
         }
         return rows.toArray(String[]::new);
     }
@@ -294,6 +307,23 @@ public final class GameTouch {
      * never text a mod passed. {@code type} is the class it was about, or null. It sets no signal.
      */
     static void outcome(String what, Class<?> type, String outcome) {
+        outcome(what, type, outcome, false);
+    }
+
+    /**
+     * {@link #outcome} for a request that {@link ResourceQueries} describes. A mod can make many, so
+     * they have a limit of their own and never take another outcome's row.
+     */
+    static void resource(String what, Class<?> caller, String outcome) {
+        outcome(what, caller, outcome, true);
+    }
+
+    /** Whether the trace records now. Unlike {@link #watching}, it says nothing about the signal. */
+    static boolean recording() {
+        return on;
+    }
+
+    private static void outcome(String what, Class<?> type, String outcome, boolean resource) {
         if (!on) return;
         String name = "-";
         if (type != null) {
@@ -307,7 +337,13 @@ public final class GameTouch {
             if (!on) return;
             String key = number(stages.size() - 1).concat("\t").concat(row);
             Integer count = outcomes.get(key);
-            if (count == null && outcomes.size() == OUTCOMES) {
+            if (count == null && resource) {
+                if (resources == RESOURCES) {
+                    resourcesDropped++;
+                    return;
+                }
+                resources++;
+            } else if (count == null && outcomes.size() - resources == OUTCOMES) {
                 outcomesDropped++;
                 return;
             }
