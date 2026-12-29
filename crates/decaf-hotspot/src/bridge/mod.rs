@@ -6745,6 +6745,7 @@ impl State {
                 HostKind::FabricExactMetadata
                     | HostKind::FabricExactOrigin
                     | HostKind::FabricExactCustomValue
+                    | HostKind::FabricExactPerson
             )
             && !(self.loader_exact
                 && crate::loader::exact::loader_exact_class(
@@ -7676,6 +7677,33 @@ impl State {
                     }
                 };
                 match answer {
+                    Answer::Object(o) => o,
+                    Answer::Long(_) => return Err(Fail::Jni),
+                }
+            }
+            // `V1ModMetadata.getAuthors()`: the JDK's `Collections.unmodifiableCollection` of an
+            // `ArrayList` of the session-pinned person shims, built once per metadata.
+            HostKind::FabricExactAuthors => {
+                let Some(people) = self.backend.host().fabric_exact_authors(handle) else {
+                    return Err(Fail::Refuse(format!(
+                        "{handle:?}: not a getAuthors() handle"
+                    )));
+                };
+                let len = i32::try_from(people.len())
+                    .map_err(|_| Fail::Refuse("getAuthors(): too many entries".into()))?;
+                let array = env.new_object_array(len, "java/lang/Object", JObject::null())?;
+                for (i, person) in (0..len).zip(people) {
+                    let item = self.encode_value(
+                        env,
+                        person,
+                        "Lnet/fabricmc/loader/api/metadata/Person;",
+                    )?;
+                    env.set_object_array_element(&array, i, &item)?;
+                    env.delete_local_ref(item)?;
+                }
+                let res = self.upcall(env, Upcall::Authors, &[JValue::Object(&array).as_jni()]);
+                env.delete_local_ref(array)?;
+                match res? {
                     Answer::Object(o) => o,
                     Answer::Long(_) => return Err(Fail::Jni),
                 }
@@ -8799,6 +8827,7 @@ enum Upcall {
     EmptyMap,
     EmptyList,
     Provides,
+    Authors,
     AllMods,
     ContainedMods,
     CustomValuesMap,
@@ -8868,6 +8897,11 @@ impl Upcall {
                 "decaf/rt/fabric/Provides",
                 "of",
                 "([Ljava/lang/String;)Ljava/util/Collection;",
+            ),
+            Self::Authors => (
+                "decaf/rt/fabric/Provides",
+                "people",
+                "([Ljava/lang/Object;)Ljava/util/Collection;",
             ),
             Self::CustomValuesMap => (
                 "decaf/rt/fabric/CustomValues",
@@ -12225,6 +12259,7 @@ fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
         && (crate::loader::exact::is_loader_singleton_kind(kind)
             || kind == HostKind::FabricExactCustomValues
             || kind == HostKind::FabricExactProvides
+            || kind == HostKind::FabricExactAuthors
             // wave-1220 P2: `V1ModMetadata.version`, one final field per mod.
             || kind == HostKind::FabricStringVersion))
 }
@@ -12500,6 +12535,20 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "pinned: static final CustomValueImpl.NULL singleton for JVM lifetime",
         ),
         why: "final, Fabric Loader 0.20.1 Null CustomValue impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/SimplePerson",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.authors in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "package-private, super=Object, Fabric Loader 0.20.1 Person impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/ContactInfoBackedPerson",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.authors in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, super=SimplePerson -> Object, Fabric Loader 0.20.1 Person impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
     },
     ExactShimEntry {
         class: "net/neoforged/fml/loading/FMLLoader",
@@ -16548,6 +16597,8 @@ mod session_pin_tests {
             HostKind::FabricExactOrigin,
             HostKind::FabricExactCustomValues,
             HostKind::FabricExactProvides,
+            HostKind::FabricExactAuthors,
+            HostKind::FabricExactPerson,
         ] {
             assert!(session_pinned_kind(true, kind), "{kind:?}");
             assert!(!session_pinned_kind(false, kind), "{kind:?}");

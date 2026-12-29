@@ -71,6 +71,11 @@ pub const CUSTOM_VALUE_BOOLEAN: &str =
 /// `CustomValueImpl$NullImpl`.
 pub const CUSTOM_VALUE_NULL: &str = "net/fabricmc/loader/impl/metadata/CustomValueImpl$NullImpl";
 
+/// `SimplePerson`.
+pub const SIMPLE_PERSON: &str = "net/fabricmc/loader/impl/metadata/SimplePerson";
+/// `ContactInfoBackedPerson`.
+pub const CONTACT_PERSON: &str = "net/fabricmc/loader/impl/metadata/ContactInfoBackedPerson";
+
 /// The loader classes a host handle may cross as, exactly (module docs).
 pub const LOADER_EXACT_SHIMS: &[ExactShim] = &[
     ExactShim {
@@ -162,6 +167,22 @@ pub const LOADER_EXACT_SHIMS: &[ExactShim] = &[
         why: "CustomValueImpl holds one static final NullImpl singleton (NULL) shared across all \
               mods; inherits Object equals/hashCode/toString.",
     },
+    ExactShim {
+        class: SIMPLE_PERSON,
+        is_final: false,
+        overrides: &[],
+        why: "V1ModMetadataParser.readPeople builds one per string in `authors`, held by \
+              V1ModMetadata's final `authors` collection; it overrides none of equals, hashCode \
+              and toString.",
+    },
+    ExactShim {
+        class: CONTACT_PERSON,
+        is_final: true,
+        overrides: &[],
+        why: "V1ModMetadataParser.readPeople builds one per object in `authors`, held by \
+              V1ModMetadata's final `authors` collection; it and SimplePerson override none of \
+              equals, hashCode and toString.",
+    },
 ];
 
 /// Whether `facts` holds every class of [`LOADER_EXACT_SHIMS`] as a concrete shim (not an
@@ -185,6 +206,7 @@ pub fn is_loader_singleton_kind(kind: HostKind) -> bool {
             | HostKind::FabricExactMetadata
             | HostKind::FabricExactOrigin
             | HostKind::FabricExactCustomValue
+            | HostKind::FabricExactPerson
     )
 }
 
@@ -202,6 +224,7 @@ pub fn loader_exact_class(
         (HostKind::FabricModContainer, _) => CONTAINER_IMPL,
         (HostKind::FabricExactMetadata, Some(c @ (V1_MOD_METADATA | BUILTIN_METADATA_WRAPPER)))
         | (HostKind::FabricExactOrigin, Some(c @ MOD_ORIGIN_IMPL))
+        | (HostKind::FabricExactPerson, Some(c @ (SIMPLE_PERSON | CONTACT_PERSON)))
         | (
             HostKind::FabricExactCustomValue,
             Some(
@@ -312,6 +335,16 @@ mod tests {
             loader_exact_class(&full, HostKind::FabricExactOrigin, Some(MOD_ORIGIN_IMPL)),
             Some(MOD_ORIGIN_IMPL)
         );
+        for class in [SIMPLE_PERSON, CONTACT_PERSON] {
+            assert_eq!(
+                loader_exact_class(&full, HostKind::FabricExactPerson, Some(class)),
+                Some(class)
+            );
+            assert_eq!(
+                loader_exact_class(&full, HostKind::FabricExactMetadata, Some(class)),
+                None
+            );
+        }
         // Not on the list, or not in the facts: counted by the bridge.
         assert_eq!(
             loader_exact_class(
