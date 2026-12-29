@@ -4286,9 +4286,19 @@ impl StdHost {
                 "INSTANCE",
                 "Lnet/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel;",
             )
+            // BuiltInRegistries registers SLOT_DISPLAY with registerSimple. The concrete
+            // MappedRegistry implements WritableRegistry, which inherits Registry.byNameCodec.
+            // Check the whole dispatch path and the private factory used by that default.
+            && [
+                "net/minecraft/core/MappedRegistry",
+                "net/minecraft/core/WritableRegistry",
+                "net/minecraft/core/Registry",
+            ]
+            .into_iter()
+            .all(|owner| self.game_method_unselected(owner, "byNameCodec", "()Lcom/mojang/serialization/Codec;"))
             && self.game_method_unselected(
                 "net/minecraft/core/Registry",
-                "byNameCodec",
+                "referenceHolderWithLifecycle",
                 "()Lcom/mojang/serialization/Codec;",
             )
             // A merged method or an added interface could replace the default.
@@ -9570,6 +9580,8 @@ mod tests {
         const SLOT: &str = "net/minecraft/world/item/crafting/display/SlotDisplay";
         const FUEL: &str = "net/minecraft/world/item/crafting/display/SlotDisplay$AnyFuel";
         const REGISTRY: &str = "net/minecraft/core/Registry";
+        const MAPPED: &str = "net/minecraft/core/MappedRegistry";
+        const WRITABLE: &str = "net/minecraft/core/WritableRegistry";
         const CODECS: [&str; 4] = [
             "com/mojang/serialization/Codec",
             "com/mojang/serialization/MapCodec",
@@ -9622,6 +9634,9 @@ mod tests {
             on("FuelStore", FUEL, "class", &store(FUEL_TYPE, "INSTANCE")),
             on("FuelSlotStore", SLOT, "class", &store("com.mojang.serialization.Codec", "CODEC")),
             on("FuelByName", REGISTRY, "class", &hook("byNameCodec")),
+            on("FuelLifecycle", REGISTRY, "class", &hook("referenceHolderWithLifecycle")),
+            on("FuelOverride", MAPPED, "class", "public com.mojang.serialization.Codec byNameCodec() { return null; }"),
+            on("FuelWritable", WRITABLE, "interface", "default com.mojang.serialization.Codec byNameCodec() { return null; }"),
             on("FuelRegistry", REGISTRY, "class", &hook("getId")),
             on("FuelOwn", CODECS[0], "class", own),
         ]) else {
@@ -9633,6 +9648,9 @@ mod tests {
             ("FuelStore", FUEL, false),
             ("FuelSlotStore", SLOT, false),
             ("FuelByName", REGISTRY, false),
+            ("FuelLifecycle", REGISTRY, false),
+            ("FuelOverride", MAPPED, false),
+            ("FuelWritable", WRITABLE, false),
             ("FuelRegistry", REGISTRY, true),
             ("FuelOwn", CODECS[0], false),
             ("FuelOwn", CODECS[1], false),
@@ -9646,7 +9664,10 @@ mod tests {
         let mut pending = StdHost::new();
         pending.install_game_mixins(GameMixins::Pending);
         assert!(!pending.fuel_slot_default_kept());
-        for unseen in [SLOT, FUEL, REGISTRY].into_iter().chain(CODECS) {
+        for unseen in [SLOT, FUEL, REGISTRY, MAPPED, WRITABLE]
+            .into_iter()
+            .chain(CODECS)
+        {
             let mut selection =
                 Selection::build(&BTreeMap::new(), Vec::new(), &|name| classes.get(name));
             selection.mark_incomplete(&[unseen.to_owned()].into());

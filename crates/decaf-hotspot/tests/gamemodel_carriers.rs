@@ -20956,6 +20956,20 @@ fn slot_display_optional_defaults_only_to_any_fuel() {
                 ("crafting/display/SlotDisplay$Empty#INSTANCE", 1),
             ],
         );
+        // Both defaults participate in this route, but belong to different codec fields.
+        let report = launch(
+            "fuel_cross_pair",
+            &format!(
+                "{read} codec.optionalFieldOf(\"fuel\", net.minecraft.core.component.DataComponentMap.EMPTY);"
+            ),
+            facts,
+        );
+        assert_registration(
+            "fuel_cross_pair",
+            &report,
+            Some(codec),
+            &[(codec, 1), ("DataComponentMap#EMPTY", 1)],
+        );
         let category = "crafting/CraftingBookCategory#CODEC";
         let report = launch(
             "fuel_other_codec",
