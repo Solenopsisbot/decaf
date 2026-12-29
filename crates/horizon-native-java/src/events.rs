@@ -2653,7 +2653,8 @@ impl StdHost {
 
     /// Whether the running firing carries a clicked block's state, a player's position, a block
     /// click's hands, a breaking player's game mode, pose, tags or main hand, a broken block's
-    /// tags, an attacked item frame, or the players' shift keys, blocks or visibility, so that
+    /// tags, an attacked item frame, or the players' shift keys, blocks or visibility, or is a
+    /// starting server's with its first resource manager, so that
     /// [`Self::note_unanswered_world_call`] has something to guard.
     pub fn holds_clicked_state(&self) -> bool {
         self.game_event.as_deref().is_some_and(|firing| {
@@ -2669,7 +2670,16 @@ impl StdHost {
                 || !firing.facade.player_shift_keys.is_empty()
                 || !firing.facade.player_block_positions.is_empty()
                 || !firing.facade.player_visibility.is_empty()
+                || crate::facade_resource_manager::holds_first(firing)
         })
+    }
+
+    /// Whether the running listener made no call without an answer that could have changed the
+    /// world or its data.
+    pub(crate) fn world_calls_settled(&self) -> bool {
+        self.game_event
+            .as_deref()
+            .is_some_and(|firing| !firing.world_call_unanswered)
     }
 
     /// Whether the players are still as the game read them for the running firing: the listener
@@ -2703,6 +2713,9 @@ impl StdHost {
     /// types count as much as the values: a `BlockPos` the mod made itself is no marker here.
     /// `BlockGetter`'s own three reads change no block (javap 26.3 lists them), nor does a call
     /// on a position or a hit.
+    ///
+    /// While a server starts, a call on any of the server's code or its commands may also have
+    /// been a reload (`facade_resource_manager.rs`).
     pub fn note_unanswered_world_call(
         &mut self,
         r: &MethodRef,
@@ -2711,6 +2724,14 @@ impl StdHost {
     ) {
         if !self.holds_clicked_state() {
             return;
+        }
+        if self
+            .game_event
+            .as_deref()
+            .is_some_and(crate::facade_resource_manager::holds_first)
+            && crate::facade_resource_manager::may_reload(r)
+        {
+            self.note_refused_call();
         }
         if crate::facade_frame::is_write(r)
             && receiver.is_some_and(|receiver| self.is_attacked_frame(receiver))
@@ -2999,6 +3020,14 @@ impl StdHost {
             }
             kind => kind,
         };
+        // A starting server's resource manager (`facade_resource_manager.rs`).
+        if matches!(kind, Facade::Server) && crate::facade_resource_manager::is_getter(r) {
+            let answer = self.starting_resource_manager(receiver, args);
+            if answer.is_some() {
+                self.resource_manager_reads += 1;
+            }
+            return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
+        }
         // The firing player's two interaction ranges (`facade_attributes.rs`).
         if let Facade::Player(uuid) = &kind
             && crate::facade_attributes::is_read(r)

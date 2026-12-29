@@ -202,6 +202,12 @@ impl StdHost {
         self.server_views.phase != Phase::Live
     }
 
+    /// Whether a server that really started is running: not a probe without a start, a failed
+    /// open, or one whose STOPPED dispatch has begun.
+    pub(crate) fn server_running(&self) -> bool {
+        self.server_views.phase == Phase::Live && self.server_views.scope.is_some()
+    }
+
     /// A bridge error must close access even if some elements were already resolved.
     pub fn invalidate_server_levels(&mut self) {
         self.server_views.ordered = None;

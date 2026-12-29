@@ -995,7 +995,9 @@ pub fn run_listeners<'a>(
 ) -> Vec<ListenerOutcome> {
     run_batch(listeners, firing, |listener, arguments| {
         env.with_local_frame(16, |env| {
-            Ok::<_, jni::errors::Error>(call_listener(env, listener, arguments))
+            Ok::<_, jni::errors::Error>(bridge::weapon_files::during(env, |env| {
+                call_listener(env, listener, arguments)
+            }))
         })
         .unwrap_or_else(|error| Err(format!("{error}: {}", crate::hotspot::java_error(env))))
     })

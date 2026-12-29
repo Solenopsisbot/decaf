@@ -485,6 +485,9 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
         (false, "server-owned") if key.starts_with("game/server-owned/play/") => {
             &["net/minecraft/server/network/ServerGamePacketListenerImpl"]
         }
+        (false, "server-owned") if key == crate::facade_resource_manager::KEY => {
+            crate::facade_resource_manager::TYPES
+        }
         (false, "server-owned") if key.starts_with(crate::facade_abilities::PREFIX) => {
             &[crate::facade_abilities::ABILITIES]
         }

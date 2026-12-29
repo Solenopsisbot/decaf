@@ -1530,6 +1530,11 @@ public final class Carriers {
                 case "net/minecraft/server/players/ServerOpList" ->
                     pinnedClass(load("net/minecraft/server/players/ServerOpList"), "f442e203fd5b23c8a2b874f87581a8493e0917230fc1565988411dbd8da34994")
                     && pinnedClass(load("net/minecraft/server/players/StoredUserList"), "cd71f48fb1a3ed4a3f7dace919d4c154ff5f92c42a76343b286ca1671d22cbd6");
+                case "net/minecraft/server/packs/resources/MultiPackResourceManager" ->
+                    pinnedClass(load("net/minecraft/server/packs/resources/MultiPackResourceManager"), "b65402d54ed4aa688742ce143a5d97f67b1c94ae3d3d52294b62d37fead1a9fc")
+                    && pinnedClass(load("net/minecraft/server/packs/resources/CloseableResourceManager"), "5b2b1e10529a645574311c0849f76ee12211cbdfcabd9f0bc018811aa49270a6")
+                    && pinnedClass(load("net/minecraft/server/packs/resources/ResourceManager"), "aff435254f306151998e0ca88fea548acd602aa3bb6ecc17331fe9f086c75f31")
+                    && pinnedClass(load("net/minecraft/server/packs/resources/ResourceProvider"), "34a9a83abcca2b871468796e4eef9776d6aa8b4d2dd81d3a04968e448a7a78d1");
                 case "net/minecraft/server/ServerScoreboard" ->
                     pinnedClass(load("net/minecraft/server/ServerScoreboard"), "912ed3bc85467a17a17c01c1d359a26fac67cd017f753669497b94b42c1b2331")
                     && pinnedClass(load("net/minecraft/world/scores/Scoreboard"), "96c1296e0b45f706e97534f8838d3d7d6460f4725ba87634b15be556ac5ee67e");
