@@ -983,6 +983,14 @@ impl Hooks for HorizonJava {
             "{LOG}: server facts at server start: {}",
             server_facts::describe(&state.server)
         );
+        // Before anything of this server runs Java. A folder first known at level load reaches
+        // the hosts in that event's own firing (`fire_bridged_with_sounds`).
+        let facts = Arc::clone(&state.server);
+        if let Some(world) = &facts.world_dir {
+            for jar in &mut state.jars {
+                jar.host.withhold_folder(world);
+            }
+        }
         state.reset_server();
         state.refresh_membership(host, false);
         let count = |verdict: &str| state.rows().filter(|row| row.verdict == verdict).count();
@@ -2638,6 +2646,10 @@ impl HorizonJava {
             // Every jar's host hears about the level this firing names, whether or not it has a
             // listener for the event. These rows supply clocks. Membership is independent.
             loaded.host.note_firing_levels(&firing);
+            // The open world's saved files are the game's, and no host was given them.
+            if let Some(world) = &firing.facade.server.world_dir {
+                loaded.host.withhold_folder(world);
+            }
             loaded
                 .host
                 .set_host_deferred_server_sound_seeds(defer_seeds);
@@ -4659,6 +4671,7 @@ pub(crate) fn prepare_jar(
     // `DetectedVersion` (`State::ensure_loaded`).
     let mut seed = StdHost::with_counted_history()
         .with_environment_type("SERVER")
+        .with_withheld_folder(server_facts::WORLDS_DIR)
         .with_neoforge_game_classes(is_neoforge)
         .with_pack_mixin_targets(pack_targets);
     if let Some(version) = game_version {

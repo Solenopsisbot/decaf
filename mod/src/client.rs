@@ -1642,6 +1642,7 @@ fn prepare_jar(
     let is_neoforge = entrypoints.iter().any(|(kind, _)| *kind == "neoforge");
     let mut seed = StdHost::with_counted_history()
         .with_environment_type("CLIENT")
+        .with_withheld_folder(crate::server_facts::WORLDS_DIR)
         .with_neoforge_game_classes(is_neoforge)
         .with_pack_mixin_targets(pack_targets);
     if let Some(version) = game_version {

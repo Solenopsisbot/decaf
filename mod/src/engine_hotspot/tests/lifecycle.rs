@@ -25,6 +25,7 @@ struct TestHost {
     dir: PathBuf,
     levels: Vec<LevelRef>,
     finish: Finish,
+    world: Option<PathBuf>,
 }
 
 impl TestHost {
@@ -34,6 +35,7 @@ impl TestHost {
             dir: private_folder().unwrap(),
             levels: vec![],
             finish: Finish::Complete,
+            world: None,
         }
     }
     fn report(&self) -> serde_json::Value {
@@ -124,7 +126,7 @@ impl ServerHost for TestHost {
 }
 impl mod_api::prelude::ConfigServerHost for TestHost {
     fn world_dir(&self) -> Option<PathBuf> {
-        None
+        self.world.clone()
     }
 }
 impl mod_api::prelude::ServicesServerHost for TestHost {
@@ -195,6 +197,9 @@ impl mod_api::Hooks for Hooks {
     }
     fn server_stopping(&self, h: &mut dyn ServerHost, e: &mut mod_api::ServerStoppingEvent) {
         mod_api::Hooks::server_stopping(&*self.0, h, e);
+    }
+    fn level_load(&self, h: &mut dyn ServerHost, e: &mut mod_api::LevelLoadEvent<'_>) {
+        mod_api::Hooks::level_load(&*self.0, h, e);
     }
     fn level_unload(&self, h: &mut dyn ServerHost, e: &mut mod_api::LevelUnloadEvent<'_>) {
         mod_api::Hooks::level_unload(&*self.0, h, e);
@@ -312,6 +317,47 @@ fn the_start_report_counts_only_later_worlds_even_without_a_stop_or_listeners() 
             assert_eq!(trace, expected);
         }
     }
+}
+
+/// Sunrise names the world's folder at level load, not at the start. From then on its files are
+/// unknown to the jars' hosts, and stay so when another world opens. No folder is guessed.
+#[test]
+fn a_worlds_folder_is_withheld_once_known_and_never_guessed() {
+    let _serial = serial();
+    exercise(vec![listener(GameEvent::ServerStarting)], |host, java| {
+        let check = |expected: [bool; 2]| {
+            let state = java.state.lock().unwrap();
+            let unknown = |path: &str| state.jars[0].host.io_file_unknown(path);
+            let worlds = ["/horizon/game/first", "/horizon/game/second"];
+            assert_eq!(worlds.map(unknown), expected);
+            assert_eq!(
+                worlds.map(|world| unknown(&format!("{world}/serverconfig/a.toml"))),
+                expected
+            );
+            assert!(!unknown("/horizon/game/first2"));
+            assert!(!unknown("/horizon/game/config/a.toml"));
+        };
+        report_start(host, false, false);
+        assert_eq!(java.state.lock().unwrap().server.world_dir, None);
+        check([false, false]);
+        host.world = Some(host.dir.join("first"));
+        mod_api::dispatch_level_load(host, OVER);
+        assert_eq!(
+            java.state.lock().unwrap().server.world_dir.as_deref(),
+            Some("/horizon/game/first")
+        );
+        check([true, false]);
+        mod_api::dispatch_server_stopped(host, false);
+        host.world = None;
+        report_start(host, false, true);
+        assert_eq!(java.state.lock().unwrap().server.world_dir, None);
+        check([true, false]);
+        mod_api::dispatch_server_stopped(host, false);
+        // A host that names it at the start is followed at once.
+        host.world = Some(host.dir.join("second"));
+        report_start(host, false, true);
+        check([true, true]);
+    });
 }
 
 #[test]

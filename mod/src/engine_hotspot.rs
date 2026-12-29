@@ -242,6 +242,7 @@ const INSTALL_VIEW: &str = "DECAF_FABRIC_INSTALL_VIEW";
 /// A JSON array keeps newlines, additional equals signs and duplicate names intact for validation.
 fn fabric_inputs(env: Env<'_>) -> Result<FabricConfig, String> {
     let mut config = FabricConfig::default();
+    config.withheld_folders = vec![crate::server_facts::WORLDS_DIR];
     config.production_client = match text(env, PRODUCTION_CLIENT)?.as_deref() {
         None | Some("0") => false,
         Some("1") => true,
@@ -3253,6 +3254,9 @@ mod tests {
         assert!(!config.use_server_arguments);
         let mut host = StdHost::default();
         config.seed(&mut host).unwrap();
+        // The player's worlds are there and none of their files is supplied.
+        assert!(host.io_file_unknown("/horizon/game/saves/New World/level.dat"));
+        assert!(!host.io_file_unknown("/horizon/game/config/vmp.properties"));
         let bytes = host.persistent_io_state().2;
         assert_eq!(
             bytes["/horizon/game/config/vmp.properties"],

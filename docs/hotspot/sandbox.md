@@ -505,6 +505,16 @@ marked unknown in the default model, so calls on them are counted. See
    `createDirectories` returns the same object. A create or open that would fail is counted.
    Files, open streams and thread conflicts are keyed by the path without the `.`.
    `newInputStream` and every other member still count this spelling.
+   In the game, saved worlds are withheld (`StdHost::withhold_folder`). Their files are on the
+   player's disk, Decaf is given none of them and opens none. A path at or below a withheld
+   folder is unknown, as are a listing above one and a parent the model does not hold, so a
+   reopened world's `serverconfig` is counted and never answered as missing.
+   `/horizon/game/saves` is withheld from the start of every jar. The open world's own folder
+   follows once Sunrise names it, which covers a dedicated server's `<level-name>`. Until then
+   that folder is not guessed. A withheld folder stays withheld when another world opens. Only
+   session files and session folders declared strictly below one stay known. The list is on the
+   host and not among the marks, because an open session keeps its own copy of the marks. The
+   CLI withholds nothing: it opens no saved world.
 3. **Creates and writes** (`Files` members but the read-only ones, `File`'s changing members,
    opens for writing) are answered only when the parent is a known directory (rule 2), the
    target is a known regular file or missing (never a directory; a directory create answers

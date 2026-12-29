@@ -167,6 +167,91 @@ fn virtual_files_persist_between_callbacks_but_not_fresh_hosts() {
     assert_eq!(fixture.text_on(&mut fresh, "missing"), "missing");
 }
 
+const WORLD_PROBE: &str = r#"package demo;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+public final class World {
+    public static String stat() {
+        Files.exists(Path.of("/horizon/game/saves/B5/serverconfig"));
+        Files.exists(Path.of("/horizon/game/saves"));
+        return "asked";
+    }
+
+    public static String list() {
+        new File("/horizon/game/saves").list();
+        return "asked";
+    }
+
+    public static String others() {
+        try {
+            return Files.exists(Path.of("/horizon/game/saves/B52")) + "|"
+                + Files.readString(Path.of("/horizon/game/config/a.toml"));
+        } catch (IOException error) {
+            return "others-failed";
+        }
+    }
+
+    public static String write() {
+        try {
+            Files.writeString(Path.of("/horizon/game/saves/B5/new.txt"), "x");
+            return "asked";
+        } catch (IOException error) {
+            return "write-failed";
+        }
+    }
+}
+"#;
+
+/// A reopened world's files are on the player's disk and were never given to the model: its
+/// folder is not answered as missing, and other files keep their answers.
+#[test]
+fn a_withheld_world_folder_is_counted_and_other_files_still_answer() {
+    const EXISTS: &str =
+        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z";
+    const LIST: &str = "java/io/File#list()[Ljava/lang/String;";
+    let fixture = Fixture::build(
+        "file-model-withheld-world",
+        &[("demo/World.java", WORLD_PROBE)],
+    );
+    let host = || {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        host.seed_fabric_files(
+            &BTreeMap::from([("a.toml".to_owned(), "a=1".to_owned())]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        host
+    };
+    // Without the statement the model answers for the folder, as for any other.
+    let mut unaware = host();
+    assert_eq!(fixture.text_on(&mut unaware, "stat"), "asked");
+    assert_eq!(fixture.text_on(&mut unaware, "list"), "asked");
+    assert_eq!(unaware.unknown_host_calls(), vec![]);
+
+    let mut host = host();
+    host.withhold_folder("/horizon/game/saves/B5");
+    assert_eq!(fixture.text_on(&mut host, "stat"), "asked");
+    assert_eq!(fixture.text_on(&mut host, "list"), "asked");
+    let counted = vec![(LIST.to_owned(), 1), (EXISTS.to_owned(), 2)];
+    assert_eq!(host.unknown_host_calls(), counted);
+    assert_eq!(fixture.text_on(&mut host, "others"), "false|a=1");
+    assert_eq!(host.unknown_host_calls(), counted);
+
+    // A write there is not performed on a virtual copy.
+    fixture.text_on(&mut host, "write");
+    assert_eq!(host.unknown_host_call_count(), 4);
+    assert!(
+        !host
+            .persistent_io_state()
+            .1
+            .contains_key("/horizon/game/saves/B5/new.txt")
+    );
+}
+
 #[test]
 fn canonical_paths_are_lexical_and_unclosed_writers_open_files() {
     let fixture = Fixture::build(
