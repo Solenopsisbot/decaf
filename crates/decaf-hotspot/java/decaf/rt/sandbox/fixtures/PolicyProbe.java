@@ -114,6 +114,13 @@ public final class PolicyProbe {
                 throw new AssertionError("java/nio/file/Files#" + name);
             }
         }
+        // `Models` answers `readAttributes` only for a known missing file. It must not join the
+        // members whose every call goes to the file model, which has no times or file keys.
+        if (Policy.direct("java/nio/file/Files", "readAttributes",
+                "(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;")
+                != Policy.Action.MODEL || Policy.nioModel("readAttributes")) {
+            throw new AssertionError("java/nio/file/Files#readAttributes");
+        }
         for (String name : new String[] {"of", "equals", "hashCode", "toString", "normalize",
                 "getFileName", "getParent", "getRoot", "getName", "getNameCount", "subpath", "resolve",
                 "resolveSibling", "relativize", "startsWith", "endsWith", "compareTo", "isAbsolute",

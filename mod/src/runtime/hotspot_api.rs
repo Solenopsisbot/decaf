@@ -1599,6 +1599,55 @@ impl HostContext<'_, '_> {
         self.runtime.store_stream_copy(path, bytes).map(Some)
     }
 
+    /// Whether the game file `raw` (a path's text as Java holds it) is known to be missing with
+    /// a known directory as its nearest existing ancestor, so a stat of it fails with `ENOENT`.
+    /// This uses the same unknown-path check as a file open. A session folder declared
+    /// absent at launch is independent of the global comparison mark. Its own marks
+    /// and marks on parent directories still apply.
+    pub fn file_known_absent(&mut self, raw: &str) -> bool {
+        if !host_path::strictly_spelled(raw)
+            || self.runtime.has_class("java/nio/file/Files")
+            || self.runtime.linked.contains_key("java/nio/file/Files")
+        {
+            return false;
+        }
+        let path = host_path::sandbox_canonical(raw);
+        let rt = &*self.runtime;
+        let directory = |p: &str| file_attributes::known_directory(&rt.io_dirs, &rt.io_files, p);
+        let file = |p: &str| {
+            rt.io_files.contains_key(p)
+                || rt.io_file_bytes.contains_key(p)
+                || rt.host.query_resource(p).is_some()
+        };
+        if (rt.io_file_unknown("/") && rt.host.session_folder_of(&path).is_none())
+            || path.starts_with(crate::runtime::library_dispatch::MOD_ROOT_PREFIX)
+            || directory(&path)
+            || file(&path)
+            || rt.io_file_unknown(&path)
+            || rt.io_unknown_below(&path)
+            || self.stream_open_on(&path, None)
+            || rt.io_stream_open_on(&path, None)
+        {
+            return false;
+        }
+        // Settle the ancestors before the path rule walks them: its `file_kind` probe of a
+        // resource would open it and drain its stream.
+        let mut at = path.as_str();
+        loop {
+            let Some((parent, _)) = at.rsplit_once('/') else {
+                return false;
+            };
+            if directory(parent) {
+                break;
+            }
+            if file(parent) {
+                return false;
+            }
+            at = parent;
+        }
+        self.runtime.io_path_answerable_below_missing(raw)
+    }
+
     /// Whether the session can move a closed, regular UTF-8 file onto a sibling with
     /// `ATOMIC_MOVE`. The caller still runs the real model instruction under the same lock.
     /// Neither a missing source (the exception carries two path fields) nor a resource
@@ -3139,6 +3188,142 @@ mod tests {
                 .unwrap(),
             None
         );
+        assert_eq!(ctx.file_epoch(), (true, None));
+    }
+
+    #[test]
+    fn known_absence_in_a_declared_folder_still_obeys_local_marks() {
+        let mut host = StdHost::new();
+        host.declare_session_folders(&BTreeSet::from(["config/fresh".into()]))
+            .unwrap();
+        let mut session = HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let mut ctx = session.enter();
+        let path = "/horizon/game/config/fresh/client/default/settings.ini";
+        let skipped = MethodRef {
+            owner: "demo/Plugin".into(),
+            name: "skipped".into(),
+            descriptor: "()V".into(),
+        };
+        ctx.note_counted_call(&skipped, OperandTier::Other);
+        assert!(ctx.file_epoch().0);
+        assert!(ctx.file_known_absent(path));
+        assert!(!ctx.file_known_absent("config/fresh2/client/default/settings.ini"));
+        ctx.mark_path_unknown("/horizon/game/config/fresh/client");
+        assert!(!ctx.file_known_absent(path));
+        assert!(ctx.file_known_absent("config/fresh/other.ini"));
+        ctx.mark_path_unknown("/horizon/game/config");
+        assert!(!ctx.file_known_absent("config/fresh/other.ini"));
+    }
+
+    #[test]
+    fn known_absence_waits_for_streams_on_the_same_path() {
+        for owner in ["java/io/FileReader", "java/io/FileWriter"] {
+            let mut session = held_session();
+            let stream = {
+                let mut ctx = session.enter();
+                let stream = open_stream(&mut ctx, owner, HELD).unwrap();
+                // Isolate the stat guard from the separate checks on Java deletes.
+                assert_eq!(
+                    ctx.runtime.delete_path(HELD),
+                    file_attributes::Deletion::Deleted
+                );
+                assert!(!ctx.file_known_absent("config/held.json"));
+                assert!(ctx.file_known_absent("config/sibling.json"));
+                stream
+            };
+            let mut ctx = session.enter();
+            assert!(!ctx.file_known_absent(HELD));
+            close_stream(&mut ctx, owner, &stream);
+            assert!(!ctx.stream_open_on_path(HELD));
+            // We bypassed the Java delete guard above. Closing a writer can publish
+            // its sink again. A published file must still prevent a missing answer.
+            if owner == "java/io/FileWriter" && ctx.runtime.io_files.contains_key(HELD) {
+                assert!(!ctx.file_known_absent(HELD));
+                assert_eq!(
+                    ctx.runtime.delete_path(HELD),
+                    file_attributes::Deletion::Deleted
+                );
+            }
+            assert!(ctx.file_known_absent(HELD));
+        }
+    }
+
+    #[test]
+    fn known_absence_keeps_unicode_spelling_and_checks_byte_lengths() {
+        let mut session = held_session();
+        let mut ctx = session.enter();
+        assert!(ctx.file_known_absent("config/é-gone"));
+        ctx.mark_path_unknown("/horizon/game/config/é-gone");
+        assert!(!ctx.file_known_absent("config/é-gone"));
+        assert!(ctx.file_known_absent("config/e\u{301}-gone"));
+        let prefix = "é".repeat(127);
+        assert!(ctx.file_known_absent(&format!("config/{prefix}x")));
+        assert!(!ctx.file_known_absent(&format!("config/{prefix}é")));
+        assert!(!ctx.file_known_absent("config/\u{fffd}"));
+    }
+
+    #[test]
+    fn known_absence_stops_after_an_unconfined_mutation() {
+        let mut host = StdHost::new();
+        host.declare_session_folders(&BTreeSet::from(["config/fresh".into()]))
+            .unwrap();
+        let mut session = HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let mut ctx = session.enter();
+        let path = "config/fresh/client/settings.ini";
+        assert!(ctx.file_known_absent(path));
+        ctx.mark_path_unknown("/");
+        assert!(!ctx.file_known_absent(path));
+    }
+
+    #[test]
+    fn known_absence_needs_a_clean_plain_missing_path() {
+        let mut host = StdHost::new()
+            .with_resource("horizon/game/config/parent-file", "parent-resource")
+            .with_resource_bytes("horizon/game/config/parent-file", b"AB".to_vec());
+        host.seed_fabric_config_files(&BTreeMap::from([("held".into(), "x".into())]))
+            .unwrap();
+        let mut session = HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let mut ctx = session.enter();
+        let parent_bytes = ctx.host().resource_stream_peek("parent-resource");
+        assert_eq!(parent_bytes.as_deref(), Some(b"AB".as_slice()));
+        ctx.mark_file_unknown("/horizon/game/config/unknown");
+        ctx.mark_path_unknown("/horizon/game/config/sub/file");
+        ctx.mark_path_unknown("/horizon/game/config/child");
+        for path in [
+            "config/gone",
+            "/horizon/game/config/gone",
+            "config/no/such/folder/gone",
+        ] {
+            assert!(ctx.file_known_absent(path), "{path}");
+        }
+        for path in [
+            "",
+            "config",
+            "config/held",
+            "config/held/file",
+            "config/parent-file",
+            "config/parent-file/file",
+            "config/unknown",
+            "config/sub",
+            "config/child/file",
+            "config/./gone",
+            "config/../config/gone",
+            "config//gone",
+            "./config/gone",
+            "mods/gone.jar",
+            "/tmp/gone",
+        ] {
+            assert!(!ctx.file_known_absent(path), "{path}");
+        }
+        // Asking drained no resource, counted nothing and set no mark.
+        assert_eq!(
+            ctx.host().resource_stream_peek("parent-resource"),
+            parent_bytes
+        );
+        assert_eq!(ctx.host().unknown_host_call_count(), 0);
+        assert_eq!(ctx.file_epoch(), (false, None));
+        ctx.mark_path_unknown("/");
+        assert!(!ctx.file_known_absent("config/gone"));
         assert_eq!(ctx.file_epoch(), (true, None));
     }
 

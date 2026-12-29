@@ -569,6 +569,20 @@ marked unknown in the default model, so calls on them are counted. See
    the exact bytes. Only then does Java advance to EOF and return the byte count.
    A declined copy counts without reading the source or calling caller code.
 
+   On the dispatch thread outside tasks, `Files.readAttributes(Path, Class, LinkOption...)`
+   throws JDK 25's `NoSuchFileException` with the original path when the session can prove
+   the file is missing. This requires a plain default filesystem path outside `mods/`,
+   exactly `BasicFileAttributes.class`, a known directory as the nearest existing ancestor,
+   no resource alias and no open stream. The options array must be empty or contain only
+   one `NOFOLLOW_LINKS`. The virtual tree has no symbolic links. A global unknown mark
+   prevents the answer except inside an explicitly declared session folder. Local unknown
+   marks still apply, including those above or below the path. This does not make an
+   undeclared folder known or establish that skipped callbacks left a folder alone.
+
+   Present files, paths below regular files and all other unproved cases retain their
+   previous handling. This check supplies no timestamps or file keys. Archive roots still
+   use the existing jar model.
+
    `Files.write(path, lines, [charset,] options)` (round 11b, ferrite-core's config save)
    writes each element's `String.valueOf` and `\n` (JDK 25's `System.lineSeparator()` on
    Linux) through a UTF-8 `BufferedWriter`, after the open its options make
