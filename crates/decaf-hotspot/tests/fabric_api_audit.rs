@@ -10208,7 +10208,7 @@ fn replace_pack_entry(bytes: Vec<u8>, name: &str, change: impl FnOnce(&mut Vec<u
         }
         let mut data = Vec::new();
         entry.read_to_end(&mut data).unwrap();
-        files.push((entry.name().to_owned(), data));
+        files.push((entry.name().unwrap().into_owned(), data));
     }
     let mut matches = files.iter_mut().filter(|(key, _)| key == name);
     change(&mut matches.next().expect("missing pinned file").1);
