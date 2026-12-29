@@ -60,6 +60,9 @@ const READS: &[(&str, (&str, &str))] = &[
             "()Lnet/minecraft/core/Holder$Reference;",
         ),
     ),
+];
+
+const HOLDER_READS: &[(&str, (&str, &str))] = &[
     (REFERENCE, IN_TAG),
     (REFERENCE, ("boundTags", "()Ljava/util/Set;")),
     (REFERENCE, ("bindTags", "(Ljava/util/Collection;)V")),
@@ -73,7 +76,6 @@ const FIELDS: &[(&str, &str, &str)] = &[
         "builtInRegistryHolder",
         "Lnet/minecraft/core/Holder$Reference;",
     ),
-    (REFERENCE, "tags", "Ljava/util/Set;"),
 ];
 
 /// World Weaver 26.302.2's accessor (javap), by the SHA-256 of its class.
@@ -90,15 +92,26 @@ pub(crate) fn is_read(r: &MethodRef) -> bool {
 }
 
 impl StdHost {
+    /// Both nonempty item stacks and block states ask the registry holder about a tag.
+    pub(crate) fn holder_tag_reads_kept(&self) -> bool {
+        // Reference.tags is not final. A plain shadow can be assigned by any
+        // injected or merged method, even when it has no setter accessor.
+        HOLDER_READS.iter().all(|(owner, (name, descriptor))| {
+            self.game_method_untouched(owner, name, descriptor, &|_| false)
+        }) && self.game_field_never_stored_beside(REFERENCE, "tags", "Ljava/util/Set;", &|mixin| {
+            mixin == WOVER && self.launch_mixin_is(WOVER, &WOVER_DIGEST)
+        })
+    }
+
     /// Whether no Mixin of the launch may change what a block state says of its tags.
     fn block_tag_reads_kept(&self) -> bool {
         READS.iter().all(|(owner, (name, descriptor))| {
             self.game_method_untouched(owner, name, descriptor, &|_| false)
-        }) && FIELDS.iter().all(|(owner, name, descriptor)| {
-            self.game_field_untouched_beside(owner, name, descriptor, &|mixin| {
-                *owner == REFERENCE && mixin == WOVER && self.launch_mixin_is(WOVER, &WOVER_DIGEST)
-            }) && self.game_initializers_leave(owner, name, descriptor)
-        })
+        }) && self.holder_tag_reads_kept()
+            && FIELDS.iter().all(|(owner, name, descriptor)| {
+                self.game_field_untouched(owner, name, descriptor)
+                    && self.game_initializers_leave(owner, name, descriptor)
+            })
     }
 
     /// The answer to a call [`is_read`] accepts on `receiver`, or `None` when it must refuse
@@ -382,7 +395,7 @@ mod tests {
         };
         assert!(answer, "a handler elsewhere on the state");
         assert_eq!(on(TYPED, "is(Ljava/lang/Object;)Z"), Some(true));
-        for (target, (name, descriptor)) in READS {
+        for (target, (name, descriptor)) in READS.iter().chain(HOLDER_READS) {
             let whole = format!("{name}{descriptor}");
             assert_eq!(on(target, &whole), Some(false), "{target} {whole}");
         }
@@ -416,6 +429,27 @@ mod tests {
             let answer = under("demo/Swap", [1; 32], target, "abstract class", body);
             assert_eq!(answer, Some(false), "{target}");
         }
+        for body in [
+            "@Shadow private java.util.Set<?> tags; public void replace() { tags = null; }",
+            "@Shadow private java.util.Set<?> tags; \
+             @Inject(method = \"bindValue\", at = @At(\"HEAD\")) \
+             private void h(CallbackInfo ci) { tags = null; }",
+        ] {
+            let answer = under("demo/Store", [1; 32], REFERENCE, "abstract class", body);
+            assert_eq!(answer, Some(false), "{body}");
+        }
+        let read_only =
+            "@Shadow private java.util.Set<?> tags; public Object look() { return tags; }";
+        assert_eq!(
+            under(
+                "demo/Reader",
+                [1; 32],
+                REFERENCE,
+                "abstract class",
+                read_only
+            ),
+            Some(true)
+        );
         let kept = "@Shadow @Final protected Object owner;";
         let answer = under("demo/Look", [1; 32], STATE_HOLDER, "abstract class", kept);
         assert_eq!(answer, Some(true));

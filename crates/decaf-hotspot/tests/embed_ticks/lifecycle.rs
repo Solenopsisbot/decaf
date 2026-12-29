@@ -361,7 +361,19 @@ const CLICK: &[(&str, &str)] = &[
     (
         "net/minecraft/world/item/ItemStack",
         "package net.minecraft.world.item; public abstract class ItemStack { \
-         public abstract boolean isEmpty(); public abstract int getCount(); }",
+         public abstract boolean isEmpty(); public abstract int getCount(); public abstract boolean is(net.minecraft.tags.TagKey key); }",
+    ),
+    (
+        "net/minecraft/resources/ResourceKey",
+        "package net.minecraft.resources; public final class ResourceKey {}",
+    ),
+    (
+        "net/minecraft/core/registries/Registries",
+        "package net.minecraft.core.registries; public final class Registries { public static final net.minecraft.resources.ResourceKey ITEM = null; }",
+    ),
+    (
+        "net/minecraft/tags/TagKey",
+        "package net.minecraft.tags; public final class TagKey { public static TagKey create(net.minecraft.resources.ResourceKey registry, net.minecraft.resources.Identifier id) { return null; } }",
     ),
     (
         "w/Views",
@@ -371,12 +383,18 @@ import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 public class Views implements ModInitializer {
-    public static int clicks, empty, items;
+    public static int clicks, empty, items, members;
+    public static net.minecraft.world.item.ItemStack retained;
+    private static final net.minecraft.tags.TagKey TOOLS = net.minecraft.tags.TagKey.create(
+        net.minecraft.core.registries.Registries.ITEM,
+        net.minecraft.resources.Identifier.fromNamespaceAndPath("tick-w", "tools"));
     public void onInitialize() {
         UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
             var held = player.getItemInHand(hand);
             var direct = hand == InteractionHand.MAIN_HAND ? player.getMainHandItem() : player.getOffhandItem();
             if (held != direct) throw new AssertionError("different hand stacks");
+            if (retained == null) retained = held;
+            if (held.is(TOOLS)) members++;
             if (held.isEmpty()) empty++;
             else items += held.getCount();
             clicks++;
@@ -745,13 +763,55 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
             item: "minecraft:stick".into(),
             count: 2,
         });
-        // The host knows the clicked slot is empty, but the JVM bridge cannot prove
-        // identity with ItemStack.EMPTY. Refuse to encode it, and charge the loss.
-        for (off, held, clicks, items, failure) in [
-            (false, Some(hands.clone()), 1, 3, None),
-            (true, Some(filled), 2, 5, None),
-            (true, Some(hands), 2, 5, Some("no shim class")),
-            (false, None, 2, 5, Some("getItemInHand")),
+        let with_item = |id: &str| {
+            let mut other = hands.clone();
+            other.main_hand.as_mut().unwrap().item = id.into();
+            Some(other)
+        };
+        let tags = |member| {
+            Some(Arc::new(std::collections::BTreeMap::from([(
+                "tick-w:tools".to_owned(),
+                member,
+            )])))
+        };
+        let unbound = Some(Arc::new(std::collections::BTreeMap::new()));
+        // Java keeps the first stack. On a later click the same item could be
+        // held in that very stack or a new one. Require the identity refusal
+        // independently of GC. Use different items to reach the same Java tag
+        // key with both bindings and with the binding removed.
+        for (off, held, clicked_item_tags, clicks, items, members, failure) in [
+            (false, Some(hands.clone()), tags(false), 1, 3, 0, None),
+            (true, Some(filled), tags(true), 2, 5, 1, None),
+            (
+                false,
+                Some(hands.clone()),
+                tags(true),
+                2,
+                5,
+                1,
+                Some("unresolved host identity"),
+            ),
+            (
+                false,
+                with_item("minecraft:apple"),
+                tags(true),
+                3,
+                8,
+                2,
+                None,
+            ),
+            (
+                false,
+                with_item("minecraft:carrot"),
+                unbound,
+                3,
+                8,
+                2,
+                Some("#is("),
+            ),
+            // An empty hand cannot prove identity with ItemStack.EMPTY.
+            (true, Some(hands), None, 3, 8, 2, Some("no shim class")),
+            (false, None, None, 3, 8, 2, Some("getItemInHand")),
         ] {
             let mut firing = EventFiring::new(
                 UseBlock,
@@ -763,6 +823,7 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
                     face: Some([0, 1, 0]),
                     off_hand: Some(off),
                     held,
+                    clicked_item_tags,
                     ..Default::default()
                 },
             );
@@ -786,6 +847,7 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
                 "click",
             );
             assert_eq!(number(&mut env, "clicks"), clicks);
+            assert_eq!(number(&mut env, "members"), members);
             assert_eq!(number(&mut env, "empty"), 0);
             assert_eq!(number(&mut env, "items"), items);
         }

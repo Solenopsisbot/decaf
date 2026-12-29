@@ -17,6 +17,8 @@
 //!   keeps never answers from a later click's hand. It answers what
 //!   [`crate::runtime::facade_world::stack_member`] does: whether it is empty, its count, its item and its
 //!   text. Its components are not carried, so every read of them, and every write, refuses.
+//!   The nonempty clicked stack also answers `is(TagKey)` from the server's bound item tags
+//!   at that click. An unbound tag may simply be missing from the installed data and refuses.
 //! - **A write the game never saw.** Once the running listener has made a call that may have
 //!   changed a hand and got no real answer, or anything of its own was refused, neither the hands
 //!   nor their stacks answer until the next listener ([`StdHost::note_unanswered_world_call`]).
@@ -64,6 +66,7 @@ const IN_HAND: &str = "getItemInHand";
 const BY_HAND: &str = "(Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/item/ItemStack;";
 /// `TypedInstance.is(T)`, erased. `ItemStack` inherits it through `ItemInstance`.
 const IS: (&str, &str) = ("is", "(Ljava/lang/Object;)Z");
+const IN_TAG: (&str, &str) = ("is", "(Lnet/minecraft/tags/TagKey;)Z");
 const TYPED: [&str; 2] = [
     "net/minecraft/world/item/ItemInstance",
     "net/minecraft/core/TypedInstance",
@@ -222,14 +225,15 @@ impl StdHost {
                 .is_some_and(|stack| handle.event_stack_item() == Some(stack.item.as_str()))
     }
 
-    /// A call on a stack [`Self::clicked_hand_item`] gave, or `None` when `text` names no such
+    /// A call on a stack [`Self::clicked_hand_item`] gave, or `None` when `receiver` names no such
     /// stack.
     pub(crate) fn clicked_stack_call(
         &self,
-        text: &str,
+        receiver: &Value,
         r: &MethodRef,
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
+        let text = crate::runtime::game_object::text(receiver)?;
         let (uuid, click, off) = parts(text)?;
         if let Some(result) = event_stack_identity(text, r, args) {
             return Some(result);
@@ -241,12 +245,52 @@ impl StdHost {
         let attack = firing.is_some_and(|firing| firing.event == GameEvent::AttackEntity);
         let kept = firing.is_some() && self.stack_read_kept(r);
         Some(match self.clicked_hand(uuid, off).filter(|_| kept) {
+            Some(Some(_)) if (r.name.as_str(), r.descriptor.as_str()) == IN_TAG => firing
+                .and_then(|f| self.clicked_item_in_tag(f, receiver, off, r, args))
+                .ok_or_else(|| NativeError::UnknownHostCall(r.clone())),
             Some(Some(stack)) if attack && is_typed(r) => holds_item(stack, args)
                 .map(|same| Value::Int(i32::from(same)))
                 .ok_or_else(|| NativeError::UnknownHostCall(r.clone())),
             Some(stack) => stack_member(stack, r),
             None => Err(NativeError::UnknownHostCall(r.clone())),
         })
+    }
+
+    /// In 26.3 TypedInstance.is(TagKey) asks typeHolder().is(tag). On a nonempty
+    /// ItemStack, typeHolder reads the item holder field directly. Empty stacks
+    /// take a separate Items.AIR path for which the click provides no tag facts.
+    fn clicked_item_in_tag(
+        &self,
+        firing: &EventFiring,
+        receiver: &Value,
+        off: bool,
+        r: &MethodRef,
+        args: &[Value],
+    ) -> Option<Value> {
+        let (Value::Host(stack), [key]) = (receiver, args) else {
+            return None;
+        };
+        if firing.event != GameEvent::UseBlock
+            || firing.context.off_hand != Some(off)
+            || (r.owner != ITEM_STACK && !TYPED.contains(&r.owner.as_str()))
+            || !self.held_stack_in_firing(stack)
+            || self.failed_server_attempt()
+        {
+            return None;
+        }
+        let (registry, tag) = crate::runtime::recipe_models::tag_key_parts(key)?;
+        if registry != "minecraft:item" {
+            return None;
+        }
+        let member = *firing.context.clicked_item_tags.as_ref()?.get(&tag)?;
+        let holder = "Lnet/minecraft/core/Holder;";
+        (TYPED
+            .iter()
+            .all(|owner| self.game_method_untouched(owner, IN_TAG.0, IN_TAG.1, &|_| false))
+            && self.holder_tag_reads_kept()
+            && self.game_field_untouched(ITEM_STACK, "item", holder)
+            && self.game_initializers_leave(ITEM_STACK, "item", holder))
+        .then(|| Value::Int(i32::from(member)))
     }
 
     /// Whether no Mixin of the launch may change what `r`, the read of one hand, answers for a
@@ -405,20 +449,21 @@ mod tests {
             panic!()
         };
         assert_eq!(one.same_object(&two), None);
+        let receiver = Value::Host(two.clone());
         let eq = method(ITEM_STACK, ("equals", "(Ljava/lang/Object;)Z"));
         assert_eq!(
-            host.clicked_stack_call(two.key(), &eq, &[Value::Host(two.clone())])
+            host.clicked_stack_call(&receiver, &eq, &[Value::Host(two.clone())])
                 .unwrap()
                 .unwrap(),
             Value::Int(1)
         );
         assert!(
-            host.clicked_stack_call(two.key(), &eq, &[Value::Host(one.clone())])
+            host.clicked_stack_call(&receiver, &eq, &[Value::Host(one.clone())])
                 .unwrap()
                 .is_err()
         );
         assert!(
-            host.clicked_stack_call(two.key(), &method(ITEM_STACK, ("hashCode", "()I")), &[])
+            host.clicked_stack_call(&receiver, &method(ITEM_STACK, ("hashCode", "()I")), &[])
                 .unwrap()
                 .is_err()
         );
@@ -508,6 +553,87 @@ mod tests {
         crate::runtime::game_object::server_value(format!("{ITEM}{id}"))
     }
 
+    fn tagged_click(off: bool, member: bool) -> EventFiring {
+        let mut firing = click(Some([
+            stack("minecraft:bread", 1),
+            stack("minecraft:torch", 2),
+        ]));
+        firing.context.off_hand = Some(off);
+        firing.context.clicked_item_tags =
+            Some(Arc::new([("minecraft:axes".into(), member)].into()));
+        firing
+    }
+
+    fn axes() -> Value {
+        crate::runtime::vanilla_values::captured_tag_static(&method(
+            "net/minecraft/tags/ItemTags",
+            ("AXES", "Lnet/minecraft/tags/TagKey;"),
+        ))
+        .unwrap()
+    }
+
+    fn member(host: &mut StdHost, receiver: &Value, key: Value) -> Option<Value> {
+        let r = method(ITEM_STACK, IN_TAG);
+        match host.invoke_instance(&r, receiver, &[key]) {
+            Ok(answer) => Some(answer),
+            Err(NativeError::UnknownHostCall(refused)) if refused == r => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_the_clicked_stack_reads_the_current_bound_tag() {
+        for (off, clicked, other) in [(false, MAIN, OFF), (true, OFF, MAIN)] {
+            let mut host = host_with(tagged_click(off, false));
+            let old = hand(&mut host, "2.1", clicked).unwrap();
+            assert_eq!(member(&mut host, &old, axes()), Some(Value::Int(0)));
+            assert_eq!(hand(&mut host, "2.1", clicked).unwrap(), old);
+            let unread = hand(&mut host, "2.1", other).unwrap();
+            assert_eq!(member(&mut host, &unread, axes()), None);
+            // Reloading data can change membership even with the same item and player.
+            host.set_game_event_firing(Some(tagged_click(off, true)));
+            let new = hand(&mut host, "2.1", clicked).unwrap();
+            assert_eq!(member(&mut host, &new, axes()), Some(Value::Int(1)));
+            assert_eq!(member(&mut host, &old, axes()), None);
+        }
+    }
+
+    #[test]
+    fn missing_tag_facts_or_a_different_registry_never_answer_false() {
+        let mut unbound = tagged_click(false, false);
+        unbound.context.clicked_item_tags = Some(Arc::default());
+        let mut empty = tagged_click(false, false);
+        empty.context.held.as_mut().unwrap().main_hand = None;
+        for f in [
+            unbound,
+            empty,
+            click(Some([stack("minecraft:bread", 1), None])),
+            attack(stack("minecraft:bread", 1)),
+        ] {
+            let mut host = host_with(f);
+            let read = hand(&mut host, "2.1", MAIN).unwrap();
+            assert_eq!(member(&mut host, &read, axes()), None);
+        }
+        let block = crate::runtime::vanilla_values::captured_tag_static(&method(
+            "net/minecraft/tags/BlockTags",
+            ("DRAGON_IMMUNE", "Lnet/minecraft/tags/TagKey;"),
+        ))
+        .unwrap();
+        let mut f = tagged_click(false, false);
+        f.context.clicked_item_tags =
+            Some(Arc::new([("minecraft:dragon_immune".into(), true)].into()));
+        let mut host = host_with(f);
+        let read = hand(&mut host, "2.1", MAIN).unwrap();
+        assert_eq!(member(&mut host, &read, block), None);
+
+        let mut host = host_with(tagged_click(false, false));
+        let Value::Host(read) = hand(&mut host, "2.1", MAIN).unwrap() else {
+            panic!()
+        };
+        let raw = Value::Host(HostRef::new(HostKind::GameTransient, read.key()));
+        assert_eq!(member(&mut host, &raw, axes()), None);
+    }
+
     /// Kiwi's `KUtil.onAttackEntity`: `player.getItemInHand(hand).is(Items.END_PORTAL_FRAME)`.
     #[test]
     fn an_attack_reads_the_main_hand_and_its_item() {
@@ -577,13 +703,18 @@ mod tests {
     #[test]
     fn a_mixin_on_an_attacks_reads_refuses() {
         let source = |class: &str, target: &str, on: &str| {
+            let (field, store) = if class == "Store" {
+                ("@Shadow private java.util.Set<?> tags;", "tags = null;")
+            } else {
+                ("", "")
+            };
             format!(
                 "package demo; import org.spongepowered.asm.mixin.*; \
                  import org.spongepowered.asm.mixin.injection.*; \
                  import org.spongepowered.asm.mixin.injection.callback.*; \
-                 @Mixin(targets = \"{}\") public class {class} {{ \
+                 @Mixin(targets = \"{}\") public class {class} {{ {field} \
                  @Inject(method = \"{on}\", at = @At(\"HEAD\")) \
-                 private void h(CallbackInfo ci) {{}} }}",
+                 private void h(CallbackInfo ci) {{ {store} }} }}",
                 target.replace('/', ".")
             )
         };
@@ -591,6 +722,24 @@ mod tests {
             ("InHand", LIVING, IN_HAND, (false, false)),
             ("Typed", TYPED[1], IS.0, (true, false)),
             ("Instance", TYPED[0], IS.0, (true, false)),
+            (
+                "Bind",
+                "net/minecraft/core/Holder$Reference",
+                "bindTags",
+                (true, true),
+            ),
+            (
+                "Tag",
+                ITEM_STACK,
+                "is(Lnet/minecraft/tags/TagKey;)Z",
+                (true, true),
+            ),
+            (
+                "Store",
+                "net/minecraft/core/Holder$Reference",
+                "bindValue",
+                (true, true),
+            ),
             ("Tick", LIVING, "baseTick", (true, true)),
         ];
         let sources = cases.map(|(class, target, on, _)| {
@@ -619,10 +768,13 @@ mod tests {
                 .as_ref()
                 .and_then(|read| is(&mut host, read, item("minecraft:bread")));
             assert_eq!((read.is_some(), same == Some(true)), expected, "{class}");
-            host.set_game_event_firing(Some(click(Some([stack("minecraft:bread", 2), None]))));
+            host.set_game_event_firing(Some(tagged_click(false, true)));
+            let read = in_hand(&mut host, "2.1", "MAIN_HAND");
+            assert_eq!(read.is_some(), expected.0, "{class}");
+            let answer = read.and_then(|read| member(&mut host, &read, axes()));
             assert_eq!(
-                in_hand(&mut host, "2.1", "MAIN_HAND").is_some(),
-                expected.0,
+                answer,
+                (class == "Tick").then_some(Value::Int(1)),
                 "{class}"
             );
         }
