@@ -92,6 +92,7 @@ impl Drop for Returned {
 /// Run `call`, which enters mod code once: an entrypoint, a listener, a task, a command. More than
 /// one entry must not share a `mod_call`, since the host may use the first one's answer in between.
 pub(crate) fn mod_call<R>(call: impl FnOnce() -> R) -> R {
+    super::stack_window::entering_mod_code();
     let running = RETURNS.fetch_add(1, Ordering::AcqRel) + 1;
     let _restore = Restore(CALLS.replace(Calls { running, caller: 0 }));
     let _returned = Returned;
@@ -110,9 +111,14 @@ pub(crate) fn native_body<R>(body: impl FnOnce() -> R) -> R {
     body()
 }
 
-#[cfg(test)]
 pub(crate) fn running_mod_call() -> u64 {
     CALLS.get().running
+}
+
+/// Whether the [`mod_call`] `run` runs now, or called the native running now.
+pub(super) fn called_by(run: u64) -> bool {
+    let calls = CALLS.get();
+    calls.running == run || calls.caller == run
 }
 
 /// What was skipped so far: a call that was counted or refused is one the game would have run.

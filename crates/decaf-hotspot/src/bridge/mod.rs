@@ -302,7 +302,7 @@ pub struct State {
     server_stopped: bool,
     /// The event stacks made for the running listener, while one that keeps none runs
     /// (`stack_window`).
-    stack_window: Option<Vec<i64>>,
+    stack_window: Option<stack_window::Made>,
     /// The listener call that may read its firing's weapon files (`weapon_files.rs`).
     weapon_window: Option<weapon_files::Window>,
     level_view_owner: Option<jni::objects::WeakRef>,
@@ -6260,6 +6260,7 @@ impl State {
         // every use (docs/hotspot/bridge.md, "Placeholders"), or is refused here, at
         // its return, when its declared type cannot have one. This is the one choke
         // point for host values going out.
+        self.stack_crosses(&value);
         if placeholder_call(&value).is_some() {
             return self.encode_placeholder(env, value, ty, false);
         }
