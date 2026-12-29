@@ -659,9 +659,23 @@ set `DECAF_FABRIC_PRODUCTION_CLIENT=play`. This also declares
 `fabric.client.gametest.disableJoinAsyncStackTraces` absent. A conflicting VM
 property, even an empty string, stops startup. The report lists all six
 inputs in `fabric_client_unset`. The profile has a distinct cache key,
-leaves `user.dir` and other unspecified launcher settings counted, and
+counts unspecified launcher settings such as `user.dir` by default, and
 keeps writes to each declared key counted. Use the narrower production
 profile when only the original two inputs are known.
+
+If the reference launcher starts the client in its game directory, add
+`--fabric-client-game-cwd` once to `run --kind fabric-client` with either client profile.
+For Sunrise, set `DECAF_FABRIC_CLIENT_GAME_CWD=1` with
+`DECAF_FABRIC_PRODUCTION_CLIENT=1` or `play`. Leave the variable unset or set it to
+`0` if the working directory differs or is unknown. The caller supplies this fact.
+Decaf never reads or displays the host working directory.
+
+With this declaration, a direct `System.getProperty("user.dir")` with or without a
+default returns the virtual `/horizon/game` that `getGameDir` names. The report includes
+`"fabric_client_game_cwd": true` and the cache key changes. Reads through
+`System.getProperties()` or parent libraries and writes to the property stay counted.
+A counted write makes subsequent direct reads count too. The declaration does not
+change file paths or permissions.
 
 Loader 0.20.1 selects all 198 roots on this side. Its `Hooks.startClient`
 requests `main` followed by `client`. A declaration in the plan alone

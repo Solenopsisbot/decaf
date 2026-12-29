@@ -102,6 +102,7 @@ pub struct Plan {
     config_key: Option<String>,
     production_client: bool,
     play_client: bool,
+    client_game_cwd: bool,
     client_version: Option<crate::fabric_config::ClientVersion>,
     /// Whether `minecraft`'s names root was made from the verified client jar
     /// (`builtin_roots.rs`).
@@ -277,6 +278,7 @@ impl Plan {
             config_key: self.config_key.clone(),
             production_client: self.production_client,
             play_client: self.play_client,
+            client_game_cwd: self.client_game_cwd,
             client_version: self.client_version.clone(),
             client_game_names: self.client_game_names,
             install_view: self.install_view.clone(),
@@ -448,7 +450,7 @@ impl Plan {
                 "([Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;",
                 "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;",
                 "[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;",
-                "ZZZZZZ[Ljava/lang/String;[B[Ljava/lang/String;[B)V"
+                "ZZZZZZ[Ljava/lang/String;[B[Ljava/lang/String;[BZ)V"
             ),
             &[
                 JValue::Object(&jars),
@@ -473,6 +475,7 @@ impl Plan {
                 JValue::Object(&version),
                 JValue::Object(&launch),
                 JValue::Object(&view),
+                JValue::Bool(u8::from(self.client_game_cwd)),
             ],
         )
         .map_err(|_| crate::java_error(env))?;
@@ -2107,6 +2110,7 @@ fn resolve(
             config_key: config.cache_key(),
             production_client: config.production_client,
             play_client: config.play_client,
+            client_game_cwd: config.client_game_cwd,
             client_version,
             client_game_names,
             install_view,

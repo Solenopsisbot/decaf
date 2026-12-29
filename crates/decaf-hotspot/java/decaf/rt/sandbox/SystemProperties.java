@@ -85,6 +85,13 @@ public final class SystemProperties {
     private static volatile boolean neoforgeLaunch;
     private static volatile boolean productionClient;
     private static volatile boolean playClient;
+    /**
+     * {@code --fabric-client-game-cwd}: the reference launcher starts this production client in
+     * its game folder. Only {@code System.getProperty("user.dir")} asks this. Every other table
+     * still has the key as launch-counted, so writes, {@code getProperties()} and library reads
+     * keep their counts.
+     */
+    private static volatile boolean clientGameCwd;
 
     static boolean clientPlayLaunch() {
         return playClient;
@@ -327,10 +334,16 @@ public final class SystemProperties {
      * the two base keys. The play profile adds PLAY_UNSET. Called once per launch, after {@link #reset()}.
      */
     public static void useLaunchModel(String model) {
+        useLaunchModel(model, false);
+    }
+
+    /** {@link #useLaunchModel(String)}, with {@link #clientGameCwd} for a production client. */
+    public static void useLaunchModel(String model, boolean gameCwd) {
         stockFabricServer = "fabric-server".equals(model);
         neoforgeLaunch = "neoforge".equals(model);
         playClient = "fabric-play-client".equals(model);
         productionClient = playClient || "fabric-production-client".equals(model);
+        clientGameCwd = gameCwd && productionClient;
         if (playClient) {
             for (String key : PLAY_UNSET) {
                 if (System.getProperty(key) != null) {
@@ -380,6 +393,11 @@ public final class SystemProperties {
     /** True for a (b1) fixed key or an explicit Fabric launch option. */
     static boolean isStockFixed(String key) {
         return key != null && launchFixed.containsKey(key);
+    }
+
+    /** Whether {@code System.getProperty(key)} answers the declared client working directory. */
+    static boolean isClientGameCwd(String key) {
+        return clientGameCwd && "user.dir".equals(key);
     }
 
     /** (b3) True iff {@code key} is launch-/host-dependent or JVM-cached (reads and writes both count). */
@@ -592,6 +610,7 @@ public final class SystemProperties {
         neoforgeLaunch = false;
         productionClient = false;
         playClient = false;
+        clientGameCwd = false;
         launchFixed = STOCK_FIXED;
         List<State> active;
         synchronized (STATES) {
@@ -831,6 +850,10 @@ public final class SystemProperties {
                 case "getProperty" -> {
                     String key = (String) args[0];
                     checkKey(key);
+                    if (!state.taint.isTainted(key) && isClientGameCwd(key)) {
+                        // The virtual game folder, never the host's directory.
+                        yield STOCK_FIXED.get(key);
+                    }
                     if (state.taint.isTainted(key) || isLaunchCounted(key)) {
                         yield Boundary.counted(owner, name, desc, String.class);
                     }
