@@ -3763,7 +3763,30 @@ impl StdHost {
         [
             "net/minecraft/core/registries/codec/RegistryCodecs",
             "net/minecraft/core/registries/codec/RegistryFixedCodec",
+            // DFU 10.0.21. The parent byte pins exclude library drift, but cannot
+            // see edits that Fabric would apply. Check the default implementations,
+            // the wrappers they construct and the bases those constructors call.
             "com/mojang/serialization/Codec",
+            "com/mojang/serialization/Encoder",
+            "com/mojang/serialization/Decoder",
+            "com/mojang/serialization/MapCodec",
+            "com/mojang/serialization/MapCodec$2",
+            "com/mojang/serialization/MapEncoder",
+            "com/mojang/serialization/MapDecoder",
+            "com/mojang/serialization/MapEncoder$Implementation",
+            "com/mojang/serialization/MapDecoder$Implementation",
+            "com/mojang/serialization/CompressorHolder",
+            "com/mojang/serialization/Compressable",
+            "com/mojang/serialization/Keyable",
+            "com/mojang/serialization/codecs/FieldEncoder",
+            "com/mojang/serialization/codecs/FieldDecoder",
+            "com/mojang/serialization/codecs/OptionalFieldCodec",
+            "com/mojang/serialization/codecs/ListCodec",
+            // CompressorHolder creates this initially empty cache.
+            "it/unimi/dsi/fastutil/objects/Object2ObjectArrayMap",
+            "it/unimi/dsi/fastutil/objects/AbstractObject2ObjectMap",
+            "it/unimi/dsi/fastutil/objects/AbstractObject2ObjectFunction",
+            "it/unimi/dsi/fastutil/objects/ObjectArrays",
         ]
         .into_iter()
         .all(|class| self.game_class_untargeted(class))
@@ -9162,39 +9185,61 @@ mod tests {
 
     #[test]
     fn fixed_holder_checks_the_factory_and_inherited_defaults() {
-        const FACTORY: &str = "net/minecraft/core/registries/codec/RegistryCodecs";
         const FIXED: &str = "net/minecraft/core/registries/codec/RegistryFixedCodec";
         let cases = [
-            ("FixedFactory", FACTORY, "holder", false),
-            ("FixedCreate", FIXED, "create", false),
-            ("FixedDefault", FIXED, "fieldOf", false),
             (
-                "CodecDefault",
-                "com/mojang/serialization/Codec",
-                "listOf",
-                false,
-            ),
-            (
-                "OtherCodec",
-                "net/minecraft/util/ExtraCodecs",
+                "net/minecraft/core/registries/codec/RegistryCodecs",
                 "holder",
-                true,
             ),
+            (FIXED, "create"),
+            (FIXED, "fieldOf"),
+            ("com/mojang/serialization/Codec", "listOf"),
+            ("com/mojang/serialization/Encoder", "fieldOf"),
+            ("com/mojang/serialization/Decoder", "fieldOf"),
+            ("com/mojang/serialization/MapCodec", "of"),
+            ("com/mojang/serialization/MapCodec$2", "<init>"),
+            (
+                "com/mojang/serialization/MapDecoder$Implementation",
+                "<init>",
+            ),
+            (
+                "com/mojang/serialization/MapEncoder$Implementation",
+                "<init>",
+            ),
+            ("com/mojang/serialization/CompressorHolder", "<init>"),
+            ("com/mojang/serialization/codecs/FieldEncoder", "<init>"),
+            ("com/mojang/serialization/codecs/FieldDecoder", "<init>"),
+            ("com/mojang/serialization/codecs/ListCodec", "<init>"),
+            (
+                "com/mojang/serialization/codecs/OptionalFieldCodec",
+                "<init>",
+            ),
+            (
+                "it/unimi/dsi/fastutil/objects/Object2ObjectArrayMap",
+                "<init>",
+            ),
+            ("net/minecraft/util/ExtraCodecs", "holder"),
         ];
-        let Some(classes) = classes(&cases.map(|(name, target, method, _)| {
+        let sources: Vec<_> = cases.iter().enumerate().map(|(i, (target, method))| {
+            let name = format!("HolderHook{i}");
             mixin(
-                name,
+                &name,
                 &target.replace('/', "."),
                 &format!(
                     "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
                 ),
             )
-        })) else {
+        }).collect();
+        let Some(classes) = classes(&sources) else {
             return;
         };
-        for (name, target, _, exact) in cases {
-            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
-            assert_eq!(host.fixed_holder_codec_exact(), exact, "{name}");
+        for (i, (target, _)) in cases.into_iter().enumerate() {
+            let host = host(&classes, &[(&format!("demo/HolderHook{i}"), target)]);
+            assert_eq!(
+                host.fixed_holder_codec_exact(),
+                target == "net/minecraft/util/ExtraCodecs",
+                "{target}"
+            );
         }
         assert!(StdHost::new().fixed_holder_codec_exact());
         let mut pending = StdHost::new();
