@@ -130,7 +130,7 @@ fn check_inputs(farmers_delight: &Path, shims: &Path) {
         .unwrap_or_else(|why| panic!("INPUT: {}: {why}", farmers_delight.display()));
     for (class, digest) in CLASSES {
         let mut bytes = Vec::new();
-        zip.by_name(&format!("{}.class", class.replace('.', '/')))
+        zip.by_name(&format!("{}.class", class.replace('.', "/")))
             .unwrap_or_else(|why| panic!("INPUT: {class}: {why}"))
             .read_to_end(&mut bytes)
             .unwrap();
