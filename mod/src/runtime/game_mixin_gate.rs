@@ -4255,20 +4255,38 @@ impl StdHost {
     /// `Absent`: true; `Pending`: false.
     pub fn heightmap_codec_kept(&self) -> bool {
         const TYPES: &str = "net/minecraft/world/level/levelgen/Heightmap$Types";
-        const NAMES: &str = "net/minecraft/util/StringRepresentable";
         self.game_static_final_kept(TYPES, "CODEC", "Lcom/mojang/serialization/Codec;")
-            && [
-                (
-                    "fromEnum",
-                    "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
-                ),
-                (
-                    "fromEnumWithMapping",
-                    "(Ljava/util/function/Supplier;Ljava/util/function/Function;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
-                ),
-            ]
-            .into_iter()
-            .all(|(name, descriptor)| self.game_method_unselected(NAMES, name, descriptor))
+            && self.enum_codec_defaults_kept()
+    }
+
+    /// Whether `CraftingBookCategory.CODEC` still holds a non-null codec whose registration
+    /// defaults are DFU's own. In 26.3 (javap) `<clinit>` 70..78 stores the `EnumCodec` that
+    /// `StringRepresentable.fromEnum` makes. The class has no pinned dataflow, so
+    /// [`Self::game_static_exact`] refuses every Mixin with code in its initializer.
+    /// `Absent`: true; `Pending`: false.
+    pub fn crafting_category_codec_kept(&self) -> bool {
+        const CATEGORY: &str = "net/minecraft/world/item/crafting/CraftingBookCategory";
+        self.game_static_exact(CATEGORY, "CODEC", "Lcom/mojang/serialization/Codec;")
+            && self.enum_codec_defaults_kept()
+    }
+
+    /// Whether `StringRepresentable.fromEnum` still makes an `EnumCodec` with DFU's own defaults:
+    /// no selected game Mixin has code in the two factory methods or targets the codec's classes.
+    /// `Absent`: true; `Pending`: false.
+    fn enum_codec_defaults_kept(&self) -> bool {
+        const NAMES: &str = "net/minecraft/util/StringRepresentable";
+        [
+            (
+                "fromEnum",
+                "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
+            ),
+            (
+                "fromEnumWithMapping",
+                "(Ljava/util/function/Supplier;Ljava/util/function/Function;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
+            ),
+        ]
+        .into_iter()
+        .all(|(name, descriptor)| self.game_method_unselected(NAMES, name, descriptor))
             // A merged method or an added interface could replace the default.
             && [
                 "net/minecraft/util/StringRepresentable$EnumCodec",
@@ -9409,6 +9427,108 @@ mod tests {
         let mut unseen = StdHost::new();
         unseen.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
         assert!(!exact(&unseen));
+    }
+
+    /// `CraftingBookCategory.CODEC` keeps DFU's defaults while no Mixin could store another codec,
+    /// change the factory or give the codec's classes their own method, and none may be unseen.
+    #[test]
+    fn crafting_category_codec_survives_only_mixins_off_its_factory() {
+        const CATEGORY: &str = "net/minecraft/world/item/crafting/CraftingBookCategory";
+        const NAMES: &str = "net/minecraft/util/StringRepresentable";
+        const ENUM: &str = "net/minecraft/util/StringRepresentable$EnumCodec";
+        const BASE: &str = "net/minecraft/util/StringRepresentable$StringRepresentableCodec";
+        const CODEC: &str = "com/mojang/serialization/Codec";
+        let on = |name: &str, target: &str, body: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!("public class {name} {body}"),
+            )
+        };
+        let hook = |name: &str, method: &str| {
+            on(
+                name,
+                NAMES,
+                &format!(
+                    "{{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        };
+        let own = "{ public Object fieldOf(String name) { return null; } }";
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            mixin(
+                "CategoryReader",
+                &CATEGORY.replace('/', "."),
+                "public interface CategoryReader { @Accessor(\"STREAM_CODEC\") Object demo$get(); }",
+            ),
+            mixin(
+                "CategorySetter",
+                &CATEGORY.replace('/', "."),
+                "public interface CategorySetter { @Mutable @Accessor(\"CODEC\") static void demo$set(com.mojang.serialization.Codec codec) { throw new AssertionError(); } }",
+            ),
+            on(
+                "CategoryMutable",
+                CATEGORY,
+                "{ @Shadow @Mutable @Final public static com.mojang.serialization.Codec CODEC; }",
+            ),
+            on(
+                "CategoryStore",
+                CATEGORY,
+                "{ @Shadow public static com.mojang.serialization.Codec CODEC;\n\
+                 @Inject(method = \"<clinit>\", at = @At(\"RETURN\")) private static void hook(CallbackInfo ci) { CODEC = null; } }",
+            ),
+            hook("CategoryFactory", "fromEnum"),
+            hook("CategoryMapping", "fromEnumWithMapping"),
+            hook("CategoryLookup", "createNameLookup"),
+            on("CategoryEnumOwn", ENUM, own),
+            on("CategoryBaseOwn", BASE, own),
+            on("CategoryCodecOwn", CODEC, own),
+        ]) else {
+            return;
+        };
+        for (name, target, kept) in [
+            ("CategoryReader", CATEGORY, true),
+            ("CategorySetter", CATEGORY, false),
+            ("CategoryMutable", CATEGORY, false),
+            ("CategoryStore", CATEGORY, false),
+            ("CategoryFactory", NAMES, false),
+            ("CategoryMapping", NAMES, false),
+            // It runs in the factory, but cannot change which class the factory makes.
+            ("CategoryLookup", NAMES, true),
+            ("CategoryEnumOwn", ENUM, false),
+            ("CategoryBaseOwn", BASE, false),
+            ("CategoryCodecOwn", CODEC, false),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.crafting_category_codec_kept(), kept, "{name}");
+        }
+        // Every selected Mixin has to pass, not one of them.
+        assert!(
+            !host(
+                &classes,
+                &[
+                    ("demo/CategoryReader", CATEGORY),
+                    ("demo/CategoryEnumOwn", ENUM)
+                ],
+            )
+            .crafting_category_codec_kept()
+        );
+        assert!(StdHost::new().crafting_category_codec_kept());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.crafting_category_codec_kept());
+        for unseen in [CATEGORY, NAMES, ENUM, BASE, CODEC] {
+            let mut selection =
+                Selection::build(&BTreeMap::new(), Vec::new(), &|name| classes.get(name));
+            selection.mark_incomplete(&[unseen.to_owned()].into());
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            assert!(!host.crafting_category_codec_kept(), "{unseen}");
+        }
     }
 
     /// C2ME's Mixin replaces the field and passes by its bytes alone, never by its name, and only

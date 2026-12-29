@@ -20872,6 +20872,87 @@ fn slot_display_codec_admits_only_its_lazy_declarations() {
     });
 }
 
+/// JEI's `JeiShapedRecipe.CODEC`: `CraftingBookCategory.CODEC` as a field that defaults to `MISC`,
+/// beside the counted pattern and display codecs (JEI's result codec is left out). Each read
+/// counts, and only DFU's lazy constructors can hold the unknown codec. No Mixin is selected here.
+#[test]
+fn crafting_category_codec_admits_only_its_lazy_declarations() {
+    const CATEGORY: &str = "net.minecraft.world.item.crafting.CraftingBookCategory";
+    const PATTERN: &str = "net.minecraft.world.item.crafting.ShapedRecipePattern";
+    const SLOT: &str = "net.minecraft.world.item.crafting.display.SlotDisplay";
+    let member = "crafting/CraftingBookCategory#CODEC";
+    registration_probe("crafting-category", |launch, facts| {
+        let dir = surface().dir.join("crafting-category");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let read = format!("Codec<Object> codec = (Codec<Object>) (Codec) {CATEGORY}.CODEC;");
+        let result = launch(
+            "category_record",
+            &format!(
+                r#"
+            record Shaped(String group, {CATEGORY} category, {PATTERN} pattern, List<{SLOT}> displays) {{
+                Shaped {{ if (true) throw new AssertionError("eager record"); }}
+            }}
+            MapCodec<Shaped> shaped = RecordCodecBuilder.mapCodec(i -> i.group(
+                    Codec.STRING.optionalFieldOf("group", "").forGetter(Shaped::group),
+                    {CATEGORY}.CODEC.fieldOf("category").orElse({CATEGORY}.MISC).forGetter(Shaped::category),
+                    {PATTERN}.MAP_CODEC.forGetter(Shaped::pattern),
+                    Codec.list({SLOT}.CODEC).fieldOf("display").forGetter(Shaped::displays))
+                    .apply(i, Shaped::new));
+            if (shaped == null) throw new AssertionError("record");
+            MapCodec<{CATEGORY}> category = {CATEGORY}.CODEC.fieldOf("category").orElse({CATEGORY}.MISC);
+            if (!category.keys(JavaOps.INSTANCE).toList().equals(List.of("category")))
+                throw new AssertionError("keys");
+            // DFU answers an absent field without reading the element codec.
+            if (category.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != {CATEGORY}.MISC)
+                throw new AssertionError("absent");"#
+            ),
+            facts,
+        );
+        assert_registration(
+            "category_record",
+            &result,
+            None,
+            &[
+                (member, 2),
+                ("crafting/ShapedRecipePattern#MAP_CODEC", 1),
+                ("crafting/display/SlotDisplay#CODEC", 1),
+            ],
+        );
+        for (name, code, surface) in [
+            ("name", "codec.toString();", facts),
+            ("decode", "codec.parse(JavaOps.INSTANCE, \"misc\");", facts),
+            (
+                "encode",
+                "codec.encodeStart(JavaOps.INSTANCE, null);",
+                facts,
+            ),
+            // `orElse` replaces an error, never the refusal of a present value.
+            (
+                "present",
+                "codec.fieldOf(\"m\").orElse(null).codec().parse(JavaOps.INSTANCE, Map.of(\"m\", \"misc\"));",
+                facts,
+            ),
+            (
+                "element",
+                "codec.listOf().parse(JavaOps.INSTANCE, List.of(\"misc\"));",
+                facts,
+            ),
+            ("map", "codec.xmap(x -> x, x -> x);", facts),
+            ("default", "codec.optionalFieldOf(\"m\", 1);", facts),
+            ("or_else", "codec.orElse(1);", facts),
+            ("unpinned", "codec.fieldOf(\"m\");", changed.as_path()),
+        ] {
+            let name = format!("category_{name}");
+            let report = launch(&name, &format!("{read} {code}"), surface);
+            assert_registration(&name, &report, Some(member), &[(member, 1)]);
+        }
+    });
+}
+
 /// Lithostitched's modifiers from `RemoveStructureSetEntriesModifier` on: records over six more
 /// game codecs. Each read counts, and only DFU's lazy constructors can hold the unknown codec.
 /// `Codec.list` and `Codec.dispatchedMap` store theirs, so those two fields need no permission.

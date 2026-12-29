@@ -229,7 +229,14 @@ Farmer's Delight builds its cooking pot recipe display with the same three lazy 
 the registry's by-name codec. Each read still counts. Names, mappings, defaults and operations
 that need actual slot data refuse. The field must pass `game_static_exact`.
 
-The same initializer builds `SlotDisplay.STREAM_CODEC` with `ByteBufCodecs.registry` followed
+`CraftingBookCategory.CODEC` (JEI's `JeiShapedRecipe`) admits the same three lazy operations and
+nothing else. JEI calls `fieldOf("category")` and gives the resulting field a default itself. In
+26.3, the initializer stores the `EnumCodec` from `StringRepresentable.fromEnum`. Each read still
+counts. Names, mappings, defaults on the codec and data refuse. The permission needs
+`StdHost::crafting_category_codec_kept`: the field passes `game_static_exact`, and no selected Mixin
+has code in the two factory methods or targets the codec's classes.
+
+The same `SlotDisplay` initializer builds `SlotDisplay.STREAM_CODEC` with `ByteBufCodecs.registry` followed
 by `StreamCodec.dispatch`. The registry codec (`ByteBufCodecs$32`) inherits that method, which
 creates a `StreamCodec$6`. On the pinned surface we check the field, both classes, the factory
 and the stream interface for Mixin changes. This gives the static object its identity and class

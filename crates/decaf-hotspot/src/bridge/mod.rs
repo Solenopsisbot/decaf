@@ -7390,10 +7390,16 @@ impl State {
         let pool_element = field.owner
             == "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement"
             && field.name == "CODEC";
+        // CraftingBookCategory 70..78 stores fromEnum's EnumCodec. JEI's
+        // JeiShapedRecipe wraps it as a field and defaults that field itself.
+        let crafting_category = field.owner
+            == "net/minecraft/world/item/crafting/CraftingBookCategory"
+            && field.name == "CODEC";
         // The other two are RegistryCodecs.holder and holderSet over DIRECT_CODEC
         // (11..32): a RegistryFileCodec and a HolderSetCodec, as in Biome.
         let declaration = biome
             || pool_element
+            || crafting_category
             || number_providers && matches!(field.name, "DIRECT_CODEC" | "CODEC" | "LIST_CODEC")
             || matches!(
                 (field.owner, field.name),
@@ -7479,6 +7485,10 @@ impl State {
         } else if pool_element {
             // The same holds with C2ME's lock around the codec and without it.
             self.backend.host().game_pool_element_codec_kept()
+        } else if crafting_category {
+            // The field, the factory and the codec's classes, for a Mixin on
+            // any of them could bring another codec or an override.
+            self.backend.host().crafting_category_codec_kept()
         } else {
             (declaration || compound || unit)
                 && self
