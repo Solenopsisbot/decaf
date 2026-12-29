@@ -1838,6 +1838,11 @@ or null. No Mixin may have code in it. With an identifier, no Mixin but the thre
 code in `getNamespace`, `getPath` or the constructor, or store either string. A counted argument still counts, and so
 does the call on NeoForge.
 
+`TagKey.streamCodec` (`tag_key_stream_factory_exact`) reads `Identifier.STREAM_CODEC`. The initializer stores it as
+`STRING_UTF8.map(parse, toString)`, which runs neither function. None of the three on `Identifier` in the table has code
+in the initializer or can store the field, so their pinned files leave the codec's construction alone whether or not a
+plugin lets them apply. Any other Mixin on `Identifier` goes by the class-level rule. Encoding and decoding still count.
+
 The entity build path requires registry sync to delay the freeze through the current
 main, client or server entrypoint (`State::entity_types_open`). Other phases count as
 `registry_phase`. This does not change any other registry's window.

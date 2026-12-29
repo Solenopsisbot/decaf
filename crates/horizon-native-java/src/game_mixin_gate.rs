@@ -4426,9 +4426,41 @@ impl StdHost {
         const TAG: &str = "net/minecraft/tags/TagKey";
         self.game_method_exact(TAG, "streamCodec", "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;")
             && self.game_method_exact(TAG, "lambda$streamCodec$0", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/tags/TagKey;")
-            && self.game_static_exact("net/minecraft/resources/Identifier","STREAM_CODEC","Lnet/minecraft/network/codec/StreamCodec;")
+            && self.identifier_stream_codec_exact()
             && self.game_class_exact("net/minecraft/network/codec/StreamCodec")
             && self.game_class_exact("net/minecraft/network/codec/StreamCodec$4")
+    }
+
+    /// Whether `Identifier.STREAM_CODEC` is still the codec 26.3's `<clinit>` 42..60 stores
+    /// (javap): `ByteBufCodecs.STRING_UTF8.map(Identifier::parse, Identifier::toString)`, which
+    /// only captures the two functions. [`Self::game_static_exact`] has no facts for `Identifier`,
+    /// so there any `@Overwrite`, injector or `@Mutable` shadow counts. The Mixins of
+    /// [`crate::helper_mixins::BUILD_PINS`] on the class pass here by the content of their files
+    /// and of the code they run: C2ME's cached `toString`, its added `getStringBytes`, and
+    /// ModernFix's pool of equal strings at the end of `<init>`. None has code in `<clinit>` or
+    /// names the field, so it does not matter which of them a config plugin lets apply. Reading or
+    /// writing with the codec stays counted. `Absent`: true; `Pending`: false.
+    fn identifier_stream_codec_exact(&self) -> bool {
+        const FIELD: &str = "STREAM_CODEC";
+        const DESCRIPTOR: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+        let id = crate::host_ids::IDENTIFIER;
+        self.game_static_exact(id, FIELD, DESCRIPTOR)
+            || self.game_static_final_kept(id, FIELD, DESCRIPTOR)
+                && self.possible_mixins(id).is_some_and(|mixins| {
+                    mixins.iter().all(|m| {
+                        static_safe(m, id, FIELD, DESCRIPTOR, None, ExpressionRule::Each)
+                            || matches!(m.summary.mixin.as_str(),
+                                "com/ishland/c2me/opts/allocs/mixin/MixinIdentifier"
+                                | "com/ishland/c2me/rewrites/chunk_serializer/mixin/IdentifierMixin"
+                                | "org/embeddedt/modernfix/common/mixin/perf/deduplicate_location/MixinIdentifier"
+                            ) && crate::registry_paths::known(
+                                crate::helper_mixins::BUILD_PINS,
+                                self,
+                                id,
+                                &m.summary.mixin,
+                            )
+                    })
+                })
     }
 
     /// Whether `EntityTypeTest.forClass(Class)` and the `EntityTypeTest$1` it makes run as in 26.3
@@ -10374,6 +10406,160 @@ mod tests {
         for (name, target, _, exact) in targets {
             let h = host(&classes, &[(&format!("demo/{name}"), target)]);
             assert_eq!(h.tag_key_stream_factory_exact(), exact, "{name}");
+        }
+    }
+
+    /// The pack's own files on `Identifier` and `TagKey`, in every set a config plugin could leave,
+    /// then the same launch with one thing about it changed.
+    #[test]
+    #[ignore = "requires the Fabric 198 mod jars in DECAF_FACTORY_HELPER_JARS"]
+    fn the_packs_mixins_leave_the_tag_key_stream_codec() {
+        use crate::helper_mixins::tests::{launch_with, pack_files, row};
+        use crate::helper_mixins::{BUILD_PINS, Pin};
+        const ID: &str = "net/minecraft/resources/Identifier";
+        const TAG: &str = "net/minecraft/tags/TagKey";
+        const C2ME: (&str, &str) = ("com/ishland/c2me/opts/allocs/mixin/MixinIdentifier", ID);
+        const MODERNFIX: (&str, &str) = (
+            "org/embeddedt/modernfix/common/mixin/perf/deduplicate_location/MixinIdentifier",
+            ID,
+        );
+        const FABRIC: (&str, &str) = ("net/fabricmc/fabric/mixin/tag/convention/TagKeyMixin", TAG);
+        const MRU: (&str, &str) = ("cc/cassian/mru/mixin/TagKeyMixin", TAG);
+        const POOL: &str = "org/embeddedt/modernfix/dedup/DeduplicationCache";
+        // Only to read these two from the jars by hash. The gate has no pin for them.
+        const TAG_FILES: &[Pin] = &[
+            Pin {
+                target: TAG,
+                mixin: FABRIC.0,
+                sha256: "9b82247c921c7f87a2de8822e0e5583c705d5e15dc56d538c48de8b1a8756246",
+                declared: &[],
+                used: &[(
+                    "net/fabricmc/fabric/api/tag/FabricTagKey",
+                    "b4bc5ae199eebdfe334bd715915997e255bec7ff8e4bf98ca747270fa8302b7e",
+                )],
+                refmap: None,
+                opened: None,
+            },
+            Pin {
+                target: TAG,
+                mixin: MRU.0,
+                sha256: "594c07d3e46c28876b81ea973930242f141f26cf9a06e9ba0d4f9cbea55be5ce",
+                declared: &[],
+                used: &[(
+                    "cc/cassian/mru/util/Identifiable",
+                    "0c46d9400e0cccfbd442ef16a6a4a080782a01d86fecc001fcd20da6f2cf71e9",
+                )],
+                refmap: None,
+                opened: None,
+            },
+        ];
+        type Files = BTreeMap<String, Vec<u8>>;
+        // The warm launch reads the same proof back.
+        let launch = |files: &Files, selected: &[(&str, &str)], rows: &[String]| {
+            launch_with(files, selected, rows, |selection| {
+                *selection = Selection::from_bytes(&selection.to_bytes()).unwrap();
+            })
+        };
+        let mut files = pack_files(BUILD_PINS);
+        files.extend(pack_files(TAG_FILES));
+        let mut edits: Vec<_> = BUILD_PINS
+            .iter()
+            .filter(|pin| pin.target == ID)
+            .map(|pin| (pin.mixin, pin.target))
+            .collect();
+        assert!(edits.len() == 3 && edits.contains(&C2ME) && edits.contains(&MODERNFIX));
+        edits.extend([FABRIC, MRU]);
+        for vote in ["1", "0", "early"] {
+            for set in 0_usize..1 << edits.len() {
+                let selected: Vec<_> = edits
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| (set >> at) & 1 == 1)
+                    .map(|(_, &edit)| edit)
+                    .collect();
+                let rows: Vec<_> = selected.iter().map(|&edit| row(vote, edit)).collect();
+                let host = launch(&files, &selected, &rows);
+                assert!(host.tag_key_stream_factory_exact(), "{vote} {selected:?}");
+                // The class-level rule alone counts every one of them on `Identifier`.
+                assert_eq!(
+                    host.game_static_exact(
+                        ID,
+                        "STREAM_CODEC",
+                        "Lnet/minecraft/network/codec/StreamCodec;"
+                    ),
+                    selected.iter().all(|(_, target)| *target != ID),
+                    "{vote} {selected:?}"
+                );
+            }
+        }
+
+        // What the pack's launch selects: ModernFix's plugin decision alone is not certain.
+        let selected = [C2ME, MODERNFIX, FABRIC, MRU];
+        let rows = [
+            row("1", C2ME),
+            row("0", MODERNFIX),
+            row("1", FABRIC),
+            row("1", MRU),
+        ];
+        let exact = |files: &Files, more: &[(&str, &str)], other: &[String]| {
+            let selected: Vec<_> = selected.iter().chain(more).copied().collect();
+            let mut rows = rows.to_vec();
+            rows.extend(more.iter().map(|&edit| row("1", edit)));
+            rows.extend_from_slice(other);
+            launch(files, &selected, &rows).tag_key_stream_factory_exact()
+        };
+        assert!(exact(&files, &[], &[]));
+        // Another file under a listed name, for a Mixin and for the code it runs. Only the
+        // SourceFile text differs. Then one the launch cannot supply.
+        for name in [C2ME.0, MODERNFIX.0, POOL] {
+            let mut changed = files.clone();
+            let bytes = changed.get_mut(name).unwrap();
+            let at = bytes.windows(5).position(|w| w == b".java").unwrap();
+            bytes[at + 1] = b'J';
+            assert!(!exact(&changed, &[], &[]), "{name}");
+        }
+        let mut lost = files.clone();
+        lost.remove(POOL);
+        assert!(!exact(&lost, &[], &[]));
+        // A target the launch is not sure of, and a Mixin it names that the selection lacks.
+        assert!(!exact(&files, &[], &[format!("?\t{ID}")]));
+        assert!(!exact(&files, &[], &[row("0", ("demo/Unseen", ID))]));
+        let mut late = launch(&files, &selected, &rows);
+        assert!(late.tag_key_stream_factory_exact());
+        late.note_late_selection();
+        assert!(!late.tag_key_stream_factory_exact());
+
+        // One more Mixin beside the real ones.
+        let more = [
+            ("StreamInit", ID, "<clinit>", "static "),
+            ("StreamText", ID, "toString", ""),
+            ("StreamPool", POOL, "deduplicate", ""),
+            ("StreamTag", TAG, "streamCodec", "static "),
+        ];
+        let sources = more.map(|(name, target, method, kind)| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"RETURN\"), cancellable = true) private {kind}void edit(CallbackInfo ci) {{ ci.cancel(); }} }}"
+                ),
+            )
+        });
+        let sources: Vec<_> = sources
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let built = javac("tag-key-stream-codec", &sources).expect("the pack test requires javac");
+        files.extend(
+            built
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("demo/")),
+        );
+        assert!(exact(&files, &[], &[]));
+        for (name, target, ..) in more {
+            let edit = format!("demo/{name}");
+            assert!(files.contains_key(&edit), "{name}");
+            assert!(!exact(&files, &[(&edit, target)], &[]), "{name}");
         }
     }
 
