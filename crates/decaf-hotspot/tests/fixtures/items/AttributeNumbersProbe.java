@@ -189,6 +189,11 @@ public final class AttributeNumbersProbe {
         }
     }
 
+    /** Give {@code SkilletShapes.Runs.refused} its attribute. */
+    public static void attribute(Object holder) throws ReflectiveOperationException {
+        shape("Given").getField("attribute").set(null, holder);
+    }
+
     public static Object knockbackId() throws ReflectiveOperationException {
         return shape("Skillet").getField("KNOCKBACK_ID").get(null);
     }

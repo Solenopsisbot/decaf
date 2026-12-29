@@ -43,6 +43,11 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>This class proves no bonus. It names the field and the constant, and the bridge accepts the
  * sum only when the object in the field is that constant and the amount that arrived is that sum,
  * bit for bit.
+ *
+ * <p>Known amounts do not make a known list: a branch on a counted boolean can skip an {@code add}.
+ * So a {@code build()} is recorded only on a builder that stayed on the operand stack from
+ * {@code ItemAttributeModifiers.builder()}, through its {@code add}s, on the same code
+ * ({@link Building}, {@link #built}). {@link EquipmentLiterals} follows its builder the same way.
  */
 final class AttributeNumbers {
     static final String MODIFIER = "net/minecraft/world/entity/ai/attributes/AttributeModifier";
@@ -51,11 +56,14 @@ final class AttributeNumbers {
     private static final String MATERIAL = ToolNumbers.MATERIAL;
     private static final String MATERIAL_TYPE = "L" + MATERIAL + ";";
     private static final String GETTER = "$decaf$get$";
+    private static final String LIST = "net/minecraft/world/item/component/ItemAttributeModifiers";
+    private static final String LIST_BUILDER = LIST + "$Builder";
+    private static final String BUILD = "()L" + LIST + ";";
     private static final StackWalker WALK = StackWalker.getInstance(
             Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
 
     /** What an operand is known to be. */
-    sealed interface Operand permits Literal, Parameter, Static, Checked, Bonus, Sum, Wide, Unknown {}
+    sealed interface Operand permits Literal, Parameter, Static, Checked, Bonus, Sum, Wide, Building, Unknown {}
     record Literal(Object value) implements Operand {}
     /** The method's own declared parameter, by position. */
     record Parameter(int index) implements Operand {}
@@ -69,6 +77,8 @@ final class AttributeNumbers {
     record Sum(Operand left, Operand right) implements Operand {}
     /** An {@code f2d}. */
     record Wide(Operand number) implements Operand {}
+    /** The one reference to a list builder that only the code followed here has added to. */
+    record Building() implements Operand {}
     record Unknown() implements Operand {}
     private static final Operand UNKNOWN = new Unknown();
 
@@ -90,10 +100,15 @@ final class AttributeNumbers {
         return owner.equals(MODIFIER) && name.equals("<init>") && type.equals(MODIFIER_INIT);
     }
 
-    /** The target, or a method that could hand its material and its numbers on to it. */
+    private static boolean builds(String owner, String name, String type) {
+        return owner.equals(LIST_BUILDER) && name.equals("build") && type.equals(BUILD);
+    }
+
+    /** The target, the end of a list, or a method that could hand its material and its numbers on. */
     static boolean relevant(MemberRefEntry ref) {
         String type = ref.type().stringValue();
-        if (target(ref.owner().asInternalName(), ref.name().stringValue(), type)) return true;
+        if (target(ref.owner().asInternalName(), ref.name().stringValue(), type)
+                || builds(ref.owner().asInternalName(), ref.name().stringValue(), type)) return true;
         if (!type.startsWith("(") || !type.contains(MATERIAL_TYPE)) return false;
         for (var parameter : MethodTypeDesc.ofDescriptor(type).parameterList()) {
             String number = parameter.descriptorString();
@@ -269,13 +284,17 @@ final class AttributeNumbers {
                     boolean isStatic = call.opcode() == Opcode.INVOKESTATIC;
                     if (stack.size() < count + (isStatic ? 0 : 1)) return;
                     var arguments = List.copyOf(stack.subList(stack.size() - count, stack.size()));
+                    Operand on = isStatic ? null : stack.get(stack.size() - count - 1);
                     String constant = checkedConstant(elements, at, call);
-                    Operand result = constant != null ? new Checked(constant) : call.opcode() == Opcode.INVOKEVIRTUAL
+                    Operand result = constant != null ? new Checked(constant)
+                            : building(call, on) ? new Building() : call.opcode() == Opcode.INVOKEVIRTUAL
                             && call.owner().asInternalName().equals(MATERIAL)
                             && call.name().equalsString("attackDamageBonus") && call.type().equalsString("()F")
                             ? new Bonus(stack.getLast()) : UNKNOWN;
                     pop(stack, count + (isStatic ? 0 : 1));
-                    if (relevant(call.method())) {
+                    boolean ends = builds(call.owner().asInternalName(), call.name().stringValue(),
+                            call.type().stringValue());
+                    if (relevant(call.method()) && (!ends || on instanceof Building)) {
                         sites.put(new Site(method.methodName().stringValue(), method.methodType().stringValue(), offset),
                                 new Call(call.owner().asInternalName(), call.name().stringValue(),
                                         call.type().stringValue(),
@@ -287,6 +306,8 @@ final class AttributeNumbers {
                     switch (ins.opcode()) {
                         case DUP -> {
                             if (stack.isEmpty()) return;
+                            // Other code may add to a builder through a second reference.
+                            if (stack.getLast() instanceof Building) stack.set(stack.size() - 1, UNKNOWN);
                             stack.add(stack.getLast());
                         }
                         case POP -> {
@@ -318,6 +339,18 @@ final class AttributeNumbers {
         }
     }
 
+    /** Whether this call makes a list builder, or adds to the followed one, {@code on}, and returns it. */
+    private static boolean building(InvokeInstruction call, Operand on) {
+        String type = call.type().stringValue();
+        if (call.opcode() == Opcode.INVOKESTATIC) {
+            return !call.isInterface() && call.owner().asInternalName().equals(LIST)
+                    && call.name().equalsString("builder") && type.equals("()L" + LIST_BUILDER + ";");
+        }
+        return on instanceof Building && call.opcode() == Opcode.INVOKEVIRTUAL
+                && call.owner().asInternalName().equals(LIST_BUILDER) && call.name().equalsString("add")
+                && type.endsWith(")L" + LIST_BUILDER + ";");
+    }
+
     private static boolean pop(List<Operand> stack, int count) {
         if (stack.size() < count) return false;
         stack.subList(stack.size() - count, stack.size()).clear();
@@ -335,6 +368,28 @@ final class AttributeNumbers {
     static Object[] evidence(Object[] args) {
         ModClassLoader loader = Driver.loader;
         return loader == null ? null : loader.integerBounds.attributeNumbers.shown(args);
+    }
+
+    /**
+     * Whether the {@code build()} the bridge is answering ends a list whose every {@code add} the
+     * mod's code shows, with nothing that could have skipped one.
+     */
+    static boolean built() {
+        ModClassLoader loader = Driver.loader;
+        return loader != null && loader.integerBounds.attributeNumbers.whole();
+    }
+
+    private boolean whole() {
+        if (callers.isEmpty()) return false;
+        return WALK.walk(frames -> {
+            var above = frames.dropWhile(f -> f.getDeclaringClass() != Bridge.class)
+                    .dropWhile(f -> f.getDeclaringClass() == Bridge.class).limit(2).toList();
+            if (above.size() != 2) return false;
+            var shim = above.get(0);
+            Call call = site(above.get(1));
+            return builds(shim.getClassName().replace('.', '/'), shim.getMethodName(), shim.getDescriptor())
+                    && call != null && builds(call.owner(), call.name(), call.type());
+        });
     }
 
     private Object[] shown(Object[] args) {

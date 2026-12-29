@@ -251,11 +251,13 @@ pub(crate) enum Call<'l> {
     /// `Builder.add(...)`: `entries.add(new Entry(...)); return this` (offsets 0..19 / 0..21).
     Add {
         receiver: JObject<'l>,
+        id: i64,
         entry: &'static str,
         operands: Vec<JObject<'l>>,
     },
-    /// `Builder.build()`: `new ItemAttributeModifiers(entries.build())`.
-    Build { receiver: JObject<'l> },
+    /// `Builder.build()`: `new ItemAttributeModifiers(entries.build())`. `whole`: the mod's code
+    /// shows every `add` ([`State::list_whole`]).
+    Build { receiver: JObject<'l>, whole: bool },
     /// `Entry.<init>(holder, modifier, slot)`: `this(holder, modifier, slot,
     /// Display.attributeModifiers())`.
     DefaultEntry {
@@ -287,6 +289,36 @@ pub(super) fn counted_total(env: &mut JNIEnv) -> Result<usize, Fail> {
     retrying(env, |state, _| {
         Ok(state.backend.host().unknown_host_call_count())
     })
+}
+
+/// `Builder.add`'s `entries.add(new Entry(...))`.
+fn add_entry(
+    env: &mut JNIEnv,
+    builder: &JObject,
+    entry: &str,
+    operands: &[JObject],
+) -> Result<(), Fail> {
+    let args: Vec<_> = operands.iter().map(JValue::Object).collect();
+    // The entry's own constructor route answers or refuses its operands; a counted one would
+    // leave a field-less entry in the list.
+    let before = counted_total(env)?;
+    let made = env.new_object(ENTRY, entry, &args)?;
+    if counted_total(env)? != before {
+        return Err(Fail::Refuse("attribute modifier entry was counted".into()));
+    }
+    let entries = env.get_field(builder, "entries", LIST_BUILDER_DESC)?.l()?;
+    if entries.is_null() {
+        return Err(Fail::Refuse(
+            "attribute modifier builder lost its entries".into(),
+        ));
+    }
+    env.call_method(
+        &entries,
+        "add",
+        format!("(Ljava/lang/Object;){LIST_BUILDER_DESC}"),
+        &[JValue::Object(&made)],
+    )?;
+    Ok(())
 }
 
 /// `createAttributes` once one of its steps was counted: that step's value may stand in the
@@ -344,34 +376,22 @@ impl<'l> Call<'l> {
             }
             Self::Add {
                 receiver,
+                id,
                 entry,
                 operands,
             } => {
-                let args: Vec<_> = operands.iter().map(JValue::Object).collect();
-                // The entry's own constructor route answers or refuses its operands; a counted
-                // one would leave a field-less entry in the list.
-                let before = counted_total(env)?;
-                let made = env.new_object(ENTRY, entry, &args)?;
-                if counted_total(env)? != before {
-                    return Err(Fail::Refuse("attribute modifier entry was counted".into()));
+                let added = add_entry(env, &receiver, entry, &operands);
+                if added.is_err() {
+                    // A mod that catches the refusal must not build a list without this entry.
+                    // A Java exception may be pending, so this makes no JNI call.
+                    access(|state| {
+                        state.handles.mark_record(id, 0);
+                        Ok(())
+                    })?;
                 }
-                let entries = env
-                    .get_field(&receiver, "entries", LIST_BUILDER_DESC)?
-                    .l()?;
-                if entries.is_null() {
-                    return Err(Fail::Refuse(
-                        "attribute modifier builder lost its entries".into(),
-                    ));
-                }
-                env.call_method(
-                    &entries,
-                    "add",
-                    format!("(Ljava/lang/Object;){LIST_BUILDER_DESC}"),
-                    &[JValue::Object(&made)],
-                )?;
-                Ok(receiver)
+                added.map(|()| receiver)
             }
-            Self::Build { receiver } => {
+            Self::Build { receiver, whole } => {
                 let entries = env
                     .get_field(&receiver, "entries", LIST_BUILDER_DESC)?
                     .l()?;
@@ -394,6 +414,14 @@ impl<'l> Call<'l> {
                     return Err(Fail::Refuse(
                         "attribute modifiers record was counted".into(),
                     ));
+                }
+                if whole {
+                    retrying(env, |state, env| {
+                        if let Some(id) = state.made_record(env, &built, IAM, kind::IAM)? {
+                            state.handles.mark_known_numbers(id);
+                        }
+                        Ok(())
+                    })?;
                 }
                 #[cfg(test)]
                 if let Some(observe) = OBSERVER.get() {
@@ -870,6 +898,16 @@ impl State {
             .is_some_and(|bonus| f64::from(constant + bonus).to_bits() == amount.to_bits()))
     }
 
+    /// Whether the mod's code shows every `add` of the list whose `build()` is being answered
+    /// (`decaf.rt.AttributeNumbers`). Not asked while no counted call has answered a number or a
+    /// boolean: the record's constructor marks such a list.
+    fn list_whole(&mut self, env: &mut JNIEnv) -> Result<bool, Fail> {
+        Ok(self.backend.host().is_counted_numeric_answered()
+            && env
+                .call_static_method("decaf/rt/AttributeNumbers", "built", "()Z", &[])?
+                .z()?)
+    }
+
     /// Pass one builder its complete list for the next dispatch. An absent offer
     /// still lets the setter withdraw an earlier list. Neither case changes counts.
     pub(super) fn offer_item_attributes(
@@ -901,8 +939,9 @@ impl State {
     }
 
     /// The entries of `list`, an `ItemAttributeModifiers` these models built, in order, when every
-    /// part of every one is known. `None` when any is not: never a shorter list. An empty list is
-    /// `Some` of none. It reads fields, so it runs no code of a mod and counts nothing.
+    /// part of every one is known, and so is that no counted answer left one out
+    /// ([`Self::list_whole`]). `None` otherwise: never a shorter list. An empty list is `Some` of
+    /// none. It reads fields, so it runs no code of a mod and counts nothing.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn known_attribute_list(
         &mut self,
@@ -913,7 +952,9 @@ impl State {
             || !self.item_value_surface(env)?
             || !block_entities::selection_complete(env)
             || self.mixin_targeted(env, &ATTRIBUTE_LIST_CLASSES)?
-            || self.made_record(env, list, IAM, kind::IAM)?.is_none()
+            || !self
+                .made_record(env, list, IAM, kind::IAM)?
+                .is_some_and(|id| self.handles.known_numbers(id))
         {
             return Ok(None);
         }
@@ -1313,6 +1354,9 @@ impl State {
                 if owner == TOOL_MATERIAL && self.tool_numbers_known(env, r, args.unwrap())? {
                     self.handles.mark_known_numbers(id);
                 }
+                if owner == IAM && !self.backend.host().is_counted_numeric_answered() {
+                    self.handles.mark_known_numbers(id);
+                }
                 if owner == MODIFIER {
                     let amount = values[1].borrow().d()?;
                     if self.modifier_amount_known(env, args.unwrap(), amount)? {
@@ -1332,11 +1376,13 @@ impl State {
                 let entry = if arity == 3 { ENTRY3 } else { ENTRY4 };
                 Produced::ItemValue(Call::Add {
                     receiver: env.new_local_ref(recv)?,
+                    id,
                     entry,
                     operands,
                 })
             } else if name == "build" && desc == format!("()L{IAM};") && arity == 0 {
                 Produced::ItemValue(Call::Build {
+                    whole: self.list_whole(env)?,
                     receiver: env.new_local_ref(recv)?,
                 })
             } else {

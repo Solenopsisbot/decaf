@@ -1,10 +1,12 @@
 package skilletshapes;
 
 import java.util.function.Supplier;
+import net.minecraft.core.Holder;
 import net.minecraft.resources.Identifier;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.entity.EquipmentSlotGroup;
+import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.item.Item;
@@ -21,6 +23,8 @@ public final class SkilletShapes {
         public static boolean hard;
         public static float input;
         public static ToolMaterial other = ToolMaterial.IRON;
+        /** The test puts a counted call's placeholder here. */
+        public static Holder<Attribute> attribute;
         public static final Supplier<ToolMaterial> SUPPLIER = () -> other;
         /** A mod's own material with IRON's numbers. */
         public static ToolMaterial own = new ToolMaterial(BlockTags.INCORRECT_FOR_IRON_TOOL, 250, 6.0F, 2.0F, 14,
@@ -103,6 +107,39 @@ public final class SkilletShapes {
         }
         public static ItemAttributeModifiers empty() {
             return ItemAttributeModifiers.builder().build();
+        }
+
+        private static AttributeModifier one() {
+            return new AttributeModifier(Skillet.KNOCKBACK_ID, 1.0, AttributeModifier.Operation.ADD_VALUE);
+        }
+        // Every amount in these is a constant, and a false may have left an entry out.
+        public static ItemAttributeModifiers skipped() {
+            var list = ItemAttributeModifiers.builder()
+                    .add(Attributes.ATTACK_DAMAGE, one(), EquipmentSlotGroup.MAINHAND);
+            if (Given.hard) list.add(Attributes.ATTACK_SPEED, one(), EquipmentSlotGroup.MAINHAND);
+            return list.build();
+        }
+        public static ItemAttributeModifiers skippedAll() {
+            var list = ItemAttributeModifiers.builder();
+            if (Given.hard) list.add(Attributes.ATTACK_SPEED, one(), EquipmentSlotGroup.MAINHAND);
+            return list.build();
+        }
+        private static ItemAttributeModifiers.Builder fill(ItemAttributeModifiers.Builder list) {
+            if (Given.hard) list.add(Attributes.ATTACK_SPEED, one(), EquipmentSlotGroup.MAINHAND);
+            return list;
+        }
+        public static ItemAttributeModifiers skippedElsewhere() {
+            return fill(ItemAttributeModifiers.builder()
+                    .add(Attributes.ATTACK_DAMAGE, one(), EquipmentSlotGroup.MAINHAND)).build();
+        }
+        /** The first add is refused, and the mod goes on. */
+        public static ItemAttributeModifiers refused() {
+            var list = ItemAttributeModifiers.builder();
+            try {
+                list.add(Given.attribute, one(), EquipmentSlotGroup.MAINHAND);
+            } catch (Throwable ignored) {}
+            list.add(Attributes.ATTACK_DAMAGE, one(), EquipmentSlotGroup.MAINHAND);
+            return list.build();
         }
     }
 

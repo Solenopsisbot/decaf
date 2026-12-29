@@ -219,11 +219,15 @@ fn amounts(env: &mut JNIEnv, list: &JObject) -> Result<Vec<(f64, bool)>, Fail> {
 fn why_unknown(env: &mut JNIEnv, list: &JObject) -> String {
     let session = with(|state| {
         Ok::<_, Fail>(format!(
-            "pinned surface {}, item value surface {}, selection refusal {:?}, Mixin target {}",
+            "pinned surface {}, item value surface {}, selection refusal {:?}, Mixin target {}, \
+             every add shown {}",
             state.pinned_fabric_surface(),
             state.item_value_surface(env)?,
             block_entities::selection_refusal(env),
             state.mixin_targeted(env, &ATTRIBUTE_LIST_CLASSES)?,
+            state
+                .made_record(env, list, IAM, kind::IAM)?
+                .is_some_and(|id| state.handles.known_numbers(id)),
         ))
     });
     format!("{session:?}; (amount, known) {:?}", amounts(env, list))

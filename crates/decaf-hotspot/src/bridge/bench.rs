@@ -5756,6 +5756,43 @@ mod tests {
                 amounts(env, "damageUnknown"),
                 bits([2.0, f64::from(-3.1f32), 1.0])
             );
+            let one = || Some(vec![1.0f64.to_bits()]);
+            assert_eq!(amounts(env, "skipped"), one());
+            assert_eq!(amounts(env, "skippedAll"), Some(vec![]));
+            assert_eq!(amounts(env, "skippedElsewhere"), one());
+
+            // An entry the bridge refused, before any counted number: the mod catches that and
+            // builds the rest, which is not the game's list.
+            let ty = format!("L{holder};");
+            let missing = super::super::placeholder_value(&MethodRef {
+                owner: "demo/Attributes".into(),
+                name: "missing".into(),
+                descriptor: format!("(){ty}"),
+            });
+            let missing = retrying(env, |s, env| s.encode_value(env, missing.clone(), &ty))?;
+            assert!(is_placeholder(env, &missing));
+            env.call_static_method(
+                probe,
+                "attribute",
+                "(Ljava/lang/Object;)V",
+                &[JValue::Object(&missing)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            let name = env.new_string("refused").unwrap();
+            // The later calls are counted: they give a placeholder or throw.
+            match env.call_static_method(
+                probe,
+                "run",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&name)],
+            ) {
+                Ok(built) => {
+                    let built = built.l().unwrap();
+                    let known = with(|s| s.known_attribute_list(env, &built)).unwrap();
+                    assert_eq!(known, None);
+                }
+                Err(_) => drop(crate::java_error(env)),
+            }
 
             with(|s| s.backend.host().mark_counted_numeric_for_test());
             let before = count();
@@ -5822,6 +5859,10 @@ mod tests {
                 "speedUnknown",
                 // Reflection is other code between the call and its method.
                 "reflected",
+                // Each amount is known, and a false may have left an entry out.
+                "skipped",
+                "skippedAll",
+                "skippedElsewhere",
             ] {
                 assert!(list(env, method).is_none(), "{method}");
             }
