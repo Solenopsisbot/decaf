@@ -2,7 +2,8 @@
 //! `MappedRegistry` holds its values strongly for as long as it lives, and the static ones and
 //! those a mod put in the root live for the run. The host keeps an id, so before the pin a
 //! collection between the registration and the read decided the answer: `getValue`, `get` and a
-//! walk were refused, or for a `String` handed out another object.
+//! walk were refused. The `Identifier` or `ResourceKey` a registration was given is kept too. A
+//! `String` value is refused: the host knows only its text.
 //!
 //! A real JVM, one per process, so the test runs itself in a child process.
 
@@ -68,6 +69,12 @@ fn routes() -> Vec<RouteSpec> {
         read(MAPPED, "getValue", &format!("({L_KEY}){OBJECT}")),
         read(MAPPED, "get", &format!("({L_ID})Ljava/util/Optional;")),
         read(REFERENCE, "value", &format!("(){OBJECT}")),
+        read(MAPPED, "getKey", &format!("({OBJECT}){L_ID}")),
+        read(
+            MAPPED,
+            "getResourceKey",
+            &format!("({OBJECT})Ljava/util/Optional;"),
+        ),
     ]
 }
 
@@ -84,6 +91,10 @@ const VALUE_BY_ID: i32 = 6;
 const VALUE_BY_KEY: i32 = 7;
 const GET: i32 = 8;
 const HOLDER_VALUE: i32 = 9;
+const GET_KEY: i32 = 10;
+const GET_RESOURCE_KEY: i32 = 11;
+/// `RegistryPins`'s `String` kind.
+const TEXT: i32 = 3;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Operand {
@@ -197,6 +208,18 @@ fn collected(env: &mut JNIEnv, number: i32) -> bool {
 fn collect(env: &mut JNIEnv) {
     env.call_static_method(FIXTURE, "collect", "()V", &[])
         .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+}
+
+/// Hold `object` weakly in Java, by number.
+fn remember(env: &mut JNIEnv, object: &JObject) -> i32 {
+    env.call_static_method(
+        FIXTURE,
+        "remember",
+        "(Ljava/lang/Object;)I",
+        &[JValue::Object(object)],
+    )
+    .and_then(|v| v.i())
+    .unwrap()
 }
 
 fn pins() -> usize {
@@ -376,6 +399,7 @@ fn a_registry_keeps_what_was_registered_across_a_collection() {
         let loose = Value::Host(HostRef::new(HostKind::Registry, loose));
 
         let mut rows = Vec::new();
+        let mut twins = Vec::new();
         for (registry, parent, tag) in [
             (&own, &own_key, "own"),
             (&static_registry("STRUCTURE_TYPE"), &structure_key, "static"),
@@ -384,6 +408,11 @@ fn a_registry_keeps_what_was_registered_across_a_collection() {
             for (route, name, takes) in WRITES {
                 for (kind, what) in KINDS {
                     for lanes in [false, true] {
+                        if kind == TEXT {
+                            continue;
+                        }
+                        // Only the registry and the pins may hold what is made for this row.
+                        env.push_local_frame(64).unwrap();
                         let path = format!("{tag}/{name}/{what}/{lanes}");
                         let id = identifier(&path);
                         let args = [parent.clone(), id.clone()];
@@ -403,19 +432,87 @@ fn a_registry_keeps_what_was_registered_across_a_collection() {
                             register(env, route, lanes, object.as_obj(), operand, kind, twice)
                                 .map_err(|why| format!("{path}: {why}"))?;
                         assert!(pins() <= before + 1 + usize::from(route > 2), "{path}");
-                        rows.push((path, number, object.clone(), id, key));
+                        // The key object the registration was given. A `String` route has none.
+                        let passed = match takes {
+                            Operand::Id => Some(remember(env, id.as_obj())),
+                            Operand::Key => Some(remember(env, key.as_obj())),
+                            Operand::Text => None,
+                        };
+                        // An equal `Identifier` that is another object crosses afterwards, and
+                        // stays alive. It must not take the registered one's place.
+                        if takes == Operand::Id {
+                            let twin = java_for_or_why(env, identifier(&path), L_ID)?;
+                            assert!(!env.is_same_object(&twin, &id).unwrap(), "{path}");
+                            let found = call(env, VALUE_BY_ID, object.as_obj(), &[twin.as_obj()])?;
+                            assert!(is(env, number, &found), "{path}");
+                            twins.push(twin);
+                        }
+                        let id_text = identifier(&path);
+                        let args = [parent.clone(), id_text.clone()];
+                        let key_value = invoke(RESOURCE_KEY, "create", &create_key, &args);
+                        drop((id, key, string));
+                        // SAFETY: the frame's references are not used again. What is read
+                        // after it is made anew or held weakly.
+                        unsafe { env.pop_local_frame(&JObject::null()) }.unwrap();
+                        rows.push((
+                            path,
+                            number,
+                            object.clone(),
+                            id_text,
+                            key_value,
+                            takes,
+                            passed,
+                        ));
                     }
                 }
             }
         }
         assert_eq!(with(|s| s.unknown_count()), 0);
 
+        // Equal and distinct `String`s, by every write and both transports: refused before the
+        // host records them, counted nowhere, pinned nowhere.
+        let mut texts = Vec::new();
+        let before = pins();
+        let written = with(|s| s.backend.host().registrations().len());
+        let own_object = java_for_or_why(env, own.clone(), L_REGISTRY)?;
+        for (route, name, takes) in WRITES {
+            for lanes in [false, true] {
+                let path = format!("own/{name}/text/{lanes}");
+                let id = identifier(&path);
+                let args = [own_key.clone(), id.clone()];
+                let key = invoke(RESOURCE_KEY, "create", &create_key, &args);
+                let id = java_for_or_why(env, id, L_ID)?;
+                let key = java_for_or_why(env, key, L_KEY)?;
+                let string = env.new_string(format!("demo:{path}")).unwrap();
+                let operand: &JObject = match takes {
+                    Operand::Id => id.as_obj(),
+                    Operand::Key => key.as_obj(),
+                    Operand::Text => &string,
+                };
+                for _ in 0..2 {
+                    let refused = with(|s| s.refusals.len());
+                    let registry = own_object.as_obj();
+                    let why =
+                        register(env, route, lanes, registry, operand, TEXT, 1).expect_err(&path);
+                    assert!(why.contains("String registry value"), "{path}: {why}");
+                    assert_eq!(with(|s| s.refusals.len()), refused + 1, "{path}");
+                    texts.push(
+                        env.call_static_method(FIXTURE, "last", "()I", &[])
+                            .and_then(|v| v.i())
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+        assert_eq!(pins(), before);
+        assert_eq!(with(|s| s.unknown_count()), 0);
+        assert_eq!(with(|s| s.backend.host().registrations().len()), written);
+
         // Nothing is held for a registration that was counted, or for a registry that may end.
         let null = JObject::null();
         let id = java_for_or_why(env, identifier("dropped"), L_ID)?;
         let object = java_for_or_why(env, loose, L_REGISTRY)?;
         let root = java_for_or_why(env, static_registry("REGISTRY"), L_REGISTRY)?;
-        let own_object = java_for_or_why(env, own.clone(), L_REGISTRY)?;
         let before = pins();
         let mut dropped = Vec::new();
         for (kind, _) in KINDS {
@@ -432,11 +529,30 @@ fn a_registry_keeps_what_was_registered_across_a_collection() {
 
         collect(env);
         let mut lost = Vec::new();
-        for (path, number, registry, id, key) in &rows {
+        for (path, number, registry, id, key, takes, passed) in &rows {
             let registry = registry.as_obj();
+            let id = java_for_or_why(env, id.clone(), L_ID)?;
+            let key = java_for_or_why(env, key.clone(), L_KEY)?;
+            if let Some(passed) = *passed {
+                let found = call(env, VALUE_BY_ID, registry, &[id.as_obj()]);
+                let answer = found.and_then(|value| {
+                    if *takes == Operand::Id {
+                        return call(env, GET_KEY, registry, &[&value]);
+                    }
+                    let optional = call(env, GET_RESOURCE_KEY, registry, &[&value])?;
+                    env.call_method(&optional, "get", "()Ljava/lang/Object;", &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))
+                });
+                match answer {
+                    Ok(answer) if is(env, passed, &answer) => {}
+                    Ok(_) => lost.push(format!("{path} key read: another object")),
+                    Err(why) => lost.push(format!("{path} key read: {why}")),
+                }
+            }
             for (read, route, operand) in [
-                ("getValue(id)", VALUE_BY_ID, id),
-                ("getValue(key)", VALUE_BY_KEY, key),
+                ("getValue(id)", VALUE_BY_ID, &id),
+                ("getValue(key)", VALUE_BY_KEY, &key),
             ] {
                 match call(env, route, registry, &[operand.as_obj()]) {
                     Ok(value) if is(env, *number, &value) => {}
@@ -468,6 +584,10 @@ fn a_registry_keeps_what_was_registered_across_a_collection() {
             }
         }
         assert!(lost.is_empty(), "{} lost:\n{}", lost.len(), lost.join("\n"));
+        for number in texts {
+            assert!(collected(env, number), "refused String {number} is held");
+        }
+        drop(twins);
         for number in dropped {
             assert!(collected(env, number), "{number} is held");
         }

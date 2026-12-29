@@ -42,7 +42,8 @@ public final class RegistryPins {
                 yield (Supplier<?>) supplier.invokeExact(new int[] {serial});
             }
             case ARRAY -> new int[] {serial};
-            case TEXT -> new String("text " + serial);
+            // Equal to each other, and each its own object.
+            case TEXT -> new String("twin");
             default -> throw new IllegalArgumentException();
         };
     }
@@ -57,6 +58,7 @@ public final class RegistryPins {
             int slot, int kind, int times) throws Throwable {
         Object value = make(kind);
         Object[] args = slot == 2 ? new Object[] {first, other, value} : new Object[] {first, value, other};
+        MADE.add(new WeakReference<>(value));
         for (int i = 0; i < times; i++) {
             Object answer = lanes
                     ? Bridge.object3(route, receiver == null ? 0 : Bridge.linkHandle(receiver),
@@ -66,7 +68,17 @@ public final class RegistryPins {
         }
         Reference.reachabilityFence(args);
         Reference.reachabilityFence(receiver);
-        MADE.add(new WeakReference<>(value));
+        return MADE.size() - 1;
+    }
+
+    /** The number of the newest object, also when its registration threw. */
+    static int last() {
+        return MADE.size() - 1;
+    }
+
+    /** Number an object the test made, holding it weakly. */
+    static int remember(Object object) {
+        MADE.add(new WeakReference<>(object));
         return MADE.size() - 1;
     }
 

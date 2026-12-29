@@ -370,6 +370,16 @@ macro_rules! lane {
                         && s.supports_transfer_api() {
                         s.require_initialized("net/minecraft/core/Holder$Reference")?;
                     }
+                    if super::registration_effects::registration_route(&route) {
+                        let mut inputs = Vec::with_capacity(args.len());
+                        for (&code, &raw) in route.param_codes.iter().zip(&args) {
+                            inputs.push(value(&s.handles, code, raw)?);
+                        }
+                        let receiver = if recv == 0 { None } else { Some(handle(&s.handles, recv)?.clone()) };
+                        s.refuse_string_value(env, &route, receiver.as_ref(), &inputs, |env, index| {
+                            object_for_id(env, args[index])
+                        })?;
+                    }
                     let arrays = s.lane_arrays(env, &route, args)?;
                     let answer = if route.member.owner == super::COMPONENT_BUILDER && route.member.name == "persistent"
                         && recv != 0 && let &[id] = args.as_slice()

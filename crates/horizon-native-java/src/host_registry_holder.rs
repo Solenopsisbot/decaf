@@ -1475,6 +1475,11 @@ impl StdHost {
                 && crate::neoforge_registries::is_built_in(registry))
     }
 
+    /// Whether `registry` is one whose entries live for the whole run.
+    pub fn holds_for_the_run(&self, registry: &Value) -> bool {
+        crate::host_registry::registry_id(registry).is_some_and(|id| self.keeps_its_entries(id))
+    }
+
     /// `Registry.register` and `registerForHolder` with an `Identifier` intern the same key as
     /// `ResourceKey.create(registry.key(), identifier)` before delegating, and `registry` holds
     /// that key for the run.
@@ -1487,8 +1492,8 @@ impl StdHost {
 
     /// Whether the row just written by `Registry.register`, `registerForHolder` or
     /// `MappedRegistry#register` holds this very `object` in `registry`, which holds it for the
-    /// run. An equal key with another origin is not that allocation. A `String` has no origin
-    /// here: an equal one stands for it, as it does in every lookup.
+    /// run. An equal key with another origin is not that allocation. A `Ref` has no origin here,
+    /// so equal text matches: the bridge refuses a Java `String` value before it gets this far.
     pub fn is_current_registration(&self, registry: &Value, object: &Value) -> bool {
         let (Some(registry), Some(row)) = (
             crate::host_registry::registry_id(registry),

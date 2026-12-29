@@ -266,8 +266,9 @@ impl State {
     /// long as it lives, and the static registries and the ones a mod put in the root live for
     /// the run. The caller may drop the value and read it back later, as Architectury's
     /// `RegistrySupplier` does, or walk the registry. The host keeps only an id and the handle is
-    /// weak, so without this root the answer depended on when Java collected: a refusal, or for a
-    /// `String` another object. Root the very object the host just recorded, whatever its class:
+    /// weak, so without this root the answer depended on when Java collected. Root the very object
+    /// the host just recorded, whatever its class (a `String` never gets here,
+    /// [`State::refuse_string_value`]):
     /// many registries hold functional interfaces (`StructureType`), so a value may be a lambda.
     /// A registration that was counted, refused or thrown recorded nothing and roots nothing. The
     /// session drops the root with every other one of [`State`]'s.
@@ -316,6 +317,49 @@ impl State {
         }
         self.pin_for_session(env, id, &local)?;
         env.delete_local_ref(local)?;
+        Ok(())
+    }
+
+    /// A `String` crosses as its text: the host's row and the reverse handle index know no more,
+    /// so a read would answer whichever equal `String` crossed last, or a new one. The identity
+    /// of a registered `String` cannot be proved, so writing one into a registry that keeps its
+    /// entries is refused, before the host records anything. Call this before the dispatch.
+    /// `object` gives the Java argument at an index; a marker that is no Java `String` passes.
+    pub(super) fn refuse_string_value<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
+        object: impl FnOnce(&mut JNIEnv<'l>, usize) -> Result<JObject<'l>, Fail>,
+    ) -> Result<(), Fail> {
+        // The same two shapes as [`Self::retain_registered_value`], by their declared owners: the
+        // member called on `WritableRegistry` stays counted.
+        let owner = route.member.owner.as_str();
+        let (registry, index) = match (route.kind, receiver) {
+            (RouteKind::Static, None) if owner == "net/minecraft/core/Registry" => {
+                (args.first(), 2)
+            }
+            (RouteKind::Virtual, Some(registry)) if owner != "net/minecraft/core/Registry" => {
+                (Some(registry), 1)
+            }
+            _ => return Ok(()),
+        };
+        if !super::registration_effects::registration_route(route)
+            || args.len() != 3
+            || !matches!(args[index], Value::Ref(Some(_)))
+            || !registry.is_some_and(|r| self.backend.host().holds_for_the_run(r))
+        {
+            return Ok(());
+        }
+        let value = object(env, index)?;
+        let text = !value.is_null() && self.is_instance_of(env, &value, "java/lang/String")?;
+        env.delete_local_ref(value)?;
+        if text {
+            return Err(Fail::Refuse(
+                "String registry value: its Java object identity cannot be kept".into(),
+            ));
+        }
         Ok(())
     }
 

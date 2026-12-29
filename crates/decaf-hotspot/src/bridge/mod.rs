@@ -8465,6 +8465,13 @@ impl State {
         } else {
             None
         };
+        if let Some(array) = boxed
+            && registration_effects::registration_route(&route)
+        {
+            self.refuse_string_value(env, &route, receiver.as_ref(), &args, |env, index| {
+                Ok(env.get_object_array_element(array, index as i32)?)
+            })?;
+        }
         let arrays = self.boxed_arrays(env, &route, &args)?;
         // w1220 P5: which arguments the JVM proves are no `BlockItem`, for this call only.
         self.prove_registered_items(env, &route, raw_arguments, &args)?;
