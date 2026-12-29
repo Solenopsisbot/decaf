@@ -341,6 +341,8 @@ fn a_starting_listener_lists_and_opens_its_firings_files() {
     let result = scope(&mut env, |env| {
         crate::sandbox::register(env)?;
         let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+        // The reload probe needs the same concrete server shim as a live listener.
+        with(|s| s.set_server_class(false))?;
         with(|s| s.start_server(false))?;
         assert_eq!(with(|s| fast_rows(&s.routes).len()), 2, "both rows");
         let manager = manager(env);
