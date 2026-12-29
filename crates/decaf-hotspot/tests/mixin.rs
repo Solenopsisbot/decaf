@@ -3821,6 +3821,191 @@ public class Opens {
     assert!(!cwd.join("config").exists());
 }
 
+/// A skipped read leaves a declared file known, but on JDK 25 it moves the channel. What the model
+/// would then answer at its old offset is counted. A call that leaves the position alone changes
+/// nothing, and neither does a loss on another channel.
+#[test]
+fn a_skipped_channel_call_leaves_only_that_position_unknown() {
+    let work = work("channel-position");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Cursor.java",
+        r#"package demo;
+import java.io.Reader;
+import java.nio.ByteBuffer;
+import java.nio.channels.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+public class Cursor {
+    interface Step { void run(FileChannel channel) throws Throwable; }
+    static FileChannel open(OpenOption... options) throws Exception {
+        return FileChannel.open(Path.of("config", "safe.toml"), options);
+    }
+    static FileChannel other() throws Exception { return FileChannel.open(Path.of("config", "other.toml")); }
+    static ByteBuffer bytes(String text) { return ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8)); }
+    static void next(FileChannel channel, String expected, long end) throws Exception {
+        ByteBuffer into = ByteBuffer.allocate(2);
+        int n = channel.read(into);
+        String text = new String(into.array(), StandardCharsets.UTF_8);
+        if (n != 2 || !text.equals(expected) || channel.position() != end) {
+            throw new AssertionError(n + " " + text + " " + channel.position());
+        }
+    }
+    // The model stands at 2 after the first read. The JDK is elsewhere once `step` has run.
+    static void lost(Step step) throws Exception {
+        try (FileChannel channel = open(StandardOpenOption.READ)) {
+            next(channel, "be", 2);
+            try { step.run(channel); } catch (Throwable ignored) {}
+            if (channel.position() == 2) throw new AssertionError("old position");
+            if (channel.read(ByteBuffer.allocate(0)) != 0) throw new AssertionError("empty buffer");
+            int n;
+            try { n = channel.read(ByteBuffer.allocate(2)); } catch (Throwable refused) { return; }
+            throw new AssertionError("read " + n);
+        }
+    }
+    public static void scattered() throws Exception {
+        lost(channel -> channel.read(new ByteBuffer[] {ByteBuffer.allocate(2)}));
+    }
+    public static void range() throws Exception {
+        lost(channel -> channel.read(new ByteBuffer[] {ByteBuffer.allocate(2)}, 0, 1));
+    }
+    public static void readable() throws Exception {
+        lost(channel -> ((ReadableByteChannel) channel).read(ByteBuffer.allocate(2)));
+    }
+    public static void seekable() throws Exception {
+        lost(channel -> ((SeekableByteChannel) channel).read(ByteBuffer.allocate(2)));
+    }
+    public static void wrapped() throws Exception {
+        lost(channel -> Channels.newInputStream(channel).read());
+    }
+    // The decoder must not ask again for ever.
+    public static void decoded() throws Exception {
+        try (FileChannel channel = open()) {
+            Reader reader = Channels.newReader(channel, StandardCharsets.UTF_8);
+            channel.read(new ByteBuffer[] {ByteBuffer.allocate(2)});
+            int c;
+            try { c = reader.read(); } catch (Throwable refused) { return; }
+            throw new AssertionError("decoded " + c);
+        }
+    }
+    public static void kept() throws Exception {
+        try (FileChannel channel = open(StandardOpenOption.READ)) {
+            next(channel, "be", 2);
+            channel.size();
+            channel.force(false);
+            channel.read(ByteBuffer.allocate(1), 5L);
+            ((SeekableByteChannel) channel).position();
+            next(channel, "fo", 4);
+        }
+    }
+    public static void beside() throws Exception {
+        try (FileChannel channel = open(); FileChannel other = other()) {
+            next(other, "be", 2);
+            channel.read(new ByteBuffer[] {ByteBuffer.allocate(2)});
+            next(other, "fo", 4);
+        }
+    }
+    public static void positioned() throws Exception { lost(channel -> channel.position(4L)); }
+    public static void reflected() throws Exception {
+        lost(channel -> FileChannel.class.getMethod("read", ByteBuffer.class)
+            .invoke(channel, ByteBuffer.allocate(2)));
+    }
+    public static void operand() throws Exception {
+        lost(channel -> Channels.class.getMethod("newInputStream", ReadableByteChannel.class)
+            .invoke(null, channel));
+    }
+    public static void gathered() throws Exception {
+        try (FileChannel channel = open(StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            if (channel.write(bytes("ab")) != 2 || channel.position() != 2) throw new AssertionError("first");
+            channel.write(new ByteBuffer[] {bytes("cd")});
+            ByteBuffer last = bytes("ef");
+            if (channel.write(last) != 2 || last.hasRemaining()) throw new AssertionError("last");
+            long position = channel.position();
+            if (position == 2 || position == 4) throw new AssertionError("old position " + position);
+        }
+    }
+}"#,
+    )]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    // The counted calls, and whether `safe.toml` is still known at the end. One entrypoint a
+    // launch: the first skipped call makes the root unknown, and a later open would be counted.
+    let launch = |method: &str| {
+        let jar = rt.jar(
+            &format!("cursor-{method}.jar"),
+            json!({"schemaVersion":1,"id":"cursor","version":"1","entrypoints":{"main":[
+                format!("demo.Cursor::{method}")
+            ]}}),
+            &["demo/Cursor", "demo/Cursor$Step"],
+            vec![],
+        );
+        let args = [
+            "--fabric-session-config",
+            "safe.toml=before",
+            "--fabric-session-config",
+            "other.toml=before",
+        ];
+        let opts = "-Ddecaf.rewrite.cache=off";
+        let rep = rt.run_output(&cwd, &[&jar], "main", &parent, opts, &args).0;
+        assert_eq!(
+            rep["entrypoint_results"][0]["returned"], true,
+            "{method}, {rep}"
+        );
+        let files = &rep["fabric_boot"]["after_entrypoints"]["session_files"];
+        let safe = files
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"].as_str().unwrap().ends_with("/safe.toml"))
+            .unwrap();
+        (
+            rep["unknown_host_calls"].to_string(),
+            !safe["bytes"].is_null(),
+        )
+    };
+    let read = "java/nio/channels/FileChannel#read(Ljava/nio/ByteBuffer;)I";
+    let write = "java/nio/channels/FileChannel#write(Ljava/nio/ByteBuffer;)I";
+    let position = "java/nio/channels/FileChannel#position()J";
+
+    // The file outlives a skipped read, so only the channel can keep the next one from answering.
+    for method in ["scattered", "range", "readable", "seekable", "wrapped"] {
+        let (counted, known) = launch(method);
+        assert!(known, "{method}, {counted}");
+        assert!(
+            counted.contains(read) && counted.contains(position),
+            "{method}, {counted}"
+        );
+    }
+    let (counted, known) = launch("decoded");
+    assert!(known && counted.contains(read), "{counted}");
+    // None of the answered reads or positions is counted here.
+    for method in ["kept", "beside"] {
+        let (counted, known) = launch(method);
+        assert!(known, "{method}, {counted}");
+        assert!(
+            !counted.contains(read) && !counted.contains(position),
+            "{method}, {counted}"
+        );
+    }
+
+    // These lose the file as well, so the old position is what shows the gap.
+    for method in ["positioned", "reflected", "operand"] {
+        let (counted, _) = launch(method);
+        assert!(counted.contains(position), "{method}, {counted}");
+    }
+    let (counted, known) = launch("gathered");
+    assert!(!known, "{counted}");
+    assert!(
+        counted.contains(write) && counted.contains(position),
+        "{counted}"
+    );
+    assert!(!cwd.join("config").exists());
+}
+
 /// A config read is answered from the file state, not from whether the launch supplied the file.
 /// `sparse` is Sparse Structures' loader and `missing` is Cardinal Components': together they
 /// separate the four states behind the Fabric 198 refusals that name `Files.newInputStream` and

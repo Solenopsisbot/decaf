@@ -944,6 +944,17 @@ A counted operation through an open channel can change its file or affect where 
 file unknown. The same applies to counted `Channels.newWriter`, `Channels.newOutputStream` and
 `Channels.newChannel(OutputStream)` wrappers that could hide writes.
 
+**Position after a skipped operation.** A skipped read can leave a file's bytes known while
+its channel offset is unknown. A scattering read, a read through a channel interface, a gathering
+write, an untracked position change or passing the channel directly to unmodelled code can
+invalidate the offset. Decaf tracks this for each open channel.
+
+While the offset is unknown, a nonempty relative read counts and refuses. A nonempty relative
+write consumes the buffer and counts, making declared files unknown. Reading the position also
+counts. The offset stays unknown until close. Absolute reads and writes, size, force, locks and
+mapping do not themselves move the offset. An operation on a channel hidden inside another
+object can escape this check.
+
 ### Asynchronous file writes (realpack-r16)
 
 nightconfig 3.6's `WriteAsyncFileConfig`, the default `FileConfig` its builders make, saves through

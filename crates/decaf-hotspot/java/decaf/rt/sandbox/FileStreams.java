@@ -194,7 +194,10 @@ public final class FileStreams {
      */
     static void poison(Object stream) {
         // Realpack-r19: a file channel's stream is what the reflection could reach through it.
-        if (stream instanceof FileChannels.Channel channel) stream = channel.stream();
+        if (stream instanceof FileChannels.Channel channel) {
+            FileChannels.lose(channel);
+            stream = channel.stream();
+        }
         String marker = switch (stream) {
             case Output s -> s.marker;
             case Input s -> s.marker;
