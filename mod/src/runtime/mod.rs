@@ -132,8 +132,8 @@ mod fabric_flammable;
 mod server_views;
 pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactModList,
-    FabricExactOrigin, FabricExactRoot, FabricJarKind, fabric_exact_provides, fabric_exact_root,
-    fabric_version_display_class,
+    FabricExactOrigin, FabricExactRoot, FabricJarKind, FabricModRow, fabric_exact_provides,
+    fabric_exact_root, fabric_version_display_class,
 };
 mod fabric_game_rules;
 mod fabric_json;
@@ -265,6 +265,7 @@ mod jar_throwables;
 mod java_format;
 mod java_format_args;
 mod java_identifier;
+pub use java_identifier::IDENTIFIER_FACTORIES;
 mod java_immutable;
 mod java_math;
 pub use jar_components::{JarComponentType, content_json};
@@ -4783,8 +4784,27 @@ pub(crate) const IO_ANSWER_WRITES: bool = true;
 pub struct CountedCalls {
     calls: BTreeMap<String, usize>,
     total: usize,
+    /// How many of these answered a number that the calling method only compared
+    /// ([`StdHost::note_compared_number`]). It is here so that a rewind takes it back too.
+    compared: usize,
+    /// Set while a mod thread is the one that counts ([`StdHost::count_for_mod_thread`]).
+    on_thread: bool,
+    /// What mod threads counted.
+    thread: ThreadCounts,
     /// Set only while an embedder asks for names ([`StdHost::start_counted_trace`]).
     trace: Option<CountedTrace>,
+}
+
+/// The part of [`CountedCalls`] that mod threads counted: when, against the dispatch thread, is
+/// chance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ThreadCounts {
+    calls: BTreeMap<String, usize>,
+    total: usize,
+    compared: usize,
+    /// How many could not change an object of a mod ([`StdHost::note_thread_inert`]).
+    inert: usize,
+    last: String,
 }
 
 impl CountedCalls {
@@ -4793,6 +4813,11 @@ impl CountedCalls {
         let key: String = key.into();
         if let Some(trace) = &mut self.trace {
             trace.note(&key);
+        }
+        if self.on_thread {
+            *self.thread.calls.entry(key.clone()).or_default() += 1;
+            self.thread.total += 1;
+            self.thread.last.clone_from(&key);
         }
         *self.calls.entry(key).or_default() += 1;
         self.total += 1;

@@ -24,6 +24,12 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 
 /** One context loader for the entire selected set, including declared libraries and services. */
 final class FabricClassLoader extends ModClassLoader {
+    // As KnotClassLoader does. HotSpot then takes no monitor of this loader for a caller, so
+    // `select` alone decides which loads wait for one.
+    static {
+        registerAsParallelCapable();
+    }
+
     // The host models Fabric API, including its implementation state. Only libraries
     // the game itself ships are parent-first: a mod may bundle its own copy of any other
     // library (night-config, for instance), and Knot would load that copy first.
@@ -1068,8 +1074,20 @@ final class FabricClassLoader extends ModClassLoader {
         if (transferEpoch < 0 && transferClass(name)) {
             throw decaf.rt.Bridge.refuse(name + ": unverified Fabric transfer implementation set");
         }
-        if (parentFirst(name) && !localClass(name)) return super.loadClass(name, resolve);
-        synchronized (getClassLoadingLock(name)) {
+        // Lock order: this loader's monitor, then the bridge state. A thread that defines a class
+        // here holds the monitor and asks the bridge (a weave reads its refusals). So the one that
+        // holds the state, a host call that looks up a shim, must never wait for the monitor.
+        if (parentFirst(name) && !localClass(name)) {
+            Class<?> type = fromParent(name);
+            if (type != null) {
+                if (resolve) resolveClass(type);
+                return type;
+            }
+            synchronized (this) {
+                return super.loadClass(name, resolve);
+            }
+        }
+        synchronized (this) {
             Class<?> type = findLoadedClass(name);
             if (type == null) {
                 if (findResource(name.replace('.', '/') + ".class") == null) {
@@ -1081,6 +1099,23 @@ final class FabricClassLoader extends ModClassLoader {
             }
             if (resolve) resolveClass(type);
             return type;
+        }
+    }
+
+    /** The class of a parent-first name, without a lock of this loader; null if the parent has none. */
+    private Class<?> fromParent(String name) {
+        if (absentOnSide(name)) return null;
+        int phase = Scale.MISSING;
+        Scale.begin();
+        try {
+            Class<?> type = findLoadedClass(name);
+            if (type == null) type = getParent().loadClass(name);
+            phase = type.getClassLoader() == this ? Scale.LOOKUP : Scale.PARENT;
+            return type;
+        } catch (ClassNotFoundException absent) {
+            return null;
+        } finally {
+            Scale.end(phase);
         }
     }
 

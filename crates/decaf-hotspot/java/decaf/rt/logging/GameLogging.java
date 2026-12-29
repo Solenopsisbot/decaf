@@ -81,10 +81,20 @@ public final class GameLogging {
     public enum Config { SERVER, FML_SERVER, CLIENT, FML_CLIENT }
 
     private static volatile Config installed;
+    /** The thread that runs the binding in {@link #install}. */
+    private static volatile Thread binder;
 
     /** The configuration in place, or null before {@link #install}. */
     public static Config installed() {
         return installed;
+    }
+
+    /**
+     * Whether this thread starts the game's Log4j now, which looks this machine's own name up. No
+     * mod loader exists yet, so no mod code can be in it.
+     */
+    public static boolean binding() {
+        return binder == Thread.currentThread();
     }
 
     /**
@@ -100,6 +110,7 @@ public final class GameLogging {
         }
         if (!bindable()) return;
         try {
+            binder = Thread.currentThread();
             Class.forName("decaf.rt.logging.impl.Log4jBinding", true, GameLogging.class.getClassLoader())
                     .getMethod("bind", String.class).invoke(null, config.name());
         } catch (java.lang.reflect.InvocationTargetException e) {
@@ -108,6 +119,8 @@ public final class GameLogging {
             // The parent serves the logging libraries (bindable) but the runtime was built
             // without decaf.rt.logging.impl: mods would get the fallback loggers.
             throw new IllegalStateException("the runtime has no decaf.rt.logging.impl.Log4jBinding", e);
+        } finally {
+            binder = null;
         }
         installed = config;
     }

@@ -174,6 +174,7 @@ pub fn run(
                 None => crate::runtime::verdict::verdict(ran, failures.len(), counted),
             };
             let (registrations, unordered) = crate::hotspot::bridge::registration_order::report(s);
+            let (random_sources, timing_dependent) = crate::hotspot::bridge::launch_notes::report(s);
             serde_json::json!({
                 "status": "ok",
                 "runtime": "hotspot",
@@ -191,6 +192,9 @@ pub fn run(
                 "reentrant_bridge_refusals": reentrant,
                 "registrations": registrations,
                 "registration_order_unknown": unordered,
+                // Counted nowhere (`bridge/launch_notes.rs`).
+                "random_sources": random_sources,
+                "timing_dependent": timing_dependent,
                 "listeners": s.backend.host().listener_registrations().count(),
                 "game_listeners": serde_json::json!({
                     "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
@@ -232,6 +236,7 @@ fn load(
     let mut failures = Vec::new();
     let mut failed_classes = Vec::new();
     for entry in entrypoints {
+        bridge::launch_notes::entrypoint(Some(format!("neoforge {}", entry.class)));
         match construct(env, jar, &entry.class, server) {
             Ok(()) => ran += 1,
             Err(e) => {
@@ -240,6 +245,7 @@ fn load(
             }
         }
     }
+    bridge::launch_notes::entrypoint(None);
     phases.push(phase(jar, server, "entrypoints", failures));
     if ran > 0 {
         phases.extend(finish(env, jar, server, &failed_classes));

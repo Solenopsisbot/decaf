@@ -180,6 +180,7 @@ public final class Entrypoints {
         decaf.rt.DfuCodecs.resetSession();
         Driver.loader = loader;
         Thread.currentThread().setContextClassLoader(loader);
+        if (decaf.rt.mixin.Counted.isBound()) decaf.rt.WorkerAnswers.readyLoader();
         // H7: Mixin selects every config (and runs plugin onLoad) before the first mod class.
         // A plugin that fails (a refused host answer, an exception) stops the launch like a
         // failed bootstrap: mixinFailure() reports it and no entrypoint runs.

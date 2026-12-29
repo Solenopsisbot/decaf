@@ -80,10 +80,14 @@ impl StdHost {
     /// Whether a counted call gave the mod a number: the neutral `0`, which nothing marks as made
     /// up, so a number the mod computes later may rest on it. A `boolean` is not one (a branch on
     /// it chooses between the mod's own numbers), nor is how much a `java.io` or `java.nio` call
-    /// moved, nor a field of `Vec3`, whose counted read never returns. A value the mod can take a
-    /// number from is one ([`Self::note_counted_value`]).
+    /// moved, nor a field of `Vec3`, whose counted read never returns. A value that may give a number
+    /// counts too ([`Self::note_counted_value`]). Nor is a `Math.random()`
+    /// that the calling method only compares ([`Self::note_compared_number`]).
     pub fn counted_call_gave_a_number(&self) -> bool {
-        self.counted_value_answered || self.unknown_host_calls.keys().any(|key| gave_a_number(key))
+        self.counted_value_answered
+            || self.unknown_host_calls.iter().any(|(key, count)| {
+                gave_a_number(key) && !(key == RANDOM && *count <= self.unknown_host_calls.compared)
+            })
     }
 
     /// The call counted next answers a value the mod can use, not a placeholder, and the reference
@@ -94,7 +98,81 @@ impl StdHost {
         self.counted_value_answered = true;
         self.counted_numeric_answered = true;
     }
+
+    /// The next counted call is a `Math.random()` whose number its caller only compares, by a
+    /// proof over the caller's bytecode. It chooses between the mod's own numbers, as a `boolean`
+    /// does, and is part of none.
+    pub fn note_compared_number(&mut self) {
+        self.unknown_host_calls.compared += 1;
+        if self.unknown_host_calls.on_thread {
+            self.unknown_host_calls.thread.compared += 1;
+        }
+    }
+
+    /// How many calls [`Self::note_compared_number`] announced. Such a call has no operand, so it
+    /// cannot write an object of the mod's either.
+    pub fn compared_numbers(&self) -> usize {
+        self.unknown_host_calls.compared
+    }
+
+    /// Whether the calls counted from now on are a mod thread's. The embedder says it each time a
+    /// thread takes the session.
+    pub fn count_for_mod_thread(&mut self, thread: bool) {
+        self.unknown_host_calls.on_thread = thread;
+    }
+
+    /// How many calls mod threads counted.
+    pub fn thread_total(&self) -> usize {
+        self.unknown_host_calls.thread.total
+    }
+
+    /// [`Self::compared_numbers`] without those of mod threads.
+    pub fn compared_on_dispatch(&self) -> usize {
+        self.unknown_host_calls.compared - self.unknown_host_calls.thread.compared
+    }
+
+    /// How many calls mod threads counted, those of [`Self::note_compared_number`] left out.
+    pub fn thread_counts(&self) -> usize {
+        self.unknown_host_calls.thread.total - self.unknown_host_calls.thread.compared
+    }
+
+    /// [`Self::thread_counts`] without the calls that could not write an object of a mod's.
+    pub fn thread_writers(&self) -> usize {
+        self.thread_counts() - self.unknown_host_calls.thread.inert
+    }
+
+    /// The last count was `call`, with operands of `tier`. When a mod thread made it, note whether
+    /// it could change an object of a mod's: not when it runs no code of one (`io_epoch.rs` argues
+    /// that for each member it lists) and its operands are text, numbers and the JDK's plain data.
+    pub fn note_thread_inert(&mut self, call: &crate::runtime::MethodRef, tier: crate::runtime::OperandTier) {
+        if self.unknown_host_calls.on_thread
+            && tier != crate::runtime::OperandTier::Other
+            && !crate::runtime::io_epoch::counted_call_sets_epoch(call, tier)
+        {
+            self.unknown_host_calls.thread.inert += 1;
+        }
+    }
+
+    /// The call a mod thread counted last.
+    pub fn last_thread_count(&self) -> &str {
+        &self.unknown_host_calls.thread.last
+    }
+
+    /// [`Self::counted_call_gave_a_number`] for the calls of the dispatch thread alone.
+    pub fn dispatch_call_gave_a_number(&self) -> bool {
+        let counts = &self.unknown_host_calls;
+        self.counted_value_answered
+            || counts.iter().any(|(key, count)| {
+                let count = count - counts.thread.calls.get(key).copied().unwrap_or(0);
+                count > 0
+                    && gave_a_number(key)
+                    && !(key == RANDOM && count <= self.compared_on_dispatch())
+            })
+    }
 }
+
+/// The one call [`StdHost::note_compared_number`] is about.
+const RANDOM: &str = "java/lang/Math#random()D";
 
 /// [`StdHost::counted_call_gave_a_number`] for one `owner#name` + descriptor key.
 fn gave_a_number(key: &str) -> bool {
@@ -121,6 +199,7 @@ fn gave_a_number(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::Host;
 
     #[test]
     fn a_counted_number_is_told_from_everything_else() {
@@ -155,11 +234,91 @@ mod tests {
     }
 
     #[test]
+    fn a_number_that_is_only_compared_is_not_one_the_mod_computes_with() {
+        let mut host = StdHost::default();
+        let random = crate::runtime::MethodRef {
+            owner: "java/lang/Math".into(),
+            name: "random".into(),
+            descriptor: "()D".into(),
+        };
+        host.note_compared_number();
+        host.unknown_operand_call(&random).unwrap();
+        assert!(!host.counted_call_gave_a_number());
+        let mark = host.unknown_calls_mark();
+        // One that is not proved, then a proved one: a rewind takes both back.
+        host.unknown_operand_call(&random).unwrap();
+        host.note_compared_number();
+        host.unknown_operand_call(&random).unwrap();
+        assert!(host.counted_call_gave_a_number());
+        host.rewind_unknown_calls(mark);
+        assert!(!host.counted_call_gave_a_number());
+        assert_eq!(host.compared_numbers(), 1);
+        host.unknown_operand_call(&random).unwrap();
+        assert!(host.counted_call_gave_a_number());
+    }
+
+    #[test]
+    fn a_counted_file_name_can_supply_numbers_even_after_only_comparisons() {
+        let mut host = StdHost::default();
+        host.note_compared_number();
+        host.unknown_operand_call(&crate::runtime::MethodRef {
+            owner: "java/lang/Math".into(),
+            name: "random".into(),
+            descriptor: "()D".into(),
+        })
+        .unwrap();
+        assert!(!host.counted_call_gave_a_number());
+        assert!(!host.dispatch_call_gave_a_number());
+        host.note_counted_value();
+        assert!(host.counted_call_gave_a_number());
+        assert!(host.dispatch_call_gave_a_number());
+    }
+
+    #[test]
     fn cicadas_digest_is_the_one_in_the_docs() {
         let hex: String = CICADA_SHA256.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
             "ca9533dc260b7ca54fc1043cabb7acfb59f3d8e1414916306c17e84b8e7effb5"
         );
+    }
+
+    #[test]
+    fn what_a_mod_thread_counts_is_told_apart() {
+        let mut host = StdHost::default();
+        let random = crate::runtime::MethodRef {
+            owner: "java/lang/Math".into(),
+            name: "random".into(),
+            descriptor: "()D".into(),
+        };
+        host.count_for_mod_thread(true);
+        host.note_compared_number();
+        let _ = host.unknown_operand_call(&random);
+        assert_eq!((host.thread_counts(), host.thread_writers()), (0, 0));
+        assert!(!host.counted_call_gave_a_number());
+        let _ = host.unknown_operand_call(&random);
+        assert_eq!((host.thread_counts(), host.thread_writers()), (1, 1));
+        // A string can name a class of the mod's, and an object can be its own.
+        let bundle = crate::runtime::MethodRef {
+            owner: "java/util/ResourceBundle".into(),
+            name: "getBundle".into(),
+            descriptor: "(Ljava/lang/String;)Ljava/util/ResourceBundle;".into(),
+        };
+        host.note_thread_inert(&bundle, crate::runtime::OperandTier::Pure);
+        host.note_thread_inert(&random, crate::runtime::OperandTier::Other);
+        assert_eq!((host.thread_counts(), host.thread_writers()), (1, 1));
+        host.note_thread_inert(&random, crate::runtime::OperandTier::Pure);
+        assert_eq!((host.thread_counts(), host.thread_writers()), (1, 0));
+        assert_eq!(host.last_thread_count(), RANDOM);
+        // The number closes the known values, and only the thread is to blame.
+        assert!(host.counted_call_gave_a_number() && !host.dispatch_call_gave_a_number());
+        host.count_for_mod_thread(false);
+        host.note_thread_inert(&random, crate::runtime::OperandTier::Pure);
+        host.note_compared_number();
+        let _ = host.unknown_operand_call(&random);
+        assert!(!host.dispatch_call_gave_a_number());
+        let _ = host.unknown_operand_call(&random);
+        assert!(host.dispatch_call_gave_a_number());
+        assert_eq!((host.thread_counts(), host.thread_writers()), (1, 0));
     }
 }

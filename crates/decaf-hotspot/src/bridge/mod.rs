@@ -44,6 +44,7 @@ mod handles;
 mod holder_references;
 mod item_values;
 mod lanes;
+pub mod launch_notes;
 pub(crate) mod mining_speed;
 mod mob_categories;
 mod own_tag_ints;
@@ -73,6 +74,7 @@ mod transfer;
 mod vanilla_statics;
 mod vec3_values;
 mod voxel_shapes;
+mod worker_answers;
 mod worker_files;
 pub use attachment_targets::player_cloned;
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
@@ -239,6 +241,10 @@ pub struct State {
     /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
     /// Released automatically when `State` drops at session end.
     session_pins: BTreeMap<i64, GlobalRef>,
+    /// Dispatch made the loader's object before any mod code ran (`worker_answers.rs`).
+    worker_loader_ready: bool,
+    /// The mods whose objects dispatch made then, by `WorkerAnswers`' row.
+    worker_mods: Vec<horizon_native_java::FabricModRow>,
     /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
     /// `ItemAttributeModifiers.Display.Default` instance of the session.
     item_values: item_values::Session,
@@ -308,6 +314,10 @@ pub struct State {
     /// read this, so a stage guard sees a refusal the mod caught, while the verdict counts
     /// it once (`refusals` or the host's count). H2 (docs/hotspot/bridge.md, "Placeholders").
     pub raised: Vec<String>,
+    /// How many of [`Self::raised`] mod threads raised.
+    thread_raised: usize,
+    /// The last call a mod thread counted or had refused, and which thread.
+    pub(crate) thread_event: String,
     /// The mod command whose source is live now (`command_source.rs`).
     command: Option<command_source::Open>,
     constructor_counts: BTreeMap<String, usize>,
@@ -426,6 +436,8 @@ pub struct SessionLedger {
     pub outside_context_refusals: usize,
     /// Reentrant bridge refusals (`Fail::Reentrant`) for this session.
     pub reentrant_refusals: usize,
+    /// What the report says beside the counts (`launch_notes.rs`).
+    notes: launch_notes::Notes,
 }
 
 impl SessionLedger {
@@ -480,6 +492,7 @@ impl SessionLedger {
             teardown_diagnostics: Vec::new(),
             outside_context_refusals: 0,
             reentrant_refusals: 0,
+            notes: Default::default(),
         }
     }
 }
@@ -1737,6 +1750,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
         route.store(id.unwrap_or(NO_ROUTE), Ordering::Release);
     }
     KEY_CALL_MISSED.store(false, Ordering::Release);
+    worker_answers::install(&state);
     registration_effects::FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
     SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     let session_id = state.session_id;
@@ -1923,6 +1937,10 @@ impl Refusal {
             && session.host().is_some()
         {
             session.host_mut().note_unwoven_interface(&self.text);
+        }
+        if let Some(thread) = launch_notes::mod_thread() {
+            state.thread_raised += 1;
+            state.thread_event = format!("{thread}: {}", self.text);
         }
         state.raised.push(self.text.clone());
         if !self.counted {
@@ -2217,10 +2235,16 @@ fn borrow_active_state<const CHARGE: bool, R>(
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let b = state.unknown_count();
                     before = Some(b);
+                    let thread = WORKER_BINDING.with(|slot| slot.borrow().is_some());
+                    state.backend.host().count_for_mod_thread(thread);
+                    let events = (state.backend.host().thread_total(), state.thread_raised);
                     let rows = state.backend.host().registrations().len();
                     let answer = f(&mut *state);
                     if state.backend.session.is_some() {
                         registration_order::added(rows, state.backend.host().registrations().len());
+                    }
+                    if thread {
+                        state.note_thread_event(events);
                     }
                     let delta = if CHARGE {
                         state.unknown_count().saturating_sub(b) as u64
@@ -2610,6 +2634,8 @@ impl State {
             schema_flag: Default::default(),
             server_class: None,
             session_pins: BTreeMap::new(),
+            worker_loader_ready: false,
+            worker_mods: vec![],
             item_values: item_values::Session::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
@@ -2634,6 +2660,8 @@ impl State {
             upcalls: Vec::new(),
             refusals: Vec::new(),
             raised: Vec::new(),
+            thread_raised: 0,
+            thread_event: String::new(),
             command: None,
             constructor_counts: BTreeMap::new(),
             constructor_counts_total: 0,
@@ -2790,6 +2818,27 @@ impl State {
         self.backend.host().unknown_host_call_count()
             + self.constructor_counts_total
             + self.poison_counts_total
+    }
+
+    /// The counted calls and raised refusals of mod threads.
+    pub(crate) fn thread_skips(&mut self) -> usize {
+        self.backend.host().thread_counts() + self.thread_raised
+    }
+
+    /// Name what a mod thread counted since `before` (its counts and refusals), unless a refusal
+    /// did already.
+    fn note_thread_event(&mut self, before: (usize, usize)) {
+        if self.backend.session.is_none() {
+            return;
+        }
+        let host = self.backend.host();
+        if host.thread_total() == before.0 || self.thread_raised != before.1 {
+            return;
+        }
+        let call = host.last_thread_count().to_owned();
+        if let Some(thread) = launch_notes::mod_thread() {
+            self.thread_event = format!("{thread}: counted {call}");
+        }
     }
 
     /// Non-panicking [`Self::unknown_count`], returning `None` if the model session (or its
@@ -13559,10 +13608,11 @@ extern "system" fn call<'l>(
                 } else {
                     Some(op)
                 };
-                if let Some(op) = op
-                    && let Some(answer) = compound_tag(&mut env, op, &recv, &args)
-                {
-                    return answer;
+                if let Some(op) = op {
+                    if let Some(answer) = compound_tag(&mut env, op, &recv, &args) {
+                        return answer;
+                    }
+                    let _ = access(|s| s.own_tag_int_left(op));
                 }
             }
             // A `GsonHelper` read of the mod's own Gson tree, likewise.
@@ -13589,6 +13639,9 @@ extern "system" fn call<'l>(
             }
             Some(Fast::SendSuccess) | None => {}
         }
+    }
+    if let Some(answer) = worker_answers::answer(&mut env, id, &recv, &args) {
+        return answer;
     }
     let entered = Cell::new(false);
     let answer = native_object(
@@ -15618,6 +15671,34 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
     methods.extend(lanes::natives());
     env.register_native_methods(class, &methods)
         .map_err(|e| format!("RegisterNatives: {e}"))?;
+    if let Ok(answers) = env.find_class("decaf/rt/WorkerAnswers") {
+        let answer_methods = [
+            native(
+                "readyLoader",
+                "()V",
+                worker_answers::ready_loader as *mut std::ffi::c_void,
+            ),
+            native(
+                "modLoaded",
+                "(Ljava/lang/Object;Ljava/lang/String;)I",
+                worker_answers::mod_loaded as *mut std::ffi::c_void,
+            ),
+            native(
+                "modContainer",
+                "(Ljava/lang/Object;Ljava/lang/String;)I",
+                worker_answers::mod_container as *mut std::ffi::c_void,
+            ),
+            native(
+                "pinnedVersion",
+                "()Z",
+                worker_answers::pinned_version as *mut std::ffi::c_void,
+            ),
+        ];
+        env.register_native_methods(&answers, &answer_methods)
+            .map_err(|e| format!("RegisterNatives WorkerAnswers: {e}"))?;
+    } else {
+        let _ = env.exception_clear();
+    }
     if let Ok(carriers) = env.find_class("decaf/rt/Carriers") {
         let carrier_methods = [
             native(
@@ -16744,6 +16825,8 @@ mod threads_stage0_tests;
 mod threads_stage1_tests;
 #[cfg(test)]
 mod util_make_tests;
+#[cfg(test)]
+mod worker_answers_tests;
 
 #[cfg(test)]
 mod session_pin_tests {

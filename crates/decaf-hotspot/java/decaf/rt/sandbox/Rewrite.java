@@ -1325,8 +1325,10 @@ public final class Rewrite {
             return;
         }
         if (site.owner.equals("java/net/URL")) {
-            code.dup().invokestatic(BOUNDARY, "checkManifestURL", MethodTypeDesc.of(CD_void, CD_String));
-            code.invokespecial(type, "<init>", ctor);
+            // new URL(spec) is new URL(null, spec, null), so only the handler can differ.
+            var handler = ClassDesc.of("java.net.URLStreamHandler");
+            code.aconst_null().swap().dup().invokestatic(BOUNDARY, "urlHandler", MethodTypeDesc.of(handler, CD_String));
+            code.invokespecial(type, "<init>", MethodTypeDesc.of(CD_void, type, CD_String, handler));
             return;
         }
         if (site.owner.equals("java/net/ServerSocket")) {
@@ -1337,6 +1339,13 @@ public final class Rewrite {
         }
         if (site.owner.equals("java/security/SecureRandom")) {
             refuseSuper(code, site);
+            code.ldc(site.key()).invokestatic(BOUNDARY, "randomSource", MethodTypeDesc.of(CD_void, CD_String));
+            code.invokespecial(type, "<init>", ctor);
+            return;
+        }
+        if (site.owner.equals("java/net/DatagramSocket")) {
+            refuseSuper(code, site);
+            code.invokestatic(BOUNDARY, "checkOfflineSocket", MethodTypeDesc.of(CD_void));
             code.invokespecial(type, "<init>", ctor);
             return;
         }

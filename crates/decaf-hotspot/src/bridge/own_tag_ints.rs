@@ -41,6 +41,9 @@ pub(super) const CUSTOM_DATA: &str = "net/minecraft/world/item/component/CustomD
 pub(super) struct Numbers {
     seen: usize,
     counted: bool,
+    /// Only calls of mod threads have, so the next launch may still keep the number.
+    thread: bool,
+    thread_seen: usize,
 }
 
 fn custom_data_of(kind: RouteKind, r: &MethodRef) -> bool {
@@ -64,6 +67,10 @@ impl State {
             self.own_tag_ints.seen = now;
             self.own_tag_ints.counted = self.backend.host().counted_call_gave_a_number();
         }
+        if self.own_tag_ints.counted && self.own_tag_ints.thread_seen != now {
+            self.own_tag_ints.thread_seen = now;
+            self.own_tag_ints.thread = !self.backend.host().dispatch_call_gave_a_number();
+        }
         if !self.backend.model_context().own_tag_ints_open() {
             return Ok(None);
         }
@@ -74,6 +81,18 @@ impl State {
         } else {
             PUT_INT_LITERAL
         }))
+    }
+
+    /// A `putInt` with this `op` was not kept. One that needs a proof only because of a mod
+    /// thread's number is noted: the next launch may keep it.
+    pub(super) fn own_tag_int_left(&mut self, op: jint) -> Result<(), Fail> {
+        if matches!(op, PUT_INT_LITERAL | PUT_INT_PROVEN) && self.own_tag_ints.thread {
+            launch_notes::lost_to_a_thread(
+                "net/minecraft/nbt/CompoundTag#putInt(Ljava/lang/String;I)V",
+                &self.thread_event,
+            );
+        }
+        Ok(())
     }
 
     /// `None` leaves the call to the host, which counts it.

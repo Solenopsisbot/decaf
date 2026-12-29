@@ -758,6 +758,7 @@ pub(crate) fn run<'vm>(
                 bridge::try_with(|s| s.begin_client_entrypoints()).map_err(|e| format!("{e:?}"))?;
             }
             let cls = env.new_string(&entry.class).map_err(|e| e.to_string())?;
+            bridge::launch_notes::entrypoint(Some(format!("{kind} {}", entry.class)));
             let outcome = fabric::invoke(
                 env,
                 &cls,
@@ -765,6 +766,7 @@ pub(crate) fn run<'vm>(
                 kind,
                 fabric.as_ref().unwrap().slots[index],
             );
+            bridge::launch_notes::entrypoint(None);
             match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
                 Ok(o) if o.is_null() => {
                     returned[index] = true;
@@ -922,6 +924,7 @@ pub(crate) fn run<'vm>(
         };
 
         // 4. The report, in the probe's terms.
+        let (mut random_sources, mut timing_dependent) = (json!([]), json!([]));
         let mut report = bridge::try_with(|s| {
             bridge::seal_report(s, &mut failures);
             // Re-verify mapped facts.bin and read the jar first: a mutated facts.bin or
@@ -942,6 +945,8 @@ pub(crate) fn run<'vm>(
                 None => horizon_native_java::verdict::verdict(ran, failures.len(), counted),
             };
             let (registrations, unordered) = bridge::registration_order::report(s);
+            // Counted nowhere (`bridge/launch_notes.rs`).
+            (random_sources, timing_dependent) = bridge::launch_notes::report(s);
             json!({
                 "status": "ok",
                 "runtime": "hotspot",
@@ -1004,6 +1009,8 @@ pub(crate) fn run<'vm>(
                 },
             })
         }).map_err(|fail| format!("report session: {fail:?}"))?;
+        report["random_sources"] = random_sources;
+        report["timing_dependent"] = timing_dependent;
         add_results(&mut report);
         if let Some(plan) = &fabric {
             if plan.empty_server_arguments {

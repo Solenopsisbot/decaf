@@ -1417,6 +1417,16 @@ deadlock.
 > (Verified in current `sandbox.rs:258-600`: `count`, `model`, `io`, and `write_console` already
 > follow this extract → lock → release → marshal pattern.)
 
+**The mod loader's monitor comes before `STATE`.** A thread that defines a mod class holds the
+loader's monitor and calls natives that take `STATE` (a weave reads its refusals). Dispatch natives
+do run small Java helpers under `STATE`, and some look a shim class up through the mod loader
+(`Driver.classFor`). When that lookup needed the monitor, a mod thread that loaded a class at the
+same moment deadlocked the launch: Cicada alone did so in 5 of 12 launches. `FabricClassLoader` is
+parallel capable, as Knot is, so HotSpot takes no monitor for a caller, and it finds a class of its
+parent without one. Only a class of the mods, or a name the parent does not have, needs the monitor.
+A lookup under `STATE` asks for neither: `classFor` checks that the class exists, and a mod class
+cannot be woven there. `tests/class_tweakers.rs` (`a_shim_lookup_never_waits…`) keeps this.
+
 ### 7.4 In-flight worker native drain before `Vm::destroy_bounded` (m5)
 Spike 1 proved `DestroyJavaVM()` does not wait for parked daemon threads. However, if a daemon
 worker thread is **currently inside a Rust JNI native holding `STATE`** when `DestroyJavaVM()`
@@ -1566,6 +1576,53 @@ Tests:
   the same jar.
 
 ---
+
+### 7.7 Answers off the dispatch thread
+
+A mod thread, and a `TaskWindow` on the dispatch thread, may not call the bridge (B8). A few
+questions have one answer for the whole launch, fixed before any such thread exists. Those are
+answered (`WorkerAnswers.java`, `src/bridge/worker_answers.rs`), and every other bridge call keeps
+its refusal and its event.
+
+| Question | Why no order of the threads can change it |
+|---|---|
+| `FabricLoader.getInstance()` | `FabricLoaderImpl.INSTANCE` is a static final. `Entrypoints.open` makes its Java object on the dispatch thread before Mixin selects, so before any mod code. A worker gets that object. An object that only a mod's own dispatch call made is not used: whether it came first would be a race. |
+| `FabricLoader.isModLoaded(id)` on that object, by the interface or by its class `FabricLoaderImpl` | The mod list is the real loader's selection, complete before the loader opens. |
+| `FabricLoader.getModContainer(id)` on that object, then `getMetadata()`, `getVersion()` and `getFriendlyString()` | The same selection. Each container keeps one metadata and that one version, all set before any mod code runs. `Entrypoints.open` makes these objects with the loader, so a worker gets the ones dispatch gets. Where dispatch would count a call (a container that is not exact), the worker's is refused. Every other getter on them keeps its refusal. |
+| `Identifier.fromNamespaceAndPath`, `tryBuild`, `withDefaultNamespace`, `parse` and `tryParse` of valid text | The text alone: the factory checks its characters and makes a new object, so no thread can tell when it ran. The value is the one dispatch gets for the same call. That one asks for no Mixin on the class either. The worker makes the shim object without the bridge state and then records its value; only it has the object until then. Text for which the factory throws or answers null stays refused, and so does every member of the object: dispatch reads it later. |
+| `DetectedVersion.tryDetectVersion().name()`, the two calls adjacent | The `name` of the game's own `/version.json`. It needs the pinned game, no Mixin on the version classes, both shims by content, and no `version.json` in a mod (Fabric's class path puts the mods first). A thread that a config plugin started may ask while Mixin still selects, so it is refused. |
+
+`getEntrypoints` on the loader needs no bridge call, so it works from there too, and it makes the
+instances on the asking thread, as Fabric does.
+
+The mod loader sends every interface call on a shim through `SymbolicCall`. A site whose bytecode
+names the declaring class links to the plain call, without asking the bridge for a route: the alias
+would be the stub's own route. So the first call from a mod thread records no refusal for the
+linking, and the site it leaves for dispatch is the same. A site that names a subclass needs an
+alias, and linking it from a mod thread is still refused.
+
+These natives follow §7.3: under `STATE` they read the model and make JNI references. They run no
+Java. The version name alone crosses, never the `WorldVersion` object: a mod that stores the
+object is refused as before.
+
+### 7.8 Answers a mod thread's call can take away
+
+A `Vec3`'s numbers (`bridge/vec3_values.rs`), a `putInt` into a mod's own tag (`own_tag_ints.rs`) and a
+file of `File.createTempFile` (`TempFiles.java`) stay known only while no call was counted or refused
+since. A mod thread's call counts too. When it comes, against another mod's constructor and read, is
+chance, so one launch keeps the answer and the next counts it.
+
+- A counted call that runs no mod code (`io_epoch::file_inert_tier` argues that for each member) on text,
+  numbers or the JDK's plain data cannot reach a `Vec3`. From a mod thread it forgets nothing. From the
+  dispatch thread it still does, at the same place in every launch.
+- After any other one the answer goes. That is not proven to be needed, since the thread may never have
+  seen the object, but nothing shows it: a mod can pass an object through a `volatile` or a plain field.
+- What was lost to a thread alone is in the report's `timing_dependent` (sandbox.md, "Random sources"),
+  with the call that took it. What the dispatch thread would have forgotten in every launch is not. Only
+  the first counted call is listed, not what follows from it.
+
+Two older effects of the same kind are not in that list: the file epoch a worker sets (E4), and the proof
+a builder's numbers need once any counted call has answered a number.
 
 ## 8. Measured counts in `settled-198` and `realpack-200` (M5)
 

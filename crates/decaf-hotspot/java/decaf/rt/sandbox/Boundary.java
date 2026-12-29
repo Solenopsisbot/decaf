@@ -124,6 +124,20 @@ public final class Boundary {
 
     private static native int countBuilderWriteNative(Object builder, int present, String owner, String name, String desc);
 
+    /**
+     * {@code Math.random()} where {@code decaf.rt.ComparedNumbers} proved that the method only compares
+     * the number. It is counted as at any other site, and the host notes that no number came of it.
+     */
+    public static double comparedRandom() {
+        PluginCalls.counted("java/lang/Math#random()D");
+        if (countCompared("java/lang/Math", "random", "()D") == LATE_COUNT) {
+            throw decaf.rt.Refused.alreadyCounted("java/lang/Math#random()D: post-close count");
+        }
+        return 0.0;
+    }
+
+    private static native int countCompared(String owner, String name, String desc);
+
     /** {@link #count(String, String, String, int)} for a call whose operands were not classified: {@link #OTHER}. */
     static int count(String owner, String name, String desc) {
         return count(owner, name, desc, OTHER);
@@ -489,6 +503,10 @@ public final class Boundary {
     static native long countedCalls();
     /** Counted calls and raised refusals so far, on every thread; -1 when there is no session. */
     static native long sessionSkips();
+    /** The part of {@link #sessionSkips} that mod threads made; -1 when there is no session. */
+    static native long threadSkips();
+    /** Note in the report that {@code what} was forgotten only because of a mod thread's call. */
+    static native void lostToThread(String what);
     /**
      * Realpack-r16 review B2: whole-file model calls and file-stream calls so far, on any thread
      * ({@code FILE_CALLS} in {@code sandbox.rs}).
@@ -564,10 +582,21 @@ public final class Boundary {
         JulErrors.contain(handler);
     }
 
-    public static void checkManifestURL(String spec) {
+    /**
+     * The handler for a mod's {@code new URL(spec)}: null for the JDK's own, on the manifest of a
+     * selected jar. An http URL in a process without a network gets {@link Offline.Handler}, which
+     * keeps its host from leaving when JDK code hashes, compares or opens the URL later.
+     */
+    public static java.net.URLStreamHandler urlHandler(String spec) {
         if (CALLER_WALKER.getCallerClass().getClassLoader() instanceof ModClassLoader mod
-                && mod.fabricSources() != null && mod.fabricSources().isManifest(spec)) return;
+                && mod.fabricSources() != null && mod.fabricSources().isManifest(spec)) return null;
+        if (Offline.web(spec) && Offline.process()) return Offline.handler(spec);
         throw Bridge.refuse("java/net/URL#<init>(Ljava/lang/String;)V");
+    }
+
+    /** The rewrite's check before {@code new DatagramSocket()}, which binds a port the kernel picks. */
+    public static void checkOfflineSocket() {
+        if (!Offline.process()) throw Bridge.refuse("java/net/DatagramSocket#<init>()V");
     }
 
     public static void refuseSubclass(String key) {
@@ -577,11 +606,19 @@ public final class Boundary {
     /**
      * The rewrite's check before {@code new ServerSocket(port)}. Port 0 asks the kernel for a free
      * port, whoever else is running. Whether a named port is free depends on what the game and its
-     * host have bound by then, which this process does not reproduce.
+     * host have bound by then, which this process does not reproduce. The socket listens on every
+     * interface, so a process with a network gets none.
      */
     public static void checkEphemeralPort(int port) {
-        if (port != 0) throw Bridge.refuse("java/net/ServerSocket#<init>(I)V");
+        if (port != 0 || !Offline.process()) throw Bridge.refuse("java/net/ServerSocket#<init>(I)V");
+        randomSource("java/net/ServerSocket#<init>(I)V");
     }
+
+    /**
+     * Note in the report that {@code source} gave the mod a value no other launch gives. It counts
+     * nothing: real Java's value is random too. Where the host cannot note it, there is no report.
+     */
+    public static native void randomSource(String source);
 
     public static void checkInlineConstructor(String key) {
         if (InlineExecutor.inTask()) throw Bridge.refuse(key);
@@ -2446,6 +2483,11 @@ public final class Boundary {
                     if (opened != null) return opened.manifest();
                 }
                 return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+            } else if (owner.equals("java/net/DatagramSocket") || owner.equals("java/net/URLConnection")
+                    || owner.equals("java/net/HttpURLConnection")) {
+                if (!Offline.answers(receiver, name)) {
+                    return countedWithOperands(owner, name, desc, result, args);
+                }
             } else if (receiver instanceof Executor || receiver instanceof ThreadFactory ||
                     receiver instanceof java.net.http.HttpClient || receiver instanceof java.net.http.HttpClient.Builder) {
                 if (!Models.isLocalModel(receiver)) {

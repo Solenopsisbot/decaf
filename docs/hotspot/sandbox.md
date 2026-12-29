@@ -9,7 +9,7 @@ or its nested jars. It uses the same `StdHost` count table and virtual filesyste
 
 | Surface | Interpreter | HotSpot |
 |---|---|---|
-| URLs, connections and DNS | `host_url.rs` models `URI.toURL` and basic URL observations. Opening a URL is counted. DNS and socket operations fall back to unknown calls. | `URI.toURL` uses the host's URL model and a handler with no network access. Connection operations and DNS count, including calls naming an inherited `URLConnection` member through a mod subclass. The no-arg `Socket` constructor can create an unbound object. `new ServerSocket(0)` binds a real port (see "Ephemeral ports"). Other constructors that can connect or bind are refused. A `jar:` connection over a selected mod archive answers its manifest (fabric.md). |
+| URLs, connections and DNS | `host_url.rs` models `URI.toURL` and basic URL observations. Opening a URL is counted. DNS and socket operations fall back to unknown calls. | `URI.toURL` uses the host's URL model and a handler with no network access. Connection operations and DNS count, including calls naming an inherited `URLConnection` member through a mod subclass, except in a process without a network (below). The no-arg `Socket` constructor can create an unbound object. In a process without a network `new ServerSocket(0)` binds a real port (see "Ephemeral ports"). Other constructors that can connect or bind are refused. A `jar:` connection over a selected mod archive answers its manifest (fabric.md). |
 | HTTP | `http_client.rs` models request and client builders and client options. Requests and transfers such as `send` and `sendAsync` are separate. Transfer calls and unmodelled body factories count. | Request builders run on the JDK. The client builder makes an inert client with the modeled defaults and options. Transfers count without starting a selector thread. |
 | Files | `invoke_io`, `host_path.rs`, `file_attributes.rs`, `files_copy.rs`, `files_move.rs` and `open_options.rs` model a persistent virtual filesystem. Relative paths use `/horizon/game`, and the config directory is `/horizon/game/config`. An outside path never names a real host file. Some outside observations count, such as reading an unseeded absolute path outside `/horizon`. | The interpreter answers whole-file text, line and byte reads, whole-file writes, common UTF-8 buffered readers and writers, directory listing, basic stats, creation and deletion, absolute and real paths, and common `File` methods. Byte and option arrays for writers are built in the interpreter so its open-option validation and VFS bounds apply. The bridge materializes loader config paths as Java `Path` values. `FileOutputStream`, `FileInputStream`, `FileWriter`, `FileReader`, `Files.newOutputStream` and `Files.newInputStream` are answered by the session's own stream model (see "File streams"). Unsupported file operations count or are refused before a provider is called. |
 | Resources and console | `StdHost` exposes explicitly seeded resources and byte streams. The host captures console writes in memory. | Resource lookups source their names and bytes from `StdHost`. Resource URLs use an inert handler. Direct reads of `System.out` and `System.err` reach the host console sink. |
@@ -56,10 +56,13 @@ work retain their own policies.
 
 ## Ephemeral ports
 
-`new ServerSocket(0)` runs on the JDK. It asks the kernel for a free port, in this process, as the
-game's JVM would, and the port really is bound until the socket is closed. The number differs on every
-launch of the game too. `getLocalPort()`, `isBound()`, `isClosed()` and `close()` run on that socket.
+In a process without a network (below), `new ServerSocket(0)` runs on the JDK. It asks the kernel for a
+free port, as the game's JVM would, and the port really is bound until the socket is closed. The number
+differs on every launch of the game too. `getLocalPort()`, `isBound()`, `isClosed()` and `close()` run on
+that socket. The report's `random_sources` names each one (see "Random sources").
 
+- With a network it refuses. The socket would listen on every address of the machine, so anyone who
+  reaches the machine could connect to it.
 - Any other port refuses. Whether it is free depends on what the game and its host have bound.
 - A mod subclass refuses, as does `new ServerSocket(0)` inside one.
 - `accept`, options, channels, addresses and every other member count. Nothing accepts or connects for a
@@ -71,10 +74,24 @@ launch of the game too. `getLocalPort()`, `isBound()`, `isClosed()` and `close()
 `new SecureRandom()`, `nextBytes`, `nextInt`, `nextLong`, `nextBoolean`, `nextFloat` and `nextDouble` run
 on the JDK, also through a `Random` reference. The generator reads the kernel source the game's JVM would
 read, and no draw can be predicted there, so there is no other value to compare with. A report that prints
-such a value differs between launches, as it does on real Fabric.
+such a value differs between launches, as it does on real Fabric. `random_sources` names each generator.
 
 `setSeed` counts: the JDK may write the seed back to the device. A supplied seed, a named algorithm, a
 provider, `getInstanceStrong`, `getAlgorithm` and mod subclasses stay counted or refused.
+
+## Random sources
+
+An ephemeral port, a `new SecureRandom()` and a `UUID.randomUUID()` are exact answers, so nothing counts
+them, but each value differs in every launch and can end up in a registered name or a file. The report's
+`random_sources` lists every use: `source` (the member), `by` (the stage and class of the entrypoint, or
+`mod-thread <mod> (<stage>)`) and `uses`. When two launches differ, start there. The mod gets the same
+value it got before. Nothing follows the value further, so a row does not say that it reached anything.
+
+`timing_dependent` is the other list of that kind. Some answers hold only while no call was counted or
+refused since: a `Vec3`'s numbers, a `putInt` into a mod's own tag, a temporary file. A mod thread's call
+counts too, and when it comes is chance. Such an answer is then lost, which is loud, but the next launch
+may keep it. Each row has `lost` (what was asked), `by`, `because_of` (the thread's call) and `times`. A
+launch with no row lost none of these three. See [threads](threads.md), 7.8.
 
 ## Package policy
 
@@ -161,14 +178,14 @@ of inline execution. The guard does not simulate a separate worker.
 | `java.lang.Thread`, `ThreadGroup`, `Object` monitors and `java.lang.ref.Cleaner` | Starting workers, waiting or interrupting, and scheduling cleanup. A thread object can be constructed without starting it. |
 | `java.util.concurrent` and `java.util.stream` async entry points | Executors, fork/join, futures, parallel maps, arrays and streams can submit work or create workers. Registered executors run supervised tasks. Parallel streams evaluate serially. Unsupported submissions count. |
 | `java.util.Timer` and `TimerTask` | Only an exact `Timer(String, true)` may start a worker. Supervision binds the private JDK 25 thread before any submission. Same-origin periodic schedules with a long delay and period use the original task. Other constructors and schedules are refused. |
-| Ambient random, time and charset entry points | Unseeded generators, secure entropy outside "Secure randomness", UUIDs and clock factories outside “JVM clocks” can read machine state. Locale and timezone defaults pass as described in “Locale and timezone”. |
+| Ambient random, time and charset entry points | Unseeded generators, secure entropy outside "Secure randomness" and clock factories outside “JVM clocks” can read machine state. Locale and timezone defaults pass as described in “Locale and timezone”. |
 | `ClassLoader`, class definition, `java.lang.instrument`, `java.lang.foreign`, `Unsafe` and JVM internals | Bytecode and native loading, privileged runtime access, and access to non-Java memory. |
 | `java.lang.reflect` and `java.lang.invoke` privileged operations | Reflective execution, accessible members and handle lookups can reach gated APIs or shims. Pure metadata stays on the JDK. |
 | `java.util.ServiceLoader` and `ResourceBundle` resolution | Discovery can load host providers or bundle classes. A mod-owned service discovers its local providers through the supplied mod jars. |
 | File-backed `java.io`, `Scanner`, `Formatter`, ZIP and JAR APIs | File constructors, serialization, archive access and implicit ZIP entry timestamps can reach the host. |
 | `java.nio.file` | Files, directory providers and real paths can reach the host filesystem. |
 | `java.nio.channels` | Channels can open files or sockets, map memory, and perform asynchronous I/O. |
-| `java.net` and `javax.net` | Socket, URL and DNS transports can access the network. Only an ephemeral port may be bound. |
+| `java.net` and `javax.net` | Socket, URL and DNS transports can access the network. An ephemeral port may be bound only without a network. See "Host names". |
 | `java.net.http` | Requests can open connections and start selector threads. |
 | `java.util.logging` | The manager can load configuration and its handlers can open files or sockets. See "Logging". |
 | `java.util.prefs` | Reads and writes persistent user or system preferences. |
@@ -259,6 +276,19 @@ true answer, where the interpreter counts these calls and (since #705) refuses a
 returns, such as the probe's `== null` check. This is a
 deliberate HotSpot-better difference. `Locale.setDefault` and `TimeZone.setDefault` count. Nothing
 in production pins either value; the parity harness pins them only to compare the two runtimes.
+
+## Counted numbers that are only compared
+
+A counted call that answers a number answers `0`, and nothing marks it. So two rules stop answering
+once one was counted: the coordinates of a mod's `Vec3` (`bridge/vec3_values.rs`) and an `int` in its
+own tag (`bridge/own_tag_ints.rs`). A mod thread can count one at any time, and then whether another
+mod is answered depends on which came first.
+
+`Math.random()` is left out of those rules where `decaf.rt.ComparedNumbers` proves from the bytecode
+that the number leaves the method only as a branch: it may be multiplied by locals, it goes to one
+local, and every load of that local is an operand of `dcmpl` or `dcmpg`. The call is still counted.
+Cicada's `Weighted.chooseWeighted` is such a method, on its own thread. Every other use keeps the
+old rule.
 
 ## Counted placeholders after #705 (main merge, 2026-12-04)
 
@@ -1372,6 +1402,84 @@ own helpful message. The loader drops local-variable tables (above), so the mess
 local by slot (`"<local0>"`), as it does for any NPE in a rewritten method.
 `Boundary.receiverTarget(null)` keeps a fallback that raises the same JVM NPE through a method
 handle.
+
+## A process without a network
+
+Whether a host answers is a fact about the machine, so an open connection, a socket and a DNS lookup
+count or refuse. One case is certain: a process that has no network. Real Fabric started in the same
+network namespace fails there too, in the same JDK code, and nothing can leave the process.
+`Offline.java` checks for it at each use:
+
+- `/proc/net/dev` lists `lo` and nothing else, and `/proc/net/fib_trie` and `/proc/net/if_inet6` are
+  empty: the loopback is down and no address exists, 127.0.0.1 included. `unshare -rn` gives this.
+- A member that connects to a host given by name also needs a lookup that stays in the process (see
+  "Host names").
+- `java.net.useSystemProxies` is off, as a property and in the JDK's `conf/net.properties`.
+
+A check that cannot be made, as on another OS, means there may be a network. Then these run in the JDK:
+
+| Member | Condition |
+|---|---|
+| `new URL(String)` and `URL#openConnection()` for `http` and `https` | no network. The connection is the JDK's own. |
+| The request setters and getters of that connection, and `disconnect` | a connection made above |
+| Its `connect`, `getResponseCode`, `getInputStream` and the other members that connect | that, no network, and a literal address or lookups that stay in the process |
+| `new DatagramSocket()`, `connect(InetAddress, int)`, `getLocalAddress`, `isBound`, `isConnected`, `isClosed`, `close` | no network, and the JDK's own class. A subclass is refused. |
+| `InetAddress.getByName` of a dotted IPv4 address | always: the JDK parses it. Any other name counts. |
+
+An interface can be added later, so the files are read again at each of these calls. Two windows stay.
+One lies between the check and the JDK's call: whoever adds an interface in it (another process with
+rights over this namespace) could let that one packet out. The other is a port bound earlier. It goes on
+listening, but `accept` always counts, so a peer waits in the kernel and no mod code reads from it.
+
+With a network, every row but the last counts or refuses as before. So a report from a machine with a
+network and one from `unshare -rn` differ here, as real Fabric's two runs do.
+
+## Host names
+
+A URL looks its host up when it is hashed or compared, so `new HashSet<>(List.of(url))` can send a name
+out with no call of a mod's to count. So the check is not at the call site alone. The JDK (25) has one way
+to a name service, the system-wide `InetAddressResolver`, for names and addresses, from any class and
+thread. `NameLookups.java` becomes that resolver before any mod class loads. It passes a lookup on to the
+JDK's own only when one of these holds at that moment, and refuses it otherwise ("the lookup of … may
+leave the process"):
+
+- `jdk.net.hosts.file` is set. The JDK then reads that file and nothing else.
+- The process has no network (above), the C library hands names to no daemon (below), and no mod ships a
+  resolver of its own. Real Fabric would ask that one, and Decaf does not run it.
+
+One lookup is exempt: the game's Log4j asks for this machine's own name when it starts, on the thread that
+starts it, before any mod loader exists.
+
+**The C library.** A network namespace stops packets but no Unix socket, so a name can still leave through
+a daemon. `Offline.lookups` reads what glibc reads, and takes everything it does not know as a way out:
+
+| Source | Stays in the process when |
+|---|---|
+| `nscd`, asked before any other | there is no `nscd/socket` in `/run` or `/var/run` |
+| `files`, `dns` | always: a file, and packets that go nowhere |
+| `myhostname` | always: it reads this machine's name and addresses |
+| `mymachines` | `/run/systemd/machines` is absent or empty. The module (systemd 219 to 262) asks machined over the system bus only for a name with a file there. |
+| `resolve` | `/run/systemd/resolve` is absent, and there is no system bus or the installed module cannot use it. Up to systemd 246 the module asks resolved over the bus. From 247 it uses only a socket in that directory. Every `libnss_resolve.so.2` the dynamic loader could find is read for the two names. |
+| `mdns*`, `wins`, `nis`, `sss`, `libvirt`, `ldap`, `db` and any other | never |
+| no `hosts` line, or two | never |
+
+A file that does not read, or a path that cannot be checked, is a way out too. The files are read again
+at each lookup. Not looked for: a module put in by `LD_PRELOAD`, and an `nsswitch.conf` that someone
+changed after a glibc older than 2.33, which reads it once, had read it.
+
+**The routes.** `no_host_name_leaves_the_process_uncounted` (`tests/fabric_entrypoints.rs`) runs each of
+these with a network, without one, and with a listener in place of `nscd`:
+
+| Route | With a network | Without |
+|---|---|---|
+| `new URL(String)` | refused | runs, and hashing or comparing it asks the resolver |
+| `URI.toURL()` | runs, and a lookup is refused | the same as above |
+| `URL#openConnection()` to a name | refused | runs through the resolver. Counted when a daemon may hear it. |
+| other `URL` constructors, `URL.of` | refused, counted | the same |
+| `openStream`, `getContent`, `openConnection(Proxy)` | counted | counted |
+| `InetAddress.getByName`, `getAllByName`, `getLocalHost`, `getHostName`, `getCanonicalHostName`, `isReachable`, `ofLiteral` | counted, but for `getByName` of a dotted address | the same |
+| `new InetSocketAddress(String, int)`, `createUnresolved`, `new Socket(…)` with an address, `SocketPermission`, `URLClassLoader`, `SocketHandler`, `InitialContext` | refused or counted | the same |
+| `SocketChannel` (a Unix address too), `DatagramChannel`, `System.inheritedChannel`, `NetworkInterface`, `HttpClient#send`, XML parsers, `ProcessBuilder#start` | counted | the same |
 
 ## Rewrite cache
 

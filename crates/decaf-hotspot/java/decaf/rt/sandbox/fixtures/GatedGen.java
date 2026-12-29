@@ -251,7 +251,8 @@ public final class GatedGen {
      */
     private static boolean buildable(Type type) {
         // The rewrite refuses their constructors as super(...) (Rewrite.refuseSuper).
-        if (type.name.equals("java/net/ServerSocket") || type.name.equals("java/security/SecureRandom")) return false;
+        if (type.name.equals("java/net/ServerSocket") || type.name.equals("java/security/SecureRandom")
+                || type.name.equals("java/net/DatagramSocket")) return false;
         return type.constructors.stream().anyMatch(desc -> {
             Policy.Action action = Policy.direct(type.name, "<init>", desc);
             return action == Policy.Action.PASS || action == Policy.Action.INIT;

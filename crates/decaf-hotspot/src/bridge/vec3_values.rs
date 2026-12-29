@@ -39,6 +39,23 @@
 //! * a cast or an interface call to the interface a Mixin adds, a reflective or method-handle
 //!   write, and `Bridge.putField`, all of which refuse.
 //!
+//! A `Math.random()` that its caller only compares (`decaf.rt.ComparedNumbers`) is left out of
+//! both rules: it takes no operand and gives the mod no number to compute with. A mod thread may
+//! count one at any time, so it would otherwise forget another mod's numbers or not, by chance.
+//!
+//! # Mod threads
+//!
+//! The same chance rules every other count or refusal of a mod thread: it falls between a
+//! constructor and its read, or it does not. A counted call that runs no code of a mod's
+//! (`io_epoch.rs` lists such members, and why) on text, numbers or the JDK's own plain data
+//! reaches no `Vec3`, so from a mod thread it forgets nothing. (From the dispatch thread it still
+//! does: that has one place in every launch.) The rest may have changed a `Vec3` a mod handed to
+//! that thread, and a refusal skipped code that may have. Nothing shows that they did not, so the
+//! entries go, and a number such a call gave ends the recording as any other.
+//! When a read or a constructor is then counted for this reason alone, the report's
+//! `timing_dependent` names it and the thread's call (`launch_notes.rs`): the next launch may
+//! answer it. What follows from that count is not listed again.
+//!
 //! Two ways of asking make the JVM itself throw, with no count and no refusal: a plain `putfield`
 //! of the `final` field and a call of `fromVector3d` on `Vec3`, which has no such method.
 //! `ModClassLoader` puts [`written`] before both. It ends this module for the session, from any
@@ -60,8 +77,16 @@ pub(super) struct Coordinates {
     live: HashMap<i64, [f64; 3]>,
     /// The counted calls and raised refusals when `live` was last looked at.
     seen: (usize, usize),
+    /// The same for mod threads alone. They are not in `seen`.
+    threads: (usize, usize),
     /// A counted call has answered a number.
     number: bool,
+    /// Only calls of mod threads have.
+    thread_number: bool,
+    /// Every counted call of mod threads when `number` was last asked for.
+    thread_counts: usize,
+    /// The entries that only a mod thread's call removed, and which call.
+    lost: HashMap<i64, Arc<str>>,
     /// [`WRITES`] when the session opened. Another value closes the module.
     writes: u64,
 }
@@ -71,7 +96,11 @@ impl Default for Coordinates {
         Self {
             live: HashMap::new(),
             seen: (0, 0),
+            threads: (0, 0),
             number: false,
+            thread_number: false,
+            thread_counts: 0,
+            lost: HashMap::new(),
             writes: WRITES.load(Ordering::SeqCst),
         }
     }
@@ -82,10 +111,30 @@ impl Coordinates {
     fn look(&mut self, now: (usize, usize)) -> bool {
         let moved = self.seen != now;
         if moved {
-            self.live.clear();
+            self.forget();
             self.seen = now;
         }
         moved
+    }
+
+    /// [`Self::look`] for what mod threads did, after it: what the dispatch thread forgot is gone
+    /// in every launch.
+    fn look_at_threads(&mut self, now: (usize, usize), event: impl FnOnce() -> String) -> bool {
+        let moved = self.threads != now;
+        if moved {
+            self.threads = now;
+            if !self.live.is_empty() {
+                let event: Arc<str> = event().into();
+                self.lost
+                    .extend(self.live.drain().map(|(id, _)| (id, Arc::clone(&event))));
+            }
+        }
+        moved
+    }
+
+    fn forget(&mut self) {
+        self.live.clear();
+        self.lost.clear();
     }
 
     fn record(&mut self, id: i64, coordinates: [f64; 3]) -> bool {
@@ -110,6 +159,7 @@ impl Coordinates {
 
     pub(super) fn released(&mut self, id: i64) {
         self.live.remove(&id);
+        self.lost.remove(&id);
     }
 
     pub(super) fn closed(&self) -> bool {
@@ -172,13 +222,28 @@ impl State {
         if arity != route.params.len() {
             return Ok(None);
         }
-        let now = (self.unknown_count(), self.raised.len());
-        if self.vec3.look(now) && !self.vec3.number {
-            self.vec3.number = self.backend.host().counted_call_gave_a_number();
+        // A `Math.random()` has no operand, so it writes no `Vec3`.
+        let all = self.unknown_count();
+        let host = self.backend.host();
+        let dispatch_compared = host.compared_on_dispatch();
+        let writers = all - host.thread_total() - dispatch_compared;
+        let threads = (host.thread_writers(), self.thread_raised);
+        // A thread's call that writes nothing can still have answered a number.
+        let thread_counts = host.thread_counts();
+        let now = (writers, self.raised.len() - threads.1);
+        let dispatch_moved = self.vec3.look(now);
+        let threads_moved = self
+            .vec3
+            .look_at_threads(threads, || self.thread_event.clone());
+        if dispatch_moved || threads_moved || self.vec3.thread_counts != thread_counts {
+            self.vec3.thread_counts = thread_counts;
+            let host = self.backend.host();
+            self.vec3.number = self.vec3.number || host.counted_call_gave_a_number();
+            self.vec3.thread_number = self.vec3.number && !host.dispatch_call_gave_a_number();
         }
         // After `look`: what a closed gate leaves behind must not answer once it opens.
         if !self.backend.model_context().vec3_coordinates_open() {
-            self.vec3.live.clear();
+            self.vec3.forget();
             return Ok(None);
         }
         let answer = match (member, args) {
@@ -193,18 +258,31 @@ impl State {
                     self.vec3.record(id, coordinates)
                 };
                 if !recorded {
+                    if self.vec3.thread_number && !self.vec3.closed() {
+                        self.note_lost_to_a_thread(&route.member, &self.thread_event);
+                    }
                     return Ok(None);
                 }
                 Value::Void
             }
             (Member::Read(axis), _) => match self.vec3.read(id, axis) {
                 Some(coordinate) => Value::Float(coordinate),
-                None => return Ok(None),
+                None => {
+                    if let Some(event) = self.vec3.lost.get(&id) {
+                        self.note_lost_to_a_thread(&route.member, event);
+                    }
+                    return Ok(None);
+                }
             },
             (Member::New, None) => return Ok(None),
         };
         self.backend.host_calls += 1;
         Ok(Some(Produced::Value(answer, Arc::clone(&route.result))))
+    }
+
+    fn note_lost_to_a_thread(&self, r: &MethodRef, event: &str) {
+        let what = format!("{}#{}{}", r.owner, r.name, r.descriptor);
+        launch_notes::lost_to_a_thread(&what, event);
     }
 }
 
@@ -330,5 +408,25 @@ mod tests {
         known.writes = known.writes.wrapping_sub(1);
         assert!(!known.record_proven(5, [5.0; 3]));
         assert_eq!(known.read(5, 0), None);
+    }
+
+    /// What a mod thread did is told apart, and what the dispatch thread did is not chance.
+    #[test]
+    fn an_answer_lost_to_a_mod_thread_says_which_call() {
+        let mut known = Coordinates::default();
+        assert!(known.record(1, [1.0; 3]));
+        assert!(!known.look_at_threads((0, 0), || unreachable!()));
+        assert!(known.look_at_threads((1, 0), || "a call".into()));
+        assert_eq!(known.read(1, 0), None);
+        assert_eq!(known.lost.get(&1).map(|event| &**event), Some("a call"));
+        // A later object is known again, and the first keeps its reason.
+        assert!(known.record(2, [2.0; 3]) && known.look_at_threads((1, 1), || "a refusal".into()));
+        assert_eq!(known.lost.get(&2).map(|event| &**event), Some("a refusal"));
+        assert_eq!(known.lost.get(&1).map(|event| &**event), Some("a call"));
+        known.released(1);
+        assert!(!known.lost.contains_key(&1));
+        // The dispatch thread would have forgotten it in every launch.
+        assert!(known.look((1, 0)));
+        assert!(known.lost.is_empty());
     }
 }

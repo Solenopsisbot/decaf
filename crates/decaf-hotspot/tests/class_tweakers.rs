@@ -1412,6 +1412,26 @@ fn tweaker_loader_lifetime_and_cache_context() {
     ]));
 }
 
+/// A host call that looks up a shim holds the bridge state, and a mod thread that defines a class
+/// holds the loader's monitor and wants that state. The lookup must not wait for the monitor.
+#[test]
+fn a_shim_lookup_never_waits_for_the_loader_that_defines_mod_classes() {
+    let s = surface();
+    let jar = mod_jar(s, "locks", "KEPT = null;", None);
+    run(Command::new("javac")
+        .current_dir(&s.dir)
+        .args(["--release", "25", "-cp", "runtime", "-d", "locks-probe"])
+        .arg(fixture().join("LoaderLocks.java")));
+    run(Command::new("java")
+        .current_dir(&s.dir)
+        .args([
+            "-cp",
+            "locks-probe:runtime:shims/shims.jar",
+            "decaf.rt.LoaderLocks",
+        ])
+        .arg(jar));
+}
+
 /// The parent must define the actual widened classes. A method reference to the
 /// private static bridge, unlike an ordinary invocation, cannot use a counted site.
 /// Keep the caller and rewrite cache across launches while changing just the provider.

@@ -105,6 +105,21 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "()J".into(),
                 fn_ptr: session_skips as *mut c_void,
             },
+            NativeMethod {
+                name: "threadSkips".into(),
+                sig: "()J".into(),
+                fn_ptr: thread_skips as *mut c_void,
+            },
+            NativeMethod {
+                name: "lostToThread".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: lost_to_thread as *mut c_void,
+            },
+            NativeMethod {
+                name: "randomSource".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: random_source as *mut c_void,
+            },
             // Realpack-r16 review B2: [`FILE_CALLS`].
             NativeMethod {
                 name: "fileCalls".into(),
@@ -147,6 +162,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 name: "countAudited".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IZ[Ljava/lang/String;)Ljava/lang/String;".into(),
                 fn_ptr: count_audited as *mut c_void,
+            },
+            NativeMethod {
+                name: "countCompared".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
+                fn_ptr: count_compared as *mut c_void,
             },
             NativeMethod {
                 name: "countFileInert".into(),
@@ -193,6 +213,9 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
         ],
     )
     .map_err(|e| format!("RegisterNatives (sandbox): {e}"))?;
+    // Before anything in this JVM looks a host name up: the JDK picks its resolver then.
+    env.call_static_method("decaf/rt/sandbox/NameLookups", "install", "()V", &[])
+        .map_err(|e| format!("install the resolver: {e}"))?;
     register_mod_threads(env)
 }
 
@@ -787,6 +810,35 @@ extern "system" fn file_calls(_: JNIEnv<'_>, _: JClass<'_>) -> i64 {
     FILE_CALLS.load(Ordering::SeqCst) as i64
 }
 
+/// `Boundary.threadSkips`: the part of [`session_skips`] that mod threads made.
+extern "system" fn thread_skips(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
+    bridge::worker_boundary(&mut env, -1, |_| {
+        bridge::try_with_context_model(|s| s.thread_skips() as i64).unwrap_or(-1)
+    })
+}
+
+/// `Boundary.lostToThread`: note that `what` was forgotten only because of [`thread_skips`].
+extern "system" fn lost_to_thread(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString<'_>) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        if let Ok(what) = env.get_string(&what) {
+            let what = String::from(what);
+            let _ = bridge::try_with_context_model(|s| {
+                let event = s.thread_event.clone();
+                bridge::launch_notes::lost_to_a_thread(&what, &event);
+            });
+        }
+    })
+}
+
+/// `Boundary.randomSource` (`launch_notes.rs`). It never throws: the mod's own call goes on.
+extern "system" fn random_source(mut env: JNIEnv<'_>, _: JClass<'_>, source: JString<'_>) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        if let Ok(source) = env.get_string(&source) {
+            bridge::launch_notes::random_source(&String::from(source));
+        }
+    })
+}
+
 extern "system" fn refusal_at(mut env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
     bridge::worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         if index < 0 {
@@ -932,6 +984,22 @@ extern "system" fn count_value<'l>(
     if shape == -2 { -2 } else { before.get() }
 }
 
+/// `Boundary.countCompared`: [`count`] for a call without operands whose made-up number the
+/// caller's bytecode only compares (`decaf.rt.ComparedNumbers`).
+extern "system" fn count_compared<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+) -> i32 {
+    let effect = FileEffect::Classify(OperandTier::Pure);
+    counted(env, owner, name, desc, effect, |s, _, _| {
+        s.host().note_compared_number();
+        Ok(())
+    })
+}
+
 /// Explicit file effects share the same count, attribution and placeholder path.
 enum FileEffect {
     Classify(OperandTier),
@@ -953,8 +1021,14 @@ fn counted<'l>(
         };
         let answer = match bridge::try_with_context_model(|s| {
             // A failed receiver lookup must not bypass the normal count or its effects.
+            let compared = s.host().compared_numbers();
             let preparation = before(s, env, &call);
             let answer = s.host().unknown_operand_call(&call);
+            if let FileEffect::Classify(tier) = effect
+                && s.host().compared_numbers() == compared
+            {
+                s.host().note_thread_inert(&call, tier);
+            }
             s.note_counted_poi_write(&call);
             bridge::attribute_member(s, &call);
             match effect {
@@ -1169,7 +1243,12 @@ extern "system" fn model<'l>(
                     let _paths = crate::runtime::epoch_ladder::paths(|| {
                         access.iter().flat_map(|(paths, _)| paths.clone()).collect()
                     });
+                    s.host().note_thread_inert(&call, tier);
                     s.model_context().note_counted_call(&call, tier);
+                } else if call.owner == "java/util/UUID" && call.name == "randomUUID" {
+                    bridge::launch_notes::random_source(
+                        "java/util/UUID#randomUUID()Ljava/util/UUID;",
+                    );
                 }
                 if let Some(plan) = plan {
                     s.file_commit(plan, counted, answer.is_ok(), None);
