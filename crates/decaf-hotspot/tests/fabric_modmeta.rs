@@ -673,6 +673,21 @@ public class Probe implements ModInitializer {{
             throw new AssertionError("mod getCustomValues() accepted put");
         }} catch (UnsupportedOperationException expected) {{
         }}
+        // `getAuthors()`: one unmodifiable JDK collection per metadata over `SimplePerson`s.
+        var authors = fullMeta.getAuthors();
+        var author = authors.iterator().next();
+        var none = FabricLoader.getInstance().getModContainer("modmeta_min").get().getMetadata().getAuthors();
+        if (authors != fullMeta.getAuthors() || authors.size() != 1
+                || (Object) authors.getClass() != java.util.Collections.unmodifiableCollection(new java.util.ArrayList<>()).getClass()
+                || !author.getClass().getName().equals("net.fabricmc.loader.impl.metadata.SimplePerson")
+                || author != authors.iterator().next() || !author.getName().equals("A")
+                || !none.isEmpty() || (Object) none.getClass() != authors.getClass() || none == authors)
+            throw new AssertionError("getAuthors() " + authors.getClass());
+        try {{
+            authors.clear();
+            throw new AssertionError("getAuthors() accepted clear");
+        }} catch (UnsupportedOperationException expected) {{
+        }}
         var modmenuObj = fullMeta.getCustomValue("modmenu").getAsObject();
         var badgesArr = modmenuObj.get("badges").getAsArray();
         // Iterable default methods (`forEach`, `spliterator`) delegate to exact `iterator()`.
@@ -764,7 +779,7 @@ public class Counted implements DedicatedServerModInitializer {
         // (only its `findPath` of a name absent from every JDK is answered).
         kept = loader.getModContainer("java").get().getRootPaths();
         kept = loader.getModContainer("fabricloader").get().getOrigin();
-        kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
+        kept = loader.getModContainer("modmeta_full").get().getMetadata().getContributors();
         // A counted `String` cannot be a placeholder: the call throws once counted.
         try {
             kept = loader.getModContainer("modmeta_zeros").get().toString();
@@ -848,7 +863,7 @@ public class Counted implements DedicatedServerModInitializer {
                 1
             ),
             (
-                "net/fabricmc/loader/impl/metadata/V1ModMetadata#getAuthors()Ljava/util/Collection;"
+                "net/fabricmc/loader/impl/metadata/V1ModMetadata#getContributors()Ljava/util/Collection;"
                     .to_owned(),
                 1
             ),
