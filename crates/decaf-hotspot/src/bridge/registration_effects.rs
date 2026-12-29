@@ -997,17 +997,17 @@ mod tests {
         );
     }
 
-    /// Dispatches the recorded registry members, each counted by the host, then a lookup on a
-    /// placeholder registry, which counts nothing. Answers what the bridge answered, the counts,
-    /// the epoch's cause and the record.
-    fn registry_calls(
-        record: bool,
-    ) -> (
+    type RegistryCallResults = (
         Vec<String>,
         Vec<(String, usize)>,
         Option<String>,
         Option<Box<horizon_native_java::registry_attempts::RegistryAttempts>>,
-    ) {
+    );
+
+    /// Dispatches the recorded registry members, each counted by the host, then a lookup on a
+    /// placeholder registry, which counts nothing. Answers what the bridge answered, the counts,
+    /// the epoch's cause and the record.
+    fn registry_calls(record: bool) -> RegistryCallResults {
         use horizon_native_java::Host;
         const REGISTRY: &str = "net/minecraft/core/Registry";
         const CREATE: &str = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;";

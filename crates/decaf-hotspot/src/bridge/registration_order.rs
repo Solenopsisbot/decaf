@@ -191,7 +191,10 @@ mod tests {
 
     #[test]
     fn a_run_is_one_loops_unbroken_rows() {
-        assert_eq!(runs(&[(3..4, 0), (4..6, 0)]), [3..6]);
+        assert_eq!(
+            runs(&[(3..4, 0), (4..6, 0)]).as_slice(),
+            std::slice::from_ref(&(3..6))
+        );
         // Two loops back to back do not mix: every row of the first precedes the second's.
         assert_eq!(runs(&[(3..5, 0), (5..7, 1)]), [3..5, 5..7]);
         // A row registered between them keeps its place.
