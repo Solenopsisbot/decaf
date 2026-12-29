@@ -5313,6 +5313,18 @@ fn cobblefurnies_turns_of_anything_else_refuse_after_a_counted_number() {
             none,
         ),
         (
+            "a joined array other code has",
+            format!(
+                "static VoxelShape[] kept;\n{}",
+                turned(
+                    &format!("Shapes.or({TANK}, kept = new VoxelShape[] {{{TANK}}})"),
+                    &east,
+                )
+            ),
+            leak,
+            none,
+        ),
+        (
             "a box a counted number chose",
             turned(
                 &format!("made == 8 ? {TANK} : Block.box(0, 0, 0, 16, 16, 16)"),
@@ -5530,6 +5542,28 @@ fn the_ladder_names_what_left_a_vec3_unknown_and_changes_no_answer() {
     assert_eq!(made["proof"]["detail"], "another_file", "{other}");
     assert_eq!(other["shape_turns"]["site"]["proved"], 1, "{other}");
 
+    // The same with an array of boxes, whose stores the loader rewrites.
+    let several = traced_vec3_probe(
+        &inputs,
+        "another-turner-of-several",
+        &turned(
+            &format!("Shapes.or({TANK}, {TANK}, {TANK})"),
+            &format!("{COBBLE_TURN}(NORTH, Direction.EAST)"),
+        ),
+        "throw new AssertionError(\"leaked \" + Turned.EAST);",
+        &Vec3Probe {
+            sources: &copy,
+            ..Default::default()
+        },
+    );
+    let made = first(&several, "constructor");
+    assert_eq!(made["proof"]["check"], "turner_digest", "{several}");
+    assert_eq!(
+        several["shape_turns"]["site"],
+        serde_json::json!({"proved": 1}),
+        "{several}"
+    );
+
     // A write past the bridge closes the module, whatever is made after it.
     let closed = traced_vec3_probe(
         &inputs,
@@ -5613,6 +5647,12 @@ fn the_ladder_finds_no_refused_corner_in_cobblefurnies_constant_shapes() {
         "{corners}"
     );
     assert!(corners["shape_turns"]["refused"].is_null(), "{corners}");
+    // Every turn in the initializers of the 17 classes.
+    assert_eq!(
+        corners["shape_turns"]["site"],
+        serde_json::json!({"proved": 111}),
+        "{corners}"
+    );
 }
 
 /// The numbers belong to the object: every alias finds them, no other object does, and they are
