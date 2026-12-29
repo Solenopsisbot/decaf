@@ -1335,7 +1335,8 @@ impl<H: Host> Runtime<'_, H> {
     /// A call that writes through an open channel, or moves where its next write lands. The
     /// model does not follow it, so the channel's file is no longer what the answered writes
     /// left. No operand names that file, so every session file is uncertain. `transferTo` writes
-    /// its target. A counted writer or stream over the channel loses what goes through it.
+    /// its target. A counted writer or stream over the channel loses what goes through it, and
+    /// so does a counted channel over a stream.
     fn io_changes_through_channel(r: &MethodRef) -> bool {
         match r.owner.as_str() {
             "java/nio/channels/FileChannel"
@@ -1351,6 +1352,8 @@ impl<H: Host> Runtime<'_, H> {
             }
             "java/nio/channels/Channels" => {
                 matches!(r.name.as_str(), "newWriter" | "newOutputStream")
+                    || (r.name == "newChannel"
+                        && r.descriptor.starts_with("(Ljava/io/OutputStream;"))
             }
             _ => false,
         }

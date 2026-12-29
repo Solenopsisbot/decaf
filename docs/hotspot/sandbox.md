@@ -930,14 +930,19 @@ Then only what is at, above or below the path becomes unknown. The call is still
 sets the epoch. A mod's option, a null one, the `Set` overload, another spelling, a path outside the
 game folder and another file system leave every declared file unknown, as before.
 
-The mod never gets the channel, so nothing is written through it here. On the JDK the channel stays on
-the file it opened. That file can become a declared one only by a rename or a link:
-- a counted `Files.move` taints its target, and the source is unknown, so the move is never answered;
-- `File.renameTo`, `createLink`, `createSymbolicLink` and reflection name no path and taint everything.
+Decaf refuses the open before the mod gets a channel. A later counted `Files.move` marks its target
+unknown. A counted `File.renameTo`, `createLink`, `createSymbolicLink` or reflective operation
+with no path makes every declared file unknown.
 
-A counted write through a channel the model did open (`write`, `truncate`, `map`, `position(long)`,
-`transferFrom`, `transferTo`, or a counted `Channels.newWriter`/`newOutputStream`) also leaves every
-declared file unknown. Before, the file kept the bytes of the answered writes alone.
+This guarantee covers only calls the session reaches. For example, if a mod catches the refusal of
+a temporary file open and skips a subsequent move over a declared file, Decaf retains the declared
+bytes. A reference launch that completed the move could read different bytes. A run with supplied
+session files remains partial even if the mod handles the refusal.
+
+A counted operation through an open channel can change its file or affect where the next write lands.
+`write`, `truncate`, `map`, `position(long)`, `transferFrom` and `transferTo` make every declared
+file unknown. The same applies to counted `Channels.newWriter`, `Channels.newOutputStream` and
+`Channels.newChannel(OutputStream)` wrappers that could hide writes.
 
 ### Asynchronous file writes (realpack-r16)
 

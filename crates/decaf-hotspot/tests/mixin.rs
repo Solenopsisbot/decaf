@@ -3702,6 +3702,14 @@ public class Opens {
         try { channel.truncate(1); } catch (Throwable ignored) {}
         channel.close();
     }
+    public static void wrapped() throws Exception {
+        java.io.OutputStream out = Files.newOutputStream(file("safe.toml"));
+        try {
+            java.nio.channels.Channels.newChannel(out)
+                .write(ByteBuffer.wrap("after".getBytes(StandardCharsets.UTF_8)));
+        } catch (Throwable ignored) {}
+        out.close();
+    }
 }"#,
     )]);
     let cwd = work.0.join("cwd");
@@ -3796,6 +3804,18 @@ public class Opens {
     let counted = rep["unknown_host_calls"].to_string();
     assert!(
         counted.contains("FileChannel#truncate(") && !counted.contains(open),
+        "{rep}"
+    );
+
+    // The channel over an answered stream is a placeholder, so its write is refused before it
+    // is counted. Making the channel is what loses the file, not left empty by the open.
+    let (rep, known) = launch(&["wrapped"]);
+    assert_eq!(rep["entrypoint_results"][0]["returned"], true, "{rep}");
+    assert!(known.is_empty(), "{known:?}");
+    assert!(
+        rep["unknown_host_calls"]
+            .to_string()
+            .contains("java/nio/channels/Channels#newChannel("),
         "{rep}"
     );
     assert!(!cwd.join("config").exists());

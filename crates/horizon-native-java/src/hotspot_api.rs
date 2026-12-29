@@ -4329,6 +4329,18 @@ mod tests {
             ),
             ("java/nio/channels/Channels", "newOutputStream", "()V", true),
             ("java/nio/channels/Channels", "newInputStream", "()V", false),
+            (
+                "java/nio/channels/Channels",
+                "newChannel",
+                "(Ljava/io/OutputStream;)Ljava/nio/channels/WritableByteChannel;",
+                true,
+            ),
+            (
+                "java/nio/channels/Channels",
+                "newChannel",
+                "(Ljava/io/InputStream;)Ljava/nio/channels/ReadableByteChannel;",
+                false,
+            ),
         ] {
             let mut session = session(host.clone());
             let mut ctx = session.enter();
