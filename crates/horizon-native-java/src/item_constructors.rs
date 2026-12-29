@@ -366,6 +366,10 @@ const ROWS: &[Row] = &[
                 "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/core/component/DataComponentMap$Builder;",
             ),
             (
+                "addAll",
+                "(Lnet/minecraft/core/component/DataComponentMap;)Lnet/minecraft/core/component/DataComponentMap$Builder;",
+            ),
+            (
                 "setUnchecked",
                 "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)V",
             ),
@@ -378,7 +382,7 @@ const ROWS: &[Row] = &[
         ..row("net/minecraft/core/component/DataComponentMap$Builder")
     },
     Row {
-        statics: &["ITEM_NAME", "ITEM_MODEL"],
+        statics: &["ITEM_NAME", "ITEM_MODEL", "COMMON_ITEM_COMPONENTS"],
         makers: &["register"],
         ..row("net/minecraft/core/component/DataComponents")
     },
