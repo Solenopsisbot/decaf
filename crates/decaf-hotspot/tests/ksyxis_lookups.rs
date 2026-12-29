@@ -139,13 +139,16 @@ fn changed_plugin(jar: &str, output: &Path) {
     let mut changed = 0;
     for index in 0..input.len() {
         let mut file = input.by_index(index).unwrap();
-        if file.name() == "ru/vidtu/ksyxis/platform/KPlugin.class" {
+        if file.name().unwrap() == "ru/vidtu/ksyxis/platform/KPlugin.class" {
             let mut bytes = vec![];
             file.read_to_end(&mut bytes).unwrap();
             assert_eq!(&bytes[4..8], &[0, 0, 0, 52]);
             bytes[7] = 53;
-            zip.start_file(file.name(), zip::write::SimpleFileOptions::default())
-                .unwrap();
+            zip.start_file(
+                file.name().unwrap(),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
             zip.write_all(&bytes).unwrap();
             changed += 1;
         } else {
