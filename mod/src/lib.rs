@@ -433,6 +433,11 @@ mod server_data_probe;
 mod server_facts;
 mod server_views;
 mod sound;
+/// A log-only measurement of the server data load's order, for a build with
+/// `--cfg decaf_start_order`. The default build does not have it.
+#[cfg(any(test, decaf_start_order))]
+#[cfg_attr(not(decaf_start_order), allow(dead_code))]
+mod start_order;
 mod sunrise_compat;
 mod weapon_data_pack;
 mod weapon_snapshot;
@@ -900,9 +905,23 @@ impl Hooks for HorizonJava {
         _context: &mut dyn mod_api::PackDiscoveryContext,
         event: &mut mod_api::AddPackFindersEvent<'_>,
     ) {
+        #[cfg(decaf_start_order)]
+        if event.packs.pack_type() == mod_api::PackType::ServerData {
+            start_order::data_pack_discovery();
+        }
         if let Some(files) = self.weapon_pack.get() {
             weapon_data_pack::offer(files, event.packs);
         }
+    }
+
+    /// Subscribe only in builds that measure reload order. This runs no Java listeners.
+    #[cfg(decaf_start_order)]
+    fn add_server_reload_listeners(
+        &self,
+        _context: &dyn mod_api::ReloadContext,
+        event: &mut mod_api::AddServerReloadListenersEvent<'_>,
+    ) {
+        start_order::register(event.listeners);
     }
 
     /// The content root still accepts native block declarations here, at the Registration phase
@@ -997,6 +1016,8 @@ impl Hooks for HorizonJava {
         host: &mut dyn ServerHost,
         event: &mut ServerAboutToStartEvent,
     ) {
+        #[cfg(decaf_start_order)]
+        start_order::server_about_to_start();
         // The content hooks normally ran before any server; a game that never asked them still
         // gets milestone 1's rows, just without content.
         self.ensure_jars(host.game_version());
@@ -1449,6 +1470,8 @@ impl Hooks for HorizonJava {
 
     /// A server level opened (Fabric's `ServerLevelEvents.LOAD`, NeoForge's `LevelEvent.Load`).
     fn level_load(&self, host: &mut dyn ServerHost, event: &mut LevelLoadEvent<'_>) {
+        #[cfg(decaf_start_order)]
+        start_order::level_load();
         self.refresh_levels(host);
         // The world folder and the data-pack registries may only be complete once a level
         // is open; a fact that did not change keeps its `Arc`.

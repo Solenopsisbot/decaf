@@ -51,10 +51,11 @@ thiserror = "1"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [lints.rust]
-# The HotSpot switch above and the source-only Sunrise main check in README.md.
+# The HotSpot switch above, the source-only Sunrise main check in README.md and the log-only
+# measurement in `src/start_order.rs`.
 # `test-hooks` is the runtime's test-only feature (crates/horizon-native-java/Cargo.toml); the
 # vendored copy names it in a `cfg` and never enables it.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(decaf_hotspot)', 'cfg(decaf_sunrise_main)', 'cfg(feature, values("test-hooks"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(decaf_hotspot)', 'cfg(decaf_sunrise_main)', 'cfg(decaf_start_order)', 'cfg(feature, values("test-hooks"))'] }
 
 # The workspace's `[workspace.lints.clippy]` allowances, repeated because `mod/` is excluded from
 # the workspace: the vendored runtime is the same code the workspace lints, so it gets the same
