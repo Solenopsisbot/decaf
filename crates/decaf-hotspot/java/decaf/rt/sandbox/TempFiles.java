@@ -56,9 +56,15 @@ final class TempFiles {
         long before = Boundary.countValue("java/io/File", name, desc);
         // Another thread's call since `look` may have removed the earlier files.
         if (before < 0 || before != skips) {
+            // Only a worker can count while the dispatch thread is here. Reading threadSkips
+            // again would include workers that ran after the atomic creation count.
+            if (before >= 0 && skips >= 0 && before > skips) {
+                LOST.addAll(FRESH);
+                threadSkips += before - skips;
+            } else {
+                LOST.clear();
+            }
             FRESH.clear();
-            LOST.clear();
-            threadSkips = Boundary.threadSkips();
         }
         // The count above is the creation itself.
         skips = before + 1;

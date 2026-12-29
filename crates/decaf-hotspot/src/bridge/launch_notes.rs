@@ -10,8 +10,8 @@
 //! was counted or refused since (`vec3_values.rs`, `own_tag_ints.rs`, `TempFiles.java`), and a call
 //! of a mod thread counts too: it may have changed them, and nothing shows whether it could. When
 //! that call comes is chance, so whether the value is still known is chance too. Losing one is
-//! loud, since the read is counted or refused, but the next launch may not lose it. A row here says
-//! that this happened, and which call of which thread did it. No row: no such answer was lost.
+//! loud, since the read is counted or refused, but the next launch may not lose it. The report records possible losses
+//! and the last observed worker call. Concurrent calls can obscure the cause or leave no row.
 use super::*;
 
 /// The rows of one session.
