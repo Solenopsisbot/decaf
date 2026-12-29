@@ -707,6 +707,11 @@ public final class FileProbe {
                 + opened(() -> Files.readAttributes(made, java.nio.file.attribute.BasicFileAttributes.class));
     }
 
+    public static String attributesOption() throws Exception {
+        return opened(() -> Files.readAttributes(Path.of("config/h6-fs-attrs-option.txt"),
+                java.nio.file.attribute.BasicFileAttributes.class, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+    }
+
     /** Each of the rest is one counted read. A present file has times the model does not keep. */
     public static String attributesPresent() throws Exception {
         Path file = Files.writeString(Path.of("config/h6-fs-attrs-file.txt"), "x");
@@ -722,8 +727,20 @@ public final class FileProbe {
         return opened(() -> Files.readAttributes(file.resolve("x"), java.nio.file.attribute.BasicFileAttributes.class));
     }
 
-    public static String attributesOption() throws Exception {
-        return opened(() -> Files.readAttributes(Path.of("config/h6-fs-attrs-option.txt"), java.nio.file.attribute.BasicFileAttributes.class,
+    public static String attributesOptionPresent() throws Exception {
+        Path file = Files.writeString(Path.of("config/h6-fs-attrs-kept.txt"), "x");
+        return opened(() -> Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS));
+    }
+
+    public static String attributesNullOption() throws Exception {
+        return opened(() -> Files.readAttributes(Path.of("config/h6-fs-attrs-null.txt"),
+                java.nio.file.attribute.BasicFileAttributes.class, (java.nio.file.LinkOption) null));
+    }
+
+    public static String attributesTwoOptions() throws Exception {
+        return opened(() -> Files.readAttributes(Path.of("config/h6-fs-attrs-two.txt"),
+                java.nio.file.attribute.BasicFileAttributes.class, java.nio.file.LinkOption.NOFOLLOW_LINKS,
                 java.nio.file.LinkOption.NOFOLLOW_LINKS));
     }
 

@@ -336,7 +336,11 @@ final class Models {
                 && ModThreads.onDispatchOutsideTask()
                 && args[0] != null && args[0].getClass() == DEFAULT_PATH
                 && args[1] == java.nio.file.attribute.BasicFileAttributes.class
-                && args[2] instanceof java.nio.file.LinkOption[] options && options.length == 0) {
+                && args[2] instanceof java.nio.file.LinkOption[] options
+                // The virtual game tree has no symbolic links. A missing directory entry
+                // is missing for both stat and lstat. Never ask a host provider.
+                && (options.length == 0 || (options.length == 1
+                        && options[0] == java.nio.file.LinkOption.NOFOLLOW_LINKS))) {
             String text = pathText((Path) args[0]);
             if (plainText(text) && Boundary.model(owner, name, desc, new String[] {text}) != null) {
                 throw Bridge.refuse("unexpected file attributes result");
