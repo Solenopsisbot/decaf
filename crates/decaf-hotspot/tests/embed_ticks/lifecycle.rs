@@ -726,13 +726,19 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
             }),
             ..Default::default()
         };
-        // The clicked off hand is known empty. With no inventory snapshot neither hand answers.
-        for (off, held, clicks, empty) in [
-            (false, Some(hands.clone()), 1, 0),
-            (true, Some(hands), 2, 1),
-            (false, None, 2, 1),
+        let mut filled = hands.clone();
+        filled.off_hand = Some(FacadeStack {
+            item: "minecraft:stick".into(),
+            count: 2,
+        });
+        // The host knows the clicked slot is empty, but the JVM bridge cannot prove
+        // identity with ItemStack.EMPTY. Refuse to encode it, and charge the loss.
+        for (off, held, clicks, items, failure) in [
+            (false, Some(hands.clone()), 1, 3, None),
+            (true, Some(filled), 2, 5, None),
+            (true, Some(hands), 2, 5, Some("no shim class")),
+            (false, None, 2, 5, Some("getItemInHand")),
         ] {
-            let expected = held.is_some();
             let mut firing = EventFiring::new(
                 UseBlock,
                 facade.clone(),
@@ -748,21 +754,26 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
             );
             let before = counts(&mut session);
             let result = embed::run_listeners(&mut env, batch.iter().copied(), &mut firing);
-            if expected {
+            if let Some(message) = failure {
                 assert!(
-                    matches!(result.as_slice(), [Ok(r)] if r.ran && !r.stop),
+                    matches!(result.as_slice(), [Err(reason)] if reason.contains(message)),
                     "{result:?}"
                 );
             } else {
                 assert!(
-                    matches!(result.as_slice(), [Err(reason)] if reason.contains("getItemInHand")),
+                    matches!(result.as_slice(), [Ok(r)] if r.ran && !r.stop),
                     "{result:?}"
                 );
             }
-            delta(&mut session, &before, usize::from(!expected), "click");
+            delta(
+                &mut session,
+                &before,
+                usize::from(failure.is_some()),
+                "click",
+            );
             assert_eq!(number(&mut env, "clicks"), clicks);
-            assert_eq!(number(&mut env, "empty"), empty);
-            assert_eq!(number(&mut env, "items"), 3);
+            assert_eq!(number(&mut env, "empty"), 0);
+            assert_eq!(number(&mut env, "items"), items);
         }
         session.close(&mut env);
         att.detach().unwrap();
