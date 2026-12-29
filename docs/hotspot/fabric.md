@@ -386,6 +386,11 @@ already have been used, the pass changed any file, a registration is not the pas
 files are unknown anyway. `crates/decaf-hotspot/src/bridge/prelaunch_hold.rs` has the rule.
 
 It needs `decaf.rt.sandbox.GameTouch.possible()`. Without that method nothing is held.
+That signal sees a class only when something names it. A mod can also walk a class's method
+signatures to a game class and initialize it, for example with `Class#getEnumConstants`. So while
+effects are held and no signal is set, each file decision and counted call first asks JVMTI whether
+any loaded game class is initialized. A class or status that cannot be read counts as a use. This
+lists every loaded class (about 4 ms at 7,000 classes), and nothing asks it without the option.
 `run` reports `fabric_bootstrap_hold`: `held`, `not_held` (why not), `released_by`, and
 `first_possible_game_use`, the first one Rust saw.
 

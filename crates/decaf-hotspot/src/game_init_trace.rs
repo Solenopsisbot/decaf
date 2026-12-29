@@ -1,7 +1,8 @@
 //! Which game classes the JVM has initialized, and when, up to the end of `preLaunch`.
 //!
-//! Part of `--fabric-epoch-ladder` and report only (`fabric_game_initialization`). No answer, mark
-//! or refusal reads anything here, and nothing is recorded without the flag.
+//! The trace is part of `--fabric-epoch-ladder` and report only (`fabric_game_initialization`). No
+//! answer, mark or refusal reads it, and nothing is recorded without the flag. The one thing here
+//! that decides is [`possible_game_use`], which `--fabric-hold-bootstrap-effects` asks.
 //!
 //! A shim's `<clinit>` does not cross the bridge, so the ladder cannot see a silent
 //! initialization (an enum constant, `Class.forName`, a mod subclass). JVMTI can, without
@@ -21,7 +22,7 @@ use horizon_native_java::MethodRef;
 use horizon_native_java::cow_io::FilesChange;
 use jni::JNIEnv;
 use jni::objects::JObject;
-use jni::sys::{jclass, jint};
+use jni::sys::{jclass, jint, jobject};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, c_char, c_void};
@@ -88,6 +89,10 @@ impl Crossing {
     }
 }
 
+/// JVMTI's class status bits.
+const INITIALIZED: jint = 4;
+const ERROR: jint = 8;
+
 /// What one scan found in one set of classes.
 #[derive(Debug, Default)]
 struct Found {
@@ -100,8 +105,6 @@ struct Found {
 
 impl Found {
     fn add(&mut self, name: String, status: Result<jint, jint>) {
-        const INITIALIZED: jint = 4;
-        const ERROR: jint = 8;
         self.loaded += 1;
         match status {
             Ok(status) if status & ERROR != 0 => self.failed.push(name),
@@ -662,7 +665,7 @@ pub(crate) fn class_signature(env: &JNIEnv, object: &JObject) -> Option<String> 
     let jvmti = environment(env).ok()?;
     let class = env.get_object_class(object).ok()?;
     let mut text: *mut c_char = std::ptr::null_mut();
-    // SAFETY: the function numbers are `read_classes`'s, and each is checked before its use.
+    // SAFETY: the function numbers are [`Jvmti`]'s, and each is checked before its use.
     // `class` is a live local reference, and JVMTI's terminated string is read before it is freed.
     let name = unsafe {
         let table = *(jvmti as *const *const *const c_void);
@@ -688,80 +691,222 @@ type GetLoadedClasses = unsafe extern "system" fn(*mut c_void, *mut jint, *mut *
 type GetClassSignature =
     unsafe extern "system" fn(*mut c_void, jclass, *mut *mut c_char, *mut *mut c_char) -> jint;
 type GetClassStatus = unsafe extern "system" fn(*mut c_void, jclass, *mut jint) -> jint;
+type GetClassLoader = unsafe extern "system" fn(*mut c_void, jclass, *mut jobject) -> jint;
 type Deallocate = unsafe extern "system" fn(*mut c_void, *mut u8) -> jint;
 
-/// JDK 25's `jvmti.h` numbers the functions from 1: Deallocate 47, GetClassSignature 48,
-/// GetClassStatus 49 and GetLoadedClasses 78. None needs a capability.
-fn read_classes(env: &JNIEnv, facts: Option<&Facts>) -> Result<Scan, String> {
-    let jvmti = environment(env)?;
-    // SAFETY: a jvmtiEnv points at its function table, whose numbering is fixed for every
-    // JVMTI 1.x. Each pointer is checked before it gets that function's declared type.
-    let (free, signature, status, list) = unsafe {
-        let table = *(jvmti as *const *const *const c_void);
-        let function = |number: usize| {
-            let function = *table.add(number - 1);
-            if function.is_null() {
-                Err(format!("no JVMTI function {number}"))
+/// JVMTI's class queries. JDK 25's `jvmti.h` numbers the functions from 1: Deallocate 47,
+/// GetClassSignature 48, GetClassStatus 49, GetClassLoader 57 and GetLoadedClasses 78. None
+/// needs a capability, runs Java or initializes a class.
+struct Jvmti {
+    env: *mut c_void,
+    free: Deallocate,
+    signature: GetClassSignature,
+    status: GetClassStatus,
+    loader: GetClassLoader,
+    list: GetLoadedClasses,
+}
+
+impl Jvmti {
+    fn of(env: &JNIEnv) -> Result<Self, String> {
+        let jvmti = environment(env)?;
+        // SAFETY: a jvmtiEnv points at its function table, whose numbering is fixed for every
+        // JVMTI 1.x. Each pointer is checked before it gets that function's declared type.
+        unsafe {
+            let table = *(jvmti as *const *const *const c_void);
+            let function = |number: usize| {
+                let function = *table.add(number - 1);
+                if function.is_null() {
+                    Err(format!("no JVMTI function {number}"))
+                } else {
+                    Ok(function)
+                }
+            };
+            Ok(Self {
+                env: jvmti,
+                free: std::mem::transmute::<*const c_void, Deallocate>(function(47)?),
+                signature: std::mem::transmute::<*const c_void, GetClassSignature>(function(48)?),
+                status: std::mem::transmute::<*const c_void, GetClassStatus>(function(49)?),
+                loader: std::mem::transmute::<*const c_void, GetClassLoader>(function(57)?),
+                list: std::mem::transmute::<*const c_void, GetLoadedClasses>(function(78)?),
+            })
+        }
+    }
+
+    /// Show `visit` each loaded class and its signature (`None`: unreadable), until it answers
+    /// false. Answers how many are loaded. The references belong to the caller's local frame.
+    fn classes(&self, mut visit: impl FnMut(jclass, Option<&str>) -> bool) -> Result<u64, String> {
+        let mut count: jint = 0;
+        let mut classes: *mut jclass = std::ptr::null_mut();
+        // SAFETY: both out pointers are live.
+        let error = unsafe { (self.list)(self.env, &mut count, &mut classes) };
+        if error != 0 {
+            return Err(format!("GetLoadedClasses: JVMTI error {error}"));
+        }
+        if classes.is_null() || count <= 0 {
+            return Err(format!("GetLoadedClasses gave {count} classes"));
+        }
+        for at in 0..count as usize {
+            // SAFETY: JVMTI answered `count` references at `classes`, freed after the loop.
+            let class = unsafe { *classes.add(at) };
+            let mut text: *mut c_char = std::ptr::null_mut();
+            // SAFETY: `class` is a live local reference; a null generic pointer is allowed.
+            let error =
+                unsafe { (self.signature)(self.env, class, &mut text, std::ptr::null_mut()) };
+            let more = if error != 0 || text.is_null() {
+                visit(class, None)
             } else {
-                Ok(function)
+                // SAFETY: JVMTI answered a terminated string, read before it is freed once.
+                unsafe {
+                    let more = visit(class, Some(&CStr::from_ptr(text).to_string_lossy()));
+                    (self.free)(self.env, text.cast());
+                    more
+                }
+            };
+            if !more {
+                break;
             }
-        };
-        (
-            std::mem::transmute::<*const c_void, Deallocate>(function(47)?),
-            std::mem::transmute::<*const c_void, GetClassSignature>(function(48)?),
-            std::mem::transmute::<*const c_void, GetClassStatus>(function(49)?),
-            std::mem::transmute::<*const c_void, GetLoadedClasses>(function(78)?),
-        )
-    };
-    let mut count: jint = 0;
-    let mut classes: *mut jclass = std::ptr::null_mut();
-    // SAFETY: both out pointers are live. The references belong to the caller's local frame.
-    let error = unsafe { list(jvmti, &mut count, &mut classes) };
-    if error != 0 {
-        return Err(format!("GetLoadedClasses: JVMTI error {error}"));
+        }
+        // SAFETY: the list JVMTI allocated above, freed once.
+        unsafe { (self.free)(self.env, classes.cast()) };
+        Ok(count as u64)
     }
-    if classes.is_null() || count <= 0 {
-        return Err(format!("GetLoadedClasses gave {count} classes"));
+
+    /// `class`'s status bits, or JVMTI's error. `class` must be a live reference.
+    fn status(&self, class: jclass) -> Result<jint, jint> {
+        let mut bits: jint = 0;
+        // SAFETY: `class` is live; so is the out pointer.
+        let error = unsafe { (self.status)(self.env, class, &mut bits) };
+        if error == 0 { Ok(bits) } else { Err(error) }
     }
+
+    /// A new local reference to `class`'s defining loader, null for the boot loader, or JVMTI's
+    /// error. `class` must be a live reference.
+    fn loader(&self, class: jclass) -> Result<jobject, jint> {
+        let mut loader: jobject = std::ptr::null_mut();
+        // SAFETY: `class` is live; so is the out pointer.
+        let error = unsafe { (self.loader)(self.env, class, &mut loader) };
+        if error == 0 { Ok(loader) } else { Err(error) }
+    }
+}
+
+fn read_classes(env: &JNIEnv, facts: Option<&Facts>) -> Result<Scan, String> {
+    let jvmti = Jvmti::of(env)?;
     let mut scan = Scan {
-        classes: count as u64,
         facts: facts.is_some(),
         ..Scan::default()
     };
-    for at in 0..count as usize {
-        // SAFETY: JVMTI answered `count` references at `classes`, freed after the loop.
-        let class = unsafe { *classes.add(at) };
-        let mut text: *mut c_char = std::ptr::null_mut();
-        // SAFETY: `class` is a live local reference; a null generic pointer is allowed.
-        let error = unsafe { signature(jvmti, class, &mut text, std::ptr::null_mut()) };
-        if error != 0 || text.is_null() {
+    let classes = jvmti.classes(|class, signature| {
+        let Some(signature) = signature else {
             scan.names_unread += 1;
-            continue;
-        }
-        // SAFETY: JVMTI answered a terminated string, read before it is freed once.
-        let named = unsafe {
-            let named = game_class(&CStr::from_ptr(text).to_string_lossy(), |name| {
-                facts.is_some_and(|facts| facts.contains_class(name))
-            });
-            free(jvmti, text.cast());
-            named
+            return true;
         };
-        let Some((minecraft, name)) = named else {
-            continue;
-        };
-        let mut bits: jint = 0;
-        // SAFETY: as above; the out pointer is live.
-        let error = unsafe { status(jvmti, class, &mut bits) };
-        let status = if error == 0 { Ok(bits) } else { Err(error) };
-        if minecraft {
-            scan.minecraft.add(name, status);
-        } else {
-            scan.other_shims.add(name, status);
+        let is_shim = |name: &str| facts.is_some_and(|facts| facts.contains_class(name));
+        if let Some((minecraft, name)) = game_class(signature, is_shim) {
+            let status = jvmti.status(class);
+            if minecraft {
+                scan.minecraft.add(name, status);
+            } else {
+                scan.other_shims.add(name, status);
+            }
         }
-    }
-    // SAFETY: the list JVMTI allocated above, freed once.
-    unsafe { free(jvmti, classes.cast()) };
+        true
+    })?;
+    scan.classes = classes;
     Ok(scan)
+}
+
+/// `GameTouch.GAME`: whose classes' initialization the held effects wait for.
+const GAME: [&str; 4] = [
+    "net/minecraft/",
+    "com/mojang/",
+    "net/fabricmc/fabric/",
+    "net/fabricmc/loader/impl/game/",
+];
+
+/// Why a game class may have been initialized by now, or `None` if none was. This one decides:
+/// `bridge/prelaunch_hold.rs` asks it before a file decision may leave effects waiting, with or
+/// without the trace. It sees an initialization no hook can, such as `Class#getEnumConstants` on
+/// a class found through a method's signature.
+///
+/// Anything unread is a yes. An initializer still running is not reported. A shim's own runs no
+/// mod code, so it is another thread's, and nothing that thread did after it has reached this
+/// one. Call it without the bridge state.
+pub(crate) fn possible_game_use(env: &mut JNIEnv) -> Option<String> {
+    crate::bridge::set_aside_pending(env, |env| {
+        // JVMTI makes one local reference for each class.
+        let read = env.with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+            Ok(initialized_game_class(env)
+                .unwrap_or_else(|why| Some(format!("game classes unread: {why}"))))
+        });
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        read.unwrap_or_else(|e| Some(format!("game classes unread: {e}")))
+    })
+}
+
+fn initialized_game_class(env: &mut JNIEnv) -> Result<Option<String>, String> {
+    let jvmti = Jvmti::of(env)?;
+    // The shims' loader is the runtime's own.
+    let runtime = env
+        .find_class("decaf/rt/sandbox/GameTouch")
+        .map_err(|e| format!("GameTouch: {e}"))?;
+    let shims = jvmti
+        .loader(runtime.as_raw())
+        .map_err(|e| format!("GetClassLoader: JVMTI error {e}"))?;
+    // SAFETY: a local reference JVMTI made for this frame, or null.
+    let shims = unsafe { JObject::from_raw(shims) };
+    let env = &*env;
+    let mut why = None;
+    jvmti.classes(|class, signature| {
+        why = game_use(
+            signature,
+            || jvmti.status(class),
+            || separate_copy(env, &jvmti, class, &shims),
+        );
+        why.is_none()
+    })?;
+    Ok(why)
+}
+
+/// Whether `class` is a copy the launch cannot reach by a shim's signature and Mixin never
+/// changed: one a plain `URLClassLoader` other than the shims' defined. Decaf's resolver runs
+/// the real Fabric Loader in one before any mod exists. Unknown is no.
+fn separate_copy(env: &JNIEnv, jvmti: &Jvmti, class: jclass, shims: &JObject) -> bool {
+    let Ok(loader) = jvmti.loader(class) else {
+        return false;
+    };
+    if loader.is_null() {
+        return false;
+    }
+    // SAFETY: a local reference JVMTI made for this frame, deleted once below.
+    let loader = unsafe { JObject::from_raw(loader) };
+    let separate = !env.is_same_object(&loader, shims).unwrap_or(true)
+        && class_signature(env, &loader).as_deref() == Some("Ljava/net/URLClassLoader;");
+    let _ = env.delete_local_ref(loader);
+    separate
+}
+
+/// [`possible_game_use`] for one loaded class. An array is no use: making one initializes nothing.
+fn game_use(
+    signature: Option<&str>,
+    status: impl FnOnce() -> Result<jint, jint>,
+    separate: impl FnOnce() -> bool,
+) -> Option<String> {
+    let Some(signature) = signature else {
+        return Some("a loaded class without a name".to_owned());
+    };
+    let name = signature.strip_prefix('L')?.strip_suffix(';')?;
+    if !GAME.iter().any(|package| name.starts_with(package)) {
+        return None;
+    }
+    let what = match status() {
+        Ok(bits) if bits & ERROR != 0 => "failed initializer of",
+        Ok(bits) if bits & INITIALIZED != 0 => "initialized",
+        Ok(_) => return None,
+        Err(_) => "unread status of",
+    };
+    (!separate()).then(|| bounded(&format!("{what} {name}")))
 }
 
 /// A class signature's internal name, and whether it is Minecraft's. `None` for an array and
@@ -959,6 +1104,51 @@ mod tests {
                 "{signature}"
             );
         }
+    }
+
+    #[test]
+    fn only_an_initialized_or_unread_game_class_is_a_use() {
+        let a = Some("Lnet/minecraft/A;");
+        let ask = |signature, status, separate| game_use(signature, || status, || separate);
+        for (signature, status, expected) in [
+            // Loaded and linked: a verifier, a class literal or a signature walk does that.
+            (a, Ok(3), None),
+            (a, Ok(7), Some("initialized net/minecraft/A")),
+            (a, Ok(8), Some("failed initializer of net/minecraft/A")),
+            (a, Err(112), Some("unread status of net/minecraft/A")),
+            (None, Ok(3), Some("a loaded class without a name")),
+            (
+                Some("Lcom/mojang/B;"),
+                Ok(7),
+                Some("initialized com/mojang/B"),
+            ),
+            (Some("[Lnet/minecraft/A;"), Ok(7), None),
+            (Some("Lnet/fabricmc/loader/api/C;"), Ok(7), None),
+            (Some("Ldemo/Main;"), Err(112), None),
+        ] {
+            assert_eq!(
+                ask(signature, status, false).as_deref(),
+                expected,
+                "{signature:?} {status:?}"
+            );
+        }
+        // Decaf's resolver has the real loader's classes in a loader of its own.
+        let provider = Some("Lnet/fabricmc/loader/impl/game/GameProvider;");
+        assert_eq!(ask(provider, Ok(7), true), None);
+        assert!(ask(provider, Ok(7), false).is_some());
+        assert!(
+            ask(None, Ok(3), true).is_some(),
+            "no name, so nothing is known"
+        );
+    }
+
+    #[test]
+    fn the_packages_are_the_ones_java_signals() {
+        let java = include_str!("../java/decaf/rt/sandbox/GameTouch.java");
+        let (_, list) = java.split_once("String[] GAME = {").unwrap();
+        let (list, _) = list.split_once('}').unwrap();
+        let packages: Vec<_> = list.split('"').skip(1).step_by(2).collect();
+        assert_eq!(packages, GAME);
     }
 
     #[test]

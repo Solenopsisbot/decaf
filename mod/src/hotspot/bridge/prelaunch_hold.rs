@@ -10,15 +10,18 @@
 //! moment game code may first run, only before the next file decision after that moment. The rule
 //! fails closed: [`Backend::settle_registration_effects`], which every file decision passes
 //! through, applies the held effects unless its caller brought a [`Permit::Keep`]. Only the
-//! sandbox's file and count natives can get one, by asking both latches first:
+//! sandbox's file and count natives can get one, by asking both latches and then the JVM:
 //!
 //! - [`TOUCHED`], set here when Java enters a routed native, is refused, or has a call counted
 //!   that may stand for game code. It takes no bridge lock, so a worker the bridge refuses sets it.
 //! - `GameTouch.possible()` in Java, for what never crosses: enum constants, superclasses,
 //!   lookups by name. It must be set before the request that sets it can return. An answer that
 //!   cannot be had is a yes.
+//! - `game_init_trace::possible_game_use`, for what neither sees. A mod that holds any class can
+//!   walk its signatures to a game class without naming it, and `Class#getEnumConstants` then
+//!   initializes that class. JVMTI reports it. The answer sets [`TOUCHED`].
 //!
-//! Both are sticky from before the mod loader exists and work without `--fabric-epoch-ladder`.
+//! Both latches are sticky from before the mod loader exists and work without `--fabric-epoch-ladder`.
 //! The file native asks before it borrows the state. A thread that learned of another's game use
 //! through any synchronization asks after it, so it sees the latch. Without synchronization
 //! either order is one real Java allows.
@@ -110,7 +113,8 @@ fn first_touch(why: String) {
     }
 }
 
-/// Whether neither latch reports a possible game use. Never call it with the state borrowed.
+/// Whether neither latch nor the JVM reports a possible game use. Never call it with the state
+/// borrowed. It lists every loaded class, so ask only while something is or may be held.
 fn untouched(env: &mut JNIEnv) -> bool {
     if TOUCHED.load(Ordering::Acquire) {
         return false;
@@ -140,7 +144,14 @@ fn untouched(env: &mut JNIEnv) -> bool {
         answer
     });
     match answer {
-        Ok(None) => true,
+        // Neither hook fired. A class can still have been initialized without its name.
+        Ok(None) => match crate::hotspot::game_init_trace::possible_game_use(env) {
+            None => true,
+            Some(reason) => {
+                touch(|| reason);
+                false
+            }
+        },
         Ok(Some(reason)) => {
             touch(|| reason);
             super::hold_causes::java_latch(true);

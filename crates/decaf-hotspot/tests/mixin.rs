@@ -20742,22 +20742,38 @@ public class Main {
 /// `preLaunch` entrypoint that runs `body` and then asks whether that file exists. Answers the
 /// report under `--fabric-hold-bootstrap-effects` and how many `Files.exists` were counted.
 fn launch_with_held_effects(rt: &Runtime, name: &str, body: &str) -> (Value, u64) {
+    // No ladder: the hold must not depend on a diagnostic being on.
+    launch_with_held_effects_and(rt, name, body, &[])
+}
+
+/// A start whose name sets no signal, and whose signatures lead to `Difficulty` in two steps.
+const SIGNATURE_START: &str = "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { \
+    void onPreLaunch(); default net.minecraft.world.Walk signature() { return null; } }";
+const SIGNATURE_STEP: &str =
+    "package net.minecraft.world; public interface Walk { Difficulty difficulty(); }";
+
+/// [`launch_with_held_effects`] with more options.
+fn launch_with_held_effects_and(
+    rt: &Runtime,
+    name: &str,
+    body: &str,
+    more: &[&str],
+) -> (Value, u64) {
     let shims = rt.work.join("held-shims");
     let difficulty = write(
         &shims.join("net/minecraft/world/Difficulty.java"),
         "package net.minecraft.world; public enum Difficulty { EASY, HARD }",
     );
-    let early = write(
-        &shims.join("PreLaunchEntrypoint.java"),
-        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
-    );
-    javac(&[], &[difficulty, early], &rt.classes);
+    let early = write(&shims.join("PreLaunchEntrypoint.java"), SIGNATURE_START);
+    let step = write(&shims.join("net/minecraft/world/Walk.java"), SIGNATURE_STEP);
+    javac(&[], &[difficulty, early, step], &rt.classes);
     fs::write(
         &rt.facts,
         "C 0x4031 net/minecraft/world/Difficulty java/lang/Enum\n\
         E net/minecraft/world/Difficulty EASY 0\n\
         E net/minecraft/world/Difficulty HARD 1\n\
-        F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n",
+        F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n\
+        C 0x0601 net/minecraft/world/Walk java/lang/Object\n",
     )
     .unwrap();
     let main = r#"package demo;
@@ -20802,7 +20818,8 @@ public class Boot {
     );
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
-    // No ladder: the hold must not depend on a diagnostic being on.
+    let mut args = vec!["--fabric-hold-bootstrap-effects"];
+    args.extend(more);
     let report = rt
         .run_output(
             &rt.work,
@@ -20810,7 +20827,7 @@ public class Boot {
             "preLaunch,main,server",
             &parent,
             "",
-            &["--fabric-hold-bootstrap-effects"],
+            &args,
         )
         .0;
     let counted = report["unknown_host_calls"]
@@ -20853,6 +20870,135 @@ fn held_bootstrap_effects_are_in_force_after_a_silent_game_use() {
         );
         assert!(report["fabric_bootstrap_hold"].is_object(), "{report}");
     }
+}
+
+/// Reaches `Difficulty` from [`SIGNATURE_START`] by signatures alone, so nothing names it.
+const SIGNATURE_WALK: &str = r#"Class<?> found = net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class
+        .getMethod("signature").getReturnType().getMethod("difficulty").getReturnType();
+"#;
+
+/// What plain Java answers to `body`, then the file question, when `Difficulty`'s initializer
+/// really writes the file.
+fn file_written_in_plain_java(rt: &Runtime, name: &str, body: &str) -> bool {
+    let dir = rt.work.join(format!("plain-{name}"));
+    let classes = dir.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    fs::create_dir_all(dir.join("config")).unwrap();
+    let control = r#"public class Control {
+    public static void main(String[] args) throws Exception {
+        BODY
+        System.out.println(java.nio.file.Files.exists(java.nio.file.Path.of("config/first.toml")));
+    }
+}"#
+    .replace("BODY", body);
+    let sources = [
+        (
+            "Difficulty.java",
+            r#"package net.minecraft.world;
+public enum Difficulty {
+    EASY, HARD;
+    static {
+        try {
+            java.nio.file.Files.writeString(java.nio.file.Path.of("config/first.toml"), "set");
+        } catch (java.io.IOException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+}"#,
+        ),
+        ("PreLaunchEntrypoint.java", SIGNATURE_START),
+        ("Walk.java", SIGNATURE_STEP),
+        ("Control.java", control.as_str()),
+    ]
+    .map(|(file, text)| write(&dir.join(file), text));
+    javac(&[], &sources, &classes);
+    let out = Command::new("java")
+        .current_dir(&dir)
+        .args(["-cp", &class_path(&[classes.as_path()]), "Control"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "true" => true,
+        "false" => false,
+        other => panic!("{name}: {other}"),
+    }
+}
+
+/// A mod can reach a game class through the signatures of a class whose name sets no signal, and
+/// initialize it without naming it. No hook sees that, so the hold must ask the JVM.
+///
+/// Plain Java says which walks write the file. The walk that initializes nothing is the canary:
+/// it takes the same steps, and the effects must stay held.
+#[test]
+fn held_bootstrap_effects_are_in_force_after_a_signature_walk_initializes_a_game_class() {
+    let work = work("prelaunch-held-signature");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    const HELD_UNTIL_USE: &str = "a file or counted call after a possible game use";
+    let walk = |end: &str| format!("{SIGNATURE_WALK}{end}");
+
+    let canary = walk(
+        r#"if (!found.isEnum() || !found.getName().equals("net.minecraft.world.Difficulty")) throw new AssertionError();"#,
+    );
+    assert!(!file_written_in_plain_java(&rt, "canary", &canary));
+    let (report, counted) = launch_with_held_effects(&rt, "canary", &canary);
+    assert_eq!(counted, 1, "only main's question: {report}");
+    let hold = &report["fabric_bootstrap_hold"];
+    assert_eq!(hold["held"], true, "{report}");
+    assert_eq!(hold["released_by"], "the end of preLaunch", "{report}");
+
+    let constants = walk("if (found.getEnumConstants().length != 2) throw new AssertionError();");
+    for (name, body) in [
+        ("constants", constants.clone()),
+        (
+            "enum-set",
+            walk(
+                "if (java.util.EnumSet.allOf((Class) found).size() != 2) throw new AssertionError();",
+            ),
+        ),
+        (
+            "value-of",
+            walk(r#"if (Enum.valueOf((Class) found, "EASY") == null) throw new AssertionError();"#),
+        ),
+        (
+            "worker",
+            walk(
+                "try { Thread t = new Thread(() -> found.getEnumConstants()); t.start(); t.join(); } catch (Throwable refused) {}",
+            ),
+        ),
+    ] {
+        assert!(file_written_in_plain_java(&rt, name, &body), "{name}");
+        let (report, counted) = launch_with_held_effects(&rt, name, &body);
+        assert_eq!(counted, 2, "{name}: {report}");
+        let hold = &report["fabric_bootstrap_hold"];
+        assert_eq!(hold["held"], true, "{name}: {report}");
+        if name == "constants" {
+            // Not released for some other reason. The other walks may be counted on the way.
+            assert_eq!(hold["released_by"], HELD_UNTIL_USE, "{report}");
+            assert_eq!(
+                hold["first_possible_game_use"], "initialized net/minecraft/world/Difficulty",
+                "{report}"
+            );
+        }
+    }
+
+    // The walk really is silent: the JVM initialized the class and Java's signal never fired.
+    let (report, counted) =
+        launch_with_held_effects_and(&rt, "traced", &constants, &["--fabric-epoch-ladder"]);
+    assert_eq!(counted, 2, "{report}");
+    let trace = &report["fabric_game_initialization"];
+    assert_eq!(
+        trace["first_minecraft"]["names"],
+        json!(["net/minecraft/world/Difficulty"]),
+        "{trace}"
+    );
+    assert_eq!(trace["first_java_signal"], Value::Null, "{trace}");
 }
 
 /// Without a game use, `preLaunch` reads the files as they were before the bootstrap, and `main`
