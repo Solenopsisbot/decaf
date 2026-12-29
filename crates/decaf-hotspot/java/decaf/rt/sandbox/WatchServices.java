@@ -119,7 +119,7 @@ final class WatchServices {
 
     /** What {@code FileSystems.getDefault} answers the allowed class. No member runs. */
     private static final class Files extends FileSystem {
-        private static RuntimeException refused(String name) {
+        private static decaf.rt.Refused refused(String name) {
             return Bridge.refuse("java/nio/file/FileSystem#" + name);
         }
         @Override public FileSystemProvider provider() { throw refused("provider"); }
