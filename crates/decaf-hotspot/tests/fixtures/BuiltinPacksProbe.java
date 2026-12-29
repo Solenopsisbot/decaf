@@ -1,5 +1,6 @@
 package fx;
 
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
@@ -13,6 +14,7 @@ import net.fabricmc.loader.api.metadata.ModOrigin;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentContents;
+import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
@@ -78,6 +80,36 @@ public final class BuiltinPacksProbe {
 
     public static void ownContainer() {
         ResourceLoader.registerBuiltinPack(id(), DATA, new Container(), name(), PackActivationType.NORMAL);
+    }
+
+    /** The parent loader defines this class. Its handler is still the mod's code. */
+    public static void proxyContainer() {
+        var container = (ModContainer) Proxy.newProxyInstance(ModContainer.class.getClassLoader(),
+                new Class<?>[] {ModContainer.class}, (self, method, args) -> {
+                    throw new AssertionError("ran " + method.getName());
+                });
+        ResourceLoader.registerBuiltinPack(id(), DATA, container, name(), PackActivationType.NORMAL);
+    }
+
+    /** Prints as a literal does. Fabric's set asks for its hash, which throws. */
+    public static void ownContents() {
+        var contents = (ComponentContents) Proxy.newProxyInstance(BuiltinPacksProbe.class.getClassLoader(),
+                new Class<?>[] {ComponentContents.class}, (self, method, args) -> {
+                    if (method.getName().equals("toString")) return "literal{x}";
+                    throw new IllegalStateException("ran " + method.getName());
+                });
+        ResourceLoader.registerBuiltinPack(id(), DATA, mod(), MutableComponent.create(contents),
+                PackActivationType.NORMAL);
+    }
+
+    /** The JDK's exception leaves create, and Fabric registers nothing. */
+    public static void badPath() {
+        try {
+            register("packs/\0");
+        } catch (java.nio.file.InvalidPathException expected) {
+            return;
+        }
+        throw new AssertionError("no InvalidPathException");
     }
 
     /** Fabric's set would call its hash. */

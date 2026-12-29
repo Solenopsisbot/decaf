@@ -10285,6 +10285,7 @@ fn a_sub_path_pack_with_other_operands_is_refused() {
         ("styledName", "MutableComponent#toString", 0),
         ("ownName", "BuiltinPacksProbe$Name argument", 1),
         ("ownContainer", "a mod's own ModContainer", 1),
+        ("proxyContainer", "a mod's own ModContainer", 1),
     ] {
         let l = builtin_packs(&format!("builtin{entry}"), &[entry], None, None);
         let failed = builtin_failures(&l.report);
@@ -10295,6 +10296,26 @@ fn a_sub_path_pack_with_other_operands_is_refused() {
         assert_eq!(l.counted(BUILTIN_PACK), counts, "{entry}");
         assert_eq!(l.counted(PACK_CREATE), 0, "{entry}");
     }
+}
+
+/// The name's text alone does not show whose contents it has. Fabric's hash of these throws.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_name_that_only_prints_as_a_literal_is_not_answered() {
+    let l = builtin_packs("builtincontents", &["ownContents"], None, None);
+    let failed = builtin_failures(&l.report);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(l.counted(PACK_CREATE), 0);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_sub_path_packs_own_exception_reaches_the_mod() {
+    let l = builtin_packs("builtinbadpath", &["badPath"], None, None);
+    let failed = builtin_failures(&l.report);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(l.counted(BUILTIN_PACK), 0);
+    assert_eq!(l.counted(PACK_CREATE), 0);
 }
 
 #[test]
@@ -10417,6 +10438,9 @@ fn a_root_pack_metadata_is_parsed_as_the_game_parses_it() {
                 "{meta}: {failed:?}"
             );
         }
+        // Fusion's section class is initialized only after the parse returned.
+        let parsed = u64::from(!answered);
+        assert_eq!(sign_count(&r, SECTION_TYPE_INIT), parsed, "{meta}");
         let packs = u64::from(answered);
         assert_eq!(sign_count(&r, METADATA_SECTION), 1 - packs, "{meta}");
         assert_eq!(sign_count(&r, BUILTIN_PACK), packs, "{meta}");
@@ -10434,6 +10458,8 @@ fn a_changed_pack_metadata_read_is_refused() {
     for target in [
         "net/minecraft/util/GsonHelper",
         "net/minecraft/server/packs/metadata/MetadataSectionType",
+        "net/minecraft/server/packs/resources/ResourceMetadata",
+        "net/minecraft/server/packs/resources/ResourceMetadata$2",
         SECTION,
     ] {
         cases.push((None, Some(target), format!("may change {target}")));

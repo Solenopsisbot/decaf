@@ -16,6 +16,7 @@ import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.Map;
 
@@ -109,7 +110,10 @@ public final class BuiltinPacks {
             operand(type(loader, IDENTIFIER), id);
             operand(String.class, subPath);
             operand(containerType, container);
-            operand(type(loader, MUTABLE), name);
+            Class<?> literalType = type(loader, MUTABLE);
+            operand(literalType, name);
+            // Only the shim's own toString is backed by the host's bare-literal check.
+            if (name.getClass() != literalType) throw refused("a name other than a plain literal");
             operand(activationType, activation);
             Class<?> pack = type(loader, PackFiles.PACK);
             if (pack.getClassLoader() != loader) throw refused("another ModNioPackResources");
@@ -127,7 +131,9 @@ public final class BuiltinPacks {
 
         // A mod's own container would run its code here. So would the hash of a name with a mod's
         // contents or events. The host prints "literal{" only for unstyled text without siblings.
-        if (container.getClass().getClassLoader() instanceof ModClassLoader) {
+        // A Proxy's class can be the parent loader's while its handler is a mod's.
+        if (container.getClass().getClassLoader() instanceof ModClassLoader
+                || Proxy.isProxyClass(container.getClass())) {
             throw refused("a mod's own ModContainer");
         }
         String plain = name.toString();
