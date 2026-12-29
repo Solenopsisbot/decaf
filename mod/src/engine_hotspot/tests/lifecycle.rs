@@ -437,6 +437,44 @@ fn server_data_is_read_at_the_start_and_until_a_level_load_finds_it() {
     assert_eq!(run(true), run(false));
 }
 
+/// The verified files cross to the owner thread in the firing they are given to. The mod keeps
+/// nothing of them, so neither the stop nor the next server's start sees them.
+#[test]
+fn verified_weapon_files_travel_in_one_starting_firing_and_no_other() {
+    use runtime::events::WeaponFiles;
+    let _serial = serial();
+    let listeners = vec![
+        listener(GameEvent::ServerStarting),
+        listener(GameEvent::ServerStopped),
+    ];
+    let (tx, rx) = mpsc::channel();
+    let log = install_mock_observed(listeners.clone(), usize::MAX, false, false, move |fire| {
+        if !fire.slots.is_empty() {
+            let files = fire.firing.facade.weapon_files.clone();
+            tx.send((fire.firing.event, files)).unwrap();
+        }
+    });
+    exercise_mock(listeners, log, |host, java| {
+        // This host's server data never holds the reviewed files.
+        report_start(host, false, false);
+        assert_eq!(rx.try_recv(), Ok((GameEvent::ServerStarting, None)));
+
+        let id = "demo:weapon_attributes/axe.json".to_owned();
+        let files: WeaponFiles = vec![(id, b"{}".to_vec())].into();
+        java.fire_server_starting(host, false, Some(Arc::clone(&files)));
+        let (event, carried) = rx.try_recv().unwrap();
+        assert_eq!(event, GameEvent::ServerStarting);
+        assert!(Arc::ptr_eq(&carried.unwrap(), &files));
+        assert_eq!(Arc::strong_count(&files), 1, "nothing outlives the firing");
+        assert_eq!(java.state.lock().unwrap().facade().weapon_files, None);
+
+        mod_api::dispatch_server_stopped(host, false);
+        assert_eq!(rx.try_recv(), Ok((GameEvent::ServerStopped, None)));
+        report_start(host, false, true);
+        assert_eq!(rx.try_recv(), Ok((GameEvent::ServerStarting, None)));
+    });
+}
+
 #[test]
 fn stopped_begins_even_without_listeners_and_only_integrated_ends_after_the_hook() {
     let _serial = serial();

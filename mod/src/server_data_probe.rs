@@ -1,20 +1,18 @@
-//! Diagnostic only: is Sunrise's server-data stack readable when the server facts are read?
+//! Check the live server data at startup and level load.
 //!
-//! `MinecraftServer#getResourceManager` is refused today. A model of it would answer from the
-//! host's `PackType::ServerData` stack, whose empty answers look the same whether the stack holds
-//! nothing or is not there yet. This module takes one [`Reading`] beside the server facts, at
-//! `server_about_to_start` and at `level_load`, and the bridge logs it. Nothing else reads it: no
-//! façade answer, report row or firing depends on it.
+//! The game thread looks for a vanilla file before it counts weapon attributes. An empty
+//! listing alone cannot distinguish an empty pack from a stack that is not ready.
+//! Logs contain only counts and statuses. Java still cannot read the resource manager.
 //!
-//! A reading counts the `weapon_attributes` ids only after a vanilla file ([`CANARY`]) was both
-//! opened and listed. Without that there is no count, never a zero. Readings hold statuses and
-//! counts, and the log gives no id, path, file content or host error text. A match of the 42
-//! reviewed files also checks the live bytes and drops the snapshot before this sample ends.
+//! At server start the firing receives a snapshot only if all 42 reviewed files match.
+//! At level load we log the result and drop the files.
 
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use mod_api::{Identifier, PackType, ServerHost};
+
+use crate::runtime::events::WeaponFiles;
 
 /// The version whose jar is known to hold [`CANARY`]. Any other version gets no reading.
 const PINNED_GAME: &str = "26.3";
@@ -75,15 +73,25 @@ impl Readings {
 /// reload packs, and nothing here waits or retries. A host without these reads panics (the SDK's
 /// test hosts), which is a status too.
 pub(crate) fn read(host: &dyn ServerHost) -> Reading {
-    let ids = listed_ids(host)?;
+    read_with_weapon_files(host).0
+}
+
+/// Return the files alongside the reading only when `reviewed_weapon_bytes` is true.
+pub(crate) fn read_with_weapon_files(host: &dyn ServerHost) -> (Reading, Option<WeaponFiles>) {
+    let ids = match listed_ids(host) {
+        Ok(ids) => ids,
+        Err(why) => return (Err(why), None),
+    };
+    let files = crate::weapon_snapshot::read(host, &ids);
     let count = |test: &dyn Fn(&Identifier) -> bool| ids.iter().filter(|id| test(id)).count();
-    Ok(Counts {
-        reviewed_weapon_bytes: crate::weapon_snapshot::read(host, &ids).is_some(),
+    let counts = Counts {
+        reviewed_weapon_bytes: files.is_some(),
         listed: ids.len(),
         json: count(&|id| id.path().ends_with(".json")),
         bettercombat: count(&|id| id.namespace() == "bettercombat"),
         minecraft: count(&|id| id.namespace() == "minecraft"),
-    })
+    };
+    (Ok(counts), files.map(WeaponFiles::from))
 }
 
 pub(crate) fn listed_ids(host: &dyn ServerHost) -> Result<Vec<Identifier>, NotProven> {
@@ -239,7 +247,8 @@ mod tests {
 
     #[test]
     fn a_proven_stack_gives_counts_and_no_names() {
-        let reading = read(&host());
+        let (reading, files) = read_with_weapon_files(&host());
+        assert_eq!(files, None);
         assert_eq!(
             reading,
             Ok(Counts {
@@ -273,8 +282,8 @@ mod tests {
             (Canary::Bytes(limit + 1), NotProven::CanaryTooLarge),
             (Canary::Panics, NotProven::HostPanicked),
         ] {
-            let reading = read(&DataHost { canary, ..host() });
-            assert_eq!(reading, Err(why));
+            let (reading, files) = read_with_weapon_files(&DataHost { canary, ..host() });
+            assert_eq!((reading, files), (Err(why), None));
             let text = describe(Some(&reading));
             assert!(text.ends_with("weapon_attributes not counted"), "{text}");
             assert!(!text.contains("secret"), "{text}");

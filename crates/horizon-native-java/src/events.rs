@@ -1735,6 +1735,9 @@ pub struct FacadeRange {
     pub base: f64,
 }
 
+/// Verified resource ids and bytes in `Identifier` order (path, then namespace).
+pub type WeaponFiles = Arc<[(String, Vec<u8>)]>;
+
 /// The server state every firing exposes, snapshotted by the game.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EventFacade {
@@ -1783,6 +1786,11 @@ pub struct EventFacade {
     /// their `isSpectator()` included, as the game read it for this firing (`facade_visibility.rs`). A missing entry or fact refuses the reads that
     /// rest on it (counted), never a default that looks visible.
     pub player_visibility: BTreeMap<u128, FacadeVisibility>,
+    /// The reviewed `weapon_attributes` files as the live server data held them when this
+    /// server started. A reload can make these bytes stale, so only the `ServerStarting`
+    /// firing carries them. An incomplete or unverified set gives `None`.
+    /// Read them through [`StdHost::starting_weapon_files`].
+    pub weapon_files: Option<WeaponFiles>,
 }
 
 /// The state of a clicked block, as the live server world held it when the click fired: the
@@ -2496,6 +2504,19 @@ impl StdHost {
             }
             _ => None,
         }
+    }
+
+    /// Read [`EventFacade::weapon_files`] during a server starting listener. Callers must
+    /// refuse the request if the snapshot is unavailable, including outside that firing.
+    ///
+    /// The files outlive the firing for as long as the caller holds them. Ask again at each
+    /// call from Java instead of keeping them.
+    pub fn starting_weapon_files(&self) -> Option<WeaponFiles> {
+        let firing = self.game_event.as_deref()?;
+        if firing.event != GameEvent::ServerStarting {
+            return None;
+        }
+        firing.facade.weapon_files.clone()
     }
 
     /// Answer a static call the façade models during a firing, or `None`:
@@ -5281,6 +5302,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn weapon_files_are_read_only_inside_the_starting_firing_that_carries_them() {
+        let files: WeaponFiles = vec![
+            ("demo:weapon_attributes/axe.json".to_owned(), b"{}".to_vec()),
+            ("demo:weapon_attributes/bow.json".to_owned(), vec![0, 0xff]),
+        ]
+        .into();
+        let firing = |event, weapon_files| {
+            let facade = EventFacade {
+                weapon_files,
+                ..EventFacade::default()
+            };
+            EventFiring::new(event, facade.into(), EventContext::default())
+        };
+        let read = |host: &mut StdHost, firing: &mut EventFiring| {
+            let listener = GameListener::fabric_in_jvm(firing.event, Value::Int(0)).unwrap();
+            let call = listener.enter(firing, host).unwrap().unwrap();
+            let read = host.starting_weapon_files();
+            listener.leave(call, firing, host);
+            assert_eq!(host.starting_weapon_files(), None, "after the listener");
+            read
+        };
+        let mut host = StdHost::new();
+        assert_eq!(host.starting_weapon_files(), None);
+        let mut starting = firing(GameEvent::ServerStarting, Some(Arc::clone(&files)));
+        for _ in 0..2 {
+            let carried = read(&mut host, &mut starting).expect("each listener reads them");
+            assert!(Arc::ptr_eq(&carried, &files));
+        }
+        drop(starting);
+        assert_eq!(Arc::strong_count(&files), 1, "the host keeps no copy");
+        // The next server verified none, and gets none of the last one's.
+        let mut next = firing(GameEvent::ServerStarting, None);
+        assert_eq!(read(&mut host, &mut next), None);
+        // Another event answers none, even if its façade carried some.
+        let mut started = firing(GameEvent::ServerStarted, Some(files));
+        assert_eq!(read(&mut host, &mut started), None);
     }
 
     #[test]
