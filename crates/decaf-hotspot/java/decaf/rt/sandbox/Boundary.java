@@ -1653,6 +1653,7 @@ public final class Boundary {
             if (!isStatic && decaf.rt.Placeholders.isPlaceholder(args[0])) {
                 throw decaf.rt.Placeholders.used(args[0], owner + "#" + name + desc);
             }
+            if (GameTouch.on()) noteNames(args);
             // realpack-r16 (AsyncFiles): a deferred nightconfig write handler runs at the first
             // mod call site where this thread holds nothing it could need; `Object.wait()` on its
             // own guard runs it as the real wait would (released, notified), and its own
@@ -1739,6 +1740,65 @@ public final class Boundary {
                 case GUARD -> guarded(args);
                 case PASS, INIT, SELECT -> throw new AssertionError("unclassified sandbox site");
             };
+        }
+
+        /**
+         * Diagnostic only ({@link GameTouch}): the classes this call names, before its plan answers,
+         * counts or refuses it. Through a parent loader such a call never asks the mod loader. It
+         * reads strings and JDK values and runs no mod code.
+         */
+        private void noteNames(Object[] args) {
+            Class<?> caller = lookup.lookupClass();
+            String door = owner + "#" + name;
+            if (name.equals("fromMethodDescriptorString") && owner.equals("java/lang/invoke/MethodType")) {
+                if (args[0] instanceof String descriptor) GameTouch.described(door, caller, descriptor);
+            } else if (name.equals("resolveConstantDesc")) {
+                String descriptor = isStatic ? null
+                        : args[0] instanceof java.lang.constant.ClassDesc cd ? cd.descriptorString()
+                        : args[0] instanceof java.lang.constant.MethodTypeDesc md ? md.descriptorString()
+                        : args[0] instanceof Enum.EnumDesc<?> ed ? ed.constantType().descriptorString() : null;
+                GameTouch.described(door, caller, descriptor);
+            } else if (LibraryPolicy.classLookup(owner, name, desc)) {
+                // Class.forName, ClassLoader's and Lookup's lookups, Mixin's class provider and the
+                // library wrappers: every member that answers a class.
+                boolean bulk = LibraryPolicy.bulkClassLookup(owner, name, desc);
+                for (int i = isStatic ? 0 : 1; i < args.length; i++) {
+                    if (args[i] instanceof String className) {
+                        noteName(door, caller, className);
+                    } else if (bulk && args[i] != null) {
+                        noteNames(door, caller, args[i]);
+                    }
+                }
+            }
+        }
+
+        /** The names in a list, unless reading it could run mod code. */
+        private void noteNames(String door, Class<?> caller, Object list) {
+            if (!(list instanceof java.util.Collection<?> names)
+                    || !PURE_JDK_CONTAINERS.contains(list.getClass().getName())) {
+                GameTouch.unread();
+                return;
+            }
+            Object[] copy;
+            try {
+                copy = names.toArray();
+            } catch (RuntimeException changed) {
+                // Another thread is writing it. The call itself will meet that too.
+                GameTouch.unread();
+                return;
+            }
+            for (Object each : copy) {
+                if (each instanceof String className) noteName(door, caller, className);
+            }
+        }
+
+        private void noteName(String door, Class<?> caller, String className) {
+            if (!owner.startsWith("java/")) {
+                // As classLookupNameTargetsGameClass: Commons Lang drops whitespace and reads "[]".
+                className = className.replaceAll("\\p{javaWhitespace}+", "");
+                while (className.endsWith("[]")) className = className.substring(0, className.length() - 2);
+            }
+            GameTouch.named(door, caller, className);
         }
 
         private Object guarded(Object[] args) throws Throwable {

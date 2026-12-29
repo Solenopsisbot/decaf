@@ -24,6 +24,7 @@ mod archive;
 pub mod embed;
 pub(crate) mod fabric_config;
 mod file_digest;
+mod first_touch;
 mod game_file_effects;
 mod game_init_trace;
 pub mod native;

@@ -3142,6 +3142,7 @@ public final class ModThreads {
             }
         }
         fileAwaitedNative(0);
+        GameTouch.stage("selection closed");
         if (interrupted) Thread.currentThread().interrupt();
     }
 

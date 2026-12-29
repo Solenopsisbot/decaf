@@ -1073,6 +1073,8 @@ final class FabricClassLoader extends ModClassLoader {
     }
 
     private Class<?> lookUp(String name, boolean resolve) throws ClassNotFoundException {
+        // Diagnostic only. It precedes every outcome: a refused or absent name is a request too.
+        decaf.rt.sandbox.GameTouch.loading(name);
         Integer index = refused.get(name);
         // H7: with the real Mixin running, a mixin package is Mixin's to enforce, as on Knot.
         // H5a's model of it would refuse the plugin loads Mixin itself makes there.
@@ -1120,7 +1122,13 @@ final class FabricClassLoader extends ModClassLoader {
                     if (indigo && INDIGO.equals(name)) throw decaf.rt.Bridge.refuse(name + ": missing Indigo plugin");
                     return super.loadClass(name, resolve);
                 }
-                type = findClass(name);
+                // Diagnostic only: the supertypes this asks for are requested on its behalf.
+                decaf.rt.sandbox.GameTouch.enter("define", name);
+                try {
+                    type = findClass(name);
+                } finally {
+                    decaf.rt.sandbox.GameTouch.exit();
+                }
             }
             if (resolve) resolveClass(type);
             return type;

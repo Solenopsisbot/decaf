@@ -445,6 +445,7 @@ pub(crate) fn start(facts: Option<Arc<Facts>>) {
 pub(crate) fn stage(env: &mut JNIEnv, phase: Phase, label: &str) {
     if on() {
         crate::native::catch(|| {
+            crate::first_touch::stage(env, label);
             if let Some(trace) = trace().as_mut() {
                 trace.stage(phase, label, |facts| scan(env, facts));
             }
@@ -456,6 +457,7 @@ pub(crate) fn stage(env: &mut JNIEnv, phase: Phase, label: &str) {
 pub(crate) fn close(env: &mut JNIEnv) {
     if on() {
         stage(env, Phase::PreLaunch, "end of preLaunch");
+        crate::first_touch::stop(env);
         ON.store(false, Ordering::Release);
         if let Some(trace) = trace().as_mut() {
             trace.closed = true;

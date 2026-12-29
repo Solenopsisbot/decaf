@@ -277,6 +277,17 @@ declaration cannot carry (a counted omission) no longer marks the root by itself
 root, by slot (`open`, the entrypoint index as in `entrypoint_results`, `end`), the first transition,
 and per-slot member counts. It changes no answer and no cache key.
 
+The same flag records class requests in `fabric_first_game_touch` from before loader open until
+the end of preLaunch. The first request for a name keeps its sequence, stage, thread, route
+and any enclosing class definition or plugin. A verifier, a class literal and a refused
+lookup all make requests. Check `errors`, `gaps` and `window` before interpreting the trace.
+It covers the Fabric class loader and selected lookups by name through the sandbox.
+An empty trace cannot rule out other routes or tell us what skipped code would have done.
+
+`fabric_game_initialization` samples the JVM's class status separately. A lookup can precede
+initialization by many stages. An initializer in progress can also be absent from the JVM's
+list of initialized classes. Neither diagnostic authorizes a file read or write.
+
 Both Fabric servers and clients include `causes` when this flag is set. It lists each distinct
 reason the files are unknown, including those an earlier mark hides. On a client the flag
 declares nothing about the launch, so `fabric_declared_launch` stays absent without

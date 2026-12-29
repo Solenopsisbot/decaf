@@ -20788,6 +20788,11 @@ public class Main {
         try { Files.newOutputStream(Path.of("config/" + name)); } catch (Throwable ignored) {}
     }
     public static void run() {
+        try {
+            Class.forName("net.minecraft.world.Absent", false,
+                    net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class.getClassLoader());
+            throw new AssertionError();
+        } catch (ClassNotFoundException expected) {}
         // A class literal loads the class and does not initialize it.
         if (net.minecraft.world.Difficulty.class == null) throw new AssertionError();
         open("before.toml");
@@ -20838,6 +20843,26 @@ public class Main {
         assert_eq!(plain[field], with[field], "{field}");
     }
     assert!(plain.get("fabric_game_initialization").is_none(), "{plain}");
+
+    assert!(plain.get("fabric_first_game_touch").is_none());
+    let touch = &with["fabric_first_game_touch"];
+    assert_eq!(touch["window"], "closed", "{touch}");
+    assert_eq!(touch["errors"], json!([]), "{touch}");
+    let find = |class: &str| {
+        let rows = touch["touches"].as_array().unwrap();
+        rows.iter()
+            .find(|row| row["class"] == class)
+            .unwrap_or_else(|| panic!("{class}: {touch}"))
+    };
+    // Through the parent loader: only the call's own door can see it.
+    let absent = find("net/minecraft/world/Absent");
+    assert_eq!(absent["door"], "java/lang/Class#forName", "{touch}");
+    assert_eq!(absent["caller"], "demo.Main", "{touch}");
+    assert_eq!(absent["shim"], false, "{touch}");
+    let silent = find("net/minecraft/world/Difficulty");
+    assert_eq!(silent["door"], "loader", "{touch}");
+    assert_eq!(silent["shim"], true, "{touch}");
+    assert_eq!(silent["stage"], "slot 0 preLaunch demo.Main", "{touch}");
 
     let trace = &with["fabric_game_initialization"];
     let writes = trace["pre_launch_output_streams"].as_array().unwrap();
@@ -20987,6 +21012,18 @@ public class Main {
         // Nothing but the Mixin can make the read unknown, and `absent` is what it says then.
         let plain = launch(false);
         assert_eq!(observed(&plain), "absent", "{test}: {plain}");
+        let touch = &plain["fabric_first_game_touch"];
+        assert_eq!(touch["errors"], json!([]));
+        assert_eq!(
+            touch["first"]["minecraft"]["class"], "net/minecraft/world/Difficulty",
+            "{test}: {touch}"
+        );
+        if test == "by-name" {
+            assert_eq!(
+                touch["first"]["minecraft"]["door"], "java/lang/Class#forName",
+                "{touch}"
+            );
+        }
         let ladder = &plain["fabric_epoch_ladder"];
         assert_eq!(ladder["transitions"], json!([]), "{test}: {plain}");
         assert_eq!(

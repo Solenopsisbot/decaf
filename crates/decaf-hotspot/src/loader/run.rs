@@ -611,6 +611,7 @@ pub(crate) fn run<'vm>(
                     s.backend.host().record_registry_attempts("open");
                 });
                 game_init_trace::start(bridge::active_facts());
+                crate::first_touch::start(env, "before open");
                 game_init_trace::stage(env, Phase::Open, "before open");
             }
             let opened = plan.open(env, &jfacts).and_then(|()| {
@@ -1036,6 +1037,7 @@ pub(crate) fn run<'vm>(
                     .ok()
                     .flatten();
                 report["fabric_registry_attempts"] = registry_attempts_json(attempts.as_deref());
+                report["fabric_first_game_touch"] = crate::first_touch::report(env);
                 report["fabric_game_initialization"] = game_init_trace::report(|id| {
                     bridge::try_with(|s| s.member_text(id))
                         .unwrap_or_else(|_| format!("route {id}"))
