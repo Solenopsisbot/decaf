@@ -174,7 +174,23 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-public final class World {
+public final class Probe {
+    private static String watch(String directory) {
+        try {
+            var service = java.nio.file.FileSystems.getDefault().newWatchService();
+            Path.of(directory).register(service, java.nio.file.StandardWatchEventKinds.ENTRY_MODIFY);
+            service.poll();
+            service.close();
+            return "asked";
+        } catch (IOException error) {
+            return "threw";
+        }
+    }
+
+    public static String watchWorld() { return watch("/horizon/game/saves/B5/serverconfig"); }
+    public static String watchDot() { return watch("/horizon/game/saves/B5/./serverconfig"); }
+    public static String watchConfig() { return watch("/horizon/game/config"); }
+
     public static String stat() {
         Files.exists(Path.of("/horizon/game/saves/B5/serverconfig"));
         Files.exists(Path.of("/horizon/game/saves"));
@@ -215,7 +231,7 @@ fn a_withheld_world_folder_is_counted_and_other_files_still_answer() {
     const LIST: &str = "java/io/File#list()[Ljava/lang/String;";
     let fixture = Fixture::build(
         "file-model-withheld-world",
-        &[("demo/World.java", WORLD_PROBE)],
+        &[("demo/Probe.java", WORLD_PROBE)],
     );
     let host = || {
         let mut host = fixture.jar.seed_host(StdHost::new());
@@ -231,6 +247,27 @@ fn a_withheld_world_folder_is_counted_and_other_files_still_answer() {
     assert_eq!(fixture.text_on(&mut unaware, "stat"), "asked");
     assert_eq!(fixture.text_on(&mut unaware, "list"), "asked");
     assert_eq!(unaware.unknown_host_calls(), vec![]);
+
+    assert_eq!(fixture.text_on(&mut unaware, "watchWorld"), "threw");
+    assert_eq!(unaware.unknown_host_call_count(), 0);
+    for method in ["watchWorld", "watchDot"] {
+        let mut watching = host();
+        watching.withhold_folder("/horizon/game/saves/B5");
+        assert_eq!(fixture.text_on(&mut watching, "watchConfig"), "asked");
+        assert_eq!(watching.unknown_host_call_count(), 0);
+        assert_eq!(fixture.text_on(&mut watching, method), "asked");
+        let calls = watching.unknown_host_calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(
+            calls[0].0.starts_with("java/nio/file/Path#register("),
+            "{calls:?}"
+        );
+        assert!(
+            calls[1].0.starts_with("java/nio/file/WatchService#poll("),
+            "{calls:?}"
+        );
+        assert_eq!(watching.unknown_host_call_count(), 2);
+    }
 
     let mut host = host();
     host.withhold_folder("/horizon/game/saves/B5");

@@ -136,6 +136,8 @@ struct Key {
 #[derive(Clone, Debug, Default)]
 struct Service {
     closed: bool,
+    /// A directory may have been registered outside the modelled file tree.
+    unknown_registration: bool,
     ready: VecDeque<String>,
 }
 
@@ -582,6 +584,15 @@ impl<H: Host> Runtime<'_, H> {
             return self.host.unknown_operand_call(r).map(Some);
         }
         let display_path = path_text(&directory).to_owned();
+        let canonical = host_path::sandbox_canonical(&display_path);
+        if self.host.folder_withheld(&canonical) || self.host.withheld_below(&canonical) {
+            // The on-disk directory may exist even when there is no virtual row.
+            // A successful registration could also supply keys on a later poll.
+            if let Some(entry) = self.watch.services.get_mut(&service) {
+                entry.unknown_registration = true;
+            }
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         let path = host_path::sandbox_absolute(&display_path);
         match self.file_kind(&path) {
             file_attributes::FileKind::Missing => {
@@ -658,6 +669,9 @@ impl<H: Host> Runtime<'_, H> {
         };
         if self.watch.services[service].closed {
             return Err(thrown("java/nio/file/ClosedWatchServiceException", None));
+        }
+        if self.watch.services[service].unknown_registration {
+            return self.host.unknown_operand_call(r).map(Some);
         }
         let unsettled = self.watch.keys.iter().any(|(_, key)| {
             key.service == service
