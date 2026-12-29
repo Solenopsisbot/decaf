@@ -428,6 +428,7 @@ mod menu_screen_tests;
 #[cfg(decaf_hotspot)]
 mod placement;
 mod runtime;
+mod server_data_probe;
 mod server_facts;
 mod server_views;
 mod sound;
@@ -540,6 +541,9 @@ struct State {
     /// The world folder and registries the host gives (`server_facts.rs`), read at
     /// `server_about_to_start` and again as each level loads.
     server: Arc<ServerFacts>,
+    /// Whether the server-data stack was readable when those facts were read: logged, and read by
+    /// nothing else (`server_data_probe.rs`).
+    server_data: server_data_probe::Readings,
     /// Servers this process has started ([`State::reset_server`]): the first keeps the counted
     /// calls made since the jars' start, a later one counts from its own start.
     servers_started: u32,
@@ -971,7 +975,16 @@ impl Hooks for HorizonJava {
         // The content hooks normally ran before any server; a game that never asked them still
         // gets milestone 1's rows, just without content.
         self.ensure_jars(host.game_version());
+        let server_data = server_data_probe::read(host);
+        log::info!(
+            "{LOG}: server data at server start: {}",
+            server_data_probe::describe(Some(&server_data))
+        );
         let mut state = self.lock();
+        state.server_data = server_data_probe::Readings {
+            start: Some(server_data),
+            level: None,
+        };
         state.dedicated = event.dedicated;
         state.stopping_told = false;
         state.players.clear();
@@ -1423,7 +1436,18 @@ impl Hooks for HorizonJava {
             );
             state.server = Arc::new(facts);
         }
+        let wants_server_data = state.server_data.wants_level();
         drop(state);
+        if wants_server_data {
+            let reading = server_data_probe::read(host);
+            let mut state = self.lock();
+            state.server_data.level = Some(reading);
+            log::info!(
+                "{LOG}: server data at level load: {}; at server start: {}",
+                server_data_probe::describe(Some(&reading)),
+                server_data_probe::describe(state.server_data.start.as_ref())
+            );
+        }
         let context = EventContext {
             level: Some(event.dimension.to_owned()),
             ..EventContext::default()

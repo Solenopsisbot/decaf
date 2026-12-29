@@ -56,6 +56,9 @@
 //!   level reads the same ones). Read again when a level loads and whenever
 //!   a rule changes (`game_rule_changed`), so `getGameRules().get(rule)`
 //!   answers the value a `/gamerule` just set.
+//!
+//! Whether the server-data stack is readable at those moments is logged beside these facts and
+//! is not one of them (`server_data_probe.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
