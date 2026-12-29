@@ -19,6 +19,13 @@ public class Saves {
             // As `Entrypoints.open` has Mixin's selection. Mode 28 has the same calls outside it.
             if (mode >= 25 && mode <= 29 && mode != 28) ModThreads.openSelection();
             mod.getMethod("run", int.class).invoke(null, mode);
+            // Check the exception in the harness. The mod's own call to
+            // NoSuchFileException.getMessage would itself be counted.
+            if (mode == 32 || mode == 33 || mode == 36 || mode == 40) {
+                Throwable absent = (Throwable) mod.getField("observed").get(null);
+                String expected = "saves/a.properties" + (mode == 40 ? "/child" : "");
+                if (!expected.equals(absent.getMessage())) throw new AssertionError(absent);
+            }
             if (mode >= 25 && mode <= 29) {
                 ModThreads.closeSelection();
                 mod.getMethod("selected", int.class).invoke(null, mode);
@@ -121,12 +128,13 @@ public class Saver {
         check(workerFirst || failure != null);
     }
 
-    static boolean missingAttributes(LinkOption... options) throws Exception {
+    public static NoSuchFileException observed;
+    static boolean missingAttributes(Path path, LinkOption... options) throws Exception {
         try {
-            Files.readAttributes(A, java.nio.file.attribute.BasicFileAttributes.class, options);
+            Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class, options);
             return false; // The counted placeholder. Do not use it.
         } catch (NoSuchFileException absent) {
-            check(A.toString().equals(absent.getMessage()));
+            observed = absent;
             return true;
         }
     }
@@ -134,35 +142,38 @@ public class Saver {
         Files.createDirectories(DIR);
         if (mode == 37) {
             Thread worker = new Thread(() -> {
-                try { check(!missingAttributes()); } catch (Throwable e) { failure = e; }
+                try { check(!missingAttributes(A)); } catch (Throwable e) { failure = e; }
             });
             worker.start();
             worker.join();
             check(failure == null);
             return;
         }
-        if (mode == 36) check(missingAttributes()); // Ordered before start.
-        if (mode >= 38) save(A, "existing");
+        if (mode == 36) check(missingAttributes(A)); // Ordered before start.
+        if (mode == 38 || mode == 39) save(A, "existing");
+        // Creating a file at A doesn't create its child. JDK 25's basic view maps
+        // ENOTDIR to ENOENT, but we still decline below a known regular file.
+        Path path = mode >= 40 ? A.resolve("child") : A;
         CountDownLatch go = new CountDownLatch(1);
         Thread worker = saver(mode == 32 ? B : A, "worker", go);
         try {
-            if (mode == 34 || mode == 35 || mode == 39) {
+            if (mode == 34 || mode == 35 || mode == 39 || mode == 41) {
                 go.countDown();
                 if (mode == 35) worker.join();
                 else waitUntilDone();
                 check(failure == null);
             }
             if (mode != 36) {
-                boolean absent = mode == 32 || mode == 33;
-                check(missingAttributes(LinkOption.NOFOLLOW_LINKS) == absent);
-                if (mode == 32) check(missingAttributes());
+                boolean absent = mode == 32 || mode == 33 || mode == 40;
+                check(missingAttributes(path, LinkOption.NOFOLLOW_LINKS) == absent);
+                if (mode == 32) check(missingAttributes(path));
             }
         } finally {
             go.countDown();
             worker.join();
         }
         if (mode == 33) check(failure != null);
-        if (mode == 32 || mode == 36) {
+        if (mode == 32 || mode == 36 || mode == 40) {
             check(failure == null && "worker".equals(Files.readString(mode == 32 ? B : A)));
         }
     }
@@ -380,7 +391,7 @@ public class Saver {
             case 29 -> plugin(false);
             case 30 -> writers();
             case 31 -> refused(() -> new java.io.FileWriter(A.toFile(), true).close());
-            case 32, 33, 34, 35, 36, 37, 38, 39 -> attributes(mode);
+            case 32, 33, 34, 35, 36, 37, 38, 39, 40, 41 -> attributes(mode);
             default -> close();
         }
     }
@@ -426,7 +437,7 @@ fn workers_save_known_files_in_order_or_are_counted() {
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
             // 24 is last: it poisons the VM.
-            for mode in (0..24).chain(25..=39).chain([24]) {
+            for mode in (0..24).chain(25..=41).chain([24]) {
                 let inst = rt::try_install_with_folder("saves")?;
                 let sid = rt::active_session_id();
                 let class = "decaf/rt/sandbox/Saves";
@@ -496,7 +507,7 @@ fn workers_save_known_files_in_order_or_are_counted() {
                         }
                     }
                     // The folder declaration's own count, and nothing else.
-                    12..=14 | 32 | 36 => {
+                    12..=14 | 32 | 36 | 40 => {
                         assert_eq!((count, conflicts, mutations), (1, 0, 0), "{shown}");
                         assert!(unordered.is_empty(), "{unordered:?}");
                         assert!(!host.io_file_unknown(A), "{shown}");
@@ -526,7 +537,7 @@ fn workers_save_known_files_in_order_or_are_counted() {
                         assert_eq!(conflicts, 0, "{shown}");
                         assert!(mutations > 0, "{shown}");
                     }
-                    33..=35 | 37..=39 => {
+                    33..=35 | 37..=39 | 41 => {
                         let stat = keys
                             .iter()
                             .filter(|(k, _)| k.contains("Files#readAttributes"))
