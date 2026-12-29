@@ -1900,6 +1900,11 @@ pub struct EventContext {
     /// `facade_held.rs`). `None` makes
     /// those reads refuse.
     pub held: Option<HeldItems>,
+    /// Every item tag the live server binds as a `UseBlock` starts, and whether it holds the item
+    /// in the clicked hand of `held`. `None`, and a tag that is not listed, refuse the read
+    /// (counted): neither says that the item is outside the tag. Nothing here is about the other
+    /// hand.
+    pub clicked_item_tags: Option<Arc<BTreeMap<String, bool>>>,
     /// A clone's old player, for `PlayerEvent.Clone#getOriginal` and `COPY_FROM`'s `oldPlayer`.
     /// `None` refuses `getOriginal` (counted).
     pub original: Option<FacadeOriginal>,
@@ -2928,7 +2933,7 @@ impl StdHost {
                 None => facade_server::answer(&ServerFacts::default(), text, r, args),
             });
         }
-        if let Some(answer) = self.world_facade_call(text, r, args) {
+        if let Some(answer) = self.world_facade_call(receiver, text, r, args) {
             return Some(answer);
         }
         if let Some(hit) = text.strip_prefix("game/block-hit/") {
@@ -3528,6 +3533,7 @@ impl StdHost {
     /// they refuse: their facts belong to the firing that handed them out.
     fn world_facade_call(
         &self,
+        receiver: &Value,
         text: &str,
         r: &MethodRef,
         args: &[Value],
@@ -3552,7 +3558,7 @@ impl StdHost {
         if let Some(answer) = self.breaking_stack_call(text, r, args) {
             return Some(answer);
         }
-        if let Some(answer) = self.clicked_stack_call(text, r, args) {
+        if let Some(answer) = self.clicked_stack_call(receiver, r, args) {
             return Some(answer);
         }
         if let Some(rest) = text.strip_prefix(STACK) {

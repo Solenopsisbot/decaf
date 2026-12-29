@@ -21,6 +21,8 @@
 //!   other hand from `LivingRef::with_hand_item`, and `PlayerRef::is_creative`.
 //!   A block click's two hands come from the player's inventory instead ([`clicked_hands`],
 //!   `runtime/facade_held.rs`), and so does an attack's main hand ([`attacking_hand`]).
+//! - **Clicked item's tags.** Every item tag the server binds as a block click starts, and whether
+//!   `Tags::item_tags` lists it for the item in the clicked hand ([`clicked_item_tags`]).
 //! - **Abilities.** `PlayerRef::abilities` of every online player (Sunrise's `player_abilities`,
 //!   the server player's own `Abilities`), read at each firing that has a server host, for
 //!   `Player.getAbilities()` (`runtime/facade_abilities.rs`).
@@ -678,6 +680,57 @@ pub(crate) fn clicked_hands(
     .flatten()
 }
 
+/// Every item tag the live server binds as a block click starts, and whether it holds the item in
+/// the `clicked` hand. `held` is what [`clicked_hands`] answered for the same click: it has checked
+/// `stack` against the live inventory, so the item is taken from `stack` and no slot is read again.
+///
+/// `None`, which refuses the tag reads alone: a click whose hands were refused, an empty clicked
+/// hand, or a host that does not give the tags' names or the item's own. It is read again at each
+/// click, so no answer outlives a data reload. Best-effort, as in [`player_abilities`].
+pub(crate) fn clicked_item_tags(
+    host: &dyn ServerHost,
+    held: Option<&HeldItems>,
+    clicked: Hand,
+    stack: Option<&ItemStack>,
+) -> Option<Arc<BTreeMap<String, bool>>> {
+    static TAGS: AtomicBool = AtomicBool::new(false);
+    clicked_stack(held, clicked)?;
+    let item = stack?.item();
+    read_or_warn("Tags::item_tags", &TAGS, || {
+        let tags = host.tags();
+        bound_item_tags(tags.item_tag_names(), tags.item_tags(item))
+    })
+    .flatten()
+    .map(Arc::new)
+}
+
+/// What the `clicked` hand of `held` has, never the other hand's stack. `None` for an empty hand
+/// and for a click whose hands were refused.
+fn clicked_stack(held: Option<&HeldItems>, clicked: Hand) -> Option<&FacadeStack> {
+    let held = held?;
+    match clicked {
+        Hand::Main => held.main_hand.as_ref(),
+        _ => held.off_hand.as_ref(),
+    }
+}
+
+/// [`clicked_item_tags`] of the `bound` tags and those `holding` the item. Only a bound tag is
+/// listed: the façade must tell one the item is outside from one that is not bound.
+fn bound_item_tags(
+    bound: Option<Vec<mod_api::Identifier>>,
+    holding: Option<Vec<mod_api::Identifier>>,
+) -> Option<BTreeMap<String, bool>> {
+    let mut rows: BTreeMap<_, _> = bound?
+        .into_iter()
+        .map(|name| (name.to_string(), false))
+        .collect();
+    for name in holding? {
+        // A tag missing from the list of bound names contradicts the membership read.
+        *rows.get_mut(&name.to_string())? = true;
+    }
+    Some(rows)
+}
+
 /// The main hand of the player `uuid` as their attack starts: the selected hotbar slot of their live
 /// inventory. The hook names no stack to check it against, so a slot that gives none, empty or
 /// unreadable, is `None`, which refuses the read. So does an item the host cannot name. The off hand
@@ -1053,6 +1106,71 @@ mod tests {
         tags.unmapped = None;
         tags.bound = None;
         assert_eq!(read(&tags), None);
+    }
+
+    fn tag_names(names: &[&str]) -> Option<Vec<mod_api::Identifier>> {
+        let id = |name: &&str| mod_api::Identifier::parse(name).unwrap();
+        Some(names.iter().map(id).collect())
+    }
+
+    /// Each click's rows are the tags bound then: a reload that moves the item or drops a tag shows
+    /// at the next one, and an unbound tag is left out, not false.
+    #[test]
+    fn a_clicked_items_tags_are_the_bound_ones_as_they_stand() {
+        const FIRST: &str = "example:first";
+        const SECOND: &str = "example:second";
+        let expected = |rows: &[(&str, bool)]| {
+            let rows = rows.iter().map(|(tag, held)| ((*tag).to_owned(), *held));
+            Some(rows.collect::<BTreeMap<_, _>>())
+        };
+        let read = |bound: &[&str], holding: &[&str]| {
+            bound_item_tags(tag_names(bound), tag_names(holding))
+        };
+        assert_eq!(
+            read(&[FIRST, SECOND], &[FIRST]),
+            expected(&[(FIRST, true), (SECOND, false)])
+        );
+        assert_eq!(
+            read(&[FIRST, SECOND], &[SECOND]),
+            expected(&[(FIRST, false), (SECOND, true)])
+        );
+        assert_eq!(read(&[FIRST], &[]), expected(&[(FIRST, false)]));
+        // Read, and nothing is bound: a map with no rows, which is not an unread one.
+        assert_eq!(read(&[], &[]), expected(&[]));
+    }
+
+    /// Either list missing leaves nothing to read, never a map of false answers.
+    #[test]
+    fn a_clicked_items_tags_need_both_of_the_hosts_lists() {
+        let some = || tag_names(&["example:first"]);
+        assert_eq!(bound_item_tags(None, some()), None);
+        assert_eq!(bound_item_tags(some(), None), None);
+        assert_eq!(bound_item_tags(None, None), None);
+        assert_eq!(bound_item_tags(tag_names(&[]), some()), None);
+    }
+
+    /// Only the clicked hand's stack lets its tags be read: an empty one is not answered from the
+    /// other hand, and a click whose stack the hand no longer holds has no hands (`clicked_hands`).
+    #[test]
+    fn only_a_validated_clicked_stack_has_tags_to_read() {
+        let stack = FacadeStack {
+            item: "minecraft:stick".to_owned(),
+            count: 1,
+        };
+        let main = HeldItems {
+            main_hand: Some(stack.clone()),
+            ..HeldItems::default()
+        };
+        let off = HeldItems {
+            off_hand: Some(stack.clone()),
+            ..HeldItems::default()
+        };
+        assert_eq!(clicked_stack(Some(&main), Hand::Main), Some(&stack));
+        assert_eq!(clicked_stack(Some(&main), Hand::Off), None);
+        assert_eq!(clicked_stack(Some(&off), Hand::Off), Some(&stack));
+        assert_eq!(clicked_stack(Some(&off), Hand::Main), None);
+        assert_eq!(clicked_stack(None, Hand::Main), None);
+        assert_eq!(clicked_stack(None, Hand::Off), None);
     }
 
     /// A mod's own frame, or another hanging entity, has no facts to read.

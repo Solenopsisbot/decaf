@@ -1974,14 +1974,29 @@ impl Hooks for HorizonJava {
             return Flow::Continue;
         };
         let click = event.click;
+        let clicked = clicked_state(server, dimension_id(click.dimension), click.pos);
+        let held = server_facts::clicked_hands(server, click.player, click.hand, click.stack);
+        // Reading the tags tests the item against every one: only for a click a listener hears.
+        let heard = self
+            .lock()
+            .jars
+            .iter()
+            .flat_map(|jar| &jar.listeners)
+            .any(|listener| listener.event == GameEvent::UseBlock);
+        let clicked_item_tags = if heard {
+            server_facts::clicked_item_tags(server, held.as_ref(), click.hand, click.stack)
+        } else {
+            None
+        };
         let context = EventContext {
             level: Some(dimension_id(click.dimension).to_owned()),
             player: Some(click.player),
             pos: Some(click.pos),
-            clicked: clicked_state(server, dimension_id(click.dimension), click.pos),
+            clicked,
             face: Some(click.hit.face),
             off_hand: Some(click.hand == Hand::Off),
-            held: server_facts::clicked_hands(server, click.player, click.hand, click.stack),
+            held,
+            clicked_item_tags,
             ..EventContext::default()
         };
         let fired = self.fire_event_with_server_sounds(
