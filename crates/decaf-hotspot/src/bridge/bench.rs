@@ -910,6 +910,10 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/items/ToolNumbersProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/shapes/ShapeTurnsProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/shapes/cobblefurnies/ShapeUtil.java"));
+                javac.arg(
+                    crate_dir
+                        .join("tests/fixtures/shapes/cobblefurnies/ConnectedCounterShapes.java"),
+                );
                 javac.arg(crate_dir.join("tests/fixtures/items/StateLiteralsProbe.java"));
             } else if test == "verified_block_graph_matches_live_shim_reads" {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/VerifiedBlock.java"));
