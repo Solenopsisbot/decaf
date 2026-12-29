@@ -97,7 +97,7 @@ const WANTED: &str = "me/earth/mc_runtime_test/McRuntimeTest.class";
 
 /// A jar with only the released plugin and one accessor of its config, so that no other mod is
 /// needed. `altered` changes nothing but the plugin's class-file version, and so its digest.
-fn plugin_jar(released: &str, output: &Path, altered: bool, extra: &[(&str, &[u8])]) {
+fn plugin_jar(released: &str, output: &Path, main: &[u8], altered: bool, extra: &[(&str, &[u8])]) {
     let mut input = zip::ZipArchive::new(fs::File::open(released).unwrap()).unwrap();
     let mut entry = |name: String| {
         let mut bytes = vec![];
@@ -110,12 +110,15 @@ fn plugin_jar(released: &str, output: &Path, altered: bool, extra: &[(&str, &[u8
     if altered {
         plugin.1[7] = 68;
     }
-    let mut files = vec![plugin, entry(format!("{PACKAGE}/MobAccessor.class"))];
+    let mut files = vec![
+        plugin,
+        entry(format!("{PACKAGE}/MobAccessor.class")),
+        ("fx/Main.class".into(), main.to_vec()),
+    ];
     let package = PACKAGE.replace('/', ".");
     let config = json!({"required":true,"package":package,"mixins":["MobAccessor"],
         "plugin":format!("{package}.plugin.FriendsAndFoesMixinPlugin")});
-    let manifest =
-        json!({"schemaVersion":1,"id":"plugged","version":"1","mixins":["plugged.mixins.json"]});
+    let manifest = json!({"schemaVersion":1,"id":"plugged","version":"1","entrypoints":{"main":["fx.Main"]},"mixins":["plugged.mixins.json"]});
     files.push(("plugged.mixins.json".into(), config.to_string().into()));
     files.push(("fabric.mod.json".into(), manifest.to_string().into()));
     files.extend(extra.iter().map(|(n, b)| ((*n).to_owned(), b.to_vec())));
@@ -142,9 +145,33 @@ fn the_released_plugins_requests_close_nothing_while_the_search_is_known() {
         "not Friends&Foes 5.0.6: {released}"
     );
     let tmp = tempfile::tempdir().unwrap();
+    // A plugin alone never reaches selection. Discovery needs an entrypoint
+    // from the requested stages before there is a hold report to inspect.
+    let source = tmp.path().join("Main.java");
+    fs::write(&source, "package fx; public final class Main implements net.fabricmc.api.ModInitializer { public void onInitialize() {} }").unwrap();
+    let compile = Command::new("javac")
+        .args([
+            "--release",
+            "25",
+            "-proc:none",
+            "-implicit:none",
+            "-cp",
+            &cp,
+            "-d",
+        ])
+        .arg(tmp.path())
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "javac: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let main = fs::read(tmp.path().join("fx/Main.class")).unwrap();
     let jar = |name: &str, altered: bool, extra: &[(&str, &[u8])]| {
         let path = tmp.path().join(name);
-        plugin_jar(&released, &path, altered, extra);
+        plugin_jar(&released, &path, &main, altered, extra);
         path
     };
     let exact = jar("exact.jar", false, &[]);
@@ -164,11 +191,18 @@ fn the_released_plugins_requests_close_nothing_while_the_search_is_known() {
             .arg(jar)
             .output()
             .unwrap();
-        out.stdout
+        let report: Value = out
+            .stdout
             .split(|&b| b == b'\n')
             .rev()
             .find_map(|line| serde_json::from_slice(line).ok())
-            .unwrap_or_else(|| panic!("no report: {}", String::from_utf8_lossy(&out.stderr)))
+            .unwrap_or_else(|| panic!("no report: {}", String::from_utf8_lossy(&out.stderr)));
+        assert!(
+            report["fabric_first_game_touch"]["outcomes"].is_array()
+                && report["fabric_hold_causes"]["rust"].is_array(),
+            "no selection trace for {jar:?}, hold={hold}, declared={declared}: {report}"
+        );
+        report
     };
     let sum = |rows: &Value, wanted: &dyn Fn(&Value) -> bool| -> u64 {
         let rows = rows.as_array().unwrap().iter().filter(|row| wanted(row));
