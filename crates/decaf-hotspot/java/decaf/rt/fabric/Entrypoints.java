@@ -23,6 +23,11 @@ import java.lang.reflect.Modifier;
 public final class Entrypoints {
     private Entrypoints() {}
 
+    /** The Java built-in's display name from this launch, or no answer outside Fabric. */
+    public static String fabricJavaName() {
+        return Driver.loader instanceof FabricClassLoader loader ? loader.javaVmName : null;
+    }
+
     /** One entrypoint declaration: its key, value parts, adapter, declaring mod's id and raw definition. */
     private record Declaration(String kind, String className, String method, String adapter, String provider,
             String definition) {}
