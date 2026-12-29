@@ -23,6 +23,8 @@ use super::*;
 use horizon_native_java::events::WeaponFiles;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+const RUNTIME_LIST: &str = "(J[Ljava/lang/Object;[[BLjava/lang/Object;)Ljava/lang/Object;";
+const RUNTIME_OPEN: &str = "(JLjava/lang/Object;)Ljava/io/InputStream;";
 const RUNTIME: &str = "decaf/rt/WeaponFiles";
 const MANAGER: &str = "net/minecraft/server/packs/resources/MultiPackResourceManager";
 const MANAGER_DESC: &str = "Lnet/minecraft/server/packs/resources/MultiPackResourceManager;";
@@ -86,6 +88,14 @@ pub(crate) fn during<'l, R>(env: &mut JNIEnv<'l>, body: impl FnOnce(&mut JNIEnv<
     let Some(outer) = try_with(State::open_weapon_window).ok().flatten() else {
         return body(env);
     };
+    // Resolve the runtime before allowing a listing. An older runtime must take the
+    // counted route, never throw a linkage error as though it came from the selector.
+    if !runtime_ready(env, RUNTIME) {
+        let _ = try_with(|state| state.weapon_window = None);
+        let ran = catch_unwind(AssertUnwindSafe(|| body(&mut *env)));
+        let _ = try_with(|state| state.weapon_window = outer);
+        return ran.unwrap_or_else(|payload| resume_unwind(payload));
+    }
     let ran = catch_unwind(AssertUnwindSafe(|| body(&mut *env)));
     // A session that no longer answers does not say whether anything was listed.
     if try_with(|state| state.close_weapon_window(outer)).unwrap_or(true) {
@@ -95,6 +105,23 @@ pub(crate) fn during<'l, R>(env: &mut JNIEnv<'l>, body: impl FnOnce(&mut JNIEnv<
         Ok(value) => value,
         Err(payload) => resume_unwind(payload),
     }
+}
+
+fn runtime_ready(env: &mut JNIEnv, runtime: &str) -> bool {
+    if env.exception_check().unwrap_or(true) {
+        return false;
+    }
+    for (name, descriptor) in [
+        ("list", RUNTIME_LIST),
+        ("open", RUNTIME_OPEN),
+        ("end", "()V"),
+    ] {
+        if env.get_static_method_id(runtime, name, descriptor).is_err() {
+            let _ = env.exception_clear();
+            return false;
+        }
+    }
+    true
 }
 
 /// Drop what `WeaponFiles` holds. No state is borrowed. An exception that was pending still is.
@@ -212,7 +239,7 @@ fn ask<'l>(
         .call_static_method(
             RUNTIME,
             "list",
-            "(J[Ljava/lang/Object;[[BLjava/lang/Object;)Ljava/lang/Object;",
+            RUNTIME_LIST,
             &[
                 JValue::Long(request.firing as jlong),
                 JValue::Object(&ids),
@@ -235,7 +262,7 @@ fn open<'l>(env: &mut JNIEnv<'l>, recv: &JObject<'l>) -> Result<Option<JObject<'
         .call_static_method(
             RUNTIME,
             "open",
-            "(JLjava/lang/Object;)Ljava/io/InputStream;",
+            RUNTIME_OPEN,
             &[JValue::Long(firing as jlong), JValue::Object(recv)],
         )?
         .l()?;

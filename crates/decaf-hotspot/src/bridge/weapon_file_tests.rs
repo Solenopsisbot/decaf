@@ -51,6 +51,7 @@ fn a_window_is_one_listener_call_of_a_firing_with_files() {
     for other in [
         None,
         firing(STARTING, None),
+        firing(STARTING, Some(Arc::from([]))),
         firing(GameEvent::ServerStarted, Some(two_files())),
     ] {
         state.backend.host().set_game_event_firing(other);
@@ -318,6 +319,10 @@ fn a_starting_listener_lists_and_opens_its_firings_files() {
     let mut attachment = vm.attach().unwrap();
     // SAFETY: every JNI reference stays inside this test attachment.
     let mut env = unsafe { attachment.raw_env() };
+    assert!(!runtime_ready(&mut env, "decaf/rt/AbsentWeaponRuntime"));
+    assert!(!runtime_ready(&mut env, "java/lang/Object"));
+    assert!(!env.exception_check().unwrap());
+    assert!(runtime_ready(&mut env, RUNTIME));
     let result = scope(&mut env, |env| {
         crate::sandbox::register(env)?;
         let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
@@ -342,6 +347,7 @@ fn answers(env: &mut JNIEnv, manager: &JObject) {
     let mut numbers = Vec::new();
     let mut kept = Vec::new();
     for _ in 0..2 {
+        fire(firing(STARTING, Some(two_files())));
         let first = during(env, |env| {
             let before = marks();
             let map = list_folder(env, manager, FOLDER).unwrap();
@@ -366,8 +372,12 @@ fn answers(env: &mut JNIEnv, manager: &JObject) {
     }
     assert!(0 < numbers[0] && numbers[0] < numbers[1], "{numbers:?}");
 
+    fire(firing(STARTING, Some(two_files())));
     during(env, |env| {
         takes_its_route(env, manager, "recipe", "another folder");
+    });
+    fire(firing(STARTING, Some(two_files())));
+    during(env, |env| {
         let map = list_folder(env, manager, FOLDER).unwrap();
         let file = probe(env, "first", &map).unwrap();
         assert_eq!(log(env), LISTED);
@@ -388,7 +398,7 @@ fn answers(env: &mut JNIEnv, manager: &JObject) {
         let why = probe(env, "pack", &file).unwrap_err();
         assert!(why.contains(&format!("unlinked {RESOURCE}")), "{why}");
         assert_ne!(marks(), before);
-        assert!(probe(env, "open", &file).is_ok());
+        stays_closed(env, &file, "after an unlinked member was refused");
     });
     assert_eq!(log(env), "end\n");
 }
@@ -396,6 +406,7 @@ fn answers(env: &mut JNIEnv, manager: &JObject) {
 /// A listener that throws or unwinds ends its window too.
 fn ends(env: &mut JNIEnv, manager: &JObject) {
     let mut kept = None;
+    fire(firing(STARTING, Some(two_files())));
     during(env, |env| {
         let map = list_folder(env, manager, FOLDER).unwrap();
         kept = Some(probe(env, "first", &map).unwrap());
@@ -408,6 +419,7 @@ fn ends(env: &mut JNIEnv, manager: &JObject) {
     assert_eq!(log(env), format!("{LISTED}end\n"));
     stays_closed(env, &kept.take().unwrap(), "after an exception");
 
+    fire(firing(STARTING, Some(two_files())));
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         during(env, |env| {
             let map = list_folder(env, manager, FOLDER).unwrap();
@@ -426,20 +438,29 @@ fn ends(env: &mut JNIEnv, manager: &JObject) {
 }
 
 fn refuses(env: &mut JNIEnv, manager: &JObject) {
+    fire(firing(STARTING, Some(two_files())));
     during(env, |env| {
         let map = list_folder(env, manager, FOLDER).unwrap();
         let file = probe(env, "first", &map).unwrap();
         log(env);
 
-        // Not the caller the runtime knows: the route's, and the earlier list stays.
+        // An unknown caller takes the counted route. This can invalidate the first list.
         next(env, "null", manager);
         let before = marks();
         let answer = list_folder(env, manager, FOLDER);
         assert!(not_listed(env, answer));
         assert_ne!(marks(), before, "null is counted by the route");
         assert_eq!(log(env), LISTED);
-        assert!(probe(env, "open", &file).is_ok());
+        stays_closed(env, &file, "after an unanswered list call");
+        next(env, "answer", manager);
+    });
+    assert_eq!(log(env), "end\n");
 
+    fire(firing(STARTING, Some(two_files())));
+    during(env, |env| {
+        let map = list_folder(env, manager, FOLDER).unwrap();
+        let file = probe(env, "first", &map).unwrap();
+        assert_eq!(log(env), LISTED);
         next(env, "throw", manager);
         let before = marks();
         let why = list_folder(env, manager, FOLDER).unwrap_err();
@@ -455,6 +476,28 @@ fn refuses(env: &mut JNIEnv, manager: &JObject) {
         next(env, "answer", manager);
     });
     log(env);
+
+    // The listener can catch a refused reload and keep both Java objects. Neither
+    // can be used to read the previous pack contents after that point.
+    fire(firing(STARTING, Some(two_files())));
+    during(env, |env| {
+        let map = list_folder(env, manager, FOLDER).unwrap();
+        let file = probe(env, "first", &map).unwrap();
+        assert_eq!(log(env), LISTED);
+        let reload = MethodRef {
+            owner: "net/minecraft/server/MinecraftServer".into(),
+            name: "reloadResources".into(),
+            descriptor: "(Ljava/util/Collection;)Ljava/util/concurrent/CompletableFuture;".into(),
+        };
+        with(|s| {
+            s.backend
+                .host()
+                .note_unanswered_world_call(&reload, None, &[])
+        });
+        takes_its_route(env, manager, FOLDER, "manager retained after a reload");
+        stays_closed(env, &file, "resource retained after a reload");
+    });
+    assert_eq!(log(env), "end\n");
 
     // The same event without files, and files under another event.
     for other in [
@@ -483,7 +526,11 @@ fn refuses(env: &mut JNIEnv, manager: &JObject) {
         takes_its_route(env, manager, FOLDER, "the Mixins are not known");
         stays_closed(env, &file, "the Mixins are not known");
         with(|s| s.backend.host().install_game_mixins(GameMixins::Absent));
-        assert!(probe(env, "open", &file).is_ok());
+        stays_closed(
+            env,
+            &file,
+            "settling the selection cannot undo a refused call",
+        );
 
         // The next server, with the firing put back: only the server is another one.
         with(|s| s.start_server(false)).unwrap();

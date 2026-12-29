@@ -201,12 +201,12 @@ impl StdHost {
             || server.key() != "game/server"
             || !self.server_running()
             || self.stale_server(receiver)
-            || !self.world_calls_settled()
         {
             return None;
         }
         // `None` outside a `ServerStarting` firing.
-        if self.starting_weapon_files()?.is_empty() || !self.reviewed_resource_loader() {
+        self.starting_weapon_files()?;
+        if !self.reviewed_resource_loader() {
             return None;
         }
         let dedicated = self.game_event.as_deref()?.facade.dedicated;
@@ -314,7 +314,12 @@ impl StdHost {
 /// Whether `firing` is a `ServerStarting` one with verified weapon files, whose server still has
 /// its first manager.
 pub(crate) fn holds_first(firing: &EventFiring) -> bool {
-    firing.event == GameEvent::ServerStarting && firing.facade.weapon_files.is_some()
+    firing.event == GameEvent::ServerStarting
+        && firing
+            .facade
+            .weapon_files
+            .as_ref()
+            .is_some_and(|files| !files.is_empty())
 }
 
 /// Whether `r` belongs to the server's own code or its commands, or takes something of theirs, so
@@ -573,6 +578,7 @@ mod tests {
         let mut firing = starting();
         let (entered, server) = enter(&mut host, &mut firing);
         assert!(ask(&mut host, &server).is_some());
+        assert!(host.starting_weapon_files().is_some());
         // Refused, so the live server keeps its manager and this listener expects another.
         let reload = method(SERVER, ("reloadResources", COLLECTION));
         assert!(
@@ -580,6 +586,10 @@ mod tests {
                 .is_err()
         );
         assert!(ask(&mut host, &server).is_none());
+        assert!(
+            host.starting_weapon_files().is_none(),
+            "retained manager or resource after reload"
+        );
         leave(&mut host, &mut firing, entered);
 
         for (r, ends) in [
@@ -620,6 +630,7 @@ mod tests {
             assert!(ask(&mut host, &server).is_some());
             host.note_unanswered_world_call(&r, None, &[]);
             assert_eq!(ask(&mut host, &server).is_none(), ends, "{r:?}");
+            assert_eq!(host.starting_weapon_files().is_none(), ends, "{r:?}");
             leave(&mut host, &mut firing, entered);
         }
         let (entered, server) = enter(&mut host, &mut firing);

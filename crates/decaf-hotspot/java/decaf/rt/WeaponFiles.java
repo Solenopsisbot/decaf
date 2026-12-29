@@ -91,22 +91,29 @@ public final class WeaponFiles {
     static Map<Object, Object> build(long firing, Object[] ids, byte[][] files, Object selector)
             throws Throwable {
         current = null;
-        Class<?> identifier = shim(IDENTIFIER);
-        Class<?> selects = shim(SELECTOR);
-        Class<?> resource = shim(RESOURCE);
-        if (!Carriers.pinnedClass(resource, RESOURCE_SHA256)) throw Bridge.refuse("weapon files: another Resource shim");
-        if (firing == 0 || ids.length == 0 || ids.length != files.length || !selects.isInstance(selector)) {
-            throw Bridge.refuse("weapon files: malformed snapshot");
-        }
-        for (int i = 0; i < ids.length; i++) {
-            if (ids[i] == null || ids[i].getClass() != identifier || files[i] == null) {
-                throw Bridge.refuse("weapon files: malformed row " + i);
+        MethodHandle included;
+        java.lang.reflect.Constructor<?> blank;
+        try {
+            Class<?> identifier = shim(IDENTIFIER);
+            Class<?> selects = shim(SELECTOR);
+            Class<?> resource = shim(RESOURCE);
+            if (!Carriers.pinnedClass(resource, RESOURCE_SHA256)) throw Bridge.refuse("weapon files: another Resource shim");
+            if (firing == 0 || ids.length == 0 || ids.length != files.length || !selects.isInstance(selector)) {
+                throw Bridge.refuse("weapon files: malformed snapshot");
             }
+            for (int i = 0; i < ids.length; i++) {
+                if (ids[i] == null || ids[i].getClass() != identifier || files[i] == null) {
+                    throw Bridge.refuse("weapon files: malformed row " + i);
+                }
+            }
+            included = MethodHandles.publicLookup().findVirtual(selects, "isIncluded",
+                    MethodType.methodType(boolean.class, identifier));
+            blank = resource.getDeclaredConstructor(Marker.class);
+            blank.setAccessible(true);
+        } catch (ReflectiveOperationException | SecurityException | LinkageError
+                | java.lang.reflect.InaccessibleObjectException failure) {
+            throw Bridge.refuse("weapon files: incompatible runtime");
         }
-        MethodHandle included = MethodHandles.publicLookup().findVirtual(selects, "isIncluded",
-                MethodType.methodType(boolean.class, identifier));
-        var blank = resource.getDeclaredConstructor(Marker.class);
-        blank.setAccessible(true);
         var resources = new Object[ids.length];
         var listed = new TreeMap<Object, Object>();
         for (int i = 0; i < ids.length; i++) {
@@ -114,7 +121,11 @@ public final class WeaponFiles {
             if (!(boolean) included.invoke(selector, ids[i])) {
                 throw Bridge.refuse("weapon files: the selector left out row " + i);
             }
-            resources[i] = blank.newInstance((Object) null);
+            try {
+                resources[i] = blank.newInstance((Object) null);
+            } catch (ReflectiveOperationException | LinkageError failure) {
+                throw Bridge.refuse("weapon files: Resource construction failed");
+            }
             listed.put(ids[i], resources[i]);
         }
         int at = 0;

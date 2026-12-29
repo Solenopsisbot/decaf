@@ -2513,7 +2513,9 @@ impl StdHost {
     /// call from Java instead of keeping them.
     pub fn starting_weapon_files(&self) -> Option<WeaponFiles> {
         let firing = self.game_event.as_deref()?;
-        if firing.event != GameEvent::ServerStarting {
+        // Invalidate a retained manager and any previously listed Resource at the same
+        // time as the getter. A listener can catch a refused reload and keep calling us.
+        if !crate::facade_resource_manager::holds_first(firing) || !self.world_calls_settled() {
             return None;
         }
         firing.facade.weapon_files.clone()
