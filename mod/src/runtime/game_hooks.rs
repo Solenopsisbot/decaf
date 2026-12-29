@@ -2175,6 +2175,14 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.persistent_io_state()
     }
 
+    fn folder_withheld(&self, path: &str) -> bool {
+        self.inner.folder_withheld(path)
+    }
+
+    fn withheld_below(&self, folder: &str) -> bool {
+        self.inner.withheld_below(folder)
+    }
+
     fn store_persistent_io_state(
         &mut self,
         paths: BTreeMap<String, String>,
@@ -2964,6 +2972,22 @@ mod tests {
             panic!("not a handle")
         };
         assert_eq!(respawned.same_object(&event_respawned), Some(true));
+    }
+
+    /// A hook callback's files are its jar's, so it sees the folders the jar's host withheld.
+    #[test]
+    fn a_hook_sees_the_folders_its_host_withheld() {
+        let mut inner = StdHost::new().with_withheld_folder("/horizon/game/saves/B5");
+        let hook = GameHookHost {
+            inner: &mut inner,
+            context: &mut GameHookContext::default(),
+            model: &MixinModel::default(),
+            initialized: &mut BTreeSet::new(),
+        };
+        assert!(hook.folder_withheld("/horizon/game/saves/B5/level.dat"));
+        assert!(!hook.folder_withheld("/horizon/game/saves/B52"));
+        assert!(hook.withheld_below("/horizon/game/saves"));
+        assert!(!hook.withheld_below("/horizon/game/config"));
     }
 
     /// Each 26.3 level has a saved-data storage of its own (`facade_saved_data.rs`): a hook

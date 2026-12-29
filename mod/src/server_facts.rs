@@ -76,6 +76,11 @@ use crate::runtime::events::{
 /// The interpreter's virtual game folder (`FabricLoader.getGameDir()`).
 const GAME_DIR: &str = "/horizon/game";
 
+/// Where an integrated server's worlds are, under [`GAME_DIR`]. The jars' file model is given
+/// none of their files, so every jar's host is told so when it is built, before any world's own
+/// folder is known (`StdHost::withhold_folder`).
+pub(crate) const WORLDS_DIR: &str = "/horizon/game/saves";
+
 /// The facts the host gives now. A registry whose key list is empty (its
 /// table not complete yet) is left out, so the façade refuses it instead of
 /// answering an empty registry.
@@ -1137,6 +1142,7 @@ mod tests {
             virtual_world_dir(&instance, &instance.join("saves").join("New World")).as_deref(),
             Some("/horizon/game/saves/New World")
         );
+        assert_eq!(WORLDS_DIR, format!("{GAME_DIR}/saves"));
         assert_eq!(
             virtual_world_dir(&instance, &instance.join("world")).as_deref(),
             Some("/horizon/game/world")

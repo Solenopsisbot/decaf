@@ -3410,6 +3410,84 @@ mod tests {
         }
     }
 
+    /// The embedder names the open world's folder while the session is open, and the session
+    /// must follow it from then on, through its own stores too.
+    #[test]
+    fn a_withheld_folder_reaches_an_open_session_and_outlives_it() {
+        const WORLD: &str = "/horizon/game/saves/B5";
+        let inside = [WORLD, "/horizon/game/saves/B5/serverconfig/a.toml"];
+        let outside = [
+            "/horizon/game/saves",
+            "/horizon/game/saves/B52",
+            "/horizon/game/config/a.toml",
+        ];
+        let mut session = HostSession::new(
+            NativeJar::default(),
+            StdHost::new(),
+            Arc::new(Routes::default()),
+        );
+        for path in inside {
+            assert!(!session.enter().file_unknown(path), "{path}");
+        }
+        session.host_mut().withhold_folder(WORLD);
+        for stored in [false, true] {
+            if stored {
+                session.collection_point().unwrap();
+                session.with_host_io(|_| ()).unwrap();
+            }
+            let ctx = session.enter();
+            for path in inside {
+                assert!(ctx.file_unknown(path), "{path} {stored}");
+            }
+            for path in outside {
+                assert!(!ctx.file_unknown(path), "{path} {stored}");
+            }
+            for above in ["/", "/horizon/game", "/horizon/game/saves"] {
+                assert!(ctx.runtime.io_unknown_below(above), "{above}");
+            }
+            assert!(!ctx.runtime.io_unknown_below("/horizon/game/config"));
+            assert!(ctx.runtime.io_any_file_unknown());
+            assert!(!ctx.file_epoch().0);
+        }
+        let host = session.finish().unwrap();
+        for path in inside {
+            assert!(host.io_file_unknown(path), "{path}");
+        }
+        for path in outside {
+            assert!(!host.io_file_unknown(path), "{path}");
+        }
+    }
+
+    /// What the launch declared strictly below a withheld folder stays known. A declaration of
+    /// the folder itself does not say what the game put there since.
+    #[test]
+    fn a_withheld_folder_keeps_what_the_launch_declared_below_it() {
+        let mut host = StdHost::new();
+        host.seed_fabric_files(
+            &BTreeMap::from([("own.toml".into(), "a=1".into())]),
+            &BTreeSet::from(["own.toml".into()]),
+        )
+        .unwrap();
+        host.declare_session_folders(&BTreeSet::from(["config/packs".into(), "world".into()]))
+            .unwrap();
+        host.withhold_folder("/horizon/game/config");
+        host.withhold_folder("/horizon/game/world");
+        for (path, unknown) in [
+            ("/horizon/game/config/own.toml", false),
+            ("/horizon/game/config/packs/a.zip", false),
+            ("/horizon/game/config/other.toml", true),
+            ("/horizon/game/config/packs2", true),
+            ("/horizon/game/world", true),
+            ("/horizon/game/world/level.dat", true),
+        ] {
+            assert_eq!(host.io_file_unknown(path), unknown, "{path}");
+        }
+        let mut session = HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let ctx = session.enter();
+        assert!(ctx.session_path_known("/horizon/game/config/own.toml"));
+        assert!(!ctx.session_path_known("/horizon/game/world/level.dat"));
+    }
+
     /// Executed writes are kept, and entries still follow the ordinary listing rules: the
     /// filter is the mod's code, so a listing it decides is counted.
     #[test]
