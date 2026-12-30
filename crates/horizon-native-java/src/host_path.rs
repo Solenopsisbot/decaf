@@ -84,6 +84,21 @@ pub(crate) fn sandbox_canonical(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// Whether `raw`, a path's text as Java holds it, is spelled so that folding it
+/// ([`sandbox_canonical`]) drops nothing: no empty, `.` or `..` segment, no NUL and no
+/// U+FFFD, and within Linux's `NAME_MAX` and `PATH_MAX`.
+pub(crate) fn strictly_spelled(raw: &str) -> bool {
+    const NAME_MAX: usize = 255;
+    const PATH_MAX: usize = 4095;
+    if raw.is_empty() || raw.contains(['\0', '\u{fffd}']) || raw.len() > PATH_MAX {
+        return false;
+    }
+    let body = raw.strip_prefix('/').unwrap_or(raw);
+    !body
+        .split('/')
+        .any(|segment| matches!(segment, "" | "." | "..") || segment.len() > NAME_MAX)
+}
+
 /// Recover the caller-facing spelling for an absolute sandbox path in an
 /// exception message. Absolute paths outside the sandbox stay absolute.
 pub(crate) fn sandbox_display(path: &str) -> String {
