@@ -1537,6 +1537,8 @@ const STORED_STRING_ACCESSORS: &[(&str, &str)] = &[
         "net/fabricmc/loader/impl/metadata/CustomValueImpl",
         "getAsString",
     ),
+    // `SimplePerson.getName` is `getfield; areturn`, and `ContactInfoBackedPerson` inherits it.
+    ("net/fabricmc/loader/impl/metadata/SimplePerson", "getName"),
 ];
 
 /// Accessors that answer an interned `String` constant, so their answer is one object across
@@ -1546,8 +1548,9 @@ const STORED_STRING_ACCESSORS: &[(&str, &str)] = &[
 /// - `BuiltinMetadataWrapper.getId` delegates to its parent `BuiltinModMetadata.getId`, a
 ///   `getfield id`. The loader builds only two built-ins, and both ids are literals:
 ///   `ModDiscoverer.createJavaMod` passes `ldc "java"`, and `MinecraftGameProvider.getGameId` is
-///   `ldc "minecraft"`. A built-in's `getName` is not listed: the `java` one is
-///   `System.getProperty("java.vm.name")`, which is not interned.
+///   `ldc "minecraft"`. `getName` is `ldc "Minecraft"` for the game. The `java` one is
+///   `System.getProperty("java.vm.name")`, which is not interned: the host answers it as a
+///   `FabricExactJavaName` handle, never as text, so this rule does not reach it.
 const INTERNED_STRING_ACCESSORS: &[(&str, &str)] = &[
     // Fabric Loader 0.20.1 AnyVersionPredicate.toString is ldc "*", areturn.
     (super::ANY_VERSION_PREDICATE, "toString"),

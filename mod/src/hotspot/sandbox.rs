@@ -1106,13 +1106,26 @@ extern "system" fn model<'l>(
             }
             let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
             let Some(answer) = with_worker_model(env, |s| {
-                let access = (files && !pure_path_call(&call)).then(|| {
+                // Order a stat even when the file is now present: a worker may just have
+                // created it. Only decide absence after file_prepare can mark the conflict.
+                let stat = attributes_read(&call);
+                let access = if stat {
+                    let Some(path) = path_operands(&call, &values)
+                        .next()
+                        .and_then(|p| s.model_context().attribute_path(p))
+                    else {
+                        return Ok(Answer::Value(Value::Ref(None)));
+                    };
+                    Some((vec![path], false))
+                } else if files && !pure_path_call(&call) {
                     let ctx = s.model_context();
                     let paths: Vec<String> = path_operands(&call, &values)
                         .filter_map(|p| ctx.stream_file(Some(&Value::Ref(Some(p.into())))))
                         .collect();
-                    (paths, !ctx.read_only_file_call(&call))
-                });
+                    Some((paths, !ctx.read_only_file_call(&call)))
+                } else {
+                    None
+                };
                 // Worker ordering (`worker_files.rs`), before the answer. A conflict recorded
                 // here is not one of this call's own counts.
                 let plan = access.as_ref().map(|(paths, write)| {
@@ -1172,7 +1185,10 @@ extern "system" fn model<'l>(
                     s.model_context().note_counted_call(&call, tier);
                 }
                 if let Some(plan) = plan {
-                    s.file_commit(plan, counted, answer.is_ok(), None);
+                    // Null hands the stat back to Models for its one count. It conveyed no
+                    // file information. A thrown NoSuchFileException did convey absence.
+                    let declined = stat && matches!(&answer, Ok(Answer::Value(Value::Ref(None))));
+                    s.file_commit(plan, counted || declined, answer.is_ok(), None);
                 }
                 answer
             }) else {
@@ -1225,6 +1241,19 @@ fn model_answer(
             .model_context()
             .copy_resource_if_missing(target, payload)?;
         return Ok(Answer::Value(copied.unwrap_or(Value::Ref(None))));
+    }
+    // Ordering this read after a worker's write may have made the path unknown.
+    // Null is the declined answer.
+    if attributes_read(call) {
+        return if attributes_absent(s, &values) {
+            Err(NativeError::UncaughtException {
+                class: "java/nio/file/NoSuchFileException".into(),
+                message: path_operands(call, &values).next().map(str::to_owned),
+                frame: None,
+            })
+        } else {
+            Ok(Answer::Value(Value::Ref(None)))
+        };
     }
     // Files.move is normally counted by Models. Its one supported shape runs directly
     // in the session so it sees both open streams and the real watch state. Null here
@@ -1288,6 +1317,21 @@ fn model_answer(
     } else {
         answer(s.host(), call, values)
     }
+}
+
+/// `Files.readAttributes(Path, Class, LinkOption...)`. `Models` sends it only for exactly
+/// `BasicFileAttributes.class` with no options or only `NOFOLLOW_LINKS`. The virtual
+/// file model has no symlinks, so both checks use the same path text as their sole operand.
+fn attributes_read(call: &MethodRef) -> bool {
+    call.owner == "java/nio/file/Files"
+        && call.name == "readAttributes"
+        && call.descriptor
+            == "(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;"
+}
+
+/// Whether an [`attributes_read`] names a file the session knows is missing.
+fn attributes_absent(s: &mut bridge::State, values: &[Value]) -> bool {
+    matches!(values, [Value::Ref(Some(path))] if s.model_context().file_known_absent(path))
 }
 
 fn atomic_sibling_move(
@@ -2267,10 +2311,10 @@ fn file_effect(call: &MethodRef, write: bool) -> bridge::FileEffect {
         "java/nio/file/Path" if !off_dispatch() => FileEffect::Exists,
         _ if write => FileEffect::Change,
         _ => match name {
-            "exists" | "notExists" | "isDirectory" | "isRegularFile" | "isFile"
-            | "isSymbolicLink" | "isReadable" | "isWritable" | "isExecutable" | "isHidden"
-            | "canRead" | "canWrite" | "canExecute" | "isSameFile" | "getCanonicalPath"
-            | "getCanonicalFile" | "toURI" => FileEffect::Exists,
+            "exists" | "notExists" | "readAttributes" | "isDirectory" | "isRegularFile"
+            | "isFile" | "isSymbolicLink" | "isReadable" | "isWritable" | "isExecutable"
+            | "isHidden" | "canRead" | "canWrite" | "canExecute" | "isSameFile"
+            | "getCanonicalPath" | "getCanonicalFile" | "toURI" => FileEffect::Exists,
             "list" | "listFiles" | "newDirectoryStream" => FileEffect::List,
             "walk" | "find" => FileEffect::Walk,
             _ => FileEffect::Read,

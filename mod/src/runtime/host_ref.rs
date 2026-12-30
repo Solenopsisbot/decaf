@@ -522,11 +522,21 @@ pub enum HostKind {
     /// values the mod id of an exact `V1ModMetadata` and then its `provides` strings, or none for
     /// the shared `Collections.emptyList()` a built-in's `BuiltinModMetadata` answers.
     FabricExactProvides,
+    /// HotSpot's exact `V1ModMetadata#getLicense()` collection (`fabric_exact.rs`): values the mod
+    /// id and then its `license` strings.
+    FabricExactLicense,
+    /// HotSpot's exact `getName()` of the built-in `java` (`fabric_exact.rs`): no values. The
+    /// bridge answers this JVM's own `java.vm.name` `String` and keeps no handle for it.
+    FabricExactJavaName,
     /// HotSpot's exact answer to a jar mod's `getRootPaths`, `getRootPath`, `findPath` or `getPath`
     /// (`fabric_exact.rs`, realpack-r7): values the member, the mod id, the jar Fabric opens and,
     /// for the two lookups, the name asked and a serial. The bridge answers it with real JDK zip
     /// file system paths over that jar.
     FabricExactRoot,
+    /// HotSpot's exact `ModOriginImpl#getPaths()` list of a placed root jar (`fabric_exact.rs`):
+    /// values the mod id and the presented jar path. The bridge answers it with the one mutable
+    /// JDK `ArrayList` the origin holds, which Java owns once it is handed out.
+    FabricExactOriginPaths,
     /// HotSpot's exact `CustomValueImpl$*` (`fabric_exact.rs`): key is `["bool", "true"|"false"]`
     /// or `["null"]` for the three global singletons, or `["obj"|"arr"|"str"|"num", id, ptr]` for
     /// a mod's own JSON node. Crosses as the exact `CustomValueImpl$*` shim class, pinned for the
@@ -536,6 +546,12 @@ pub enum HostKind {
     /// (`fabric_exact.rs`): key is `["obj"|"arr", id, ptr, serial]`. The bridge materializes it as
     /// the real JDK unmodifiable iterator over the session-pinned `CustomValueImpl$*` elements.
     FabricExactCustomIter,
+    /// HotSpot's exact `V1ModMetadata#getAuthors()` collection (`fabric_exact.rs`): value the mod
+    /// id. The bridge materializes the JDK collection over the [`Self::FabricExactPerson`]s.
+    FabricExactAuthors,
+    /// One author of an exact `V1ModMetadata` (`fabric_exact.rs`): values `"simple"` or
+    /// `"contact"` (which picks the class), the mod id and the index in `authors`.
+    FabricExactPerson,
     /// A Fabric metadata `Person`: key the mod id and JSON pointer.
     FabricPerson,
     /// A Fabric `ContactInformation`: key the mod id and JSON pointer, or no
@@ -2293,12 +2309,45 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::runtime::fabric_exact::PROVIDES_METHODS,
     },
     KindInfo {
+        kind: HostKind::FabricExactLicense,
+        tag: "fxli",
+        // `Collections$UnmodifiableCollection`: HotSpot's bridge builds the JDK object itself.
+        class: ClassRule::Unknown {
+            declared: crate::runtime::fabric_exact::provides_types,
+        },
+        // `V1ModMetadata.license`, a final field: one collection per metadata, never the
+        // `provides` one.
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_exact::PROVIDES_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactJavaName,
+        tag: "fxjn",
+        // A JDK `String`, never a shim: HotSpot's bridge answers the JVM's own object.
+        class: ClassRule::Unknown {
+            declared: crate::runtime::fabric_exact::java_name_types,
+        },
+        // `BuiltinModMetadata.name`, a final field of the one `java` built-in.
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_exact::PROVIDES_METHODS,
+    },
+    KindInfo {
         kind: HostKind::FabricExactRoot,
         tag: "fxrt",
         // JDK objects (`Collections$SingletonList`, `jdk.nio.zipfs.ZipPath`, `Optional`) that
         // HotSpot's bridge builds itself, never a shim.
         class: ClassRule::Unknown {
             declared: crate::runtime::fabric_exact::root_types,
+        },
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_exact::PROVIDES_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactOriginPaths,
+        tag: "fxop",
+        // A JDK `ArrayList` that HotSpot's bridge keeps, never a shim.
+        class: ClassRule::Unknown {
+            declared: crate::runtime::fabric_exact::origin_paths_types,
         },
         canonical: always_canonical,
         methods: &crate::runtime::fabric_exact::PROVIDES_METHODS,
@@ -2321,6 +2370,25 @@ const KINDS: &[KindInfo] = &[
         },
         canonical: always_canonical,
         methods: &crate::runtime::fabric_exact::PROVIDES_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactAuthors,
+        tag: "fxau",
+        // `Collections$UnmodifiableCollection`: HotSpot's bridge builds the JDK object itself.
+        class: ClassRule::Unknown {
+            declared: crate::runtime::fabric_exact::provides_types,
+        },
+        // `V1ModMetadata.authors`, a final field: one collection per metadata.
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_exact::PROVIDES_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactPerson,
+        tag: "fxpe",
+        class: ClassRule::FromKey(crate::runtime::fabric_exact::person_class),
+        // One object per `authors` entry, held by that collection.
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_exact::METADATA_METHODS,
     },
     KindInfo {
         kind: HostKind::FabricPerson,

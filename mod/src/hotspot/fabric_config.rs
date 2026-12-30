@@ -235,6 +235,9 @@ pub(crate) struct FabricConfig {
     pub production_client: bool,
     /// Also declare the four Fabric data generation and game test inputs absent.
     pub play_client: bool,
+    /// `--fabric-client-game-cwd`: the reference launcher starts this production client in its
+    /// game folder, so `System.getProperty("user.dir")` is `/horizon/game`. Never a host path.
+    pub client_game_cwd: bool,
     pub client_version: Option<ClientVersion>,
     pub install_view: Option<InstallView>,
 }
@@ -359,6 +362,7 @@ impl FabricConfig {
             && self.game_effects.is_none()
             && !self.production_client
             && !self.play_client
+            && !self.client_game_cwd
             && self.client_version.is_none()
             && self.install_view.is_none()
     }
@@ -398,6 +402,9 @@ impl FabricConfig {
         }
         if self.production_client {
             report["fabric_client_unset"] = json!(self.client_unset());
+        }
+        if self.client_game_cwd {
+            report["fabric_client_game_cwd"] = json!(true);
         }
         if self.client_version.is_some() {
             report["fabric_client_version_input"] = json!({
@@ -464,6 +471,9 @@ impl FabricConfig {
             }
             if self.play_client {
                 manifest = json!({"play_client": true, "config": manifest});
+            }
+            if self.client_game_cwd {
+                manifest = json!({"client_game_cwd": true, "config": manifest});
             }
             if self.client_version.is_some() {
                 manifest = json!({"client_version": ClientVersion::ENTRY, "config": manifest});

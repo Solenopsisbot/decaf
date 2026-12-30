@@ -5969,6 +5969,20 @@ impl State {
         if placeholder_call(&value).is_some() {
             return self.encode_placeholder(env, value, ty, false);
         }
+        // The built-in `java`'s name: the `String` object `System.getProperty("java.vm.name")`
+        // answers. No handle is kept, so a mod passing it back passes ordinary text.
+        if let Value::Host(handle) = &value
+            && handle.kind() == HostKind::FabricExactJavaName
+        {
+            if ty != "Ljava/lang/String;" {
+                return Err(Fail::Refuse(format!("{handle:?} as {ty}")));
+            }
+            return match self.upcall(env, Upcall::JavaVmName, &[])? {
+                Answer::Object(name) if !name.is_null() => Ok(name),
+                Answer::Object(_) => Err(Fail::Refuse("this JVM has no java.vm.name".into())),
+                Answer::Long(_) => Err(Fail::Jni),
+            };
+        }
         let value = match value {
             Value::Boxed(b) if ty.len() == 1 => match b {
                 Boxed::Boolean(z) => Value::Int(i32::from(z)),
@@ -6247,6 +6261,11 @@ impl State {
             if let Some(obj) = self.encode_jdk_value(env, handle, &value, declared)? {
                 if !self.is_instance_of(env, &obj, declared)? {
                     return Err(Fail::Refuse(format!("{handle:?} does not implement {ty}")));
+                }
+                // A mutable list is wholly Java-owned once handed out: never bind it to the
+                // host's first contents. `OriginPaths` keeps its identity.
+                if handle.kind() == HostKind::FabricExactOriginPaths {
+                    return Ok(obj);
                 }
                 let pin = self.should_session_pin(&value);
                 let id = self.adopt(env, &obj, value)?;
@@ -6745,6 +6764,7 @@ impl State {
                 HostKind::FabricExactMetadata
                     | HostKind::FabricExactOrigin
                     | HostKind::FabricExactCustomValue
+                    | HostKind::FabricExactPerson
             )
             && !(self.loader_exact
                 && crate::hotspot::loader::exact::loader_exact_class(
@@ -7511,6 +7531,29 @@ impl State {
         Ok(object)
     }
 
+    /// `OriginPaths`' answer about mod `id`'s origin list over the presented jar path `path`.
+    fn origin_paths<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        which: Upcall,
+        id: &str,
+        path: &str,
+    ) -> Result<JObject<'l>, Fail> {
+        let id = env.new_string(id)?;
+        let path = env.new_string(path)?;
+        let res = self.upcall(
+            env,
+            which,
+            &[JValue::Object(&id).as_jni(), JValue::Object(&path).as_jni()],
+        );
+        env.delete_local_ref(id)?;
+        env.delete_local_ref(path)?;
+        match res? {
+            Answer::Object(o) => Ok(o),
+            Answer::Long(_) => Err(Fail::Jni),
+        }
+    }
+
     fn encode_jdk_value<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -7680,16 +7723,44 @@ impl State {
                     Answer::Long(_) => return Err(Fail::Jni),
                 }
             }
+            // `V1ModMetadata.getAuthors()`: the JDK's `Collections.unmodifiableCollection` of an
+            // `ArrayList` of the session-pinned person shims, built once per metadata.
+            HostKind::FabricExactAuthors => {
+                let Some(people) = self.backend.host().fabric_exact_authors(handle) else {
+                    return Err(Fail::Refuse(format!(
+                        "{handle:?}: not a getAuthors() handle"
+                    )));
+                };
+                let len = i32::try_from(people.len())
+                    .map_err(|_| Fail::Refuse("getAuthors(): too many entries".into()))?;
+                let array = env.new_object_array(len, "java/lang/Object", JObject::null())?;
+                for (i, person) in (0..len).zip(people) {
+                    let item = self.encode_value(
+                        env,
+                        person,
+                        "Lnet/fabricmc/loader/api/metadata/Person;",
+                    )?;
+                    env.set_object_array_element(&array, i, &item)?;
+                    env.delete_local_ref(item)?;
+                }
+                let res = self.upcall(env, Upcall::Authors, &[JValue::Object(&array).as_jni()]);
+                env.delete_local_ref(array)?;
+                match res? {
+                    Answer::Object(o) => o,
+                    Answer::Long(_) => return Err(Fail::Jni),
+                }
+            }
             // realpack-r6: `V1ModMetadata.getProvides()` is the JDK's
             // `Collections.unmodifiableCollection` of an `ArrayList` (built once per metadata:
             // the kind is session-pinned), and `BuiltinModMetadata`'s the JDK's own
             // `Collections.emptyList()`, so `getClass()`, `==` and every method are the JDK's.
-            HostKind::FabricExactProvides => {
+            // `V1ModMetadata.getLicense()` is the same two JDK objects over the `license` strings.
+            HostKind::FabricExactProvides | HostKind::FabricExactLicense => {
                 let answer = match crate::runtime::fabric_exact_provides(handle) {
                     Some(None) => self.upcall(env, Upcall::EmptyList, &[])?,
                     Some(Some(items)) => {
                         let len = i32::try_from(items.len())
-                            .map_err(|_| Fail::Refuse("getProvides(): too many entries".into()))?;
+                            .map_err(|_| Fail::Refuse("metadata: too many strings".into()))?;
                         let array =
                             env.new_object_array(len, "java/lang/String", JObject::null())?;
                         for (i, item) in (0..len).zip(&items) {
@@ -7704,7 +7775,7 @@ impl State {
                     }
                     None => {
                         return Err(Fail::Refuse(format!(
-                            "{handle:?}: not a getProvides() handle"
+                            "{handle:?}: not a getProvides() or getLicense() handle"
                         )));
                     }
                 };
@@ -7718,6 +7789,13 @@ impl State {
             // opened read-only inside this JVM by `decaf/rt/sandbox/JarRoots.java`, which keeps
             // one list per mod as `ModContainerImpl.roots` does. The zip file sits on a
             // `JarFiles` path that prints where the presented install keeps the jar.
+            HostKind::FabricExactOriginPaths => {
+                let Some((id, path)) = crate::runtime::fabric_exact_origin_paths(handle)
+                else {
+                    return Err(Fail::Refuse(format!("{handle:?}: not an origin path list")));
+                };
+                self.origin_paths(env, Upcall::OriginPaths, &id, &path)?
+            }
             HostKind::FabricExactRoot => {
                 let Some(root) = crate::runtime::fabric_exact_root(handle) else {
                     return Err(Fail::Refuse(format!("{handle:?}: not a root handle")));
@@ -8642,6 +8720,18 @@ impl State {
         {
             return Ok(listener);
         }
+        // Check the actual receiver even when it has no stored-field identity.
+        if route.member.name == "toString"
+            && let Some(Value::Host(origin)) = &receiver
+            && let Some((id, path)) = crate::runtime::fabric_exact_path_origin(origin)
+        {
+            return Ok(Produced::OriginText(
+                answer,
+                Arc::clone(&route.result),
+                id,
+                path,
+            ));
+        }
         Ok(produced(self, &route, id, stored, answer))
     }
 
@@ -8799,6 +8889,8 @@ enum Upcall {
     EmptyMap,
     EmptyList,
     Provides,
+    Authors,
+    JavaVmName,
     AllMods,
     ContainedMods,
     CustomValuesMap,
@@ -8806,6 +8898,8 @@ enum Upcall {
     CustomObjectIter,
     BuildDfuCodec,
     JarRoots,
+    OriginPaths,
+    OriginPathsIntact,
 }
 
 impl Upcall {
@@ -8869,6 +8963,16 @@ impl Upcall {
                 "of",
                 "([Ljava/lang/String;)Ljava/util/Collection;",
             ),
+            Self::Authors => (
+                "decaf/rt/fabric/Provides",
+                "people",
+                "([Ljava/lang/Object;)Ljava/util/Collection;",
+            ),
+            Self::JavaVmName => (
+                "decaf/rt/fabric/Entrypoints",
+                "fabricJavaName",
+                "()Ljava/lang/String;",
+            ),
             Self::CustomValuesMap => (
                 "decaf/rt/fabric/CustomValues",
                 "map",
@@ -8883,6 +8987,16 @@ impl Upcall {
                 "decaf/rt/fabric/CustomValues",
                 "objectIterator",
                 "([Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Iterator;",
+            ),
+            Self::OriginPaths => (
+                "decaf/rt/sandbox/OriginPaths",
+                "of",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/util/List;",
+            ),
+            Self::OriginPathsIntact => (
+                "decaf/rt/sandbox/OriginPaths",
+                "intact",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
             ),
             Self::JarRoots => (
                 "decaf/rt/sandbox/JarRoots",
@@ -10060,6 +10174,9 @@ pub(crate) enum Produced<'l> {
     LoaderDirectory(Value, Arc<str>),
     /// An exact loader collection and its JDK representation.
     FabricModList(Value, FabricExactModList),
+    /// A `PATH` origin's `toString()`, with the mod id and path. Real Fabric prints the mutable
+    /// list `getPaths()` hands out, so the answer holds only while no mod has changed it.
+    OriginText(Value, Arc<str>, String, String),
     /// A fresh typed json(String) answer plus the original Java argument.
     JsonConverter(Value, JObject<'l>, u64),
     /// A counted static read. Encode the ordinary #705 placeholder before
@@ -11231,6 +11348,17 @@ fn native_object<'l>(
                 }
             }
             Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true, None),
+            Ok(Produced::OriginText(answer, ty, id, path)) => {
+                let checked = retrying(env, |state, env| {
+                    let text = state.origin_paths(env, Upcall::OriginPathsIntact, &id, &path)?;
+                    Ok(env.delete_local_ref(text)?)
+                });
+                if let Err(fail) = checked {
+                    native_failure(env, fail, encoding_site);
+                    return std::ptr::null_mut();
+                }
+                (answer, ty, false, None)
+            }
             Ok(Produced::FabricModList(answer, entries)) => {
                 return match retrying(env, |state, env| {
                     state.encode_fabric_mod_list(env, &answer, &entries)
@@ -12213,7 +12341,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
 /// * With the exact loader surface on: a container, a metadata, an origin
 ///   (`loader::exact::is_loader_singleton_kind`), and a metadata's `getCustomValues()` map,
 ///   which lives in a final field of the metadata (realpack-r5), and its `getProvides()`
-///   collection, another final field (realpack-r6).
+///   and `getAuthors()` collections, two more final fields (realpack-r6).
 /// * Always: `FabricLoader.getInstance()` (`FabricLoaderImpl.INSTANCE`, a static final), which
 ///   the legacy `net.fabricmc.loader.FabricLoader.INSTANCE` also answers (realpack-r5b),
 ///   and the mapping resolver cached on that instance.
@@ -12225,6 +12353,8 @@ fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
         && (crate::hotspot::loader::exact::is_loader_singleton_kind(kind)
             || kind == HostKind::FabricExactCustomValues
             || kind == HostKind::FabricExactProvides
+            || kind == HostKind::FabricExactLicense
+            || kind == HostKind::FabricExactAuthors
             // wave-1220 P2: `V1ModMetadata.version`, one final field per mod.
             || kind == HostKind::FabricStringVersion))
 }
@@ -12500,6 +12630,20 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "pinned: static final CustomValueImpl.NULL singleton for JVM lifetime",
         ),
         why: "final, Fabric Loader 0.20.1 Null CustomValue impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/SimplePerson",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.authors in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "package-private, super=Object, Fabric Loader 0.20.1 Person impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/ContactInfoBackedPerson",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.authors in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, super=SimplePerson -> Object, Fabric Loader 0.20.1 Person impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
     },
     ExactShimEntry {
         class: "net/neoforged/fml/loading/FMLLoader",
