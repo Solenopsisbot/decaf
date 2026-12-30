@@ -425,6 +425,14 @@ public final class After {
         method = Host.RUN;
         var get = java.lang.invoke.MethodHandles.publicLookup().unreflect(Thing.class.getMethod("mod$extra"));
         check(Integer.valueOf(0).equals(of(() -> get.invoke(mine))), "a Mixin's field is its own: its constructor ran");
+        Pet pet = new Pet(6, "tame");
+        Guard.adopt(pet, 403);
+        PUT.clear();
+        check(Integer.valueOf(3).equals(of(() -> pet.fur)), "a field of the mod's own class stays the object's");
+        check(of(() -> {
+            pet.fur = 8;
+            return pet.fur;
+        }).equals(8) && PUT.isEmpty(), "and the host is not told of it");
         ANSWERS.put("g/Thing#owner:Ljava/lang/Object;", null);
         check("done".equals(of(() -> {
             host.owner = mine;

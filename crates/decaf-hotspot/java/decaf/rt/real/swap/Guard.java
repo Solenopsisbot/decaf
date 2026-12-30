@@ -51,6 +51,8 @@ public final class Guard {
         final boolean woven;
         /** An instance field a Mixin added to a game class: the host has never heard of it. */
         volatile boolean added;
+        /** An instance field a mod's own class declares. */
+        volatile boolean mods;
         /** Only what the field refers to can change, not the reference itself. */
         volatile boolean setOnce;
         volatile long offset = -1;
@@ -105,6 +107,13 @@ public final class Guard {
     static int added(String owner, String name, String desc) {
         int id = member(owner, name, desc, false, false);
         members[id].added = true;
+        return id;
+    }
+
+    /** The same for an instance field that a mod's subclass of a game class declares. */
+    static int declaredByMod(String owner, String name, String desc) {
+        int id = member(owner, name, desc, false, false);
+        members[id].mods = true;
         return id;
     }
 
@@ -237,6 +246,7 @@ public final class Guard {
             left(o, m);
             return;
         }
+        if (mark < 0 && m.mods) return;
         if (m.added && (mark < 0 || OWN.containsKey(new Own(o, offset(o, m), null)))) {
             add(answers, "own " + m.key);
             return;
@@ -373,6 +383,7 @@ public final class Guard {
             add(answers, "current " + m.key);
             return;
         }
+        if (mark < 0 && m.mods) return;
         if (m.added) {
             if (mark > 0) OWN.put(new Own(o, offset(o, m), GONE), true);
             for (Object dead; (dead = GONE.poll()) != null; ) OWN.remove(dead);

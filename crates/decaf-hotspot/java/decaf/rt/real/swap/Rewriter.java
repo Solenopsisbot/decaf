@@ -255,7 +255,7 @@ public final class Rewriter {
             // Declared by a mod's subclass or added by a Mixin. A host-backed object has it unset.
             if (!o.world && !o.game) return null;
             if (o.game) return new Site(Guard.added(owner, name, desc), false);
-            return new Site(Guard.member(owner, name, desc, false, false), false);
+            return new Site(Guard.declaredByMod(owner, name, desc), false);
         }
         WorldTable.Kind k = d.fields.get(field);
         if (k == null) return null;

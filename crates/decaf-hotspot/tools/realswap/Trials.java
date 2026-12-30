@@ -76,7 +76,7 @@ final class Trials {
 
         /** Not true of any host yet: it is written down, so that a trace shows what is owed. */
         @Override public boolean weaves(String method) {
-            if (!method.endsWith("#<init>")) return false;
+            if (!method.endsWith("#<init>") && !(givesIds && method.contains("#getNextEntityId()"))) return false;
             if (owed.add(method)) out("owed: what Mixins do in " + method);
             return true;
         }
@@ -355,6 +355,7 @@ final class Trials {
         }
         part(() -> listen("strict"));
         part(Trials::show);
+        part(Trials::woven);
         part(() -> {
             savedData = storage();
             listen("strict, with real saved data");
@@ -384,6 +385,12 @@ final class Trials {
                 .newInstance(folder, fixer, all);
         });
         return held[0];
+    }
+
+    /** World methods and constructors that are not the game's own code in this launch. */
+    static void woven() {
+        for (String m : new java.util.TreeSet<>(Rewriter.woven())) Rig.line("woven.txt", m);
+        for (String c : new java.util.TreeSet<>(Rewriter.wovenConstructors())) Rig.line("woven.txt", c + "#<init>");
     }
 
     interface Part {

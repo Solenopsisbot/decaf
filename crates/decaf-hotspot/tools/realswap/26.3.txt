@@ -34,6 +34,7 @@ current net/minecraft/network/chat/contents/TranslatableContents#NO_ARGS:[Ljava/
 current net/minecraft/world/level/block/state/StateHolder#propertyKeys:[Lnet/minecraft/world/level/block/state/properties/Property; no game code stores into it
 current net/minecraft/world/level/block/state/StateHolder#propertyValues:[Ljava/lang/Comparable; only its elements leave the class
 current net/minecraft/world/level/chunk/status/ChunkStatus#parent:Lnet/minecraft/world/level/chunk/status/ChunkStatus; written by the constructor only
+current net/minecraft/world/level/chunk/status/ChunkStatus#index:I written by the constructor only
 # Values with no counterpart in the world: only the code that holds one can change it, and that code runs here.
 current net/minecraft/core/Vec3i#x:I a position
 current net/minecraft/core/Vec3i#y:I a position
