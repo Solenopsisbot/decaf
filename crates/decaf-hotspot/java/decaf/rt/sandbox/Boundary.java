@@ -496,6 +496,10 @@ public final class Boundary {
         return error ? CONSOLE_ERR : CONSOLE_OUT;
     }
 
+    static boolean isConsoleStream(Object o) {
+        return o instanceof ConsoleStream;
+    }
+
     /** A new launch starts, in a process whose standard descriptors are open. */
     public static void reopenConsole() {
         CONSOLE_OUT.reopen();
@@ -622,6 +626,158 @@ public final class Boundary {
      * nothing: real Java's value is random too. Where the host cannot note it, there is no report.
      */
     public static native void randomSource(String source);
+
+    private static final int ASM_COMPUTE_FRAMES = 2;
+
+    /**
+     * B2: plain {@code new ClassWriter(COMPUTE_FRAMES)} (or {@code setFlags(COMPUTE_FRAMES)}, or a
+     * mod subclass that overrides {@code getClassLoader()}) computes frames via
+     * {@code ClassWriter.getCommonSuperClass} internally inside ASM using AppClassLoader (or an
+     * unknown loader), which diverges from real Knot on libraries, shims and loader types.
+     */
+    public static void checkClassWriter(Object writer, int flags) {
+        if ((flags & ASM_COMPUTE_FRAMES) == 0 || writer == null) return;
+        Class<?> cls = writer.getClass();
+        if (cls.getName().equals("org.objectweb.asm.ClassWriter")
+                || !(cls.getClassLoader() instanceof ModClassLoader)
+                || overridesClassWriterLoader(cls)) {
+            RealLoads.asmDivergent("org/objectweb/asm/ClassWriter", "getCommonSuperClass");
+            countInert("org/objectweb/asm/ClassWriter", "getCommonSuperClass",
+                    "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+        }
+    }
+
+    private static boolean overridesClassWriterLoader(Class<?> cls) {
+        for (Class<?> at = cls; at != null && !at.getName().equals("org.objectweb.asm.ClassWriter");
+                at = at.getSuperclass()) {
+            try {
+                at.getDeclaredMethod("getClassLoader");
+                return true;
+            } catch (NoSuchMethodException ignored) {
+            } catch (LinkageError | SecurityException unreadable) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isInstanceByName(Object value, String binaryName) {
+        if (value == null) return false;
+        for (Class<?> at = value.getClass(); at != null; at = at.getSuperclass()) {
+            if (at.getName().equals(binaryName)) return true;
+        }
+        return false;
+    }
+
+    private static String asmElementInternal(Object value) {
+        if (value == null) return null;
+        if (value instanceof String s) {
+            return DecafNames.element(s).replace('.', '/');
+        }
+        try {
+            if (isInstanceByName(value, "org.objectweb.asm.tree.analysis.BasicValue")) {
+                value = value.getClass().getMethod("getType").invoke(value);
+                if (value == null) return null;
+            }
+            if (value.getClass().getName().equals("org.objectweb.asm.Type")) {
+                String desc = (String) value.getClass().getMethod("getDescriptor").invoke(value);
+                if (desc == null) return null;
+                int start = 0;
+                while (start < desc.length() && desc.charAt(start) == '[') start++;
+                if (start < desc.length() && desc.charAt(start) == 'L' && desc.endsWith(";")) {
+                    return desc.substring(start + 1, desc.length() - 1);
+                }
+                return null;
+            }
+        } catch (ReflectiveOperationException | RuntimeException unread) {
+            // Fail closed on unreadable ASM Type/BasicValue.
+            return "decaf/unknown";
+        }
+        return null;
+    }
+
+    private static volatile Field ANALYZER_INTERPRETER;
+
+    private static boolean analyzerUsesSimpleVerifier(Object analyzer) {
+        if (analyzer == null) return false;
+        try {
+            Field f = ANALYZER_INTERPRETER;
+            if (f == null) {
+                Class<?> at = analyzer.getClass();
+                while (at != null && !at.getName().equals("org.objectweb.asm.tree.analysis.Analyzer")) {
+                    at = at.getSuperclass();
+                }
+                if (at == null) return true;
+                f = at.getDeclaredField("interpreter");
+                f.setAccessible(true);
+                ANALYZER_INTERPRETER = f;
+            }
+            return isInstanceByName(f.get(analyzer), "org.objectweb.asm.tree.analysis.SimpleVerifier");
+        } catch (ReflectiveOperationException | RuntimeException unread) {
+            // Fail closed if ASM's Analyzer field cannot be inspected.
+            return true;
+        }
+    }
+
+    /**
+     * B2: whether an ASM {@code ClassWriter}, {@code SimpleVerifier}, or {@code Analyzer} lookup
+     * touches a loader/launcher type or resolves differently from real Knot on AppClassLoader.
+     */
+    private static boolean asmHierarchyCounts(String owner, String name, Object receiver, Object[] args) {
+        if (owner.equals("org/objectweb/asm/ClassWriter")) {
+            if (name.equals("setFlags")) {
+                if (args.length > 1 && args[1] instanceof Integer flags) checkClassWriter(receiver, flags);
+                return false;
+            }
+            if (!name.equals("getCommonSuperClass")) return false;
+            boolean plainOrCustom = receiver == null
+                    || receiver.getClass().getName().equals("org.objectweb.asm.ClassWriter")
+                    || !(receiver.getClass().getClassLoader() instanceof ModClassLoader)
+                    || overridesClassWriterLoader(receiver.getClass());
+            for (int i = 1; i < args.length; i++) {
+                String internal = asmElementInternal(args[i]);
+                if (internal == null) continue;
+                if (internal.equals("net/fabricmc/loader/impl/launch/knot/KnotClassDelegate$ClassLoaderAccess")
+                        || internal.startsWith("decaf/")) {
+                    RealLoads.asmDivergent(owner, name);
+                    return true;
+                }
+                if (plainOrCustom && (RealLoads.launcher(internal) || RealLoads.appLoaderResolvesKnot(internal))) {
+                    RealLoads.asmDivergent(owner, name);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (owner.equals("org/objectweb/asm/tree/analysis/SimpleVerifier")) {
+            boolean plainOrNonMod = receiver == null
+                    || receiver.getClass().getName().equals("org.objectweb.asm.tree.analysis.SimpleVerifier")
+                    || !(receiver.getClass().getClassLoader() instanceof ModClassLoader);
+            for (int i = 1; i < args.length; i++) {
+                String internal = asmElementInternal(args[i]);
+                if (internal == null) continue;
+                // SimpleVerifier.getSuperClass / getClass / merge on any launcher class can expose
+                // Decaf's FabricClassLoader/ModClassLoader even on a mod subclass without setClassLoader.
+                if (RealLoads.launcher(internal) || internal.startsWith("decaf/")) {
+                    RealLoads.asmDivergent(owner, name);
+                    return true;
+                }
+                if (plainOrNonMod && RealLoads.appLoaderResolvesKnot(internal)) {
+                    RealLoads.asmDivergent(owner, name);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (owner.equals("org/objectweb/asm/tree/analysis/Analyzer")
+                && (name.equals("analyze") || name.equals("analyzeAndComputeMaxs"))) {
+            if (analyzerUsesSimpleVerifier(receiver)) {
+                RealLoads.asmDivergent(owner, name);
+                return true;
+            }
+        }
+        return false;
+    }
 
     public static void checkInlineConstructor(String key) {
         if (InlineExecutor.inTask()) throw Bridge.refuse(key);
@@ -1062,7 +1218,10 @@ public final class Boundary {
                 if (sink == null || path.injected.contains(sink)) counts = true;
                 return true;
             }
-            if (!aligned(cls)) return true;
+            if (!aligned(cls)) {
+                if (cls.indexOf('/') >= 0 && RealLoads.knotDefinesHiddenOnKnot(cls)) counts = true;
+                return true;
+            }
             StackWalker.StackFrame original = peekApplication();
             pending = null;
             if (original == null || !cls.equals(original.getClassName())) {
@@ -1080,6 +1239,9 @@ public final class Boundary {
                 counts = true;
                 return !hideDecaf;
             }
+            // Finding 3 (B5): a consumed frame whose class real Knot would define (library or shim)
+            // reports loader 'app' here instead of 'knot', so count it.
+            if (RealLoads.knotDefinesOnKnot(original.getDeclaringClass())) counts = true;
             return true;
         }
     }
@@ -2782,6 +2944,8 @@ public final class Boundary {
                     RealLoads.loaderHanded(owner, name);
                     countInert(owner, name, desc);
                 }
+            } else if (asmHierarchyCounts(owner, name, receiver, args)) {
+                return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
             }
             // R4 P1-2: before invoking a library class-lookup wrapper inside PluginCalls.inWindow(),
             // inspect String (and bulkClassLookup collection) arguments so calls that throw CNFE on

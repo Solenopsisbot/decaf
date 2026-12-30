@@ -713,14 +713,23 @@ pub(crate) fn run<'vm>(
         let mut next = 0;
         // The first entrypoint, launch `main` and bootstrap tail during or before which a mod
         // reached the loader's fields (`bridge/bootstrap_hold.rs`, `loader_reached`).
+        // If Mixin selection already reached the loader before entrypoint 0, record 0 here so an
+        // empty entrypoint list or an early abort never leaves `entrypoints_from` as None (NB5).
         let mut reached = ReachedFrom::default();
+        if bridge::bootstrap_hold::loader_reached().is_some() {
+            reached.entrypoint = Some(0);
+        }
         while booted && next < entrypoints.len() {
             let index = next;
             next += 1;
             let (kind, entry) = &entrypoints[index].clone();
             if fabric.is_some() && kind != "preLaunch" && launch_main.is_none() {
                 let failure = run_launch_main(env, &mut pre_launch, &mut launch_main)?;
-                reached.launch_main = bridge::bootstrap_hold::loader_reached().is_some();
+                let now_reached = bridge::bootstrap_hold::loader_reached().is_some();
+                reached.launch_main = now_reached;
+                if now_reached && reached.entrypoint.is_none() {
+                    reached.entrypoint = Some(index);
+                }
                 if let Some(failure) = failure {
                     failures.push(failure);
                     break;
@@ -733,7 +742,11 @@ pub(crate) fn run<'vm>(
                 // Its failure does not stop the launch (`fabric::BootstrapTail`).
                 let failure =
                     run_bootstrap_tail(env, fabric.as_ref(), &mut pre_launch, &mut bootstrap_tail)?;
-                reached.bootstrap_tail = bridge::bootstrap_hold::loader_reached().is_some();
+                let now_reached = bridge::bootstrap_hold::loader_reached().is_some();
+                reached.bootstrap_tail = now_reached;
+                if now_reached && reached.entrypoint.is_none() {
+                    reached.entrypoint = Some(index);
+                }
                 failures.extend(failure);
             }
             if let Some(plan) = fabric.as_mut()
@@ -878,7 +891,9 @@ pub(crate) fn run<'vm>(
         let mut failed_main = false;
         let mut after_failed_main = false;
         let mut results = Vec::with_capacity(returned.len());
-        for (index, ((stage, entry), returned)) in entrypoints.iter().zip(returned).enumerate() {
+        for (index, ((stage, entry), returned)) in
+            entrypoints.iter().zip(returned.iter().copied()).enumerate()
+        {
             if stage == "preLaunch" {
                 failed_prelaunch |= !returned;
             } else {
@@ -920,9 +935,21 @@ pub(crate) fn run<'vm>(
             }
             results.push(result);
         }
+        let loader_reach = bridge::bootstrap_hold::loader_reached();
+        let exact = exact_returns(
+            booted,
+            &failures,
+            entrypoints
+                .iter()
+                .zip(returned.iter().copied())
+                .map(|((stage, entry), ok)| (stage.as_str(), entry.class.as_str(), ok)),
+            reached.entrypoint,
+            loader_reach.as_deref(),
+        );
         let add_results = |report: &mut serde_json::Value| {
             report["after_failed_prelaunch"] = after_failed_prelaunch.into();
             report["after_failed_main"] = after_failed_main.into();
+            report["exact_returns"] = exact.clone();
             report["entrypoint_results"] = results.into();
             super::report_undrained_client_tasks(report, undrained);
         };
@@ -1102,7 +1129,7 @@ pub(crate) fn run<'vm>(
                 .as_ref()
                 .map(fabric::BootstrapTail::report)
                 .into();
-            if let Some(by) = bridge::bootstrap_hold::loader_reached() {
+            if let Some(by) = loader_reach.as_deref() {
                 // Whether the mod's transformer changes anything is not known: what ran from here
                 // on is not shown to be what Fabric runs.
                 report["fabric_loader_reached"] = json!({
@@ -1122,6 +1149,17 @@ pub(crate) fn run<'vm>(
                     }
                 }
             }
+            // Finding 5 (B5, docs/hotspot/fabric.md): JVM-generated ClassCastException messages
+            // naming parent-loaded library or game shim classes say `'app'` rather than `'knot'`
+            // without crossing the boundary, so a run that observes one can still end `ran-clean`.
+            report["fabric_loader_notices"] = json!([
+                {
+                    "kind": "library_class_cast_message",
+                    "summary": "parent-loaded library and game shim classes are defined by AppClassLoader ('app'), not KnotClassLoader ('knot'); JVM-generated ClassCastException messages naming them say 'app' instead of 'knot' without being counted, so a run that observes one can still end ran-clean",
+                    "counted": false,
+                    "can_end_ran_clean": true,
+                }
+            ]);
             // M1: the decisions the host's own Mixin index follows (`Counted.decided`); null when
             // it has none and still reads the interpreter's plugin sessions. When no Mixin configs
             // ran (`report["mixin"]` is null) and `--mixin-selection` was requested, expose the
@@ -1214,6 +1252,68 @@ struct ReachedFrom {
     entrypoint: Option<usize>,
     launch_main: bool,
     bootstrap_tail: bool,
+}
+
+/// The report's `exact_returns`: how many entrypoints returned before the first failure or the
+/// first counted reach into the mod loader's fields, and which came first. A counted reach caps
+/// the honest number at `entrypoints_from` (0 when reached during Mixin selection).
+fn exact_returns<'a>(
+    booted: bool,
+    failures: &[String],
+    entries: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+    reached_from: Option<usize>,
+    reached_by: Option<&str>,
+) -> serde_json::Value {
+    let entries: Vec<(&str, &str, bool)> = entries.into_iter().collect();
+    let reach = reached_by.and_then(|by| reached_from.map(|from| (from, by)));
+    if !booted {
+        if let Some((from, by)) = reach {
+            return json!({
+                "count": from.min(entries.len()),
+                "ended_by": {
+                    "stage": "fabric_loader_reached",
+                    "member": by,
+                    "by": by,
+                    "entrypoints_from": from,
+                },
+            });
+        }
+        return json!({
+            "count": 0,
+            "ended_by": {
+                "stage": "bootstrap",
+                "reason": failures.first(),
+            },
+        });
+    }
+    let fail = entries.iter().position(|(_, _, ok)| !ok);
+    match reach {
+        Some((from, by)) if fail.is_none_or(|f| from <= f) => json!({
+            "count": from.min(entries.len()),
+            "ended_by": {
+                "stage": "fabric_loader_reached",
+                "member": by,
+                "by": by,
+                "entrypoints_from": from,
+            },
+        }),
+        _ => match fail {
+            Some(at) => {
+                let (stage, class, _) = entries[at];
+                json!({
+                    "count": at,
+                    "ended_by": {
+                        "stage": stage,
+                        "class": class,
+                    },
+                })
+            }
+            None => json!({
+                "count": entries.len(),
+                "ended_by": serde_json::Value::Null,
+            }),
+        },
+    }
 }
 
 fn run_launch_main(
@@ -1666,6 +1766,62 @@ mod epoch_ladder_tests {
                 "owner": "demo/Vec", "touched": [{"owner": "demo/Vec", "known": true,
                     "targeted": true, "mixins": ["demo/VecMixin"]}]
             }]})
+        );
+    }
+
+    #[test]
+    fn exact_returns_caps_at_fabric_loader_reached_and_handles_early_abort() {
+        let entries = [
+            ("preLaunch", "demo.P", true),
+            ("preLaunch", "demo.Q", true),
+            ("main", "demo.A", false),
+        ];
+        // Clean run: all returned, no reach.
+        assert_eq!(
+            super::exact_returns(true, &[], entries[..2].iter().copied(), None, None),
+            json!({"count": 2, "ended_by": null})
+        );
+        // Failure with no reach: stops at first failing entrypoint.
+        assert_eq!(
+            super::exact_returns(true, &[], entries.iter().copied(), None, None),
+            json!({"count": 2, "ended_by": {"stage": "main", "class": "demo.A"}})
+        );
+        // Selection-time reach caps at 0 even when entrypoints returned.
+        let by = "Class#getDeclaredField on the mod loader";
+        assert_eq!(
+            super::exact_returns(true, &[], entries.iter().copied(), Some(0), Some(by)),
+            json!({"count": 0, "ended_by": {
+                "stage": "fabric_loader_reached", "member": by, "by": by, "entrypoints_from": 0
+            }})
+        );
+        // Reach at entrypoint 1 caps at 1 before failure at 2.
+        assert_eq!(
+            super::exact_returns(true, &[], entries.iter().copied(), Some(1), Some(by)),
+            json!({"count": 1, "ended_by": {
+                "stage": "fabric_loader_reached", "member": by, "by": by, "entrypoints_from": 1
+            }})
+        );
+        // Failure at 0 beats a later reach at 1.
+        let early_fail = [
+            ("preLaunch", "demo.P", false),
+            ("preLaunch", "demo.Q", true),
+        ];
+        assert_eq!(
+            super::exact_returns(true, &[], early_fail.iter().copied(), Some(1), Some(by)),
+            json!({"count": 0, "ended_by": {"stage": "preLaunch", "class": "demo.P"}})
+        );
+        // NB5: selection reach with empty entrypoints or aborted boot still reports 0 and names reach.
+        assert_eq!(
+            super::exact_returns(
+                false,
+                &["selection failed".into()],
+                std::iter::empty(),
+                Some(0),
+                Some(by),
+            ),
+            json!({"count": 0, "ended_by": {
+                "stage": "fabric_loader_reached", "member": by, "by": by, "entrypoints_from": 0
+            }})
         );
     }
 }

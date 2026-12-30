@@ -725,6 +725,20 @@ final class LibraryPolicy {
     private static Action asm(String owner, String name, String type) {
         if (owner.equals("org/objectweb/asm/ClassReader") && name.equals("<init>") &&
                 type.equals("(Ljava/lang/String;)V")) return Action.REFUSE;
+        if (owner.equals("org/objectweb/asm/ClassWriter")) {
+            if (name.equals("<init>")) return Action.INIT;
+            if (name.equals("getCommonSuperClass") || name.equals("setFlags")) return Action.GUARD;
+        }
+        if (owner.equals("org/objectweb/asm/tree/analysis/SimpleVerifier")) {
+            if (name.equals("getSuperClass") || name.equals("getClass")
+                    || name.equals("isAssignableFrom") || name.equals("isInterface")
+                    || name.equals("isSubTypeOf") || name.equals("merge")) {
+                return Action.GUARD;
+            }
+        }
+        if (owner.equals("org/objectweb/asm/tree/analysis/Analyzer")) {
+            if (name.equals("analyze") || name.equals("analyzeAndComputeMaxs")) return Action.GUARD;
+        }
         // The util classes' command lines read files by name and print to System.out.
         return name.equals("main") ? Action.COUNT : Action.PASS;
     }

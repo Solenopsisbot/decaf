@@ -190,7 +190,10 @@ public final class Rewrite {
             Set<String> dependencies = new HashSet<>();
             declared = declaration(owner, name + type, new HashSet<>(), dependencies);
             inputs.dependAll(dependencies);
-            if (declared.isEmpty() || !Policy.jdk(declared) && inputs.modClass(declared)) return null;
+            if (!declared.isEmpty() && !Policy.jdk(declared) && inputs.modClass(declared)) return null;
+            // Fail closed when the declaring class cannot be resolved from class inputs: watch
+            // operands against `owner` and let runtime dispatch decide whether mod code runs.
+            if (declared.isEmpty()) declared = owner;
         }
         boolean[] operands = LoaderWatch.operands(declared, name, type, i.opcode() == Opcode.INVOKESTATIC);
         if (operands == null) return null;
@@ -373,8 +376,9 @@ public final class Rewrite {
             Casts casts = enumTargets == null ? deferredCasts(i) : null;
             if (site == null && enumTargets != null)
                 site = new Site("java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;", Action.PASS, 0);
-            // A serializable lambda's implementation is named in its stream, so it keeps its own.
-            InvokeInstruction watched = serializable(i) ? null : watchedReference(i);
+            // Every LambdaMetafactory / altMetafactory method reference (serializable, marker,
+            // bridge, or mod functional interface) wraps watched targets in a forwarder.
+            InvokeInstruction watched = watchedReference(i);
             boolean only = watched != null && site == null;
             if (only) {
                 site = new Site(watched.owner().asInternalName(), watched.name().stringValue(),
@@ -495,6 +499,7 @@ public final class Rewrite {
                 forwarders(builder);
             } finally {
                 SUPERCLASS.remove();
+                LoaderWatch.clearScratch();
             }
         }
 
@@ -572,12 +577,6 @@ public final class Rewrite {
                 });
             }
         }
-    }
-
-    private static boolean serializable(InvokeDynamicInstruction i) {
-        return i.bootstrapMethod().methodName().equals("altMetafactory") && i.bootstrapArgs().size() > 3
-                && i.bootstrapArgs().get(3) instanceof Integer flags
-                && (flags & java.lang.invoke.LambdaMetafactory.FLAG_SERIALIZABLE) != 0;
     }
 
     static boolean explicitRun(String owner, String name, String desc) {
@@ -826,8 +825,8 @@ public final class Rewrite {
         switch (element) {
             case InvokeInstruction i -> {
                 Watch watch = watched(i);
-                if (watch != null) LoaderWatch.check(code, i, watch.owner, watch.operands, watch.counted);
                 Site site = site(i);
+                if (watch != null) LoaderWatch.check(code, i, watch.owner, watch.operands, watch.counted);
                 // Both PASS and the selected/conditional library paths must guard the real
                 // message before any argument can see a partially formatted builder.
                 if (site.action == Action.PASS || site.action == Action.SELECT || site.action == Action.GUARD) {
@@ -1416,6 +1415,17 @@ public final class Rewrite {
             // Inline-only library guard. The uninitialized receiver stays on the stack.
             code.ldc(site.key());
             code.invokestatic(BOUNDARY, "checkInlineConstructor", MethodTypeDesc.of(CD_void, CD_String));
+            if (site.owner.equals("org/objectweb/asm/ClassWriter")) {
+                int[] slots = spillArguments(code, ctor);
+                code.dup();
+                for (int p = 0; p < slots.length; p++) {
+                    code.loadLocal(TypeKind.from(ctor.parameterType(p)), slots[p]);
+                }
+                code.invokespecial(type, "<init>", ctor);
+                code.iload(slots[slots.length - 1]);
+                code.invokestatic(BOUNDARY, "checkClassWriter", MethodTypeDesc.of(CD_void, CD_Object, CD_int));
+                return;
+            }
             boolean gson = GameGson.made(site.owner, site.name, site.descriptor);
             if (gson) code.dup();
             code.invokespecial(type, "<init>", ctor);

@@ -1655,42 +1655,51 @@ loader gets Knot's answer or is counted. [mixin.md](mixin.md), "The mod loader's
 loader's class.
 
 **Knot's answers, not counted:** the class's name and modifiers, `getName()` `"knot"`, `toString`, the JVM's messages
-about mod classes, the superclass chain ASM finds by name (`ClassWriter#getCommonSuperClass`,
-`SimpleVerifier#merge`), the `NullPointerException` of `loadClass(null)`, and `Class#getClassLoader`, `getModule` and
-`getPackage` of the game's and the libraries' classes.
+about mod classes, the superclass chain a mod subclass of ASM's `ClassWriter` finds by name
+(`ClassWriter#getCommonSuperClass`), the `NullPointerException` of `loadClass(null)`, and `Class#getClassLoader`,
+`getModule` and `getPackage` of the game's and the libraries' classes.
 
 **Counted:**
-- every call into code that is not a mod's that is given the loader or its class, as the receiver, an argument or an
-  element of an argument array (`java/decaf/rt/sandbox/LoaderWatch.java`). No list of members says what is counted.
-  `LoaderWatch.exact` lists what is not: members that only store, compare, hash or print what they are given, and the
-  loader's members that answer as Knot's. For Gson, the reflecting builders and helpers of commons-lang3,
-  night-config's converters and `ObjectOutputStream`, the loader anywhere in the fields of an argument counts too;
+- every call into code that is not a mod's that is given the loader, its class, a `MethodType` naming it, a mod or
+  unknown `java.lang.reflect.Type`, or an array exceeding the walk limit (`java/decaf/rt/sandbox/LoaderWatch.java`).
+  No list of members says what is counted; `LoaderWatch.exact` lists only provably pure members that cannot hand the
+  loader onward (no callbacks, comparators, `equals`, container storage, or library interface dispatch), and
+  `PrintStream`/`PrintWriter`/logger formatting checks the exact runtime receiver class. Every `LambdaMetafactory` and
+  `altMetafactory` method reference (including serializable, marker, bridge, and mod-declared interfaces) is wrapped in
+  a watched forwarder and re-checked in `Lambdas.metafactory`; unrecognized `invokedynamic` bootstraps are refused;
+- for Gson, the reflecting builders and helpers of commons-lang3, night-config's converters and `ObjectOutputStream`,
+  the loader anywhere in the instance or static fields of an argument counts too, failing closed on depth/object limits,
+  inaccessible fields, mod enums/subclasses, and any JDK object type `holdsLoader` does not know how to walk;
+- ASM `SimpleVerifier#setClassLoader`, `SimpleVerifier` lookups touching launcher types or AppClassLoader-only Knot
+  classes, `Analyzer` runs using a `SimpleVerifier`, and plain `ClassWriter(COMPUTE_FRAMES)` / `setFlags(COMPUTE_FRAMES)`
+  or `getCommonSuperClass` lookups on AppClassLoader;
 - a virtual or interface call that a mod's class or lambda answers is not a hand-off, since that code is checked in
   the same way. A JDK or library object behind the same interface counts;
 - `getModule` and `getPackage` of a proxy that Knot would define (an annotation of a library's type): Decaf's parent
   loader defines it here;
+- `StackWalker.walk` / `forEach` whenever a consumed frame's class is one real Knot would have defined (a parent-loaded
+  library or game shim class, whose frame reports loader `app` instead of `knot`);
 - what reads the stack and hands the mod a class or a name: Log4j's `StackLocator` and `StackLocatorUtil`, slf4j's
   `getCallingClass`, `SecurityManager#getClassContext`, a JUL record's source when it is one of Decaf's classes.
 
 **A mod that reaches into the loader.** Real Knot can be changed from inside: a mod that reads its `delegate` field can
 put a class transformer in front of every later load. Decaf does not run one. The report then carries
-`fabric_loader_reached` (`by`, `entrypoints_from`, `launch_main`, `bootstrap_tail`), and each entrypoint and callback
-from there on carries `possibly_untransformed`: it ran, but not necessarily on the classes Fabric would run it on. The
-same holds after any call that was given the loader or its class, a counted or refused one included.
+`fabric_loader_reached` (`by`, `entrypoints_from`, `launch_main`, `bootstrap_tail`), each entrypoint and callback
+from there on carries `possibly_untransformed`, and `exact_returns` is capped at `entrypoints_from` (0 when reached
+during Mixin selection) with `ended_by` naming the reach. The same holds after any call that was given the loader or
+its class, a counted or refused one included.
 
 **Not covered.** These are answers that differ from Knot's and are not counted:
-- **A library class says loader `app`.** Knot defines the libraries, Decaf's parent loader does here. So a
-  `StackWalker` frame of a library class answers `getClassLoaderName()` `app` for `knot`, and its text lacks `knot//`
-  (`Lists.transform`'s function walking the stack sees `[knot, app]` for `[knot, knot]`). The JVM's messages about a
-  library class name `'app'`: `(JsonObject) (Object) "x"`, or casting what `Gson#fromJson` returned to a mod's class.
+- **JVM `ClassCastException` messages about a parent-loaded library or shim class name `'app'`** (for example
+  `(JsonObject) (Object) "x"` or casting what `Gson#fromJson` returned to a mod's class). Because the JVM constructs
+  that message without crossing the boundary, Decaf cannot count it and a run that observes one can still end
+  `ran-clean`. Every Knot launch report carries this explicitly in `fabric_loader_notices` (`kind:
+  "library_class_cast_message"`, `counted: false`, `can_end_ran_clean: true`).
 - **Resources** that Knot's loader serves and Decaf's does not, such as the class files of the libraries, the Loader
-  and Mixin.
+  and Mixin (tracked separately in lane `launch-names`).
 - **The loader handed to a library without a call that gives it:** returned by a mod's override, interface
-  implementation or lambda that a library calls; stored by a mod into a library object's field; passed by a
-  serializable method reference or a method handle that a library invokes; held in an object whose fields are read
-  by a library not named above; or passed on by a JDK container, stream or `Optional` to a library's function or
-  comparator that the mod gave it (`computeIfAbsent`, `map`, `forEach`, `sort`).
-- **A subclass of ASM's `SimpleVerifier`** that asks `getSuperClass` of the loader's type gets a class of Decaf's.
+  implementation or lambda that a library calls; stored by a mod into a library object's field; or held in an object
+  whose fields are read by a library not named in `LoaderWatch.readsFields`.
 
 ## Per-jar comparison
 

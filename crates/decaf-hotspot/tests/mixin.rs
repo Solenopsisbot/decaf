@@ -21494,6 +21494,7 @@ public class Main {
         try { Files.newOutputStream(Path.of("config/" + name)); } catch (Throwable ignored) {}
     }
     static void is(Object expected, Object got) {
+        if (expected == got) return;
         if (!java.util.Objects.equals(expected, got)) throw new AssertionError("expected " + expected + ", got " + got);
     }
     interface Read { Object read() throws Throwable; }
@@ -23218,6 +23219,11 @@ fn code_that_is_handed_the_mod_loader_is_counted_and_marks_what_runs_after() {
         report["fabric_loader_reached"]["launch_main"], true,
         "{report}"
     );
+    assert_eq!(report["exact_returns"]["count"], 1, "{report}");
+    assert_eq!(
+        report["exact_returns"]["ended_by"]["stage"], "fabric_loader_reached",
+        "{report}"
+    );
 }
 
 const LOADER_HANDS: &str = r##"package demo;
@@ -23242,8 +23248,10 @@ public class Main {
     static final String ABSTRACT = "net/fabricmc/loader/impl/mrj/AbstractSecureClassLoader";
     static final String SECURE = "java/security/SecureClassLoader";
     static void is(Object expected, Object got) {
+        if (expected == got) return;
         if (!java.util.Objects.equals(expected, got)) throw new AssertionError("expected " + expected + ", got " + got);
     }
+    public interface OwnService {}
     public static class Holder { public ClassLoader loader = LOADER; }
     public static class Plain { public String text = "x"; public List<Object> items = new ArrayList<>(List.of("y")); }
     @Retention(RetentionPolicy.RUNTIME) public @interface Mine {}
@@ -23273,12 +23281,6 @@ public class Main {
         is("java/lang/Object", common.of(KNOT, "java/lang/Object"));
         is("java/lang/Object", common.of(KNOT, "java/io/Closeable"));
         is("java/lang/Object", common.of(KNOT, "java/lang/String"));
-        SimpleVerifier verifier = new SimpleVerifier();
-        verifier.setClassLoader(LOADER);
-        for (String other : new String[] {ABSTRACT, SECURE}) {
-            BasicValue merged = verifier.merge(new BasicValue(Type.getObjectType(KNOT)), new BasicValue(Type.getObjectType(other)));
-            is(Type.getObjectType(other), merged.getType());
-        }
         is(true, (Object) LOADER instanceof AbstractSecureClassLoader);
         is("knot", ((AbstractSecureClassLoader) LOADER).getName());
         try { LOADER.loadClass(null); throw new AssertionError(); }
@@ -23287,17 +23289,24 @@ public class Main {
 
     public static void exact() throws Throwable {
         is("knot", String.valueOf(LOADER.getName()));
+        is(true, String.valueOf(LOADER).startsWith("net.fabricmc"));
         is(true, String.format("%s", LOADER).startsWith("net.fabricmc"));
         is(true, new StringBuilder().append(LOADER).length() > 0);
+        is(true, new StringBuilder("x").insert(0, LOADER).length() > 0);
+        is(true, new StringBuffer().append(LOADER).length() > 0);
         is(LOADER, Objects.requireNonNull(LOADER));
-        is(LOADER, List.of(LOADER).get(0));
-        Map<ClassLoader, String> map = new HashMap<>();
-        map.put(LOADER, "a");
-        is("a", map.get(LOADER));
-        is(LOADER, new AtomicReference<>(LOADER).get());
-        is(LOADER, new java.lang.ref.WeakReference<>(LOADER).get());
-        is(true, Optional.of(LOADER).isPresent());
-        is(true, Arrays.asList(LOADER).contains(LOADER));
+        is(LOADER, Objects.requireNonNullElse(LOADER, LOADER));
+        is(false, Objects.isNull(LOADER));
+        is(true, Objects.nonNull(LOADER));
+        is(true, Objects.toString(LOADER).startsWith("net.fabricmc"));
+        is(true, Objects.toIdentityString(LOADER).startsWith("net.fabricmc"));
+        is(System.identityHashCode(LOADER), Objects.hashCode(LOADER));
+        is(Objects.hash(LOADER), Objects.hash(LOADER));
+        is(true, ((java.lang.reflect.Type) LOADER.getClass()).getTypeName().equals("net.fabricmc.loader.impl.launch.knot.KnotClassLoader"));
+        is(true, LOADER.getUnnamedModule() != null);
+        is(true, LOADER.isRegisteredAsParallelCapable());
+        is("child", new ClassLoader("child", LOADER) {}.getName());
+        is(false, ServiceLoader.load(OwnService.class, LOADER).iterator().hasNext());
         Runnable proxy = (Runnable) Proxy.newProxyInstance(LOADER, new Class<?>[] {Runnable.class}, (p, m, a) -> null);
         is(LOADER, proxy.getClass().getClassLoader());
         Function<Object, Boolean> mine = handed -> handed == LOADER;
@@ -23335,8 +23344,6 @@ public class Main {
         helper(LOADER.getClass());
         is("knot", ClassLoader.class.getMethod("getName").invoke(LOADER));
         is(LOADER.getClass(), Object.class.getMethod("getClass").invoke(LOADER));
-        Consumer<Object> into = new ArrayList<>()::add;
-        into.accept(LOADER);
         var named = java.lang.invoke.MethodHandles.publicLookup().findVirtual(ClassLoader.class, "getName",
             java.lang.invoke.MethodType.methodType(String.class));
         is("knot", (String) named.invokeExact(LOADER));
@@ -23430,5 +23437,655 @@ public class Main {
     }
     public static void locator() throws Exception { org.apache.logging.log4j.util.StackLocatorUtil.getCallerClass(1); }
     public static void context() throws Exception { new Context().frames(); }
+}
+"##;
+
+/// Every fail-closed hole from review-knot-shape-2 (B1-B5, ProbeRealKnot, ProbeExact, NB1, NB5):
+/// each case fails on base 3ff3cebf4 and passes on knot-shape-3.
+#[test]
+fn fail_closed_loader_watch_asm_and_reports() {
+    let work = work("loader-fail-closed");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let libs_dir = rt.libs[0].parent().unwrap();
+    let mut extra_libs: Vec<PathBuf> = fs::read_dir(libs_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.ends_with(".jar")
+                    && (n.starts_with("guava-")
+                        || n.starts_with("failureaccess-")
+                        || n.starts_with("commons-lang3-")
+                        || n.starts_with("slf4j-api-")
+                        || n.starts_with("log4j-"))
+            })
+        })
+        .collect();
+    extra_libs.sort();
+    let early = write(
+        &work.0.join("PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    javac(&[], &[early], &rt.classes);
+    // Emit demo/UnknownBsm.class first so FailClosed.java can compile against it.
+    let emitter_src = write(&work.0.join("EmitUnknownBsm.java"), EMIT_UNKNOWN_BSM);
+    let emitter_out = work.0.join("emitter-cls");
+    fs::create_dir_all(&emitter_out).unwrap();
+    javac(&[], &[emitter_src], &emitter_out);
+    fs::create_dir_all(rt.fixture.join("demo")).unwrap();
+    let emitted = Command::new("java")
+        .arg("-cp")
+        .arg(&emitter_out)
+        .arg("EmitUnknownBsm")
+        .arg(rt.fixture.join("demo/UnknownBsm.class"))
+        .output()
+        .unwrap();
+    assert!(
+        emitted.status.success(),
+        "EmitUnknownBsm failed: {}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let mut extra = vec![rt.classes.clone(), rt.fixture.clone()];
+    extra.extend(extra_libs.iter().cloned());
+    extra.extend(rt.libs.iter().cloned());
+    rt.compile_with(
+        &[
+            ("demo/FailClosed.java", FAIL_CLOSED_FIXTURE),
+            ("demo/ReachPlugin.java", REACH_PLUGIN_FIXTURE),
+            ("demo/ReachAbortPlugin.java", REACH_ABORT_PLUGIN_FIXTURE),
+        ],
+        &extra,
+    );
+
+    let mut classes: Vec<String> = fs::read_dir(rt.fixture.join("demo"))
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            name.strip_suffix(".class")
+                .map(|name| format!("demo/{name}"))
+        })
+        .collect();
+    classes.sort();
+    let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    parent.extend(extra_libs.iter().map(PathBuf::as_path));
+
+    let launch_jar = |name: &str, meta: Value, extra_files: Vec<(&str, Vec<u8>)>| {
+        let jar = rt.jar(name, meta, &classes, extra_files);
+        rt.run_output(
+            &rt.work,
+            &[&jar],
+            "preLaunch,main,server",
+            &parent,
+            "",
+            &["--fabric-epoch-ladder"],
+        )
+        .0
+    };
+    let launch = |methods: &[&str]| {
+        let entrypoints: Vec<String> = methods
+            .iter()
+            .map(|m| format!("demo.FailClosed::{m}"))
+            .collect();
+        launch_jar(
+            &format!("fc-{}.jar", methods.join("-")),
+            json!({"schemaVersion": 1, "id": "failclosed", "version": "1",
+                   "entrypoints": {"preLaunch": entrypoints}}),
+            vec![],
+        )
+    };
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut check = |label: &str, cond: bool, detail: String| {
+        if !cond {
+            failures.push(format!("{label}: {detail}"));
+        }
+    };
+
+    // Baseline clean run: exact checks must stay clean with 0 unknown calls and exact_returns=1.
+    let clean = launch(&["noop"]);
+    check(
+        "clean.verdict",
+        clean["verdict"] == "ran-clean",
+        format!(
+            "verdict={}, calls={}",
+            clean["verdict"], clean["unknown_host_calls"]
+        ),
+    );
+    check(
+        "clean.exact_returns",
+        clean["exact_returns"]["count"] == 1 && clean["exact_returns"]["ended_by"].is_null(),
+        format!("exact_returns={}", clean["exact_returns"]),
+    );
+    // B5: Knot launch notice for Finding 5 (ClassCastException naming 'app').
+    let notices = clean["fabric_loader_notices"].as_array();
+    let has_cce_notice = notices.is_some_and(|arr| {
+        arr.iter().any(|n| {
+            n["kind"] == "library_class_cast_message"
+                && n["counted"] == false
+                && n["can_end_ran_clean"] == true
+        })
+    });
+    check(
+        "B5.fabric_loader_notices",
+        has_cce_notice,
+        format!("fabric_loader_notices={}", clean["fabric_loader_notices"]),
+    );
+
+    // Every case below MUST be counted (unknown_host_call_count > 0) or refused (bridge_refusals > 0),
+    // and never finish ran-clean. `expect_reached`: whether fabric_loader_reached must also be set.
+    let cases: &[(&str, &str, bool, bool)] = &[
+        // (case_name, method, expect_reached, expect_refusal_allowed)
+        // B1: LambdaMetafactory / altMetafactory / unrecognized bootstrap
+        ("B1.serDist", "serDist", true, false),
+        ("B1.serUpdater", "serUpdater", true, false),
+        ("B1.serMarker", "serMarker", true, false),
+        ("B1.serBridge", "serBridge", true, false),
+        ("B1.serBound", "serBound", true, false),
+        ("B1.serEvent", "serEvent", true, false),
+        ("B1.modIfaceNonSer", "modIfaceNonSer", true, false),
+        ("B1.unknownBootstrap", "unknownBootstrap", false, true),
+        // B2: SimpleVerifier & ClassWriter
+        ("B2.verifierSetLoader", "verifierSetLoader", true, false),
+        ("B2.verifierSubGetSuper", "verifierSubGetSuper", false, true),
+        (
+            "B2.verifierSubSetAndGetSuper",
+            "verifierSubSetAndGetSuper",
+            true,
+            true,
+        ),
+        (
+            "B2.plainCwComputeFramesKnot",
+            "plainCwComputeFramesKnot",
+            false,
+            false,
+        ),
+        (
+            "B2.plainCwComputeFramesGson",
+            "plainCwComputeFramesGson",
+            false,
+            false,
+        ),
+        ("B2.plainCwSetFlags", "plainCwSetFlags", false, false),
+        ("B2.plainVerifierGson", "plainVerifierGson", false, true),
+        ("B2.subCwKnotAccess", "subCwKnotAccess", false, true),
+        (
+            "B2.analyzerSimpleVerifier",
+            "analyzerSimpleVerifier",
+            false,
+            true,
+        ),
+        // B3: holdsLoader / isLoader / LoaderWatch.exact / OPAQUE
+        (
+            "B3.staticHolderGsonTransient",
+            "staticHolderGsonTransient",
+            true,
+            false,
+        ),
+        (
+            "B3.staticHolderGsonZero",
+            "staticHolderGsonZero",
+            true,
+            false,
+        ),
+        (
+            "B3.staticHolderToString",
+            "staticHolderToString",
+            true,
+            false,
+        ),
+        ("B3.atomicArrayGson", "atomicArrayGson", true, false),
+        ("B3.atomicArrayToString", "atomicArrayToString", true, false),
+        ("B3.paramTypeToken", "paramTypeToken", true, false),
+        ("B3.deepArray", "deepArray", true, false),
+        ("B3.unknownJdkHolder", "unknownJdkHolder", true, false),
+        ("B3.enumHolder", "enumHolder", true, false),
+        ("B3.objectsCompare", "objectsCompare", true, false),
+        ("B3.objectEquals", "objectEquals", true, false),
+        ("B3.objectsEquals", "objectsEquals", true, false),
+        ("B3.optionalCallback", "optionalCallback", true, false),
+        ("B3.listAddOpaque", "listAddOpaque", true, false),
+        ("B3.mapLibraryOpaque", "mapLibraryOpaque", true, false),
+        ("B3.methodTypeSmuggle", "methodTypeSmuggle", true, false),
+        ("B3.customLoggerProxy", "customLoggerProxy", true, false),
+        // Non-blocking 1: AnnotatedElement / GenericDeclaration views on L.getClass()
+        (
+            "NB1.annotatedElementView",
+            "annotatedElementView",
+            true,
+            false,
+        ),
+        (
+            "NB1.genericDeclarationView",
+            "genericDeclarationView",
+            true,
+            false,
+        ),
+        // B5: Finding 3 (StackWalker consuming a parent-loaded library frame)
+        ("B5.walkLibraryFrame", "walkLibraryFrame", false, true),
+    ];
+
+    for &(label, method, expect_reached, allow_refusal) in cases {
+        let report = launch(&[method]);
+        let unknown = report["unknown_host_call_count"].as_u64().unwrap_or(0);
+        let refusals = report["bridge_refusals"].as_array().map_or(0, Vec::len);
+        let detected = unknown > 0 || (allow_refusal && refusals > 0);
+        let not_clean = report["verdict"] != "ran-clean";
+        check(
+            label,
+            detected && not_clean,
+            format!(
+                "verdict={}, unknown={}, refusals={}, failed={}, calls={}",
+                report["verdict"],
+                unknown,
+                refusals,
+                report["failed"],
+                report["unknown_host_calls"]
+            ),
+        );
+        if expect_reached {
+            check(
+                &format!("{label}.reached"),
+                !report["fabric_loader_reached"].is_null()
+                    && report["exact_returns"]["count"] == 0
+                    && report["exact_returns"]["ended_by"]["stage"] == "fabric_loader_reached",
+                format!(
+                    "fabric_loader_reached={}, exact_returns={}",
+                    report["fabric_loader_reached"], report["exact_returns"]
+                ),
+            );
+        }
+    }
+
+    // B4 + NB5: Mixin plugin reaching loader during selection caps exact_returns at 0, even with
+    // empty entrypoints.
+    let cfg = json!({
+        "required": true,
+        "package": "demo.mixins",
+        "compatibilityLevel": "JAVA_21",
+        "plugin": "demo.ReachPlugin",
+        "mixins": []
+    })
+    .to_string()
+    .into_bytes();
+    let sel_with_ep = launch_jar(
+        "fc-sel-ep.jar",
+        json!({"schemaVersion": 1, "id": "selreach", "version": "1",
+               "mixins": ["selreach.mixins.json"],
+               "entrypoints": {"preLaunch": ["demo.FailClosed::noop"]}}),
+        vec![("selreach.mixins.json", cfg.clone())],
+    );
+    check(
+        "B4.selectionReachWithEp",
+        sel_with_ep["fabric_loader_reached"]["entrypoints_from"] == 0
+            && sel_with_ep["exact_returns"]["count"] == 0
+            && sel_with_ep["exact_returns"]["ended_by"]["stage"] == "fabric_loader_reached",
+        format!(
+            "fabric_loader_reached={}, exact_returns={}",
+            sel_with_ep["fabric_loader_reached"], sel_with_ep["exact_returns"]
+        ),
+    );
+    let abort_cfg = json!({
+        "required": true,
+        "package": "demo.mixins",
+        "compatibilityLevel": "JAVA_21",
+        "plugin": "demo.ReachAbortPlugin",
+        "mixins": []
+    })
+    .to_string()
+    .into_bytes();
+    let sel_abort = launch_jar(
+        "fc-sel-abort.jar",
+        json!({"schemaVersion": 1, "id": "selreachabort", "version": "1",
+               "mixins": ["selabort.mixins.json"],
+               "entrypoints": {"preLaunch": ["demo.FailClosed::noop"]}}),
+        vec![("selabort.mixins.json", abort_cfg)],
+    );
+    check(
+        "NB5.selectionReachEarlyAbort",
+        sel_abort["fabric_loader_reached"]["entrypoints_from"] == 0
+            && sel_abort["exact_returns"]["count"] == 0
+            && sel_abort["exact_returns"]["ended_by"]["stage"] == "fabric_loader_reached",
+        format!(
+            "fabric_loader_reached={}, exact_returns={}",
+            sel_abort["fabric_loader_reached"], sel_abort["exact_returns"]
+        ),
+    );
+
+    assert!(
+        failures.is_empty(),
+        "{} fail-closed checks failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+const REACH_PLUGIN_FIXTURE: &str = r##"package demo;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+public class ReachPlugin implements IMixinConfigPlugin {
+    @Override public void onLoad(String mixinPackage) {
+        try { ReachPlugin.class.getClassLoader().getClass().getDeclaredField("delegate"); }
+        catch (NoSuchFieldException ignored) {}
+    }
+    @Override public String getRefMapperConfig() { return null; }
+    @Override public boolean shouldApplyMixin(String t, String m) { return true; }
+    @Override public void acceptTargets(Set<String> my, Set<String> other) {}
+    @Override public List<String> getMixins() { return null; }
+    @Override public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    @Override public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}
+"##;
+
+const REACH_ABORT_PLUGIN_FIXTURE: &str = r##"package demo;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+public class ReachAbortPlugin implements IMixinConfigPlugin {
+    @Override public void onLoad(String mixinPackage) {
+        try { ReachAbortPlugin.class.getClassLoader().getClass().getDeclaredField("delegate"); }
+        catch (NoSuchFieldException ignored) {}
+        throw new IllegalStateException("abort during selection after loader reach");
+    }
+    @Override public String getRefMapperConfig() { return null; }
+    @Override public boolean shouldApplyMixin(String t, String m) { return true; }
+    @Override public void acceptTargets(Set<String> my, Set<String> other) {}
+    @Override public List<String> getMixins() { return null; }
+    @Override public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    @Override public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}
+"##;
+
+const EMIT_UNKNOWN_BSM: &str = r##"import java.lang.classfile.*;
+import java.lang.constant.*;
+import java.nio.file.*;
+import static java.lang.constant.ConstantDescs.*;
+public class EmitUnknownBsm {
+    public static void main(String[] args) throws Exception {
+        ClassDesc self = ClassDesc.of("demo.UnknownBsm");
+        ClassDesc utils = ClassDesc.of("org.apache.commons.lang3.reflect.InheritanceUtils");
+        DirectMethodHandleDesc bsm = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC, self, "bsm",
+                MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_MethodHandle));
+        DirectMethodHandleDesc target = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC, utils, "distance",
+                MethodTypeDesc.of(CD_int, CD_Class, CD_Class));
+        byte[] bytes = ClassFile.of().build(self, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("bsm", bsm.invocationType(),
+                    ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, code -> {
+                code.new_(ClassDesc.of("java.lang.invoke.ConstantCallSite")).dup()
+                    .aload(3)
+                    .invokespecial(ClassDesc.of("java.lang.invoke.ConstantCallSite"), "<init>",
+                            MethodTypeDesc.of(CD_void, CD_MethodHandle))
+                    .areturn();
+            });
+            cb.withMethodBody("call", MethodTypeDesc.of(CD_int, CD_Class, CD_Class),
+                    ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, code -> {
+                code.aload(0).aload(1)
+                    .invokedynamic(DynamicCallSiteDesc.of(bsm, "go",
+                            MethodTypeDesc.of(CD_int, CD_Class, CD_Class), target))
+                    .ireturn();
+            });
+        });
+        Files.write(Path.of(args[0]), bytes);
+    }
+}
+"##;
+
+const FAIL_CLOSED_FIXTURE: &str = r##"package demo;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Ordering;
+import com.google.common.reflect.TypeToken;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonNull;
+import com.google.gson.internal.LinkedTreeMap;
+import java.io.Serializable;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import org.apache.commons.lang3.ObjectUtils;
+import org.apache.commons.lang3.builder.ReflectionToStringBuilder;
+import org.apache.commons.lang3.builder.ToStringBuilder;
+import org.apache.commons.lang3.builder.ToStringStyle;
+import org.apache.commons.lang3.reflect.InheritanceUtils;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Label;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.analysis.Analyzer;
+import org.objectweb.asm.tree.analysis.BasicValue;
+import org.objectweb.asm.tree.analysis.SimpleVerifier;
+public class FailClosed {
+    static final ClassLoader LOADER = FailClosed.class.getClassLoader();
+    static final String KNOT = "net/fabricmc/loader/impl/launch/knot/KnotClassLoader";
+    static final String ACCESS = "net/fabricmc/loader/impl/launch/knot/KnotClassDelegate$ClassLoaderAccess";
+
+    interface SerDist extends Serializable { int dist(Class<?> a, Class<?> b); }
+    interface SerUpdater extends Serializable { AtomicReferenceFieldUpdater<?, ?> make(Class<?> t, Class<?> v, String f); }
+    interface SerJson extends Serializable { String write(Object o); }
+    interface SerEvent extends Serializable { EventObject make(Object o); }
+    interface BaseFn<T> extends Serializable { Object run(T a, T b); }
+    interface SubFn extends BaseFn<Class<?>> { Integer run(Class<?> a, Class<?> b); }
+    interface PlainDist { int dist(Class<?> a, Class<?> b); }
+
+    public static class Holder { public ClassLoader loader = LOADER; }
+    public static class StaticHolder {
+        public static ClassLoader loader = LOADER;
+        public int x = 1;
+    }
+    public enum EnumHolder {
+        ONE;
+        public final ClassLoader loader = LOADER;
+    }
+    static final class CommonCw extends ClassWriter {
+        CommonCw() { super(0); }
+        String common(String a, String b) { return getCommonSuperClass(a, b); }
+    }
+    static final class SubVerifier extends SimpleVerifier {
+        SubVerifier() { super(Opcodes.ASM9, null, null, null, false); }
+        org.objectweb.asm.Type sup(org.objectweb.asm.Type t) { return getSuperClass(t); }
+    }
+
+    public static void noop() {}
+
+    // B1
+    public static void serDist() {
+        SerDist d = InheritanceUtils::distance;
+        d.dist(LOADER.getClass(), ClassLoader.class);
+    }
+    public static void serUpdater() {
+        SerUpdater u = AtomicReferenceFieldUpdater::newUpdater;
+        try { u.make(LOADER.getClass(), Object.class, "delegate"); } catch (RuntimeException ignored) {}
+    }
+    public static void serMarker() {
+        SerDist d = (SerDist & Cloneable) InheritanceUtils::distance;
+        d.dist(LOADER.getClass(), ClassLoader.class);
+    }
+    @SuppressWarnings("unchecked")
+    public static void serBridge() {
+        SubFn f = InheritanceUtils::distance;
+        ((BaseFn<Class<?>>) f).run(LOADER.getClass(), ClassLoader.class);
+    }
+    public static void serBound() {
+        SerJson j = new Gson()::toJson;
+        try { j.write(new Holder()); } catch (RuntimeException ignored) {}
+    }
+    public static void serEvent() {
+        SerEvent e = EventObject::new;
+        e.make(LOADER);
+    }
+    public static void modIfaceNonSer() {
+        PlainDist d = InheritanceUtils::distance;
+        d.dist(LOADER.getClass(), ClassLoader.class);
+    }
+    public static void unknownBootstrap() {
+        UnknownBsm.call(LOADER.getClass(), ClassLoader.class);
+    }
+
+    // B2
+    public static void verifierSetLoader() {
+        SimpleVerifier v = new SimpleVerifier();
+        v.setClassLoader(LOADER);
+    }
+    public static void verifierSubGetSuper() {
+        SubVerifier v = new SubVerifier();
+        v.sup(org.objectweb.asm.Type.getObjectType(KNOT));
+    }
+    public static void verifierSubSetAndGetSuper() {
+        SubVerifier v = new SubVerifier();
+        v.setClassLoader(LOADER);
+        v.sup(org.objectweb.asm.Type.getObjectType(KNOT));
+    }
+    private static void emitMerged(String t1, String t2) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "demo/Gen", null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "m",
+                "(ZL" + t1 + ";L" + t2 + ";)Ljava/lang/Object;", null, null);
+        mv.visitCode();
+        Label l1 = new Label(), l2 = new Label();
+        mv.visitVarInsn(Opcodes.ILOAD, 0);
+        mv.visitJumpInsn(Opcodes.IFEQ, l1);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitJumpInsn(Opcodes.GOTO, l2);
+        mv.visitLabel(l1);
+        mv.visitVarInsn(Opcodes.ALOAD, 2);
+        mv.visitLabel(l2);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        cw.toByteArray();
+    }
+    public static void plainCwComputeFramesKnot() {
+        emitMerged(KNOT, ACCESS);
+    }
+    public static void plainCwComputeFramesGson() {
+        emitMerged("com/google/gson/JsonObject", "com/google/gson/JsonArray");
+    }
+    public static void plainCwSetFlags() {
+        ClassWriter cw = new ClassWriter(0);
+        cw.setFlags(ClassWriter.COMPUTE_FRAMES);
+    }
+    public static void plainVerifierGson() {
+        SimpleVerifier v = new SimpleVerifier();
+        v.merge(new BasicValue(org.objectweb.asm.Type.getObjectType("com/google/gson/JsonObject")),
+                new BasicValue(org.objectweb.asm.Type.getObjectType("com/google/gson/JsonArray")));
+    }
+    public static void subCwKnotAccess() {
+        new CommonCw().common(KNOT, ACCESS);
+    }
+    public static void analyzerSimpleVerifier() throws Exception {
+        MethodNode mn = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "f", "()V", null, null);
+        mn.visitInsn(Opcodes.RETURN);
+        mn.maxStack = 1;
+        mn.maxLocals = 0;
+        new Analyzer<>(new SimpleVerifier()).analyze("demo/Gen", mn);
+    }
+
+    // B3
+    public static void staticHolderGsonTransient() {
+        StaticHolder.loader = LOADER;
+        try { new GsonBuilder().excludeFieldsWithModifiers(Modifier.TRANSIENT).create().toJson(new StaticHolder()); }
+        catch (RuntimeException ignored) {}
+    }
+    public static void staticHolderGsonZero() {
+        StaticHolder.loader = LOADER;
+        try { new GsonBuilder().excludeFieldsWithModifiers(0).create().toJson(new StaticHolder()); }
+        catch (RuntimeException ignored) {}
+    }
+    public static void staticHolderToString() {
+        StaticHolder.loader = LOADER;
+        try { ReflectionToStringBuilder.toString(new StaticHolder(), ToStringStyle.SHORT_PREFIX_STYLE, false, true); }
+        catch (RuntimeException ignored) {}
+    }
+    public static void atomicArrayGson() {
+        AtomicReferenceArray<Object> ara = new AtomicReferenceArray<>(1);
+        ara.set(0, LOADER);
+        try { new Gson().toJson(ara); } catch (RuntimeException ignored) {}
+    }
+    public static void atomicArrayToString() {
+        AtomicReferenceArray<Object> ara = new AtomicReferenceArray<>(1);
+        ara.set(0, LOADER);
+        try { ToStringBuilder.reflectionToString(ara, ToStringStyle.SHORT_PREFIX_STYLE); }
+        catch (RuntimeException ignored) {}
+    }
+    public static void paramTypeToken() {
+        ParameterizedType pt = new ParameterizedType() {
+            public Type[] getActualTypeArguments() { return new Type[0]; }
+            public Type getRawType() { return LOADER.getClass(); }
+            public Type getOwnerType() { return null; }
+        };
+        TypeToken.of(pt).getTypes().classes().rawTypes();
+    }
+    public static void deepArray() {
+        Object cur = LOADER;
+        for (int i = 0; i < 10; i++) cur = new Object[] { cur };
+        ObjectUtils.firstNonNull(new Object[] { cur });
+    }
+    public static void unknownJdkHolder() {
+        try { new Gson().toJson(new java.util.concurrent.CompletableFuture<>()); } catch (RuntimeException ignored) {}
+    }
+    public static void enumHolder() {
+        try { ReflectionToStringBuilder.toString(EnumHolder.ONE, ToStringStyle.SHORT_PREFIX_STYLE); }
+        catch (RuntimeException ignored) {}
+    }
+    public static void objectsCompare() {
+        Objects.compare(LOADER.getClass(), ClassLoader.class, Ordering.usingToString());
+    }
+    public static void objectEquals() {
+        Object libObj = JsonNull.INSTANCE;
+        libObj.equals(LOADER);
+    }
+    public static void objectsEquals() {
+        Objects.equals(JsonNull.INSTANCE, LOADER);
+    }
+    public static void optionalCallback() {
+        Optional.of(LOADER).filter(com.google.common.base.Predicates.equalTo(JsonNull.INSTANCE));
+    }
+    public static void listAddOpaque() {
+        List<Object> list = new ArrayList<>();
+        list.add(LOADER);
+    }
+    public static void mapLibraryOpaque() {
+        Map<Object, Object> map = new LinkedTreeMap<>();
+        try { map.put(LOADER, "x"); } catch (ClassCastException ignored) {}
+    }
+    public static void methodTypeSmuggle() {
+        MethodType mt = MethodType.methodType(LOADER.getClass());
+        ObjectUtils.firstNonNull(mt);
+    }
+    public static void customLoggerProxy() {
+        org.slf4j.Logger proxy = (org.slf4j.Logger) Proxy.newProxyInstance(
+                LOADER, new Class<?>[] { org.slf4j.Logger.class }, (p, m, a) -> null);
+        proxy.info("{}", LOADER);
+    }
+
+    // NB1
+    public static void annotatedElementView() {
+        ((AnnotatedElement) LOADER.getClass()).getDeclaredAnnotations();
+    }
+    public static void genericDeclarationView() {
+        ((GenericDeclaration) LOADER.getClass()).getTypeParameters();
+    }
+
+    // B5 (Finding 3)
+    public static void walkLibraryFrame() {
+        Lists.transform(new ArrayList<>(List.of(1)), x -> {
+            StackWalker.getInstance().walk(s -> s.limit(2).map(f -> f.toStackTraceElement().getClassLoaderName()).toList());
+            return x;
+        }).get(0);
+    }
 }
 "##;

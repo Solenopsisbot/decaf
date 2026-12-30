@@ -400,6 +400,9 @@ public final class Lambdas {
                     originalTarget, null, null, fresh, false, false, null);
         } else {
             MethodHandleInfo info = caller.revealDirect((MethodHandle) original[1]);
+            // Fail-closed: every LambdaMetafactory/altMetafactory call site passes through here.
+            // If an unwrapped non-mod watched target ever arrives without a forwarder, count it.
+            decaf.rt.sandbox.RealLoads.checkUnwrappedLambda(info);
             site = new Site(owners, source, siteIndex, factoryType.returnType().getName(),
                     info.getDeclaringClass().getName(), info.getName(),
                     info.getMethodType().toMethodDescriptorString(), fresh,

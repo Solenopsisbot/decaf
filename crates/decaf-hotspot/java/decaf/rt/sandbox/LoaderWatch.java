@@ -25,6 +25,11 @@ final class LoaderWatch {
     private static final ClassDesc REAL_LOADS = ClassDesc.of("decaf.rt.sandbox.RealLoads");
     private static final MethodTypeDesc SEEN = MethodTypeDesc.of(CD_void, CD_Object, CD_String);
     private static final MethodTypeDesc SEEN_BY = MethodTypeDesc.of(CD_void, CD_Object, CD_Object, CD_String);
+    private static final MethodTypeDesc SEEN2_BY = MethodTypeDesc.of(CD_void, CD_Object, CD_Object, CD_Object, CD_String);
+    private static final MethodTypeDesc SEEN3_BY = MethodTypeDesc.of(CD_void,
+            CD_Object, CD_Object, CD_Object, CD_Object, CD_String);
+    private static final MethodTypeDesc SEEN4_BY = MethodTypeDesc.of(CD_void,
+            CD_Object, CD_Object, CD_Object, CD_Object, CD_Object, CD_String);
     private static final MethodTypeDesc INVOKED = MethodTypeDesc.of(CD_void,
             ClassDesc.of("java.lang.reflect.Method"), CD_Object, CD_Object.arrayType());
 
@@ -33,72 +38,86 @@ final class LoaderWatch {
         return owner.equals("java/lang/reflect/Method") && name.equals("invoke");
     }
 
-    /** The types the mod loader, or its class, is an instance of. */
+    /** The types the mod loader, or its class, or a {@code MethodType} naming it, is an instance of. */
     private static final Set<String> HOLDS = Set.of("java/lang/Object", "java/lang/ClassLoader",
             "java/security/SecureClassLoader", Policy.KNOT_SUPERCLASS, "java/lang/Class",
             "java/lang/reflect/AnnotatedElement", "java/lang/reflect/Type",
             "java/lang/reflect/GenericDeclaration", "java/io/Serializable", "java/lang/constant/Constable",
-            "java/lang/invoke/TypeDescriptor", "java/lang/invoke/TypeDescriptor$OfField");
-
-    /**
-     * JDK types that only store, hand back, compare and hash what they are given. Exact names: the
-     * field updaters beside {@code AtomicReference} inspect the class they are given.
-     */
-    private static final Set<String> OPAQUE = Set.of("java/util/Collection", "java/util/SequencedCollection",
-            "java/util/List", "java/util/Set", "java/util/Map", "java/util/Map$Entry", "java/util/Queue",
-            "java/util/Deque", "java/util/Iterator", "java/util/ArrayList", "java/util/LinkedList",
-            "java/util/ArrayDeque", "java/util/HashSet", "java/util/LinkedHashSet", "java/util/TreeSet",
-            "java/util/HashMap", "java/util/LinkedHashMap", "java/util/IdentityHashMap",
-            "java/util/WeakHashMap", "java/util/TreeMap", "java/util/Optional", "java/util/Arrays",
-            "java/util/Collections", "java/util/concurrent/ConcurrentHashMap",
-            "java/util/concurrent/ConcurrentMap", "java/util/concurrent/CopyOnWriteArrayList",
-            "java/util/concurrent/CopyOnWriteArraySet", "java/util/concurrent/ConcurrentLinkedQueue",
-            "java/util/concurrent/ConcurrentLinkedDeque", "java/util/concurrent/LinkedBlockingQueue",
-            "java/util/concurrent/atomic/AtomicReference", "java/util/concurrent/atomic/AtomicReferenceArray",
-            "java/lang/ref/Reference", "java/lang/ref/WeakReference", "java/lang/ref/SoftReference",
-            "java/lang/ref/PhantomReference", "java/lang/ThreadLocal", "java/lang/InheritableThreadLocal",
-            "java/util/stream/Stream");
+            "java/lang/invoke/TypeDescriptor", "java/lang/invoke/TypeDescriptor$OfField",
+            "java/lang/invoke/MethodType");
 
     /**
      * Libraries that read the fields of an object they are given: what the object holds is handed
-     * to them too.
+     * to them too. JSON AST nodes, parsers and character streams do not reflect on Java fields.
      */
     static boolean readsFields(String owner) {
-        return owner.startsWith("com/google/gson/") || owner.startsWith("org/apache/commons/lang3/builder/")
+        return owner.equals("com/google/gson/Gson")
+                || owner.equals("com/google/gson/TypeAdapter")
+                || owner.equals("com/google/gson/TypeAdapterFactory")
+                || owner.equals("com/google/gson/reflect/TypeToken")
+                || owner.startsWith("com/google/gson/internal/bind/")
+                || owner.startsWith("org/apache/commons/lang3/builder/")
                 || owner.startsWith("org/apache/commons/lang3/reflect/")
                 || owner.startsWith("com/electronwill/nightconfig/core/conversion/")
                 || owner.startsWith("com/electronwill/nightconfig/core/serde/")
                 || owner.equals("java/io/ObjectOutputStream");
     }
 
+    /** Parameter types that are I/O sinks/sources or JSON AST nodes, never reflected for Java fields. */
+    private static boolean ioOrJsonParameter(String element) {
+        return element.equals("java/io/Reader") || element.equals("java/io/Writer")
+                || element.equals("java/lang/Appendable")
+                || element.equals("com/google/gson/stream/JsonReader")
+                || element.equals("com/google/gson/stream/JsonWriter")
+                || element.equals("com/google/gson/JsonElement")
+                || element.equals("com/google/gson/JsonObject")
+                || element.equals("com/google/gson/JsonArray")
+                || element.equals("com/google/gson/JsonPrimitive")
+                || element.equals("com/google/gson/JsonNull");
+    }
+
     /**
-     * Members whose answer, given Decaf's loader, is the one Knot's gives, or whose difference is
-     * handled elsewhere: {@link Policy#loaderState}, the Class members ({@link RealLoads#loaderShape})
-     * and the loader's resources ({@code docs/hotspot/fabric.md}, "Not covered").
+     * Members whose answer, given Decaf's loader, is provably the one Knot's gives and that cannot
+     * hand the loader or its class onward (no callbacks, comparators, {@code equals} dispatch, or
+     * library interface dispatch). Every entry here has a test against Knot.
      */
     static boolean exact(String owner, String name) {
-        if (OPAQUE.contains(owner)) return true;
         return switch (owner) {
-            case "java/lang/Object", "java/util/Objects", "java/lang/invoke/MethodType" -> true;
-            case "java/lang/String" -> name.equals("valueOf") || name.equals("format")
-                    || name.equals("formatted") || name.equals("join");
+            case "java/lang/Object" -> name.equals("getClass") || name.equals("hashCode") || name.equals("toString");
+            case "java/util/Objects" -> switch (name) {
+                case "requireNonNull", "requireNonNullElse", "isNull", "nonNull",
+                        "toString", "toIdentityString", "hashCode", "hash" -> true;
+                default -> false;
+            };
+            case "java/lang/invoke/MethodType" -> true;
+            case "java/lang/String" -> name.equals("valueOf") || name.equals("format") || name.equals("formatted");
             case "java/lang/StringBuilder", "java/lang/StringBuffer" -> name.equals("append") || name.equals("insert");
             case "java/lang/System" -> name.equals("identityHashCode") || name.equals("arraycopy");
-            case "java/io/PrintStream", "java/io/PrintWriter" -> name.equals("print") || name.equals("println")
-                    || name.equals("printf") || name.equals("format") || name.equals("append");
             case "java/lang/ClassLoader", "java/security/SecureClassLoader", Policy.KNOT_SUPERCLASS -> switch (name) {
-                case "<init>", "loadClass", "getName", "toString", "equals", "hashCode", "getParent",
+                case "<init>", "loadClass", "getName", "toString", "hashCode", "getParent",
                         "getUnnamedModule", "isRegisteredAsParallelCapable", "getResource", "getResources",
                         "getResourceAsStream", "resources", "getSystemClassLoader", "getPlatformClassLoader",
                         "getSystemResource", "getSystemResources", "getSystemResourceAsStream" -> true;
                 default -> Policy.loaderState("java/lang/ClassLoader", name);
             };
             case "java/lang/Class" -> name.equals("forName") || name.equals("isInstance")
-                    || name.equals("isAssignableFrom") || name.equals("cast") || name.equals("asSubclass");
+                    || name.equals("isAssignableFrom") || name.equals("cast");
             case "java/lang/Thread" -> name.equals("setContextClassLoader") || name.equals("holdsLock");
             case "java/lang/reflect/Proxy" -> name.equals("newProxyInstance") || name.equals("getProxyClass");
             case "java/util/ServiceLoader" -> name.equals("load");
-            case "org/objectweb/asm/tree/analysis/SimpleVerifier" -> name.equals("setClassLoader");
+            default -> false;
+        };
+    }
+
+    /**
+     * Formatting/logging members that are exact ONLY when the runtime receiver is the exact JDK or
+     * pinned logger class (never a library subclass or custom implementation). Checked in
+     * {@link RealLoads#exactReceiverCall}.
+     */
+    static boolean exactReceiverMember(String owner, String name) {
+        return switch (owner) {
+            case "java/io/PrintStream", "java/io/PrintWriter" -> name.equals("print") || name.equals("println")
+                    || name.equals("printf") || name.equals("format") || name.equals("append");
             case "org/slf4j/Logger", "org/apache/logging/log4j/Logger", "java/util/logging/Logger" -> switch (name) {
                 case "trace", "debug", "info", "warn", "error", "fatal", "log", "printf" -> true;
                 default -> false;
@@ -119,8 +138,10 @@ final class LoaderWatch {
         boolean[] watch = new boolean[type.parameterCount() + 1];
         boolean any = false;
         // A constructor's receiver is not an object yet. A Class receiver is the boundary's.
+        // Type/AnnotatedElement/GenericDeclaration views only skip methods that are both exact and
+        // not guarded by pluginGameClassShape (i.e. Type#getTypeName).
         if (!isStatic && !name.equals("<init>") && HOLDS.contains(owner) && !owner.equals("java/lang/Class")
-                && !(typeView(owner) && Policy.serviceClassExact(name))) {
+                && !(typeView(owner) && Policy.serviceClassExact(name) && !Policy.pluginGameClassShape(name))) {
             watch[0] = any = true;
         }
         for (int p = 0; p < type.parameterCount(); p++) {
@@ -128,7 +149,7 @@ final class LoaderWatch {
             String element = parameter.substring(parameter.lastIndexOf('[') + 1);
             if (element.length() < 2) continue;
             element = element.substring(1, element.length() - 1);
-            if (!HOLDS.contains(element) && !reads) continue;
+            if (!HOLDS.contains(element) && (!reads || ioOrJsonParameter(element))) continue;
             // A library's lookup of a class by name asks the loader what `loadClass` answers.
             if (element.equals("java/lang/ClassLoader") && LibraryPolicy.classLookup(owner, name, descriptor)) continue;
             watch[p + 1] = any = true;
@@ -156,38 +177,230 @@ final class LoaderWatch {
         else code.aload(receiver).ldc(key).invokestatic(REAL_LOADS, look + "By", SEEN_BY);
     }
 
+    /** Reusable per-method scratch locals so watch instrumentation never balloons local slots past 255. */
+    private static final class ScratchPool {
+        final CodeBuilder builder;
+        int receiver = -1;
+        final int[][] byKind = new int[5][];
+        final int[] sizes = new int[5];
+
+        ScratchPool(CodeBuilder builder) {
+            this.builder = builder;
+            for (int i = 0; i < 5; i++) byKind[i] = new int[8];
+        }
+
+        int receiverSlot() {
+            if (receiver < 0) receiver = builder.allocateLocal(TypeKind.REFERENCE);
+            return receiver;
+        }
+
+        int slot(TypeKind kind, int index) {
+            int bucket = switch (kind) {
+                case REFERENCE -> 0;
+                case LONG -> 1;
+                case FLOAT -> 2;
+                case DOUBLE -> 3;
+                default -> 4;
+            };
+            TypeKind allocKind = bucket == 4 ? TypeKind.INT : kind;
+            while (sizes[bucket] <= index) {
+                if (sizes[bucket] == byKind[bucket].length) {
+                    byKind[bucket] = java.util.Arrays.copyOf(byKind[bucket], byKind[bucket].length * 2);
+                }
+                byKind[bucket][sizes[bucket]++] = builder.allocateLocal(allocKind);
+            }
+            return byKind[bucket][index];
+        }
+    }
+
+    private static final ThreadLocal<ScratchPool> SCRATCH = new ThreadLocal<>();
+
+    /** Clear per-method scratch local cache when a class rewrite finishes. */
+    static void clearScratch() {
+        SCRATCH.remove();
+    }
+
+    private static ScratchPool scratch(CodeBuilder code) {
+        ScratchPool pool = SCRATCH.get();
+        if (pool == null || pool.builder != code) {
+            pool = new ScratchPool(code);
+            SCRATCH.set(pool);
+        }
+        return pool;
+    }
+
+    private static String batchStaticName(int arity, boolean reads, boolean counted) {
+        String prefix = counted ? "seenCounted" : "seen";
+        String suffix = reads ? "Inside" : "";
+        return switch (arity) {
+            case 1 -> prefix + suffix;
+            case 2 -> prefix + "2Static" + suffix;
+            case 3 -> prefix + "3Static" + suffix;
+            default -> prefix + "4Static" + suffix;
+        };
+    }
+
+    private static MethodTypeDesc batchStaticDesc(int arity) {
+        return switch (arity) {
+            case 1 -> SEEN;
+            case 2 -> SEEN_BY;
+            case 3 -> SEEN2_BY;
+            default -> SEEN3_BY;
+        };
+    }
+
+    private static String batchByName(int arity, boolean reads, boolean counted) {
+        if (counted) return batchStaticName(arity, reads, true);
+        String suffix = reads ? "InsideBy" : "By";
+        return switch (arity) {
+            case 1 -> "seen1" + suffix;
+            case 2 -> "seen2" + suffix;
+            case 3 -> "seen3" + suffix;
+            default -> "seen4" + suffix;
+        };
+    }
+
+    private static MethodTypeDesc batchByDesc(int arity, boolean counted) {
+        if (counted) return batchStaticDesc(arity);
+        return switch (arity) {
+            case 1 -> SEEN_BY;
+            case 2 -> SEEN2_BY;
+            case 3 -> SEEN3_BY;
+            default -> SEEN4_BY;
+        };
+    }
+
     /** With the operands of {@code call} on the stack, look at those {@code watch} names. */
     static void check(CodeBuilder code, InvokeInstruction call, String owner, boolean[] watch, boolean counted) {
         String key = owner + "#" + call.name().stringValue() + call.type().stringValue();
         MethodTypeDesc type = call.typeSymbol();
         if (reflective(owner, call.name().stringValue())) {
-            int arguments = code.allocateLocal(TypeKind.REFERENCE);
-            int target = code.allocateLocal(TypeKind.REFERENCE);
+            ScratchPool pool = scratch(code);
+            int arguments = pool.slot(TypeKind.REFERENCE, 0);
+            int target = pool.slot(TypeKind.REFERENCE, 1);
             code.astore(arguments).astore(target).dup().aload(target).aload(arguments)
                     .invokestatic(REAL_LOADS, "invoked", INVOKED).aload(target).aload(arguments);
             return;
         }
         int count = type.parameterCount();
         boolean dispatched = call.opcode() == Opcode.INVOKEVIRTUAL || call.opcode() == Opcode.INVOKEINTERFACE;
-        // The deepest operand looked at; what lies above it waits in locals. A dispatched call's
-        // receiver is read for its parameters too.
-        int first = 0;
-        while (!dispatched && !watch[first]) first++;
+        boolean reads = readsFields(owner);
+        // Compact 0-local paths for the common 0-arg, 1-arg, and 2-arg call shapes.
+        if (count == 0 && watch[0]) {
+            String method = (counted || !dispatched) ? batchStaticName(1, reads, counted)
+                    : (reads ? "seenInsideBySelf" : "seenBySelf");
+            code.dup().ldc(key).invokestatic(REAL_LOADS, method, SEEN);
+            return;
+        }
+        if (!dispatched && !watch[0] && count == 1 && watch[1]
+                && TypeKind.from(type.parameterType(0)) == TypeKind.REFERENCE) {
+            look(code, owner, key, -1, counted);
+            return;
+        }
+        if (!dispatched && !watch[0] && count == 2 && watch[1] && watch[2]
+                && TypeKind.from(type.parameterType(0)) == TypeKind.REFERENCE
+                && TypeKind.from(type.parameterType(1)) == TypeKind.REFERENCE) {
+            code.dup2().ldc(key).invokestatic(REAL_LOADS, batchStaticName(2, reads, counted), SEEN_BY);
+            return;
+        }
+        if (dispatched && count == 1 && TypeKind.from(type.parameterType(0)) == TypeKind.REFERENCE) {
+            if (!watch[0] && watch[1]) {
+                String method = counted ? (reads ? "seen1CountedInside" : "seen1Counted")
+                        : (reads ? "seen1InsideBy" : "seen1By");
+                code.dup2().ldc(key).invokestatic(REAL_LOADS, method, SEEN_BY);
+                return;
+            }
+            if (watch[0] && watch[1]) {
+                String method = counted ? (reads ? "seen1BothCountedInside" : "seen1BothCounted")
+                        : (reads ? "seen1BothInsideBy" : "seen1BothBy");
+                code.dup2().ldc(key).invokestatic(REAL_LOADS, method, SEEN_BY);
+                return;
+            }
+            if (watch[0] && !watch[1]) {
+                String method = counted ? (reads ? "seen0CountedInside" : "seen0Counted")
+                        : (reads ? "seen0InsideBy" : "seen0By");
+                code.dup2().ldc(key).invokestatic(REAL_LOADS, method, SEEN_BY);
+                return;
+            }
+        }
+        // Only the topmost (last) parameter is watched on a non-dispatched call: 0 locals.
+        if (!dispatched && count >= 2 && watch[count]
+                && TypeKind.from(type.parameterType(count - 1)) == TypeKind.REFERENCE) {
+            boolean onlyLast = true;
+            for (int p = 0; p < count; p++) {
+                if (watch[p]) {
+                    onlyLast = false;
+                    break;
+                }
+            }
+            if (onlyLast) {
+                look(code, owner, key, -1, counted);
+                return;
+            }
+        }
+        ScratchPool pool = scratch(code);
+        if (dispatched && count == 2 && !watch[0] && watch[1] && watch[2]
+                && TypeKind.from(type.parameterType(0)) == TypeKind.REFERENCE
+                && TypeKind.from(type.parameterType(1)) == TypeKind.REFERENCE) {
+            int s0 = pool.slot(TypeKind.REFERENCE, 0);
+            int s1 = pool.slot(TypeKind.REFERENCE, 1);
+            String method = counted ? (reads ? "seen2CountedInside" : "seen2Counted")
+                    : (reads ? "seen2InsideBy" : "seen2By");
+            code.astore(s1).astore(s0).dup().aload(s0).aload(s1).ldc(key)
+                    .invokestatic(REAL_LOADS, method, SEEN2_BY).aload(s0).aload(s1);
+            return;
+        }
+        // Spill from the deepest watched parameter upward into reused scratch locals, batching
+        // up to 4 watched operands per RealLoads call to keep huge <clinit> methods compact.
+        int firstParam = 0;
+        if (!dispatched && !watch[0]) {
+            while (firstParam < count && !watch[firstParam + 1]) firstParam++;
+        }
+        int[] kindUsed = new int[5];
         int[] slots = new int[count];
-        for (int p = count - 1; p >= first; p--) {
+        for (int p = count - 1; p >= firstParam; p--) {
             TypeKind kind = TypeKind.from(type.parameterType(p));
-            slots[p] = code.allocateLocal(kind);
-            code.storeLocal(kind, slots[p]);
+            int bucket = switch (kind) {
+                case REFERENCE -> 0;
+                case LONG -> 1;
+                case FLOAT -> 2;
+                case DOUBLE -> 3;
+                default -> 4;
+            };
+            slots[p] = pool.slot(kind, kindUsed[bucket]++);
+            code.storeLocal(bucket == 4 ? TypeKind.INT : kind, slots[p]);
         }
         int receiver = -1;
-        if (dispatched) {
-            receiver = code.allocateLocal(TypeKind.REFERENCE);
+        if (dispatched || watch[0]) {
+            receiver = pool.receiverSlot();
             code.dup().astore(receiver);
         }
-        if (watch[first]) look(code, owner, key, -1, counted);
-        for (int p = first; p < count; p++) {
-            code.loadLocal(TypeKind.from(type.parameterType(p)), slots[p]);
-            if (watch[p + 1]) look(code, owner, key, receiver, counted);
+        int[] watchedSlots = new int[count + 1];
+        int watchedCount = 0;
+        if (watch[0]) watchedSlots[watchedCount++] = receiver;
+        for (int p = firstParam; p < count; p++) {
+            if (watch[p + 1]) watchedSlots[watchedCount++] = slots[p];
+        }
+        int idx = 0;
+        while (idx < watchedCount) {
+            int chunk = Math.min(4, watchedCount - idx);
+            if (dispatched && !counted) {
+                code.aload(receiver);
+                for (int c = 0; c < chunk; c++) code.aload(watchedSlots[idx + c]);
+                code.ldc(key).invokestatic(REAL_LOADS, batchByName(chunk, reads, false), batchByDesc(chunk, false));
+            } else {
+                for (int c = 0; c < chunk; c++) code.aload(watchedSlots[idx + c]);
+                code.ldc(key).invokestatic(REAL_LOADS, batchStaticName(chunk, reads, counted), batchStaticDesc(chunk));
+            }
+            idx += chunk;
+        }
+        for (int p = firstParam; p < count; p++) {
+            TypeKind kind = TypeKind.from(type.parameterType(p));
+            TypeKind loadKind = switch (kind) {
+                case REFERENCE, LONG, FLOAT, DOUBLE -> kind;
+                default -> TypeKind.INT;
+            };
+            code.loadLocal(loadKind, slots[p]);
         }
     }
 
@@ -204,7 +417,7 @@ final class LoaderWatch {
             int operand = base + p;
             if (operand >= watch.length || !watch[operand]) continue;
             code.loadLocal(TypeKind.from(forwarder.parameterType(p)), code.parameterSlot(p));
-            look(code, owner, key, dispatched && operand != 0 ? code.parameterSlot(0) : -1, counted);
+            look(code, owner, key, dispatched ? code.parameterSlot(0) : -1, counted);
             code.pop();
         }
     }
