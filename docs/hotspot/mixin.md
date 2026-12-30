@@ -1046,7 +1046,8 @@ of Fabric Loader's, for the same reason as the service's. Decaf's runtime must c
   constructors, annotations, package, jar and resources beside it (`RealLoads.loaderShape`);
 - what the loader or its parent has defined so far, and the assertion settings (`Policy.loaderState`). A mod's own
   loader keeps its own answers;
-- a load of Knot's superclass or interface, which a cast or type test needs;
+- a load of Knot's superclass or interface, which a cast or type test needs, and a lookup of a class of the Loader's
+  launch packages that Decaf lacks;
 - a library's reflection that is handed the loader or its class, directly or in an array.
 
 `getParent` and a method handle on a counted member are refused, as before. A refusal ends the wait too.

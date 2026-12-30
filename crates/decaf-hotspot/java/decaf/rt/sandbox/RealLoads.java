@@ -49,6 +49,13 @@ public final class RealLoads {
     public static void absent(String internal, boolean client) {
         // The client's list of libraries is not known.
         if (client || serverLibrary(internal)) sign(DIFFERS, "a lookup of " + internal + ", which Decaf lacks");
+        if (launcher(internal)) Boundary.countInert(internal, "<load>", "()V");
+    }
+
+    /** The Loader's classes that a look at the mod loader leads to: Knot's own, and its superclass's package. */
+    private static boolean launcher(String internal) {
+        return internal.startsWith("net/fabricmc/loader/impl/launch/")
+                || internal.startsWith("net/fabricmc/loader/impl/mrj/");
     }
 
     static boolean serverLibrary(String internal) {

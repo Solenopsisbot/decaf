@@ -21654,7 +21654,10 @@ public class Main {
         ("reference", Some(format!("{class}getSuperclass"))),
         ("handle", Some(String::new())),
         ("named", Some(format!("{class}getDeclaredFields"))),
-        ("absent", Some(String::new())),
+        (
+            "absent",
+            Some(format!("{knot}KnotClassLoaderInterface#<load>")),
+        ),
         (
             "above",
             Some(format!("{knot}KnotClassDelegate$ClassLoaderAccess#<load>")),
