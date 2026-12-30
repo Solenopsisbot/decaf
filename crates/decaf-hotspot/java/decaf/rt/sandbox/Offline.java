@@ -240,7 +240,13 @@ final class Offline {
         return spec.startsWith("https:") ? HTTPS : HTTP;
     }
 
-    /** {@code url.openConnection()} by the JDK's own handler, which connects nothing; else null. */
+    /**
+     * {@code url.openConnection()} by the JDK's own handler, which connects nothing; else null.
+     *
+     * <p>Note: constructing a second {@code new URL(spec)} breaks {@code connection.getURL() == url}
+     * identity; do NOT add {@code getURL} to {@link #connectionMember} without preserving URL
+     * identity and handler safety.
+     */
     @SuppressWarnings("deprecation") // The parse of `new URL(String)`, which `URI.toURL` ends in too.
     static URLConnection open(URL url) {
         String spec = url.toExternalForm();

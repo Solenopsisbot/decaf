@@ -124,20 +124,6 @@ public final class Boundary {
 
     private static native int countBuilderWriteNative(Object builder, int present, String owner, String name, String desc);
 
-    /**
-     * {@code Math.random()} where {@code decaf.rt.ComparedNumbers} proved that the method only compares
-     * the number. It is counted as at any other site, and the host notes that no number came of it.
-     */
-    public static double comparedRandom() {
-        PluginCalls.counted("java/lang/Math#random()D");
-        if (countCompared("java/lang/Math", "random", "()D") == LATE_COUNT) {
-            throw decaf.rt.Refused.alreadyCounted("java/lang/Math#random()D: post-close count");
-        }
-        return 0.0;
-    }
-
-    private static native int countCompared(String owner, String name, String desc);
-
     /** {@link #count(String, String, String, int)} for a call whose operands were not classified: {@link #OTHER}. */
     static int count(String owner, String name, String desc) {
         return count(owner, name, desc, OTHER);
@@ -3009,7 +2995,10 @@ public final class Boundary {
             }
         }
 
-        /** The value of {@code getstatic}: an unknown one refuses here as it does there. */
+        /**
+         * The value of {@code getstatic}: refuses {@code null} (fail-closed), while a counted
+         * static field returns a non-null placeholder that passes through here and refuses on use.
+         */
         private static Object shimConstant(Field field, MethodHandle getter) throws Throwable {
             Object value = (Object) getter.invoke();
             if (value == null) throw Bridge.refuse("counted static field " + memberKey(field));

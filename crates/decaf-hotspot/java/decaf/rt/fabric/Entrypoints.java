@@ -66,6 +66,7 @@ public final class Entrypoints {
         decaf.rt.sandbox.JarRoots.reset();
         decaf.rt.sandbox.SystemProperties.reset();
         decaf.rt.sandbox.Boundary.reopenConsole();
+        decaf.rt.WorkerAnswers.reset();
     }
 
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
@@ -987,8 +988,8 @@ public final class Entrypoints {
                 && (!auditNeedsWeaver || fabric.weaving != null) && fabric.entityOwnerKnown(owner));
     }
 
-    private static boolean beaconAccessorRouted(String mixin) {
-        return Driver.loader instanceof FabricClassLoader fabric && fabric.beaconAccessorRouted(mixin);
+    private static boolean beaconAccessorsRouted(String target) {
+        return Driver.loader instanceof FabricClassLoader fabric && fabric.beaconAccessorsRouted(target);
     }
 
     private static boolean entityOwnerBounded(String owner) {

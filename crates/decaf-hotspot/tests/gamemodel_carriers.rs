@@ -10429,7 +10429,20 @@ public class Woods {{
         "#,
     );
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
-    assert_eq!(hotspot_counts(&report), [], "{report}");
+    assert_eq!(
+        hotspot_counts(&report),
+        [
+            (
+                "net/minecraft/world/level/block/state/properties/BlockSetType#register(Lnet/minecraft/world/level/block/state/properties/BlockSetType;)Lnet/minecraft/world/level/block/state/properties/BlockSetType;".to_owned(),
+                3
+            ),
+            (
+                "net/minecraft/world/level/block/state/properties/WoodType#register(Lnet/minecraft/world/level/block/state/properties/WoodType;)Lnet/minecraft/world/level/block/state/properties/WoodType;".to_owned(),
+                1
+            ),
+        ],
+        "{report}"
+    );
     for (name, body, member) in [
         // What the types map holds is asked of the game.
         (

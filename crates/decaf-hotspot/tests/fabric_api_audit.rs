@@ -2560,255 +2560,6 @@ public class Remainders {
     }
 }
 
-/// How [`remainder_cells`] departs from the shipped launch.
-enum RemainderCase {
-    Shipped,
-    /// The probe has a Mixin on `Item` with its own setter of the field.
-    RivalMixin,
-    /// The probe's access widener makes the field mutable.
-    MutableField,
-    /// One more newline in `bclib.mixins.common.json`.
-    ChangedConfig,
-}
-
-const BCLIB: &str = "org.betterx.bclib.BCLib";
-const REMAINDER_GET: &str = "net/minecraft/world/item/Item#bcl_craftingRemainingItem()Lnet/minecraft/world/item/ItemStackTemplate;";
-const REMAINDER_SET: &str = "net/minecraft/world/item/Item#bcl_setCraftingRemainingItem(Lnet/minecraft/world/item/ItemStackTemplate;)V";
-
-/// The real BCLib and WorldWeaver after Fabric API, with a probe whose main entrypoint is
-/// `fx.RemainderCellsMod::entry`. Mods start in the order of their ids, so `id` decides whether
-/// that is before or after BCLib. The probe reaches the natives through a class of the parent's.
-fn remainder_cells(id: &str, entry: &str, case: RemainderCase, client: bool) -> Value {
-    let mut i = inputs();
-    let mods = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
-    let mut bclib = mods.join("bclib-26.302.2.jar");
-    let wover = mods.join("worldweaver-26.302.2.jar");
-    let w = tempfile::tempdir().unwrap();
-    let work = w.path();
-    // Not `javac` above: the runtime's classes are newer than its release.
-    let compile = |cp: &str, sources: &[PathBuf], out: &Path| {
-        fs::create_dir_all(out).unwrap();
-        let output = Command::new("javac")
-            .args(["--release", "25", "-proc:none", "-cp", cp, "-d"])
-            .arg(out)
-            .args(sources)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-
-    let support = work.join("support");
-    let cells = write(
-        &work.join("support-src/fixture/RemainderCells.java"),
-        include_str!("fixtures/gamemixins/RemainderCells.java"),
-    );
-    compile(&i.cp, &[cells], &support);
-    i.cp.push_str(&format!(":{}", support.display()));
-
-    let mut meta = json!({
-        "schemaVersion": 1, "id": id, "version": "1", "depends": {"fabric-api": "*"},
-        "entrypoints": {"main": [format!("fx.RemainderCellsMod::{entry}")]},
-    });
-    let mut sources = vec![write(
-        &work.join("probe-src/fx/RemainderCellsMod.java"),
-        include_str!("fixtures/gamemixins/RemainderCellsMod.java"),
-    )];
-    let mut files = Vec::new();
-    match case {
-        RemainderCase::Shipped => {}
-        RemainderCase::RivalMixin => {
-            sources.push(write(
-                &work.join("probe-src/fx/mixin/Rival.java"),
-                r#"package fx.mixin;
-import net.minecraft.world.item.Item;
-import net.minecraft.world.item.ItemStackTemplate;
-import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Mutable;
-import org.spongepowered.asm.mixin.gen.Accessor;
-@Mixin(value = Item.class, remap = false)
-public interface Rival {
-    @Mutable @Accessor("craftingRemainingItem") void rival$set(ItemStackTemplate template);
-}"#,
-            ));
-            meta["mixins"] = json!(["fx.mixins.json"]);
-            files.push((
-                "fx.mixins.json".to_owned(),
-                json!({"required":true, "package":"fx.mixin",
-                    "compatibilityLevel":"JAVA_21", "mixins":["Rival"]})
-                .to_string()
-                .into_bytes(),
-            ));
-        }
-        RemainderCase::MutableField => {
-            meta["accessWidener"] = json!("fx.accesswidener");
-            files.push((
-                "fx.accesswidener".to_owned(),
-                b"accessWidener v2 official\nmutable field net/minecraft/world/item/Item craftingRemainingItem Lnet/minecraft/world/item/ItemStackTemplate;\n".to_vec(),
-            ));
-        }
-        RemainderCase::ChangedConfig => {
-            let mut archive = ZipArchive::new(fs::File::open(&bclib).unwrap()).unwrap();
-            let mut entries = Vec::new();
-            let mut changed = 0;
-            for index in 0..archive.len() {
-                let mut entry = archive.by_index(index).unwrap();
-                if entry.is_dir() {
-                    continue;
-                }
-                let name = entry.name().unwrap().into_owned();
-                let mut bytes = Vec::new();
-                entry.read_to_end(&mut bytes).unwrap();
-                if name == "bclib.mixins.common.json" {
-                    bytes.push(b'\n');
-                    changed += 1;
-                }
-                entries.push((name, bytes));
-            }
-            assert_eq!(changed, 1);
-            bclib = work.join("bclib-26.302.2.jar");
-            fs::write(&bclib, zip(entries)).unwrap();
-        }
-    }
-    let classes = work.join("probe-classes");
-    compile(&i.cp, &sources, &classes);
-    for path in walk(&classes) {
-        let name = path.strip_prefix(&classes).unwrap().to_str().unwrap();
-        files.push((name.to_owned(), fs::read(&path).unwrap()));
-    }
-    files.push(("fabric.mod.json".into(), meta.to_string().into_bytes()));
-    let probe = work.join("probe.jar");
-    fs::write(&probe, zip(files)).unwrap();
-
-    let jars: [&Path; 3] = [&wover, &bclib, &probe];
-    if client {
-        // BCLib checks fabric-api.datagen right after the setter. Only a declared
-        // play launch guarantees that it is absent on a client.
-        client_stage_report_flags(
-            &i,
-            work,
-            &jars,
-            None,
-            "fabric-client",
-            &["--fabric-play-client"],
-        )
-    } else {
-        server_report(&i, work, &jars)
-    }
-}
-
-/// The counted calls about `Item.craftingRemainingItem` and about making a template of an item.
-fn remainder_calls(r: &Value) -> BTreeMap<String, u64> {
-    r["unknown_host_calls"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| (row[0].as_str().unwrap(), row[1].as_u64().unwrap()))
-        .filter(|(call, _)| {
-            call.starts_with("net/minecraft/world/item/Item#")
-                && call.to_lowercase().contains("craftingremain")
-                || call.starts_with("net/minecraft/world/item/ItemStackTemplate#<init>(Lnet/minecraft/world/item/Item;)")
-        })
-        .map(|(call, count)| (call.to_owned(), count))
-        .collect()
-}
-
-/// The probe's entrypoint ran to its end, and BCLib's returned or not as `returned` says.
-/// Hands back BCLib's failure, empty when there is none.
-fn remainder_mains(r: &Value, returned: bool, what: &str) -> String {
-    assert_eq!(
-        fixture_rows(r, "fx.RemainderCellsMod"),
-        (vec![], vec![true]),
-        "{what}: {}",
-        r["failed"]
-    );
-    let (failed, ran) = fixture_rows(r, BCLIB);
-    assert_eq!(ran, [returned], "{what}: {}", r["failed"]);
-    assert_eq!(failed.len(), usize::from(!returned), "{what}: {failed:?}");
-    failed.concat()
-}
-
-/// BCLib's own initializer reads the potion's empty remainder and writes the glass bottle. The
-/// write is kept for the session and counted once, for the game does not get it.
-#[test]
-#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
-fn bclib_potion_remainder_is_kept_and_counted_once() {
-    for client in [false, true] {
-        let what = if client { "client" } else { "server" };
-        let r = remainder_cells("zremainder", "shipped", RemainderCase::Shipped, client);
-        remainder_mains(&r, true, what);
-        assert_eq!(
-            remainder_calls(&r),
-            BTreeMap::from([(REMAINDER_SET.to_owned(), 1)]),
-            "{what}"
-        );
-    }
-}
-
-/// BCLib writes only when its getter answers null or air. With a template there already it reads
-/// that and leaves it, so the getter's answer passes through the lowered call.
-#[test]
-#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
-fn bclib_getter_sees_a_template_written_before_it() {
-    let r = remainder_cells("aaremainder", "seeded", RemainderCase::Shipped, false);
-    remainder_mains(&r, true, "seeded");
-    // The native itself counts nothing.
-    assert_eq!(remainder_calls(&r), BTreeMap::new());
-}
-
-/// A template of another item, and an object that is no template. Each has a launch of its own,
-/// since a refused write may leave the remainder unknown.
-#[test]
-#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
-fn bclib_remainder_setter_refuses_other_operands() {
-    for entry in ["refusedTemplate", "refusedObject"] {
-        let r = remainder_cells("aaremainder", entry, RemainderCase::Shipped, false);
-        // Whether BCLib may still write after it is the bridge's to decide.
-        assert_eq!(
-            fixture_rows(&r, "fx.RemainderCellsMod"),
-            (vec![], vec![true]),
-            "{entry}: {}",
-            r["failed"]
-        );
-    }
-}
-
-/// Another writer of the field, or BCLib files that are not the pinned ones: its initializer stops
-/// at the getter, and nothing is written.
-#[test]
-#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
-fn bclib_remainder_stays_refused_when_unverified() {
-    for (what, entry, case) in [
-        ("rival mixin", "unknown", RemainderCase::RivalMixin),
-        ("mutable field", "nothing", RemainderCase::MutableField),
-    ] {
-        let r = remainder_cells("zremainder", entry, case, false);
-        let failed = remainder_mains(&r, false, what);
-        assert!(
-            failed.contains("unverified BCLib crafting remainder")
-                && failed.contains(REMAINDER_GET),
-            "{what}: {failed}"
-        );
-        assert_eq!(
-            remainder_calls(&r),
-            BTreeMap::from([(REMAINDER_GET.to_owned(), 1)]),
-            "{what}"
-        );
-    }
-    let r = remainder_cells("zremainder", "nothing", RemainderCase::ChangedConfig, false);
-    let failed = remainder_mains(&r, false, "changed config");
-    assert!(
-        failed.contains(
-            "unwoven game interface: mod=bclib mixin=org.betterx.bclib.mixin.common.ItemAccessor"
-        ),
-        "{failed}"
-    );
-    assert_eq!(remainder_calls(&r), BTreeMap::new());
-}
-
 /// The real plugin reaches Platform before touching the utility. Read the same
 /// utility independently without altering that plugin, its config or its guards.
 #[test]
@@ -5669,6 +5420,23 @@ fn an_items_own_register_blocks_runs_when_it_is_registered() {
             .any(|(call, _)| call.contains("BY_BLOCK") || call.contains("asItem")),
         "{calls:?}"
     );
+
+    // Registering a BlockItem into any registry other than BuiltInRegistries.ITEM must NOT
+    // invoke registerBlocks (Fabric's BlockItemTracker listens to BuiltInRegistries.ITEM only).
+    let other_registry = run(r#"
+        Seeds seeds = new Seeds() {
+            @Override void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {
+                throw new AssertionError("registerBlocks must not run for a non-item registry");
+            }
+        };
+        @SuppressWarnings("unchecked")
+        var other = (net.minecraft.core.Registry<Object>) (Object) BuiltInRegistries.SOUND_EVENT;
+        Registry.register(other, Identifier.fromNamespaceAndPath("entityprobe", "not_an_item"), seeds);
+        if (!RAN.isEmpty()) throw new AssertionError(RAN);
+        melon();
+    "#);
+    assert_eq!(probe_results(&other_registry), [true], "{other_registry}");
+    assert_eq!(other_registry["failed"], json!([]), "{other_registry}");
 
     // The game's exception is the mod's own.
     let thrown = run(r#"
@@ -8604,23 +8372,21 @@ public final class Workers {
         )),
         json!({"main":["fx.Workers::loader","fx.Workers::version","fx.Workers::object"]}),
     );
-    let failures = |jar: &Path| {
+    let check = |jar: &Path, expected_returned: &[bool], expected_failures: usize| {
         let r = server_report(&i, w.path(), &[jar]);
-        let failed: Vec<String> = r["failed"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| f.as_str().unwrap().to_owned())
-            .collect();
+        let (failed, returned) = fixture_rows(&r, "fx.Workers");
+        assert_eq!(returned, expected_returned, "{r}");
+        assert_eq!(failed.len(), expected_failures, "{failed:?}");
         assert!(
             failed
                 .iter()
                 .all(|f| f.contains("bridge call from mod thread")),
             "{failed:?}"
         );
-        failed.len()
+        assert_eq!(r["unknown_host_calls"], json!([]), "{r}");
     };
-    let exact = failures(&jar);
+    // `loader` and `version` return; `object` refuses on the mod thread.
+    check(&jar, &[true, true, false], 1);
     let mut files = vec![("version.json".to_owned(), br#"{"name":"other"}"#.to_vec())];
     let mut archive = zip::ZipArchive::new(fs::File::open(&jar).unwrap()).unwrap();
     for at in 0..archive.len() {
@@ -8631,8 +8397,57 @@ public final class Workers {
     }
     let shadowed = w.path().join("shadowed.jar");
     fs::write(&shadowed, zip(files)).unwrap();
-    // The stored object fails in both. The adjacent read fails only beside the mod's own file.
-    assert_eq!(failures(&shadowed), 2 * exact);
+    // With a mod-provided `version.json`, `loader` still returns while both `version` and `object` fail.
+    check(&shadowed, &[true, false, false], 2);
+}
+
+/// Widening `SimpleParticleType.<init>(Z)V` via an access widener exercises the second SHA-256 pin
+/// (`b32215c3...`) in `Carriers.isFabricSimpleParticleShim` (Tests B4 #1).
+#[test]
+#[ignore = "requires real Fabric API, runtime and release shims"]
+fn widened_simple_particle_type_keeps_exact_fabric_particle_carrier() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let probe = r#"package fx;
+import net.fabricmc.fabric.api.particle.v1.FabricParticleTypes;
+import net.minecraft.core.particles.SimpleParticleType;
+public final class WidenedParticle {
+    public static void run() {
+        SimpleParticleType p = FabricParticleTypes.simple();
+        if (p == null || !p.getClass().getName().equals("net.fabricmc.fabric.api.particle.v1.FabricParticleTypes$1")) {
+            throw new AssertionError(p);
+        }
+    }
+}"#;
+    let src = write(&w.path().join("src/fx/WidenedParticle.java"), probe);
+    let classes = w.path().join("classes");
+    javac(&i.cp, &[src], &classes);
+    let jar_path = w.path().join("widened-particle.jar");
+    let aw = b"accessWidener v2 official\naccessible method net/minecraft/core/particles/SimpleParticleType <init> (Z)V\n";
+    let meta = json!({
+        "schemaVersion": 1,
+        "id": "widenedparticle",
+        "version": "1",
+        "accessWidener": "widened.accesswidener",
+        "entrypoints": {"main": ["fx.WidenedParticle::run"]}
+    });
+    fs::write(
+        &jar_path,
+        zip(vec![
+            ("fabric.mod.json".into(), meta.to_string().into_bytes()),
+            ("widened.accesswidener".into(), aw.to_vec()),
+            (
+                "fx/WidenedParticle.class".into(),
+                fs::read(classes.join("fx/WidenedParticle.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let r = server_report(&i, w.path(), &[&jar_path]);
+    let (failed, returned) = fixture_rows(&r, "fx.WidenedParticle");
+    assert_eq!(returned, [true], "{r}");
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(r["unknown_host_calls"], json!([]), "{r}");
 }
 
 const POI_STATES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes#registerBlockStates(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";
@@ -10223,9 +10038,9 @@ public class Beacon {
     );
     i.cp = runtime;
     if changed {
-        let text = b"beaconEffects";
+        let text = b"VALID_EFFECTS";
         let at = bytes.windows(text.len()).position(|v| v == text).unwrap();
-        bytes[at] = b'x';
+        bytes[at] = b'X';
         fs::write(&owner, jar(bytes)).unwrap();
     }
     if client {

@@ -39,10 +39,6 @@
 //! * a cast or an interface call to the interface a Mixin adds, a reflective or method-handle
 //!   write, and `Bridge.putField`, all of which refuse.
 //!
-//! A `Math.random()` that its caller only compares (`decaf.rt.ComparedNumbers`) is left out of
-//! both rules: it takes no operand and gives the mod no number to compute with. A mod thread may
-//! count one at any time, so it would otherwise forget another mod's numbers or not, by chance.
-//!
 //! # Mod threads
 //!
 //! The same chance rules every other count or refusal of a mod thread: it falls between a
@@ -222,11 +218,9 @@ impl State {
         if arity != route.params.len() {
             return Ok(None);
         }
-        // A `Math.random()` has no operand, so it writes no `Vec3`.
         let all = self.unknown_count();
         let host = self.backend.host();
-        let dispatch_compared = host.compared_on_dispatch();
-        let writers = all - host.thread_total() - dispatch_compared;
+        let writers = all - host.thread_total();
         let threads = (host.thread_writers(), self.thread_raised);
         // A thread's call that writes nothing can still have answered a number.
         let thread_counts = host.thread_counts();

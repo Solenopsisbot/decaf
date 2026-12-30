@@ -488,7 +488,7 @@ impl Plan {
             if crate::runtime::epoch_ladder::on() {
                 eprintln!("registry root plan={plan:?}");
             }
-            let additions = plan.as_deref().and_then(root_additions);
+            let additions = plan.as_deref().and_then(pinned_fabric_api_root_additions);
             crate::hotspot::bridge::try_with(|s| {
                 s.install_registry_sync(true);
                 s.install_root_walk(additions)
@@ -508,13 +508,9 @@ impl Plan {
             && let Some(path) = self.client_registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
         {
-            let simple = client_simple_registry_plan(&self.paths, &self.mixin_rows);
             crate::hotspot::bridge::try_with(|s| {
                 s.install_delayed_freeze(true);
-                if simple {
-                    s.admit_client_simple_registries();
-                }
-                s.install_unrun_root_entries(if simple { CLIENT_ROOT_ENTRIES } else { &[] });
+                s.install_unrun_root_entries(&[]);
             })
             .map_err(|e| format!("installing delayed registry freeze: {e:?}"))?;
         }
@@ -866,73 +862,17 @@ fn root_plan(paths: &[String], rows: &[String]) -> Option<String> {
     Some(format!("{:x}", digest.finalize()))
 }
 
-/// What the reviewed [`root_plan`]s add to vanilla's root registry.
-fn root_additions(plan: &str) -> Option<&'static [&'static str]> {
+/// Per-version root-registry additions for the pinned Fabric API 0.168.0 server alone.
+/// Any other jar set or pack returns `None` (root walk stays counted).
+fn pinned_fabric_api_root_additions(plan: &str) -> Option<&'static [&'static str]> {
     match plan {
-        // Fabric API 0.168.0, server.
+        // Fabric API 0.168.0, server (no third-party mods).
         "71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3" => Some(&[]),
-        // 26.3 settled server. Repurposed Structures 7.8.5 injects at
-        // BuiltInRegistries.<clinit> RETURN and runs RSConditionsRegistry.
-        "7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e"
-        // The same archives in the order without `fabric.debug.loadLate`. Only the rows of C2ME and
-        // Distant Horizons move. None of their Mixins targets BuiltInRegistries, MappedRegistry or
-        // Bootstrap, so the handlers there keep their order among themselves.
-        | "80ccdf35877e069a8518a4fbf0f76eb9c1de8890292f9adea1f83822df0b8375" => {
-            Some(&["repurposed_structures:json_conditions"])
-        }
         _ => None,
     }
 }
 
-/// The 26.3 client pack (198 launch jars, 389 selected with nested ones) whose every class
-/// was scanned for code that can reach `BuiltInRegistries.registerSimple` and the registrations that
-/// follow it. Two plain libraries (asyncutil 0.1.0, exp4j 0.4.8) come in two builds of one version;
-/// Fabric selects the ones C2ME nests, and only that selection is admitted.
-///
-/// The Mixin rows are in Fabric's mod order, as [`crate::hotspot::mixin::config_rows`] makes them. The
-/// report's `mixin_configs` are in dependency order and give another digest.
-///
-/// What the review found, with every Mixin of these archives counted whether or not it applies:
-/// * `registerSimple` has one handler, TerraBlender's, which acts only on `MATERIAL_RULE_TYPE`.
-///   `internalRegister` and `checkBootstrapCalled` have none.
-/// * the handlers in `MappedRegistry.<init>` and `register` bind the value, run entry-added
-///   listeners, keep private side tables, or run Wover's element watchers, whose only key is
-///   its biome data registry. None changes the new registry's entries or its identity.
-/// * no class asks for the root registry's entry-added event. A refused entrypoint could otherwise
-///   have hidden a listener, so the archives without Mixins are pinned as well.
-const CLIENT_SIMPLE_REGISTRY_PATHS: usize = 389;
-const CLIENT_SIMPLE_REGISTRY_PLAN: &str =
-    "7f13136a5fcfbb8ab44834e36b25cd6edab94812f97d53afde6ba14979dbc48f";
-
-/// Root entries of that same selection which its bootstrap pass leaves unrun: mixin, handler and
-/// registry id.
-///
-/// Repurposed Structures 7.8.5 injects at `BuiltInRegistries.<clinit>` RETURN, in a required config
-/// without a plugin. `RSConditionsRegistry.<clinit>` then runs `FabricRegistryBuilder.create(key)
-/// .buildAndRegister()`, a plain `MappedRegistry` written to the root. That initializer has one
-/// `return`, after `REGISTRY` is set, and a throw in it would end the launch. No other class in the
-/// pack builds this id. Moog's Structure Lib injects there too, so the pass orders neither and
-/// counts both.
-const CLIENT_ROOT_ENTRIES: &[(&str, &str, &str)] = &[(
-    "com/telepathicgrunt/repurposedstructures/mixins/resources/BuiltInRegistriesMixin",
-    "repurposedstructures_initCustomRegistries",
-    "repurposed_structures:json_conditions",
-)];
-
-/// Whether this client is the reviewed selection: every archive in class-path order, then
-/// [`root_plan`]. The count is checked first, so another pack hashes nothing.
-fn client_simple_registry_plan(paths: &[String], rows: &[String]) -> bool {
-    if paths.len() != CLIENT_SIMPLE_REGISTRY_PATHS {
-        return false;
-    }
-    let digest = selection_plan(paths, rows);
-    let reviewed = digest.as_deref() == Some(CLIENT_SIMPLE_REGISTRY_PLAN);
-    if crate::runtime::epoch_ladder::on() {
-        eprintln!("simple registry client plan={digest:?} reviewed={reviewed}");
-    }
-    reviewed
-}
-
+#[cfg(test)]
 fn selection_plan(paths: &[String], rows: &[String]) -> Option<String> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();

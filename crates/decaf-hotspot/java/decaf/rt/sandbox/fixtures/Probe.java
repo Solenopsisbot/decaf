@@ -789,6 +789,12 @@ public final class Probe {
         return "none";
     }
 
+    /** Reviewer B2 probe: branch-selected number from Math.random() must not bypass counted_call_gave_a_number. */
+    public static String randomBranchPick() {
+        double r = Math.random();
+        return 0.5 < r ? "1.0" : "2.0";
+    }
+
     /** One use of the number is not a comparison. */
     public static String randomKept() {
         double total = 2.0;

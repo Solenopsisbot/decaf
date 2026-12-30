@@ -176,6 +176,21 @@ def fetch(args):
     sys.exit(1 if bad else 0)
 
 
+def build_launch_flags(client: bool, load_late: bool) -> list[str]:
+    late = ["--fabric-load-late", "com_electronwill_night-config_core,c2me-base,c2me-notickvd,distanthorizons"]
+    if client:
+        # This nested client module initializes its heap-dependent view-distance
+        # defaults twice. Keep Kiwi's directory listing ahead of that query.
+        late[1] += ",c2me-client-uncapvd"
+    argv = (late if load_late else []) + [
+        "--fabric-config", "vmp.properties=use_async_logging=false\n",
+        "--fabric-config", "c2me.toml=version = 3\n[vanillaWorldGenOptimizations.nativeAcceleration]\nenabled = false\n",
+    ]
+    if client:
+        argv.append("--fabric-production-client")
+    return argv
+
+
 def fabric_198_args(args):
     order = HERE.parents[2] / "docs/hotspot/realpack-results/vanilla/settle.json"
     slugs = json.loads(order.read_bytes())["accepted"]
@@ -183,17 +198,7 @@ def fabric_198_args(args):
     excluded = {"krypton", "justenoughbreeding"}
     if len(slugs) != 198 or len(set(slugs)) != 198 or set(slugs) != set(mods) - excluded:
         raise SystemExit("unexpected 26.3 settled pack membership")
-    late = ["--fabric-load-late", "com_electronwill_night-config_core,c2me-base,c2me-notickvd,distanthorizons"]
-    if args.client:
-        # This nested client module initializes its heap-dependent view-distance
-        # defaults twice. Keep Kiwi's directory listing ahead of that query.
-        late[1] += ",c2me-client-uncapvd"
-    argv = (late if args.load_late else []) + [
-        "--fabric-config", "vmp.properties=use_async_logging=false\n",
-        "--fabric-config", "c2me.toml=version = 3\n[vanillaWorldGenOptimizations.nativeAcceleration]\nenabled = false\n",
-    ]
-    if args.client:
-        argv.append("--fabric-production-client")
+    argv = build_launch_flags(args.client, args.load_late)
     directory = Path(args.dir).absolute()
     for slug in slugs:
         mod = mods[slug]

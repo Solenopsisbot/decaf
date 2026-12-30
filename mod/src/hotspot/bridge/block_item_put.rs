@@ -118,13 +118,44 @@ pub(super) fn write_rows(env: &mut JNIEnv) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Which registry a registration call targets, for Fabric's `BlockItemTracker` (which
+/// listens exclusively to `BuiltInRegistries.ITEM` in `fabric-registry-sync-v0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistrationTarget {
+    ItemRegistry,
+    OtherRegistry,
+    Unknown,
+}
+
+fn target_registry(route: &Route, receiver: Option<&Value>, args: &[Value]) -> RegistrationTarget {
+    let registry = match (route.kind, receiver) {
+        (RouteKind::Static, None) if route.member.owner == "net/minecraft/core/Registry" => {
+            args.first()
+        }
+        (RouteKind::Virtual, Some(r)) if route.member.owner != "net/minecraft/core/Registry" => {
+            Some(r)
+        }
+        _ => None,
+    };
+    match registry {
+        Some(Value::Host(handle)) if handle.kind() == HostKind::Registry => {
+            match handle.key().get(1..) {
+                Some("minecraft:item") if handle.canonical() => RegistrationTarget::ItemRegistry,
+                Some(id) if id != "minecraft:item" => RegistrationTarget::OtherRegistry,
+                _ => RegistrationTarget::Unknown,
+            }
+        }
+        _ => RegistrationTarget::Unknown,
+    }
+}
+
 /// Whether every row the method wrote is known.
 fn write_rows_of(env: &mut JNIEnv, item: &GlobalRef) -> Result<bool, Fail> {
     let map = env
         .call_static_method(ROWS, "create", "()Ljava/lang/Object;", &[])?
         .l()?;
     let operands = [JValue::Object(&map), JValue::Object(item.as_obj())];
-    env.call_method(item, ROW_METHODS[0].0, ROW_METHODS[0].1, &operands)?;
+    mod_call(|| env.call_method(item, ROW_METHODS[0].0, ROW_METHODS[0].1, &operands))?;
     Ok(!env.call_method(&map, "refused", "()Z", &[])?.z()?)
 }
 
@@ -150,12 +181,24 @@ impl State {
     /// Before the answer of a registration with the operands `args` goes back to the mod: an item
     /// that may write other rows ([`writes_own_rows`]) is left for [`write_rows`], or the host
     /// gives up vanilla's rows. `registered`: the host recorded the registration.
+    ///
+    /// Fabric's `BlockItemTracker` listens exclusively to `BuiltInRegistries.ITEM`. Registrations
+    /// into any other known registry do not run `registerBlocks` and do not affect `Item.BY_BLOCK`.
+    /// When the target registry is unknown/counted, `registerBlocks` is never run speculatively,
+    /// and vanilla block-item rows are doubted conservatively.
     pub(super) fn doubt_rows_of(
         &mut self,
         env: &mut JNIEnv,
+        route: &Route,
+        receiver: Option<&Value>,
         args: &[Value],
         registered: bool,
     ) -> Result<(), Fail> {
+        let target = target_registry(route, receiver, args);
+        if target == RegistrationTarget::OtherRegistry {
+            return Ok(());
+        }
+        let run_tracker = target == RegistrationTarget::ItemRegistry && registered;
         for arg in args.iter().filter(|arg| java_allocated(arg)) {
             let Some(id) = self.handles.id(arg) else {
                 self.backend.host().doubt_vanilla_block_items();
@@ -165,7 +208,7 @@ impl State {
             if object.is_null() {
                 self.backend.host().doubt_vanilla_block_items();
             } else if writes_own_rows(env, &object)? {
-                if registered && self.rows_run(env, arg, &object)? {
+                if run_tracker && self.rows_run(env, arg, &object)? {
                     self.row_writers.push(env.new_global_ref(&object)?);
                     PENDING.store(true, Ordering::Relaxed);
                 } else {

@@ -30,6 +30,11 @@ public final class WorkerAnswers {
 
     private static volatile Mods mods;
 
+    /** Clear cached session mod objects so a subsequent session in the same JVM cannot see them. */
+    public static void reset() {
+        mods = null;
+    }
+
     // From readyLoader, on the dispatch thread, once per launch.
     private static void mods(Object[] containers, Object[] metadata, Object[] versions, String[] texts) {
         var rows = new IdentityHashMap<Object, Integer>();
@@ -42,7 +47,7 @@ public final class WorkerAnswers {
     }
 
     /** {@code getMetadata} (0), {@code getVersion} (1) or {@code getFriendlyString} (2), from the bridge's call. */
-    private static Object member(int operation, Object receiver) {
+    static Object member(int operation, Object receiver) {
         Mods known = mods;
         Integer row = known == null ? null : known.rows.get(receiver);
         if (row == null) return null;

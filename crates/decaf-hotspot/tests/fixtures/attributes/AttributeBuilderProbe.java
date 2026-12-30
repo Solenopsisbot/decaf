@@ -83,19 +83,25 @@ public final class AttributeBuilderProbe {
      * The call site the mod loader writes for {@code createBaseHorseAttributes()} in AdventureZ's
      * {@code NightmareEntity}, which extends {@code SkeletonHorse}: this fixture is not rewritten.
      */
-    private static AttributeSupplier.Builder nightmareBase() {
+    private static AttributeSupplier.Builder inheritedBase(
+            Class<?> declared, String method, String receiverInternal) {
         try {
             var lookup = MethodHandles.lookup();
             var type = MethodType.methodType(AttributeSupplier.Builder.class);
-            var original = lookup.findStatic(AbstractHorse.class, "createBaseHorseAttributes", type);
-            return (AttributeSupplier.Builder) SymbolicCall.bootstrap(lookup, "createBaseHorseAttributes", type,
-                    original, "net/minecraft/world/entity/animal/equine/SkeletonHorse")
+            var original = lookup.findStatic(declared, method, type);
+            return (AttributeSupplier.Builder) SymbolicCall.bootstrap(lookup, method, type,
+                    original, receiverInternal)
                     .dynamicInvoker().invokeExact();
         } catch (RuntimeException | Error e) {
             throw e;
         } catch (Throwable e) {
             throw new AssertionError(e);
         }
+    }
+
+    private static AttributeSupplier.Builder nightmareBase() {
+        return inheritedBase(AbstractHorse.class, "createBaseHorseAttributes",
+                "net/minecraft/world/entity/animal/equine/SkeletonHorse");
     }
 
     /** Nothing here is counted. */
@@ -106,6 +112,27 @@ public final class AttributeBuilderProbe {
         check(mob.add(attribute("ARMOR")) == mob, "add(holder) returns this");
         check(Mob.createMobAttributes() != mob, "one builder for each call");
         check(LivingEntity.createLivingAttributes() != null, "living");
+
+        // Inherited factories across the seven pinned intermediate/leaf entity classes (Tests B4 #8).
+        for (String[] call : new String[][] {
+            {"net/minecraft/world/entity/PathfinderMob", "createMobAttributes"},
+            {"net/minecraft/world/entity/AgeableMob", "createMobAttributes"},
+            {"net/minecraft/world/entity/TamableAnimal", "createAnimalAttributes"},
+            {"net/minecraft/world/entity/animal/cow/AbstractCow", "createAnimalAttributes"},
+            {"net/minecraft/world/entity/animal/equine/AbstractChestedHorse", "createBaseHorseAttributes"},
+            {"net/minecraft/world/entity/monster/skeleton/AbstractSkeleton", "createMonsterAttributes"},
+            {"net/minecraft/world/entity/monster/skeleton/Skeleton", "createMonsterAttributes"},
+        }) {
+            Class<?> declared = switch (call[1]) {
+                case "createMobAttributes" -> Mob.class;
+                case "createAnimalAttributes" -> Animal.class;
+                case "createBaseHorseAttributes" -> AbstractHorse.class;
+                case "createMonsterAttributes" -> Monster.class;
+                default -> throw new AssertionError(call[1]);
+            };
+            var b = inheritedBase(declared, call[1], call[0]);
+            check(b.getClass() == AttributeSupplier.Builder.class, call[0]);
+        }
 
         // AdventureZ's BlackstoneGolemEntity.createStoneGolemAttributes(), add by add.
         var monster = Monster.createMonsterAttributes();

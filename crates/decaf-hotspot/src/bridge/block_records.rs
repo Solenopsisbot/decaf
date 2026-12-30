@@ -312,6 +312,7 @@ impl State {
         let exact = if route.kind == RouteKind::StaticField {
             let values: &[&str] = match owner {
                 BLOCKS => &[COLLECTION, GROUP],
+                SET | WOOD => &[PRESSURE],
                 TAG_IDS => &[TAG_ID],
                 _ => &[],
             };

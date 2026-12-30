@@ -6,7 +6,7 @@ mkdir -p runtime annotations nested mod/META-INF/jarjar
 # H7: decaf.rt.mixin.impl needs the Mixin jars; NeoForge does not weave (yet) and the
 # runtime finds the weaver reflectively, so leave it out. decaf.rt.logging.impl needs the
 # logging jars, which this parent does not serve (docs/hotspot/sandbox.md, "Game logging").
-find "$crate/java" -name '*.java' -not -path '*/fixtures/*' -not -path '*/mixin/impl/*' -not -path '*/logging/impl/*' > sources
+find "$crate/java" -name '*.java' -not -path '*/fixtures/*' -not -path '*/mixin/impl/*' -not -path '*/logging/impl/*' -not -path '*/brigadier/*' > sources
 javac --release 25 -d runtime @sources "$crate"/tools/shimgen/*.java
 java -cp runtime decaf.rt.ShimGen "$fixture/facts.txt" shims
 javac --release 25 -d annotations "$fixture/Mod.java" "$fixture/EventBusSubscriber.java" "$fixture/SubscribeEvent.java"

@@ -44,7 +44,6 @@ mod fabric_attachment;
 mod file_to_id;
 mod handles;
 mod holder_references;
-mod item_templates;
 mod item_values;
 mod lanes;
 pub mod launch_notes;
@@ -200,8 +199,6 @@ pub struct State {
     enum_values: HashMap<(String, String), Value>,
     /// Static stream fields and the counted JVM placeholders for this session.
     stream_leaves: HashMap<i64, (Value, GlobalRef)>,
-    /// The potion's `craftingRemainingItem`, for the verified BCLib accessor only.
-    potion_remainder: item_templates::Remainder,
     /// What BEEHIVE's `validBlocks` holds, once a mod read or stored it (`valid_blocks.rs`).
     beehive_valid_blocks: Option<GlobalRef>,
     /// What the beacon's two effect tables hold, once a mod read or stored one (`beacon_effects.rs`).
@@ -2682,7 +2679,6 @@ impl State {
             next_java_array: (usize::MAX / 2) + 1,
             enum_values: HashMap::new(),
             stream_leaves: HashMap::new(),
-            potion_remainder: item_templates::Remainder::Initial,
             beehive_valid_blocks: None,
             beacon_effects: Default::default(),
             lambdas_crossed: 0,
@@ -3160,9 +3156,9 @@ impl State {
         self.sync_root_registry();
     }
 
-    /// Admit `registerSimple`, and nothing else that needs `install_registry_sync`, on a client
-    /// whose exact selection was reviewed (`loader::fabric::client_simple_registry_plan`). Call
-    /// after `install_delayed_freeze`, which withdraws it.
+    /// Admit `registerSimple` in unit tests exercising delayed client freeze without full
+    /// server registry sync. Call after `install_delayed_freeze`, which withdraws it.
+    #[cfg(test)]
     pub(crate) fn admit_client_simple_registries(&mut self) {
         self.client_simple_registries = self.delayed_freeze;
     }
@@ -15883,16 +15879,6 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "poiExtended",
             "(Ljava/lang/Object;)Z",
             poi_types::extended as *mut std::ffi::c_void,
-        ),
-        native(
-            "craftingRemainder",
-            "(Ljava/lang/Object;[Ljava/lang/Object;)Z",
-            item_templates::get as *mut std::ffi::c_void,
-        ),
-        native(
-            "recordCraftingRemainder",
-            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
-            item_templates::set as *mut std::ffi::c_void,
         ),
         native(
             "recordPoiTag",
