@@ -2412,7 +2412,8 @@ a JDK module asks that module, under its encapsulation rules, and `Class#getReso
 the JDK's own exception.
 
 A stream over a mod's entry is the JDK's own jar stream, as Knot's is, so `markSupported`, `reset`
-and a read after `close` behave as there. The audited library readers and `Files.copy` know the
+and a read after `close` behave as there. A file that is not a class is read through the host
+first, so a jar changed on disk since resolve is still refused at the open. The audited library readers and `Files.copy` know the
 stream of a file that is not a class. No game, library or launcher byte is ever supplied, even
 where Decaf holds an identical jar.
 

@@ -243,14 +243,17 @@ final class ClassResources {
 
     /**
      * Knot's stream over a mod's entry: the JDK's own jar stream, as Knot opens it, so every member
-     * behaves as there. That of a file that is not a class is also one the audited library readers
-     * and {@code Files.copy} know ({@link Models#modEntry}).
+     * behaves as there. A file that is not a class is read through the host first, which refuses a
+     * jar changed on disk since resolve, and its stream is one the audited library readers and
+     * {@code Files.copy} know ({@link Models#modEntry}).
      */
     private static InputStream modStream(ModClassLoader mod, Class<?> type, String asked, String path) {
         URL selected = mod.fabricSources().first(mod, path);
+        boolean file = !path.endsWith(".class");
+        if (file) Models.hostStream(mod, type, asked, path);
         try {
             InputStream stream = selected.openStream();
-            if (!path.endsWith(".class")) Models.modEntry(stream, selected, mod, type, asked);
+            if (file) Models.modEntry(stream, selected, mod, type, asked);
             return stream;
         } catch (IOException e) {
             throw decaf.rt.Bridge.refuse("unreadable Fabric resource " + path);
