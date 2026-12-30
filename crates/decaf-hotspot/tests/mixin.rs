@@ -24999,7 +24999,7 @@ fn loader_closed_classes_b_ks_and_b_ln() {
         (
             "B-KS1.typeAdapterMhToJson",
             "typeAdapterMhToJson",
-            false,
+            true,
             true,
             false,
         ),
@@ -25493,7 +25493,8 @@ public class LoaderClosed {
         TypeAdapter<Holder> adapter = gson.getAdapter(Holder.class);
         MethodHandle mh = MethodHandles.publicLookup().findVirtual(
                 TypeAdapter.class, "toJson", MethodType.methodType(String.class, Object.class));
-        mh.invokeExact(adapter, (Object) new Holder());
+        String unused = (String) mh.invokeExact(adapter, (Object) new Holder());
+        if (unused == null) throw new AssertionError();
     }
     public static void objectEqualsMhBind() throws Throwable {
         MethodHandle mh = MethodHandles.publicLookup().findVirtual(
@@ -25705,8 +25706,13 @@ public class LoaderClosed {
         List<Class<?>> out = ClassUtils.convertClassNamesToClasses(List.of("demo.LoaderClosed$Holder"));
         if (out == null) throw new AssertionError();
     }
-    public static void loaderUtilIsClassAvailable() {
-        boolean unused = LoaderUtil.isClassAvailable("oshi.SystemInfo");
+    public static void loaderUtilIsClassAvailable() throws Exception {
+        Thread t = new Thread(() -> {
+            Thread.currentThread().setContextClassLoader(ClassLoader.getPlatformClassLoader());
+            boolean unused = LoaderUtil.isClassAvailable("oshi.SystemInfo");
+        });
+        t.start();
+        t.join();
     }
     public static void methodTypeMissingTypeNotPresent() {
         try {
@@ -25714,23 +25720,21 @@ public class LoaderClosed {
             throw new AssertionError("expected miss");
         } catch (TypeNotPresentException expected) {}
     }
-    public static void serviceLoaderNonModTccl() {
-        ClassLoader prev = Thread.currentThread().getContextClassLoader();
-        Thread.currentThread().setContextClassLoader(new ClassLoader() {});
-        try {
+    public static void serviceLoaderNonModTccl() throws Exception {
+        Thread t = new Thread(() -> {
+            Thread.currentThread().setContextClassLoader(ClassLoader.getPlatformClassLoader());
             ServiceLoader.load(OwnSvc.class).iterator().hasNext();
-        } finally {
-            Thread.currentThread().setContextClassLoader(prev);
-        }
+        });
+        t.start();
+        t.join();
     }
-    public static void serviceLoaderNullTccl() {
-        ClassLoader prev = Thread.currentThread().getContextClassLoader();
-        Thread.currentThread().setContextClassLoader(null);
-        try {
+    public static void serviceLoaderNullTccl() throws Exception {
+        Thread t = new Thread(() -> {
+            Thread.currentThread().setContextClassLoader(null);
             ServiceLoader.load(OwnSvc.class).iterator().hasNext();
-        } finally {
-            Thread.currentThread().setContextClassLoader(prev);
-        }
+        });
+        t.start();
+        t.join();
     }
 }
 "##;

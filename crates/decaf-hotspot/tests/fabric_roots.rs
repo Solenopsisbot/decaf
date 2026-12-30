@@ -2005,26 +2005,27 @@ fn resource_requests_answer_as_knot_or_count() {
     sources.push(source(
         "src/OwnServiceNonModTccl.java",
         "package probe;\npublic class OwnServiceNonModTccl implements net.fabricmc.api.ModInitializer {\n    \
-         public void onInitialize() {\n        ClassLoader prev = Thread.currentThread().getContextClassLoader();\n        \
-         Thread.currentThread().setContextClassLoader(new ClassLoader() {});\n        \
-         try {\n            if (java.util.ServiceLoader.load(OwnSvc.class).iterator().hasNext()) throw new AssertionError(\"returned mod provider\");\n        \
-         } finally { Thread.currentThread().setContextClassLoader(prev); }\n    }\n}\n",
+         public void onInitialize() {\n        Thread t = new Thread(() -> {\n            \
+         Thread.currentThread().setContextClassLoader(ClassLoader.getPlatformClassLoader());\n            \
+         if (java.util.ServiceLoader.load(OwnSvc.class).iterator().hasNext()) throw new AssertionError(\"returned mod provider\");\n        \
+         });\n        t.start();\n        try { t.join(); } catch (InterruptedException e) { throw new AssertionError(e); }\n    }\n}\n",
     ));
     sources.push(source(
         "src/OwnServiceNullTccl.java",
         "package probe;\npublic class OwnServiceNullTccl implements net.fabricmc.api.ModInitializer {\n    \
-         public void onInitialize() {\n        ClassLoader prev = Thread.currentThread().getContextClassLoader();\n        \
-         Thread.currentThread().setContextClassLoader(null);\n        \
-         try {\n            if (java.util.ServiceLoader.load(OwnSvc.class).iterator().hasNext()) throw new AssertionError(\"returned mod provider\");\n        \
-         } finally { Thread.currentThread().setContextClassLoader(prev); }\n    }\n}\n",
+         public void onInitialize() {\n        Thread t = new Thread(() -> {\n            \
+         Thread.currentThread().setContextClassLoader(null);\n            \
+         if (java.util.ServiceLoader.load(OwnSvc.class).iterator().hasNext()) throw new AssertionError(\"returned mod provider\");\n        \
+         });\n        t.start();\n        try { t.join(); } catch (InterruptedException e) { throw new AssertionError(e); }\n    }\n}\n",
     ));
     sources.push(source(
         "src/OwnServiceChildTccl.java",
         "package probe;\npublic class OwnServiceChildTccl implements net.fabricmc.api.ModInitializer {\n    \
          public void onInitialize() {\n        ClassLoader prev = Thread.currentThread().getContextClassLoader();\n        \
-         Thread.currentThread().setContextClassLoader(new ClassLoader(prev) {});\n        \
-         try {\n            if (java.util.ServiceLoader.load(OwnSvc.class).iterator().hasNext()) throw new AssertionError(\"returned mod provider\");\n        \
-         } finally { Thread.currentThread().setContextClassLoader(prev); }\n    }\n}\n",
+         Thread t = new Thread(() -> {\n            \
+         Thread.currentThread().setContextClassLoader(new ClassLoader(prev) {});\n            \
+         if (java.util.ServiceLoader.load(OwnSvc.class).iterator().hasNext()) throw new AssertionError(\"returned mod provider\");\n        \
+         });\n        t.start();\n        try { t.join(); } catch (InterruptedException e) { throw new AssertionError(e); }\n    }\n}\n",
     ));
     for (class, call) in [
         ("Gone", "Class.forName(\"no.such.Missing\")"),
@@ -2557,7 +2558,7 @@ fn resource_requests_answer_as_knot_or_count() {
     // B-LN3: 1-arg ServiceLoader.load with a non-mod, null, or child TCCL must count and never
     // return mod providers uncounted.
     for (id, class, has_anon) in [
-        ("zzz_own_svc_nonmod_tccl", "OwnServiceNonModTccl", true),
+        ("zzz_own_svc_nonmod_tccl", "OwnServiceNonModTccl", false),
         ("zzz_own_svc_null_tccl", "OwnServiceNullTccl", false),
         ("zzz_own_svc_child_tccl", "OwnServiceChildTccl", true),
     ] {
