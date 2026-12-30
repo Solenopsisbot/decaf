@@ -35,7 +35,10 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Pull request runs share a group per pull request so a newer push cancels the older run.
+  # Every other run gets its own group (run id): GitHub keeps only one PENDING run per group,
+  # so a shared group for `main` would silently drop a queued push run when a third arrives.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   # Ephemeral runners never reuse [profile.fast]'s incremental dep graphs.

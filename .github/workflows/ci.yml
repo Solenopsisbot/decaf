@@ -19,7 +19,10 @@ on:
       - 'STEP2_FINDINGS.md'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Pull request runs share a group per pull request so a newer push cancels the older run.
+  # Every other run gets its own group (run id): GitHub keeps only one PENDING run per group,
+  # so a shared group for `main` would silently drop a queued push run when a third arrives.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -134,7 +137,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t test_args < <(python3 - "${{ matrix.shard }}" 4 <<'PY'
+          # Capture the selector's output in a command substitution, so that its failure fails
+          # the step (`set -e`). A process substitution would swallow a non-zero exit status and
+          # run with an empty or truncated list of test binaries.
+          raw_args="$(python3 - "${{ matrix.shard }}" 4 <<'PY'
           import json, subprocess, sys
 
           shard = int(sys.argv[1])
@@ -153,7 +159,12 @@ jobs:
               print("--test")
               print(name)
           PY
-          )
+          )"
+          mapfile -t test_args <<<"$raw_args"
+          if [ "${#test_args[@]}" -lt 2 ] || [ $(( ${#test_args[@]} % 2 )) -ne 0 ]; then
+            echo "shard selector returned ${#test_args[@]} arguments; expected pairs of --test NAME" >&2
+            exit 1
+          fi
           cargo +stable nextest run --locked --no-fail-fast -p horizon-native-java "${test_args[@]}"
       - name: Disk report
         # Keep tracking low-water disk usage on each shard to verify target/ stays well within limits.
@@ -264,16 +275,9 @@ jobs:
         with:
           workspaces: mod
           env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_INCREMENTAL
-      - name: Cache pinned Sunrise SDK
-        id: sunrise-sdk-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.local/bin/cargo-sunrise-mod
-            mod/.sunrise/sdk
-          key: sunrise-sdk-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mod/sunrise-mod.toml') }}
       - name: Fetch the pinned Sunrise SDK
-        if: steps.sunrise-sdk-cache.outputs.cache-hit != 'true'
+        # Not cached: a restored tool and SDK would run unverified. The download is checked against
+        # Sunrise's signed SHA256SUMS on every run.
         # `mod/Cargo.toml` names the mod API by `.sunrise/sdk/` (the only form Sunrise accepts), so the
         # SDK of the build pinned in `mod/sunrise-mod.toml` is fetched before cargo runs. The tool comes
         # from that build's release and is checked against Sunrise's signed SHA256SUMS, as Sunrise's
