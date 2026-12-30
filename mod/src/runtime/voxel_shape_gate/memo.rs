@@ -104,6 +104,31 @@ pub(crate) struct ShapeVerdicts {
     proofs: std::cell::Cell<usize>,
 }
 
+impl ShapeVerdicts {
+    #[cfg(debug_assertions)]
+    pub(crate) fn is_empty(&self) -> bool {
+        let empty = self.known.borrow().is_none();
+        #[cfg(test)]
+        {
+            empty && self.proofs.get() == 0
+        }
+        #[cfg(not(test))]
+        {
+            empty
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if self.known.get_mut().is_some() {
+            *self.known.get_mut() = None;
+        }
+        #[cfg(test)]
+        {
+            self.proofs.set(0);
+        }
+    }
+}
+
 #[cfg(test)]
 impl ShapeVerdicts {
     /// How many verdicts were proved and kept, not counting the tests' second proofs.

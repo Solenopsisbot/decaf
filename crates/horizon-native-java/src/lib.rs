@@ -4325,6 +4325,20 @@ pub trait Host {
         )
     }
 
+    /// Copy-on-write twin of [`Self::persistent_io_state`], sharing `io_paths` as well as the
+    /// file/byte/directory tables without deep-cloning on every runtime open.
+    fn persistent_io_state_shared(
+        &self,
+    ) -> (
+        cow_io::IoPaths,
+        cow_io::IoFiles,
+        cow_io::IoFileBytes,
+        cow_io::IoDirs,
+    ) {
+        let (paths, files, file_bytes, dirs) = self.persistent_io_state();
+        (paths.into(), files, file_bytes, dirs)
+    }
+
     /// Store the virtual namespace after a callback. The host rejects no
     /// ordinary path state; callers can count a future bounded-host refusal.
     fn store_persistent_io_state(
@@ -4335,6 +4349,17 @@ pub trait Host {
         _dirs: cow_io::IoDirs,
     ) -> Result<(), NativeError> {
         Ok(())
+    }
+
+    /// Copy-on-write twin of [`Self::store_persistent_io_state`].
+    fn store_persistent_io_state_shared(
+        &mut self,
+        paths: cow_io::IoPaths,
+        files: cow_io::IoFiles,
+        file_bytes: cow_io::IoFileBytes,
+        dirs: cow_io::IoDirs,
+    ) -> Result<(), NativeError> {
+        self.store_persistent_io_state(paths.into_inner(), files, file_bytes, dirs)
     }
 
     /// Take the objects earlier invocations of this jar left (`heap.rs`), so a
@@ -5129,7 +5154,7 @@ pub struct StdHost {
     console_out: String,
     /// Per-jar virtual file state. These tables belong to the host rather than
     /// a single Runtime, so callbacks in one jar run share their namespace.
-    io_paths: BTreeMap<String, String>,
+    io_paths: cow_io::IoPaths,
     io_files: cow_io::IoFiles,
     // Launch policy is immutable across plugin rollback. Only the file bytes roll back.
     session_config_files: BTreeSet<String>,
@@ -5844,7 +5869,7 @@ impl StdHost {
             invocations: Default::default(),
             posted_events: Default::default(),
             console_out: String::new(),
-            io_paths: BTreeMap::new(),
+            io_paths: Default::default(),
             io_files: Default::default(),
             io_epoch_cause: None,
             session_config_files: BTreeSet::new(),
@@ -6155,7 +6180,7 @@ impl StdHost {
     pub fn files_snapshot(&self) -> FilesSnapshot {
         FilesSnapshot {
             epoch_cause: self.io_epoch_cause.clone(),
-            paths: self.io_paths.clone(),
+            paths: (*self.io_paths).clone(),
             files: self.io_files.clone(),
             file_bytes: self.io_file_bytes.clone(),
             dirs: self.io_dirs.clone(),
@@ -6170,6 +6195,7 @@ impl StdHost {
     /// interpreted static state may still reach those objects. The JVM never sees them.
     pub fn restore_files(&mut self, snapshot: FilesSnapshot) {
         let kept: Vec<(String, String)> = std::mem::take(&mut self.io_paths)
+            .into_inner()
             .into_iter()
             .filter(|(key, _)| {
                 !snapshot.paths.contains_key(key)
@@ -6178,8 +6204,10 @@ impl StdHost {
             })
             .collect();
         self.io_epoch_cause = snapshot.epoch_cause;
-        self.io_paths = snapshot.paths;
-        self.io_paths.extend(kept);
+        self.io_paths = snapshot.paths.into();
+        if !kept.is_empty() {
+            self.io_paths.extend(kept);
+        }
         self.io_files = snapshot.files;
         self.io_file_bytes = snapshot.file_bytes;
         self.io_dirs = snapshot.dirs;
@@ -20756,6 +20784,22 @@ impl Host for StdHost {
         cow_io::IoDirs,
     ) {
         (
+            (*self.io_paths).clone(),
+            self.io_files.clone(),
+            self.io_file_bytes.clone(),
+            self.io_dirs.clone(),
+        )
+    }
+
+    fn persistent_io_state_shared(
+        &self,
+    ) -> (
+        cow_io::IoPaths,
+        cow_io::IoFiles,
+        cow_io::IoFileBytes,
+        cow_io::IoDirs,
+    ) {
+        (
             self.io_paths.clone(),
             self.io_files.clone(),
             self.io_file_bytes.clone(),
@@ -20770,13 +20814,25 @@ impl Host for StdHost {
         file_bytes: cow_io::IoFileBytes,
         dirs: cow_io::IoDirs,
     ) -> Result<(), NativeError> {
+        self.store_persistent_io_state_shared(paths.into(), files, file_bytes, dirs)
+    }
+
+    fn store_persistent_io_state_shared(
+        &mut self,
+        paths: cow_io::IoPaths,
+        files: cow_io::IoFiles,
+        file_bytes: cow_io::IoFileBytes,
+        dirs: cow_io::IoDirs,
+    ) -> Result<(), NativeError> {
         // Realpack-r15: the very tables this host holds (a nested run that wrote no file, a
         // session handing back what it took) were checked when they came in.
         let unchanged = files.same_table(&self.io_files)
             && file_bytes.same_table(&self.io_file_bytes)
             && dirs.same_table(&self.io_dirs);
         if unchanged {
-            self.io_paths = paths;
+            if !paths.same_table(&self.io_paths) {
+                self.io_paths = paths;
+            }
             return Ok(());
         }
         let entries = files.len()
@@ -20789,7 +20845,9 @@ impl Host for StdHost {
         if entries > MAX_PERSISTENT_IO_ENTRIES || bytes > MAX_PERSISTENT_IO_BYTES {
             return Err(Runtime::<Self>::io_capacity_error(entries, bytes));
         }
-        self.io_paths = paths;
+        if !paths.same_table(&self.io_paths) {
+            self.io_paths = paths;
+        }
         self.io_files = files;
         self.io_file_bytes = file_bytes;
         self.io_dirs = dirs;
@@ -31392,7 +31450,7 @@ impl NativeJar {
         self.prepare_config_plugins_for_entrypoint(kind, host);
         let (persistent_static_fields, persistent_initialized_classes) =
             host.persistent_class_state_shared();
-        let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
+        let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state_shared();
         let unknown_value_markers = host.replace_unknown_value_markers(true);
         let mut runtime = Runtime {
             classes: &self.classes,
@@ -31678,7 +31736,7 @@ impl NativeJar {
         shape_extraction: Option<u64>,
     ) -> Result<Value, NativeError> {
         let (static_fields, initialized_classes) = host.persistent_class_state_shared();
-        let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
+        let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state_shared();
         let mut callback_infos = CallbackInfos::new();
         let check_shape_probes = shape_extraction.is_some() || host.has_retained_shape_probes();
         let unknown_value_markers = host.replace_unknown_value_markers(true);
@@ -31838,7 +31896,7 @@ impl NativeJar {
         budget: &'a ExecutionBudget,
     ) -> Runtime<'a, H> {
         let (static_fields, initialized_classes) = host.persistent_class_state_shared();
-        let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
+        let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state_shared();
         // #705: a persistent runtime (scoped call or H4 `HostSession`) tracks
         // reference provenance like every other interpreter scope; the previous
         // mode is restored when the runtime drops.
@@ -32155,7 +32213,7 @@ impl NativeJar {
         // listener do (`invoke_persistent`), so what one callback writes the
         // next sees, and `<clinit>` runs once.
         let (static_fields, initialized_classes) = host.persistent_class_state_shared();
-        let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
+        let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state_shared();
         let unknown_value_markers = host.replace_unknown_value_markers(true);
         let mut runtime = Runtime {
             classes: &self.classes,
@@ -34522,7 +34580,7 @@ struct Runtime<'a, H: Host> {
     io_file_bytes: cow_io::IoFileBytes,
     /// The virtual file each `java.io.File`, stream, reader or writer marker
     /// names, keyed by the marker.
-    io_paths: BTreeMap<String, String>,
+    io_paths: cow_io::IoPaths,
     /// Files this invocation wrote, keyed by their path text. The native path
     /// never touches the host filesystem: a bootstrap that saves defaults and
     /// reads them back sees these bytes and nothing else.
@@ -34859,7 +34917,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
             self.io_paths.insert(Self::io_poisoned_key(&marker), path);
         }
         self.io_sweep_text_readers();
-        self.host.store_persistent_io_state(
+        self.host.store_persistent_io_state_shared(
             std::mem::take(&mut self.io_paths),
             std::mem::take(&mut self.io_files),
             std::mem::take(&mut self.io_file_bytes),
@@ -40500,8 +40558,10 @@ impl<'jar, H: Host> Runtime<'jar, H> {
             })
             .cloned()
             .collect();
-        for key in stale {
-            self.io_paths.remove(&key);
+        if !stale.is_empty() {
+            for key in stale {
+                self.io_paths.remove(&key);
+            }
         }
     }
 
@@ -57208,7 +57268,7 @@ mod tests {
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
             io_file_bytes: Default::default(),
-            io_paths: BTreeMap::new(),
+            io_paths: Default::default(),
             io_files: Default::default(),
             io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
@@ -57301,7 +57361,7 @@ mod tests {
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
             io_file_bytes: Default::default(),
-            io_paths: BTreeMap::new(),
+            io_paths: Default::default(),
             io_files: Default::default(),
             io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
@@ -64915,7 +64975,7 @@ mandatory = true
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
             io_file_bytes: Default::default(),
-            io_paths: BTreeMap::new(),
+            io_paths: Default::default(),
             io_files: Default::default(),
             io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
@@ -65157,7 +65217,7 @@ mandatory = true
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
             io_file_bytes: Default::default(),
-            io_paths: BTreeMap::new(),
+            io_paths: Default::default(),
             io_files: Default::default(),
             io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
@@ -65367,7 +65427,7 @@ mandatory = true
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
             io_file_bytes: Default::default(),
-            io_paths: BTreeMap::new(),
+            io_paths: Default::default(),
             io_files: Default::default(),
             io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
@@ -65756,7 +65816,7 @@ mandatory = true
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
             io_file_bytes: Default::default(),
-            io_paths: BTreeMap::new(),
+            io_paths: Default::default(),
             io_files: Default::default(),
             io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
@@ -66086,7 +66146,7 @@ mandatory = true
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
             io_file_bytes: Default::default(),
-            io_paths: BTreeMap::new(),
+            io_paths: Default::default(),
             io_files: Default::default(),
             io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
@@ -71868,7 +71928,7 @@ mandatory = true
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
             io_file_bytes: Default::default(),
-            io_paths: BTreeMap::new(),
+            io_paths: Default::default(),
             io_files: Default::default(),
             io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
@@ -71948,7 +72008,7 @@ mandatory = true
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
             io_file_bytes: Default::default(),
-            io_paths: BTreeMap::new(),
+            io_paths: Default::default(),
             io_files: Default::default(),
             io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
@@ -72275,7 +72335,7 @@ mandatory = true
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
             io_file_bytes: Default::default(),
-            io_paths: BTreeMap::new(),
+            io_paths: Default::default(),
             io_files: Default::default(),
             io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),

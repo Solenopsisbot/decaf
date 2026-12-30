@@ -185,6 +185,23 @@ fn directory_name(path: &str) -> String {
 }
 
 impl WatchState {
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            services,
+            keys,
+            delivered,
+            next,
+            opened,
+            written,
+        } = self;
+        services.is_empty()
+            && keys.is_empty()
+            && delivered.is_empty()
+            && *next == 0
+            && opened.is_empty()
+            && written.is_empty()
+    }
+
     /// The key of a new service, key or event (`host_watch.rs`): one number
     /// per object.
     fn mint(&mut self) -> String {

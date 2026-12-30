@@ -35,7 +35,7 @@ let host = session.into_inner().unwrap().finish()?;
 
 - Cache the Java `int` from `RouteId::index()` at link time. `Routes::get(i32)` returns `None` for a negative or out-of-range index. Use the table belonging to that engine, since different tables can use the same integer. Rust route IDs also carry their issuing table's identity. Each decoded instruction has its own class name keyed by table and index so Mixin's refused pool entries stay local to the site. `bind` builds each site's bytes, so a member the site cannot express is refused at bind time, but parses them only when the general path first runs the route (H9: parsing all of H3's ~164 000 sites up front cost every Fabric launch ~270 MiB and ~1.3 s, `docs/hotspot/scale.md`).
 - Retain a model handle **on slab insert** and release it **on reap**, once per retained entry. A Java reaper thread queues releases. Drain the queue while holding the session lock, then call `collection_point()` at the tick boundary. Held roots and their reachable fields survive the store. Once collected, a stale builder is refused on use. Leaked retains accumulate roots and reachable state until a live-heap limit (`MAX_RESIDENT_FIELDS`, `MAX_RESIDENT_ARRAYS` or `MAX_RESIDENT_BYTES`) refuses a store. The bounds measure heap contents, so the retain table itself can grow even for handles with little resident state.
-- `collection_point()` publishes class, I/O and heap state, checks the interpreter's ordinary collection threshold and opens the next tick with that resident state. Per-execution scratch ends at this boundary. Handle a failed store as a refusal. `finish()` performs the final store and returns the seeded host for normal interpreter or loader calls. The scoped `with_host_context` API remains available for code that already borrows a jar and host.
+- `collection_point()` publishes changed class, I/O and heap state in place on the open `Runtime`, runs the interpreter's ordinary collection threshold check, resets all per-execution ephemeral tables (including `identity_collections` and per-runtime shape/block-hook memos), and refreshes host-derived snapshots (`linked`, `mixin_index`) only when an input changed. Virtual `io_paths` shares its table copy-on-write (`cow_io::IoPaths`) alongside `io_files`, `io_file_bytes`, and `io_dirs`, so quiet ticks skip tearing down `Box<Runtime>`, moving `StreamTables`, and deep-cloning/dropping `io_paths`. In debug builds, `collection_point()` compares its post-state against a full `store()` + `open()` rebuild every 64 ticks by default (`set_collection_point_verify_every(1)` checks every tick). Handle a failed store as a refusal. `finish()` performs the final store and returns the seeded host for normal interpreter or loader calls. The scoped `with_host_context` API remains available for code that already borrows a jar and host.
 - Direct model calls require an empty jar and linked class table. Uncertainty checks cover the receiver or array elements each direct model reads. An unrelated uncertain collection leaves eligible calls on the direct path.
 
 | H2 route kind | H4 access at binding |
@@ -120,3 +120,18 @@ The guard costs about 23 ns over a call inside an already open scope, and about 
 For a control, the same executable also calls `Identifier.fromNamespaceAndPath("spike", "probe")`, the spike's exact method and operands, through the general instruction route. Its median was **3,723.4 ns/call**. The spike measured **29,800 ns/call** through Java, JNI and a newly built runtime. This benchmark starts with Rust `Value` operands and includes dispatch and model execution.
 
 The five direct model calls took 0.29% to 1.24% of the spike time. The empty shape union and enum factory came closest to the roughly 100 ns target. The general instruction route still costs microseconds. End-to-end JNI latency and total memory per live session were not measured here.
+
+### `HostSession::collection_point()` (in-place update + `cow_io::IoPaths`)
+
+Previously `HostSession::collection_point()` tore down and rebuilt `Box<Runtime>` on every tick (`store()` + `open()`), which deep-cloned and dropped `io_paths` (`BTreeMap<String, String>`) on every collection point (~59 ns per live `io_paths` entry, 38–60 µs headless and ~80 µs in game on a 188-jar pack). Converting `io_paths` to `cow_io::IoPaths` (`Arc`-backed copy-on-write) and running `collection_point()` in place cuts quiet-tick cost to O(1) while preserving every persistence, GC-threshold, rollback, ephemeral-reset, and memo-discard invariant (verified on every tick in debug builds via `set_collection_point_verify_every(1)`).
+
+Measured on agentbox `standard-4` (OpenJDK `25.0.5.1+2-1-deb13u1-Debian`, `--release`, median of 3 runs, 3,400–4,400 retained host objects):
+
+| Benchmark | Before (median µs/tick) | After (median µs/tick) | Speedup |
+|---|---:|---:|---:|
+| `bench_collection_point` (500 live `io_paths`, quiet) | 29.42 | 0.05 | 588× |
+| `bench_collection_point` (500 live `io_paths`, busy) | 35.51 | 1.85 | 19.2× |
+| `bench_collection_point` (1,000 live `io_paths`, quiet) | 60.09 | 0.07 | 858× |
+| `bench_collection_point` (1,000 live `io_paths`, busy) | 62.94 | 3.00 | 21.0× |
+| `collection_point_leak` (`lowmem` JVM, 500 live `io_paths`, quiet) | 27.79 | 0.11 | 253× |
+| `collection_point_leak` (`lowmem` JVM, 500 live `io_paths`, busy) | 36.10 | 3.57 | 10.1× |

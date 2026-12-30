@@ -31,6 +31,14 @@ impl<T> CowIo<T> {
     pub fn same_table(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+
+    /// Unwrap the inner table when unshared, otherwise clone it.
+    pub fn into_inner(self) -> T
+    where
+        T: Clone,
+    {
+        Arc::unwrap_or_clone(self.0)
+    }
 }
 
 impl<T> From<T> for CowIo<T> {
@@ -74,6 +82,8 @@ impl<'a> IntoIterator for &'a CowIo<BTreeSet<String>> {
     }
 }
 
+/// Virtual file paths and `?unknown-*` / `?open-reader:` marks, by marker/key.
+pub type IoPaths = CowIo<BTreeMap<String, String>>;
 /// Virtual file texts, by canonical path.
 pub type IoFiles = CowIo<BTreeMap<String, String>>;
 /// Virtual file bytes, by canonical path.

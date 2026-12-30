@@ -2175,6 +2175,17 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.persistent_io_state()
     }
 
+    fn persistent_io_state_shared(
+        &self,
+    ) -> (
+        crate::cow_io::IoPaths,
+        crate::cow_io::IoFiles,
+        crate::cow_io::IoFileBytes,
+        crate::cow_io::IoDirs,
+    ) {
+        self.inner.persistent_io_state_shared()
+    }
+
     fn folder_withheld(&self, path: &str) -> bool {
         self.inner.folder_withheld(path)
     }
@@ -2192,6 +2203,17 @@ impl<H: Host> Host for GameHookHost<'_, H> {
     ) -> Result<(), NativeError> {
         self.inner
             .store_persistent_io_state(paths, files, file_bytes, dirs)
+    }
+
+    fn store_persistent_io_state_shared(
+        &mut self,
+        paths: crate::cow_io::IoPaths,
+        files: crate::cow_io::IoFiles,
+        file_bytes: crate::cow_io::IoFileBytes,
+        dirs: crate::cow_io::IoDirs,
+    ) -> Result<(), NativeError> {
+        self.inner
+            .store_persistent_io_state_shared(paths, files, file_bytes, dirs)
     }
 
     fn take_persistent_heap(&mut self) -> Option<JavaHeap> {
@@ -2612,7 +2634,7 @@ impl NativeJar {
         };
         let (persistent_static_fields, persistent_initialized_classes) =
             host.persistent_class_state_shared();
-        let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
+        let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state_shared();
         let mut initialized = state.initialized.clone();
         if let Some(host_initialized) = host.initialized_game_mixins() {
             for entry in host_initialized {

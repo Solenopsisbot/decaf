@@ -768,6 +768,252 @@ impl Runtime<'_, StdHost> {
         stream_tables!(restore);
     }
 
+    /// Persist `static_fields` and `initialized_classes` in place (identical to
+    /// `persist_class_state` + `open`), with zero atomic ops when unchanged.
+    fn sync_class_state_in_place(&mut self) -> Result<(), NativeError> {
+        if Arc::ptr_eq(&self.static_fields, &self.host.persistent_static_fields)
+            && Arc::ptr_eq(
+                &self.initialized_classes,
+                &self.host.persistent_initialized_classes,
+            )
+            && self.static_fields.len() <= crate::runtime::MAX_PERSISTENT_CLASS_FIELDS
+            && self.initialized_classes.len() <= crate::runtime::MAX_PERSISTENT_INITIALIZED_CLASSES
+        {
+            return Ok(());
+        }
+        let stored = self.host.store_persistent_class_state_shared(
+            Arc::clone(&self.static_fields),
+            Arc::clone(&self.initialized_classes),
+        );
+        if stored.is_err() {
+            let (fields, inits) = self.host.persistent_class_state_shared();
+            self.static_fields = fields;
+            self.initialized_classes = inits;
+            self.host.unknown_operand_call(&MethodRef {
+                owner: "java/lang/Class".into(),
+                name: "<persistent-statics>".into(),
+                descriptor: "()V".into(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Persist virtual I/O tables in place (identical to `HostSession::store` + `open`),
+    /// skipping work when all four CoW `Arc`s already match `host`.
+    fn sync_io_state_in_place(&mut self, io_paths_swept: &mut bool) -> Result<(), NativeError> {
+        let paths_same = self.io_paths.same_table(&self.host.io_paths);
+        let files_same = self.io_files.same_table(&self.host.io_files);
+        let bytes_same = self.io_file_bytes.same_table(&self.host.io_file_bytes);
+        let dirs_same = self.io_dirs.same_table(&self.host.io_dirs);
+        if paths_same && files_same && bytes_same && dirs_same {
+            if !*io_paths_swept {
+                self.io_sweep_text_readers();
+                if !self.io_paths.same_table(&self.host.io_paths) {
+                    self.host.io_paths = self.io_paths.clone();
+                }
+                *io_paths_swept = true;
+            }
+            return Ok(());
+        }
+        self.io_sweep_text_readers();
+        let stored = self.host.store_persistent_io_state_shared(
+            self.io_paths.clone(),
+            self.io_files.clone(),
+            self.io_file_bytes.clone(),
+            self.io_dirs.clone(),
+        );
+        if stored.is_err() {
+            let (paths, files, file_bytes, dirs) = self.host.persistent_io_state_shared();
+            self.io_paths = paths;
+            self.io_files = files;
+            self.io_file_bytes = file_bytes;
+            self.io_dirs = dirs;
+            *io_paths_swept = false;
+        } else {
+            *io_paths_swept = true;
+        }
+        stored
+    }
+
+    /// Run the exact resident-heap GC threshold check in place, only moving the heap into
+    /// `host.store_resident_heap` when collection is actually triggered or `host.heap` is
+    /// unexpectedly non-empty.
+    fn sync_resident_heap_in_place(
+        &mut self,
+        io_paths_swept: &mut bool,
+    ) -> Result<(), NativeError> {
+        let host_heap_empty = self.host.heap.fields.is_empty()
+            && self.host.heap.arrays.is_empty()
+            && self.host.heap.string_builders.is_empty()
+            && self.host.heap.enum_constants.is_empty()
+            && self.host.heap.next_object <= self.next_object
+            && self.host.heap.next_array <= self.next_array
+            && (self.host.heap.heap_flags & !self.heap_flags) == 0;
+        self.next_object = self.next_object.max(self.host.allocation_floor.0);
+        self.next_array = self.next_array.max(self.host.allocation_floor.1);
+        self.host.allocation_floor.0 = self.host.allocation_floor.0.max(self.next_object);
+        self.host.allocation_floor.1 = self.host.allocation_floor.1.max(self.next_array);
+        let entries = crate::runtime::heap::runtime_heap_entries(
+            self.fields.len(),
+            self.arrays.len(),
+            self.string_builders.len(),
+            self.enum_constants.len(),
+            self.host,
+        );
+        let needs_collect = !host_heap_empty
+            || (!self.host.collections_paused
+                && (entries
+                    > self
+                        .host
+                        .heap
+                        .live
+                        .saturating_mul(2)
+                        .saturating_add(crate::runtime::heap::COLLECT_SLACK)
+                    || self.fields.len() > 2 * crate::runtime::heap::MAX_RESIDENT_FIELDS
+                    || self.arrays.len() > 2 * crate::runtime::heap::MAX_RESIDENT_ARRAYS));
+        if !needs_collect {
+            return Ok(());
+        }
+        // Release runtime's `Arc` on `io_paths` so `collect()`'s `host.io_paths.retain` mutates
+        // in place without cloning, then re-share it immediately after.
+        self.io_paths = Default::default();
+        let heap_result = self.persist_resident_heap();
+        self.adopt_resident_heap();
+        self.io_paths = self.host.io_paths.clone();
+        *io_paths_swept = false;
+        heap_result
+    }
+
+    /// Reset every ephemeral per-runtime field and per-runtime memo cache to its freshly-opened
+    /// state. Exhaustively destructures `Runtime` so adding a new field is a compile error until
+    /// classified here.
+    fn reset_ephemeral_for_collection_point(&mut self) {
+        let Self {
+            // Borrowed / immutable:
+            classes: _,
+            host,
+            callback_infos: _,
+            invoke_hooks: _,
+            anchor_hooks: _,
+            modify_hooks: _,
+            budget: _,
+            unknown_value_markers: _,
+            // Host-derived snapshots (refreshed in `HostSession::collection_point_in_place`):
+            mixin_index,
+            linked: _,
+            // Persisted class state (synced in `sync_class_state_in_place`):
+            static_fields: _,
+            initialized_classes: _,
+            // Persisted I/O state (synced in `sync_io_state_in_place`):
+            io_paths: _,
+            io_files: _,
+            io_file_bytes: _,
+            io_dirs: _,
+            // Preserved `StreamTables` (15 fields, unchanged across `collection_point`):
+            string_readers: _,
+            reader_positions_unknown: _,
+            io_stream_paths: _,
+            io_stream_wraps: _,
+            io_counted_streams: _,
+            io_touched_streams: _,
+            io_channel_streams: _,
+            io_writers: _,
+            io_closed: _,
+            io_retired_readers: _,
+            io_writer_bytes: _,
+            io_stream_positions: _,
+            io_writer_charsets: _,
+            io_writer_sinks: _,
+            counted_text_objects: _,
+            // Persisted resident heap (synced in `sync_resident_heap_in_place`):
+            fields: _,
+            arrays: _,
+            string_builders: _,
+            enum_constants: _,
+            next_object: _,
+            next_array: _,
+            heap_flags: _,
+            // Ephemeral per-runtime state (21 fields, reset every `collection_point`):
+            calls,
+            instructions,
+            streams,
+            next_stream,
+            pipelines,
+            counted_strings,
+            identity_collections,
+            string_pool,
+            gson_writers,
+            string_builder_capacities,
+            scanners,
+            watch,
+            annotations,
+            next_annotation,
+            pending_skipped_new,
+            stream_plan,
+            store_verdict,
+            depth,
+            next_frame_id,
+            shape_extraction,
+            check_shape_probes,
+        } = self;
+
+        *calls = 0;
+        *instructions = 0;
+        if !streams.is_empty() {
+            streams.clear();
+        }
+        *next_stream = 0;
+        if !pipelines.is_empty() {
+            *pipelines = Default::default();
+        }
+        if !counted_strings.is_empty() {
+            counted_strings.clear();
+        }
+        if !identity_collections.is_default() {
+            *identity_collections = Default::default();
+        }
+        if !string_pool.is_empty() {
+            *string_pool = Default::default();
+        }
+        if !gson_writers.is_empty() {
+            gson_writers.clear();
+        }
+        if !string_builder_capacities.is_empty() {
+            string_builder_capacities.clear();
+        }
+        if !scanners.is_empty() {
+            scanners.clear();
+        }
+        if !watch.is_empty() {
+            *watch = Default::default();
+        }
+        if !annotations.is_empty() {
+            annotations.clear();
+        }
+        *next_annotation = 0;
+        if !pending_skipped_new.is_empty() {
+            *pending_skipped_new = Vec::new();
+        }
+        if !stream_plan.is_empty() {
+            *stream_plan = Default::default();
+        }
+        if store_verdict.get_mut().is_some() {
+            *store_verdict.get_mut() = None;
+        }
+        *depth = 0;
+        *next_frame_id = 0;
+        *shape_extraction = None;
+        *check_shape_probes = false;
+
+        // Always discard per-runtime memoized verdicts (`voxel_shape_gate.rs:948`, commit 275bc7731).
+        mixin_index.shape_site = None;
+        mixin_index.block_hooks.clear();
+        mixin_index.shape_verdicts.clear();
+
+        // Re-assert `unknown_value_markers` = `true` on `host`, matching drop + `persistent_runtime`.
+        let _ = host.replace_unknown_value_markers(true);
+    }
+
     /// Drop one object's rows: the ones keyed by its marker, and its in-memory sink.
     fn forget_stream_rows(&mut self, marker: &str) {
         // Fileio round 11: a read stream collected unclosed changed nothing in its file. It
@@ -1822,6 +2068,42 @@ pub struct HostContext<'call, 'host> {
     poisoned: Option<&'call mut Option<String>>,
 }
 
+/// Cache key of `Runtime::mixin_index` from the last `open()` / refresh, so an in-place
+/// `HostSession::collection_point()` only calls `RuntimeMixinState::from_jar` when one of its
+/// inputs changed. `None` when `Host::class_precedence_key()` is `None` (uncacheable).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct MixinStateKey {
+    side: MixinSide,
+    linked_id: u64,
+    precedence: crate::runtime::class_precedence::HostClassPrecedence,
+    plugins: bool,
+    launch_generation: u64,
+    launch_ptr: usize,
+}
+
+impl MixinStateKey {
+    fn of(host: &StdHost) -> Option<Self> {
+        let precedence = host.class_precedence_key()?;
+        let linked_id = host.linked_class_table().map_or(0, |t| t.cache_id());
+        let launch_ptr = host
+            .launch_mixin_decisions()
+            .map_or(0, |arc| Arc::as_ptr(arc) as usize);
+        Some(Self {
+            side: host.mixin_side(),
+            linked_id,
+            precedence,
+            plugins: crate::runtime::mixin_plugins::running_config_plugins(),
+            launch_generation: interface_mixins::launch_generation(host),
+            launch_ptr,
+        })
+    }
+}
+
+/// Default cadence for the debug-build full-rebuild parity check in
+/// [`HostSession::collection_point`].
+#[cfg(debug_assertions)]
+const DEFAULT_COLLECTION_POINT_VERIFY_EVERY: u64 = 64;
+
 /// A movable, exclusively accessed session for a native bridge. Keep it under
 /// the bridge lock and borrow a context for each JNI entry. The heap stays
 /// loaded until the next tick boundary or explicit finish.
@@ -1839,6 +2121,17 @@ pub struct HostSession {
     poisoned: Option<String>,
     /// The stream tables between a store and the next open (H6).
     streams: Option<StreamTables>,
+    /// Cache key of `runtime.mixin_index` from the last `open()` or in-place refresh.
+    mixin_state_key: Option<MixinStateKey>,
+    /// Whether `io_sweep_text_readers()` has already run on the currently shared `io_paths`.
+    io_paths_swept: bool,
+    /// Number of `collection_point()` calls completed on this session (debug parity cadence).
+    #[cfg(debug_assertions)]
+    collection_point_count: u64,
+    /// Run a full `store()` + `open()` comparison every N-th `collection_point()` in debug
+    /// builds (`0` disables, `1` checks every tick).
+    #[cfg(debug_assertions)]
+    verify_every: u64,
 }
 
 struct Backing {
@@ -2058,6 +2351,12 @@ impl HostSession {
             routes,
             poisoned: None,
             streams: None,
+            mixin_state_key: None,
+            io_paths_swept: false,
+            #[cfg(debug_assertions)]
+            collection_point_count: 0,
+            #[cfg(debug_assertions)]
+            verify_every: DEFAULT_COLLECTION_POINT_VERIFY_EVERY,
         };
         session.open();
         session
@@ -2070,6 +2369,8 @@ impl HostSession {
         // the session moves only the pointer. The private 'static lifetime
         // ends before backing is reborrowed or freed, including on unwind.
         let backing = unsafe { &mut *self.backing.0.as_ptr() };
+        self.mixin_state_key = MixinStateKey::of(&backing.host);
+        self.io_paths_swept = false;
         let mut runtime = backing.jar.persistent_runtime(
             &mut backing.host,
             &mut backing.callbacks,
@@ -2194,14 +2495,21 @@ impl HostSession {
         // What those runs stored and own (an object a `File` call made and answered) joins
         // this session's heap, never their sentinels ([`Runtime::adopt_nested_deposits`]).
         runtime.adopt_nested_deposits(floor);
-        let (paths, files, file_bytes, dirs) = runtime.host.persistent_io_state();
-        for key in lent_keys {
-            runtime.io_paths.remove(&key);
+        let (paths, files, file_bytes, dirs) = runtime.host.persistent_io_state_shared();
+        if !lent_keys.is_empty() {
+            for key in lent_keys {
+                runtime.io_paths.remove(&key);
+            }
         }
-        runtime.io_paths.extend(paths);
+        if !paths.is_empty() {
+            runtime
+                .io_paths
+                .extend((*paths).iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
         runtime.io_files = files;
         runtime.io_file_bytes = file_bytes;
         runtime.io_dirs = dirs;
+        self.io_paths_swept = false;
         Ok(result)
     }
 
@@ -2214,15 +2522,121 @@ impl HostSession {
         class_state.and(io_state)
     }
 
+    /// Configure the cadence of the debug-build full-rebuild comparison inside
+    /// [`Self::collection_point`]. Passing `1` checks every tick; `0` disables it.
+    #[cfg(debug_assertions)]
+    pub fn set_collection_point_verify_every(&mut self, every: u64) {
+        self.verify_every = every;
+    }
+
     /// Tick boundary. Persist rooted state, run the interpreter's threshold
-    /// check, and adopt the resulting heap, including after a capacity error.
+    /// check, and keep the resulting heap in place, including after a capacity error.
     pub fn collection_point(&mut self) -> Result<(), NativeError> {
         if let Some(why) = &self.poisoned {
             return Err(Self::poisoned_error(why));
         }
-        let result = self.store();
-        self.open();
+        let result = self.collection_point_in_place();
+        #[cfg(debug_assertions)]
+        {
+            self.collection_point_count = self.collection_point_count.saturating_add(1);
+            if self.verify_every != 0
+                && self
+                    .collection_point_count
+                    .is_multiple_of(self.verify_every)
+            {
+                self.verify_collection_point_matches_full_rebuild(&result);
+            }
+        }
         result
+    }
+
+    /// In-place tick boundary with identical semantics to `let r = self.store(); self.open(); r`
+    /// without dropping/rebuilding `Box<Runtime>`, moving `StreamTables`, or deep-cloning
+    /// unchanged CoW tables (`io_paths`, `io_files`, `io_file_bytes`, `io_dirs`,
+    /// `static_fields`, `initialized_classes`).
+    fn collection_point_in_place(&mut self) -> Result<(), NativeError> {
+        let runtime = self.runtime.as_deref_mut().expect("open model session");
+
+        // 1. Class state (`persist_class_state` + `persistent_class_state_shared`).
+        let class_state = runtime.sync_class_state_in_place();
+
+        // 2. Virtual I/O state (`io_sweep_text_readers` + `store_persistent_io_state_shared`).
+        //    Note: `HostSession::store()` moves `StreamTables` (including `io_stream_paths`) out
+        //    before calling `persist_io_state()`, so the open-stream poisoning loop never runs on
+        //    a session collection point; the 15 stream tables stay in place untouched.
+        let io_state = runtime.sync_io_state_in_place(&mut self.io_paths_swept);
+
+        // 3. Resident heap threshold check + conditional GC (`persist_resident_heap` +
+        //    `adopt_resident_heap`), running even if `class_state` or `io_state` errored, with
+        //    heap errors taking precedence — matching `HostSession::store()`.
+        let heap_state = runtime.sync_resident_heap_in_place(&mut self.io_paths_swept);
+
+        // 4. Reset all 21 ephemeral per-runtime fields, clear per-runtime shape/hook memos, and
+        //    re-assert `unknown_value_markers = true` on `host`.
+        runtime.reset_ephemeral_for_collection_point();
+
+        // 5. Refresh host-derived snapshots (`linked`, `mixin_index`) only when an input changed.
+        if let Some(table) = runtime.host.linked_class_table() {
+            if !Arc::ptr_eq(&runtime.linked, table) {
+                runtime.linked = Arc::clone(table);
+            }
+        } else if !runtime.linked.is_empty() {
+            runtime.linked = Default::default();
+        }
+        let current_key = MixinStateKey::of(runtime.host);
+        let launch_matches = match (
+            &runtime.mixin_index.launch,
+            runtime.host.launch_mixin_decisions(),
+        ) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if current_key.is_none() || self.mixin_state_key != current_key || !launch_matches {
+            // SAFETY: `Backing::jar` is immutable for the life of `Backing` and disjoint from
+            // `Backing::host` and `Backing::callbacks` borrowed by `runtime`.
+            let jar = unsafe { &(*self.backing.0.as_ptr()).jar };
+            runtime.mixin_index = interface_mixins::RuntimeMixinState::from_jar(jar, runtime.host);
+            self.mixin_state_key = current_key;
+        }
+
+        heap_state?;
+        class_state.and(io_state)
+    }
+
+    /// Debug-build parity check: snapshot every observable post-`collection_point_in_place` field,
+    /// run a full `store()` + `open()` rebuild, and assert both states are identical.
+    #[cfg(debug_assertions)]
+    fn verify_collection_point_matches_full_rebuild(
+        &mut self,
+        fast_result: &Result<(), NativeError>,
+    ) {
+        let before = {
+            let rt = self.runtime.as_deref().expect("open model session");
+            CollectionPointSnapshot::capture(rt)
+        };
+        assert!(
+            before.ephemeral_clean,
+            "in-place collection_point left ephemeral runtime fields dirty"
+        );
+        // Only run the idempotent second store+open on Ok: an Err (e.g. resident heap over
+        // 2*MAX_RESIDENT_ARRAYS) would trigger a second GC and increment `collection_count()`.
+        if fast_result.is_ok() {
+            let rebuild_result = self.store();
+            self.open();
+            assert!(
+                rebuild_result.is_ok(),
+                "full rebuild failed after in-place collection_point succeeded: {rebuild_result:?}"
+            );
+            let after = {
+                let rt = self.runtime.as_deref().expect("open model session");
+                CollectionPointSnapshot::capture(rt)
+            };
+            assert_eq!(
+                before, after,
+                "in-place collection_point diverged from full store()+open() rebuild"
+            );
+        }
     }
 
     /// [`Self::finish`], keeping the open streams' tables for the session that replaces this
@@ -2262,6 +2676,130 @@ impl HostSession {
         // SAFETY: store dropped the last runtime borrowing the allocation.
         let backing = unsafe { self.backing.0.as_mut() };
         Ok(std::mem::take(&mut backing.host))
+    }
+}
+
+#[cfg(debug_assertions)]
+#[derive(Debug, PartialEq)]
+struct CollectionPointSnapshot {
+    ephemeral_clean: bool,
+    static_fields: BTreeMap<String, Value>,
+    host_static_fields: BTreeMap<String, Value>,
+    initialized_classes: BTreeSet<String>,
+    host_initialized_classes: BTreeSet<String>,
+    io_paths: BTreeMap<String, String>,
+    host_io_paths: BTreeMap<String, String>,
+    io_files: BTreeMap<String, String>,
+    host_io_files: BTreeMap<String, String>,
+    io_file_bytes: BTreeMap<String, Vec<u8>>,
+    host_io_file_bytes: BTreeMap<String, Vec<u8>>,
+    io_dirs: BTreeSet<String>,
+    host_io_dirs: BTreeSet<String>,
+    fields: BTreeMap<String, Value>,
+    arrays_len: usize,
+    string_builders: BTreeMap<String, String>,
+    enum_constants: BTreeMap<String, (String, i32)>,
+    next_object: usize,
+    next_array: usize,
+    heap_flags: u8,
+    allocation_floor: (usize, usize),
+    heap_live: usize,
+    heap_collections: usize,
+    retained_count: usize,
+    freed_ranges: usize,
+    stream_table_lens: [usize; 15],
+    linked_cache_id: u64,
+    mixin_side: Option<MixinSide>,
+    mixin_launch_present: bool,
+    mixin_cache_ptr: usize,
+    unknown_value_markers_enabled: bool,
+    unknown_host_call_count: usize,
+}
+
+#[cfg(debug_assertions)]
+impl CollectionPointSnapshot {
+    fn capture(rt: &Runtime<'_, StdHost>) -> Self {
+        let ephemeral_clean = rt.calls == 0
+            && rt.instructions == 0
+            && rt.streams.is_empty()
+            && rt.next_stream == 0
+            && rt.pipelines.is_empty()
+            && rt.counted_strings.is_empty()
+            && rt.identity_collections.is_default()
+            && rt.string_pool.is_empty()
+            && rt.gson_writers.is_empty()
+            && rt.string_builder_capacities.is_empty()
+            && rt.scanners.is_empty()
+            && rt.watch.is_empty()
+            && rt.annotations.is_empty()
+            && rt.next_annotation == 0
+            && rt.pending_skipped_new.is_empty()
+            && rt.stream_plan.is_empty()
+            && rt.store_verdict.borrow().is_none()
+            && rt.depth == 0
+            && rt.next_frame_id == 0
+            && rt.shape_extraction.is_none()
+            && !rt.check_shape_probes
+            && rt.mixin_index.shape_site.is_none()
+            && rt.mixin_index.block_hooks.is_empty()
+            && rt.mixin_index.shape_verdicts.is_empty();
+        // Only compare `mixin_cache_ptr` when class precedence is cacheable (`Some`), because
+        // `from_jar` allocates a fresh `Arc<SharedRuntimeCache>` when precedence is `None`.
+        let mixin_cache_ptr = if rt.host.class_precedence_key().is_some() {
+            Arc::as_ptr(&rt.mixin_index.cache) as usize
+        } else {
+            0
+        };
+        Self {
+            ephemeral_clean,
+            static_fields: (*rt.static_fields).clone(),
+            host_static_fields: (*rt.host.persistent_static_fields).clone(),
+            initialized_classes: (*rt.initialized_classes).clone(),
+            host_initialized_classes: (*rt.host.persistent_initialized_classes).clone(),
+            io_paths: (*rt.io_paths).clone(),
+            host_io_paths: (*rt.host.io_paths).clone(),
+            io_files: (*rt.io_files).clone(),
+            host_io_files: (*rt.host.io_files).clone(),
+            io_file_bytes: (*rt.io_file_bytes).clone(),
+            host_io_file_bytes: (*rt.host.io_file_bytes).clone(),
+            io_dirs: (*rt.io_dirs).clone(),
+            host_io_dirs: (*rt.host.io_dirs).clone(),
+            fields: rt.fields.clone(),
+            arrays_len: rt.arrays.len(),
+            string_builders: rt.string_builders.clone(),
+            enum_constants: rt.enum_constants.clone(),
+            next_object: rt.next_object,
+            next_array: rt.next_array,
+            heap_flags: rt.heap_flags,
+            allocation_floor: rt.host.allocation_floor,
+            heap_live: rt.host.heap.live,
+            heap_collections: rt.host.collection_count(),
+            retained_count: rt.host.retained_count(),
+            freed_ranges: rt.host.freed_object_ranges(),
+            stream_table_lens: [
+                rt.string_readers.len(),
+                rt.reader_positions_unknown.len(),
+                rt.io_stream_paths.len(),
+                rt.io_stream_wraps.len(),
+                rt.io_counted_streams.len(),
+                rt.io_touched_streams.len(),
+                rt.io_channel_streams.len(),
+                rt.io_writers.len(),
+                rt.io_closed.len(),
+                rt.io_retired_readers.len(),
+                rt.io_writer_bytes.len(),
+                rt.io_stream_positions.len(),
+                rt.io_writer_charsets.len(),
+                rt.io_writer_sinks.len(),
+                rt.counted_text_objects.len(),
+            ],
+            linked_cache_id: rt.linked.cache_id(),
+            mixin_side: rt.mixin_index.side,
+            mixin_launch_present: rt.mixin_index.launch.is_some(),
+            mixin_cache_ptr,
+            unknown_value_markers_enabled: rt.host.emit_unknown_value_markers,
+            unknown_host_call_count: rt.host.unknown_host_call_count(),
+        }
     }
 }
 
@@ -8932,5 +9470,365 @@ mod tests {
             Ok(Value::Void)
         })
         .unwrap();
+    }
+
+    #[test]
+    fn in_place_collection_point_matches_full_rebuild_every_tick() {
+        let mut routes = Routes::default();
+        let spec = "net/neoforged/neoforge/common/ModConfigSpec";
+        let builder = format!("{spec}$Builder");
+        let new_b = routes
+            .bind(
+                Access::Constructor,
+                MethodRef {
+                    owner: builder.clone(),
+                    name: "<init>".into(),
+                    descriptor: "()V".into(),
+                },
+            )
+            .unwrap();
+        let comment = routes
+            .bind(
+                Access::Virtual,
+                MethodRef {
+                    owner: builder,
+                    name: "comment".into(),
+                    descriptor: format!("(Ljava/lang/String;)L{spec}$Builder;"),
+                },
+            )
+            .unwrap();
+        let routes = Arc::new(routes);
+
+        let make_session = || {
+            let mut host = StdHost::new();
+            let (paths, files, bytes, mut dirs) = host.persistent_io_state();
+            dirs.insert("/horizon/game/config".into());
+            host.store_persistent_io_state(paths, files, bytes, dirs)
+                .unwrap();
+            HostSession::new(NativeJar::default(), host, routes.clone())
+        };
+
+        let mut fast = make_session();
+        #[cfg(debug_assertions)]
+        fast.set_collection_point_verify_every(1);
+        let mut full = make_session();
+
+        let file_init = MethodRef {
+            owner: "java/io/File".into(),
+            name: "<init>".into(),
+            descriptor: "(Ljava/lang/String;)V".into(),
+        };
+        let out_cls = "java/io/FileOutputStream";
+        let open_m = MethodRef {
+            owner: out_cls.into(),
+            name: "<init>".into(),
+            descriptor: "(Ljava/lang/String;)V".into(),
+        };
+        let write_m = MethodRef {
+            owner: out_cls.into(),
+            name: "write".into(),
+            descriptor: "(I)V".into(),
+        };
+        let close_m = MethodRef {
+            owner: out_cls.into(),
+            name: "close".into(),
+            descriptor: "()V".into(),
+        };
+
+        let step = |s: &mut HostSession, tick: usize, held_stream: &mut Option<Value>| {
+            match tick {
+                // Quiet tick (nothing mutated).
+                0 | 1 | 8 | 15 => {}
+                // Allocate, retain, mutate fields.
+                2 => {
+                    let mut ctx = s.enter();
+                    let b = ctx.call(new_b, None, &[]).unwrap();
+                    let _ = ctx
+                        .call(comment, Some(&b), &[Value::Ref(Some("hello".into()))])
+                        .unwrap();
+                    ctx.retain(&b);
+                }
+                // Mutate persistent statics and initialized classes.
+                3 => {
+                    let rt = s.runtime.as_deref_mut().unwrap();
+                    Arc::make_mut(&mut rt.static_fields)
+                        .insert("demo/A#X I".into(), Value::Int(42));
+                    Arc::make_mut(&mut rt.initialized_classes).insert("demo/A".into());
+                }
+                // Create File objects + orphan `?text-reader:` entry to test sweep.
+                4 => {
+                    let mut ctx = s.enter();
+                    let f = ctx.allocate("java/io/File").unwrap();
+                    ctx.call_member(
+                        Access::Constructor,
+                        file_init.clone(),
+                        Some(&f),
+                        &[Value::Ref(Some("config/a.toml".into()))],
+                    )
+                    .unwrap();
+                    ctx.retain(&f);
+                    ctx.runtime
+                        .io_paths
+                        .insert("?text-reader:ghost#99".into(), "id".into());
+                }
+                // Open stream and keep it open across collection_point.
+                5 => {
+                    let mut ctx = s.enter();
+                    let out = ctx.allocate(out_cls).unwrap();
+                    ctx.retain(&out);
+                    ctx.call_member(
+                        Access::Constructor,
+                        open_m.clone(),
+                        Some(&out),
+                        &[Value::Ref(Some("config/stream.bin".into()))],
+                    )
+                    .unwrap();
+                    ctx.call_member(
+                        Access::Virtual,
+                        write_m.clone(),
+                        Some(&out),
+                        &[Value::Int(65)],
+                    )
+                    .unwrap();
+                    *held_stream = Some(out);
+                }
+                // Write again & close held stream.
+                6 => {
+                    let out = held_stream.take().unwrap();
+                    let mut ctx = s.enter();
+                    ctx.call_member(
+                        Access::Virtual,
+                        write_m.clone(),
+                        Some(&out),
+                        &[Value::Int(66)],
+                    )
+                    .unwrap();
+                    ctx.call_member(Access::Virtual, close_m.clone(), Some(&out), &[])
+                        .unwrap();
+                    ctx.forget_stream(&out);
+                    ctx.release(&out);
+                }
+                // Nested `with_host_io` mutating files/dirs.
+                7 => {
+                    s.with_host_io(|host| {
+                        let (paths, mut files, bytes, dirs) = host.persistent_io_state();
+                        files.insert("/horizon/game/config/nested.txt".into(), "ok".into());
+                        host.store_persistent_io_state(paths, files, bytes, dirs)
+                    })
+                    .unwrap()
+                    .unwrap();
+                }
+                // Dirty ephemeral state (identity epoch, counted strings, string pool, counters).
+                9 => {
+                    let rt = s.runtime.as_deref_mut().unwrap();
+                    rt.calls = 17;
+                    rt.instructions = 999;
+                    rt.next_frame_id = 5;
+                    rt.counted_strings.insert("s#1".into());
+                    rt.string_pool.note_literal("abc");
+                    rt.bump_identity_epoch();
+                    let _ = rt.host.replace_unknown_value_markers(false);
+                }
+                // Mutate host_mut(): linked_classes + withhold_folder.
+                10 => {
+                    Arc::make_mut(&mut s.host_mut().linked_classes).bump_cache_id();
+                    s.host_mut().withhold_folder("/horizon/game/saves/w1");
+                }
+                // Install and then clear launch mixin decisions.
+                11 => {
+                    let d = crate::runtime::LaunchMixinDecisions::parse(&[
+                        "?\tnet/minecraft/world/phys/shapes/Shapes".into(),
+                    ])
+                    .unwrap();
+                    s.follow_launch_mixin_decisions(d);
+                }
+                12 => {
+                    s.clear_launch_mixin_decisions();
+                }
+                // Trigger resident-heap GC (> 1,024 transient arrays).
+                13 => {
+                    let mut ctx = s.enter();
+                    for _ in 0..1_100 {
+                        let _ = ctx.array("[I", Vec::new()).unwrap();
+                    }
+                }
+                // Quiet tick right after GC.
+                14 => {}
+                _ => {
+                    let mut ctx = s.enter();
+                    let _ = ctx.array("[B", vec![Value::Int(tick as i32)]).unwrap();
+                }
+            }
+        };
+
+        let mut held_fast = None;
+        let mut held_full = None;
+        for tick in 0..20 {
+            step(&mut fast, tick, &mut held_fast);
+            step(&mut full, tick, &mut held_full);
+
+            let res_fast = fast.collection_point();
+            let res_full = {
+                let r = full.store();
+                full.open();
+                r
+            };
+            assert_eq!(
+                res_fast.is_ok(),
+                res_full.is_ok(),
+                "tick {tick}: result mismatch: {res_fast:?} vs {res_full:?}"
+            );
+            #[cfg(debug_assertions)]
+            {
+                let mut snap_fast =
+                    CollectionPointSnapshot::capture(fast.runtime.as_deref().unwrap());
+                let mut snap_full =
+                    CollectionPointSnapshot::capture(full.runtime.as_deref().unwrap());
+                // Two distinct `NativeJar` instances have distinct `meta_cache` addresses, and
+                // `LinkedClassTable::bump_cache_id()` allocates process-wide monotonic IDs;
+                // exact pointer & cache_id identity within one session is already asserted on
+                // every tick by `fast.set_collection_point_verify_every(1)`.
+                snap_fast.mixin_cache_ptr = 0;
+                snap_full.mixin_cache_ptr = 0;
+                snap_fast.linked_cache_id = u64::from(snap_fast.linked_cache_id != 0);
+                snap_full.linked_cache_id = u64::from(snap_full.linked_cache_id != 0);
+                assert_eq!(snap_fast, snap_full, "tick {tick}: state diverged");
+            }
+        }
+        assert!(fast.host().unwrap().collection_count() >= 1);
+        assert_eq!(
+            fast.host().unwrap().collection_count(),
+            full.host().unwrap().collection_count()
+        );
+    }
+
+    #[test]
+    fn in_place_collection_point_capacity_errors_match_full_rebuild() {
+        // 1. Resident heap overflow (> MAX_RESIDENT_ARRAYS retained arrays).
+        let make = || {
+            HostSession::new(
+                NativeJar::default(),
+                StdHost::new(),
+                Arc::new(Routes::default()),
+            )
+        };
+        let (mut fast, mut full) = (make(), make());
+        for s in [&mut fast, &mut full] {
+            let mut ctx = s.enter();
+            for _ in 0..9_000 {
+                let arr = ctx.array("[B", vec![Value::Int(1)]).unwrap();
+                ctx.retain(&arr);
+            }
+        }
+        let err_fast = fast.collection_point().unwrap_err().to_string();
+        let err_full = {
+            let r = full.store();
+            full.open();
+            r.unwrap_err().to_string()
+        };
+        assert_eq!(err_fast, err_full);
+        assert_eq!(
+            fast.host().unwrap().collection_count(),
+            full.host().unwrap().collection_count()
+        );
+
+        // 2. Virtual I/O overflow (> MAX_PERSISTENT_IO_ENTRIES files) rolls back runtime tables.
+        let (mut fast, mut full) = (make(), make());
+        for s in [&mut fast, &mut full] {
+            let rt = s.runtime.as_deref_mut().unwrap();
+            for i in 0..4_097 {
+                rt.io_files
+                    .insert(format!("/horizon/game/f{i}"), String::new());
+            }
+        }
+        let err_fast = fast.collection_point().unwrap_err().to_string();
+        let err_full = {
+            let r = full.store();
+            full.open();
+            r.unwrap_err().to_string()
+        };
+        assert_eq!(err_fast, err_full);
+        assert!(fast.runtime.as_deref().unwrap().io_files.is_empty());
+        assert_eq!(
+            *fast.runtime.as_deref().unwrap().io_files,
+            *full.runtime.as_deref().unwrap().io_files
+        );
+
+        // 3. Persistent static overflow counts `<persistent-statics>` and rolls back runtime.
+        let (mut fast, mut full) = (make(), make());
+        for s in [&mut fast, &mut full] {
+            let rt = s.runtime.as_deref_mut().unwrap();
+            let fields = Arc::make_mut(&mut rt.static_fields);
+            for i in 0..=crate::runtime::MAX_PERSISTENT_CLASS_FIELDS {
+                fields.insert(format!("demo/C#F{i} I"), Value::Int(i as i32));
+            }
+        }
+        fast.collection_point().unwrap();
+        {
+            let r = full.store();
+            full.open();
+            r.unwrap();
+        }
+        assert!(fast.runtime.as_deref().unwrap().static_fields.is_empty());
+        assert_eq!(
+            fast.host().unwrap().unknown_host_calls(),
+            full.host().unwrap().unknown_host_calls()
+        );
+    }
+
+    #[test]
+    fn in_place_collection_point_preserves_quiet_cow_table_sharing() {
+        let mut session = HostSession::new(
+            NativeJar::default(),
+            StdHost::new(),
+            Arc::new(Routes::default()),
+        );
+        #[cfg(debug_assertions)]
+        session.set_collection_point_verify_every(0);
+        {
+            let mut ctx = session.enter();
+            let f = ctx.allocate("java/io/File").unwrap();
+            ctx.call_member(
+                Access::Constructor,
+                MethodRef {
+                    owner: "java/io/File".into(),
+                    name: "<init>".into(),
+                    descriptor: "(Ljava/lang/String;)V".into(),
+                },
+                Some(&f),
+                &[Value::Ref(Some("config/stay.toml".into()))],
+            )
+            .unwrap();
+            ctx.retain(&f);
+        }
+        session.collection_point().unwrap();
+        let (paths_before, statics_before, cache_before) = {
+            let rt = session.runtime.as_deref().unwrap();
+            (
+                std::ptr::from_ref(&*rt.io_paths) as usize,
+                Arc::as_ptr(&rt.static_fields) as usize,
+                Arc::as_ptr(&rt.mixin_index.cache) as usize,
+            )
+        };
+        for _ in 0..10 {
+            session.collection_point().unwrap();
+        }
+        let rt = session.runtime.as_deref().unwrap();
+        assert_eq!(
+            std::ptr::from_ref(&*rt.io_paths) as usize,
+            paths_before,
+            "quiet ticks must share io_paths without cloning"
+        );
+        assert!(rt.io_paths.same_table(&rt.host.io_paths));
+        assert_eq!(
+            Arc::as_ptr(&rt.static_fields) as usize,
+            statics_before,
+            "quiet ticks must share static_fields without cloning"
+        );
+        assert_eq!(
+            Arc::as_ptr(&rt.mixin_index.cache) as usize,
+            cache_before,
+            "quiet ticks must keep RuntimeMixinState::cache"
+        );
     }
 }

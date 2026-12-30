@@ -134,6 +134,11 @@ pub(crate) struct Splits {
 }
 
 impl Splits {
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self { models, next } = self;
+        models.is_empty() && *next == 0
+    }
+
     /// Direct backing collection or iterator held by modelled spliterator `key`.
     pub(crate) fn source_of(&self, key: &str) -> Option<Value> {
         match self.models.get(key)? {

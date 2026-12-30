@@ -379,6 +379,41 @@ pub(crate) struct Pipelines {
 }
 
 impl Pipelines {
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            links,
+            concats,
+            spliterators,
+            splits,
+            parallel,
+            builders,
+            next_builder,
+            collectors,
+            drives,
+            next_drive,
+            origins,
+            view_origins,
+            kinds,
+            used,
+        } = self;
+        links.is_empty()
+            && concats.is_empty()
+            && spliterators.is_empty()
+            && splits.is_empty()
+            && parallel.is_empty()
+            && builders.is_empty()
+            && *next_builder == 0
+            && collectors.is_empty()
+            && drives.is_empty()
+            && *next_drive == 0
+            && origins.is_empty()
+            && view_origins.is_empty()
+            && kinds.is_empty()
+            && used.is_empty()
+    }
+}
+
+impl Pipelines {
     /// Follow intermediate stage links iteratively to the source stream marker.
     pub(crate) fn root_stream<'a>(&'a self, mut marker: &'a str) -> &'a str {
         while let Some(link) = self.links.get(marker) {

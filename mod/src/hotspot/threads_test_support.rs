@@ -192,3 +192,40 @@ pub fn seal_empty_report() -> Result<(), String> {
     bridge::try_with(|state| bridge::seal_report(state, &mut Vec::new()))
         .map_err(|fail| format!("seal report: {fail:?}"))
 }
+
+/// Install a session seeded with a custom `StdHost` (for collection-point benchmarks and leak checks).
+pub fn try_install_host(host: StdHost) -> Result<bridge::Installation, String> {
+    let state = bridge::State::try_new(host, facts::Facts::default())?;
+    bridge::try_install(state)
+}
+
+/// Run `bridge::collection_point()` on the installed session.
+pub fn collection_point() -> Result<(), String> {
+    bridge::collection_point()
+}
+
+/// Borrow the installed session's `HostContext` for host-side test setup or tick work.
+pub fn with_model_context<R>(
+    f: impl FnOnce(&mut crate::runtime::hotspot_api::HostContext<'_, 'static>) -> R,
+) -> Result<R, String> {
+    bridge::try_with(|state| {
+        let mut ctx = state.model_context();
+        f(&mut ctx)
+    })
+    .map_err(|fail| format!("model context: {fail:?}"))
+}
+
+/// Snapshot host-side leak & collection counters: `(retained_count, freed_object_ranges, collection_count, live_io_paths)`.
+pub fn host_leak_stats() -> Result<(usize, usize, usize, usize), String> {
+    use crate::runtime::Host;
+    bridge::try_with(|state| {
+        let h = state.backend.host();
+        (
+            h.retained_count(),
+            h.freed_object_ranges(),
+            h.collection_count(),
+            h.persistent_io_state().0.len(),
+        )
+    })
+    .map_err(|fail| format!("host stats: {fail:?}"))
+}

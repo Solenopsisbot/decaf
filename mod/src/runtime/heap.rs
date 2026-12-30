@@ -63,7 +63,7 @@ pub(crate) const MAX_RESIDENT_BYTES: usize = 32 << 20;
 /// Entries a heap may grow past twice what the last collection kept before
 /// the next store collects it. Small heaps collect rarely; a large one at most
 /// every time it doubles, so a store costs amortised O(1) per entry.
-const COLLECT_SLACK: usize = 1024;
+pub(crate) const COLLECT_SLACK: usize = 1024;
 
 /// Bitmask flags persisted on [`JavaHeap`] so hot-path guards skip `BTreeMap`
 /// lookups when a feature has never been constructed on this heap.
@@ -89,7 +89,7 @@ pub struct JavaHeap {
     pub(crate) next_object: usize,
     pub(crate) next_array: usize,
     /// Entries the last collection kept, the baseline of the next trigger.
-    live: usize,
+    pub(crate) live: usize,
     /// Collections this host's heap has had ([`StdHost::collection_count`]).
     collections: usize,
     /// What the last collection walked and kept ([`StdHost::last_collection`]).
@@ -967,13 +967,44 @@ fn heap_entries(heap: &JavaHeap, host: &StdHost) -> usize {
     heap_entry_counts(heap, host).iter().map(|(_, n)| n).sum()
 }
 
+/// Same trigger count as [`heap_entries`], read directly from an open [`Runtime`]'s four heap
+/// tables without constructing or moving a [`JavaHeap`].
+pub(crate) fn runtime_heap_entries(
+    fields: usize,
+    arrays: usize,
+    string_builders: usize,
+    enum_constants: usize,
+    host: &StdHost,
+) -> usize {
+    heap_entry_counts_from(fields, arrays, string_builders, enum_constants, host)
+        .iter()
+        .map(|(_, n)| n)
+        .sum()
+}
+
 /// The tables [`heap_entries`] counts, by name.
 fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 27] {
+    heap_entry_counts_from(
+        heap.fields.len(),
+        heap.arrays.len(),
+        heap.string_builders.len(),
+        heap.enum_constants.len(),
+        host,
+    )
+}
+
+fn heap_entry_counts_from(
+    fields: usize,
+    arrays: usize,
+    string_builders: usize,
+    enum_constants: usize,
+    host: &StdHost,
+) -> [(&'static str, usize); 27] {
     [
-        ("fields", heap.fields.len()),
-        ("arrays", heap.arrays.len()),
-        ("string_builders", heap.string_builders.len()),
-        ("enum_constants", heap.enum_constants.len()),
+        ("fields", fields),
+        ("arrays", arrays),
+        ("string_builders", string_builders),
+        ("enum_constants", enum_constants),
         ("mutable_collections", host.mutable_collections.len()),
         ("repeated_collections", host.repeated_collections.len()),
         ("set_from_map_views", host.set_from_map_views.len()),

@@ -103,6 +103,22 @@ pub(crate) struct HookMemo {
     pub(super) verdicts: BTreeMap<Chain, BlockHooks>,
 }
 
+impl HookMemo {
+    #[cfg(debug_assertions)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inputs.is_none() && self.verdicts.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if self.inputs.is_some() {
+            self.inputs = None;
+        }
+        if !self.verdicts.is_empty() {
+            self.verdicts.clear();
+        }
+    }
+}
+
 impl HostContext<'_, '_> {
     pub(super) fn known_block_hooks(&self, chain: &Chain) -> Option<BlockHooks> {
         let memo = &self.runtime.mixin_index.block_hooks;

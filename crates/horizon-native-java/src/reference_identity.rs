@@ -306,6 +306,14 @@ pub(crate) struct StringPoolState {
 }
 
 impl StringPoolState {
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            known_pooled,
+            ambiguous_intern,
+        } = self;
+        known_pooled.is_empty() && ambiguous_intern.is_empty()
+    }
+
     pub(crate) fn note_literal(&mut self, text: &str) {
         self.known_pooled.insert(text.to_owned());
     }

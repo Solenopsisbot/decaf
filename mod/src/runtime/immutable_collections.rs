@@ -125,6 +125,17 @@ pub(crate) struct IdentityCollections {
     tokens: std::collections::BTreeMap<String, IdentityCollectionTokens>,
 }
 
+impl IdentityCollections {
+    pub(crate) fn is_default(&self) -> bool {
+        let Self {
+            run_id,
+            epoch,
+            tokens,
+        } = self;
+        *run_id == 0 && *epoch == 0 && tokens.is_empty()
+    }
+}
+
 fn same_handle(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Host(left), Value::Host(right)) => left.same_object(right) == Some(true),

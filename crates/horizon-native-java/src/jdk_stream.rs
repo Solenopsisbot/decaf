@@ -50,6 +50,13 @@ pub(crate) struct StreamPlan {
     sized: std::collections::BTreeSet<String>,
 }
 
+impl StreamPlan {
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self { sized } = self;
+        sized.is_empty()
+    }
+}
+
 /// `String.CASE_INSENSITIVE_ORDER`: one comparator object, as the JDK's is.
 pub(crate) fn case_insensitive_order() -> Value {
     comparator("case-insensitive", &[])
