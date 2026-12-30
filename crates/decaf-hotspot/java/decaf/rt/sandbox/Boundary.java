@@ -1647,9 +1647,13 @@ public final class Boundary {
             guards++;
         }
 
+        /** {@code java} reads {@code JDK_JAVA_OPTIONS} and an embedded JVM does not. */
+        private static final boolean JDK_JAVA_OPTIONS_SET = System.getenv("JDK_JAVA_OPTIONS") != null;
+
         /** Whether this is {@code Class.forName} of the bootstrap loader, the one it names null. */
         private boolean bootstrapAsked(Object[] args) {
-            return owner.equals("java/lang/Class") && name.equals("forName")
+            return !JDK_JAVA_OPTIONS_SET
+                    && owner.equals("java/lang/Class") && name.equals("forName")
                     && desc.equals("(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;")
                     && args[2] == null;
         }
@@ -1663,6 +1667,8 @@ public final class Boundary {
             }
             if (!namesClasses()) return answer(args);
             noteNames(args);
+            ModClassLoader mods = lookup.lookupClass().getClassLoader() instanceof ModClassLoader m ? m : null;
+            long missesBefore = mods != null ? mods.threadMissingLoads() : 0;
             try {
                 return answer(args);
             } catch (ClassNotFoundException | NoClassDefFoundError failed) {
@@ -1671,10 +1677,13 @@ public final class Boundary {
                 // the real launch does not call here: only the JDK's types are read.
                 if (bootstrapAsked(args)) {
                     // The same loader there, with the same classes: the answer is the launch's.
-                } else if (failed.getClass().getClassLoader() == null) {
-                    RealLoads.failed(lookup.lookupClass(), failed.getMessage());
+                } else if (failed.getClass().getClassLoader() == null && failed.getMessage() != null) {
+                    RealLoads.failed(lookup.lookupClass(), failed.getMessage(), missesBefore);
                 } else {
                     RealLoads.unread();
+                    if (mods == null || mods.threadMissingLoads() == missesBefore) {
+                        Boundary.countInert(owner, name, desc);
+                    }
                 }
                 throw failed;
             }
@@ -2744,6 +2753,15 @@ public final class Boundary {
             // library member returning Class) is GUARD; none may hand mod code Guava's
             // StandardSystemProperty, an array class of it, a constant or a MethodType naming it.
             if (exposesStandardSystemProperty(answer)) return counted(owner, name, desc, result);
+            // A non-mod ClassLoader reaches Decaf's application class path; refuse classes that
+            // the reference launch's application class loader does not hold.
+            if (Policy.classLoaderLookup(owner, name) && answer instanceof Class<?> found) {
+                ClassLoader asked = name.equals("findSystemClass")
+                        ? Boundary.class.getClassLoader() : (ClassLoader) receiver;
+                if (RealLoads.foreignAppClass(lookup.lookupClass().getClassLoader(), asked, found)) {
+                    return counted(owner, name, desc, result);
+                }
+            }
             // Commons Lang 3.20.0 builds a fresh list, with null for unresolved names.
             // Never traverse arbitrary mod-supplied results.
             if (isStatic && LibraryPolicy.bulkClassLookup(owner, name, desc) && answer instanceof List<?> classes) {

@@ -131,6 +131,10 @@ def main():
     client = open(args.client_jar, "rb").read()
     if hashlib.sha1(client).hexdigest() != manifest["downloads"]["client"]["sha1"]:
         sys.exit(f"{args.client_jar}: SHA-1 differs from the version manifest's")
+    with zipfile.ZipFile(io.BytesIO(client)) as client_zip:
+        client_services = [n for n in client_zip.namelist() if n.startswith("META-INF/services/")]
+        if client_services:
+            sys.exit(f"{args.client_jar}: unexpected META-INF/services/ entries: {client_services}")
     for library in manifest["libraries"]:
         rules = library.get("rules", [])
         if rules and not any(r["action"] == "allow" and r.get("os", {}).get("name") in (None, CLIENT_OS) for r in rules):

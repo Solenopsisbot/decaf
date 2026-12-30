@@ -1879,6 +1879,13 @@ fn resource_requests_answer_as_knot_or_count() {
         ("unprovenUrl", "ClassLoader#getResource"),
         ("unprovenCopies", "ClassLoader#getResources"),
     ];
+    // A launch with `-Xbootclasspath/a:` in `JAVA_TOOL_OPTIONS`.
+    let bootcp_routes = [
+        ("bootCpUrl", "ClassLoader#getResource"),
+        ("bootCpCopies", "ClassLoader#getResources"),
+        ("bootCpSystemUrl", "ClassLoader#getSystemResource"),
+        ("bootCpSystemCopies", "ClassLoader#getSystemResources"),
+    ];
     for (class, call) in [
         ("Late", "late"),
         ("Client", "client"),
@@ -1904,14 +1911,74 @@ fn resource_requests_answer_as_knot_or_count() {
          public void onInitialize() {\n        try { ResourceAnswers.serverJar(); }\n        \
          catch (Throwable e) { throw new AssertionError(e); }\n    }\n}\n",
     ));
-    for (class, name) in [("Gone", "no.such.Missing"), ("Library", "oshi.SystemInfo")] {
+    sources.push(source(
+        "src/OwnSvc.java",
+        "package probe; public interface OwnSvc { String id(); }",
+    ));
+    sources.push(source(
+        "src/OwnSvcImpl.java",
+        "package probe; public class OwnSvcImpl implements OwnSvc { public String id() { return \"ok\"; } }",
+    ));
+    sources.push(source(
+        "src/BlockHoundIntegration.java",
+        "package reactor.blockhound.integration; public interface BlockHoundIntegration {}",
+    ));
+    sources.push(source(
+        "src/OwnService.java",
+        "package probe;\npublic class OwnService implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        var it = java.util.ServiceLoader.load(OwnSvc.class).iterator();\n        \
+         if (!it.hasNext() || !\"ok\".equals(it.next().id()) || it.hasNext()) throw new AssertionError();\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/ShadedService.java",
+        "package probe;\npublic class ShadedService implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        java.util.ServiceLoader.load(reactor.blockhound.integration.BlockHoundIntegration.class);\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/ForeignApp.java",
+        "package probe;\npublic class ForeignApp implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        try {\n            new ClassLoader() {}.loadClass(\"com.google.gson.Gson\");\n            \
+         throw new AssertionError(\"returned Gson on non-mod ClassLoader\");\n        } catch (ClassNotFoundException e) { throw new AssertionError(e); }\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/ForeignForName.java",
+        "package probe;\npublic class ForeignForName implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        try {\n            Class.forName(\"com.google.gson.Gson\", false, new ClassLoader() {});\n            \
+         throw new AssertionError(\"returned Gson on non-mod ClassLoader\");\n        } catch (ClassNotFoundException e) { throw new AssertionError(e); }\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/ForeignOk.java",
+        "package probe;\npublic class ForeignOk implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        try {\n            ClassLoader app = new ClassLoader() {};\n            \
+         if (app.loadClass(\"java.lang.String\") != String.class) throw new AssertionError();\n            \
+         if (app.loadClass(\"com.sun.tools.javac.Main\") == null) throw new AssertionError();\n            \
+         if (app.loadClass(\"net.fabricmc.loader.api.FabricLoader\") == null) throw new AssertionError();\n            \
+         ClassLoader underMod = new ClassLoader(ForeignOk.class.getClassLoader()) {};\n            \
+         if (underMod.loadClass(\"com.google.gson.Gson\") == null) throw new AssertionError();\n        } catch (ClassNotFoundException e) { throw new AssertionError(e); }\n    }\n}\n",
+    ));
+    for (class, call) in [
+        ("Gone", "Class.forName(\"no.such.Missing\")"),
+        ("Library", "Class.forName(\"oshi.SystemInfo\")"),
+        (
+            "LibMiss",
+            "org.slf4j.Logger.class.getClassLoader().loadClass(\"oshi.SystemInfo\")",
+        ),
+        (
+            "LibAbsent",
+            "org.slf4j.Logger.class.getClassLoader().loadClass(\"no.such.Missing\")",
+        ),
+        (
+            "BootAbsent",
+            "Class.forName(\"no.such.Missing\", false, null)",
+        ),
+    ] {
         sources.push(source(
             &format!("src/{class}.java"),
             &format!(
                 "package probe;\npublic class {class} implements \
                  net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint {{\n    public void \
-                 onPreLaunch() {{\n        try {{\n            Class.forName(\"{name}\");\n            \
-                 throw new AssertionError(\"{name}\");\n        }} catch (ClassNotFoundException \
+                 onPreLaunch() {{\n        try {{\n            {call};\n            \
+                 throw new AssertionError(\"{class}\");\n        }} catch (ClassNotFoundException \
                  expected) {{}}\n        // The write asks what the lookup did to the hold.\n        \
                  try {{ java.nio.file.Files.newOutputStream(java.nio.file.Path.of(\"config/{class}\")); \
                  }}\n        catch (java.io.IOException ignored) {{}}\n    }}\n}}\n"
@@ -1923,6 +1990,7 @@ fn resource_requests_answer_as_knot_or_count() {
     sources.extend(other_routes.iter().map(|(route, _)| counting(route)));
     sources.extend(linked_routes.iter().map(|(route, _)| counting(route)));
     sources.extend(unproven_routes.iter().map(|(route, _)| counting(route)));
+    sources.extend(bootcp_routes.iter().map(|(route, _)| counting(route)));
     for (route, _) in client_routes {
         sources.push(source(
             &format!("src/{route}.java"),
@@ -1934,7 +2002,11 @@ fn resource_requests_answer_as_knot_or_count() {
             ),
         ));
     }
-    javac(&["-cp", loader], &sources, &classes);
+    javac(
+        &["-cp", &format!("{loader}:{}", inputs.cp)],
+        &sources,
+        &classes,
+    );
     let dup = |who: &str| {
         let out = root.join(who.replace(' ', "-"));
         javac(
@@ -2197,31 +2269,214 @@ fn resource_requests_answer_as_knot_or_count() {
     // A class lookup asks the same judge (`RealLoads`, the file hold's signs). A name no jar of
     // the launch has releases nothing; a server library's, which Decaf lacks here, does; and
     // without the proof any name the JDK and the mods lack may be one.
-    for (inputs, id, released) in [
-        (&inputs, "zzz_gone", "the end of the entrypoints"),
+    // B2: a miss through a library's own loader for a MAYBE name (`oshi.SystemInfo`) is counted
+    // once and ends the hold; its negative twin (`no.such.Missing`) is clean and leaves the hold;
+    // a mod loader miss (`Library`) is counted once, not double-counted.
+    // NB1: `Class.forName(name, false, null)` is clean when `JDK_JAVA_OPTIONS` is unset, and
+    // counted + ends the hold when `JDK_JAVA_OPTIONS` sets `--add-modules`.
+    let boot_env: &[(&str, &str)] = &[("JDK_JAVA_OPTIONS", "--add-modules jdk.incubator.vector")];
+    for (inputs, id, class, env, released, expected_counts) in [
+        (
+            &inputs,
+            "zzz_gone",
+            "Gone",
+            &[][..],
+            "the end of the entrypoints",
+            vec![("no/such/Missing#<load>()V", 1u64)],
+        ),
         (
             &inputs,
             "zzz_library",
+            "Library",
+            &[][..],
             "a lookup of oshi/SystemInfo, which Decaf lacks",
+            vec![("oshi/SystemInfo#<load>()V", 1)],
+        ),
+        (
+            &inputs,
+            "zzz_lib_miss",
+            "LibMiss",
+            &[][..],
+            "a lookup of oshi/SystemInfo, which Decaf lacks",
+            vec![("oshi/SystemInfo#<load>()V", 1)],
+        ),
+        (
+            &inputs,
+            "zzz_lib_absent",
+            "LibAbsent",
+            &[][..],
+            "the end of the entrypoints",
+            vec![],
+        ),
+        (
+            &inputs,
+            "zzz_boot_absent",
+            "BootAbsent",
+            &[][..],
+            "the end of the entrypoints",
+            vec![],
+        ),
+        (
+            &inputs,
+            "zzz_boot_opts",
+            "BootAbsent",
+            boot_env,
+            "a lookup of no/such/Missing, which Decaf lacks",
+            vec![("no/such/Missing#<load>()V", 1)],
         ),
         (
             &unproven_inputs,
             "zzz_gone",
+            "Gone",
+            &[][..],
             "a lookup of no/such/Missing, which Decaf lacks",
+            vec![("no/such/Missing#<load>()V", 1)],
         ),
     ] {
-        let class = if id == "zzz_library" {
-            "Library"
-        } else {
-            "Gone"
-        };
         let mut args = vec![PathBuf::from("--fabric-epoch-ladder")];
         args.extend(lone(id, "preLaunch", &[class], &[]));
-        let report = launch_env(inputs, "preLaunch,main,server", &args, &[]);
-        assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+        let report = launch_env(inputs, "preLaunch,main,server", &args, env);
+        assert_eq!(report["failed"], serde_json::json!([]), "{id}: {report}");
         let hold = &report["fabric_bootstrap_hold"];
-        assert_eq!(hold["held"], true, "{report}");
-        assert_eq!(hold["released_by"], released, "{report}");
+        assert_eq!(hold["held"], true, "{id}: {report}");
+        assert_eq!(hold["released_by"], released, "{id}: {report}");
+        let mut expected = BTreeMap::new();
+        for (member, count) in expected_counts {
+            expected.insert(member.to_owned(), count);
+        }
+        assert_eq!(counted(&report), expected, "{id}: {report}");
+    }
+
+    // NB2: `-Xbootclasspath/a:` in `JAVA_TOOL_OPTIONS` adds non-`jrt:` resources that
+    // `ClassResources.jdk` cannot distinguish from Decaf's own class path, so absence is unproven.
+    let tool_opts = match std::env::var("JAVA_TOOL_OPTIONS") {
+        Ok(existing) if !existing.is_empty() => format!("{existing} -Xbootclasspath/a:/tmp"),
+        _ => "-Xbootclasspath/a:/tmp".to_owned(),
+    };
+    let boot_cp = lone("zzz_bootcp", "server", &route_classes(&bootcp_routes), data);
+    every_route_refuses(
+        &launch_env(
+            &inputs,
+            "server",
+            &boot_cp,
+            &[("JAVA_TOOL_OPTIONS", tool_opts.as_str())],
+        ),
+        &bootcp_routes,
+    );
+
+    // NB3: a non-mod `ClassLoader` subclass (`new ClassLoader() {}`, parent = application loader)
+    // must not return server-only library classes from Decaf's `--cp`, while JDK and launcher
+    // classes (and a subclass parented to the mod loader) still succeed cleanly.
+    for (id, class, member) in [
+        (
+            "zzz_foreign_app",
+            "ForeignApp",
+            "java/lang/ClassLoader#loadClass(Ljava/lang/String;)Ljava/lang/Class;",
+        ),
+        (
+            "zzz_foreign_forname",
+            "ForeignForName",
+            "java/lang/Class#forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+        ),
+    ] {
+        let mut extra_classes = vec![(
+            format!("probe/{class}$1.class"),
+            bytes(&format!("probe/{class}$1.class")),
+        )];
+        let extra_refs: Vec<(&str, &[u8])> = extra_classes
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        let report = launch(&inputs, "main", &lone(id, "main", &[class], &extra_refs));
+        extra_classes.clear();
+        assert_eq!(
+            counted(&report),
+            BTreeMap::from([(member.to_owned(), 1)]),
+            "{id}: {report}"
+        );
+        assert!(
+            !report["failed"].to_string().contains("AssertionError"),
+            "{id}: {report}"
+        );
+    }
+    let foreign_ok_extra = [
+        ("probe/ForeignOk$1.class", bytes("probe/ForeignOk$1.class")),
+        ("probe/ForeignOk$2.class", bytes("probe/ForeignOk$2.class")),
+    ];
+    let foreign_ok_refs: Vec<(&str, &[u8])> = foreign_ok_extra
+        .iter()
+        .map(|(k, v)| (*k, v.as_slice()))
+        .collect();
+    let report = launch(
+        &inputs,
+        "main",
+        &lone("zzz_foreign_ok", "main", &["ForeignOk"], &foreign_ok_refs),
+    );
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+
+    // NB4: `ServiceLoader.load` of a mod-defined service answers cleanly when no missing jar holds
+    // a provider file, and counts when a server library in the index holds one.
+    let own_svc_extra = [
+        ("probe/OwnSvc.class", bytes("probe/OwnSvc.class")),
+        ("probe/OwnSvcImpl.class", bytes("probe/OwnSvcImpl.class")),
+        (
+            "META-INF/services/probe.OwnSvc",
+            b"probe.OwnSvcImpl\n".to_vec(),
+        ),
+    ];
+    let own_svc_refs: Vec<(&str, &[u8])> = own_svc_extra
+        .iter()
+        .map(|(k, v)| (*k, v.as_slice()))
+        .collect();
+    let report = launch(
+        &inputs,
+        "main",
+        &lone("zzz_own_svc", "main", &["OwnService"], &own_svc_refs),
+    );
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+
+    let shaded_svc_extra = [(
+        "reactor/blockhound/integration/BlockHoundIntegration.class",
+        bytes("reactor/blockhound/integration/BlockHoundIntegration.class"),
+    )];
+    let shaded_svc_refs: Vec<(&str, &[u8])> = shaded_svc_extra
+        .iter()
+        .map(|(k, v)| (*k, v.as_slice()))
+        .collect();
+    let report = launch(
+        &inputs,
+        "main",
+        &lone(
+            "zzz_shaded_svc",
+            "main",
+            &["ShadedService"],
+            &shaded_svc_refs,
+        ),
+    );
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert_eq!(
+        counted(&report),
+        BTreeMap::from([(
+            "java/util/ServiceLoader#load(Ljava/lang/Class;)Ljava/util/ServiceLoader;".to_owned(),
+            1
+        )]),
+        "{report}"
+    );
+    // Confirm the pinned client jar has no `META-INF/services/` entry (assumed by `serviceComplete`).
+    if let Some(client_jar) = std::env::var_os("DECAF_FABRIC_CLIENT_JAR").map(PathBuf::from) {
+        let zip = zip::ZipArchive::new(fs::File::open(&client_jar).unwrap()).unwrap();
+        let services: Vec<String> = zip
+            .file_names()
+            .filter_map(|n| n.ok())
+            .filter(|n| n.starts_with("META-INF/services/"))
+            .map(std::borrow::Cow::into_owned)
+            .collect();
+        assert!(
+            services.is_empty(),
+            "pinned client jar has META-INF/services/: {services:?}"
+        );
     }
 
     // The server jar of the pinned launch proves the same, and its libraries are on the mod

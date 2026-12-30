@@ -110,16 +110,26 @@ final class ClassResources {
     }
 
     /**
-     * {@code java} reads {@code JDK_JAVA_OPTIONS} and an embedded JVM does not, so a module option
-     * there would have the real launch resolve other modules than this JVM. Every other option of
-     * the launch is this JVM's too, and without one both resolve the same set.
+     * {@code java} reads {@code JDK_JAVA_OPTIONS} and an embedded JVM does not, so a module or
+     * boot-classpath option there would have the real launch resolve other classes or resources
+     * than this JVM. {@code -Xbootclasspath/a} in {@code JAVA_TOOL_OPTIONS}, {@code _JAVA_OPTIONS}
+     * or {@code DECAF_JVM_OPTS} also adds non-{@code jrt:} resources that {@link #jdk} filters out.
      */
-    private static final boolean MODULES_UNPROVEN = moduleOptions(System.getenv("JDK_JAVA_OPTIONS"));
+    private static final boolean MODULES_UNPROVEN = moduleOptions(System.getenv("JDK_JAVA_OPTIONS"))
+            || bootClassPathOption(System.getenv("JAVA_TOOL_OPTIONS"))
+            || bootClassPathOption(System.getenv("_JAVA_OPTIONS"))
+            || bootClassPathOption(System.getenv("DECAF_JVM_OPTS"));
 
     static boolean moduleOptions(String options) {
         if (options == null) return false;
         String lower = options.toLowerCase(Locale.ROOT);
-        return lower.contains("module") || lower.contains("@") || (" " + lower).contains(" -p");
+        return lower.contains("module") || lower.contains("bootclasspath")
+                || lower.contains("@") || (" " + lower).contains(" -p");
+    }
+
+    static boolean bootClassPathOption(String options) {
+        if (options == null) return false;
+        return options.toLowerCase(Locale.ROOT).contains("bootclasspath");
     }
 
     /**
@@ -190,6 +200,36 @@ final class ClassResources {
         }
         if (held.has(APP) || held.jdk() == null) return Found.of(Where.UNKNOWN);
         return held.jdk().isEmpty() ? Found.of(Where.NOWHERE) : new Found(Where.JDK, List.of(), held.jdk());
+    }
+
+    /**
+     * Whether {@code name} (a class resource path) is proven to be on the reference launch's
+     * application class loader (JDK modules plus {@code -cp}: Loader, ASM and Mixin on a server;
+     * every library and the client jar too on a client).
+     */
+    static boolean onAppClassLoader(ModClassLoader mod, String name) {
+        var held = holders(mod, name);
+        if (held.jdk() != null && !held.jdk().isEmpty()) return true;
+        if (held.server()) return held.has(APP);
+        if (held.client()) return held.has(APP | EARLY | LATE | CLIENT | GAME | GAME_AREA);
+        return false;
+    }
+
+    /**
+     * Whether {@code mod}'s own {@code findResources} holds the complete, ordered set of
+     * {@code META-INF/services/<serviceName>} provider files that real Knot's {@code getResources}
+     * sees. On a pinned client launch, {@code client.jar} has no {@code META-INF/services/} entries
+     * (checked against the pinned jar), so {@link #GAME_AREA} does not taint service lookups.
+     */
+    static boolean serviceComplete(ModClassLoader mod, String serviceName) {
+        var held = holders(mod, "META-INF/services/" + serviceName);
+        if (!held.server() && !held.client()) return false;
+        if (held.has(EARLY | LATE | LOADER_MOD | CLIENT | GAME)) return false;
+        var copies = held.copies();
+        if (!copies.isEmpty()) {
+            return !(copies.size() > 1 && mod.fabricSources().linked());
+        }
+        return !held.has(APP) && held.jdk() != null && held.jdk().isEmpty();
     }
 
     /**

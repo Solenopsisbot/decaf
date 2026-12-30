@@ -111,6 +111,9 @@ final class Models {
             // calls-r4 ruling 1: never Guava's StandardSystemProperty (or an array class of it,
             // "[Lcom.google.common.base.StandardSystemProperty;"), resolved by name.
             if (Boundary.exposesStandardSystemProperty(type)) return Boundary.counted(owner, name, desc, Class.class);
+            if (RealLoads.foreignAppClass(loader, requested, type)) {
+                return Boundary.counted(owner, name, desc, Class.class);
+            }
             if (args.length == 1 || (boolean) args[1]) {
                 if (type.getClassLoader() == loader) return Class.forName(binaryName, true, loader);
                 // An array type has no initializer, and a lookup leaves its element's alone.
@@ -129,6 +132,10 @@ final class Models {
             if (loader instanceof ModClassLoader modLoader &&
                     service != null && service.getClassLoader() == loader &&
                     (args.length == 1 || args[1] == loader)) {
+                if (modLoader.fabricSources() != null
+                        && !ClassResources.serviceComplete(modLoader, service.getName())) {
+                    return Boundary.counted(owner, name, desc, java.util.ServiceLoader.class);
+                }
                 return modLoader.localServices(service);
             }
             return Boundary.counted(owner, name, desc, java.util.ServiceLoader.class);

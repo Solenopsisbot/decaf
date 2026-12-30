@@ -320,6 +320,12 @@ public final class ResourceAnswers {
             // Another Mixin: nothing is proven absent.
             case "unprovenUrl" -> loader.getResource("no/such/Missing.class");
             case "unprovenCopies" -> loader.getResources("probe/data.txt").hasMoreElements();
+            // `-Xbootclasspath/a:` makes the JDK/parent unproven, so names no mod holds count.
+            case "bootCpUrl" -> loader.getResource("no/such/Missing.class");
+            case "bootCpCopies" -> loader.getResources("no/such/Missing.class").hasMoreElements();
+            case "bootCpSystemUrl" -> ClassLoader.getSystemResource("no/such/Missing.class");
+            case "bootCpSystemCopies" ->
+                    ClassLoader.getSystemResources("no/such/Missing.class").hasMoreElements();
             case "clientService" ->
                     loader.getResourceAsStream("META-INF/services/java.nio.file.spi.FileSystemProvider").read();
             case "clientCopies" -> loader.getResources("fabric.mod.json").hasMoreElements();

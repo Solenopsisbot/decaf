@@ -71,9 +71,10 @@ public final class RealLoads {
 
     /**
      * A lookup of {@code caller}'s found no class. Whichever loader it asked, Knot holds the mods,
-     * the game and its libraries, so a class any of them has is counted.
+     * the game and its libraries, so any class that is not proven absent is signed and counted once
+     * (mod loader misses are already counted via {@code ModClassLoader.missingLoads}).
      */
-    static void failed(Class<?> caller, String name) {
+    static void failed(Class<?> caller, String name, long missesBefore) {
         if (name == null || !(caller.getClassLoader() instanceof decaf.rt.ModClassLoader mods)) return;
         // NoClassDefFoundError's and some loaders' messages say more than the name.
         int end = 0;
@@ -83,7 +84,37 @@ public final class RealLoads {
         Declared there = declared(mods, internal);
         if (there == Declared.NO) return;
         sign(DIFFERS, "a lookup of " + internal + ", which Decaf lacks");
-        if (there == Declared.YES) Boundary.countInert(internal, "<load>", "()V");
+        if (!mods.recordedMissingLoad(missesBefore, internal)) {
+            Boundary.countInert(internal, "<load>", "()V");
+        }
+    }
+
+    /**
+     * Whether a lookup through a non-mod loader ({@code requested}, not under {@code caller}'s
+     * {@link decaf.rt.ModClassLoader}) resolved {@code answer} from Decaf's application class path
+     * where the reference launch's application class loader does not hold it.
+     */
+    static boolean foreignAppClass(ClassLoader caller, ClassLoader requested, Class<?> answer) {
+        if (requested == null || answer == null
+                || !(caller instanceof decaf.rt.ModClassLoader mods) || mods.fabricSources() == null
+                || underModLoader(requested, mods)) {
+            return false;
+        }
+        Class<?> element = DecafNames.element(answer);
+        if (element.isPrimitive() || element.getClassLoader() != Boundary.class.getClassLoader()) {
+            return false;
+        }
+        String internal = element.getName().replace('.', '/');
+        if (ClassResources.onAppClassLoader(mods, internal + ".class")) return false;
+        sign(DIFFERS, "a lookup of " + internal + " on a non-mod class loader");
+        return true;
+    }
+
+    private static boolean underModLoader(ClassLoader loader, decaf.rt.ModClassLoader mods) {
+        for (ClassLoader cur = loader; cur != null; cur = cur.getParent()) {
+            if (cur == mods) return true;
+        }
+        return false;
     }
 
     /**
