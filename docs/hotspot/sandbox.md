@@ -2396,6 +2396,11 @@ A class file or directory in a mod's jar opens with the JDK's own jar stream, as
 other files keep the host's stream, which the audited library readers accept. No game, library or
 launcher byte is ever supplied, even where Decaf holds an identical jar.
 
+Inside a Mixin config plugin window a request that would be counted is counted there and
+answered with the host's copy or null, as a game class was before: a window's count makes that
+plugin's decisions unknown and selection goes on. So a plugin, unlike other mod code, can still
+see a null that Fabric would not give; its decisions are not trusted.
+
 Counted still, as before: reflective and method-handle calls of these methods, `URL#openStream`,
 `openConnection` and `equals` on an answered URL, a receiver that is not a Fabric mod loader, and
 the Mixin service's `getResourceAsStream` and `getClassBytes`. NeoForge and other launches keep

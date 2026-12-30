@@ -666,7 +666,8 @@ final class Models {
     private static Object resource(ClassLoader loader, String owner, String name, String desc, Object[] args) {
         String path = (String) args[args.length - 1];
         Class<?> type = args.length > 0 && args[0] instanceof Class<?> c ? c : null;
-        if (PluginCalls.inWindow() && path != null && !name.equals("resources")) {
+        boolean window = PluginCalls.inWindow(), windowCounted = false;
+        if (window && path != null && !name.equals("resources")) {
             String resolved = path;
             if (type != null) {
                 Class<?> base = DecafNames.element(type);
@@ -678,12 +679,19 @@ final class Models {
                 String rel = resolved.startsWith("/") ? resolved.substring(1) : resolved;
                 if (Boundary.gameOrShimBytes(loader, rel.substring(0, rel.length() - 6))) {
                     Boundary.countInert(owner, name, desc);
+                    windowCounted = true;
                 }
             }
         }
         if (!name.equals("resources")) {
             ModClassLoader fabric = fabricLoader(loader, args);
-            if (fabric != null) return ClassResources.answer(fabric, owner, name, desc, args);
+            if (fabric != null) {
+                Object answer = ClassResources.answer(fabric, owner, name, desc, args, window);
+                if (answer != ClassResources.UNANSWERED) return answer;
+                // A plugin window's count makes its decisions unknown and lets selection go
+                // on, so here the plugin still gets the host's copy, or null.
+                if (!windowCounted) Boundary.countInert(owner, name, desc);
+            }
         }
         if (name.equals("getResourceAsStream") || name.equals("getSystemResourceAsStream")) {
             return hostStream(loader, type, path, path);

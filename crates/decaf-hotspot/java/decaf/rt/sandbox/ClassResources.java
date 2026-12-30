@@ -31,9 +31,16 @@ import java.util.Set;
  * a mod acts on. Where the name is surely there and only its bytes are missing, the caller gets
  * a placeholder, which compares as non-null, truly, and refuses every use. Where Decaf cannot tell
  * whether it is there, the call itself is refused, so that no branch is taken on it.
+ *
+ * <p>Inside a Mixin config plugin window neither happens: the call is left to the caller, which
+ * counts it, as it already does there for a game class. That plugin's decisions are then
+ * unknown, but the plugin itself sees the host's copy or null.
  */
 final class ClassResources {
     private ClassResources() {}
+
+    /** A request inside a plugin window that has no exact answer. */
+    static final Object UNANSWERED = new Object();
 
     // What a jar Decaf does not have may hold (loader/launch_classpath.rs).
     private static final int EARLY = 1, LATE = 2, APP = 4, CLIENT = 8, GAME = 16, GAME_AREA = 32;
@@ -129,9 +136,11 @@ final class ClassResources {
     /**
      * The answer to {@code owner#name desc} of {@code args}, made by a class of {@code caller}.
      * {@code name} is one of the resource methods of {@code ClassLoader} and {@code Class} other
-     * than {@code resources}.
+     * than {@code resources}. In a plugin {@code window}, {@link #UNANSWERED} stands for a request
+     * that would be counted.
      */
-    static Object answer(ModClassLoader caller, String owner, String name, String desc, Object[] args) {
+    static Object answer(ModClassLoader caller, String owner, String name, String desc, Object[] args,
+            boolean window) {
         String asked = (String) args[args.length - 1];
         boolean system = name.startsWith("getSystemResource");
         boolean stream = name.endsWith("AsStream");
@@ -149,14 +158,14 @@ final class ClassResources {
             if (element.getClassLoader() instanceof ModClassLoader own && own.fabricSources() != null) {
                 mod = own;
             } else if (launcherClass(element.getName())) {
-                return refused(owner, name, desc, "a resource of " + element.getName() + "'s own loader");
+                return counted(window, owner, name, desc, "a resource of " + element.getName() + "'s own loader");
             }
             Objects.requireNonNull(asked);
             path = resolved(element, asked);
         } else if (!system) {
             // Knot's loader is the mods'. Any other loader here is none that Fabric has.
             if (!(args[0] instanceof ModClassLoader own) || own.fabricSources() == null)
-                return refused(owner, name, desc, "a resource of another class loader");
+                return counted(window, owner, name, desc, "a resource of another class loader");
             mod = own;
         }
         Objects.requireNonNull(path);
@@ -165,8 +174,9 @@ final class ClassResources {
         // A class that asks for its own file: it is loaded, so some jar has it.
         if (type != null && found.where() == Where.NOWHERE
                 && path.equals(type.getName().replace('.', '/') + ".class")) {
-            return refused(owner, name, desc, "no exact Fabric class resource for " + type.getName());
+            return counted(window, owner, name, desc, "no exact Fabric class resource for " + type.getName());
         }
+        if (window && (found.where() == Where.THERE || found.where() == Where.UNKNOWN)) return UNANSWERED;
         if (every) return all(mod, owner, name, desc, path, found);
         return switch (found.where()) {
             case NOWHERE -> null;
@@ -174,7 +184,7 @@ final class ClassResources {
             case JDK -> stream ? ClassLoader.getSystemResourceAsStream(path) : found.jdk();
             // A URL has no placeholder, so a counted one refuses at the call.
             case THERE -> Boundary.countedInert(owner, name, desc, stream ? InputStream.class : URL.class);
-            case UNKNOWN -> refused(owner, name, desc, "what the reference launch has at " + path);
+            case UNKNOWN -> counted(window, owner, name, desc, "what the reference launch has at " + path);
         };
     }
 
@@ -219,7 +229,9 @@ final class ClassResources {
         return base.isEmpty() ? name : base.replace('.', '/') + "/" + name;
     }
 
-    private static Object refused(String owner, String name, String desc, String what) {
+    /** Counts and refuses the call, or leaves it to the caller inside a plugin window. */
+    private static Object counted(boolean window, String owner, String name, String desc, String what) {
+        if (window) return UNANSWERED;
         Boundary.countInert(owner, name, desc);
         throw Refused.alreadyCounted("counted class loader resource " + owner + "#" + name + desc + ": " + what);
     }
