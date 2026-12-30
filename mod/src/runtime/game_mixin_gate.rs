@@ -62,8 +62,9 @@
 //!
 //! The proof covers the owner's own classes: what the value's *factory* class does (`TagKey`,
 //! `ResourceKey`, `Identifier`) is the same exposure the earlier `Registries.*` answers have
-//! (report residual R2). A Mixin's refmap is not read either: 26.3 ships its own names, so a
-//! refmap can only spell out a selector the annotation already gives.
+//! (report residual R2). A config whose refmap maps names may give a selector another meaning than
+//! the annotation spells, so a Mixin that such a config may own is opaque
+//! ([`Selection::judge_graph`]), unless a content proof read the refmap too.
 use crate::runtime::array_alias::{ArrayAccessor, PackScan};
 use crate::runtime::mixin_handlers::{
     self, CallKey, ClinitReach, Effects, FieldKey, MemberSummary, MixinSummary, Owner, Point, Role,
@@ -229,6 +230,10 @@ pub struct Selection {
     /// The game fields, as `owner#name:descriptor`, whose `final` a class tweaker of the launch
     /// takes off ([`Self::open_fields`]).
     opened: Opened,
+    /// The game fields that a class of the launch may store ([`Self::store_fields`]).
+    stored: Option<BTreeSet<String>>,
+    /// What [`StdHost::admits_game_member`] answered so far.
+    pub(crate) asked: crate::runtime::game_member_gate::Asked,
     /// Methods [`StdHost::game_method_exact`] refused, each logged once with its Mixin.
     refused: std::sync::Mutex<BTreeSet<String>>,
 }
@@ -876,6 +881,8 @@ impl Selection {
             graph: Default::default(),
             player_uuid_kept: Default::default(),
             opened: Default::default(),
+            stored: None,
+            asked: Default::default(),
             refused: Default::default(),
         }
     }
@@ -991,7 +998,7 @@ impl Selection {
     /// Why `m` or a super-Mixin it extends stops an answer, for
     /// [`StdHost::game_member_untouched`]. A super-Mixin must be selected, and every selected copy
     /// of it (a plugin may edit one target's) must pass. `depth` bounds the chain.
-    fn chain_blocker(
+    pub(crate) fn chain_blocker(
         &self,
         m: &SelectedMixin,
         touches: &dyn Fn(&SelectedMixin) -> Option<String>,
@@ -1071,7 +1078,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v37");
+        sink(b"game-mixin-selection-v41");
         crate::runtime::inert_initializers::feed_cache_schema(&mut sink);
         crate::runtime::item_constructors::feed_cache_schema(&mut sink);
         crate::runtime::facade_resource_manager::feed_cache_schema(&mut sink);
@@ -1899,7 +1906,7 @@ fn implements_or_unread_super_mixin<'a>(
 
 /// What a member that runs inside the code asked about may do there: every instruction is
 /// understood, and it returns normally.
-fn bounded(member: &MemberSummary) -> Option<&Effects> {
+pub(crate) fn bounded(member: &MemberSummary) -> Option<&Effects> {
     member.walked.read().ok().filter(|effects| !effects.stops)
 }
 
@@ -1940,6 +1947,9 @@ fn method_runs(
             .members
             .iter()
             .filter(|member| {
+                if matches!(member.role, Role::Accessor | Role::Invoker) {
+                    return generated(member, name, Some(descriptor));
+                }
                 member.selectors.iter().any(|selector| match selector {
                     Selector::Unresolved(_) => true,
                     Selector::Exact {
@@ -1949,7 +1959,7 @@ fn method_runs(
                 })
             })
             .all(|member| match &member.role {
-                Role::Shadow | Role::Accessor | Role::Invoker => true,
+                Role::Shadow => true,
                 Role::Injector(kind) => {
                     (leaves && kind == "Inject")
                         || plain_inject(member, kind)
@@ -1961,7 +1971,7 @@ fn method_runs(
 
 /// A Mixin constructor (its field initializers run in every target constructor) that only
 /// initializes the Mixin's own added fields.
-fn initializer_safe(s: &MixinSummary, member: &MemberSummary) -> bool {
+pub(crate) fn initializer_safe(s: &MixinSummary, member: &MemberSummary) -> bool {
     bounded(member).is_some_and(|effects| {
         effects.writes.iter().all(|f| {
             f.owner == Owner::Target
@@ -2494,6 +2504,30 @@ fn point_misses(
     }
 }
 
+/// A static field (owner, name, descriptor) that a call must read for its argument, or the handler
+/// has nothing to do with it: each of its points is a MixinExtras expression no match of which is
+/// without that field ([`ExpressionTarget::required`]).
+pub(crate) fn needed_static(
+    m: &SelectedMixin,
+    member: &MemberSummary,
+) -> Option<(String, String, String)> {
+    let expression = |p: &Point| matches!(p, Point::Other(value) if value == EXPRESSION_POINT);
+    if member.points.is_empty() || !member.points.iter().all(expression) {
+        return None;
+    }
+    let key = (member.name.clone(), member.descriptor.clone());
+    let targets = m.expressions.get(&key)?.as_ref()?;
+    targets.iter().find_map(|t| {
+        let field = t.required && t.target.field;
+        let named = (
+            t.target.owner.clone()?,
+            t.target.name.clone(),
+            t.target.descriptor.clone()?,
+        );
+        field.then_some(named)
+    })
+}
+
 /// Whether `member` stores no field but the Mixin's own added ones, and calls no method of the
 /// target or of a superclass that builds `fact`'s value.
 fn keeps_receiver(s: &MixinSummary, member: &MemberSummary, fact: &FieldFact) -> bool {
@@ -2549,7 +2583,8 @@ fn injector_static_safe(
             // not store one of its fields, named or through an accessor or a method of its class.
             return keeps_receiver(&m.summary, member, fact);
         }
-        return bounded(member).is_some();
+        // What it writes is a mod's own, and no model runs it.
+        return bounded(member).is_some_and(|e| e.writes.is_empty());
     }
     if elsewhere || bounded(member).is_none() {
         return false;
@@ -2596,10 +2631,12 @@ fn static_safe(
         }
         let own = (member.name.clone(), member.descriptor.clone());
         match &member.role {
-            Role::Shadow | Role::Invoker => true,
+            Role::Shadow => true,
+            Role::Invoker => !fact.producers.contains(&member.name),
             Role::Accessor => {
-                !(member.descriptor.ends_with(")V")
-                    && member.selectors.iter().any(|sel| sel.may_select(field)))
+                !fact.producers.contains(&member.name)
+                    && !(member.descriptor.ends_with(")V")
+                        && member.selectors.iter().any(|sel| sel.may_select(field)))
             }
             Role::Initializer => !fact.producers.contains("<init>") || initializer_safe(s, member),
             Role::StaticInitializer => bounded(member).is_some(),
@@ -2774,7 +2811,10 @@ fn member_leaves(
         }
     });
     match &member.role {
-        Role::Shadow | Role::Accessor | Role::Invoker => true,
+        Role::Shadow => true,
+        // Mixin gives the target a method of the accessor's own name. One that the target has, or
+        // inherits, is replaced by it.
+        Role::Accessor | Role::Invoker => !generated(member, name, descriptor),
         // `@Unique` or not, a merged method of the asked name and descriptor is the
         // Mixin's code (a name vanilla also has is renamed when `@Unique`, so refusing it
         // only counts).
@@ -2787,16 +2827,22 @@ fn member_leaves(
             !selects
                 || (plain_inject(member, kind)
                     && bounded(member).is_some_and(|e| {
-                        // A field of any game class may be read later in the method.
-                        e.writes.iter().all(
-                            |f| matches!(&f.owner, Owner::Class(o) if !mixin_handlers::game(o)),
-                        ) && !e.calls.iter().any(|c| {
-                            c.owner == Owner::Target
-                                || matches!(&c.owner, Owner::Class(o) if o == owner)
-                        })
+                        // A field of any game class may be read later in the method, and a mod's
+                        // own by the mod: a model that answers for the method runs no handler.
+                        e.writes.is_empty()
+                            && !e.calls.iter().any(|c| {
+                                c.owner == Owner::Target
+                                    || matches!(&c.owner, Owner::Class(o) if o == owner)
+                            })
                     }))
         }
     }
+}
+
+/// Whether the method Mixin generates for the accessor or invoker `member` is itself
+/// `name(descriptor)` (`None`: any of that name).
+fn generated(member: &MemberSummary, name: &str, descriptor: Option<&str>) -> bool {
+    member.name == name && descriptor.is_none_or(|d| d == member.descriptor)
 }
 
 /// Whether the member's closure names a way to a block's stored `BlockBehaviour$Properties`: a
@@ -2873,11 +2919,8 @@ pub(crate) fn may_run_in(
 ) -> bool {
     let named = |n: &str, d: Option<&str>| n == name && d.is_none_or(|d| d == descriptor);
     match member.role {
-        Role::Shadow
-        | Role::Accessor
-        | Role::Invoker
-        | Role::Initializer
-        | Role::StaticInitializer => false,
+        Role::Shadow | Role::Initializer | Role::StaticInitializer => false,
+        Role::Accessor | Role::Invoker => generated(member, name, Some(descriptor)),
         Role::Merged | Role::Overwrite | Role::Injector(_) => {
             member.selectors.iter().any(|selector| match selector {
                 Selector::Exact {
@@ -3047,8 +3090,29 @@ impl Selection {
         };
     }
 
+    /// Which game fields a class of the launch may store ([`crate::runtime::FieldScan`]): of the opened
+    /// ones and of those `game_member_gate`'s table has that never were final. Until this is said,
+    /// any may be.
+    pub fn store_fields(&mut self, stored: Option<BTreeSet<String>>) {
+        self.stored = stored;
+    }
+
+    /// Whether some class of the launch, whatever its mod, may store the field, as far as `final`
+    /// lets it.
+    pub(crate) fn stored(&self, owner: &str, name: &str, descriptor: &str) -> bool {
+        self.stored
+            .as_ref()
+            .is_none_or(|stored| stored.contains(&format!("{owner}#{name}:{descriptor}")))
+    }
+
+    /// Whether a class tweaker takes `final` off the field and some class of the launch, whatever
+    /// its mod, may then store it.
+    pub(crate) fn opened_and_stored(&self, owner: &str, name: &str, descriptor: &str) -> bool {
+        self.opens(owner, name, descriptor) && self.stored(owner, name, descriptor)
+    }
+
     /// Whether a class tweaker may have taken `final` off the field.
-    fn opens(&self, owner: &str, name: &str, descriptor: &str) -> bool {
+    pub(crate) fn opens(&self, owner: &str, name: &str, descriptor: &str) -> bool {
         match &self.opened {
             Opened::None => false,
             Opened::These(fields) => fields.contains(&format!("{owner}#{name}:{descriptor}")),
@@ -3819,6 +3883,7 @@ impl StdHost {
         };
         let fact = fact(owner, field);
         selection.complete(owner)
+            && !selection.opened_and_stored(owner, field, descriptor)
             && selection.on(owner).iter().all(|m| {
                 let safe = static_safe(m, owner, field, descriptor, fact, rule);
                 if !safe {
@@ -4139,6 +4204,7 @@ impl StdHost {
             GameMixins::Selected(selection) => {
                 let open = selection.opens(owner, name, descriptor);
                 selection.complete(owner)
+                    && !selection.opened_and_stored(owner, name, descriptor)
                     && selection.on(owner).iter().all(|m| {
                         let s = &*m.summary;
                         let sets = |member: &MemberSummary| {
@@ -4956,6 +5022,15 @@ impl StdHost {
     ) -> bool {
         let open = matches!(&*self.game_mixins, GameMixins::Selected(selection)
             if selection.opens(owner, name, descriptor));
+        if let GameMixins::Selected(selection) = &*self.game_mixins
+            && selection.opened_and_stored(owner, name, descriptor)
+        {
+            selection.note(
+                &format!("{owner}.{name}:{descriptor}"),
+                "a class tweaker that opens it, and a class that may store it",
+            );
+            return false;
+        }
         self.game_member_untouched(owner, &format!("{name}:{descriptor}"), &|m| {
             let s = &*m.summary;
             if known(&s.mixin) {
@@ -6098,6 +6173,8 @@ mod tests {
                 points: vec![],
                 cancellable: false,
                 walked: Walked::no_code(),
+                puts: None,
+                guard: None,
             };
             may_run_in(&member, LIST, "isOp", DESC)
         };
@@ -6169,6 +6246,7 @@ mod tests {
         }
         let mut host = StdHost::new();
         let mut selection = Selection::build(&selected, Vec::new(), &lookup);
+        selection.store_fields(Some(BTreeSet::new()));
         selection.judge_graph(
             &crate::runtime::GraphPins::default(),
             &crate::runtime::GraphEvidence {
@@ -6206,9 +6284,12 @@ mod tests {
             mixin: "demo/M".into(),
             targets: vec!["net/minecraft/T".into()],
             interfaces: Vec::new(),
+            brought: Default::default(),
             added_fields: Vec::new(),
             mutable: Vec::new(),
             members: vec![MemberSummary {
+                puts: None,
+                guard: None,
                 name: "h".into(),
                 descriptor: "()V".into(),
                 access: 0,
@@ -6269,12 +6350,15 @@ mod tests {
                 mixin: "demo/M".into(),
                 targets: vec![ITEM.to_owned()],
                 interfaces: Vec::new(),
+                brought: Default::default(),
                 added_fields: Vec::new(),
                 mutable: mutable
                     .then(|| ("BY_BLOCK".to_owned(), MAP.to_owned()))
                     .into_iter()
                     .collect(),
                 members: vec![MemberSummary {
+                    puts: None,
+                    guard: None,
                     name: "handler".into(),
                     descriptor: "()V".into(),
                     access: 0,
@@ -6358,9 +6442,12 @@ mod tests {
                 mixin: "demo/M".into(),
                 targets: vec![PROPS.to_owned()],
                 interfaces: Vec::new(),
+                brought: Default::default(),
                 added_fields: Vec::new(),
                 mutable: Vec::new(),
                 members: vec![MemberSummary {
+                    puts: None,
+                    guard: None,
                     name: "member".into(),
                     descriptor: descriptor.into(),
                     access: 0,
@@ -6447,9 +6534,12 @@ mod tests {
                 mixin: "demo/M".into(),
                 targets: vec![target.to_owned()],
                 interfaces: Vec::new(),
+                brought: Default::default(),
                 added_fields: Vec::new(),
                 mutable: Vec::new(),
                 members: vec![MemberSummary {
+                    puts: None,
+                    guard: None,
                     name: if named { method } else { "handler" }.to_owned(),
                     descriptor: if accessor { "(Z)V" } else { "()V" }.to_owned(),
                     access: 0,
@@ -6667,9 +6757,12 @@ mod tests {
                 mixin: "demo/M".into(),
                 targets: vec![target.to_owned()],
                 interfaces: Vec::new(),
+                brought: Default::default(),
                 added_fields: Vec::new(),
                 mutable: Vec::new(),
                 members: vec![MemberSummary {
+                    puts: None,
+                    guard: None,
                     name: if named { method } else { "handler" }.to_owned(),
                     descriptor: "()V".to_owned(),
                     access: 0,
@@ -10652,18 +10745,34 @@ mod tests {
             return;
         };
         let field = |name: &str| format!("{ID}#{name}:{TEXT}");
-        for (mixin, opened, kept) in [
-            ("demo/IdRead", Some(vec![]), true),
-            ("demo/IdUnread", Some(vec![]), true),
-            ("demo/IdRead", Some(vec![field("path")]), true),
-            ("demo/IdUnread", Some(vec![field("path")]), false),
-            ("demo/IdUnread", Some(vec![field("namespace")]), true),
-            ("demo/IdRead", None, true),
-            ("demo/IdUnread", None, false),
+        let none = || Some(vec![]);
+        let path = || Some(vec![field("path")]);
+        for (mixin, opened, stored, kept) in [
+            ("demo/IdRead", none(), none(), true),
+            ("demo/IdUnread", none(), none(), true),
+            ("demo/IdRead", path(), none(), true),
+            ("demo/IdUnread", path(), none(), false),
+            (
+                "demo/IdUnread",
+                Some(vec![field("namespace")]),
+                none(),
+                true,
+            ),
+            ("demo/IdRead", None, none(), true),
+            ("demo/IdUnread", None, none(), false),
+            // Another class of the launch may store it (`review-walker-closed` B7). That says
+            // nothing about a field that is still final.
+            ("demo/IdRead", path(), path(), false),
+            ("demo/IdRead", path(), None, false),
+            ("demo/IdRead", None, path(), false),
+            ("demo/IdRead", none(), path(), true),
+            ("demo/IdRead", none(), None, true),
+            ("demo/IdRead", path(), Some(vec![field("namespace")]), true),
         ] {
             let selected = BTreeMap::from([(mixin.to_owned(), BTreeSet::from([ID.to_owned()]))]);
             let mut selection = Selection::build(&selected, Vec::new(), &|name| classes.get(name));
             selection.open_fields(opened.clone());
+            selection.store_fields(stored.clone().map(BTreeSet::from_iter));
             let mut host = StdHost::new();
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
             assert_eq!(
@@ -10673,7 +10782,7 @@ mod tests {
                     host.game_field_untouched(ID, "path", TEXT),
                 ],
                 [kept; 3],
-                "{mixin} {opened:?}"
+                "{mixin} {opened:?} {stored:?}"
             );
         }
     }
@@ -13689,6 +13798,11 @@ mod codec {
             for iface in &s.interfaces {
                 self.string(iface);
             }
+            self.pairs(&s.brought.methods);
+            self.len(s.brought.unread.len());
+            for iface in &s.brought.unread {
+                self.string(iface);
+            }
             self.len(s.added_fields.len());
             for (n, d) in &s.added_fields {
                 self.string(n);
@@ -13716,6 +13830,16 @@ mod codec {
                 }
                 self.bool(member.cancellable);
                 self.walked(&member.walked);
+                self.bool(member.puts.is_some());
+                if let Some(puts) = &member.puts {
+                    self.pairs(puts);
+                }
+                self.bool(member.guard.is_some());
+                if let Some((owner, name, descriptor)) = &member.guard {
+                    self.string(owner);
+                    self.string(name);
+                    self.string(descriptor);
+                }
             }
             self.len(m.expressions.len());
             for ((name, desc), targets) in &m.expressions {
@@ -13881,6 +14005,8 @@ mod codec {
         enc.bool(selection.potion_remainder_unwritten);
         enc.bool(selection.category_sort_verified);
         enc.strings(&selection.reviewed_key_mixins);
+        enc.bool(selection.stored.is_some());
+        enc.strings(selection.stored.as_ref().unwrap_or(&BTreeSet::new()));
         enc.finish()
     }
 
@@ -14162,6 +14288,10 @@ mod codec {
             for _ in 0..ifaces_len {
                 interfaces.push(self.string()?);
             }
+            let brought = crate::runtime::mixin_handlers::Brought {
+                methods: self.pairs()?,
+                unread: self.string_list()?,
+            };
             let added_len = self.len()?;
             if added_len > self.remaining() / 8 {
                 return None;
@@ -14207,6 +14337,16 @@ mod codec {
                 }
                 let cancellable = self.bool()?;
                 let walked = self.walked()?;
+                let puts = if self.bool()? {
+                    Some(self.pairs()?)
+                } else {
+                    None
+                };
+                let guard = if self.bool()? {
+                    Some((self.string()?, self.string()?, self.string()?))
+                } else {
+                    None
+                };
                 members.push(MemberSummary {
                     name,
                     descriptor,
@@ -14216,6 +14356,8 @@ mod codec {
                     points,
                     cancellable,
                     walked,
+                    puts,
+                    guard,
                 });
             }
             let expr_len = self.len()?;
@@ -14282,6 +14424,7 @@ mod codec {
                     mixin,
                     targets,
                     interfaces,
+                    brought,
                     added_fields,
                     mutable,
                     members,
@@ -14424,6 +14567,8 @@ mod codec {
         let potion_remainder_unwritten = dec.bool()?;
         let category_sort_verified = dec.bool()?;
         let reviewed_key_mixins = dec.string_set()?;
+        let stored = dec.bool()?;
+        let stored = dec.string_set().map(|fields| stored.then_some(fields))?;
         if dec.pos != dec.bytes.len() {
             return None;
         }
@@ -14443,7 +14588,9 @@ mod codec {
             launch_classes,
             player_uuid_kept: Default::default(),
             opened: Default::default(),
+            stored,
             refused: Default::default(),
+            asked: Default::default(),
             graph,
             unlisted,
         })

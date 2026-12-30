@@ -166,6 +166,55 @@ pub struct MemberSummary {
     pub cancellable: bool,
     /// What its code and everything it runs does, if all of it was understood.
     pub walked: Walked,
+    /// The fields its own instructions store, whatever class they name. A final field of the
+    /// target takes no store from any other code. `None`: not known.
+    pub(crate) puts: Option<BTreeSet<(String, String)>>,
+    /// The static field that one of its arguments must be, or it returns at once ([`guard`]).
+    pub(crate) guard: Option<(String, String, String)>,
+}
+
+/// The static field (owner, name, descriptor) of a handler that begins
+/// `if (argument != Owner.FIELD) return;`, or is one `if (argument == Owner.FIELD)`.
+fn guard(file: &ClassFile, code: &[u8]) -> Option<(String, String, String)> {
+    let load = |at: usize| match *code.get(at)? {
+        0x19 => Some(at + 2),
+        0x2a..=0x2d => Some(at + 1),
+        _ => None,
+    };
+    let field = |at: usize| {
+        (*code.get(at)? == 0xb2).then_some(())?;
+        let index = u16::from_be_bytes([*code.get(at + 1)?, *code.get(at + 2)?]);
+        Some((at + 3, file.field_ref(index).ok()?))
+    };
+    let (jump, field) = if let Some(next) = load(0) {
+        field(next)?
+    } else {
+        let (next, field) = field(0)?;
+        (load(next)?, field)
+    };
+    let offset = i16::from_be_bytes([*code.get(jump + 1)?, *code.get(jump + 2)?]);
+    let target = jump.checked_add_signed(isize::from(offset))?;
+    // Where it goes when the two differ.
+    let other = match *code.get(jump)? {
+        0xa5 => jump + 3,
+        0xa6 => target,
+        _ => return None,
+    };
+    (*code.get(other)? == 0xb1).then_some((field.owner, field.name, field.descriptor))
+}
+
+/// The fields `code` stores, by name and descriptor.
+fn puts(file: &ClassFile, code: &[u8]) -> Option<BTreeSet<(String, String)>> {
+    let (mut out, mut pc) = (BTreeSet::new(), 0);
+    while pc < code.len() {
+        if matches!(code[pc], 0xb3 | 0xb5) {
+            let index = u16::from_be_bytes([*code.get(pc + 1)?, *code.get(pc + 2)?]);
+            let field = file.field_ref(index).ok()?;
+            out.insert((field.name, field.descriptor));
+        }
+        pc += crate::reference_identity::instruction_length(code, pc)?;
+    }
+    Some(out)
 }
 
 impl MemberSummary {
@@ -176,12 +225,23 @@ impl MemberSummary {
     }
 }
 
+/// The interfaces a Mixin adds to its target, with all they extend.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Brought {
+    /// The instance methods they declare. An abstract one hides a default above it too.
+    pub methods: BTreeSet<(String, String)>,
+    /// Those with no class file here, a game interface say. Nothing is known of their methods.
+    pub unread: Vec<String>,
+}
+
 /// One selected Mixin class. See the module contract.
 #[derive(Clone, Debug)]
 pub struct MixinSummary {
     pub mixin: String,
     pub targets: Vec<String>,
     pub interfaces: Vec<String>,
+    /// What those bring to the target.
+    pub(crate) brought: Brought,
     /// Fields the Mixin adds (neither `@Shadow` nor inherited).
     pub added_fields: Vec<(String, String)>,
     /// `@Shadow @Mutable` fields and `@Mutable` accessors: target fields made
@@ -201,6 +261,7 @@ impl MixinSummary {
             mixin: mixin.to_owned(),
             targets: Vec::new(),
             interfaces: Vec::new(),
+            brought: Brought::default(),
             added_fields: Vec::new(),
             mutable: Vec::new(),
             members: Vec::new(),
@@ -221,6 +282,8 @@ impl MixinSummary {
             points: vec![Point::Other("<unread>".into())],
             cancellable: true,
             walked: Walked::unread(reason.clone()),
+            puts: None,
+            guard: None,
         });
         self.opaque.get_or_insert(reason);
     }
@@ -230,6 +293,7 @@ impl MixinSummary {
         for member in &mut self.members {
             if !matches!(member.role, Role::Shadow | Role::Accessor | Role::Invoker) {
                 member.walked = member.walked.clone().and(&Walked::unread(why));
+                (member.puts, member.guard) = (None, None);
             }
         }
     }
@@ -614,6 +678,21 @@ fn derived_name(method: &str, prefixes: &[&str]) -> Option<String> {
     None
 }
 
+/// The other names Mixin may bind the `@Shadow` member `name` to, or `None` when it can only be
+/// the target's member of that name. Mixin tries the name and then each of the `aliases`
+/// (`TargetClassContext.findAliasedField`, sponge-mixin 0.17.5), and takes a `prefix`, `shadow$`
+/// unless it is given, off a method. Which one the target has is the game's to say.
+fn other_names(name: &str, tags: &[Annotation]) -> Option<Vec<String>> {
+    let tag = tags.iter().find(|a| a.descriptor.as_str() == SHADOW)?;
+    let aliases = match tag.values.get("aliases") {
+        None => Vec::new(),
+        // One that cannot be read may be any name: it still makes the shadow uncertain.
+        value => strings(value).unwrap_or_else(|| vec![String::new()]),
+    };
+    let prefixed = tag.values.contains_key("prefix") || name.starts_with("shadow$");
+    (prefixed || !aliases.is_empty()).then_some(aliases)
+}
+
 fn tagged(tags: &[Annotation], descriptor: &str) -> bool {
     tags.iter().any(|a| a.descriptor.as_str() == descriptor)
 }
@@ -771,6 +850,7 @@ fn custom_injector(member: &MemberSummary, name: &str) -> MemberSummary {
     custom.points = vec![Point::Other(format!("@{name}"))];
     custom.cancellable = true;
     custom.walked = Walked::unread(format!("unknown injector @{name}"));
+    (custom.puts, custom.guard) = (None, None);
     custom
 }
 
@@ -788,7 +868,7 @@ pub(crate) fn jdk(owner: &str) -> bool {
 
 /// Feed every policy constant of this module into the persistent selection cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"mixin_handlers-v5");
+    sink(b"mixin_handlers-v8");
     for name in PLAIN_ANNOTATIONS {
         sink(name.as_bytes());
     }
@@ -802,11 +882,31 @@ impl Walk<'_, '_> {
         file
     }
 
+    fn brought(&mut self, interfaces: &[String]) -> Brought {
+        let mut out = Brought::default();
+        let (mut todo, mut seen) = (interfaces.to_vec(), BTreeSet::new());
+        while let Some(name) = todo.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let Some(file) = self.class(&name) else {
+                out.unread.push(name);
+                continue;
+            };
+            let instance = file.methods.iter().filter(|m| m.access & 0x0008 == 0);
+            let named = instance.map(|m| (m.name.to_string(), m.descriptor.to_string()));
+            out.methods.extend(named);
+            todo.extend(file.meta.interfaces.iter().cloned());
+        }
+        out
+    }
+
     fn mixin(&mut self, mixin: &str) -> MixinSummary {
         let mut summary = MixinSummary {
             mixin: mixin.to_owned(),
             targets: Vec::new(),
             interfaces: Vec::new(),
+            brought: Brought::default(),
             added_fields: Vec::new(),
             mutable: Vec::new(),
             members: Vec::new(),
@@ -824,6 +924,7 @@ impl Walk<'_, '_> {
         };
         summary.targets = crate::mixin_target_owners(tag);
         summary.interfaces = file.meta.interfaces.clone();
+        summary.brought = self.brought(&summary.interfaces);
         let Ok((fields, methods)) = member_annotation_values(&file) else {
             return MixinSummary::unread(
                 mixin,
@@ -834,10 +935,20 @@ impl Walk<'_, '_> {
         let has = |tags: Option<&Vec<Annotation>>, d: &str| {
             tags.is_some_and(|t| t.iter().any(|a| a.descriptor.as_str() == d))
         };
+        // Shadows that Mixin may bind to a target member of another name.
+        let mut renamed = BTreeSet::new();
         for field in &file.fields {
             let tags = fields.get(&format!("{}|{}", field.name, field.descriptor));
             let key = (field.name.to_string(), field.descriptor.to_string());
             if has(tags, SHADOW) {
+                let aliases = tags.and_then(|tags| other_names(&field.name, tags));
+                if let Some(aliases) = &aliases {
+                    renamed.insert(key.clone());
+                    if has(tags, MUTABLE) {
+                        let named = |name: &String| (name.clone(), key.1.clone());
+                        summary.mutable.extend(aliases.iter().map(named));
+                    }
+                }
                 if has(tags, MUTABLE) {
                     summary.mutable.push(key);
                 }
@@ -846,12 +957,14 @@ impl Walk<'_, '_> {
             }
         }
         for method in &file.methods {
-            if methods
-                .get(&format!("{}|{}", method.name, method.descriptor))
-                .is_some_and(|tags| tagged(tags, SHADOW))
+            if let Some(tags) = methods.get(&format!("{}|{}", method.name, method.descriptor))
+                && tagged(tags, SHADOW)
             {
-                self.shadows
-                    .insert((method.name.to_string(), method.descriptor.to_string()));
+                let key = (method.name.to_string(), method.descriptor.to_string());
+                if other_names(&method.name, tags).is_some() {
+                    renamed.insert(key.clone());
+                }
+                self.shadows.insert(key);
             }
         }
         for method in &file.methods {
@@ -867,6 +980,8 @@ impl Walk<'_, '_> {
                 points: Vec::new(),
                 cancellable: false,
                 walked: Walked::no_code(),
+                puts: Some(BTreeSet::new()),
+                guard: None,
             };
             let own = Selector::Exact {
                 name: member.name.clone(),
@@ -965,6 +1080,13 @@ impl Walk<'_, '_> {
                     cancellable: member.cancellable,
                 };
                 member.walked = crate::handler_walk::walk(&start, self.lookup, &mut self.read);
+                if let Some(code) = method.code.as_deref() {
+                    member.puts = puts(&file, code)
+                        .filter(|fields| fields.iter().all(|field| !renamed.contains(field)));
+                    if matches!(&member.role, Role::Injector(kind) if kind == "Inject") {
+                        member.guard = guard(&file, code);
+                    }
+                }
             } else if method.access & 0x0100 != 0 {
                 member.walked = Walked::unread(format!("{mixin}#{} is native", member.name));
             }
@@ -977,6 +1099,29 @@ impl Walk<'_, '_> {
             let custom = unknown_injector(method).map(|name| custom_injector(&member, name));
             summary.members.push(member);
             summary.members.extend(custom);
+        }
+        for member in &mut summary.members {
+            let other = |owner: &Owner, name: &String, descriptor: &String| {
+                *owner == Owner::Target && renamed.contains(&(name.clone(), descriptor.clone()))
+            };
+            let hit = member.walked.read().ok().and_then(|e| {
+                let mut fields = e.reads.iter().chain(&e.writes);
+                fields
+                    .find(|f| other(&f.owner, &f.name, &f.descriptor))
+                    .map(|f| f.name.clone())
+                    .or_else(|| {
+                        let mut calls = e.calls.iter();
+                        calls
+                            .find(|c| other(&c.owner, &c.name, &c.descriptor))
+                            .map(|c| c.name.clone())
+                    })
+            });
+            if let Some(name) = hit {
+                member.walked = Walked::unread(format!(
+                    "{mixin}#{} uses the @Shadow {name}, which may stand for a member of another name",
+                    member.name
+                ));
+            }
         }
         summary
     }
@@ -997,7 +1142,7 @@ pub(crate) mod testing {
         ),
         (
             "org/spongepowered/asm/mixin/Shadow.java",
-            "package org.spongepowered.asm.mixin; public @interface Shadow {}",
+            "package org.spongepowered.asm.mixin; public @interface Shadow { String prefix() default \"shadow$\"; String[] aliases() default {}; }",
         ),
         (
             "org/spongepowered/asm/mixin/Mutable.java",

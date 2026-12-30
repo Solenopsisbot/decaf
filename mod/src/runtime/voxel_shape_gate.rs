@@ -187,6 +187,11 @@ fn proven_call(m: &MethodRef) -> bool {
     )
 }
 
+/// Whether [`Runtime::shape_call_blocked`] may leave `m` to that comparison.
+pub(crate) fn compared_call(m: &MethodRef) -> bool {
+    m.owner == AABB || proven_call(m) || block_helper_owner(m)
+}
+
 /// `owner` and its superclasses up to `Block` (static method resolution walks exactly those
 /// before it finds `Block`'s helper); `owner` extends `Block` by [`block_helper_owner`].
 fn chain_to_block(owner: &str) -> Vec<&str> {

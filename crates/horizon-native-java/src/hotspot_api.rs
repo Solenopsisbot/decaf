@@ -2788,6 +2788,11 @@ impl HostContext<'_, '_> {
         args: &[Value],
     ) -> Result<Value, NativeError> {
         let m = &route.method;
+        // Before any model: no selected Mixin may change what the game member answers
+        // (`game_member_gate`). The gates below and in the models only refuse more.
+        if !self.runtime.host.admits_game_call(m, receiver) {
+            return self.runtime.host.unknown_host_call(m);
+        }
         // Wave 1220 P9: a shape answer stands for 26.3's shape bytecode only; a selected Mixin
         // that may rewrite it leaves the call counted (`voxel_shape_gate`).
         if crate::voxel_shape_gate::is_shape_call(m) && self.runtime.shape_answer_blocked(m) {

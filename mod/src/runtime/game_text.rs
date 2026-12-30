@@ -7,7 +7,7 @@
 //! reference all get the same one. A text that may be another is unknown, and its caller counts.
 use crate::runtime::host_ref::HostRef;
 use crate::runtime::recipe_models::{self, Body};
-use crate::runtime::{ITEM_CLASS, StdHost, game_object, server_values};
+use crate::runtime::{ITEM_CLASS, MethodRef, StdHost, game_object, server_values};
 
 const TO_STRING: &str = "toString";
 const TEXT: &str = "()Ljava/lang/String;";
@@ -72,7 +72,57 @@ pub(crate) fn outside_the_game(handle: &HostRef) -> bool {
 }
 
 /// Whether the text of `handle` is the one its kind spells. True for an object of no game class.
+/// The gate every game member passes (`game_member_gate.rs`) is asked first: it follows what the
+/// text runs into the registry, its holders and their lambdas. What is below only refuses more.
 pub(crate) fn exact(host: &StdHost, handle: &HostRef) -> bool {
+    classes_with_text(handle)
+        .into_iter()
+        .all(|class| text_admitted(host, class))
+        && parts_exact(host, handle)
+}
+
+/// Whether `toString()` of a `class` may be answered at all.
+fn text_admitted(host: &StdHost, class: &str) -> bool {
+    host.admits_game_member(&MethodRef {
+        owner: class.into(),
+        name: TO_STRING.into(),
+        descriptor: TEXT.into(),
+    })
+}
+
+/// The game classes whose `toString()` prints `handle`, and that a call of an inherited method on
+/// it asks ([`StdHost::admits_game_call`]): the one its key stands for, or those its
+/// kind says it has.
+pub(crate) fn classes_with_text(handle: &HostRef) -> Vec<&str> {
+    let value = crate::runtime::Value::Host(handle.clone());
+    let key = handle.key();
+    if recipe_models::is_empty_stack_handle(&value) {
+        return vec!["net/minecraft/world/item/ItemStack"];
+    }
+    let kept = [
+        ("game/item/", ITEM_CLASS),
+        ("client/item/", ITEM_CLASS),
+        ("game/block/", BLOCK),
+        ("game/block-state/", HOLDER_STATE),
+        (server_values::BLOCK_POS, VEC3I),
+        (server_values::GAME_RULE, RULE),
+        (server_values::LEVEL_RESOURCE, LEVEL_RESOURCE),
+    ];
+    if game_object::handle_key(&value).is_some()
+        && let Some((_, class)) = kept.iter().find(|(prefix, _)| key.starts_with(prefix))
+    {
+        return vec![class];
+    }
+    let declared = handle.declared_types().iter().copied();
+    handle
+        .class()
+        .into_iter()
+        .chain(declared)
+        .filter(|class| class.starts_with("net/minecraft/"))
+        .collect()
+}
+
+fn parts_exact(host: &StdHost, handle: &HostRef) -> bool {
     let key = handle.key();
     let all = |bodies: &[Body]| {
         bodies
@@ -171,14 +221,7 @@ pub(crate) fn level_resource_exact(host: &StdHost) -> bool {
 }
 
 fn identifier_text_exact(host: &StdHost) -> bool {
-    const STRING: &str = "Ljava/lang/String;";
-    host.game_method_exact(IDENTIFIER, TO_STRING, TEXT)
-        && holds_its_arguments(
-            host,
-            IDENTIFIER,
-            "(Ljava/lang/String;Ljava/lang/String;)V",
-            &[("namespace", STRING), ("path", STRING)],
-        )
+    text_admitted(host, IDENTIFIER)
 }
 
 /// Whether the `Identifier` a `ResourceKey` names is the one it was made with, and still prints
@@ -328,7 +371,8 @@ mod tests {
                 format!("demo/M{i}"),
                 BTreeSet::from([format!("net/minecraft/{}", target.replace('.', "/"))]),
             )]);
-            let selection = Selection::build(&selected, Vec::new(), &|name| classes.get(name));
+            let mut selection = Selection::build(&selected, Vec::new(), &|name| classes.get(name));
+            selection.store_fields(Some(BTreeSet::new()));
             let mut host = StdHost::new();
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
             for ((value, text), stops) in texts.iter().zip(stops) {

@@ -857,12 +857,15 @@ mod tests {
 
     fn summary(selector: &str, point: Point, cancellable: bool, walked: Walked) -> MixinSummary {
         MixinSummary {
+            brought: Default::default(),
             mixin: "demo/M".into(),
             targets: vec!["net/minecraft/core/Direction".into()],
             interfaces: Vec::new(),
             added_fields: vec![("offsetX".into(), "I".into())],
             mutable: Vec::new(),
             members: vec![MemberSummary {
+                puts: None,
+                guard: None,
                 name: "h".into(),
                 descriptor: "()V".into(),
                 access: 0,

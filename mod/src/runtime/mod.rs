@@ -170,6 +170,7 @@ mod facade_world;
 mod fdlibm;
 mod field_access;
 mod field_get_set;
+mod field_stores;
 mod file_attributes;
 mod files_copy;
 mod files_move;
@@ -178,6 +179,7 @@ mod game_block_classes;
 mod game_codec_fields;
 mod game_codecs;
 mod game_hooks;
+mod game_member_gate;
 mod game_mixin_gate;
 mod game_mixin_hooks;
 mod game_object;
@@ -446,6 +448,8 @@ mod registry_lookup;
 mod registry_paths;
 mod render_math;
 mod schema_flag;
+pub use field_stores::FieldScan;
+pub use game_member_gate::storable_fields;
 pub use schema_flag::{SCHEMA_FLAG, SCHEMA_FLAG_OWNER, SavedScan, SchemaScan};
 mod sequenced;
 mod service_loader;
@@ -5257,6 +5261,9 @@ pub struct StdHost {
     /// The launch's selected game-target Mixins (`game_mixin_gate`, w1220-p1b): what the
     /// captured vanilla answers check before they answer.
     game_mixins: std::sync::Arc<game_mixin_gate::GameMixins>,
+    /// The declaration of each member a mod names by a class that inherits it
+    /// ([`Self::name_inherited_member`]).
+    inherited_members: std::sync::Arc<std::collections::HashMap<MethodRef, MethodRef>>,
     /// A mod reached for an interface a pose handler takes its input through
     /// (`facade_break_mode.rs`). Never cleared: the input would have outlived the call.
     pose_input_asked: bool,
@@ -5884,6 +5891,7 @@ impl StdHost {
             counted_sites_overflowed: false,
             pack_mixin_targets: Default::default(),
             game_mixins: Default::default(),
+            inherited_members: Default::default(),
             pose_input_asked: false,
             block_state_properties: BTreeMap::new(),
             jvm_block_owners: BTreeMap::new(),
@@ -35763,7 +35771,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                         let value = if !plan.static_target
                             && let Some(receiver) = receiver
                         {
-                            self.host.get_field(receiver, &target)?
+                            self.read_host_field(receiver, &target)?
                         } else {
                             self.host_static_field(&target)?
                         };
@@ -36069,6 +36077,15 @@ impl<'jar, H: Host> Runtime<'jar, H> {
             return Err(null_checks::read_field_on_null(r));
         }
         self.refuse_collected(receiver, r)?;
+        // A field some bytecode here stored holds what was stored. Any other is a model's answer.
+        let stored =
+            instance_field_key(receiver, r).is_some_and(|key| self.fields.contains_key(&key));
+        if !stored
+            && !self.reads_unwritten_jar_field(r, receiver)
+            && self.host_member_blocked(r, Some(receiver))
+        {
+            return self.host.unknown_operand_call(r);
+        }
         if let Some(value) = self.host.menu_field(receiver, r) {
             return Ok(value);
         }
@@ -37480,11 +37497,53 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         Ok(result)
     }
 
+    /// The gates in front of the host's models for bytecode this runtime runs: the one every
+    /// game member passes (`game_member_gate.rs`), and the shapes' own.
+    fn host_member_blocked(&self, r: &MethodRef, receiver: Option<&Value>) -> bool {
+        self.host.as_std_host().is_some_and(|host| {
+            let above = self.game_classes_above(&r.owner);
+            if above.is_empty() {
+                !host.admits_game_call(r, receiver)
+            } else {
+                !host.admits_inherited_member(&above, r)
+            }
+        }) || self.host_shape_call_blocked(r, receiver)
+    }
+
+    /// A field of a game object as a model answers it, behind the same gate.
+    fn read_host_field(&mut self, receiver: &Value, r: &MethodRef) -> Result<Value, NativeError> {
+        if self.host_member_blocked(r, Some(receiver)) {
+            return self.host.unknown_operand_call(r);
+        }
+        self.host.get_field(receiver, r)
+    }
+
+    /// The nearest classes outside the jars that the jar class `owner` extends or implements.
+    /// Empty for a class of no jar.
+    fn game_classes_above(&self, owner: &str) -> Vec<String> {
+        let (mut out, mut seen) = (Vec::new(), BTreeSet::new());
+        let mut todo = vec![owner.to_owned()];
+        while let Some(class) = todo.pop() {
+            if !seen.insert(class.clone()) {
+                continue;
+            }
+            match self.class(&class) {
+                Some(file) => {
+                    todo.push(file.super_name.clone());
+                    todo.extend(file.interface_names());
+                }
+                None if class != owner => out.push(class),
+                None => {}
+            }
+        }
+        out
+    }
+
     #[inline(never)]
     fn invoke_host_static(&mut self, r: &MethodRef, args: &[Value]) -> Result<Value, NativeError> {
         let before = self.host.counted_unknown_calls();
         // Wave 1220 P9: the shape models' gate for bytecode this runtime runs (`voxel_shape_gate`).
-        if self.host_shape_call_blocked(r, None) {
+        if self.host_member_blocked(r, None) {
             let counted = self.host.unknown_operand_call(r);
             return self.finish_host_call(r, before, args, counted);
         }
@@ -37504,7 +37563,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     fn host_static_field(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
         let before = self.host.counted_unknown_calls();
         // Wave 1220 P9: `Shapes.BLOCK` and the like are shape answers too (`voxel_shape_gate`).
-        if self.host_shape_call_blocked(r, None) {
+        if self.host_member_blocked(r, None) {
             let counted = self.host.unknown_operand_call(r);
             return self.finish_host_call(r, before, &[], counted);
         }
@@ -45846,7 +45905,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         // Wave 1220 P9 and its review's P1-3: the host's shape models (and its inherited
         // `BlockBehaviour.getShape` answer) cannot see the selected Mixins; bytecode this
         // runtime runs reaches them here, past `HostSession::dispatch`'s gate.
-        if self.host_shape_call_blocked(r, Some(receiver)) {
+        if self.host_member_blocked(r, Some(receiver)) {
             let counted = self.host.unknown_operand_call(r);
             return self.finish_host_call(r, before, args, counted);
         }
@@ -46620,12 +46679,12 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                 crate::runtime::game_object::client_value("client/player".into())
             } else {
                 // Count `Inventory.player` when client frame has no player.
-                self.host.get_field(inventory, &inv_player_ref)?
+                self.read_host_field(inventory, &inv_player_ref)?
             }
         } else if let Some(player) = self.host.menu_field(inventory, &inv_player_ref) {
             player
         } else {
-            self.host.get_field(inventory, &inv_player_ref)?
+            self.read_host_field(inventory, &inv_player_ref)?
         };
         if *definition == Value::Ref(None) {
             return Err(null_checks::invoke_on_null(&MethodRef {
@@ -75630,6 +75689,8 @@ mod vendored_clinit_methods_26_3_tsv;
 mod vendored_fabric_server_bootstrap_classes_26_3_txt;
 #[path = "fabric_version_predicate_java25.txt.rs"]
 mod vendored_fabric_version_predicate_java25_txt;
+#[path = "game_member_runs_26_3.tsv.rs"]
+mod vendored_game_member_runs_26_3_tsv;
 #[path = "game_rules_dedicated_oracle.tsv.rs"]
 mod vendored_game_rules_dedicated_oracle_tsv;
 #[path = "game_rules_oracle.tsv.rs"]

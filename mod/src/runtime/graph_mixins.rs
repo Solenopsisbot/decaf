@@ -109,13 +109,13 @@
 //! reads an annotation. Its group pins the plugin and every conditional-mixin class it reaches.
 //! They share no name with the mod, so a group that proves only a plugin, which nothing scans for,
 //! may pin classes without its token; an unpinned one still ends the proof.
-use crate::runtime::game_mixin_gate::{GameMixins, SelectedMixin, Selection, plain_inject};
+use crate::runtime::game_mixin_gate::{GameMixins, SelectedMixin, Selection, bounded, plain_inject};
 use crate::runtime::hotspot_api::blocks::sha256::sha256;
 use crate::runtime::mixin_handlers::{Point, Role};
 use crate::runtime::voxel_shape_gate::is_shape_class;
 use crate::runtime::{ClassFile, MixinConfig, StdHost};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// The class whose methods the version answers rest on.
 pub(crate) const SHARED_CONSTANTS: &str = "net/minecraft/SharedConstants";
@@ -828,6 +828,27 @@ impl Selection {
                 Err(why) => refused.push(format!("{}: {why}", group.name)),
             }
         }
+        // A refmap gives a selector, an accessor's name or an instruction's target another
+        // meaning than the annotation spells (`ReferenceMapper.remapWithContext`), so what the
+        // summary says of such a Mixin is about other members. The evidence does not say which
+        // Mixins a refmap has rows for.
+        self.replace_mixins(|target, m| {
+            let mixin = &m.summary.mixin;
+            let maps = evidence.configs.iter().any(|config| match config {
+                Some(config) => config.refmap.is_some() && may_own(config, mixin) != Some(false),
+                None => true,
+            });
+            let read = || proven.iter().any(|(t, m)| t == target && m == mixin);
+            // One that has only a constructor that stores nothing has no name to map.
+            let names = m.summary.opaque.is_some()
+                || !m.summary.interfaces.is_empty()
+                || !m.summary.members.iter().all(|member| {
+                    member.role == Role::Initializer
+                        && bounded(member).is_some_and(|effects| effects.writes.is_empty())
+                });
+            (maps && names && !read())
+                .then(|| Arc::new(m.opaque("its config's refmap maps names".to_owned())))
+        });
         self.graph = GraphVerdicts {
             proven,
             harmless,
@@ -1568,6 +1589,7 @@ mod tests {
             }
             let lookup = |name: &str| parsed.get(&name.to_owned());
             let mut selection = Selection::build(&selected, Vec::new(), &lookup);
+            selection.store_fields(Some(BTreeSet::new()));
             if let Some(target) = self.incomplete {
                 selection.mark_incomplete(&BTreeSet::from([target.to_owned()]));
             }
