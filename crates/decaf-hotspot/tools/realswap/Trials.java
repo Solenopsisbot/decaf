@@ -16,17 +16,18 @@ import java.util.TreeMap;
 /**
  * Real game and mod code on host-backed objects, with a Java stand-in for the host.
  *
- * <p>Two stand-ins. The <b>strict</b> one answers only what {@link #answers} lists and counts the
- * rest, as the bridge must. The <b>probe</b> makes values up, so that code runs on and shows
- * everything it touches. A probe's results mean nothing. Its list is the evidence.
+ * <p>Two stand-ins. The <b>strict</b> one answers what the Rust bridge has an answer for today
+ * ({@link #routed}), lets other methods run their real body and counts every field, as the bridge
+ * must. The <b>probe</b> makes values up, so that code runs on and shows everything it touches. A
+ * probe's results mean nothing. Its list is the evidence. All strict trials of the listeners come
+ * before the first probe, because a listener that was cut short leaves its mod in a state no real
+ * server has.
  */
 final class Trials {
     /** What the code under trial asked, in order of first use. */
     static final Map<String, Integer> asked = new LinkedHashMap<>();
     static final Map<String, Object> answers = new HashMap<>();
     static boolean probe;
-    /** Count every method without an answer, instead of running its real body. */
-    static boolean boundary;
     static ClassLoader knot;
     static int next = 2;
     private static final Map<String, Object> states = new HashMap<>();
@@ -52,15 +53,88 @@ final class Trials {
         }
 
         @Override public Object call(Object self, int handle, String method, boolean woven, Object[] args) {
-            Object v = answers.getOrDefault(method, COUNT);
-            ask((woven ? "call (woven) " : "call ") + method + (v == COUNT ? boundary ? " COUNT" : " body" : ""));
-            return v != COUNT ? v : boundary ? COUNT : RUN;
+            Object v = answers.getOrDefault(method, RUN);
+            if (v == RUN) v = routed(self, method.substring(method.indexOf('#') + 1, method.indexOf(')') + 1));
+            ask((woven ? "call (woven) " : "call ") + method + (v == RUN ? " body" : " ROUTED"));
+            return v;
         }
 
         @Override public boolean current(Object self, String field) {
             ask((self == null ? "static " : "left ") + field + (probe ? "" : " COUNT"));
             return probe;
         }
+    }
+
+    private static Object server;
+    private static Object players;
+    private static final List<Object> levels = new ArrayList<>();
+    private static final List<Object> dimensions = new ArrayList<>();
+    private static Object player;
+    /** Real saved data on a folder of its own, for the trials that ask what it would give. */
+    static Object savedData;
+    static final java.util.UUID WHO = new java.util.UUID(7, 7);
+
+    /** The world the strict stand-in has: one server, three levels and one player. Made after the stop. */
+    static void world() throws Exception {
+        server = Guard.allocate(type("net.minecraft.server.dedicated.DedicatedServer"), next++);
+        players = Guard.allocate(type("net.minecraft.server.dedicated.DedicatedPlayerList"), next++);
+        player = Guard.allocate(type("net.minecraft.server.level.ServerPlayer"), next++);
+        for (int i = 0; i < dimensions.size(); i++) levels.add(level());
+    }
+
+    /**
+     * The members {@code facade_answer} in the bridge has an answer for (events.rs), by name and
+     * parameters. Its answers are Decaf's own objects. Here the same facts come as host-backed
+     * objects of the real classes, which is what the bridge has to hand out instead.
+     */
+    private static Object routed(Object self, String member) {
+        if (self == server) {
+            return switch (member) {
+                case "getTickCount()", "getPlayerCount()" -> 1;
+                case "getMaxPlayers()" -> 20;
+                case "isDedicatedServer()", "isRunning()", "isSameThread()" -> true;
+                case "isSingleplayer()" -> false;
+                case "getServerVersion()" -> Rig.table.version;
+                case "getPlayerList()" -> players;
+                case "overworld()" -> levels.get(0);
+                case "getAllLevels()" -> List.copyOf(levels);
+                case "getDataStorage()" -> savedData == null ? Host.RUN : savedData;
+                default -> Host.RUN;
+            };
+        }
+        if (self == players) {
+            return switch (member) {
+                case "getPlayers()" -> List.of(player);
+                case "getPlayerCount()" -> 1;
+                case "getMaxPlayers()" -> 20;
+                case "getServer()" -> server;
+                default -> Host.RUN;
+            };
+        }
+        if (levels.contains(self)) {
+            return switch (member) {
+                case "getServer()" -> server;
+                case "getGameTime()", "getDayTime()" -> 1L;
+                case "isClientSide()" -> false;
+                case "dimension()" -> dimensions.get(levels.indexOf(self));
+                case "players()" -> self == levels.get(0) ? List.of(player) : List.of();
+                case "getDataStorage()" -> savedData == null ? Host.RUN : savedData;
+                default -> Host.RUN;
+            };
+        }
+        if (self == player) {
+            return switch (member) {
+                case "getUUID()" -> WHO;
+                case "getStringUUID()" -> WHO.toString();
+                case "getScoreboardName()", "getPlainTextName()" -> "Trial";
+                case "isAlive()" -> true;
+                case "level()" -> levels.get(0);
+                case "getServer()" -> server;
+                case "getX()", "getY()", "getZ()" -> 0d;
+                default -> Host.RUN;
+            };
+        }
+        return Host.RUN;
     }
 
     /** A value of the field's type. Nonsense, for the probe only. */
@@ -187,23 +261,58 @@ final class Trials {
             living();
             remember("ENTITY_TYPE");
             remember("BLOCK_ENTITY_TYPE");
+            for (String d : new String[] {"OVERWORLD", "NETHER", "END"}) {
+                dimensions.add(type("net.minecraft.world.level.Level").getField(d).get(null));
+            }
             for (String b : new String[] {"AIR", "STONE"}) {
                 Object block = type("net.minecraft.world.level.block.Blocks").getField(b).get(null);
                 states.put(b, type("net.minecraft.world.level.block.Block").getMethod("defaultBlockState").invoke(block));
             }
+            homes();
+            for (String s : new String[] {"END_SERVER_TICK", "START_SERVER_TICK", "END_LEVEL_TICK", "START_LEVEL_TICK"}) {
+                find("ServerTickEvents", s);
+            }
+            find("ServerLifecycleEvents", "SERVER_STARTED");
+            // Trials of one listener go first, so that no other mod's half-run listener comes before them.
+            String first = System.getProperty("realswap.first", "-");
+            listeners.sort(java.util.Comparator.comparing(l -> !l.name.contains(first)));
             out("uncovered at the stop: " + Guard.stop(new StandIn()));
             Rig.point("stopped");
+            world();
         } catch (Throwable t) {
             broke(t);
             return;
         }
+        part(() -> listen("strict"));
+        part(() -> {
+            savedData = storage();
+            listen("strict, with real saved data");
+        });
+        savedData = null;
         part(Trials::block);
-        for (String s : new String[] {"END_SERVER_TICK", "START_SERVER_TICK", "END_LEVEL_TICK", "START_LEVEL_TICK"}) {
-            part(() -> listeners("ServerTickEvents", s));
-        }
-        part(() -> listeners("ServerLifecycleEvents", "SERVER_STARTED"));
         part(Trials::entities);
         part(Trials::blockEntities);
+        part(() -> {
+            probe = true;
+            listen("PROBE");
+        });
+    }
+
+    /** A saved-data store of the real class with a folder of its own, made after the stop, so its fields are its own. */
+    static Object storage() throws Exception {
+        Object[] held = new Object[1];
+        trial("new SavedDataStorage", true, () -> {
+            Class<?> access = type("net.minecraft.core.RegistryAccess");
+            Class<?> registry = type("net.minecraft.core.Registry");
+            Object all = access.getMethod("fromRegistryOfRegistries", registry).invoke(null,
+                type("net.minecraft.core.registries.BuiltInRegistries").getField("REGISTRY").get(null));
+            Object fixer = type("net.minecraft.util.datafix.DataFixers").getMethod("getDataFixer").invoke(null);
+            Path folder = java.nio.file.Files.createDirectories(Rig.run.resolve("tmp/data"));
+            return held[0] = type("net.minecraft.world.level.storage.SavedDataStorage").getConstructor(Path.class,
+                type("com.mojang.datafixers.DataFixer"), type("net.minecraft.core.HolderLookup$Provider"))
+                .newInstance(folder, fixer, all);
+        });
+        return held[0];
     }
 
     interface Part {
@@ -217,7 +326,6 @@ final class Trials {
             broke(t);
         }
         probe = false;
-        boundary = false;
         answers.clear();
     }
 
@@ -301,35 +409,33 @@ final class Trials {
         answers.clear();
     }
 
-    static List<Object> handlers(String holder, String event) throws Exception {
+    record Listener(String event, String name, Object it, Method fire) {}
+
+    private static final List<Listener> listeners = new ArrayList<>();
+
+    /** The listeners of one event, each with the interface method of that event. */
+    static void find(String holder, String event) throws Exception {
         Object e = type("net.fabricmc.fabric.api.event.lifecycle.v1." + holder).getField(event).get(null);
         Object[] all = (Object[]) field(e, e.getClass(), "handlers");
-        return List.of(all);
+        Method fire = null;
+        for (Method m : all.getClass().getComponentType().getMethods()) {
+            if (java.lang.reflect.Modifier.isAbstract(m.getModifiers())) fire = m;
+        }
+        for (Object h : all) listeners.add(new Listener(event, h.getClass().getName().replaceAll("/0x.*", ""), h, fire));
+        out("# " + holder + "." + event + ": " + all.length + " listeners");
     }
 
-    static void listeners(String holder, String event) throws Exception {
-        List<Object> all = handlers(holder, event);
+    static void listen(String way) {
         out("");
-        out("# " + holder + "." + event + ": " + all.size() + " listeners");
-        Object server = event.contains("LEVEL") ? level()
-            : Guard.allocate(type("net.minecraft.server.dedicated.DedicatedServer"), next++);
-        for (Object h : all) {
-            Method m = null;
-            for (Class<?> i : h.getClass().getInterfaces()) {
-                if (i.getName().startsWith("net.fabricmc.fabric.api.event.lifecycle")) m = i.getMethods()[0];
-            }
-            if (m == null) continue;
-            Method fire = m;
-            String who = h.getClass().getName().replaceAll("/0x.*", "");
-            for (int way = 0; way < 3; way++) {
-                boundary = way == 0;
-                probe = way == 2;
-                trial(event + " " + who + (way == 0 ? ", strict, methods counted" : way == 1 ? ", strict, bodies run" : ", PROBE"),
-                    true, () -> fire.invoke(h, server));
-            }
-            probe = false;
-            boundary = false;
+        Map<String, Integer> ends = new TreeMap<>();
+        for (Listener l : listeners) {
+            Object on = l.event.contains("LEVEL") ? levels.get(0) : server;
+            String end = trial(l.event + " " + l.name + ", " + way, true, () -> l.fire.invoke(l.it, on));
+            boolean clean = end.startsWith("returned") && Guard.counts().isEmpty();
+            ends.merge(l.event + ": " + (clean ? asked.isEmpty() ? "returned, asked nothing" : "returned, every ask answered"
+                : end.startsWith("returned") ? "returned after a count it caught" : end.startsWith("COUNTED") ? "counted" : "threw"), 1, Integer::sum);
         }
+        ends.forEach((k, v) -> out("# " + way + " " + k + ": " + v));
     }
 
     /** Every entity type of a mod: its real constructor, given a host-backed level. */
@@ -359,6 +465,27 @@ final class Trials {
         out("# mod entity types " + n + ": " + ends);
     }
 
+    /** A block that can hold each block entity type of a mod, and its default state, found before the stop. */
+    private static final Map<Object, Object> homes = new java.util.IdentityHashMap<>();
+    private static final Map<Object, Object> blocks = new java.util.IdentityHashMap<>();
+
+    static void homes() throws Exception {
+        Class<?> registries = type("net.minecraft.core.registries.BuiltInRegistries");
+        Class<?> state = type("net.minecraft.world.level.block.state.BlockState");
+        Method valid = type("net.minecraft.world.level.block.entity.BlockEntityType").getMethod("isValid", state);
+        Method first = type("net.minecraft.world.level.block.Block").getMethod("defaultBlockState");
+        List<Object> types = named(registries.getField("BLOCK_ENTITY_TYPE").get(null));
+        for (Object b : (Iterable<?>) registries.getField("BLOCK").get(null)) {
+            if (!type("net.minecraft.world.level.block.EntityBlock").isInstance(b)) continue;
+            Object s = first.invoke(b);
+            for (Object t : types) {
+                if (names.get(t).startsWith("minecraft:") || homes.containsKey(t) || !(boolean) valid.invoke(t, s)) continue;
+                homes.put(t, s);
+                blocks.put(t, b);
+            }
+        }
+    }
+
     /** Block entities of mods: made without a level, given a host-backed one, then ticked by their own ticker. */
     static void blockEntities() throws Exception {
         out("");
@@ -375,20 +502,17 @@ final class Trials {
             Object id = names.get(t);
             if (id.toString().startsWith("minecraft:")) continue;
             n++;
-            java.util.Collection<?> blocks = null;
-            for (Field f : beType.getDeclaredFields()) {
-                if (java.util.Set.class.isAssignableFrom(f.getType())) blocks = (java.util.Collection<?>) field(t, beType, f.getName());
-            }
-            if (blocks == null || blocks.isEmpty()) continue;
-            Object block = blocks.iterator().next();
+            Object home = homes.get(t);
+            if (home == null) continue;
             Object[] held = new Object[2];
             boolean list = n <= 3;
             String end = trial("new " + id, list, () -> {
-                held[0] = type("net.minecraft.world.level.block.Block").getMethod("defaultBlockState").invoke(block);
+                held[0] = home;
                 return held[1] = beType.getMethod("create", pos, state).invoke(t, zero, held[0]);
             });
             ends.merge("new: " + end.replaceAll(" on a .*|@.*|\\{.*", "").replaceAll("returned .*", "returned"), 1, Integer::sum);
-            if (held[1] == null || !type("net.minecraft.world.level.block.EntityBlock").isInstance(block)) continue;
+            Object block = blocks.get(t);
+            if (held[1] == null) continue;
             Method getTicker = type("net.minecraft.world.level.block.EntityBlock").getMethod("getTicker",
                 type("net.minecraft.world.level.Level"), state, beType);
             Method tick = type("net.minecraft.world.level.block.entity.BlockEntityTicker").getMethods()[0];
@@ -406,7 +530,7 @@ final class Trials {
             }
             probe = false;
         }
-        out("# mod block entity types " + n);
+        out("# mod block entity types " + n + ", with a block " + homes.size());
         ends.forEach((k, v) -> out("   " + v + " " + k));
     }
 }

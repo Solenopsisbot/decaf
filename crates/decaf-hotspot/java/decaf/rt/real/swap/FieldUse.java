@@ -110,6 +110,9 @@ final class FieldUse {
     /** At least one put that is not a constant factory's result. */
     private final Set<String> notConstant = new HashSet<>();
 
+    /** For a reviewer: which methods write a field, change its container or let go of it. */
+    final Map<String, Set<String>> why = new HashMap<>();
+
     WorldTable.Kind kind(String key) {
         if (written.contains(key)) return WorldTable.Kind.WRITTEN;
         if (!container(key.substring(key.lastIndexOf(':') + 1))) return WorldTable.Kind.FIXED;
@@ -192,15 +195,20 @@ final class FieldUse {
 
         void escape(Set<Object> v) {
             if (!record) return;
-            for (Object o : v) if (o instanceof Site s) changed.add(s.field);
+            for (Object o : v) if (o instanceof Site s) changed(s.field, "lets go of");
         }
 
         /** Something changed the container. A constructor filling its own object's field does not count. */
         void change(Set<Object> v) {
             if (!record) return;
             for (Object o : v) {
-                if (o instanceof Site s && !s.filling) changed.add(s.field);
+                if (o instanceof Site s && !s.filling) changed(s.field, "changes");
             }
+        }
+
+        void changed(String field, String how) {
+            changed.add(field);
+            why.computeIfAbsent(field, k -> new HashSet<>()).add(how + " in " + self + "." + method);
         }
 
         void dropAll() {
@@ -340,7 +348,10 @@ final class FieldUse {
             if (!mine && !isStatic) pop();
             escape(v);
             if (!record) return;
-            if (!filling) written.add(key);
+            if (!filling) {
+                written.add(key);
+                why.computeIfAbsent(key, k -> new HashSet<>()).add("writes in " + self + "." + method);
+            }
             if (!v.equals(Set.of(FIXED_VALUE))) notConstant.add(key);
             if (!v.equals(Set.of(FIXED_VALUE)) && !v.equals(Set.of(FRESH))) aliased.add(key);
         }
@@ -364,7 +375,14 @@ final class FieldUse {
             } else if (CONSTANT.contains(owner + "#" + name)) {
                 out = Set.of(FIXED_VALUE);
             }
-            if (owner.equals("java/util/stream/Stream") && name.equals("toList")) out = Set.of(FIXED_VALUE);
+            if (owner.equals("java/util/stream/Stream")) {
+                if (name.equals("toList")) out = Set.of(FIXED_VALUE);
+                if (name.equals("collect") || name.equals("toArray")) out = Set.of(FRESH);
+            }
+            if (owner.startsWith("com/google/common/collect/Immutable") && (name.startsWith("build") || name.equals("of")
+                || name.startsWith("copyOf"))) out = Set.of(FIXED_VALUE);
+            // What javac writes for an enum: a private method that makes the array of constants.
+            if (owner.equals(self) && name.equals("$values")) out = Set.of(FRESH);
             if (i.opcode() == Opcode.INVOKESTATIC && owner.startsWith("com/google/common/collect/")
                 && (name.startsWith("new") || name.startsWith("create"))) out = Set.of(FRESH);
             result(t.returnType(), out);

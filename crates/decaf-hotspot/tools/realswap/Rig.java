@@ -2,6 +2,8 @@ package decaf.rt.real.swap;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.lang.classfile.AnnotationValue;
+import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
@@ -15,6 +17,7 @@ import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -26,8 +29,9 @@ import java.util.TreeMap;
  * Real Fabric with the transform, for measuring. The launch goes on to the game's own EULA check.
  *
  * <p>Options: {@code run directory,version file,game jar,cache,letters}. Letters: {@code t}
- * transform, {@code d} write the digest of every class as Mixin left it, {@code s} stop once the
- * registries are frozen, before the game touches its properties, and run {@link Trials}.
+ * transform, {@code d} write the digest of every class as Mixin left it, {@code m} list what Mixin
+ * merged into world classes, {@code s} stop once the registries are frozen, before the game
+ * touches its properties, and run {@link Trials}.
  */
 public final class Rig {
     static Path run;
@@ -48,6 +52,7 @@ public final class Rig {
         if (letters.contains("d")) i.addTransformer(new Digests());
         if (letters.contains("t")) {
             table = WorldTable.load(Path.of(a[1]), Path.of(a[2]), Path.of(a[3]));
+            if (letters.contains("m")) i.addTransformer(new Merged());
             SwapAgent.install(i, table);
         }
         i.addTransformer(new Hook());
@@ -110,8 +115,9 @@ public final class Rig {
     public static void frozen() {
         stopped = true;
         point("frozen");
-        if (table != null) Rewriter.stats().forEach((k, v) -> line("stats.tsv", k + "\t" + v));
         line("stats.tsv", "classes loaded\t" + inst.getAllLoadedClasses().length);
+        if (table == null) return;
+        Rewriter.stats().forEach((k, v) -> line("stats.tsv", k + "\t" + v));
         Guard.uncovered().forEach(u -> line("uncovered.txt", u));
         if (letters.contains("s")) {
             Trials.run();
@@ -119,8 +125,13 @@ public final class Rig {
         }
     }
 
-    /** What the JVM was about to define, before the transform: Mixin's output. */
+    /**
+     * What the JVM was about to define, before the transform: Mixin's output. Mixin names each
+     * launch with a random UUID and writes it into what it merges, so that is blanked first.
+     */
     private static final class Digests implements ClassFileTransformer {
+        private static final java.util.regex.Pattern SESSION = java.util.regex.Pattern.compile(
+            "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|(?<=[mf]d)[0-9a-f]{6}(?=\\$)");
         private final BufferedWriter out;
 
         Digests() throws IOException {
@@ -130,10 +141,31 @@ public final class Rig {
         @Override public synchronized byte[] transform(ClassLoader l, String n, Class<?> c, ProtectionDomain d, byte[] b) {
             if (l == null || c != null) return null;
             try {
-                out.write(n + "\t" + WorldTable.sha256(b) + "\n");
+                String text = new String(b, StandardCharsets.ISO_8859_1);
+                String same = SESSION.matcher(text).replaceAll(x -> "0".repeat(x.group().length()));
+                out.write(n + "\t" + WorldTable.sha256(same.getBytes(StandardCharsets.ISO_8859_1)) + "\n");
                 out.flush();
             } catch (IOException e) {
                 throw new java.io.UncheckedIOException(e);
+            }
+            return null;
+        }
+    }
+
+    /** Every method Mixin merged into a world class of the game, with the Mixin it came from. */
+    private static final class Merged implements ClassFileTransformer {
+        @Override public byte[] transform(ClassLoader l, String n, Class<?> c, ProtectionDomain d, byte[] b) {
+            WorldTable.Type t = l == null || c != null ? null : table.type(n);
+            if (t == null || !t.world()) return null;
+            for (MethodModel m : ClassFile.of().parse(b).methods()) {
+                m.findAttribute(Attributes.runtimeVisibleAnnotations()).ifPresent(a -> a.annotations().forEach(x -> {
+                    if (!x.className().stringValue().endsWith("/MixinMerged;")) return;
+                    x.elements().forEach(e -> {
+                        if (e.name().equalsString("mixin") && e.value() instanceof AnnotationValue.OfString v) {
+                            line("merged.tsv", n + "\t" + m.methodName().stringValue() + "\t" + v.stringValue());
+                        }
+                    });
+                }));
             }
             return null;
         }

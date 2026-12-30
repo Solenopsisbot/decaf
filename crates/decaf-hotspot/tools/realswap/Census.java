@@ -4,9 +4,23 @@ import java.nio.file.Path;
 import java.util.Map;
 import java.util.TreeMap;
 
-/** Prints what the rule selects in a game jar: {@code Census versionFile gameJar cache}. */
+/**
+ * Prints what the rule selects in a game jar: {@code Census versionFile gameJar cache}. With field
+ * keys after that, says which methods made each one changeable. That is what a reviewer reads
+ * before a field goes into the version file as {@code current}.
+ */
 public final class Census {
     public static void main(String[] a) throws Exception {
+        if (a.length > 3) {
+            FieldUse use = new FieldUse();
+            for (byte[] b : WorldTable.classes(java.nio.file.Files.readAllBytes(Path.of(a[1])))) {
+                use.read(java.lang.classfile.ClassFile.of().parse(b));
+            }
+            for (int i = 3; i < a.length; i++) {
+                System.out.println(a[i] + " " + use.kind(a[i]) + " " + new java.util.TreeSet<>(use.why.getOrDefault(a[i], java.util.Set.of())));
+            }
+            return;
+        }
         long t0 = System.nanoTime();
         WorldTable t = WorldTable.load(Path.of(a[0]), Path.of(a[1]), Path.of(a[2]));
         System.out.println("version " + t.version + ", table in ms " + (System.nanoTime() - t0) / 1_000_000);

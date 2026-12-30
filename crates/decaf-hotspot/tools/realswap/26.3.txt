@@ -11,3 +11,29 @@ root net/minecraft/world/level/Level
 root net/minecraft/world/level/block/entity/BlockEntity
 root net/minecraft/world/level/chunk/ChunkAccess
 root net/minecraft/world/level/chunk/ChunkSource
+# Fields that game code can change after construction, read in the bytecode of this jar and found
+# to stay true after the stop. Writes to them are still checked. Census prints every method that
+# changes a field, which is the list to read before a line goes in here.
+#
+# The stop comes after the registries are frozen. register() and the lambda behind
+# getOrCreateHolderOrThrow() are the only code that adds to these, and both throw once frozen.
+# Tags and components of a holder are bound later, at data load, so they are not in this list.
+current net/minecraft/core/MappedRegistry#byId:Lit/unimi/dsi/fastutil/objects/ObjectList; frozen
+current net/minecraft/core/MappedRegistry#toId:Lit/unimi/dsi/fastutil/objects/Reference2IntMap; frozen
+current net/minecraft/core/MappedRegistry#byKey:Ljava/util/Map; frozen
+current net/minecraft/core/MappedRegistry#byLocation:Ljava/util/Map; frozen
+current net/minecraft/core/MappedRegistry#byValue:Ljava/util/Map; frozen
+current net/minecraft/core/Holder$Reference#key:Lnet/minecraft/resources/ResourceKey; bindKey() is called by register() only
+current net/minecraft/core/Holder$Reference#value:Ljava/lang/Object; bindValue() is called by freeze() and while a registry is built
+current net/minecraft/world/level/block/Block#defaultBlockState:Lnet/minecraft/world/level/block/state/BlockState; every game caller of registerDefaultState() is a constructor
+current net/minecraft/world/level/block/Block#item:Lnet/minecraft/world/item/Item; asItem() keeps what the frozen item table says
+current net/minecraft/network/chat/TextColor#NAMED_COLORS:Ljava/util/Map; only the class initializer calls named()
+current net/minecraft/network/chat/contents/TranslatableContents#NO_ARGS:[Ljava/lang/Object; an array of length 0
+# Values with no counterpart in the world: only the code that holds one can change it, and that code runs here.
+current net/minecraft/core/Vec3i#x:I a position
+current net/minecraft/core/Vec3i#y:I a position
+current net/minecraft/core/Vec3i#z:I a position
+# Mixed with System.nanoTime() before anyone sees it, so no caller can tell one value from another.
+current net/minecraft/world/level/levelgen/RandomSupport#SEED_UNIQUIFIER:Ljava/util/concurrent/atomic/AtomicLong; a seed no caller can predict
+# The next free number of a class of synched data. Only class initializers take one, and those run here.
+current net/minecraft/util/ClassTreeIdRegistry#classToLastIdCache:Lit/unimi/dsi/fastutil/objects/Object2IntMap; numbers of Java classes

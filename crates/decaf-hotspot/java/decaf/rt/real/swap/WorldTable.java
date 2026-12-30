@@ -188,7 +188,7 @@ public final class WorldTable {
         if (!sha.equals(v.sha256)) {
             throw new IOException("refused: " + versionFile.getFileName() + " is for another game jar than " + sha);
         }
-        String head = "decaf-world-table 3 " + sha;
+        String head = "decaf-world-table 4 " + sha;
         if (cache != null && Files.isRegularFile(cache)) {
             Map<String, Type> types = decode(Files.readString(cache), head);
             if (types != null) return new WorldTable(v, types);
