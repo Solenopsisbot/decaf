@@ -462,7 +462,6 @@ mod tests {
     use super::*;
     use crate::{ClassFile, GameMixins, Selection};
     use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Arc;
 
     const ITEM_ONLY: &str = "(Lnet/minecraft/world/item/Item;)V";
     const REGISTRY: &str = "net/minecraft/core/MappedRegistry";
@@ -799,13 +798,5 @@ mod tests {
         for (name, target, _, kept) in &cases {
             assert_eq!(answers(select(name, target)), *kept, "{name}");
         }
-        // The same constructor handler, once its file is one that was read.
-        let mut read = select("Constructor", item);
-        read.replace_mixins(|_, mixin| {
-            let mut mixin = (**mixin).clone();
-            mixin.item_constructor_pinned = true;
-            Some(Arc::new(mixin))
-        });
-        assert!(answers(read));
     }
 }

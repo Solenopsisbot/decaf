@@ -13,9 +13,8 @@
 //! The rule starts from the constructor, not from the ways a Mixin could change it. [`ROWS`] has
 //! every game class whose code or statics the constructor uses. Each selected Mixin on one of
 //! them is taken to reach the constructor unless each of its parts is shown not to
-//! ([`Row::reached`]), or unless its files were read and are pinned ([`PINS`]). What code of a mod
-//! does elsewhere (a handler on another method that later stores into a registry, say) is not a
-//! change of the constructor, and is outside this rule.
+//! ([`Row::reached`]). What code of a mod does elsewhere (a handler on another method that later
+//! stores into a registry, say) is not a change of the constructor, and is outside this rule.
 //!
 //! The three subclasses need one proof more when a Mixin names the class itself: the object is
 //! then answered as an `Item` for every method it inherits, so the Mixin may not override one
@@ -23,8 +22,8 @@
 use crate::game_mixin_gate::{SelectedMixin, may_run_in, plain_inject, replaces_other_calls};
 use crate::mixin_handlers::{MemberSummary, Point, Role};
 use crate::{
-    ClassFile, GameMixins, ITEM_CLASS, ITEM_PROPERTIES_CLASS, MethodRef, NativeError, StdHost,
-    Value, expect_ref, item_fuel, jar_object, super_only_item_properties,
+    GameMixins, ITEM_CLASS, ITEM_PROPERTIES_CLASS, MethodRef, NativeError, StdHost, Value,
+    super_only_item_properties,
 };
 
 /// One game class of the constructor's closure, with what the constructor uses of it.
@@ -470,248 +469,27 @@ impl Row {
     }
 }
 
-/// A Mixin on a class of the closure that does reach the constructor and was read: what it does
-/// there leaves what the host records alone. The proof is of bytes, so every class whose code the
-/// constructor then runs is pinned with it, by the SHA-256 of its file in the mods' own jars, which
-/// real Fabric loads. Another version of any of them counts.
-struct Pin {
-    /// The row the pin holds on. Its Mixin counts as ever on any other.
-    target: &'static str,
-    mixin: &'static str,
-    holds: Holds,
-    files: &'static [(&'static str, &'static str)],
-}
-
-/// Of which items a [`Pin`] holds.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Holds {
-    Every,
-    /// Not of `item_fuel::OWN_ITEMS`.
-    ForeignItems,
-    /// Not of a class with its own `hashCode`, which would run on the unfinished item.
-    PlainHash,
-}
-
-const PINS: &[Pin] = &[
-    // Fabric item API 14.8.3. At `RETURN`, `FabricItemInternals.onBuild` copies the equipment slot
-    // provider and the damage handler kept for the builder into two fields this Mixin adds.
-    Pin {
-        target: ITEM_CLASS,
-        mixin: "net/fabricmc/fabric/mixin/item/ItemMixin",
-        holds: Holds::Every,
-        files: &[
-            (
-                "net/fabricmc/fabric/mixin/item/ItemMixin",
-                "0e082bfba513734eb4e9171af6d6ee147e125290e9599b1334ee378c9af6f932",
-            ),
-            (
-                "net/fabricmc/fabric/impl/item/FabricItemInternals",
-                "ef7d7a4673f5e21c74b6196f2af3bad3950f53bf8f78efc3b7d1b14ab93bd9cc",
-            ),
-            (
-                "net/fabricmc/fabric/impl/item/FabricItemInternals$ExtraData",
-                "a591ca9345e72e911db287d851092eca1f590a25e13fbb6038c8e77591155292",
-            ),
-        ],
-    },
-    // Fabric transfer API 8.0.29. A field initializer makes the item's blank variant: it stores
-    // the item and `DataComponentPatch.EMPTY` in its own fields, and hashes both.
-    // `ItemVariant.<clinit>` and `VariantCodecs.<clinit>` make codecs and store them in their own.
-    Pin {
-        target: ITEM_CLASS,
-        mixin: "net/fabricmc/fabric/mixin/transfer/ItemMixin",
-        holds: Holds::PlainHash,
-        files: &[
-            (
-                "net/fabricmc/fabric/mixin/transfer/ItemMixin",
-                "b4753916fbc9aabffa49a8c78bcf85d97ad864e4ce66aa68353fad78471b65ae",
-            ),
-            (
-                "net/fabricmc/fabric/impl/transfer/item/ItemVariantImpl",
-                "169fab7ae1d30d9de6eb8b6a767d860ba93d371c70c4c83a4f4383d77c0ba04f",
-            ),
-            (
-                "net/fabricmc/fabric/api/transfer/v1/item/ItemVariant",
-                "97131e834bc507052fd22b9607842179732080a9e1363e39e1803e833d809e17",
-            ),
-            (
-                "net/fabricmc/fabric/api/transfer/v1/storage/TransferVariant",
-                "b87a1ec1a5428c52bf6cc93764b9ac9015cfd1d88965ac81053ec576df99526e",
-            ),
-            (
-                "net/fabricmc/fabric/impl/transfer/VariantCodecs",
-                "f69829d599465e67f79f806c6ca3b576bc85a68bcfa91e1af878cd30f5d86466",
-            ),
-        ],
-    },
-    // Architectury 22.1.7. At `RETURN`, an item whose builder was given a creative tab
-    // (`arch$tab`, a method of the Mixin on the builder) is noted in Architectury's own multimap
-    // of that tab's items. Any other item: nothing.
-    Pin {
-        target: ITEM_CLASS,
-        mixin: "dev/architectury/mixin/inject/MixinItem",
-        holds: Holds::Every,
-        files: &[
-            (
-                "dev/architectury/mixin/inject/MixinItem",
-                "b396a1d29a04b059969994151079ec8884d187d367cbc6459e328a3eb972b957",
-            ),
-            (
-                "dev/architectury/mixin/inject/MixinItemProperties",
-                "2081906b7eb9c5d8b14f47fc4662b03bd2890de28c6c655a0fb8051a5733091d",
-            ),
-            (
-                "dev/architectury/registry/CreativeTabRegistry",
-                "7cb813d7aa27a36bee56651fb309cee341b1f56233a637da6ffd23d2e637d656",
-            ),
-            (
-                "dev/architectury/registry/fabric/CreativeTabRegistryImpl",
-                "83f0323695e2ab2914927e1810df8f80800dd47a24a4c4cd21bffe834147a9b3",
-            ),
-        ],
-    },
-    // SuperMartijn642's Core Lib 1.1.27: `@WrapWithCondition` on `DataComponentInitializers.add`,
-    // false only for an instance of one of its own two item classes. The handler calls nothing.
-    Pin {
-        target: ITEM_CLASS,
-        mixin: item_fuel::OWN_ITEMS_ONLY.0,
-        holds: Holds::ForeignItems,
-        files: &[item_fuel::OWN_ITEMS_ONLY],
-    },
-    // AdventureZ 1.6.1. The static initializer asks Fabric Loader, through its platform service,
-    // whether another mod is present, and stores the answer in a field this Mixin adds.
-    Pin {
-        target: ITEM_CLASS,
-        mixin: "net/adventurez/mixin/compat/EnchantedBookItemMixin",
-        holds: Holds::Every,
-        files: &[
-            (
-                "net/adventurez/mixin/compat/EnchantedBookItemMixin",
-                "c254fdd400de2c90c7ef04c3eaf25fe682ab7decaaeffd5567511f39d2ecfca4",
-            ),
-            (
-                "net/adventurez/platform/Services",
-                "9e6472762f09c05f404d19b8c52d109ec9b158f8731fa85d4447617b54719779",
-            ),
-            (
-                "net/adventurez/platform/services/IPlatformHelper",
-                "3fdde6fffbc6ce338f32bd4dbb54fcfe54b3a9b5272a2f38c6c82e6c345b8be7",
-            ),
-            (
-                "net/adventurez/fabric/platform/FabricPlatformHelper",
-                "6690a90731610420447ac9199f599625c354506e0a0af562e579127ce397e4bc",
-            ),
-        ],
-    },
-    // ModernFix 5.27.21 `cause_lag_by_disabling_threads`, off by default, which the selection
-    // cannot tell. Its initializer replaces `Util.BACKGROUND_EXECUTOR` with a `TracingExecutor`
-    // over a new single thread pool, which starts no thread before its first task. The
-    // constructor reads no static of `Util`, so the answer is the same with the Mixin and
-    // without it. `helper_mixins::PINS` has the same files.
-    Pin {
-        target: UTIL,
-        mixin: "org/embeddedt/modernfix/common/mixin/feature/cause_lag_by_disabling_threads/UtilMixin",
-        holds: Holds::Every,
-        files: &[
-            (
-                "org/embeddedt/modernfix/common/mixin/feature/cause_lag_by_disabling_threads/UtilMixin",
-                "567095dcbcd97d169db7059ce1e192c086ca5c11b8cbc50842fbb2764c00220b",
-            ),
-            (
-                "org/embeddedt/modernfix/util/SingleThreadedWorkerService",
-                "2c3c7d85e9d61259c7e32a296019f0ad07a2a81f763a87f5edb9f79c6890ce4b",
-            ),
-        ],
-    },
-];
-
-/// Whether `mixin` has a [`Pin`] on one of its targets, and `lookup`, the mods' own classes,
-/// answers all the pin names with the files that were read.
-pub(crate) fn pinned<'a>(
-    mixin: &str,
-    targets: &dyn Fn(&str) -> bool,
-    lookup: &dyn Fn(&str) -> Option<&'a ClassFile>,
-) -> bool {
-    PINS.iter()
-        .find(|pin| pin.mixin == mixin)
-        .is_some_and(|pin| targets(pin.target) && files_match(pin.files, lookup))
-}
-
-fn files_match<'a>(files: &[(&str, &str)], lookup: &dyn Fn(&str) -> Option<&'a ClassFile>) -> bool {
-    files.iter().all(|(name, hex)| {
-        lookup(name).is_some_and(|file| {
-            file.name == *name
-                && crate::graph_mixins::digest(hex)
-                    == Some(crate::hotspot_api::blocks::sha256::sha256(&file.raw))
-        })
-    })
-}
-
 /// Feed what a stored selection depends on into a cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    for pin in PINS {
-        sink(pin.target.as_bytes());
-        for (name, hex) in pin.files {
-            sink(name.as_bytes());
-            sink(hex.as_bytes());
-        }
-    }
-}
-
-/// What the embedder says of the object whose constructor is the next call.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct UnderConstruction {
-    marker: String,
-    own_item: bool,
-    own_hash: bool,
+    sink(b"item-constructors-v2");
 }
 
 impl StdHost {
-    /// Whether what a selected Mixin does in `Item.<init>` depends on the class of the object, so
-    /// that [`Self::offer_item_classes`] decides whether a mod's own item is counted.
+    /// Whether what a selected Mixin does in `Item.<init>` depends on the class of the object.
+    /// Without mod-specific constructor pins, any Mixin reaching `Item.<init>` is counted directly.
     pub fn asks_item_classes(&self) -> bool {
-        matches!(self.game_mixins(), GameMixins::Selected(selection)
-        if selection.on(ITEM_CLASS).iter().any(|m| PINS.iter().any(|pin| {
-            pin.holds != Holds::Every && pin.mixin == m.summary.mixin
-        })))
+        false
     }
 
-    /// Tell the host the classes `item`, whose constructor is the next call, is an instance of
-    /// (internal names), and whether its `hashCode` is other than `Item`'s. Without this a mod's
-    /// own item may be of any of them, and have one.
-    pub fn offer_item_classes(&mut self, item: &Value, classes: &[String], own_hash: bool) {
-        self.item_under_construction = expect_ref(item).map(|marker| UnderConstruction {
-            marker: marker.to_owned(),
-            own_item: classes
-                .iter()
-                .any(|class| item_fuel::OWN_ITEMS.contains(&class.as_str())),
-            own_hash,
-        });
-    }
+    /// Retained hook for embedders that report an item's runtime class hierarchy before
+    /// `Item.<init>`. No-op now that pack-specific constructor pins are removed.
+    pub fn offer_item_classes(&mut self, _item: &Value, _classes: &[String], _own_hash: bool) {}
 
     /// Whether the constructor of the vanilla item class `owner`, called on the item `marker`,
     /// leaves in it what 26.3 does, as far as the launch's Mixins go (module docs). `false` while
     /// the selection is pending, incomplete or changed since it was read, and for a class
     /// [`ITEMS`] does not have.
-    pub(crate) fn item_constructor_kept(&self, owner: &str, marker: &str) -> bool {
-        let vanilla =
-            jar_object::key_class(marker).is_some_and(|class| class.starts_with("net/minecraft/"));
-        let offered = self
-            .item_under_construction
-            .as_ref()
-            .filter(|item| item.marker == marker);
-        let read = |target: &str, mixin: &str| {
-            PINS.iter().any(|pin| {
-                pin.target == target
-                    && pin.mixin == mixin
-                    && self.item_constructor_pinned(target, mixin)
-                    && match pin.holds {
-                        Holds::Every => true,
-                        Holds::ForeignItems => offered.map_or(vanilla, |item| !item.own_item),
-                        Holds::PlainHash => offered.map_or(vanilla, |item| !item.own_hash),
-                    }
-            })
-        };
+    pub(crate) fn item_constructor_kept(&self, owner: &str, _marker: &str) -> bool {
         ITEMS.iter().any(|row| row.class == owner)
             && ITEMS
                 .iter()
@@ -719,9 +497,6 @@ impl StdHost {
                 .chain(ROWS)
                 .all(|row| {
                     self.game_member_untouched(row.class, "<in an item's constructor>", &|m| {
-                        if read(row.class, &m.summary.mixin) {
-                            return None;
-                        }
                         row.reached(m)
                     })
                 })
@@ -1216,16 +991,6 @@ mod tests {
         );
     }
 
-    /// Take the selected Mixins, compiled here and so not of the pinned bytes, for the real ones.
-    fn as_pinned(selection: &mut Selection, pinned: bool) {
-        selection.replace_mixins(|_, mixin| {
-            assert!(!mixin.item_constructor_pinned);
-            let mut mixin = SelectedMixin::clone(mixin);
-            mixin.item_constructor_pinned = pinned;
-            Some(mixin.into())
-        });
-    }
-
     /// The cases whose answer is not the one given: for each of `owners`, a body of a Mixin on
     /// `target` and whether it leaves the constructor answered.
     fn misjudged(target: &str, owners: &[&str], cases: &[(&str, bool)]) -> Vec<String> {
@@ -1530,174 +1295,47 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The variant Fabric's transfer API makes in every item hashes it before its class's own
-    /// constructor has run.
+    /// Any Mixin injecting into `Item.<init>` or adding a non-inert initializer on `Item` or
+    /// `Util` is counted without special-casing mod names or digests.
     #[test]
-    fn an_item_with_its_own_hash_is_counted_under_the_transfer_api() {
-        let name = "net/fabricmc/fabric/mixin/transfer/ItemMixin";
-        let body = "{ @Unique private final Object demo$variant = demo.Helper.take(this); }";
-        let mine = "demo/MyItem";
-        let Some(classes) = compiled(&[(name, ITEM_CLASS, body)]) else {
-            return;
-        };
-        for (class, own_hash, pinned, kept) in [
-            (ITEM_CLASS, None, true, true),
-            (ITEM_CLASS, None, false, false),
-            (mine, None, true, false),
-            (mine, Some(false), true, true),
-            (mine, Some(false), false, false),
-            (mine, Some(true), true, false),
-        ] {
-            for cached in [false, true] {
-                let mut selection = select(&classes, &[(name, ITEM_CLASS)]);
-                as_pinned(&mut selection, pinned);
-                if cached {
-                    selection = Selection::from_bytes(&selection.to_bytes()).unwrap();
-                }
-                let mut host = StdHost::new();
-                let builder = builder(&mut host);
-                host.install_game_mixins(GameMixins::Selected(selection.into()));
-                assert!(host.asks_item_classes());
-                if let Some(own_hash) = own_hash {
-                    host.offer_item_classes(&object(class), &[class.to_owned()], own_hash);
-                }
-                construct(&mut host, builder, ITEM_CLASS, class, false);
-                assert_eq!(
-                    answered(&host, ITEM_CLASS, class),
-                    kept,
-                    "{class} {own_hash:?}"
-                );
-            }
-        }
-    }
-
-    /// A pin holds for the exact files of the Mixin and of all it runs, and for no others.
-    #[test]
-    fn a_pin_is_of_every_file() {
-        let sources = [("demo/A", ITEM_CLASS, "{}"), ("demo/B", ITEM_CLASS, "{}")];
+    fn constructor_and_util_mixins_are_counted_without_mod_pins() {
+        let cases = [
+            (
+                "net/fabricmc/fabric/mixin/item/ItemMixin",
+                ITEM_CLASS,
+                hook("<init>"),
+            ),
+            (
+                "dev/architectury/mixin/inject/MixinItem",
+                ITEM_CLASS,
+                hook("<init>"),
+            ),
+            (
+                "net/fabricmc/fabric/mixin/transfer/ItemMixin",
+                ITEM_CLASS,
+                "{ @Unique private final Object demo$variant = demo.Helper.take(this); }".into(),
+            ),
+            (
+                "demo/UtilInitMixin",
+                UTIL,
+                "{ private static Object demo$executor = demo.Helper.make(); }".into(),
+            ),
+        ];
+        let sources: Vec<Source<'_>> = cases
+            .iter()
+            .map(|(name, target, body)| (*name, *target, body.as_str()))
+            .collect();
         let Some(classes) = compiled(&sources) else {
             return;
         };
-        let hex = |name: &str| -> &'static str {
-            let digest = crate::hotspot_api::blocks::sha256::sha256(&classes[name].raw);
-            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-            hex.leak()
-        };
-        let (a, b) = (("demo/A", hex("demo/A")), ("demo/B", hex("demo/B")));
-        let lookup = |name: &str| classes.get(name);
-        assert!(files_match(&[a, b], &lookup));
-        assert!(!files_match(&[a, ("demo/B", a.1)], &lookup));
-        assert!(!files_match(&[a, ("demo/Missing", b.1)], &lookup));
-        assert!(!files_match(&[a, b], &|name| classes
-            .get(name)
-            .filter(|_| name != "demo/B")));
-        // Each has its Mixin's own file, one entry, and hashes that can be read.
-        for pin in PINS {
-            assert!(pin.files.iter().any(|(name, _)| *name == pin.mixin));
-            assert_eq!(PINS.iter().filter(|p| p.mixin == pin.mixin).count(), 1);
-            assert!(
-                pin.files
-                    .iter()
-                    .all(|(_, hex)| crate::graph_mixins::digest(hex).is_some())
-            );
+        for (name, target, _) in &cases {
+            let selection = select(&classes, &[(name, target)]);
+            let mut host = StdHost::new();
+            let b = builder(&mut host);
+            host.install_game_mixins(GameMixins::Selected(selection.into()));
+            assert!(!host.asks_item_classes());
+            construct(&mut host, b, ITEM_CLASS, ITEM_CLASS, false);
+            assert!(!answered(&host, ITEM_CLASS, ITEM_CLASS), "{name}");
         }
-    }
-
-    /// Core Lib's Mixin drops the initializer of its own items and of no other. Whether a mod's
-    /// item is one is the embedder's to say, for the very object.
-    #[test]
-    fn core_lib_items_are_counted_and_no_others() {
-        let name = item_fuel::OWN_ITEMS_ONLY.0;
-        let body = hook("<init>");
-        let mine = "demo/MyItem";
-        let chain = |parents: &[&str]| -> Vec<String> {
-            [&[mine], parents, &[ITEM_CLASS]]
-                .concat()
-                .iter()
-                .map(|class| (*class).to_owned())
-                .collect()
-        };
-        let cases = [
-            (ITEM_CLASS, ITEM_CLASS, None, true),
-            (BLOCK_ITEM, BLOCK_ITEM, None, true),
-            (EGG, EGG, None, true),
-            (ITEM_CLASS, mine, None, false),
-            (ITEM_CLASS, mine, Some((mine, chain(&[]))), true),
-            (BLOCK_ITEM, mine, Some((mine, chain(&[BLOCK_ITEM]))), true),
-            (
-                ITEM_CLASS,
-                mine,
-                Some((mine, chain(&["demo/Base", item_fuel::OWN_ITEMS[0]]))),
-                false,
-            ),
-            (
-                BLOCK_ITEM,
-                mine,
-                Some((mine, chain(&[item_fuel::OWN_ITEMS[1], BLOCK_ITEM]))),
-                false,
-            ),
-            // The classes of another object say nothing about this one.
-            (ITEM_CLASS, mine, Some(("demo/Other", chain(&[]))), false),
-        ];
-        let Some(classes) = compiled(&[(name, ITEM_CLASS, body.as_str())]) else {
-            return;
-        };
-        for (owner, class, offer, kept) in cases {
-            for known in [true, false] {
-                let mut selection = select(&classes, &[(name, ITEM_CLASS)]);
-                as_pinned(&mut selection, known);
-                let mut host = StdHost::new();
-                let builder = builder(&mut host);
-                assert!(!host.asks_item_classes());
-                host.install_game_mixins(GameMixins::Selected(selection.into()));
-                assert!(host.asks_item_classes());
-                if let Some((object_class, classes)) = &offer {
-                    host.offer_item_classes(&object(object_class), classes, false);
-                }
-                construct(&mut host, builder, owner, class, false);
-                assert_eq!(
-                    answered(&host, owner, class),
-                    kept && known,
-                    "{owner} {class} {offer:?} {known}"
-                );
-            }
-        }
-    }
-
-    /// ModernFix's executor swap on `Util` leaves the constructor alone, with these files only.
-    /// Any other initializer there counts, as does this Mixin's name on another class.
-    #[test]
-    fn only_the_read_util_initializer_leaves_the_constructor() {
-        const NAME: &str =
-            "org/embeddedt/modernfix/common/mixin/feature/cause_lag_by_disabling_threads/UtilMixin";
-        const OTHER: &str = "demo/UtilMixin";
-        let body = "{ private static Object demo$executor = demo.Helper.make(); }";
-        for (name, target, pinned, kept) in [
-            (NAME, UTIL, true, true),
-            (NAME, UTIL, false, false),
-            (OTHER, UTIL, true, false),
-            (NAME, ITEM_CLASS, true, false),
-            (NAME, "net/minecraft/resources/Identifier", true, false),
-        ] {
-            let Some(classes) = compiled(&[(name, target, body)]) else {
-                return;
-            };
-            for owner in [ITEM_CLASS, BLOCK_ITEM, EGG] {
-                let mut selection = select(&classes, &[(name, target)]);
-                as_pinned(&mut selection, pinned);
-                let mixins = GameMixins::Selected(selection.into());
-                assert_eq!(
-                    answers(mixins, owner, owner, false),
-                    kept,
-                    "{owner} {name} {target} {pinned}"
-                );
-            }
-        }
-        // A class of the same name with other bytes is not pinned.
-        let Some(classes) = compiled(&[(NAME, UTIL, body)]) else {
-            return;
-        };
-        let lookup = |name: &str| classes.get(name);
-        assert!(!super::pinned(NAME, &|target| target == UTIL, &lookup));
     }
 }

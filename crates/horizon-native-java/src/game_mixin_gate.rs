@@ -281,13 +281,6 @@ pub struct SelectedMixin {
     /// It is Fabric API's `Ingredient` Mixin, from the mods' own jars
     /// ([`INGREDIENT_CODEC_FILES`]). Only [`StdHost::game_ingredient_codec_kept`] reads it.
     ingredient_codec: bool,
-    /// It targets `Item` and its file, from the mods' own jars, is one of
-    /// `item_fuel::CONSTRUCTOR_READ`. Only [`StdHost::item_constructor_read`] reads it.
-    pub(crate) item_constructor_read: bool,
-    /// It is the Mixin of one of `item_constructors::PINS` on that pin's target, and its file and
-    /// those of all the pin names, from the mods' own jars, are the ones read. Only
-    /// [`StdHost::item_constructor_pinned`] reads it.
-    pub(crate) item_constructor_pinned: bool,
     /// Whether its field and static initializers do nothing the game could see.
     pub(crate) initializers: crate::inert_initializers::Initializers,
     /// Writes of CODEC in the handler refer only to fields declared by unrelated
@@ -690,14 +683,6 @@ impl Selection {
                 ingredient_codec: targets.contains(INGREDIENT_CLASS)
                     && mixin == INGREDIENT_CODEC_FILES[0].0
                     && files_pinned(&INGREDIENT_CODEC_FILES, lookup),
-                item_constructor_read: targets.contains(crate::ITEM_CLASS)
-                    && lookup(mixin)
-                        .is_some_and(|file| crate::item_fuel::constructor_file_read(mixin, file)),
-                item_constructor_pinned: crate::item_constructors::pinned(
-                    mixin,
-                    &|target| targets.contains(target),
-                    lookup,
-                ),
                 initializers: lookup(mixin)
                     .map(|file| crate::inert_initializers::Initializers::of(file, lookup))
                     .unwrap_or_default(),
@@ -958,7 +943,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v34");
+        sink(b"game-mixin-selection-v35");
         crate::inert_initializers::feed_cache_schema(&mut sink);
         crate::item_constructors::feed_cache_schema(&mut sink);
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
@@ -1924,19 +1909,22 @@ fn class_safe_beside(m: &SelectedMixin, beside: Option<&str>) -> bool {
 /// The target of [`beacon_accessor`].
 const BEACON_CLASS: &str = "net/minecraft/world/level/block/entity/BeaconBlockEntity";
 const MOB_EFFECTS_CLASS: &str = "net/minecraft/world/effect/MobEffects";
-/// Friends & Foes' accessors of the beacon's two effect tables.
-const BEACON_ACCESSOR: &str = "com/faboslav/friendsandfoes/common/mixin/BeaconBlockEntityAccessor";
 
-/// Whether `m` is [`BEACON_ACCESSOR`] and holds only static accessors of the two tables. They add
-/// no code to `<clinit>`. What a mod stores through them is the caller's to follow.
+/// Whether `m` targets only `BeaconBlockEntity` and holds only static `@Accessor`s of
+/// `BEACON_EFFECTS` / `VALID_EFFECTS` (no added fields, no interfaces, no initializers, no
+/// injectors or overwrites). They add no code to `<clinit>`. What a mod stores through them is
+/// the caller's to follow (`routed`).
 fn beacon_accessor(m: &SelectedMixin) -> bool {
     let table = |name: &str| matches!(name, "BEACON_EFFECTS" | "VALID_EFFECTS");
     let s = &*m.summary;
-    s.mixin == BEACON_ACCESSOR
-        && s.opaque.is_none()
+    s.opaque.is_none()
         && s.targets.iter().all(|target| target == BEACON_CLASS)
         && s.interfaces.is_empty()
         && s.added_fields.is_empty()
+        && m.initializers
+            .class
+            .as_ref()
+            .is_some_and(BTreeSet::is_empty)
         && s.mutable.iter().all(|(name, _)| table(name))
         && s.members.iter().all(|member| {
             member.role == Role::Accessor
@@ -3311,7 +3299,7 @@ impl StdHost {
     /// ([`crate::server_language`]).
     pub(crate) fn mod_language_exact(&self) -> bool {
         use crate::default_language::{INJECT_DESCRIPTOR, LANGUAGE, READERS};
-        use crate::server_language::{FABRIC_MIXIN, FILES, GSON, NAMESPACES, NAMESPACES_INVOKERS};
+        use crate::server_language::{FABRIC_MIXIN, FILES, GSON, NAMESPACES};
         let (Some(language), GameMixins::Selected(selection), Some(launch)) = (
             self.client.mod_language.as_ref(),
             self.game_mixins(),
@@ -3328,9 +3316,7 @@ impl StdHost {
         let mod_class_kept = |class: &str| {
             launch.complete(class)
                 && launch.mixins_targeting(class).iter().all(|(name, _)| {
-                    class == NAMESPACES
-                        && name == NAMESPACES_INVOKERS
-                        && language.reviewed(NAMESPACES_INVOKERS)
+                    class == NAMESPACES && language.is_pure_namespace_invoker(name)
                 })
         };
         self.is_dedicated_server()
@@ -3357,33 +3343,21 @@ impl StdHost {
     }
 
     /// Whether `Component.getString()` of a translation without arguments is its template: no
-    /// Mixin that may apply changes the classes that print it, but for the reviewed one that
-    /// resolves pool keys ([`crate::server_language`] asks for no such key).
+    /// Mixin that may apply changes the classes that print it.
     pub(crate) fn translation_contents_kept(&self) -> bool {
-        use crate::server_language::{CONTENTS, POOL_MIXIN, POOLS};
-        let (Some(language), Some(launch)) = (
-            self.client.mod_language.as_ref(),
-            self.launch_mixin_decisions(),
-        ) else {
+        use crate::server_language::CONTENTS;
+        if self.client.mod_language.is_none() || self.launch_mixin_decisions().is_none() {
             return false;
-        };
+        }
         [
             "net/minecraft/network/chat/Component",
             "net/minecraft/network/chat/MutableComponent",
             "net/minecraft/network/chat/FormattedText",
             "net/minecraft/network/chat/ComponentContents",
+            CONTENTS,
         ]
         .iter()
         .all(|class| self.possible_mixins(class).is_some_and(<[_]>::is_empty))
-            && self.possible_mixins(CONTENTS).is_some_and(|mixins| {
-                mixins.iter().all(|m| {
-                    m.summary.mixin == POOL_MIXIN
-                        && m.summary.opaque.is_none()
-                        && language.pools_reviewed()
-                        && launch.complete(POOLS)
-                        && launch.mixins_targeting(POOLS).is_empty()
-                })
-            })
     }
 
     /// Whether no Mixin that may apply edits `Minecraft`'s method `name`.
@@ -4608,32 +4582,57 @@ impl StdHost {
 
     /// Whether `Identifier.STREAM_CODEC` is still the codec 26.3's `<clinit>` 42..60 stores
     /// (javap): `ByteBufCodecs.STRING_UTF8.map(Identifier::parse, Identifier::toString)`, which
-    /// only captures the two functions. [`Self::game_static_exact`] has no facts for `Identifier`,
-    /// so there any `@Overwrite`, injector or `@Mutable` shadow counts. The Mixins of
-    /// [`crate::helper_mixins::BUILD_PINS`] on the class pass here by the content of their files
-    /// and of the code they run: C2ME's cached `toString`, its added `getStringBytes`, and
-    /// ModernFix's pool of equal strings at the end of `<init>`. None has code in `<clinit>` or
-    /// names the field, so it does not matter which of them a config plugin lets apply. Reading or
-    /// writing with the codec stays counted. `Absent`: true; `Pending`: false.
+    /// calls no method of `Identifier` and constructs no `Identifier` during `<clinit>`.
+    ///
+    /// Proved generally from bytecode without mod-name allowlists: `ByteBufCodecs.STRING_UTF8`
+    /// must be untouched, `Identifier.STREAM_CODEC` must remain `final` and unwritten, and every
+    /// Mixin on `Identifier` must leave `<clinit>` untouched and add only inert static
+    /// initializers that do not write `STREAM_CODEC`. Reading or writing with the codec stays
+    /// counted. `Absent`: true; `Pending`: false.
     fn identifier_stream_codec_exact(&self) -> bool {
         const FIELD: &str = "STREAM_CODEC";
         const DESCRIPTOR: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+        const BYTE_BUF_CODECS: &str = "net/minecraft/network/codec/ByteBufCodecs";
         let id = crate::host_ids::IDENTIFIER;
+        if !self.game_static_exact(BYTE_BUF_CODECS, "STRING_UTF8", DESCRIPTOR) {
+            return false;
+        }
+        let leaves_stream_codec = |m: &SelectedMixin| {
+            let s = &*m.summary;
+            s.opaque.is_none()
+                && !s
+                    .mutable
+                    .iter()
+                    .any(|(n, d)| n == FIELD && (d.is_empty() || d == DESCRIPTOR))
+                && m.initializers
+                    .class
+                    .as_ref()
+                    .is_some_and(|stores| !stores.iter().any(|(n, _)| n == FIELD))
+                && s.members.iter().all(|member| {
+                    if member.effects.may_write(FIELD, DESCRIPTOR) {
+                        return false;
+                    }
+                    match &member.role {
+                        Role::Shadow
+                        | Role::Invoker
+                        | Role::Initializer
+                        | Role::StaticInitializer => true,
+                        Role::Accessor => {
+                            !(member.descriptor.ends_with(")V")
+                                && member.selectors.iter().any(|sel| sel.may_select(FIELD)))
+                        }
+                        Role::Injector(_) | Role::Overwrite | Role::Merged => {
+                            !may_run_in(member, id, CLINIT, "()V")
+                        }
+                    }
+                })
+        };
         self.game_static_exact(id, FIELD, DESCRIPTOR)
             || self.game_static_final_kept(id, FIELD, DESCRIPTOR)
                 && self.possible_mixins(id).is_some_and(|mixins| {
                     mixins.iter().all(|m| {
                         static_safe(m, id, FIELD, DESCRIPTOR, None, ExpressionRule::Each)
-                            || matches!(m.summary.mixin.as_str(),
-                                "com/ishland/c2me/opts/allocs/mixin/MixinIdentifier"
-                                | "com/ishland/c2me/rewrites/chunk_serializer/mixin/IdentifierMixin"
-                                | "org/embeddedt/modernfix/common/mixin/perf/deduplicate_location/MixinIdentifier"
-                            ) && crate::registry_paths::known(
-                                crate::helper_mixins::BUILD_PINS,
-                                self,
-                                id,
-                                &m.summary.mixin,
-                            )
+                            || leaves_stream_codec(m)
                     })
                 })
     }
@@ -5111,29 +5110,6 @@ impl StdHost {
                 .is_some_and(|(found, _)| found == digest),
             _ => false,
         }
-    }
-
-    /// Whether `mixin` is selected for `Item` and its file in the mods' own jars, which real Fabric
-    /// weaves, is one of `item_fuel::CONSTRUCTOR_READ`. Unlike [`Self::launch_mixin_is`] this holds
-    /// while the parent class path has a Decaf shim of the same name, as it has for a Fabric API
-    /// Mixin: the summary and the hash are both of the original.
-    pub(crate) fn item_constructor_read(&self, mixin: &str) -> bool {
-        match &*self.game_mixins {
-            GameMixins::Selected(selection) => selection
-                .on(crate::ITEM_CLASS)
-                .iter()
-                .any(|m| m.item_constructor_read && m.summary.mixin == mixin),
-            _ => false,
-        }
-    }
-
-    /// Whether `mixin` is selected for `target`, and its file and those its pin names are one of
-    /// `item_constructors::PINS`.
-    pub(crate) fn item_constructor_pinned(&self, target: &str, mixin: &str) -> bool {
-        matches!(&*self.game_mixins, GameMixins::Selected(selection) if selection
-            .on(target)
-            .iter()
-            .any(|m| m.item_constructor_pinned && m.summary.mixin == mixin))
     }
 
     /// [`Self::game_method_exact`] for a method of a `Properties` builder and every method of the
@@ -6265,8 +6241,6 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
-                item_constructor_read: false,
-                item_constructor_pinned: false,
                 initializers: Default::default(),
                 separate_biome_codecs: false,
             };
@@ -6346,9 +6320,7 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
-                item_constructor_pinned: false,
                 initializers: Default::default(),
-                item_constructor_read: false,
                 separate_biome_codecs: false,
             };
             let mut host = StdHost::new();
@@ -6433,8 +6405,6 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
-                item_constructor_read: false,
-                item_constructor_pinned: false,
                 initializers: Default::default(),
                 separate_biome_codecs: false,
             };
@@ -6651,8 +6621,6 @@ mod tests {
                 lazy_biome_codec: false,
                 locked_pool_codec: false,
                 ingredient_codec: false,
-                item_constructor_read: false,
-                item_constructor_pinned: false,
                 initializers: Default::default(),
                 separate_biome_codecs: false,
             };
@@ -8532,7 +8500,6 @@ mod tests {
             )
         };
         const AT: &str = "method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/world/effect/BadOmenMobEffect;<init>(Lnet/minecraft/world/effect/MobEffectCategory;I)V\")";
-        let (package, name) = BEACON_ACCESSOR.rsplit_once('/').unwrap();
         let sources = [
             (
                 format!("{CATEGORY}.java"),
@@ -8547,12 +8514,20 @@ mod tests {
                     .to_owned(),
             ),
             (
-                format!("{BEACON_ACCESSOR}.java"),
-                accessor(&package.replace('/', "."), name, ""),
+                "demo/BeaconAccessor.java".to_owned(),
+                accessor("demo", "BeaconAccessor", ""),
             ),
             (
                 "demo/OtherAccessor.java".to_owned(),
                 accessor("demo", "OtherAccessor", ""),
+            ),
+            (
+                "demo/BadBeaconMixin.java".to_owned(),
+                accessor(
+                    "demo",
+                    "BadBeaconMixin",
+                    "@Accessor(\"levels\") static int getLevels() { return 0; }",
+                ),
             ),
             effects(
                 "Argument",
@@ -8601,7 +8576,7 @@ mod tests {
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
             [true, false].map(|routed| host.game_beacon_effects_kept(routed))
         };
-        let own = (BEACON_ACCESSOR, BEACON_CLASS);
+        let own = ("demo/BeaconAccessor", BEACON_CLASS);
         let on = |mixin: &'static str| (mixin, MOB_EFFECTS_CLASS);
         assert_eq!(kept(select(&[])), [true, true]);
         assert_eq!(kept(select(&[own])), [true, false]);
@@ -8613,8 +8588,14 @@ mod tests {
             ])),
             [true, false]
         );
+        // Any pure static-accessor Mixin on BEACON_EFFECTS / VALID_EFFECTS passes when routed.
         assert_eq!(
             kept(select(&[own, ("demo/OtherAccessor", BEACON_CLASS)])),
+            [true, false]
+        );
+        // A Mixin touching any other field on BeaconBlockEntity is refused even when routed.
+        assert_eq!(
+            kept(select(&[own, ("demo/BadBeaconMixin", BEACON_CLASS)])),
             [false, false]
         );
         for mixin in [
@@ -12851,11 +12832,6 @@ mod tests {
                 assert_eq!(before.lazy_biome_codec, after.lazy_biome_codec);
                 assert_eq!(before.locked_pool_codec, after.locked_pool_codec);
                 assert_eq!(before.ingredient_codec, after.ingredient_codec);
-                assert_eq!(before.item_constructor_read, after.item_constructor_read);
-                assert_eq!(
-                    before.item_constructor_pinned,
-                    after.item_constructor_pinned
-                );
                 assert_eq!(before.initializers, after.initializers);
                 assert_eq!(before.separate_biome_codecs, after.separate_biome_codecs);
                 assert_eq!(before.summary.members.len(), after.summary.members.len());
@@ -13271,8 +13247,6 @@ mod codec {
             self.bool(m.lazy_biome_codec);
             self.bool(m.locked_pool_codec);
             self.bool(m.ingredient_codec);
-            self.bool(m.item_constructor_read);
-            self.bool(m.item_constructor_pinned);
             for stores in [&m.initializers.instance, &m.initializers.class] {
                 self.bool(stores.is_some());
                 if let Some(stores) = stores {
@@ -13735,8 +13709,6 @@ mod codec {
             let lazy_biome_codec = self.bool()?;
             let locked_pool_codec = self.bool()?;
             let ingredient_codec = self.bool()?;
-            let item_constructor_read = self.bool()?;
-            let item_constructor_pinned = self.bool()?;
             let mut stores = || {
                 Some(if self.bool()? {
                     Some(self.pairs()?)
@@ -13876,8 +13848,6 @@ mod codec {
                 lazy_biome_codec,
                 locked_pool_codec,
                 ingredient_codec,
-                item_constructor_read,
-                item_constructor_pinned,
                 initializers,
                 separate_biome_codecs,
                 summary: Arc::new(MixinSummary {

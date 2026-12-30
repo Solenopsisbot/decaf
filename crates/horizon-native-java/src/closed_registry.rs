@@ -30,8 +30,9 @@
 //!   object it already has, and for null. A row like that is of a call that failed or was handled
 //!   by another mod's Mixin, and then nothing is known.
 //! - `Blocks.<clinit>` registers what vanilla's does, in the same order and of the same classes.
-//!   Every Mixin that may be on `Blocks` has to be one of [`BLOCKS_PINS`], whose files were read,
-//!   and the classes that make the blocks no constant holds have to have none.
+//!   Only the declared Fabric API 0.168.0+26.3 `BlocksMixin`
+//!   ([`crate::fabric_api_0_168_0_26_3::BLOCKS_MIXINS`]) may be on `Blocks`, verified by exact
+//!   SHA-256, and the classes that make the blocks no constant holds have to have none.
 use crate::helper_mixins::{Pin, pinned};
 use crate::{
     GameMixins, Host as _, MethodRef, RegistryEntry, StdHost, Value, host_ids, host_registry,
@@ -80,30 +81,9 @@ fn takes_code(r: &MethodRef) -> bool {
             && r.name == "allEntries"
 }
 
-/// The Mixins on `Blocks` that register nothing and leave every block's place and class alone.
-pub(crate) const BLOCKS_PINS: &[Pin] = &[
-    // Debugify. Two `@ModifyArg` handlers that give a copied builder another `SoundType`.
-    Pin {
-        target: BLOCKS,
-        mixin: "dev/isxander/debugify/mixins/basic/mc223153/BlocksMixin",
-        sha256: "b153804a450f69ad1ea85f2cd4ccdea9f66665950d588f0fce5d34771f3ee828",
-        declared: &[],
-        used: &[],
-        refmap: None,
-        opened: None,
-    },
-    // Fabric registry sync. At the end of the initializer it adds a listener to the registry. For
-    // each later block that calls `BlockState.initCache` on its states.
-    Pin {
-        target: BLOCKS,
-        mixin: "net/fabricmc/fabric/mixin/registry/sync/BlocksMixin",
-        sha256: "acd41f68ad1fef8656e00b328ca8e37b33dddbb67959cf01fba664cffd4e7249",
-        declared: &[],
-        used: &[],
-        refmap: None,
-        opened: None,
-    },
-];
+/// The declared Fabric API 0.168.0+26.3 Mixins on `Blocks` that register nothing and leave every
+/// block's place and class alone.
+pub(crate) const BLOCKS_PINS: &[Pin] = crate::fabric_api_0_168_0_26_3::BLOCKS_MIXINS;
 
 /// The classes that `Blocks.<clinit>` leaves to name or make the blocks of a collection.
 const BLOCK_MAKERS: [&str; 8] = [

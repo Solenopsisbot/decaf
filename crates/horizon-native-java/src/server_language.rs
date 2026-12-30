@@ -28,16 +28,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
-pub(crate) const FABRIC_MIXIN: &str = "net/fabricmc/fabric/mixin/resource/server/LanguageMixin";
-pub(crate) const FILES: &str = "net/fabricmc/fabric/impl/resource/ServerLanguageUtil";
-pub(crate) const NAMESPACES: &str = "net/fabricmc/fabric/impl/resource/pack/ModNioPackResources";
-/// Resolves a key with `[~` in it to an entry of a pool, and any other key to itself.
-pub(crate) const POOL_MIXIN: &str =
-    "de/ambertation/wover/core/mixin/text/TranslatableContentsMixin";
-pub(crate) const POOLS: &str = "de/ambertation/wover/core/api/text/TextPools";
-/// Four `@Invoker`s that call other methods of [`NAMESPACES`]; its config has no plugin.
-pub(crate) const NAMESPACES_INVOKERS: &str =
-    "team/creative/creativecore/mixin/ModNioResourcePackAccessor";
+pub(crate) const FABRIC_MIXIN: &str = crate::fabric_api_0_168_0_26_3::SERVER_LANGUAGE_MIXIN;
+pub(crate) const FILES: &str = crate::fabric_api_0_168_0_26_3::SERVER_LANGUAGE_UTIL;
+pub(crate) const NAMESPACES: &str = crate::fabric_api_0_168_0_26_3::MOD_NIO_PACK_RESOURCES;
 
 pub(crate) const CONTENTS: &str = "net/minecraft/network/chat/contents/TranslatableContents";
 
@@ -51,34 +44,9 @@ pub(crate) const GSON: [&str; 5] = [
     "com/google/gson/stream/JsonReader",
 ];
 
-/// The files that were read: Fabric API 0.168.0+26.3's resource loader 3.1.2, WorldWeaver
-/// 26.302.2 and CreativeCore 2.14.25.
-const REVIEWED: [(&str, &str); 6] = [
-    (
-        FABRIC_MIXIN,
-        "3e471fdaa202f997bdcb32d96a58a78673371ecab498ad233770af7124d81dac",
-    ),
-    (
-        FILES,
-        "414f5f72a4182053500066d8a357ab3b5a856e38cd484d3266a0843082d0d1d9",
-    ),
-    (
-        NAMESPACES,
-        "f77a3cd7cce908d1bbfc72159807c81527c866fff7f26661023ff80f3a601624",
-    ),
-    (
-        POOL_MIXIN,
-        "dc0b6a7023602ff7b760e5fc8a4e53299fb71260cb3a8920ed7cbfd197e40e64",
-    ),
-    (
-        POOLS,
-        "891eee402b80b92469d8bad668b0af66b5f89da681ab395b25f8cd2f63265d7f",
-    ),
-    (
-        NAMESPACES_INVOKERS,
-        "1f8674c235f58eff18932fd3b80bf6c3b464f00e6efe55c38c3dc89d3f02c5fb",
-    ),
-];
+/// Declared Fabric API 0.168.0+26.3 server-language classes (`fabric_api_0_168_0_26_3.rs`).
+const FABRIC_API_CLASSES: [(&str, &str); 3] =
+    crate::fabric_api_0_168_0_26_3::SERVER_LANGUAGE_CLASSES;
 
 /// One `lang/en_us.json` of a mod.
 struct File {
@@ -101,7 +69,9 @@ struct Index {
 #[derive(Clone)]
 pub struct ModLanguage {
     files: Arc<[File]>,
-    reviewed: Arc<BTreeSet<&'static str>>,
+    /// Mixin interfaces proven from bytecode to add only non-colliding `@Invoker` methods onto
+    /// [`NAMESPACES`].
+    pure_namespace_invokers: Arc<BTreeSet<String>>,
     index: Arc<OnceLock<Index>>,
 }
 
@@ -198,6 +168,34 @@ fn language_file(name: &str) -> Option<bool> {
         .then_some(false)
 }
 
+/// Whether `file` is a Mixin interface targeting `target` that adds only non-colliding `@Invoker`
+/// methods (no fields, no superinterfaces, no `<clinit>`, no `@Mutable`, no injectors/overwrites).
+fn pure_invoker_mixin(
+    file: &crate::ClassFile,
+    target: &str,
+    target_methods: &BTreeSet<(String, String)>,
+) -> bool {
+    const ACC_INTERFACE: u16 = 0x0200;
+    if file.access_flags().is_none_or(|f| f & ACC_INTERFACE == 0)
+        || !file.interfaces().is_empty()
+        || !file.fields.is_empty()
+        || file.methods.iter().any(|m| m.name == "<clinit>")
+    {
+        return false;
+    }
+    let summary =
+        crate::mixin_handlers::summarize(&file.name, &|name| (name == file.name).then_some(file));
+    summary.opaque.is_none()
+        && summary.targets == [target]
+        && summary.interfaces.is_empty()
+        && summary.added_fields.is_empty()
+        && summary.mutable.is_empty()
+        && summary.members.iter().all(|member| {
+            member.role == crate::mixin_handlers::Role::Invoker
+                && !target_methods.contains(&(member.name.clone(), member.descriptor.clone()))
+        })
+}
+
 impl ModLanguage {
     /// The language files of `jars`, all the mods the launch selected. `None` without Fabric's
     /// `server.LanguageMixin`, which is what reads them.
@@ -205,13 +203,14 @@ impl ModLanguage {
         if !jars.iter().any(|jar| jar.contains_class(FABRIC_MIXIN)) {
             return Ok(None);
         }
-        Self::known(jars, &REVIEWED).map(Some)
+        Self::known(jars, &FABRIC_API_CLASSES).map(Some)
     }
 
     fn known(jars: &[NativeJar], known: &[(&'static str, &str)]) -> Result<Self, String> {
         let mut files = Vec::new();
         let mut found = BTreeSet::new();
         let mut other = BTreeSet::new();
+        let mut namespace_methods = BTreeSet::new();
         for jar in jars {
             let id = jar.fabric_id.as_deref().unwrap_or("a jar without an id");
             if let Some(class) = GSON
@@ -240,6 +239,13 @@ impl ModLanguage {
                     .collect();
                 if actual == digest {
                     found.insert(class);
+                    if class == NAMESPACES {
+                        namespace_methods.extend(
+                            file.methods
+                                .iter()
+                                .map(|m| (m.name.to_string(), m.descriptor.to_string())),
+                        );
+                    }
                 } else {
                     other.insert(class);
                 }
@@ -256,17 +262,36 @@ impl ModLanguage {
                 files.push(File { bytes, read });
             }
         }
-        // Knot loads one of the copies: each has to be the file that was read.
+        // Knot loads one of the copies: each has to be the declared Fabric API file.
         let reviewed: BTreeSet<&'static str> = found.difference(&other).copied().collect();
         if let Some(class) = [FABRIC_MIXIN, FILES, NAMESPACES]
             .into_iter()
             .find(|class| !reviewed.contains(class))
         {
-            return Err(format!("{class} is not the file that was read"));
+            return Err(format!("{class} is not the declared Fabric API file"));
         }
+        let mut valid_invokers = BTreeSet::new();
+        let mut bad_invokers = BTreeSet::new();
+        for jar in jars {
+            for name in &jar.classes.versioned {
+                bad_invokers.insert(name.clone());
+            }
+            for (name, file) in jar
+                .classes
+                .annotated_iter("Lorg/spongepowered/asm/mixin/Mixin;")
+            {
+                if pure_invoker_mixin(file, NAMESPACES, &namespace_methods) {
+                    valid_invokers.insert(name.to_string());
+                } else {
+                    bad_invokers.insert(name.to_string());
+                }
+            }
+        }
+        let pure_namespace_invokers: BTreeSet<String> =
+            valid_invokers.difference(&bad_invokers).cloned().collect();
         Ok(Self {
             files: files.into(),
-            reviewed: Arc::new(reviewed),
+            pure_namespace_invokers: Arc::new(pure_namespace_invokers),
             index: Arc::default(),
         })
     }
@@ -320,14 +345,10 @@ impl ModLanguage {
         text
     }
 
-    /// Whether the launch's `class` is the file that was read.
-    pub(crate) fn reviewed(&self, class: &str) -> bool {
-        self.reviewed.contains(class)
-    }
-
-    /// Whether [`POOL_MIXIN`] leaves a key without `[~` alone.
-    pub(crate) fn pools_reviewed(&self) -> bool {
-        self.reviewed(POOL_MIXIN) && self.reviewed(POOLS)
+    /// Whether `class` was proven from its bytecode to be a pure `@Invoker` Mixin interface on
+    /// [`NAMESPACES`] with no colliding method names, fields, or `<clinit>`.
+    pub(crate) fn is_pure_namespace_invoker(&self, class: &str) -> bool {
+        self.pure_namespace_invokers.contains(class)
     }
 }
 
@@ -481,7 +502,7 @@ mod tests {
         }
         ModLanguage {
             files: files.into(),
-            reviewed: Arc::default(),
+            pure_namespace_invokers: Arc::default(),
             index: Arc::default(),
         }
     }
@@ -630,21 +651,23 @@ mod tests {
                 ),
             ),
             source(FILES, "public final class ServerLanguageUtil {}"),
-            source(NAMESPACES, "public class ModNioPackResources {}"),
             source(
-                POOL_MIXIN,
+                NAMESPACES,
+                "public class ModNioPackResources { public java.util.Set<String> readNamespaces() { return null; } }",
+            ),
+            source(
+                "demo/PureNamespaceInvoker",
                 &mixin(
-                    CONTENTS,
-                    &format!(
-                        "class TranslatableContentsMixin {{ {} }}",
-                        redirect("decompose")
-                    ),
+                    NAMESPACES,
+                    "public interface PureNamespaceInvoker { @Invoker(\"readNamespaces\") java.util.Set<String> demo$read(); }",
                 ),
             ),
-            source(POOLS, "public final class TextPools {}"),
             source(
-                NAMESPACES_INVOKERS,
-                &mixin(NAMESPACES, "interface ModNioResourcePackAccessor {}"),
+                "demo/CollidingNamespaceInvoker",
+                &mixin(
+                    NAMESPACES,
+                    "public interface CollidingNamespaceInvoker { @Invoker(\"readNamespaces\") java.util.Set<String> readNamespaces(); }",
+                ),
             ),
             source(
                 "demo/Tail",
@@ -714,8 +737,7 @@ mod tests {
                 uninjected: true,
                 rows: [
                     (FABRIC_MIXIN, LANGUAGE),
-                    (POOL_MIXIN, CONTENTS),
-                    (NAMESPACES_INVOKERS, NAMESPACES),
+                    ("demo/PureNamespaceInvoker", NAMESPACES),
                     ("demo/Tail", LANGUAGE),
                 ]
                 .map(|(mixin, target)| (mixin.to_owned(), target.to_owned()))
@@ -732,7 +754,7 @@ mod tests {
         }
 
         fn table(&self) -> Result<ModLanguage, String> {
-            let digests: Vec<(&'static str, String)> = REVIEWED
+            let digests: Vec<(&'static str, String)> = FABRIC_API_CLASSES
                 .iter()
                 .map(|(class, _)| {
                     let bytes: &[u8] = if self.edited.contains(class) {
@@ -748,10 +770,16 @@ mod tests {
                 .iter()
                 .map(|(class, digest)| (*class, digest.as_str()))
                 .collect();
-            let classes: Vec<(String, &[u8])> = REVIEWED
+            let mut classes: Vec<(String, &[u8])> = FABRIC_API_CLASSES
                 .iter()
                 .map(|(class, _)| (format!("{class}.class"), &self.compiled[*class][..]))
                 .collect();
+            for invoker in [
+                "demo/PureNamespaceInvoker",
+                "demo/CollidingNamespaceInvoker",
+            ] {
+                classes.push((format!("{invoker}.class"), &self.compiled[invoker][..]));
+            }
             let classes: Vec<(&str, &[u8])> = classes
                 .iter()
                 .map(|(name, bytes)| (name.as_str(), *bytes))
@@ -1012,7 +1040,7 @@ mod tests {
             // Mixins the selection has not, on mod classes and on a game class.
             ("demo/Unseen", FILES),
             ("demo/Unseen", NAMESPACES),
-            ("demo/Unseen", POOLS),
+            ("demo/CollidingNamespaceInvoker", NAMESPACES),
             ("demo/Unseen", GSON[1]),
             ("demo/Unseen", "net/minecraft/server/packs/PackType"),
         ] {
@@ -1022,20 +1050,19 @@ mod tests {
             let more = vec![format!("?\t{class}")];
             assert!(!answered(&Launch { more, ..launch() }), "{class}");
         }
-        for class in REVIEWED.map(|(class, _)| class) {
+        for class in FABRIC_API_CLASSES.map(|(class, _)| class) {
             let edited = vec![class];
             assert!(!answered(&Launch { edited, ..launch() }), "{class}");
         }
-        for mixin in [FABRIC_MIXIN, POOL_MIXIN] {
-            let opaque = Some(mixin);
-            assert!(!answered(&Launch { opaque, ..launch() }), "{mixin}");
-        }
-        // Without WorldWeaver and CreativeCore their files need not be there.
+        assert!(!answered(&Launch {
+            opaque: Some(FABRIC_MIXIN),
+            ..launch()
+        }));
+        // Without any invoker Mixin on ModNioPackResources, Fabric API alone still answers.
         let mut alone = launch();
-        alone.edited = vec![POOL_MIXIN, POOLS, NAMESPACES_INVOKERS];
         alone
             .rows
-            .retain(|(mixin, _)| mixin != POOL_MIXIN && mixin != NAMESPACES_INVOKERS);
+            .retain(|(mixin, _)| mixin != "demo/PureNamespaceInvoker");
         assert!(answered(&alone));
 
         // A mod with its own Gson may read the files in another way.

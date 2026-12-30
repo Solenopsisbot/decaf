@@ -121,6 +121,7 @@ mod enum_value_of;
 mod equipment_assets;
 pub mod events;
 mod executors;
+mod fabric_api_0_168_0_26_3;
 mod fabric_api_slice2;
 mod fabric_biome_modifications;
 mod fabric_block_api;
@@ -5198,9 +5199,6 @@ pub struct StdHost {
     /// Whether a counted call has handed the mod a real value whose content is not the reference
     /// launch's ([`Self::note_counted_value`]). Its name alone does not say so.
     counted_value_answered: bool,
-    /// The mod's item whose constructor runs next, and what of its class a known Mixin on
-    /// `Item.<init>` treats apart ([`Self::offer_item_classes`]).
-    item_under_construction: Option<item_constructors::UnderConstruction>,
     /// Whether a counted member has handed out a `BlockBehaviour$Properties` that is not a
     /// builder's own chain (`BlockBehaviour.properties()`, a Mixin's accessor, a field read), or
     /// a builder's own field was accessed directly. It may be a block's live builder, which a jar
@@ -5844,7 +5842,6 @@ impl StdHost {
             food_inputs: Default::default(),
             counted_numeric_answered: false,
             counted_value_answered: false,
-            item_under_construction: None,
             block_properties_exposed: false,
             block_properties_exposed_at: 0,
             derived_ended: Default::default(),

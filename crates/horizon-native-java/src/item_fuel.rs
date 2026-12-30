@@ -19,9 +19,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::{
-    ClassFile, Host, ITEM_CLASS, ITEM_PROPERTIES_CLASS, ITEM_PROPERTIES_DESC, MethodRef,
-    RegistryDeclaration, StdHost, Value, builder_row_mut, expect_ref, game_object, host_ids,
-    jar_object, vanilla_registry_keys,
+    Host, ITEM_CLASS, ITEM_PROPERTIES_CLASS, ITEM_PROPERTIES_DESC, MethodRef, RegistryDeclaration,
+    StdHost, Value, builder_row_mut, expect_ref, game_object, host_ids, vanilla_registry_keys,
 };
 
 /// The component's id.
@@ -255,83 +254,14 @@ const FIELDS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The class files whose `Item.<init>` handler was read and leaves the item's components alone:
-/// both run at `RETURN`, after the initializer was handed over, and neither reads or writes it.
-/// Fabric API's (`fabric-item-api-v1` 14.8.3) copies the equipment slot and damage handler,
-/// Architectury's (22.1.7) puts the item in a creative tab.
-const CONSTRUCTOR_READ: [(&str, &str); 2] = [
-    (
-        "net/fabricmc/fabric/mixin/item/ItemMixin",
-        "0e082bfba513734eb4e9171af6d6ee147e125290e9599b1334ee378c9af6f932",
-    ),
-    (
-        "dev/architectury/mixin/inject/MixinItem",
-        "b396a1d29a04b059969994151079ec8884d187d367cbc6459e328a3eb972b957",
-    ),
-];
-
-/// SuperMartijn642's Core Lib 1.1.27: its `@WrapWithCondition` drops the initializer of an item
-/// that is one of its own `BaseItem` / `BaseBlockItem`, and of no other. An object of a vanilla
-/// class is neither.
-pub(crate) const OWN_ITEMS_ONLY: (&str, &str) = (
-    "com/supermartijn642/core/mixin/ItemMixin",
-    "e39c3de7eb7275d3fa9d19aef317e01db709dba48c29c2deb83e0f8cf91a9b72",
-);
-
-/// The classes whose items [`OWN_ITEMS_ONLY`] tests for with `instanceof`.
-pub(crate) const OWN_ITEMS: [&str; 2] = [
-    "com/supermartijn642/core/item/BaseItem",
-    "com/supermartijn642/core/item/BaseBlockItem",
-];
-
-/// Whether `file`, the mods' own copy of `mixin`, is one of [`CONSTRUCTOR_READ`].
-pub(crate) fn constructor_file_read(mixin: &str, file: &ClassFile) -> bool {
-    file.name == mixin
-        && CONSTRUCTOR_READ.iter().any(|(name, hex)| {
-            *name == mixin
-                && crate::graph_mixins::digest(hex)
-                    == Some(crate::hotspot_api::blocks::sha256::sha256(&file.raw))
-        })
-}
-
 impl StdHost {
-    /// Whether the constructor handler of `mixin` on `Item` was read, by its class file, and
-    /// leaves alone what the constructor makes of its builder. `own_item`: whether the object may
-    /// be one of the items [`OWN_ITEMS_ONLY`] drops the initializer of.
-    pub(crate) fn item_constructor_mixin_known(
-        &self,
-        mixin: &str,
-        own_item: &dyn Fn() -> bool,
-    ) -> bool {
-        self.item_constructor_read(mixin)
-            || CONSTRUCTOR_READ
-                .into_iter()
-                .any(|pin| self.is_pinned_mixin(pin, mixin))
-            || self.is_pinned_mixin(OWN_ITEMS_ONLY, mixin) && !own_item()
-    }
-
-    fn is_pinned_mixin(&self, (name, hex): (&str, &str), mixin: &str) -> bool {
-        name == mixin
-            && crate::graph_mixins::digest(hex)
-                .is_some_and(|digest| self.launch_mixin_is(name, &digest))
-    }
-
     /// Whether `item` has the fuel its builder's record holds, as far as the launch's Mixins go:
     /// no selected Mixin may have code in or in place of one of [`METHODS`] or of `Item.<init>`,
-    /// change the speed multiplier's key, nor open one of [`FIELDS`] for a later store. The
-    /// constructor handlers of [`CONSTRUCTOR_READ`] and [`OWN_ITEMS_ONLY`] are known by the class
-    /// file the launch gives real Mixin. Fabric API's has a Decaf shim of the same name on the
-    /// parent class path, so the loader has no one answer for it: it is known by the file in the
-    /// mods' jars, the one real Fabric weaves ([`Self::item_constructor_read`]).
+    /// change the speed multiplier's key, nor open one of [`FIELDS`] for a later store.
     ///
     /// `false` while the selection is pending, incomplete or changed since it was read.
-    fn item_fuel_kept(&self, item: &Value) -> bool {
+    fn item_fuel_kept(&self, _item: &Value) -> bool {
         let none = |_: &str| false;
-        let vanilla_class = expect_ref(item)
-            .and_then(|marker| jar_object::key_class(marker))
-            .is_some_and(|class| class.starts_with("net/minecraft/"));
-        let constructor =
-            |mixin: &str| self.item_constructor_mixin_known(mixin, &|| !vanilla_class);
         !self.is_neoforge_game_classes()
             && METHODS.iter().all(|(owner, name, descriptor)| {
                 self.game_method_untouched(owner, name, descriptor, &none)
@@ -340,7 +270,7 @@ impl StdHost {
                 ITEM_CLASS,
                 "<init>",
                 "(Lnet/minecraft/world/item/Item$Properties;)V",
-                &constructor,
+                &none,
             )
             && FIELDS
                 .iter()
@@ -393,6 +323,7 @@ fn burn_time(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ClassFile;
     use crate::builder_settings::uncarried;
     use crate::hotspot_api::blocks::selected::{LaunchClasses, MixinInterfaces};
     use crate::mixin_handlers::testing::javac;
@@ -902,107 +833,20 @@ mod tests {
         }
     }
 
-    /// The three read constructor Mixins pass by their files. The one that drops its own items'
-    /// components passes for an object of a vanilla class only.
+    /// Any Mixin injecting into `Item.<init>` withholds the fuel declaration without mod pins.
     #[test]
-    fn the_read_constructor_mixins_pass_by_their_files() {
+    fn any_item_constructor_mixin_withholds_fuel_without_mod_pins() {
         let body = "@Inject(method = \"<init>\", at = @At(\"RETURN\")) \
                     private void h(CallbackInfo ci) {}";
-        let other = "00".repeat(32);
-        for (name, digest) in CONSTRUCTOR_READ.into_iter().chain([OWN_ITEMS_ONLY]) {
-            let own = name == OWN_ITEMS_ONLY.0;
-            for (found, class, kept) in [
-                (Some(digest), BLOCK_ITEM, true),
-                (Some(digest), "demo/MyItem", !own),
-                (Some(other.as_str()), BLOCK_ITEM, false),
-                (None, BLOCK_ITEM, false),
-            ] {
-                let Some(mixins) = one_mixin(name, ITEM_CLASS, body, found) else {
-                    return;
-                };
-                assert_eq!(
-                    declares_wood(mixins, class),
-                    kept,
-                    "{name} {class} {found:?}"
-                );
-            }
-        }
-    }
-
-    /// `mixins` after `edit` of each selected Mixin.
-    fn edited(
-        mixins: GameMixins,
-        edit: impl Fn(&crate::game_mixin_gate::SelectedMixin) -> crate::game_mixin_gate::SelectedMixin,
-    ) -> Selection {
-        let GameMixins::Selected(selection) = mixins else {
-            panic!("no selection");
-        };
-        let mut selection = Arc::into_inner(selection).unwrap();
-        selection.replace_mixins(|_, mixin| Some(Arc::new(edit(mixin))));
-        selection
-    }
-
-    /// The parent's shim of Fabric API's Mixin leaves the loader without an answer, so the launch
-    /// has no digest for it. The hash of the mods' own file lets it pass, also from the cache;
-    /// another file of that name, and one whose plugin may edit `Item`, withhold the fuel.
-    #[test]
-    fn a_shimmed_constructor_mixin_passes_by_the_mods_own_file() {
-        let body = "@Inject(method = \"<init>\", at = @At(\"RETURN\")) \
-                    private void h(CallbackInfo ci) {}";
-        let name = CONSTRUCTOR_READ[0].0;
-        for (pinned, veto, kept) in [
-            (true, false, true),
-            (false, false, false),
-            (true, true, false),
+        for name in [
+            "net/fabricmc/fabric/mixin/item/ItemMixin",
+            "dev/architectury/mixin/inject/MixinItem",
+            "demo/CustomItemMixin",
         ] {
-            for cached in [false, true] {
-                let Some(mixins) = one_mixin(name, ITEM_CLASS, body, None) else {
-                    return;
-                };
-                let mut selection = edited(mixins, |mixin| {
-                    // Compiled here, so not the pinned bytes.
-                    assert!(!mixin.item_constructor_read);
-                    let mut mixin = if veto {
-                        mixin.opaque("its plugin may edit Item".into())
-                    } else {
-                        mixin.clone()
-                    };
-                    mixin.item_constructor_read = pinned;
-                    mixin
-                });
-                if cached {
-                    selection = Selection::from_bytes(&selection.to_bytes()).unwrap();
-                }
-                assert_eq!(
-                    declares_wood(GameMixins::Selected(selection.into()), BLOCK_ITEM),
-                    kept,
-                    "pinned {pinned} veto {veto} cached {cached}"
-                );
-            }
+            let Some(mixins) = one_mixin(name, ITEM_CLASS, body, None) else {
+                return;
+            };
+            assert!(!declares_wood(mixins, BLOCK_ITEM), "{name}");
         }
-    }
-
-    /// The pin stands for one file under one name.
-    #[test]
-    #[ignore = "requires DECAF_FABRIC_ITEM_API_JAR for fabric-item-api-v1 14.8.3 (26.3)"]
-    fn the_real_fabric_item_mixin_matches_its_pin() {
-        let path = std::env::var_os("DECAF_FABRIC_ITEM_API_JAR").unwrap();
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
-        let name = CONSTRUCTOR_READ[0].0;
-        let mut bytes = Vec::new();
-        let mut entry = zip.by_name(&format!("{name}.class")).unwrap();
-        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
-        let file = ClassFile::parse(&bytes).unwrap();
-        assert!(constructor_file_read(name, &file));
-        assert!(!constructor_file_read(CONSTRUCTOR_READ[1].0, &file));
-        let classes = BTreeMap::from([(name.to_owned(), file)]);
-        // No loader answer at all, as under the shim.
-        let selected = |target: &str| selection(&classes, &[(name, target)]);
-        assert!(selected(ITEM_CLASS).on(ITEM_CLASS)[0].item_constructor_read);
-        assert!(!selected(FUEL).on(FUEL)[0].item_constructor_read);
-        assert!(declares_wood(
-            GameMixins::Selected(selected(ITEM_CLASS).into()),
-            BLOCK_ITEM
-        ));
     }
 }

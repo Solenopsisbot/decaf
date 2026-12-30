@@ -863,13 +863,12 @@ impl StdHost {
 
     /// [`Self::block_holder_kept`] for `Item`. 26.3's `Item.<init>` stores
     /// `BuiltInRegistries.ITEM.createIntrusiveHolder(this)` in the final field of the same name,
-    /// and `builtInRegistryHolder()` returns it. The constructor handlers `item_constructors.rs`
-    /// pins, each with every class it runs, leave that field alone.
+    /// and `builtInRegistryHolder()` returns it.
     pub(crate) fn item_holder_kept(&self) -> bool {
         self.intrusive_holder_kept(
             crate::ITEM_CLASS,
             "(Lnet/minecraft/world/item/Item$Properties;)V",
-            &|mixin| self.item_constructor_pinned(crate::ITEM_CLASS, mixin),
+            &|_| false,
         )
     }
 
