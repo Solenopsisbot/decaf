@@ -174,9 +174,10 @@ final class MergedMembers {
         }
         for (String type : interfaces) {
             String name = type.replace('/', '.');
-            // The game's own and the JDK's have no code of a mod.
-            if (name.startsWith("net.minecraft.") && Service.owners.owner(name) != Weaving.MOD
-                    || !Configs.knotTransforms(name)) continue;
+            // B4 (inverted): only JDK/Knot-excluded interfaces are skipped; any other injected
+            // interface (including net.minecraft.* interfaces) may carry defaults/Mixins or alter
+            // bootstrap dispatch/instanceof.
+            if (!Configs.knotTransforms(name)) continue;
             add(out, targets, mod, mixin, type, "", "interface");
         }
     }

@@ -200,6 +200,11 @@ public final class Entrypoints {
         else if (sources != null) loader.installFabricSources(sources);
         decaf.rt.DfuCodecs.resetSession();
         Driver.loader = loader;
+        try {
+            decaf.rt.sandbox.Boundary.registerModLoader(loader);
+        } catch (UnsatisfiedLinkError alone) {
+            // Standalone Java probe without native sandbox bindings.
+        }
         Thread.currentThread().setContextClassLoader(loader);
         if (decaf.rt.mixin.Counted.isBound()) decaf.rt.WorkerAnswers.readyLoader();
         // H7: Mixin selects every config (and runs plugin onLoad) before the first mod class.

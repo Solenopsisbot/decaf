@@ -801,6 +801,19 @@ final class Configs {
         return GSON.toJson(filteredGame);
     }
 
+    /**
+     * B1: whether {@code target} (binary name) is a real parent-loaded library class that Knot
+     * transforms and Decaf cannot weave (including non-shim {@code com.mojang.*} and
+     * {@code net.fabricmc.*} libraries such as Brigadier, DFU, Mojang logging, or extra jars not
+     * in {@code facts.txt}).
+     */
+    static boolean isParentLibrary(String target, Weaving.Owners owners) {
+        return owners.owner(target) == Weaving.PARENT
+                && knotTransforms(target)
+                && !target.startsWith("net.minecraft.")
+                && !owners.isShim(target.replace('.', '/'));
+    }
+
     /** {@code decided}: the targets a known plugin decision kept, or null for every listed one. */
     private void unwovenTargets(String modId, String name, boolean required, List<String> decided) {
         List<String> targets = decided != null ? decided : targets(name);
@@ -812,6 +825,9 @@ final class Configs {
                     if (required) unwovenRequired.add(target);
                 } else {
                     gameTarget(modId, name, target);
+                    if (isParentLibrary(target, owners)) {
+                        unwovenParents.add(target);
+                    }
                 }
                 continue;
             }

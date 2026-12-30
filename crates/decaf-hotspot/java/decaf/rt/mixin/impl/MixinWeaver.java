@@ -751,7 +751,7 @@ public final class MixinWeaver implements Weaving {
                             configs.gameTarget(configs.auditMixins.get(mixin.getClassName()).getKey(),
                                     mixin.getClassName(), name);
                         }
-                        if (owner == Weaving.PARENT && !Configs.isGame(name) && Configs.knotTransforms(name)) {
+                        if (Configs.isParentLibrary(name, Service.owners)) {
                             configs.unwovenParents.add(name);
                         }
                     } else {
@@ -814,17 +814,16 @@ public final class MixinWeaver implements Weaving {
         return readPluginClassName(mixinConfig);
     }
 
-    /** R4 P3-2: whether {@code binary} is a parent library class Knot would transform. */
+    /** R4 P3-2 / B1: whether {@code binary} is a parent library class Knot would transform. */
     private static boolean isKnotParentTarget(String binary) {
-        return Service.owners.owner(binary) == Weaving.PARENT
-                && !Configs.isGame(binary) && Configs.knotTransforms(binary);
+        return Configs.isParentLibrary(binary, Service.owners);
     }
 
     /** P1-B: record a tainted non-game / mod / Knot-transformed parent target in both candidates and out. */
     private void addTaintedCandidate(String binary, Set<String> out) {
         int owner = Service.owners.owner(binary);
         if (owner == Weaving.MOD || (!Configs.isGame(binary) && owner != Weaving.PARENT)
-                || (owner == Weaving.PARENT && !Configs.isGame(binary) && Configs.knotTransforms(binary))) {
+                || isKnotParentTarget(binary)) {
             candidates.add(binary);
             out.add(binary);
         }
@@ -1053,6 +1052,7 @@ public final class MixinWeaver implements Weaving {
         }
         boolean first = !selectedLate;
         selectedLate = true;
+        decaf.rt.sandbox.RealLoads.lateConfig("Mixins.addConfiguration called after selection");
         if (first) publishDecisions();
     }
 

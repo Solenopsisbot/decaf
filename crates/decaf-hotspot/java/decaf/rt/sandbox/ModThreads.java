@@ -2411,6 +2411,32 @@ public final class ModThreads {
         return null;
     }
 
+    /**
+     * B3: whether any supervised mod thread, pool, task, or scheduled task started in this
+     * session has not been deterministically observed as completed (by untimed join/get).
+     * Used after each entrypoint to record the earliest entrypoint where unquiet thread
+     * activity began, without depending on thread scheduling timing.
+     */
+    public static boolean hasUnobservedActivity() {
+        synchronized (STATE_LOCK) {
+            if (admissions != 0) return true;
+            for (SupervisedThread st : SESSION_THREADS) {
+                if (!st.task.completedObserved.get()) return true;
+            }
+            for (TrackedTask task : SESSION_TASKS) {
+                if (task.rawThread == null && !task.rejected && task.started.get()
+                        && !task.completedObserved.get()) return true;
+            }
+            for (TrackedScheduledTask st : SESSION_SCHEDULED_TASKS) {
+                if (st.periodic || st.delayed) return true;
+            }
+            for (SupervisedPool pool : SESSION_POOLS) {
+                if (!pool.quiescent) return true;
+            }
+            return false;
+        }
+    }
+
     private static boolean settled(List<SupervisedThread> threads, List<SupervisedPool> pools,
                                    List<TrackedTask> tasks, boolean drainDetached) {
         synchronized (STATE_LOCK) {

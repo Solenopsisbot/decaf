@@ -16,6 +16,8 @@ public final class RealLoads {
     private static final int LIBRARY = 2;
     /** Real Fabric loads a shim after mods registered late application code with Mixin. */
     private static final int LATE_LOAD = 3;
+    /** A mod called {@code Mixins.addConfiguration}/{@code addConfigurations} after selection. */
+    private static final int LATE_CONFIG = 4;
 
     /**
      * Libraries of the 26.3 server that Decaf's class path lacks, whole or in part. There a lookup
@@ -85,6 +87,11 @@ public final class RealLoads {
         sign(LIBRARY, "Mixins of the library class " + name.replace('.', '/'));
     }
 
+    /** A mod added a Mixin configuration after selection (before or without {@code reselect()}). */
+    public static void lateConfig(String what) {
+        sign(LATE_CONFIG, what);
+    }
+
     /**
      * Whether {@code Class#name} reads the members of Decaf's own class loader, which are not
      * Knot's. A mod that finds Knot's can put its own transformer in front of every later load.
@@ -101,9 +108,9 @@ public final class RealLoads {
     private static void sign(int kind, String what) {
         try {
             Boundary.realLaunchSign(kind, what);
-        } catch (UnsatisfiedLinkError alone) {
-            // A probe of the loader without the bridge, which has no files. A launch binds the
-            // sandbox's natives or fails.
+        } catch (UnsatisfiedLinkError | NoSuchMethodError alone) {
+            // A probe of the loader without the bridge (or with a stub Boundary), which has no
+            // files. A launch binds the sandbox's natives or fails.
         }
     }
 }

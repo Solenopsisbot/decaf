@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 
 /// What Java saw that only the real launch does. Set where the bridge state may be borrowed and
 /// loader monitors are held, so it takes this lock alone.
-static SIGNS: Mutex<[Option<String>; 4]> = Mutex::new([None, None, None, None]);
+static SIGNS: Mutex<[Option<String>; 5]> = Mutex::new([None, None, None, None, None]);
 
 /// The first game class a mod had initialized by name, as [`SIGNS`] keeps the first sign of all.
 static BY_NAME: Mutex<Option<String>> = Mutex::new(None);
@@ -79,9 +79,11 @@ enum Sign {
     Library = 2,
     /// Real Fabric loads a shim after mods registered late application code with Mixin.
     LateLoad = 3,
+    /// A mod called `Mixins.addConfiguration`/`addConfigurations` after selection (B2).
+    LateConfig = 4,
 }
 
-fn signs() -> std::sync::MutexGuard<'static, [Option<String>; 4]> {
+fn signs() -> std::sync::MutexGuard<'static, [Option<String>; 5]> {
     SIGNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -91,6 +93,7 @@ pub(crate) fn real_launch_sign(kind: i32, what: String) {
         0 => Sign::Load,
         2 => Sign::Library,
         3 => Sign::LateLoad,
+        4 => Sign::LateConfig,
         _ => Sign::Differs,
     };
     signs()[kind as usize].get_or_insert(what);
@@ -162,9 +165,11 @@ pub(crate) fn game_owner(owner: &str) -> bool {
 }
 
 /// Java answered a lookup of `internal`, a class it did not initialize where the JDK would have.
+/// Inverted: any class not proven to be JDK or Fabric Loader records `BY_NAME`.
 pub(crate) fn initialized_by_name(internal: &str) {
-    let shim = super::active_facts().is_none_or(|facts| facts.contains_class(internal));
-    if game_owner(internal) && (shim || internal.starts_with("net/minecraft/")) {
+    let facts = super::active_facts();
+    if game_owner(internal) && !crate::game_init_trace::is_proven_inert(internal, facts.as_deref())
+    {
         let what = format!("a lookup of {internal} by name");
         let mut first = BY_NAME.lock().unwrap_or_else(|e| e.into_inner());
         first.get_or_insert_with(|| what.clone());
@@ -230,7 +235,7 @@ fn reads_members(key: &str) -> bool {
 impl State {
     /// Before the loader opens: what is counted from here on may stand for a use of the game.
     pub(crate) fn begin_bootstrap_hold(&mut self) {
-        *signs() = [None, None, None, None];
+        *signs() = [None, None, None, None, None];
         *BY_NAME.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let host = self.backend.host();
         let before = host.unknown_host_calls().into_iter().collect();
@@ -301,33 +306,46 @@ impl Backend {
 
     /// The first sign that game code may have run, if any (module docs).
     pub(super) fn game_use(&mut self) -> Option<String> {
-        let [load, differs, library, late_load] = &*signs();
+        let [load, differs, library, late_load, late_config] = &*signs();
         // Without such code a load runs nothing.
         let load = load.as_ref().filter(|_| self.hold.application_waits);
         if let Some(sign) = differs
             .as_ref()
             .or(library.as_ref())
+            .or(late_config.as_ref())
             .or(late_load.as_ref())
             .or(load)
         {
             return Some(sign.clone());
         }
-        self.initialized(uses_no_game_code)
+        self.initialized(uses_no_game_code, false)
     }
 
-    /// The first sign that a game class (or a woven library class, or application code on a load)
-    /// may have run: [`Self::game_use`] without what only says that the real launch differs.
+    /// Fail-closed check for `exact_returns`: any sign (library Mixin, late config, late load,
+    /// shim load with application code), lookup by name, routed game call, refusal, counted call,
+    /// or ANY class outside `{JDK, mod's own class, proven-inert}` loaded/initialized via JVMTI.
     pub(super) fn game_ran(&mut self) -> Option<String> {
-        let [load, _, library, late_load] = &*signs();
+        let [load, _, library, late_load, late_config] = &*signs();
         let load = load.as_ref().filter(|_| self.has_application_code());
-        if let Some(sign) = library.as_ref().or(late_load.as_ref()).or(load) {
+        if let Some(sign) = library
+            .as_ref()
+            .or(late_config.as_ref())
+            .or(late_load.as_ref())
+            .or(load)
+        {
             return Some(sign.clone());
         }
-        self.initialized(|key| uses_no_game_code(key) || reads_members(key))
+        self.initialized(|key| uses_no_game_code(key) || reads_members(key), true)
     }
 
     /// `harmless` says which counted calls surely initialized no game class.
-    fn initialized(&mut self, harmless: fn(&str) -> bool) -> Option<String> {
+    /// `fail_closed_classes`: when true (`game_ran`), uses the inverted JVMTI classifier
+    /// (`game_init_trace::exact_class_outside`).
+    fn initialized(
+        &mut self,
+        harmless: fn(&str) -> bool,
+        fail_closed_classes: bool,
+    ) -> Option<String> {
         let by_name = BY_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if by_name.is_some() {
             return by_name;
@@ -357,7 +375,13 @@ impl Backend {
         // Without a JVM no Java runs.
         let vm = vm.as_ref()?;
         match vm.get_env() {
-            Ok(mut env) => crate::game_init_trace::game_use(&mut env, &self.facts),
+            Ok(mut env) => {
+                if fail_closed_classes {
+                    crate::game_init_trace::exact_class_outside(&mut env, &self.facts)
+                } else {
+                    crate::game_init_trace::game_use(&mut env, &self.facts)
+                }
+            }
             Err(why) => Some(format!("initialized classes unread: {why}")),
         }
     }

@@ -50,6 +50,11 @@ public interface Weaving {
         /** Whether the loader has already defined {@code binaryName}. */
         boolean isLoaded(String binaryName);
 
+        /** Whether {@code internalName} (slash form) is a Decaf shim listed in {@code facts.txt}. */
+        default boolean isShim(String internalName) {
+            return false;
+        }
+
         /** A static accessor whose generated proxy this loader can route to a parent shim. */
         default boolean shimAccessor(String mod, String path, String name) { return false; }
 

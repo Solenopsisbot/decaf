@@ -619,7 +619,9 @@ pub(crate) fn run<'vm>(
                 game_init_trace::stage(env, Phase::Open, "before open");
             }
             bridge::try_with(|s| s.begin_bootstrap_hold()).map_err(|e| format!("{e:?}"))?;
+            game_init_trace::begin_exact_watch(env, bridge::active_facts());
             let opened = plan.open(env, &jfacts).and_then(|()| {
+                game_init_trace::finish_open_watch(env);
                 if args.fabric_config.declared_tmpdir {
                     verify_tmpdir(env, args.fabric_config.launch.get(), client)?;
                 }
@@ -657,6 +659,9 @@ pub(crate) fn run<'vm>(
             horizon_native_java::epoch_ladder::stage("bootstrap effects after Mixin selection");
             bridge::try_with(|s| s.backend.settle_bootstrap_effects(pass, selected))
                 .map_err(|e| format!("{e:?}"))?;
+            if opened.is_err() {
+                game_init_trace::stop_exact_watch(env);
+            }
             opened?;
             if let Some(proofs) = &args.fabric_config.game_effects {
                 let selection = crate::game_file_effects::selection();
@@ -709,6 +714,7 @@ pub(crate) fn run<'vm>(
         // have run a class of the game: what is merged into it ran by then.
         let mut started_at = None;
         let mut used_from = None;
+        let mut first_unquiet_ep: Option<usize> = None;
         let members = &mut bootstrap_members;
         // What a mod adds to the loader's own storage runs in its stage, after the declared entries.
         if fabric.is_some() {
@@ -720,6 +726,9 @@ pub(crate) fn run<'vm>(
         let mut next = 0;
         if booted && fabric.is_some() {
             used_from = game_ran()?.map(|why| (0, why));
+            if mod_threads_unobserved(env)? {
+                first_unquiet_ep = Some(0);
+            }
         }
         while booted && next < entrypoints.len() {
             let index = next;
@@ -806,16 +815,18 @@ pub(crate) fn run<'vm>(
                 // What it left out is not known.
                 use_the_game("an entrypoint that failed")?;
             }
-            if used_from.is_none() {
-                let watch_outside = kind != "preLaunch"
-                    && members
-                        .as_ref()
-                        .is_some_and(fabric::BootstrapMembers::has_outside);
-                if (kind == "preLaunch" || watch_outside)
-                    && let Some(why) = game_ran()?
-                {
+            if fabric.is_some() && first_unquiet_ep.is_none() && mod_threads_unobserved(env)? {
+                first_unquiet_ep = Some(index);
+            }
+            if fabric.is_some() && used_from.is_none() {
+                // Fail closed (B2): poll after EVERY entrypoint in every stage regardless of
+                // Mixin config count or `has_outside()`.
+                if let Some(why) = game_ran()? {
                     used_from = Some((index, why));
-                    if watch_outside && let Some(members) = members.as_mut() {
+                    if kind != "preLaunch"
+                        && let Some(members) = members.as_mut()
+                    {
+                        members.select_again(env, true)?;
                         members.count_outside(env)?;
                     }
                 }
@@ -862,7 +873,40 @@ pub(crate) fn run<'vm>(
         let t_ver = Instant::now();
         bridge::verify_rewrite_cache(env)?;
         let verify_cache_ms = ms(t_ver);
-        let _ = bridge::finish_window(env)?;
+        let thread_poison = bridge::finish_window(env)?;
+        // B3: poll once more after `finish_window` (background threads may have loaded/initialized
+        // classes while draining), and if the driver cannot prove all mod threads are quiet, cap
+        // `exact_returns` at the last entrypoint proven before the thread started.
+        let mod_threads_quiet = thread_poison.is_none();
+        if booted && fabric.is_some() {
+            if used_from.is_none()
+                && let Some(why) = game_ran()?
+            {
+                let at = first_unquiet_ep.unwrap_or(entrypoints.len());
+                used_from = Some((at, why));
+                if let Some(members) = members.as_mut() {
+                    members.select_again(env, true)?;
+                    members.count_outside(env)?;
+                }
+            }
+            if !mod_threads_quiet {
+                let cap = first_unquiet_ep.unwrap_or(0);
+                if let Some(members) = members.as_mut()
+                    && members.has_outside()
+                {
+                    members.count_outside(env)?;
+                }
+                let replace = used_from.as_ref().is_none_or(|(from, _)| *from > cap);
+                if replace {
+                    let why = format!(
+                        "mod threads not proven quiet: {}",
+                        thread_poison.as_deref().unwrap_or("unknown")
+                    );
+                    used_from = Some((cap, why));
+                }
+            }
+        }
+        game_init_trace::stop_exact_watch(env);
         let t_trim = Instant::now();
         crate::scale::trim_malloc();
         let trim_ms = ms(t_trim);
@@ -887,23 +931,52 @@ pub(crate) fn run<'vm>(
         let mut first_member = bootstrap_members
             .as_ref()
             .and_then(|members| members.first());
-        if let (Some(member), Some((from, why))) = (&mut first_member, &used_from) {
-            let key = if started_at.is_some_and(|at| *from >= at) {
+        let has_bootstrap_member = first_member.is_some();
+        let use_key = |from: usize| {
+            if started_at.is_some_and(|at| from >= at) {
                 "game_used_at"
             } else {
                 "game_used_in_pre_launch"
-            };
-            member[key] = why.as_str().into();
+            }
+        };
+        if let (Some(member), Some((from, why))) = (&mut first_member, &used_from) {
+            member[use_key(*from)] = why.as_str().into();
         }
-        // From here on the real launch had run code that Decaf counts and does not run.
-        let void_from = first_member
-            .as_ref()
-            .and_then(|_| used_from.as_ref().map(|(from, _)| *from).or(started_at));
-        // A failed entrypoint counts as one that used the game. The failure is what is certain.
+        let ended_by = match (first_member, &used_from) {
+            (Some(member), _) => Some(member),
+            (None, Some((from, why))) => Some(json!({
+                "stage": if !mod_threads_quiet && why.starts_with("mod threads") {
+                    "threads"
+                } else {
+                    "unclassified"
+                },
+                "reason": why,
+                use_key(*from): why,
+            })),
+            (None, None) => None,
+        };
+        // From here on the real launch may have run code Decaf does not prove exact: either a
+        // counted bootstrap/tweaker/application-code member, an unclassified class load/init,
+        // a late Mixin config, or an unquiet mod thread. When a bootstrap member exists, the
+        // bootstrap boundary (`started_at`) is an upper bound that a later `used_from` cannot push back.
+        let void_from = if has_bootstrap_member {
+            match (used_from.as_ref().map(|(from, _)| *from), started_at) {
+                (Some(used), Some(start)) => Some(used.min(start)),
+                (Some(used), None) => Some(used),
+                (None, start) => start,
+            }
+        } else {
+            used_from.as_ref().map(|(from, _)| *from)
+        };
+        // A failed entrypoint counts as one that used the game. The failure is what is certain,
+        // unless a bootstrap member already ended the launch at an earlier boundary.
         let failed_there = used_from.is_some()
-            && void_from.is_some_and(|from| first_failure["returned_before"] == from);
+            && void_from.is_some_and(|from| {
+                first_failure["returned_before"] == from
+                    && !(has_bootstrap_member && started_at.is_some_and(|start| start <= from))
+            });
         let ended = void_from.filter(|_| !failed_there);
-        let exact_returns = exact_returns(&first_failure, returned.len(), ended, first_member);
+        let exact_returns = exact_returns(&first_failure, returned.len(), ended, ended_by);
         // Hooks.startClient/startServer invoke main before the side-specific
         // stage. Fabric collects failures across the whole stage, then throws.
         let mut failed_main = false;
@@ -927,7 +1000,8 @@ pub(crate) fn run<'vm>(
                 after_failed_main = true;
                 result["after_failed_main"] = true.into();
             }
-            let behind_bootstrap = void_from.is_some_and(|from| index >= from);
+            let behind_bootstrap =
+                has_bootstrap_member && void_from.is_some_and(|from| index >= from);
             if behind_bootstrap {
                 result["after_counted_bootstrap"] = true.into();
             }
@@ -955,7 +1029,15 @@ pub(crate) fn run<'vm>(
         let add_results = |report: &mut serde_json::Value| {
             report["after_failed_prelaunch"] = after_failed_prelaunch.into();
             report["after_failed_main"] = after_failed_main.into();
-            report["after_counted_bootstrap"] = void_from.is_some().into();
+            report["after_counted_bootstrap"] =
+                (has_bootstrap_member && void_from.is_some()).into();
+            report["mod_threads_quiet"] = mod_threads_quiet.into();
+            if !mod_threads_quiet {
+                report["mod_threads_unquiet"] = json!({
+                    "reason": thread_poison,
+                    "first_thread_entrypoint": first_unquiet_ep.unwrap_or(0),
+                });
+            }
             report["first_failure"] = first_failure;
             report["exact_returns"] = exact_returns;
             report["entrypoint_results"] = results.into();
@@ -1248,6 +1330,18 @@ fn start_the_game(
 /// Why a class of the game may have run by now, and with it what is merged into it.
 fn game_ran() -> Result<Option<String>, String> {
     bridge::try_with(|s| s.game_ran_in_pre_launch()).map_err(|e| format!("{e:?}"))
+}
+
+/// B3: whether any supervised mod thread, task, pool, or scheduled task is not yet proven quiet.
+fn mod_threads_unobserved(env: &mut jni::JNIEnv) -> Result<bool, String> {
+    env.call_static_method(
+        "decaf/rt/sandbox/ModThreads",
+        "hasUnobservedActivity",
+        "()Z",
+        &[],
+    )
+    .and_then(|v| v.z())
+    .map_err(|_| java_error(env))
 }
 
 /// The report's `exact_returns`: how many entrypoints returned before the first failure and before

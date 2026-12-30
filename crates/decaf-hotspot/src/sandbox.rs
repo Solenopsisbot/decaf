@@ -184,6 +184,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: real_launch_sign as *mut c_void,
             },
             NativeMethod {
+                name: "registerModLoader".into(),
+                sig: "(Ljava/lang/ClassLoader;)V".into(),
+                fn_ptr: register_mod_loader as *mut c_void,
+            },
+            NativeMethod {
                 name: "countValueNative".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J".into(),
                 fn_ptr: count_value as *mut c_void,
@@ -1017,6 +1022,19 @@ extern "system" fn real_launch_sign<'l>(
     bridge::worker_boundary(&mut env, (), |env| {
         let what = env.get_string(&what).map(String::from);
         bridge::bootstrap_hold::real_launch_sign(kind, what.unwrap_or_else(|_| "unread".into()));
+    });
+}
+
+/// `Boundary.registerModLoader` (`game_init_trace.rs`). Registers `Driver.loader` for JVMTI class watch.
+extern "system" fn register_mod_loader<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    loader: JObject<'l>,
+) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        if !loader.is_null() {
+            crate::game_init_trace::register_mod_loader(env, &loader);
+        }
     });
 }
 

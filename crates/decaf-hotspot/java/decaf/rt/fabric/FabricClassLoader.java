@@ -421,6 +421,7 @@ final class FabricClassLoader extends ModClassLoader {
         weaving = mixinRows.length == 0 ? null : Weaving.open(this, new Weaving.Owners() {
             @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
             @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
+            @Override public boolean isShim(String internalName) { return FabricClassLoader.this.isShim(internalName); }
             @Override public boolean shimAccessor(String mod, String path, String name) {
                 if (clientMods && mod.equals("kuma_api") && path.equals("kuma_api.mixins.json")
                         && name.equals(ClientKeyAccessor.ACCESSOR.replace('/', '.'))
@@ -748,6 +749,7 @@ final class FabricClassLoader extends ModClassLoader {
 
     @Override
     public void noteLateMixinConfig() {
+        decaf.rt.sandbox.RealLoads.lateConfig("Mixins.addConfiguration called after selection");
         if (weaving != null) {
             weaving.noteLateConfig();
             return;
@@ -1143,7 +1145,7 @@ final class FabricClassLoader extends ModClassLoader {
 
     @Override
     public boolean lateApplicationCode() {
-        return weaving != null && weaving.lateApplicationCode();
+        return lateWithoutWeaver || (weaving != null && weaving.lateApplicationCode());
     }
 
     @Override
@@ -1302,12 +1304,16 @@ final class FabricClassLoader extends ModClassLoader {
         if (!gameFileTweaks.injected().isEmpty()) {
             for (String target : new java.util.TreeSet<>(gameFileTweaks.injected().keySet())) {
                 String binaryTarget = target.replace('/', '.');
-                if (!Weaving.knotTransforms(binaryTarget) || owner(binaryTarget) == Weaving.MOD) continue;
+                // Default-package mod classes are transformed by MinecraftGameProvider CLASS_TWEAKS,
+                // which Decaf does not apply to mod classes.
+                if (!Weaving.knotTransforms(binaryTarget)
+                        || (owner(binaryTarget) == Weaving.MOD && binaryTarget.indexOf('.') >= 0)) continue;
                 boolean added = false;
                 for (String iface : new java.util.TreeSet<>(gameFileTweaks.injected().get(target))) {
                     String binaryIface = iface.replace('/', '.');
-                    if (binaryIface.startsWith("net.minecraft.") && owner(binaryIface) != Weaving.MOD
-                            || !Weaving.knotTransforms(binaryIface)) continue;
+                    // B4 (inverted): skip only JDK/Knot-excluded interfaces; count net.minecraft.*
+                    // and all other non-JDK interfaces.
+                    if (!Weaving.knotTransforms(binaryIface)) continue;
                     java.util.Collections.addAll(out, binaryTarget, iface, "",
                             gameFileTweaks.modOf(target, iface), binaryIface, iface, "", "inject-interface");
                     added = true;
@@ -1321,7 +1327,8 @@ final class FabricClassLoader extends ModClassLoader {
         if (!gameFileTweaks.enums().isEmpty()) {
             for (String target : new java.util.TreeSet<>(gameFileTweaks.enums().keySet())) {
                 String binaryTarget = target.replace('/', '.');
-                if (!Weaving.knotTransforms(binaryTarget) || owner(binaryTarget) == Weaving.MOD) continue;
+                if (!Weaving.knotTransforms(binaryTarget)
+                        || (owner(binaryTarget) == Weaving.MOD && binaryTarget.indexOf('.') >= 0)) continue;
                 boolean added = false;
                 for (String constant : new java.util.TreeSet<>(gameFileTweaks.enums().get(target))) {
                     java.util.Collections.addAll(out, binaryTarget, constant, "",

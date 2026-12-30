@@ -19,9 +19,10 @@ use crate::hotspot::facts::Facts;
 use crate::runtime::MethodRef;
 use crate::runtime::cow_io::FilesChange;
 use jni::JNIEnv;
-use jni::sys::{jclass, jint};
+use jni::objects::JObject;
+use jni::sys::{jclass, jint, jobject};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -704,4 +705,672 @@ fn game_class(signature: &str, is_shim: impl Fn(&str) -> bool) -> Option<(bool, 
         .iter()
         .any(|package| name.starts_with(package));
     (!platform && is_shim(name)).then(|| (false, name.to_owned()))
+}
+
+// ---- Fail-closed inverted class classification for `exact_returns` ----
+
+/// Single fail-closed classification of every class loaded or initialized during a launch.
+/// By default any class that cannot be positively proven to be JDK, a mod's own class, or on
+/// the short proven-inert list is [`ClassOrigin::Outside`] and ends `exact_returns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClassOrigin {
+    /// Defined by the JVM bootstrap (`null`) or platform (`ClassLoader.getPlatformClassLoader()`) loader.
+    Jdk,
+    /// Defined by the launch's mod class loader (`decaf.rt.Driver.loader`).
+    Mod,
+    /// Defined by the parent/application loader and on the short proven-inert list.
+    ProvenInert,
+    /// Anything else: game shims, Fabric API, real parent libraries (`com.mojang.*`, non-shim
+    /// `net.fabricmc.*`, `com.google.*`, unknown jars on `--cp`), custom loaders, or unread state.
+    Outside,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoaderKind {
+    BootOrPlatform,
+    Mod,
+    Parent,
+    Other,
+}
+
+/// Strip array dimensions and `L...;` from a JVM class signature. Primitive arrays return `None`.
+fn signature_internal_name(signature: &str) -> Option<&str> {
+    let stripped = signature.trim_start_matches('[');
+    stripped.strip_prefix('L')?.strip_suffix(';')
+}
+
+/// The short proven-inert list for classes defined by the parent/application class loader.
+/// Each entry has a proof in `docs/hotspot/mixin.md` and a dedicated test.
+pub(crate) fn is_proven_inert(name: &str, facts: Option<&Facts>) -> bool {
+    // 1. Decaf's own runtime (bridge, sandbox, loader, Mixin service — including Decaf's
+    //    `MixinServiceKnot` in `crates/decaf-hotspot/java/decaf/rt/mixin/impl/MixinServiceKnot.java`).
+    if name.starts_with("decaf/rt/")
+        || name == "net/fabricmc/loader/impl/launch/knot/MixinServiceKnot"
+        || name.starts_with("net/fabricmc/loader/impl/launch/knot/MixinServiceKnot$")
+    {
+        return true;
+    }
+    // 2. JDK-generated dynamic proxy classes defined on the parent loader by `java.lang.reflect.Proxy`
+    //    (`jdk/proxy<N>/$Proxy...`) or `java.lang.invoke.MethodHandleProxies` (`jdk/MHProxy<N>/...`).
+    if is_jdk_dynamic_proxy(name) {
+        return true;
+    }
+    // 3-6. Knot-excluded infrastructure on the parent loader (ASM, Sponge Mixin, MixinExtras, Log4j2).
+    if name.starts_with("org/objectweb/asm/")
+        || name.starts_with("org/spongepowered/")
+        || name.starts_with("com/llamalad7/mixinextras/")
+        || name.starts_with("org/apache/logging/log4j/")
+    {
+        return true;
+    }
+    // 7. Fabric Loader entrypoint/environment markers and modelled Fabric Loader shims in `facts.txt`.
+    //    Non-shim `net/fabricmc/*` parent libraries (e.g. Fabric API or extra jars) are NOT inert.
+    if matches!(
+        name,
+        "net/fabricmc/api/ModInitializer"
+            | "net/fabricmc/api/ClientModInitializer"
+            | "net/fabricmc/api/DedicatedServerModInitializer"
+            | "net/fabricmc/api/EnvType"
+            | "net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint"
+    ) {
+        return true;
+    }
+    if (name.starts_with("net/fabricmc/api/") || name.starts_with("net/fabricmc/loader/"))
+        && facts.is_some_and(|f| f.contains_class(name))
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether `name` is a JDK dynamic proxy class (`jdk/proxy<N>/$Proxy...` or `jdk/MHProxy<N>/...`).
+fn is_jdk_dynamic_proxy(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("jdk/proxy")
+        && let Some((digits, tail)) = rest.split_once('/')
+    {
+        return !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && tail.starts_with("$Proxy");
+    }
+    if let Some(rest) = name.strip_prefix("jdk/MHProxy")
+        && let Some((digits, tail)) = rest.split_once('/')
+    {
+        return !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !tail.is_empty();
+    }
+    false
+}
+
+/// Classify a class by its defining loader and internal name. Defaults to [`ClassOrigin::Outside`].
+pub(crate) fn classify_class(
+    internal_name: &str,
+    loader: LoaderKind,
+    facts: Option<&Facts>,
+) -> ClassOrigin {
+    match loader {
+        LoaderKind::BootOrPlatform => ClassOrigin::Jdk,
+        LoaderKind::Mod => ClassOrigin::Mod,
+        LoaderKind::Parent if is_proven_inert(internal_name, facts) => ClassOrigin::ProvenInert,
+        LoaderKind::Parent | LoaderKind::Other => ClassOrigin::Outside,
+    }
+}
+
+/// Parent libraries loaded internally by Sponge Mixin and Decaf's logging binding during `open`
+/// (config JSON parsing, Guava collections, SLF4J binding) before any entrypoint runs.
+/// After `open` finishes, only classes already loaded by `open` itself stay ignored; any newly
+/// loaded class in these packages during entrypoints is still [`ClassOrigin::Outside`].
+fn is_open_infra(name: &str) -> bool {
+    name.starts_with("com/google/gson/")
+        || name.starts_with("com/google/common/")
+        || name.starts_with("com/google/thirdparty/")
+        || name.starts_with("com/google/errorprone/")
+        || name.starts_with("org/slf4j/")
+        || name.starts_with("org/apache/logging/slf4j/")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchPhase {
+    Inactive,
+    Open,
+    Launch,
+}
+
+struct ExactClassWatch {
+    phase: WatchPhase,
+    facts: Option<Arc<Facts>>,
+    /// GlobalRefs as raw usize (`0` = null). Freed only after JVMTI `ClassLoad` is disabled.
+    platform_loader: usize,
+    parent_loader: usize,
+    mod_loader: usize,
+    /// Classes already loaded before `begin_exact_watch` (`name -> was_initialized`).
+    before_open: BTreeMap<String, bool>,
+    /// `is_open_infra` classes loaded by Mixin/logging during `open`.
+    open_infra_loaded: BTreeSet<String>,
+    /// First unclassified class seen by `JVMTI_EVENT_CLASS_LOAD` on any thread.
+    first_outside: Option<String>,
+    /// First JVMTI setup or read error (fail closed).
+    error: Option<String>,
+}
+
+impl ExactClassWatch {
+    const fn new() -> Self {
+        Self {
+            phase: WatchPhase::Inactive,
+            facts: None,
+            platform_loader: 0,
+            parent_loader: 0,
+            mod_loader: 0,
+            before_open: BTreeMap::new(),
+            open_infra_loaded: BTreeSet::new(),
+            first_outside: None,
+            error: None,
+        }
+    }
+}
+
+static EXACT_WATCH: Mutex<ExactClassWatch> = Mutex::new(ExactClassWatch::new());
+
+fn watch() -> MutexGuard<'static, ExactClassWatch> {
+    EXACT_WATCH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+type SetEventNotificationMode = unsafe extern "system" fn(*mut c_void, jint, jint, jobject) -> jint;
+type GetClassLoader = unsafe extern "system" fn(*mut c_void, jclass, *mut jobject) -> jint;
+type SetEventCallbacks = unsafe extern "system" fn(*mut c_void, *const c_void, jint) -> jint;
+
+/// Dedicated JVMTI environment for `ExactClassWatch` event callbacks so `game_init_trace` and
+/// `block_states` are untouched.
+fn watch_jvmti(env: &JNIEnv) -> Result<*mut c_void, String> {
+    const JVMTI_VERSION_1_2: jint = 0x3001_0200;
+    static WATCH_JVMTI: OnceLock<Result<usize, String>> = OnceLock::new();
+    WATCH_JVMTI
+        .get_or_init(|| {
+            let vm = env.get_java_vm().map_err(|e| format!("GetJavaVM: {e}"))?;
+            let raw = vm.get_java_vm_pointer();
+            let mut jvmti: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `raw` is this process's live JavaVM; GetEnv only writes the out pointer.
+            let code = unsafe {
+                let get_env = (**raw).GetEnv.ok_or("no GetEnv")?;
+                get_env(raw, &mut jvmti, JVMTI_VERSION_1_2)
+            };
+            if code != 0 || jvmti.is_null() {
+                return Err(format!(
+                    "no JVMTI watch environment: GetEnv answered {code}"
+                ));
+            }
+            Ok(jvmti as usize)
+        })
+        .clone()
+        .map(|p| p as *mut c_void)
+}
+
+unsafe fn jvmti_fn(jvmti: *mut c_void, number: usize) -> Result<*const c_void, String> {
+    // SAFETY: `jvmti` points at the fixed JVMTI 1.x function table (1-based function numbers).
+    let table = unsafe { *(jvmti as *const *const *const c_void) };
+    let f = unsafe { *table.add(number - 1) };
+    if f.is_null() {
+        Err(format!("no JVMTI function {number}"))
+    } else {
+        Ok(f)
+    }
+}
+
+/// Classify `loader` against cached GlobalRefs using raw JNI `IsSameObject` (no Java calls).
+unsafe fn classify_loader_raw(
+    jni_raw: *mut jni::sys::JNIEnv,
+    loader: jobject,
+    platform_loader: usize,
+    parent_loader: usize,
+    mod_loader: usize,
+) -> LoaderKind {
+    if loader.is_null() {
+        return LoaderKind::BootOrPlatform;
+    }
+    let Some(is_same) = (unsafe { (**jni_raw).IsSameObject }) else {
+        return LoaderKind::Other;
+    };
+    if platform_loader != 0 && unsafe { is_same(jni_raw, loader, platform_loader as jobject) } != 0
+    {
+        return LoaderKind::BootOrPlatform;
+    }
+    if mod_loader != 0 && unsafe { is_same(jni_raw, loader, mod_loader as jobject) } != 0 {
+        return LoaderKind::Mod;
+    }
+    if parent_loader != 0 && unsafe { is_same(jni_raw, loader, parent_loader as jobject) } != 0 {
+        return LoaderKind::Parent;
+    }
+    LoaderKind::Other
+}
+
+/// JVMTI `JVMTI_EVENT_CLASS_LOAD` callback (event 55). Runs on any thread (including background
+/// mod threads). Leaf-locked: calls only JVMTI `GetClassSignature`/`GetClassLoader`/`Deallocate`
+/// and raw JNI `IsSameObject`/`DeleteLocalRef`, never Java or the bridge lock.
+unsafe extern "system" fn on_class_load(
+    jvmti: *mut c_void,
+    jni_raw: *mut jni::sys::JNIEnv,
+    _thread: jobject,
+    klass: jclass,
+) {
+    let mut guard = watch();
+    if guard.phase == WatchPhase::Inactive || guard.first_outside.is_some() || guard.error.is_some()
+    {
+        return;
+    }
+    let (Ok(free_p), Ok(sig_p), Ok(loader_p)) = (
+        unsafe { jvmti_fn(jvmti, 47) },
+        unsafe { jvmti_fn(jvmti, 48) },
+        unsafe { jvmti_fn(jvmti, 57) },
+    ) else {
+        guard.error = Some("JVMTI class-load helpers missing".into());
+        return;
+    };
+    let free: Deallocate = unsafe { std::mem::transmute(free_p) };
+    let get_sig: GetClassSignature = unsafe { std::mem::transmute(sig_p) };
+    let get_loader: GetClassLoader = unsafe { std::mem::transmute(loader_p) };
+
+    let mut sig_ptr: *mut c_char = std::ptr::null_mut();
+    let err = unsafe { get_sig(jvmti, klass, &mut sig_ptr, std::ptr::null_mut()) };
+    if err != 0 || sig_ptr.is_null() {
+        guard.error = Some(format!("ClassLoad GetClassSignature failed: {err}"));
+        return;
+    }
+    let sig_owned = unsafe {
+        let text = CStr::from_ptr(sig_ptr).to_string_lossy().into_owned();
+        free(jvmti, sig_ptr.cast());
+        text
+    };
+    let Some(name) = signature_internal_name(&sig_owned) else {
+        return;
+    };
+
+    let mut loader: jobject = std::ptr::null_mut();
+    let err = unsafe { get_loader(jvmti, klass, &mut loader) };
+    if err != 0 {
+        guard.error = Some(format!("ClassLoad GetClassLoader({name}) failed: {err}"));
+        return;
+    }
+    let kind = unsafe {
+        classify_loader_raw(
+            jni_raw,
+            loader,
+            guard.platform_loader,
+            guard.parent_loader,
+            guard.mod_loader,
+        )
+    };
+    if !loader.is_null()
+        && let Some(del_local) = unsafe { (**jni_raw).DeleteLocalRef }
+    {
+        unsafe { del_local(jni_raw, loader) };
+    }
+
+    if classify_class(name, kind, guard.facts.as_deref()) == ClassOrigin::Outside {
+        if guard.phase == WatchPhase::Open && kind == LoaderKind::Parent && is_open_infra(name) {
+            guard.open_infra_loaded.insert(name.to_owned());
+            return;
+        }
+        guard.first_outside = Some(format!("unclassified class {name} loaded"));
+    }
+}
+
+fn new_global_ref_raw(env: &mut JNIEnv, obj: &JObject) -> usize {
+    if obj.is_null() {
+        return 0;
+    }
+    let raw = env.get_raw();
+    let Some(new_global) = (unsafe { (**raw).NewGlobalRef }) else {
+        return 0;
+    };
+    unsafe { new_global(raw, obj.as_raw()) as usize }
+}
+
+fn delete_global_ref_raw(env: &mut JNIEnv, gref: &mut usize) {
+    let ptr = std::mem::take(gref);
+    if ptr != 0
+        && let Some(del_global) = unsafe { (**env.get_raw()).DeleteGlobalRef }
+    {
+        unsafe { del_global(env.get_raw(), ptr as jobject) };
+    }
+}
+
+/// Snapshot all currently loaded classes `(internal_name -> initialized_or_error)`.
+fn snapshot_loaded_classes(env: &mut JNIEnv) -> Result<BTreeMap<String, bool>, String> {
+    const INITIALIZED_OR_ERROR: jint = 4 | 8;
+    let jvmti = environment(env)?;
+    let (free, signature, status, list) = unsafe {
+        (
+            std::mem::transmute::<*const c_void, Deallocate>(jvmti_fn(jvmti, 47)?),
+            std::mem::transmute::<*const c_void, GetClassSignature>(jvmti_fn(jvmti, 48)?),
+            std::mem::transmute::<*const c_void, GetClassStatus>(jvmti_fn(jvmti, 49)?),
+            std::mem::transmute::<*const c_void, GetLoadedClasses>(jvmti_fn(jvmti, 78)?),
+        )
+    };
+    env.with_local_frame(
+        16,
+        |_env| -> jni::errors::Result<Result<BTreeMap<String, bool>, String>> {
+            let mut count: jint = 0;
+            let mut classes: *mut jclass = std::ptr::null_mut();
+            let error = unsafe { list(jvmti, &mut count, &mut classes) };
+            if error != 0 || classes.is_null() || count <= 0 {
+                return Ok(Err(format!(
+                    "GetLoadedClasses snapshot failed: {error} ({count})"
+                )));
+            }
+            let mut out = BTreeMap::new();
+            for at in 0..count as usize {
+                let class = unsafe { *classes.add(at) };
+                let mut text: *mut c_char = std::ptr::null_mut();
+                let err = unsafe { signature(jvmti, class, &mut text, std::ptr::null_mut()) };
+                if err != 0 || text.is_null() {
+                    continue;
+                }
+                let sig = unsafe {
+                    let s = CStr::from_ptr(text).to_string_lossy().into_owned();
+                    free(jvmti, text.cast());
+                    s
+                };
+                let Some(name) = signature_internal_name(&sig) else {
+                    continue;
+                };
+                let mut bits: jint = 0;
+                let init = unsafe { status(jvmti, class, &mut bits) } == 0
+                    && (bits & INITIALIZED_OR_ERROR) != 0;
+                out.entry(name.to_owned())
+                    .and_modify(|prev| *prev |= init)
+                    .or_insert(init);
+            }
+            unsafe { free(jvmti, classes.cast()) };
+            Ok(Ok(out))
+        },
+    )
+    .map_err(|e| format!("local frame: {e}"))?
+}
+
+/// Enable fail-closed JVMTI `ClassLoad` watching before `plan.open`.
+pub(crate) fn begin_exact_watch(env: &mut JNIEnv, facts: Option<Arc<Facts>>) {
+    const JVMTI_ENABLE: jint = 1;
+    const JVMTI_EVENT_CLASS_LOAD: jint = 55;
+    crate::hotspot::bridge::set_aside_pending(env, |env| {
+        let mut err: Option<String> = None;
+        let platform_gref = env
+            .call_static_method(
+                "java/lang/ClassLoader",
+                "getPlatformClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map(|o| {
+                let g = new_global_ref_raw(env, &o);
+                let _ = env.delete_local_ref(o);
+                g
+            })
+            .unwrap_or(0);
+        let parent_gref = env
+            .call_static_method(
+                "java/lang/ClassLoader",
+                "getSystemClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map(|o| {
+                let g = new_global_ref_raw(env, &o);
+                let _ = env.delete_local_ref(o);
+                g
+            })
+            .unwrap_or(0);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        let before_open = match snapshot_loaded_classes(env) {
+            Ok(map) => map,
+            Err(why) => {
+                err = Some(why);
+                BTreeMap::new()
+            }
+        };
+        {
+            let mut guard = watch();
+            delete_global_ref_raw(env, &mut guard.platform_loader);
+            delete_global_ref_raw(env, &mut guard.parent_loader);
+            delete_global_ref_raw(env, &mut guard.mod_loader);
+            guard.platform_loader = platform_gref;
+            guard.parent_loader = parent_gref;
+            guard.mod_loader = 0;
+            guard.facts = facts;
+            guard.before_open = before_open;
+            guard.open_infra_loaded.clear();
+            guard.first_outside = None;
+            guard.error = err.clone();
+            guard.phase = WatchPhase::Open;
+        }
+        if err.is_some() {
+            return;
+        }
+        let install = (|| -> Result<(), String> {
+            let jvmti = watch_jvmti(env)?;
+            let set_cb: SetEventCallbacks = unsafe { std::mem::transmute(jvmti_fn(jvmti, 122)?) };
+            let set_mode: SetEventNotificationMode =
+                unsafe { std::mem::transmute(jvmti_fn(jvmti, 2)?) };
+            // `jvmtiEventCallbacks` is 39 function pointers (events 50..=88); ClassLoad (55) is slot 5.
+            let mut callbacks = [std::ptr::null::<c_void>(); 39];
+            callbacks[5] = on_class_load as *const c_void;
+            let rc = unsafe {
+                set_cb(
+                    jvmti,
+                    callbacks.as_ptr().cast(),
+                    std::mem::size_of_val(&callbacks) as jint,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("SetEventCallbacks failed: {rc}"));
+            }
+            let rc = unsafe {
+                set_mode(
+                    jvmti,
+                    JVMTI_ENABLE,
+                    JVMTI_EVENT_CLASS_LOAD,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("SetEventNotificationMode(ClassLoad) failed: {rc}"));
+            }
+            Ok(())
+        })();
+        if let Err(why) = install {
+            watch().error = Some(why);
+        }
+    });
+}
+
+/// Record the launch's `ModClassLoader` (`Driver.loader`) so its classes classify as `ClassOrigin::Mod`.
+pub(crate) fn register_mod_loader(env: &mut JNIEnv, loader: &JObject) {
+    let gref = new_global_ref_raw(env, loader);
+    let mut guard = watch();
+    delete_global_ref_raw(env, &mut guard.mod_loader);
+    guard.mod_loader = gref;
+}
+
+/// Backstop after `plan.open`: ensure `Driver.loader` is registered even if Java did not call native.
+pub(crate) fn register_mod_loader_from_driver(env: &mut JNIEnv) {
+    crate::hotspot::bridge::set_aside_pending(env, |env| {
+        if let Ok(val) =
+            env.get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
+            && let Ok(obj) = val.l()
+            && !obj.is_null()
+        {
+            register_mod_loader(env, &obj);
+            let _ = env.delete_local_ref(obj);
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    });
+}
+
+/// Transition from `open` (where Mixin's own Gson/Guava/SLF4J boot runs) to `Launch` (entrypoints
+/// and background mod threads, where any newly loaded or initialized unclassified class ends `exact_returns`).
+pub(crate) fn finish_open_watch(env: &mut JNIEnv) {
+    register_mod_loader_from_driver(env);
+    let mut guard = watch();
+    if guard.phase == WatchPhase::Open {
+        guard.phase = WatchPhase::Launch;
+    }
+}
+
+/// Disable JVMTI `ClassLoad` notifications and release GlobalRefs at end of launch.
+pub(crate) fn stop_exact_watch(env: &mut JNIEnv) {
+    const JVMTI_DISABLE: jint = 0;
+    const JVMTI_EVENT_CLASS_LOAD: jint = 55;
+    crate::hotspot::bridge::set_aside_pending(env, |env| {
+        if let Ok(jvmti) = watch_jvmti(env)
+            && let Ok(mode_p) = unsafe { jvmti_fn(jvmti, 2) }
+        {
+            let set_mode: SetEventNotificationMode = unsafe { std::mem::transmute(mode_p) };
+            let _ = unsafe {
+                set_mode(
+                    jvmti,
+                    JVMTI_DISABLE,
+                    JVMTI_EVENT_CLASS_LOAD,
+                    std::ptr::null_mut(),
+                )
+            };
+        }
+        let mut guard = watch();
+        guard.phase = WatchPhase::Inactive;
+        delete_global_ref_raw(env, &mut guard.platform_loader);
+        delete_global_ref_raw(env, &mut guard.parent_loader);
+        delete_global_ref_raw(env, &mut guard.mod_loader);
+        guard.facts = None;
+        guard.before_open.clear();
+        guard.open_infra_loaded.clear();
+        guard.first_outside = None;
+        guard.error = None;
+    });
+}
+
+/// Fail-closed check for `exact_returns`: returns `Some(reason)` if ANY class outside
+/// `{JDK, mod's own class, proven-inert}` became loaded or initialized during this launch
+/// (via JVMTI `ClassLoad` events or `GetLoadedClasses` + `GetClassLoader` + `GetClassStatus`),
+/// or if JVMTI could not read class state.
+pub(crate) fn exact_class_outside(env: &mut JNIEnv, facts: &Facts) -> Option<String> {
+    const INITIALIZED: jint = 4;
+    const ERROR: jint = 8;
+    let (active, platform_loader, parent_loader, mod_loader, before_open, open_infra_loaded) = {
+        let guard = watch();
+        if let Some(why) = &guard.error {
+            return Some(format!("class watch unread: {why}"));
+        }
+        if let Some(why) = &guard.first_outside {
+            return Some(why.clone());
+        }
+        (
+            guard.phase != WatchPhase::Inactive,
+            guard.platform_loader,
+            guard.parent_loader,
+            guard.mod_loader,
+            guard.before_open.clone(),
+            guard.open_infra_loaded.clone(),
+        )
+    };
+    if !active {
+        // Fallback when called outside `begin_exact_watch` (e.g. unit tests): keep fail-closed scan.
+        return game_use(env, facts);
+    }
+    crate::hotspot::bridge::set_aside_pending(env, |env| {
+        let res = env.with_local_frame(32, |env| -> jni::errors::Result<Option<String>> {
+            let jvmti = match environment(env) {
+                Ok(p) => p,
+                Err(why) => return Ok(Some(format!("loaded classes unread: {why}"))),
+            };
+            let (free, signature, status, get_loader, list) = match (|| unsafe {
+                Ok::<_, String>((
+                    std::mem::transmute::<*const c_void, Deallocate>(jvmti_fn(jvmti, 47)?),
+                    std::mem::transmute::<*const c_void, GetClassSignature>(jvmti_fn(jvmti, 48)?),
+                    std::mem::transmute::<*const c_void, GetClassStatus>(jvmti_fn(jvmti, 49)?),
+                    std::mem::transmute::<*const c_void, GetClassLoader>(jvmti_fn(jvmti, 57)?),
+                    std::mem::transmute::<*const c_void, GetLoadedClasses>(jvmti_fn(jvmti, 78)?),
+                ))
+            })() {
+                Ok(fns) => fns,
+                Err(why) => return Ok(Some(format!("loaded classes unread: {why}"))),
+            };
+            let mut count: jint = 0;
+            let mut classes: *mut jclass = std::ptr::null_mut();
+            let err = unsafe { list(jvmti, &mut count, &mut classes) };
+            if err != 0 || classes.is_null() || count <= 0 {
+                return Ok(Some(format!("GetLoadedClasses failed: {err} ({count})")));
+            }
+            let jni_raw = env.get_raw();
+            let mut found: Option<String> = None;
+            for at in 0..count as usize {
+                let class = unsafe { *classes.add(at) };
+                let mut text: *mut c_char = std::ptr::null_mut();
+                let err = unsafe { signature(jvmti, class, &mut text, std::ptr::null_mut()) };
+                if err != 0 || text.is_null() {
+                    found = Some("a loaded class has an unread signature".into());
+                    break;
+                }
+                let sig = unsafe {
+                    let s = CStr::from_ptr(text).to_string_lossy().into_owned();
+                    free(jvmti, text.cast());
+                    s
+                };
+                let Some(name) = signature_internal_name(&sig) else {
+                    continue;
+                };
+                let mut loader: jobject = std::ptr::null_mut();
+                let err = unsafe { get_loader(jvmti, class, &mut loader) };
+                if err != 0 {
+                    found = Some(format!("class loader unread for {name}: {err}"));
+                    break;
+                }
+                let kind = unsafe {
+                    classify_loader_raw(jni_raw, loader, platform_loader, parent_loader, mod_loader)
+                };
+                if !loader.is_null()
+                    && let Some(del_local) = unsafe { (**jni_raw).DeleteLocalRef }
+                {
+                    unsafe { del_local(jni_raw, loader) };
+                }
+                if classify_class(name, kind, Some(facts)) != ClassOrigin::Outside {
+                    continue;
+                }
+                if kind == LoaderKind::Parent && open_infra_loaded.contains(name) {
+                    continue;
+                }
+                let mut bits: jint = 0;
+                let err = unsafe { status(jvmti, class, &mut bits) };
+                if err != 0 {
+                    found = Some(format!("class status unread for {name}: {err}"));
+                    break;
+                }
+                let initialized = (bits & (INITIALIZED | ERROR)) != 0;
+                match before_open.get(name) {
+                    Some(&was_init) => {
+                        if initialized && !was_init {
+                            found = Some(format!("unclassified class {name} initialized"));
+                            break;
+                        }
+                    }
+                    None => {
+                        let what = if initialized { "initialized" } else { "loaded" };
+                        found = Some(format!("unclassified class {name} {what}"));
+                        break;
+                    }
+                }
+            }
+            unsafe { free(jvmti, classes.cast()) };
+            Ok(found)
+        });
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        res.unwrap_or_else(|e| Some(format!("loaded classes local frame: {e}")))
+    })
 }

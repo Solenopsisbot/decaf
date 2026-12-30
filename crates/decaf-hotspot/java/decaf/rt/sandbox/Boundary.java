@@ -2433,13 +2433,12 @@ public final class Boundary {
                 if (!isStatic && !FileStreams.modelled(receiver)) return counted(owner, name, desc, result);
             } else if (isStatic && owner.equals("org/spongepowered/asm/mixin/Mixins")
                     && (name.equals("addConfiguration") || name.equals("addConfigurations"))) {
-                // P1-1: after Mixins.addConfiguration/addConfigurations runs outside selection,
-                // mark the launch selection uncertain immediately even if no later class loads.
-                Object answer = originalArray.invokeExact(args);
+                // P1-1 / B2: record the late config BEFORE invoking so even if Mixins throws
+                // (e.g. when weaving == null) and the mod catches it, exact_returns still ends.
                 if (decaf.rt.Driver.loader instanceof decaf.rt.ModClassLoader mcl) {
                     mcl.noteLateMixinConfig();
                 }
-                return answer;
+                return originalArray.invokeExact(args);
             } else if (!isStatic && owner.equals("org/spongepowered/asm/mixin/extensibility/IMixinConfig")
                     && name.equals("getTargets") && desc.equals("()Ljava/util/Set;")) {
                 // P2-1: when Decaf left mixins out of the weave (configs.excluded > 0),
@@ -3808,6 +3807,9 @@ public final class Boundary {
 
     /** {@link RealLoads}. Like {@link #initializedByName}, it takes no lock but its own. */
     static native void realLaunchSign(int kind, String what);
+
+    /** Tell the JVMTI class watch which {@link ClassLoader} defines this launch's mod classes. */
+    public static native void registerModLoader(ClassLoader loader);
 
     /**
      * P2-3: whether {@code internal} is in a game or Fabric API package whose real classes live in
