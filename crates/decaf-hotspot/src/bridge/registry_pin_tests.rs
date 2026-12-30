@@ -446,6 +446,9 @@ fn run_fixture(test: &str, shims: Option<&Path>) {
 
         let mut rows = Vec::new();
         let mut twins = Vec::new();
+        // The second write of one key and value is what `MappedRegistry.register` rejects
+        // (`IllegalStateException: Adding duplicate key`): it is counted, never answered.
+        let mut doubled = 0;
         for (registry, parent, tag) in [
             (&own, &own_key, "own"),
             (&static_registry("STRUCTURE_TYPE"), &structure_key, "static"),
@@ -474,6 +477,7 @@ fn run_fixture(test: &str, shims: Option<&Path>) {
                         // A registration made twice is held once.
                         let before = pins();
                         let twice = if route < 2 { 2 } else { 1 };
+                        doubled += twice - 1;
                         let number =
                             register(env, route, lanes, object.as_obj(), operand, kind, twice)
                                 .map_err(|why| format!("{path}: {why}"))?;
@@ -518,7 +522,7 @@ fn run_fixture(test: &str, shims: Option<&Path>) {
                 }
             }
         }
-        assert_eq!(with(|s| s.unknown_count()), 0);
+        assert_eq!(with(|s| s.unknown_count()), doubled as usize);
 
         // Equal and distinct `String`s, by every write and both transports: refused before the
         // host records them, counted nowhere, pinned nowhere.
@@ -556,7 +560,7 @@ fn run_fixture(test: &str, shims: Option<&Path>) {
             }
         }
         assert_eq!(pins(), before);
-        assert_eq!(with(|s| s.unknown_count()), 0);
+        assert_eq!(with(|s| s.unknown_count()), doubled as usize);
         assert_eq!(with(|s| s.backend.host().registrations().len()), written);
 
         // Nothing is held for a registration that was counted, or for a registry that may end.
@@ -576,7 +580,14 @@ fn run_fixture(test: &str, shims: Option<&Path>) {
         }
         let _ = call(env, 0, &null, &[own_object.as_obj(), id.as_obj(), &null]);
         assert_eq!(pins(), before);
-        assert_eq!(with(|s| s.unknown_count()), dropped.len() / 2 + 1);
+        // Counted: the doubled writes; the writes into a registry that may end; the `null`
+        // value; and each write of the one key after the first that the other registry took
+        // (`Adding duplicate key`, which `MappedRegistry.register` throws).
+        let kept = dropped.len() / 2;
+        assert_eq!(
+            with(|s| s.unknown_count()),
+            doubled as usize + kept + 1 + (kept - 1)
+        );
 
         collect(env);
         let mut lost = Vec::new();

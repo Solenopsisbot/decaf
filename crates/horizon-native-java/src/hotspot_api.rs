@@ -2021,8 +2021,7 @@ impl<'host> HostContext<'_, 'host> {
 }
 
 impl HostSession {
-    pub fn new(jar: NativeJar, mut host: StdHost, routes: Arc<Routes>) -> Self {
-        host.watch_vanilla_block_items();
+    pub fn new(jar: NativeJar, host: StdHost, routes: Arc<Routes>) -> Self {
         let backing = Box::new(Backing {
             jar,
             host,

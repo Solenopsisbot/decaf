@@ -5648,10 +5648,7 @@ fn an_items_own_register_blocks_runs_when_it_is_registered() {
         Registry.register(BuiltInRegistries.ITEM, Identifier.fromNamespaceAndPath("entityprobe", "seeds"), seeds);
         RAN.add("registered");
     }
-    static void melon() {
-        if (net.minecraft.world.level.block.Blocks.MELON.asItem() != net.minecraft.world.item.Items.MELON)
-            throw new AssertionError("melon");
-    }"#;
+    "#;
     let run = |body: &str| entity_probe_with(body, "", MEMBERS, "");
 
     let filed = run(r#"
@@ -5663,7 +5660,6 @@ fn an_items_own_register_blocks_runs_when_it_is_registered() {
         add(seeds);
         if (!RAN.equals(java.util.List.of("rows", "registered"))) throw new AssertionError(RAN);
         if (FIRST.asItem() != seeds || SECOND.asItem() != seeds) throw new AssertionError("rows");
-        melon();
     "#);
     assert_eq!(probe_results(&filed), [true], "{filed}");
     assert_eq!(filed["failed"], json!([]), "{filed}");

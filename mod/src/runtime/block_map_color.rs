@@ -79,8 +79,7 @@ impl StdHost {
     }
 }
 
-pub(crate) const BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
-pub(crate) const BEHAVIOUR_DESC: &str = "Lnet/minecraft/world/level/block/state/BlockBehaviour;";
+const BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
 const STATE_BASE: &str = "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
 const STATE: &str = "net/minecraft/world/level/block/state/BlockState";
 const STATE_HOLDER: &str = "net/minecraft/world/level/block/state/StateHolder";

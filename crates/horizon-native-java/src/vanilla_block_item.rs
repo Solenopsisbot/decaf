@@ -1,23 +1,22 @@
-//! `Block.asItem()` of a vanilla block that a mod calls itself (Naturalist's
-//! `Blocks.MELON.asItem()`).
+//! What the host knows of the links between blocks and `BlockItem`s.
 //!
-//! MC 26.3 (javap): the method looks its block up in `Item.BY_BLOCK` on the first call and keeps
-//! the item. `Items.<clinit>` filled the map before the first entrypoint
-//! (`vanilla_block_items.rs`, read from the real game), and `getOrDefault` answers `Items.AIR` for
-//! a block with no row. So the answer is that table's row for as long as nothing replaces it:
-//! - no selected Mixin changes the methods, the map or the field
-//!   ([`StdHost::vanilla_block_items_kept`]);
-//! - no `BlockItem` was built for the vanilla block. Registering one makes it the block's item
+//! `Block.asItem()` of a vanilla block is **counted**: 26.3's method looks the block up in
+//! `Item.BY_BLOCK` and keeps the item in the block's private field `item`, and a selected Mixin on
+//! a `BlockItem` constructor, on a block's `hashCode` or `equals`, or on the field can change what
+//! that gives in ways no gate here proved (three rounds of review found a hole in each). The
+//! table of what `Items.<clinit>` filled (`vanilla_block_items.rs`) answers only the paths that
+//! read it on the integration branch already: a recipe's ingredient, an item stack and the client
+//! frame's item models ([`StdHost::vanilla_block_item_id`]). Those stop as soon as:
+//! - a `BlockItem` was built for the vanilla block. Registering one makes it the block's item
 //!   (Fabric's `BlockItemTracker` calls `registerBlocks`), unless the game had asked before, which
 //!   nothing here knows. So the block counts from the constructor on, registered or not;
-//! - no mod read the map itself, and none registered a `BlockItem` whose class has its own
-//!   `registerBlocks` or `getBlock`: either could write any row. The driver runs a
-//!   `registerBlocks` that only files the mod's own blocks, and then nothing is given up.
+//! - a counted access of one of the links ended [`derived_answers::Derived::BlockItems`] (a write of
+//!   `Block.item` or `BlockItem.block`, a call of `registerBlocks`, a use of the map itself);
+//! - a mod's own code may have written any row, or the map was replaced.
 
 use super::*;
 
 const BLOCK: &str = "Lnet/minecraft/world/level/block/Block;";
-const AS_ITEM: &str = "()Lnet/minecraft/world/item/Item;";
 /// `BlockItem` and every class of 26.3 that extends it.
 const BLOCK_ITEMS: [&str; 10] = [
     "net/minecraft/world/item/BannerItem",
@@ -36,17 +35,12 @@ const BLOCK_ITEMS: [&str; 10] = [
 /// object.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VanillaRows {
-    /// The driver reports every registered item that may write rows itself
-    /// ([`StdHost::doubt_vanilla_block_items`]). The interpreter does not, so it has no answer.
-    watched: bool,
     /// The vanilla blocks a mod built a `BlockItem` for.
     replaced: BTreeSet<String>,
     /// The mod's own blocks a vanilla `BlockItem` class's constructor was given, by object key.
     own_given: BTreeSet<String>,
     /// A mod's own code may have written any row.
     written: bool,
-    /// A mod has the map itself.
-    read: bool,
     /// A store replaced the map, so no row of any block is known, a mod's own included.
     map_replaced: bool,
 }
@@ -87,11 +81,6 @@ impl StdHost {
         }
     }
 
-    /// The driver calls [`Self::doubt_vanilla_block_items`] whenever it must.
-    pub(crate) fn watch_vanilla_block_items(&mut self) {
-        self.vanilla_rows.watched = true;
-    }
-
     /// Any row of `Item.BY_BLOCK` may be written from here on: a mod registers an item of its own
     /// that writes rows itself.
     pub fn doubt_vanilla_block_items(&mut self) {
@@ -126,17 +115,19 @@ impl StdHost {
         self.vanilla_rows_written() || self.vanilla_rows.replaced.contains(block)
     }
 
-    /// A recipe, client frame or direct call must stop using the captured row as soon as
-    /// a constructor or map write could have replaced it. Callers still check their own
-    /// receiver and launch evidence.
+    /// A recipe, an item stack or a client frame must stop using the captured row as soon as a
+    /// constructor, a counted write of a link or a map write could have replaced it. Callers
+    /// still check their own receiver and launch evidence.
     pub(crate) fn vanilla_block_item_id(&self, block: &str) -> Option<&'static str> {
-        if self.vanilla_row_replaced(block) {
+        if self.vanilla_row_replaced(block)
+            || !self.derived_kept(derived_answers::Derived::BlockItems)
+        {
             return None;
         }
         vanilla_block_items::item_id(block)
     }
 
-    /// Note that a mod has the map when `field` is it, or that it replaced the map.
+    /// Note that a mod replaced the map when `field` is it, stored with a `:`.
     ///
     /// The map is a public static final field, so a read of it goes through the shim and is spelled
     /// without a `:`. Only a class tweaker's store is counted with one (`TweakSites.countedField`;
@@ -147,53 +138,12 @@ impl StdHost {
         if field.name == "BY_BLOCK" && field.descriptor == ":Ljava/util/Map;" {
             self.vanilla_rows.map_replaced = true;
         }
-        if field.owner == ITEM_CLASS && field.name == "BY_BLOCK" {
-            self.vanilla_rows.read = true;
-        }
-    }
-
-    /// The item of the vanilla block `receiver`. `None` when a row may have changed, for every
-    /// other receiver and in a client frame, which answers for itself.
-    pub(crate) fn vanilla_as_item(&self, r: &MethodRef, receiver: &Value) -> Option<Value> {
-        if r.name != "asItem"
-            || r.descriptor != AS_ITEM
-            || self.in_client_frame()
-            || !self.vanilla_rows.watched
-            || self.vanilla_rows.read
-            || !self.derived_kept(derived_answers::Derived::BlockItems)
-            || self.is_neoforge_game_classes()
-        {
-            return None;
-        }
-        let block = vanilla_block(receiver)?;
-        let item = self.vanilla_block_item_id(block)?;
-        // An entry of a mod's own under one of the two names.
-        let kept = self
-            .observed_registry_entry("minecraft:block", block)
-            .is_none()
-            && self
-                .observed_registry_entry("minecraft:item", item)
-                .is_none()
-            && self.vanilla_block_items_kept();
-        kept.then(|| game_object::server_value(format!("game/item/{item}")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn as_item(host: &StdHost, block: &str) -> Option<Value> {
-        let method = MethodRef {
-            owner: BLOCK_CLASS.into(),
-            name: "asItem".into(),
-            descriptor: AS_ITEM.into(),
-        };
-        host.vanilla_as_item(
-            &method,
-            &game_object::server_value(format!("game/block/{block}")),
-        )
-    }
 
     fn block_item(host: &mut StdHost, block: Value) {
         let init = MethodRef {
@@ -202,6 +152,14 @@ mod tests {
             descriptor: "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V".into(),
         };
         host.note_block_item_blocks(&init, &[block, Value::Ref(None)]);
+    }
+
+    fn as_item_call() -> MethodRef {
+        MethodRef {
+            owner: BLOCK_CLASS.into(),
+            name: "asItem".into(),
+            descriptor: "()Lnet/minecraft/world/item/Item;".into(),
+        }
     }
 
     #[test]
@@ -226,6 +184,53 @@ mod tests {
         assert_eq!(id(&host, &item).as_deref(), Some("minecraft:apple"));
     }
 
+    /// A counted write of `Block.item` or `BlockItem.block` ends what a recipe, an item stack or a
+    /// client frame reads from the link, for a vanilla block and for a mod's own.
+    #[test]
+    fn a_counted_write_of_a_link_ends_every_answer_read_from_it() {
+        let stone = game_object::server_value("game/block/minecraft:stone".into());
+        let own = Value::Host(HostRef::new(HostKind::JarObject, "demo/Block#1".to_owned()));
+        let item = game_object::server_value("game/item/minecraft:apple".into());
+        let id = crate::recipe_models::resolve_item_id;
+        for (owner, name, descriptor) in [
+            (BLOCK_CLASS, "item", ":Lnet/minecraft/world/item/Item;"),
+            (
+                "net/minecraft/world/item/BlockItem",
+                "block",
+                ":Lnet/minecraft/world/level/block/Block;",
+            ),
+        ] {
+            let mut host = StdHost::new();
+            host.constructed_blocks.insert("demo/Block#1".to_owned());
+            host.block_items
+                .insert("demo/Block#1".to_owned(), item.clone());
+            assert_eq!(id(&host, &stone).as_deref(), Some("minecraft:stone"));
+            assert_eq!(id(&host, &own).as_deref(), Some("minecraft:apple"));
+            assert_eq!(
+                host.resolve_host_item_like_impl(&own),
+                Some(item.clone()),
+                "{name}"
+            );
+            host.note_state_access(&MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            });
+            assert_eq!(id(&host, &stone), None, "{name}");
+            assert_eq!(id(&host, &own), None, "{name}");
+            assert_eq!(host.resolve_host_item_like_impl(&own), None, "{name}");
+            assert_eq!(host.resolve_host_item_like_impl(&stone), None, "{name}");
+        }
+    }
+
+    /// Nothing answers `Block.asItem()` of a vanilla block: the call is counted.
+    #[test]
+    fn a_vanilla_blocks_as_item_is_not_answered() {
+        let mut host = StdHost::new();
+        let stone = game_object::server_value("game/block/minecraft:stone".into());
+        assert_eq!(host.item_like_call(&as_item_call(), &stone, &[]), None);
+    }
+
     #[test]
     fn a_replaced_map_ends_every_row_and_a_read_does_not() {
         let block = Value::Host(HostRef::new(HostKind::JarObject, "demo/Block#1".to_owned()));
@@ -236,7 +241,6 @@ mod tests {
             descriptor: descriptor.into(),
         };
         let mut host = StdHost::new();
-        host.watch_vanilla_block_items();
         host.constructed_blocks.insert("demo/Block#1".to_owned());
         host.block_items
             .insert("demo/Block#1".to_owned(), item.clone());
@@ -254,7 +258,6 @@ mod tests {
             assert!(!stored.block_has_no_item(&unfiled), "{owner}");
             assert_eq!(stored.resolve_host_item_like_impl(&block), None, "{owner}");
             assert!(stored.vanilla_row_replaced("minecraft:stone"), "{owner}");
-            assert_eq!(as_item(&stored, "minecraft:stone"), None, "{owner}");
         }
 
         // A reflective replacement, which names neither the map nor its class.
@@ -267,7 +270,7 @@ mod tests {
         let as_item_call = MethodRef {
             owner: "net/minecraft/world/level/ItemLike".into(),
             name: "asItem".into(),
-            descriptor: AS_ITEM.into(),
+            descriptor: "()Lnet/minecraft/world/item/Item;".into(),
         };
         assert_eq!(
             host.item_like_call(&as_item_call, &filed, &[]),
@@ -280,32 +283,16 @@ mod tests {
     }
 
     #[test]
-    fn a_row_is_answered_only_while_nothing_may_have_replaced_it() {
-        let item = |id: &str| Some(game_object::server_value(format!("game/item/{id}")));
+    fn a_row_is_used_only_while_nothing_may_have_replaced_it() {
         let mut host = StdHost::new();
-        assert_eq!(as_item(&host, "minecraft:melon"), None);
-        host.watch_vanilla_block_items();
-        assert_eq!(as_item(&host, "minecraft:melon"), item("minecraft:melon"));
-        assert_eq!(
-            as_item(&host, "minecraft:wall_torch"),
-            item("minecraft:torch")
-        );
-        assert_eq!(as_item(&host, "minecraft:water"), item("minecraft:air"));
-        assert_eq!(as_item(&host, "demo:melon"), None);
-
         let melon = game_object::server_value("game/block/minecraft:melon".into());
+        let id = crate::recipe_models::resolve_item_id;
+        assert_eq!(id(&host, &melon).as_deref(), Some("minecraft:melon"));
         block_item(&mut host, melon.clone());
-        assert_eq!(as_item(&host, "minecraft:melon"), None);
+        assert_eq!(id(&host, &melon), None);
         assert_eq!(host.resolve_host_item_like_impl(&melon), None);
-        assert_eq!(as_item(&host, "minecraft:stone"), item("minecraft:stone"));
-
-        let mut read = host.clone();
-        read.note_block_item_map_read(&MethodRef {
-            owner: ITEM_CLASS.into(),
-            name: "BY_BLOCK".into(),
-            descriptor: "Ljava/util/Map;".into(),
-        });
-        assert_eq!(as_item(&read, "minecraft:stone"), None);
+        let stone = game_object::server_value("game/block/minecraft:stone".into());
+        assert_eq!(id(&host, &stone).as_deref(), Some("minecraft:stone"));
 
         // A mod's own block given to any of vanilla's constructors may have that item.
         let door = Value::Host(HostRef::new(
@@ -322,10 +309,10 @@ mod tests {
             name: "item".into(),
             descriptor: "Lnet/minecraft/world/item/Item;".into(),
         });
-        assert_eq!(as_item(&written, "minecraft:stone"), None);
+        assert_eq!(id(&written, &stone), None);
 
         // A block nothing is known about may be any of vanilla's.
         block_item(&mut host, Value::Ref(None));
-        assert_eq!(as_item(&host, "minecraft:stone"), None);
+        assert_eq!(id(&host, &stone), None);
     }
 }

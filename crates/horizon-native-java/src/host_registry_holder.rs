@@ -1159,6 +1159,11 @@ fn registry_call(
     if host.simple_registry(registry).is_some() && !host.is_simple_registry(receiver) {
         return Some(host.unknown_host_call(r));
     }
+    // A counted access of a holder's `value` or `key`, or of a registry's maps, may have changed
+    // what every look-up answers (`derived_answers.rs`).
+    if !host.derived_kept(crate::derived_answers::Derived::ItemEntries) {
+        return Some(host.unknown_host_call(r));
+    }
     if let Some(answer) = crate::facade_server::built_in_query(host, registry, r, args) {
         return Some(answer);
     }
@@ -1833,6 +1838,18 @@ pub(crate) fn instance_call(
         return Some(answer);
     }
     let parts = parts(receiver)?;
+    // What a holder answers is derived from its `value` and `key`: a counted access of either may
+    // have changed them (`derived_answers.rs`).
+    if !host.derived_kept(crate::derived_answers::Derived::ItemEntries)
+        && !matches!(
+            (r.name.as_str(), r.descriptor.as_str()),
+            ("getClass", "()Ljava/lang/Class;")
+                | ("equals", "(Ljava/lang/Object;)Z")
+                | ("hashCode", "()I")
+        )
+    {
+        return Some(host.unknown_host_call(r));
+    }
     // Inherited Object members use this host kind's fixed class and identity
     // methods in StdHost's common dispatch.
     if matches!(
@@ -2549,6 +2566,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `MappedRegistry.register` rejects an object that is already registered
+    /// (`IllegalStateException: Adding duplicate value`) and an occupied key, before it records
+    /// anything. A registry the host does not model that throw for counts the second call and
+    /// records no row (review D8b: a Fabric particle type registered under two ids).
+    #[test]
+    fn a_registered_object_or_key_registers_again_only_as_a_counted_call() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let particles = crate::host_registry::registry("minecraft:particle_type");
+        let register = method(
+            "register",
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let id = |path| crate::host_ids::identifier("demo", path);
+        let one = Value::Host(HostRef::new(HostKind::JarObject, "demo/Particle#01"));
+        let two = Value::Host(HostRef::new(HostKind::JarObject, "demo/Particle#02"));
+        let registered = host
+            .invoke(&register, &[particles.clone(), id("spark"), one.clone()])
+            .unwrap();
+        assert_eq!(registered, one);
+        assert_eq!(host.unknown_host_call_count(), 0);
+        let rows = host.registrations().len();
+        // The same object under another id, and another object under the same id.
+        for (path, value) in [("spark2", &one), ("spark", &two)] {
+            let before = host.unknown_host_call_count();
+            let args = [particles.clone(), id(path), value.clone()];
+            assert!(
+                matches!(
+                    host.invoke(&register, &args),
+                    Err(NativeError::UnknownHostCall(_))
+                ),
+                "{path}"
+            );
+            assert_eq!(host.unknown_host_call_count(), before + 1, "{path}");
+            assert_eq!(host.registrations().len(), rows, "{path} recorded a row");
+        }
+        // A fresh object under a fresh id is still answered.
+        let fresh = host
+            .invoke(&register, &[particles, id("spark3"), two.clone()])
+            .unwrap();
+        assert_eq!(fresh, two);
     }
 
     /// `Registry.register(registry, id, null)`, by every overload: 26.3's

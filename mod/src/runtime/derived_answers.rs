@@ -15,7 +15,7 @@
 //!
 //! Some state has a mechanism of its own, older than this one, which the answers ask as well:
 //! `vanilla_block_item.rs` (what a new `BlockItem` files), `block_properties_exposed` (a block's
-//! builder, [`Derived::Builders`] here), `note_holder_rebinding` and a mod's own registry entry.
+//! builder, read by the answers that copy one), `note_holder_rebinding` and a mod's own registry entry.
 //!
 //! What this does not see: code of a mod that never ran because an earlier refusal threw past it,
 //! and a mod's Mixin, which is the question of `game_mixin_gate.rs`.
@@ -26,24 +26,23 @@ use crate::runtime::mixin_handlers::{self, Role, Selector};
 /// The answers, by the state they are derived from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Derived {
-    /// `Block.asItem()` of a vanilla block, and that a mod's block has no row in `Item.BY_BLOCK`.
+    /// The rows a recipe, an item stack or a client frame reads from `Block.item` and
+    /// `BlockItem.block` for a vanilla block, a mod's block's own item, and that a mod's block has
+    /// no row in `Item.BY_BLOCK`.
     BlockItems,
     /// `ITEM.byNameCodec()` and the names in `Ingredient.CODEC`.
     ItemEntries,
     /// `Ingredient.CODEC`, both ways.
     Ingredients,
-    /// `Block.defaultMapColor()`.
-    Builders,
     /// The potion's `Item.craftingRemainingItem`, for BCLib's accessor.
     PotionRemainder,
 }
 
 impl Derived {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 4] = [
         Self::BlockItems,
         Self::ItemEntries,
         Self::Ingredients,
-        Self::Builders,
         Self::PotionRemainder,
     ];
 
@@ -135,16 +134,6 @@ const ROWS: &[(Derived, &[Member])] = &[
             Member::Field("values", "Lnet/minecraft/core/HolderSet;"),
             Member::FieldOf(DIRECT_SET, "contents"),
             Member::FieldOf(DIRECT_SET, "contentsSet"),
-        ],
-    ),
-    (
-        Derived::Builders,
-        &[
-            // The color is asked of the block's default state.
-            Member::Field(
-                "defaultBlockState",
-                "Lnet/minecraft/world/level/block/state/BlockState;",
-            ),
         ],
     ),
 ];

@@ -897,25 +897,6 @@ impl Selection {
         copies.find_map(|copy| self.chain_blocker(copy, touches, depth))
     }
 
-    /// Whether no Mixin of the launch can be missing from the selection, on any target.
-    fn whole(&self) -> bool {
-        self.incomplete.is_empty() && self.unlisted.is_empty() && !self.late.load(Ordering::Relaxed)
-    }
-
-    /// Why `m` stops an answer that every selected Mixin must leave alone: `touches`, or a class
-    /// nothing was read of ([`Self::chain_blocker`]).
-    fn mixin_blocker(
-        &self,
-        m: &SelectedMixin,
-        touches: &dyn Fn(&SelectedMixin) -> Option<String>,
-    ) -> Option<String> {
-        if m.empty_mixin_chain {
-            touches(m)
-        } else {
-            self.chain_blocker(m, touches, 8)
-        }
-    }
-
     /// The weaver's rows, or their targets, that the selection lacks: a config a plugin added
     /// while Mixin selected, for one, which no jar declares. The selection then misses a Mixin
     /// real Fabric applies, so nothing may be answered from it.
@@ -970,7 +951,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v35");
+        sink(b"game-mixin-selection-v36");
         crate::inert_initializers::feed_cache_schema(&mut sink);
         crate::item_constructors::feed_cache_schema(&mut sink);
         crate::facade_resource_manager::feed_cache_schema(&mut sink);
@@ -2751,181 +2732,6 @@ fn leaves_block_properties(m: &SelectedMixin, class: &str) -> bool {
         })
 }
 
-/// The fields that tie a block to its item: `Block.item`, `BlockItem.block` and
-/// `StandingAndWallBlockItem.wallBlock`.
-fn is_block_item_link(name: &str, descriptor: &str) -> bool {
-    matches!(
-        (name, descriptor),
-        ("item", "Lnet/minecraft/world/item/Item;")
-            | (
-                "block" | "wallBlock",
-                "Lnet/minecraft/world/level/block/Block;"
-            )
-    )
-}
-
-/// Whether `member` stores one of [`is_block_item_link`], by name or through a setter.
-fn sets_block_item_link(s: &MixinSummary, member: &MemberSummary) -> bool {
-    let link_class = |owner: &str| {
-        owner == crate::BLOCK_CLASS || crate::vanilla_block_item::is_vanilla_block_item_class(owner)
-    };
-    if member.role == Role::Accessor {
-        return member.descriptor.ends_with(")V")
-            && s.targets.iter().any(|t| link_class(t))
-            && member.selectors.iter().any(|selector| {
-                ["item", "block", "wallBlock"]
-                    .iter()
-                    .any(|name| selector.may_select(name))
-            });
-    }
-    member.effects.writes.iter().any(|f| {
-        is_block_item_link(&f.name, &f.descriptor)
-            && match &f.owner {
-                Owner::Target => s.targets.iter().any(|t| link_class(t)),
-                Owner::Class(owner) => link_class(owner),
-            }
-    })
-}
-
-/// Whether `member` reaches `Item.BY_BLOCK` or runs one of the game's writers of it.
-fn may_write_rows(s: &MixinSummary, member: &MemberSummary) -> bool {
-    let e = &member.effects;
-    e.reads
-        .iter()
-        .chain(&e.writes)
-        .any(|f| f.name == "BY_BLOCK")
-        || e.calls.iter().any(|c| {
-            let owner = match &c.owner {
-                Owner::Target => s.targets.first().map_or("", String::as_str),
-                Owner::Class(owner) => owner,
-            };
-            matches!(c.name.as_str(), "registerBlocks")
-                || owner == "net/minecraft/world/item/Items"
-                    && matches!(c.name.as_str(), "registerBlock" | "registerItem")
-                || c.name == "<init>"
-                    && crate::vanilla_block_item::is_vanilla_block_item_class(owner)
-        })
-}
-
-/// Whether `member` is a handler that is given a `ServerLevel`: no level exists before the last
-/// entrypoint has returned, so it has not run while one does.
-fn needs_server_level(member: &MemberSummary) -> bool {
-    matches!(member.role, Role::Injector(_))
-        && member
-            .descriptor
-            .contains("Lnet/minecraft/server/level/ServerLevel;")
-}
-
-/// Whether `member` is a handler that is given the builder of the client's built-in block models.
-/// Its constructor is private, and only `createBlockModels(BlockColors)` calls it (javap of 26.3).
-/// `Minecraft.<init>` makes the block colors, and the model manager that uses them, long after
-/// Fabric's hook has run the entrypoints. So the handler has not run while one does, unless a mod
-/// calls `createBlockModels` itself ([`BLOCK_MODELS`]).
-fn needs_block_models(member: &MemberSummary) -> bool {
-    matches!(member.role, Role::Injector(_))
-        && member
-            .descriptor
-            .contains("Lnet/minecraft/client/renderer/block/BuiltInBlockModels$Builder;")
-}
-
-/// The call that makes the builder of [`needs_block_models`].
-const BLOCK_MODELS: (&str, &str, &str) = (
-    "net/minecraft/client/renderer/block/BuiltInBlockModels",
-    "createBlockModels",
-    "(Lnet/minecraft/client/color/block/BlockColors;)Ljava/util/Map;",
-);
-
-/// Whether `member` is given a `Level`: none exists before the last entrypoint has returned, so
-/// the member has not run while an entrypoint does.
-fn needs_level(member: &MemberSummary) -> bool {
-    member.descriptor.split(')').next().is_some_and(|params| {
-        params.contains("Lnet/minecraft/server/level/ServerLevel;")
-            || params.contains("Lnet/minecraft/world/level/Level;")
-    })
-}
-
-/// Whether the walk did not bound what the member does: it was cut, reaches something it does not
-/// name, or calls code it could not follow.
-fn unfollowed(e: &mixin_handlers::Effects) -> bool {
-    e.cut || e.reflective() || !e.opaque.is_empty()
-}
-
-/// Why `m` may give a block's stored builder another map color, or `None`: every member that can
-/// run before a level exists was followed to the end, none both gets at such a builder (it reads
-/// the field or is handed one) and sets a color, and none stores a builder.
-/// Code that only colors builders of its own (Snow! Real Magic!'s blocks) is no reason.
-/// An unreadable class is the caller's question ([`Selection::mixin_blocker`]).
-fn recolors_builders(m: &SelectedMixin) -> Option<String> {
-    const SETTERS: [&str; 4] = ["mapColor", "of", "ofFullCopy", "ofLegacyCopy"];
-    let s = &*m.summary;
-    let block_target = s
-        .targets
-        .iter()
-        .any(|target| target.starts_with("net/minecraft/world/level/block/"));
-    let builder = |owner: &Owner| match owner {
-        Owner::Target => s
-            .targets
-            .iter()
-            .any(|target| target == crate::BLOCK_PROPERTIES_CLASS),
-        Owner::Class(owner) => owner == crate::BLOCK_PROPERTIES_CLASS,
-    };
-    // A static method of a mod's own that was followed shows what it does in the same sets
-    // (Farmer's Delight's `ModBlocks.feastProperties()`), so its result is no way to a block's.
-    let followed = |e: &mixin_handlers::Effects, c: &CallKey| {
-        const INVOKESTATIC: u8 = 184;
-        matches!(&c.owner, Owner::Class(owner)
-            if c.opcode == INVOKESTATIC
-                && !owner.starts_with("net/minecraft/")
-                && !e.opaque.iter().any(|why| why.contains(owner.as_str())))
-    };
-    let got = |e: &mixin_handlers::Effects| {
-        e.reads
-            .iter()
-            .any(|f| f.descriptor == crate::BLOCK_PROPERTIES_DESC)
-            || e.calls.iter().any(|c| {
-                c.descriptor
-                    .rsplit_once(')')
-                    .is_some_and(|(_, result)| result == crate::BLOCK_PROPERTIES_DESC)
-                    && !builder(&c.owner)
-                    && !followed(e, c)
-            })
-    };
-    s.members.iter().find_map(|member| {
-        let e = &member.effects;
-        let names = |names: &[&str]| {
-            member
-                .selectors
-                .iter()
-                .any(|s| names.iter().any(|name| s.may_select(name)))
-        };
-        let recolors = match member.role {
-            Role::Shadow | Role::Invoker => false,
-            Role::Accessor => {
-                block_target
-                    && member.descriptor.ends_with(")V")
-                    && names(&["mapColor", "properties"])
-            }
-            _ if needs_level(member) => false,
-            _ => {
-                // Only a block class's constructor and `properties()` are given a block's.
-                let handed = member.descriptor.contains(crate::BLOCK_PROPERTIES_DESC)
-                    || block_target && names(&["<init>", "properties"]);
-                let colors = e
-                    .calls
-                    .iter()
-                    .any(|c| builder(&c.owner) && SETTERS.contains(&c.name.as_str()))
-                    || e.writes.iter().any(|f| builder(&f.owner));
-                unfollowed(e)
-                    || e.writes
-                        .iter()
-                        .any(|f| f.descriptor == crate::BLOCK_PROPERTIES_DESC)
-                    || colors && (handed || got(e))
-            }
-        };
-        recolors.then(|| format!("{:?} {}", member.role, member.name))
-    })
-}
-
 /// Whether `member` may have code in, or in place of, `owner.name(descriptor)`
 /// ([`StdHost::game_method_unselected`]).
 pub(crate) fn may_run_in(
@@ -4064,6 +3870,25 @@ impl StdHost {
             .any(|a| a.mixin == mixin && a.name == name && a.descriptor == descriptor)
     }
 
+    /// [`Self::game_method_exact`] for the item method `name(descriptor)` of an item of any class:
+    /// on `Item` and on every other class of the item package a selected Mixin targets (or may
+    /// target: an incomplete one), because a mod's item inherits the method from one of them and
+    /// a Mixin there may give it an override. `Absent`: true; `Pending`: false.
+    pub(crate) fn game_item_method_exact(&self, name: &str, descriptor: &str) -> bool {
+        match &*self.game_mixins {
+            GameMixins::Absent => true,
+            GameMixins::Pending => false,
+            GameMixins::Selected(selection) => std::iter::once(crate::ITEM_CLASS)
+                .chain(
+                    selection
+                        .type_targets()
+                        .map(String::as_str)
+                        .filter(|target| target.starts_with("net/minecraft/world/item/")),
+                )
+                .all(|class| self.game_method_exact(class, name, descriptor)),
+        }
+    }
+
     /// Whether no selected game Mixin on `owner` may run in, replace or reshape
     /// `owner.name(descriptor)`, nor change its receivers' fields from a constructor
     /// (module docs). `Absent`: true; `Pending`: false.
@@ -5057,224 +4882,6 @@ impl StdHost {
         false
     }
 
-    /// Whether every selected Mixin leaves `Block.asItem()` of a vanilla block what 26.3 makes it
-    /// (javap): `Item.byBlock(this)`, a look-up in `Item.BY_BLOCK`, kept in the block's private
-    /// field `item`. The rows are the ones `Items.<clinit>` puts with `BlockItem.registerBlocks`.
-    /// So no Mixin may have code in one of these methods or in `Items`, store the field, or name
-    /// the map, and none may give a block class its own `asItem`. A handler that is given a
-    /// `ServerLevel` may name the map: no level exists before the last entrypoint has returned. So
-    /// may one that is given the client's block model builder, until a mod asks for those models.
-    /// What a mod's own code puts in the map is not asked here (`vanilla_block_item.rs`).
-    /// `Absent`: true; `Pending`: false.
-    pub(crate) fn vanilla_block_items_kept(&self) -> bool {
-        const ITEM: &str = crate::ITEM_CLASS;
-        const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
-        const REGISTER: &str = "(Ljava/util/Map;Lnet/minecraft/world/item/Item;)V";
-        const AS_ITEM: &str = "()Lnet/minecraft/world/item/Item;";
-        const BLOCK_CLASSES: &str = "net/minecraft/world/level/block/";
-        let selection = match &*self.game_mixins {
-            GameMixins::Absent => return true,
-            GameMixins::Pending => return false,
-            GameMixins::Selected(selection) => selection,
-        };
-        let none = |_: &str| false;
-        let (owner, name, descriptor) = BLOCK_MODELS;
-        let models_asked = crate::Host::counted_unknown_method_calls(
-            self,
-            &MethodRef {
-                owner: owner.into(),
-                name: name.into(),
-                descriptor: descriptor.into(),
-            },
-        ) != 0;
-        let names_map = |m: &SelectedMixin| {
-            m.summary
-                .members
-                .iter()
-                .find_map(|member| {
-                    let why = if member.role == Role::Accessor
-                        && member.selectors.iter().any(|s| s.may_select("BY_BLOCK"))
-                        && m.summary.targets.iter().any(|target| target == ITEM)
-                    {
-                        "reads the map"
-                    } else if sets_block_item_link(&m.summary, member) {
-                        "may set a block-item link"
-                    } else if needs_server_level(member)
-                        || needs_block_models(member) && !models_asked
-                        || matches!(member.role, Role::Shadow | Role::Accessor | Role::Invoker)
-                    {
-                        return None;
-                    } else if unfollowed(&member.effects) {
-                        "was not followed to the end"
-                    } else if may_write_rows(&m.summary, member) {
-                        "may write the map"
-                    } else {
-                        return None;
-                    };
-                    Some(format!("{} {why}", member.name))
-                })
-                .or_else(|| {
-                    m.summary
-                        .mutable
-                        .iter()
-                        .any(|(name, descriptor)| is_block_item_link(name, descriptor))
-                        .then(|| "it makes a block-item link mutable".to_owned())
-                        .filter(|_| {
-                            m.summary.targets.iter().any(|t| {
-                                t == ITEM
-                                    || t == crate::BLOCK_CLASS
-                                    || crate::vanilla_block_item::is_vanilla_block_item_class(t)
-                            })
-                        })
-                })
-        };
-        [
-            (
-                ITEM,
-                "byBlock",
-                "(Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/world/item/Item;",
-            ),
-            (BLOCK_ITEM, "registerBlocks", REGISTER),
-            (
-                BLOCK_ITEM,
-                "getBlock",
-                "()Lnet/minecraft/world/level/block/Block;",
-            ),
-            (
-                "net/minecraft/world/item/StandingAndWallBlockItem",
-                "registerBlocks",
-                REGISTER,
-            ),
-        ]
-        .into_iter()
-        .all(|(owner, name, descriptor)| self.game_method_untouched(owner, name, descriptor, &none))
-            && self.game_static_final_kept(ITEM, "BY_BLOCK", "Ljava/util/Map;")
-            && self.game_member_untouched("net/minecraft/world/item/Items", "<clinit>()V", &|_| {
-                Some("a Mixin on it".to_owned())
-            })
-            && self.game_member_untouched(crate::BLOCK_CLASS, "item", &|m| {
-                m.summary
-                    .members
-                    .iter()
-                    .find(|member| {
-                        member
-                            .effects
-                            .may_write("item", "Lnet/minecraft/world/item/Item;")
-                            || member.role == Role::Accessor
-                                && member.descriptor.ends_with(")V")
-                                && member.selectors.iter().any(|s| s.may_select("item"))
-                    })
-                    .map(|member| format!("{} may store it", member.name))
-            })
-            && selection
-                .by_target
-                .keys()
-                .filter(|target| target.starts_with(BLOCK_CLASSES))
-                .all(|target| self.game_method_untouched(target, "asItem", AS_ITEM, &none))
-            && selection.whole()
-            && selection.by_target.values().flatten().all(|m| {
-                match selection.mixin_blocker(m, &names_map) {
-                    Some(why) => {
-                        let map = format!("{ITEM}.BY_BLOCK");
-                        self.note_refused(selection, &map, &m.summary.mixin, &why);
-                        false
-                    }
-                    None => true,
-                }
-            })
-    }
-
-    /// Whether every selected Mixin leaves `defaultMapColor()` of the vanilla block `id` the color
-    /// its builder was given in `Blocks.<clinit>` (`vanilla_map_colors.rs`).
-    ///
-    /// The color is set by the `mapColor` methods of the block's builder or copied from another
-    /// block's (`ofFullCopy`, `X.defaultMapColor()`), so no handler in `Blocks` may choose one for
-    /// any block, and every other one there must leave this block's registration alone
-    /// ([`keeps_block_class`]). No Mixin on a block class may name a color of a builder, store a
-    /// builder or give the class its own answer, none may change the builder's own methods, and
-    /// the constants are vanilla's. `Absent`: true; `Pending`: false.
-    pub(crate) fn vanilla_map_color_kept(&self, id: &str) -> bool {
-        use crate::vanilla_map_colors::{DEFAULT_MAP_COLOR, MAP_COLOR};
-        const BLOCK_CLASSES: &str = "net/minecraft/world/level/block/";
-        const HELPERS: [&str; 3] = [
-            "waterloggedMapColor",
-            "logProperties",
-            "netherStemProperties",
-        ];
-        let selection = match &*self.game_mixins {
-            GameMixins::Absent => return !self.linked_classes.contains_key(BLOCKS_CLASS),
-            GameMixins::Pending => return false,
-            GameMixins::Selected(selection) => selection,
-        };
-        // The blocks of a color collection have no constant of their own. No handler may then
-        // name anything but another constant.
-        let field = crate::vanilla_blocks::id_field(id).unwrap_or_default();
-        let none = |_: &str| false;
-        let builder = |params: &str| format!("({params}){}", crate::BLOCK_PROPERTIES_DESC);
-        !self.linked_classes.contains_key(BLOCKS_CLASS)
-            && selection.complete(BLOCKS_CLASS)
-            && selection.on(BLOCKS_CLASS).iter().all(|m| {
-                keeps_block_class(m, field)
-                    && m.summary.members.iter().all(|member| {
-                        !reaches_block_properties(&m.summary, member, false)
-                            && !member
-                                .selectors
-                                .iter()
-                                .any(|s| HELPERS.iter().any(|name| s.may_select(name)))
-                    })
-            })
-            && selection
-                .by_target
-                .keys()
-                .filter(|target| target.starts_with(BLOCK_CLASSES))
-                .all(|target| {
-                    selection.complete(target)
-                        && self.game_method_untouched(
-                            target,
-                            DEFAULT_MAP_COLOR.0,
-                            DEFAULT_MAP_COLOR.1,
-                            &none,
-                        )
-                })
-            && selection.whole()
-            && selection.by_target.values().flatten().all(|m| {
-                let why = selection.mixin_blocker(m, &recolors_builders);
-                if let Some(why) = &why {
-                    let what = "defaultMapColor of a vanilla block";
-                    self.note_refused(selection, what, &m.summary.mixin, why);
-                }
-                why.is_none()
-            })
-            && [
-                ("mapColor", builder("Lnet/minecraft/world/item/DyeColor;")),
-                ("mapColor", builder(&format!("L{MAP_COLOR};"))),
-                ("mapColor", builder("Ljava/util/function/Function;")),
-                (
-                    "ofFullCopy",
-                    builder(crate::block_map_color::BEHAVIOUR_DESC),
-                ),
-                (
-                    "ofLegacyCopy",
-                    builder(crate::block_map_color::BEHAVIOUR_DESC),
-                ),
-            ]
-            .iter()
-            .all(|(name, descriptor)| {
-                self.game_method_untouched(crate::BLOCK_PROPERTIES_CLASS, name, descriptor, &none)
-            })
-            && self.game_field_untouched(
-                crate::block_map_color::BEHAVIOUR,
-                "properties",
-                crate::BLOCK_PROPERTIES_DESC,
-            )
-            && self.game_field_untouched(
-                crate::BLOCK_PROPERTIES_CLASS,
-                "mapColor",
-                "Ljava/util/function/Function;",
-            )
-            && self.map_colors_kept()
-    }
-
     /// Whether each `MapColor` constant is vanilla's: no selected Mixin on the class may change a
     /// static. `Absent`: true; `Pending`: false.
     pub(crate) fn map_colors_kept(&self) -> bool {
@@ -5297,17 +4904,6 @@ impl StdHost {
                 .find(|m| m.summary.mixin == mixin)
                 .map(|m| m.summary.clone()),
             _ => None,
-        }
-    }
-
-    /// Say once per launch why `what` is counted under `mixin`.
-    fn note_refused(&self, selection: &Selection, what: &str, mixin: &str, why: &str) {
-        let first = selection
-            .refused
-            .lock()
-            .is_ok_and(|mut refused| refused.insert(format!("{what} {mixin}")));
-        if first {
-            eprintln!("decaf: game mixin gate: {what} counted under {mixin}: {why}");
         }
     }
 
@@ -5589,6 +5185,22 @@ mod tests {
         (
             "com/llamalad7/mixinextras/expression/Expression.java",
             "package com.llamalad7.mixinextras.expression; public @interface Expression { String[] value(); }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/ModifyVariable.java",
+            "package org.spongepowered.asm.mixin.injection; public @interface ModifyVariable { String[] method() default {}; At at(); int index() default -1; }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/ModifyConstant.java",
+            "package org.spongepowered.asm.mixin.injection; public @interface ModifyConstant { String[] method() default {}; Constant[] constant(); }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/Constant.java",
+            "package org.spongepowered.asm.mixin.injection; public @interface Constant { int intValue() default 0; }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/Redirect.java",
+            "package org.spongepowered.asm.mixin.injection; public @interface Redirect { String[] method() default {}; At at(); }",
         ),
         (
             "demo/Absent.java",
@@ -9115,293 +8727,6 @@ mod tests {
         }
     }
 
-    /// Which Mixins leave `Block.asItem()` of a vanilla block the row `Items.<clinit>` wrote.
-    #[test]
-    fn vanilla_block_items_survive_mixins_off_the_rows() {
-        const BLOCK_ITEM: &str = "net.minecraft.world.item.BlockItem";
-        const ITEM: &str = "net.minecraft.world.item.Item";
-        const BLOCK: &str = "net.minecraft.world.level.block.Block";
-        const LEVEL: &str = "net.minecraft.server.level.ServerLevel";
-        const MODELS: &str = "net.minecraft.client.renderer.block.BuiltInBlockModels";
-        let map = "@Shadow @Final public static java.util.Map BY_BLOCK;";
-        let head = |method: &str| {
-            format!(
-                "public class NAME {{ @Inject(method = \"{method}\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {{}} }}"
-            )
-        };
-        let rows: Vec<(&str, &str, String, bool)> = vec![
-            ("RowsHover", ITEM, head("appendHoverText"), true),
-            ("RowsPlace", BLOCK_ITEM, head("place"), true),
-            ("RowsDrop", BLOCK, head("popResource"), true),
-            (
-                "RowsLevelRead",
-                ITEM,
-                format!(
-                    "public class NAME {{ {map} @Inject(method = \"use\", at = @At(\"HEAD\")) private void hook({LEVEL} level, CallbackInfo ci) {{ BY_BLOCK.clear(); }} }}"
-                ),
-                true,
-            ),
-            (
-                "RowsRead",
-                ITEM,
-                format!(
-                    "public class NAME {{ {map} @Inject(method = \"use\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {{ BY_BLOCK.clear(); }} }}"
-                ),
-                false,
-            ),
-            (
-                "RowsModels",
-                MODELS,
-                format!(
-                    "public class NAME {{ @Inject(method = \"addDefaults\", at = @At(\"TAIL\")) private static void hook({MODELS}.Builder builder, CallbackInfo ci) {{ {ITEM}.BY_BLOCK.clear(); }} }}"
-                ),
-                true,
-            ),
-            (
-                "RowsModelsRead",
-                MODELS,
-                format!(
-                    "public class NAME {{ @Inject(method = \"addDefaults\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) {{ {ITEM}.BY_BLOCK.clear(); }} }}"
-                ),
-                false,
-            ),
-            (
-                "RowsAccessor",
-                ITEM,
-                "public interface NAME { @Accessor(\"BY_BLOCK\") static java.util.Map demo$map() { throw new AssertionError(); } }".into(),
-                false,
-            ),
-            ("RowsByBlock", ITEM, head("byBlock").replace("private void", "private static void"), false),
-            (
-                "RowsUnfollowed",
-                ITEM,
-                "public class NAME { @Inject(method = \"use\", at = @At(\"HEAD\")) private void hook(demo.Opaque other, CallbackInfo ci) { other.run(); } }".into(),
-                false,
-            ),
-            (
-                "RowsReflect",
-                ITEM,
-                format!(
-                    "public class NAME {{ @Inject(method = \"use\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {{ try {{ {ITEM}.class.getField(\"BY_BLOCK\"); }} catch (Exception e) {{}} }} }}"
-                ),
-                false,
-            ),
-            (
-                "RowsBlockSetter",
-                BLOCK_ITEM,
-                "public interface NAME { @Mutable @Accessor(\"block\") void demo$set(Object block); }".into(),
-                false,
-            ),
-            ("RowsRegister", BLOCK_ITEM, head("registerBlocks"), false),
-            ("RowsAsItem", BLOCK, head("asItem"), false),
-            (
-                "RowsMelon",
-                "net.minecraft.world.level.block.MelonBlock",
-                format!("public class NAME {{ public {ITEM} asItem() {{ return null; }} }}"),
-                false,
-            ),
-            (
-                "RowsField",
-                BLOCK,
-                format!(
-                    "public class NAME {{ @Shadow private {ITEM} item; @Inject(method = \"popResource\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {{ item = null; }} }}"
-                ),
-                false,
-            ),
-            (
-                "RowsItems",
-                "net.minecraft.world.item.Items",
-                head("<clinit>").replace("private void", "private static void"),
-                false,
-            ),
-        ];
-        let mut sources = vec![
-            (
-                "net/minecraft/server/level/ServerLevel.java".to_owned(),
-                "package net.minecraft.server.level; public class ServerLevel {}".to_owned(),
-            ),
-            (
-                "demo/Opaque.java".to_owned(),
-                "package demo; public interface Opaque { void run(); }".to_owned(),
-            ),
-        ];
-        sources.push((
-            "net/minecraft/world/item/Item.java".to_owned(),
-            "package net.minecraft.world.item; public class Item { public static java.util.Map BY_BLOCK; }"
-                .to_owned(),
-        ));
-        sources.push((
-            "net/minecraft/client/renderer/block/BuiltInBlockModels.java".to_owned(),
-            "package net.minecraft.client.renderer.block; public class BuiltInBlockModels { public static class Builder {} }"
-                .to_owned(),
-        ));
-        sources.extend(
-            rows.iter()
-                .map(|(name, target, body, _)| mixin(name, target, &body.replace("NAME", name))),
-        );
-        let Some(classes) = classes(&sources) else {
-            return;
-        };
-        for (name, target, _, kept) in rows {
-            let selected = [(format!("demo/{name}"), [target.replace('.', "/")].into())].into();
-            let selection = Selection::build(&selected, Vec::new(), &|name| classes.get(name));
-            let mut host = StdHost::new();
-            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
-            assert_eq!(host.vanilla_block_items_kept(), kept, "{name}");
-            // A mod that builds the client's block models itself runs their handlers.
-            let (owner, method, descriptor) = BLOCK_MODELS;
-            let models = MethodRef {
-                owner: owner.into(),
-                name: method.into(),
-                descriptor: descriptor.into(),
-            };
-            crate::Host::invoke(&mut host, &models, &[Value::Ref(None)]).unwrap();
-            assert_eq!(crate::Host::counted_unknown_method_calls(&host, &models), 1);
-            let kept = kept && name != "RowsModels";
-            assert_eq!(
-                host.vanilla_block_items_kept(),
-                kept,
-                "{name} after its models"
-            );
-        }
-        let mut host = StdHost::new();
-        assert!(host.vanilla_block_items_kept());
-        host.install_game_mixins(GameMixins::Pending);
-        assert!(!host.vanilla_block_items_kept());
-    }
-
-    /// Which Mixins leave `Blocks.STONE.defaultMapColor()` the color `Blocks.<clinit>` gave it.
-    #[test]
-    fn a_vanilla_map_color_survives_mixins_off_the_builder() {
-        const BLOCKS: &str = "net.minecraft.world.level.block.Blocks";
-        const BLOCK: &str = "net.minecraft.world.level.block.Block";
-        const FENCE: &str = "net.minecraft.world.level.block.FenceBlock";
-        const BEHAVIOUR: &str = "net.minecraft.world.level.block.state.BlockBehaviour";
-        const PROPERTIES: &str = "net.minecraft.world.level.block.state.BlockBehaviour$Properties";
-        const COLOR: &str = "net.minecraft.world.level.material.MapColor";
-        const PROPS: &str = "BlockBehaviour.Properties";
-        let head = |method: &str, args: &str, code: &str| {
-            format!(
-                "public class NAME {{ @Shadow protected {PROPS} properties; @Inject(method = \"{method}\", at = @At(\"HEAD\")) private void hook({args}CallbackInfo ci) {{ {code} }} }}"
-            )
-        };
-        let register = |id: &str| {
-            format!(
-                "public class NAME {{ @ModifyArg(method = \"<clinit>\", at = @At(value = \"FIELD\", target = \"Lnet/minecraft/references/BlockItemIds;{id}:Lnet/minecraft/references/BlockItemId;\")) private static {PROPS} hook({PROPS} old) {{ return old.strength(1f); }} }}"
-            )
-        };
-        let recolor = "properties.mapColor(null);";
-        let stored = "public class NAME { @Inject(method = \"bootStrap\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) { demo.Store.held.mapColor(null); } }";
-        let rows: Vec<(&str, &str, String, bool)> = vec![
-            ("ColorQuiet", FENCE, head("connectsTo", "", ""), true),
-            // Reading a builder, and coloring one of the mod's own, are both fine alone.
-            ("ColorRead", BEHAVIOUR, head("getSoundType", "", "properties.strength(1f);"), true),
-            (
-                "ColorOwn",
-                FENCE,
-                head("connectsTo", "", &format!("new {PROPS}().mapColor(null);"))
-                    .replace(&format!("@Shadow protected {PROPS} properties;"), ""),
-                true,
-            ),
-            (
-                "ColorLevel",
-                BLOCK,
-                head("stepOn", "net.minecraft.world.level.Level level, ", recolor),
-                true,
-            ),
-            ("ColorOther", BLOCKS, register("DIRT"), true),
-            ("ColorSet", BLOCK, head("popResource", "", recolor), false),
-            ("ColorInit", FENCE, head("<init>", "", recolor), false),
-            (
-                "ColorSwap",
-                BEHAVIOUR,
-                head("getSoundType", "", "properties = null;")
-                    .replace("@Shadow", "@Shadow @Final @Mutable"),
-                false,
-            ),
-            (
-                "ColorHandedOn",
-                BLOCK,
-                head("<init>", "demo.Sink sink, ", "sink.take(properties);"),
-                false,
-            ),
-            (
-                "ColorStored",
-                "net.minecraft.server.Bootstrap",
-                stored.to_owned(),
-                false,
-            ),
-            ("ColorThis", BLOCKS, register("STONE"), false),
-            (
-                "ColorAnswer",
-                FENCE,
-                format!("public class NAME {{ public {COLOR} defaultMapColor() {{ return null; }} }}"),
-                false,
-            ),
-            (
-                "ColorBuilder",
-                PROPERTIES,
-                "public class NAME { @Inject(method = \"mapColor\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {} }".into(),
-                false,
-            ),
-            (
-                "ColorConstant",
-                COLOR,
-                "public class NAME { @Shadow @Mutable @Final public static Object STONE; }".into(),
-                false,
-            ),
-        ];
-        let mut sources: Vec<(String, String)> = [
-            (
-                "net/minecraft/world/level/block/state/BlockBehaviour.java",
-                "package net.minecraft.world.level.block.state; public class BlockBehaviour { public static class Properties {\n\
-                 public Properties mapColor(net.minecraft.world.level.material.MapColor c) { return this; } public Properties strength(float f) { return this; } } }",
-            ),
-            (
-                "net/minecraft/world/level/material/MapColor.java",
-                "package net.minecraft.world.level.material; public class MapColor {}",
-            ),
-            (
-                "net/minecraft/world/level/Level.java",
-                "package net.minecraft.world.level; public class Level {}",
-            ),
-            (
-                "demo/Sink.java",
-                "package demo; public interface Sink { void take(Object value); }",
-            ),
-            (
-                "demo/Store.java",
-                "package demo; public class Store { public static net.minecraft.world.level.block.state.BlockBehaviour.Properties held; }",
-            ),
-        ]
-        .map(|(path, text)| (path.to_owned(), text.to_owned()))
-        .into();
-        sources.extend(rows.iter().map(|(name, target, body, _)| {
-            let body = body
-                .replace("NAME", name)
-                .replace(PROPS, &format!("{BEHAVIOUR}.Properties"));
-            mixin(name, target, &body)
-        }));
-        let Some(classes) = classes(&sources) else {
-            return;
-        };
-        for (name, target, _, kept) in rows {
-            let host = host(
-                &classes,
-                &[(&format!("demo/{name}"), &target.replace('.', "/"))],
-            );
-            assert_eq!(
-                host.vanilla_map_color_kept("minecraft:stone"),
-                kept,
-                "{name}"
-            );
-        }
-        let mut host = StdHost::new();
-        assert!(host.vanilla_map_color_kept("minecraft:stone"));
-        host.install_game_mixins(GameMixins::Pending);
-        assert!(!host.vanilla_map_color_kept("minecraft:stone"));
-    }
-
     /// Without pinned bytes `StructurePoolElement.CODEC` gets the class-level rule alone.
     #[test]
     fn pool_element_codec_survives_only_mixins_that_read() {
@@ -11129,6 +10454,87 @@ mod tests {
                  {body}\n"
             ),
         )
+    }
+
+    /// Review D5, D6: an injector that edits a value (`@ModifyVariable`, `@ModifyArg`,
+    /// `@ModifyConstant`, `@Redirect`) in a constructor changes what the constructor stores. The
+    /// block-item answers once had their own gates that asked only of `Block` and never of
+    /// `BlockItem.<init>`; now the generic gate is the one asked, and it says no for every kind
+    /// that selects the constructor and yes for a handler on another method.
+    #[test]
+    fn a_value_editing_injector_in_a_constructor_ends_its_exactness() {
+        const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
+        const INIT: &str =
+            "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V";
+        let at = "at = @At(value = \"INVOKE\", target = \"Ljava/lang/Object;hashCode()I\")";
+        let handlers = [
+            (
+                "EditVariable",
+                format!("@ModifyVariable(method = \"<init>\", {at}) private Object edit(Object v) {{ return v; }}"),
+            ),
+            (
+                "EditArg",
+                format!("@ModifyArg(method = \"<init>\", {at}) private Object edit(Object v) {{ return v; }}"),
+            ),
+            (
+                "EditConstant",
+                "@ModifyConstant(method = \"<init>\", constant = @Constant(intValue = 1)) private int edit(int v) { return v; }".to_owned(),
+            ),
+            (
+                "Redirected",
+                format!("@Redirect(method = \"<init>\", {at}) private int edit(Object v) {{ return 0; }}"),
+            ),
+        ];
+        let sources: Vec<_> = handlers
+            .iter()
+            .map(|(name, handler)| {
+                mixin(
+                    name,
+                    &BLOCK_ITEM.replace('/', "."),
+                    &format!("public class {name} {{ {handler} }}"),
+                )
+            })
+            .chain([mixin(
+                "EditInjected",
+                &BLOCK_ITEM.replace('/', "."),
+                "public class EditInjected { @Inject(method = \"<init>\", at = @At(\"TAIL\")) private void edit(CallbackInfo ci) {} }",
+            )])
+            .chain([mixin(
+                "OtherMethod",
+                &BLOCK_ITEM.replace('/', "."),
+                "public class OtherMethod { @Inject(method = \"getName\", at = @At(\"HEAD\")) private void edit(CallbackInfo ci) {} }",
+            )])
+            .collect();
+        let Some(classes) = classes(&sources) else {
+            return;
+        };
+        assert!(host(&classes, &[]).game_method_exact(BLOCK_ITEM, "<init>", INIT));
+        let as_item = MethodRef {
+            owner: "net/minecraft/world/level/block/Block".into(),
+            name: "asItem".into(),
+            descriptor: "()Lnet/minecraft/world/item/Item;".into(),
+        };
+        let stone = crate::game_object::server_value("game/block/minecraft:stone".into());
+        for (name, _) in &handlers {
+            let name = format!("demo/{name}");
+            let mut host = host(&classes, &[(name.as_str(), BLOCK_ITEM)]);
+            assert!(
+                !host.game_method_exact(BLOCK_ITEM, "<init>", INIT),
+                "{name} must end the constructor's exactness"
+            );
+            // And a vanilla block's `asItem()`, which the constructor's store decides, is no
+            // longer answered at all (it was, under these Mixins, in review D5 and D6).
+            assert_eq!(host.item_like_call(&as_item, &stone, &[]), None, "{name}");
+        }
+        // A plain `@Inject` whose read handler stores nothing changes no stored value.
+        assert!(
+            host(&classes, &[("demo/EditInjected", BLOCK_ITEM)])
+                .game_method_exact(BLOCK_ITEM, "<init>", INIT)
+        );
+        assert!(
+            host(&classes, &[("demo/OtherMethod", BLOCK_ITEM)])
+                .game_method_exact(BLOCK_ITEM, "<init>", INIT)
+        );
     }
 
     /// `strength(F)` runs `strength(FF)`, which runs `destroyTime` and `explosionResistance`; the

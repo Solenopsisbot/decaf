@@ -19,6 +19,7 @@ pub(crate) const ITEM_INSTANCE: &str = "net/minecraft/world/item/ItemInstance";
 pub(crate) const DATA_COMPONENT_HOLDER: &str = "net/minecraft/core/component/DataComponentHolder";
 pub(crate) const DATA_COMPONENT_GETTER: &str = "net/minecraft/core/component/DataComponentGetter";
 pub(crate) const DATA_COMPONENT_PATCH: &str = "net/minecraft/core/component/DataComponentPatch";
+const DATA_COMPONENT_PATCH_DESC: &str = "Lnet/minecraft/core/component/DataComponentPatch;";
 pub(crate) const DATA_COMPONENT_PATCH_BUILDER: &str =
     "net/minecraft/core/component/DataComponentPatch$Builder";
 pub(crate) const DATA_COMPONENTS: &str = "net/minecraft/core/component/DataComponents";
@@ -2245,12 +2246,59 @@ fn custom_data_instance_call(
     }
 }
 
+type Body = (&'static str, &'static str, &'static str);
+
+/// `Item.toString()` asks the item registry for the holder's name: what it runs besides itself,
+/// read from the class files of 26.3.
+const ITEM_NAME: &[Body] = &[
+    (ITEM, "toString", "()Ljava/lang/String;"),
+    (AIR_ITEM, "toString", "()Ljava/lang/String;"),
+    (MAPPED_REGISTRY, "wrapAsHolder", WRAP),
+    (DEFAULTED_REGISTRY, "wrapAsHolder", WRAP),
+    (HOLDER, "getRegisteredName", "()Ljava/lang/String;"),
+    (REFERENCE, "getRegisteredName", "()Ljava/lang/String;"),
+    (
+        HOLDER,
+        "getRegisteredNameIfPresent",
+        "()Ljava/util/Optional;",
+    ),
+    (
+        REFERENCE,
+        "getRegisteredNameIfPresent",
+        "()Ljava/util/Optional;",
+    ),
+    (REFERENCE, "unwrapKey", "()Ljava/util/Optional;"),
+    (REFERENCE, "key", "()Lnet/minecraft/resources/ResourceKey;"),
+    (
+        "net/minecraft/resources/ResourceKey",
+        "identifier",
+        "()Lnet/minecraft/resources/Identifier;",
+    ),
+    (
+        "net/minecraft/resources/Identifier",
+        "toString",
+        "()Ljava/lang/String;",
+    ),
+];
+/// What `isEnabled` and `requiredFeatures` of an item run.
+const ENABLED: &[Body] = &[
+    (ITEM, "isEnabled", FLAGS_TEST),
+    (AIR_ITEM, "isEnabled", FLAGS_TEST),
+    (FEATURE_ELEMENT, "isEnabled", FLAGS_TEST),
+    (ITEM, "requiredFeatures", REQUIRED_FLAGS),
+    (AIR_ITEM, "requiredFeatures", REQUIRED_FLAGS),
+    (
+        "net/minecraft/world/flag/FeatureFlagSet",
+        "isSubsetOf",
+        "(Lnet/minecraft/world/flag/FeatureFlagSet;)Z",
+    ),
+];
+
 /// What a member of `ItemStack.EMPTY` runs besides itself and [`EMPTY_CORE`] in 26.3, all the way
 /// down to fields and the JDK, read from the class files. A Mixin on any of these may change what
 /// the member answers. A method that is only inherited is listed for the subclass too, which a
 /// Mixin may give an override.
 fn empty_stack_runs(name: &str) -> Vec<(&'static str, &'static str, &'static str)> {
-    type Body = (&'static str, &'static str, &'static str);
     // `typeHolder()` of the empty stack is `Items.AIR.builtInRegistryHolder()`.
     const TYPE_HOLDER: &[Body] = &[
         (ITEM, "builtInRegistryHolder", HOLDER_OF_ITEM),
@@ -2258,49 +2306,6 @@ fn empty_stack_runs(name: &str) -> Vec<(&'static str, &'static str, &'static str
     ];
     // `getItem()` is `(Item) typeHolder().value()`.
     const ITEM_VALUE: &[Body] = &[(REFERENCE, "value", "()Ljava/lang/Object;")];
-    // `Item.toString()` asks the item registry for the holder's name.
-    const ITEM_NAME: &[Body] = &[
-        (ITEM, "toString", "()Ljava/lang/String;"),
-        (AIR_ITEM, "toString", "()Ljava/lang/String;"),
-        (MAPPED_REGISTRY, "wrapAsHolder", WRAP),
-        (DEFAULTED_REGISTRY, "wrapAsHolder", WRAP),
-        (HOLDER, "getRegisteredName", "()Ljava/lang/String;"),
-        (REFERENCE, "getRegisteredName", "()Ljava/lang/String;"),
-        (
-            HOLDER,
-            "getRegisteredNameIfPresent",
-            "()Ljava/util/Optional;",
-        ),
-        (
-            REFERENCE,
-            "getRegisteredNameIfPresent",
-            "()Ljava/util/Optional;",
-        ),
-        (REFERENCE, "unwrapKey", "()Ljava/util/Optional;"),
-        (REFERENCE, "key", "()Lnet/minecraft/resources/ResourceKey;"),
-        (
-            "net/minecraft/resources/ResourceKey",
-            "identifier",
-            "()Lnet/minecraft/resources/Identifier;",
-        ),
-        (
-            "net/minecraft/resources/Identifier",
-            "toString",
-            "()Ljava/lang/String;",
-        ),
-    ];
-    const ENABLED: &[Body] = &[
-        (ITEM, "isEnabled", FLAGS_TEST),
-        (AIR_ITEM, "isEnabled", FLAGS_TEST),
-        (FEATURE_ELEMENT, "isEnabled", FLAGS_TEST),
-        (ITEM, "requiredFeatures", REQUIRED_FLAGS),
-        (AIR_ITEM, "requiredFeatures", REQUIRED_FLAGS),
-        (
-            "net/minecraft/world/flag/FeatureFlagSet",
-            "isSubsetOf",
-            "(Lnet/minecraft/world/flag/FeatureFlagSet;)Z",
-        ),
-    ];
     // The component reads, and the members made of them. `getComponents()` answers
     // `DataComponentMap.EMPTY`, an anonymous class.
     const COMPONENTS: &[Body] = &[
@@ -2388,11 +2393,40 @@ const EMPTY_CORE: &[(&str, &str)] = &[
 
 /// Whether no selected Mixin may change what `r` does on `ItemStack.EMPTY`.
 pub(crate) fn empty_stack_member_exact(host: &StdHost, r: &MethodRef) -> bool {
-    host.game_method_exact(ITEM_STACK, &r.name, &r.descriptor)
+    // The item of the empty stack is the value of `Items.AIR`'s holder (`getItem` is
+    // `typeHolder().value()`): a counted access of a holder's `value` may have changed it.
+    let reads_holder = empty_stack_runs(&r.name)
+        .iter()
+        .any(|(owner, name, _)| *owner == REFERENCE && *name == "value");
+    if reads_holder && !host.derived_kept(crate::runtime::derived_answers::Derived::ItemEntries) {
+        return false;
+    }
+    // `getComponentsPatch()` of an empty stack reads the static `DataComponentPatch.EMPTY`.
+    (r.name != "getComponentsPatch"
+        || host.game_static_final_kept(DATA_COMPONENT_PATCH, "EMPTY", DATA_COMPONENT_PATCH_DESC))
+        && host.game_method_exact(ITEM_STACK, &r.name, &r.descriptor)
         && EMPTY_CORE
             .iter()
             .all(|(name, descriptor)| host.game_method_exact(ITEM_STACK, name, descriptor))
         && empty_stack_runs(&r.name)
+            .iter()
+            .all(|(owner, name, descriptor)| host.game_method_exact(owner, name, descriptor))
+}
+
+/// Whether no selected Mixin may change what the `Item` member `name(descriptor)` answers for an
+/// item of any class: not on `Item`, nor on any other class of the item package (a mod's item
+/// extends one of them and inherits the method), nor on what the member runs ([`ITEM_NAME`],
+/// [`ENABLED`]). The host answers `toString`, `isEnabled` and `requiredFeatures` of an item whose
+/// class it does not hold from the registry, so every route to them asks this, the one that
+/// arrives as `java/lang/Object#toString` too.
+pub(crate) fn item_member_exact(host: &StdHost, name: &str, descriptor: &str) -> bool {
+    let runs: &[Body] = match name {
+        "toString" => ITEM_NAME,
+        "isEnabled" | "requiredFeatures" => ENABLED,
+        _ => &[],
+    };
+    host.game_item_method_exact(name, descriptor)
+        && runs
             .iter()
             .all(|(owner, name, descriptor)| host.game_method_exact(owner, name, descriptor))
 }
@@ -2506,6 +2540,16 @@ fn live_stack_instance_call(
 ) -> Option<Result<Value, NativeError>> {
     let key = handle.key().to_owned();
     if r.owner == ITEM_STACK && r.name == "<init>" {
+        // Every constructor that takes an item reads `holder.components()`, which is
+        // `Objects.requireNonNull(components, "Components not bound yet")` (javap, 26.3), and the
+        // game binds them when it loads data, after the registries froze. While the root is still
+        // open the real game throws a `NullPointerException` here; the walk of that throw is not
+        // modelled, so the call is counted (the `<init>` fallback) and no row is made.
+        if host.root_registry_open == Some(true) && !matches!(args.first(), Some(Value::Ref(None)))
+        {
+            host.recipes.stacks.remove(&key);
+            return None;
+        }
         match r.descriptor.as_str() {
             "(Lnet/minecraft/world/level/ItemLike;)V"
             | "(Lnet/minecraft/world/level/ItemLike;I)V" => {
@@ -3122,6 +3166,11 @@ fn ingredient_instance_call(
     args: &[Value],
 ) -> Option<Result<Value, NativeError>> {
     let spec = host.recipes.ingredients.get(handle.key())?.clone();
+    // An ingredient answers from its `values`; a counted access of the field may have changed it
+    // (`derived_answers.rs`).
+    if !host.derived_kept(crate::runtime::derived_answers::Derived::Ingredients) {
+        return Some(host.unknown_host_call(r));
+    }
     match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
         (
             INGREDIENT | "java/util/function/Predicate",
@@ -4910,6 +4959,146 @@ mod tests {
                     assert_eq!(answer.is_err(), counted, "{member}: {answer:?}");
                 }
             }
+        }
+    }
+
+    /// The bridge routes `toString` as `Object.toString`, not as the class's own. That route
+    /// reached the old ungated answer: a Mixin on `Item.toString` did not end it (review D2).
+    #[test]
+    fn a_mixin_on_item_to_string_ends_to_string_through_the_object_owner() {
+        use crate::runtime::helper_mixins::tests::{launch_with, row};
+        use crate::runtime::mixin_handlers::testing::javac;
+
+        let Some(files) = javac(
+            "item-to-string-object-owner",
+            &[
+                (
+                    "net/minecraft/world/item/Item.java",
+                    "package net.minecraft.world.item; public class Item {}",
+                ),
+                (
+                    "demo/Edit.java",
+                    "package demo; @org.spongepowered.asm.mixin.Mixin(targets=\"net.minecraft.world.item.Item\") \
+                     public class Edit { public String toString() { return \"edited\"; } }",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let to_string = |owner: &str| MethodRef {
+            owner: owner.into(),
+            name: "toString".into(),
+            descriptor: "()Ljava/lang/String;".into(),
+        };
+        let air = crate::runtime::host_creative_tab::air_item_value();
+        let empty_stack = crate::runtime::menu_models::empty_stack();
+        for owner in ["java/lang/Object", ITEM_STACK, ITEM] {
+            // A stack answers the first two; an item answers the last (and `Object`).
+            let receivers: Vec<&Value> = if owner == ITEM_STACK {
+                vec![&empty_stack]
+            } else if owner == ITEM {
+                vec![&air]
+            } else {
+                vec![&empty_stack, &air]
+            };
+            // No Mixin: the stack and the item answer.
+            let mut plain = StdHost::new().with_strict_unknown_host_calls();
+            let answer = plain.invoke_instance(&to_string(owner), receivers[0], &[]);
+            assert!(answer.is_ok(), "{owner}: {answer:?}");
+            // A Mixin that edits `Item.toString`: both are counted, by every route.
+            let selected = [("demo/Edit", ITEM)];
+            let mut host = launch_with(&files, &selected, &[row("1", selected[0])], |_| {});
+            for receiver in receivers {
+                let before = host.unknown_host_call_count();
+                let answer = host.invoke_instance(&to_string(owner), receiver, &[]);
+                assert!(
+                    answer.is_err() || host.unknown_host_call_count() > before,
+                    "{owner} {receiver:?}: {answer:?}"
+                );
+            }
+        }
+    }
+
+    /// `new ItemStack(item)` reads `holder.components()`, which throws `NullPointerException:
+    /// Components not bound yet` until the game loads data. While the root registry is open the
+    /// construction is counted and no stack is made (review D8b).
+    #[test]
+    fn a_stack_is_not_made_while_components_cannot_be_bound() {
+        for (open, counted) in [(Some(true), true), (Some(false), false), (None, false)] {
+            let mut host = StdHost::new();
+            if let Some(open) = open {
+                host.set_root_registry_open(open);
+            }
+            let r = MethodRef {
+                owner: ITEM_STACK.into(),
+                name: "<init>".into(),
+                descriptor: "(Lnet/minecraft/world/level/ItemLike;)V".into(),
+            };
+            let handle = HostRef::new(HostKind::ItemStack, "recipe-stack/probe");
+            let before = host.unknown_host_call_count();
+            let item = crate::runtime::host_creative_tab::air_item_value();
+            let answer = live_stack_instance_call(&mut host, &handle, &r, &[item]);
+            assert_eq!(answer.is_none(), counted, "{open:?}");
+            assert_eq!(host.unknown_host_call_count(), before);
+            assert_eq!(host.recipes.stacks.contains_key(handle.key()), !counted);
+        }
+    }
+
+    /// Review D8a: what an ingredient, an item holder, the item registry and `ItemStack.EMPTY`
+    /// answer is read from `Ingredient.values` and `Holder$Reference.value`. After a counted
+    /// access of either field, each of them is counted.
+    #[test]
+    fn answers_read_from_a_counted_field_are_counted_after_it() {
+        use crate::runtime::derived_answers::Derived;
+        let planks = IngredientSpec::Items(vec!["minecraft:oak_planks".into()]);
+        let test = MethodRef {
+            owner: INGREDIENT.into(),
+            name: "isEmpty".into(),
+            descriptor: "()Z".into(),
+        };
+        let size = MethodRef {
+            owner: ITEM_STACK.into(),
+            name: "getItem".into(),
+            descriptor: "()Lnet/minecraft/world/item/Item;".into(),
+        };
+        for ended in [None, Some(Derived::Ingredients), Some(Derived::ItemEntries)] {
+            let mut host = StdHost::new();
+            let ingredient = host.recipes.alloc_ingredient(planks.clone());
+            let holder = item_holder_for_id(&host, "minecraft:oak_planks");
+            let value = MethodRef {
+                owner: REFERENCE.into(),
+                name: "value".into(),
+                descriptor: "()Ljava/lang/Object;".into(),
+            };
+            if let Some(ended) = ended {
+                host.end_derived(ended);
+            }
+            let counted = |host: &mut StdHost, result: Result<Value, NativeError>| {
+                let _ = result;
+                host.unknown_host_call_count()
+            };
+            let before = host.unknown_host_call_count();
+            let answer = host.invoke_instance(&test, &ingredient, &[]);
+            let after_ingredient = counted(&mut host, answer);
+            assert_eq!(
+                after_ingredient > before,
+                ended == Some(Derived::Ingredients),
+                "Ingredient.isEmpty after {ended:?}"
+            );
+            let answer = host.invoke_instance(&value, &holder, &[]);
+            let after_holder = counted(&mut host, answer);
+            assert_eq!(
+                after_holder > after_ingredient,
+                ended == Some(Derived::ItemEntries),
+                "Holder.value after {ended:?}"
+            );
+            // `EMPTY.getItem()` runs `item.value()`: the holder's field.
+            let (_, empty_counted) = empty_asks(&mut host, &size, &[]);
+            assert_eq!(
+                empty_counted,
+                ended == Some(Derived::ItemEntries),
+                "EMPTY.getItem after {ended:?}"
+            );
         }
     }
 

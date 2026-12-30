@@ -9949,11 +9949,12 @@ public class Manipulators {{
     assert_eq!(hotspot_counts(&report), [(field, 1)], "{report}");
 }
 
-/// `Block.asItem()` of a vanilla block is the row vanilla gave it, until a mod may have written
-/// another: it built a `BlockItem` for the block, has the map, or registered an item whose class
-/// writes rows of its own.
+/// `Block.asItem()` of a vanilla block is counted: its answer is a look-up in `Item.BY_BLOCK` of
+/// the block's private `item`, which a Mixin on a `BlockItem` or a block constructor, a hash method
+/// of `Block` or the field may have changed in ways no gate reads. A mod's own block asks its own
+/// item, and keeps its answer until a counted access of the links may have changed it.
 #[test]
-fn a_vanilla_block_answers_its_item_until_a_mod_may_have_replaced_it() {
+fn a_vanilla_blocks_item_is_counted() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
         assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
         eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
@@ -9972,20 +9973,30 @@ fn a_vanilla_block_answers_its_item_until_a_mod_may_have_replaced_it() {
     let as_item = "net/minecraft/world/level/block/Block#asItem";
     for (name, body, refused) in [
         (
-            "as_item_rows",
+            "as_item_own_block",
             r#"
-            same(Blocks.MELON.asItem(), Items.MELON);
-            same(Blocks.STONE.asItem(), Blocks.STONE.asItem());
-            // A wall block shares the item of the standing one, and a block with no row has air.
-            same(Blocks.WALL_TORCH.asItem(), Items.TORCH);
-            same(Blocks.WATER.asItem(), Items.AIR);
-            // An item for a block of the mod's own leaves vanilla's rows.
+            // An item for a block of the mod's own is that block's item.
             Block block = own();
             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath("probe", "own"), block);
-            register("own", new BlockItem(block, item("own")));
-            same(Blocks.MELON.asItem(), Items.MELON);
+            Item item = new BlockItem(block, item("own"));
+            register("own", item);
+            same(block.asItem(), item);
             "#,
             None,
+        ),
+        (
+            "as_item_vanilla",
+            r#"
+            saved = Blocks.MELON.asItem().getDescriptionId();
+            "#,
+            Some(as_item),
+        ),
+        (
+            "as_item_vanilla_air",
+            r#"
+            saved = Blocks.WATER.asItem().getDescriptionId();
+            "#,
+            Some(as_item),
         ),
         (
             "as_item_replaced",
@@ -10086,8 +10097,9 @@ public class AsItem {{
     }
 }
 
-/// `defaultMapColor()` of a vanilla block and the two colors of a `DyeColor` are the `MapColor`
-/// constants. A log's color is its state's.
+/// The two colors of a `DyeColor` are the `MapColor` constants. `defaultMapColor()` of a vanilla
+/// block is counted, whatever its block (a Mixin on a block's constructor may have changed its
+/// builder, which no gate reads), and so is a log's, which is its state's.
 #[test]
 fn vanilla_map_colors_are_the_constants_objects() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
@@ -10109,16 +10121,16 @@ fn vanilla_map_colors_are_the_constants_objects() {
         (
             "map_colors",
             r#"
-            same(Blocks.STONE.defaultMapColor(), MapColor.STONE);
-            same(Blocks.OAK_PLANKS.defaultMapColor(), MapColor.WOOD);
-            same(Blocks.OAK_STAIRS.defaultMapColor(), Blocks.OAK_PLANKS.defaultMapColor());
-            same(Blocks.WOOL.pick(DyeColor.LIME).defaultMapColor(), MapColor.COLOR_LIGHT_GREEN);
             same(DyeColor.WHITE.getMapColor(), MapColor.SNOW);
             same(DyeColor.LIME.getMapColor(), MapColor.COLOR_LIGHT_GREEN);
             same(DyeColor.BLACK.getTerracottaColor(), MapColor.TERRACOTTA_BLACK);
-            saved = BlockBehaviour.Properties.of().mapColor(Blocks.STONE.defaultMapColor());
             "#,
             None,
+        ),
+        (
+            "map_color_of_a_vanilla_block",
+            "saved = Blocks.STONE.defaultMapColor(); if (saved == MapColor.STONE) saved = null;",
+            Some("net/minecraft/world/level/block/Block#defaultMapColor"),
         ),
         (
             "map_color_by_state",

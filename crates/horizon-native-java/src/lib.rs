@@ -6401,9 +6401,12 @@ impl StdHost {
     }
 
     pub(crate) fn block_item_for_block_key(&self, key: &str) -> Option<&Value> {
-        self.block_items
-            .get(key)
-            .filter(|_| !self.block_item_map_replaced())
+        // The row was made by a constructor; a counted access of one of the links (a write of
+        // `block`, a call of `registerBlocks`) may have replaced it (`derived_answers.rs`).
+        self.block_items.get(key).filter(|_| {
+            !self.block_item_map_replaced()
+                && self.derived_kept(derived_answers::Derived::BlockItems)
+        })
     }
 
     pub(crate) fn item_properties_for_marker(&self, marker: &str) -> Option<&BuilderSettings> {
@@ -7527,12 +7530,6 @@ impl StdHost {
     /// for it. An unregistered jar block stays unknown so the host counts the
     /// call instead of inventing Items.AIR.
     fn item_like_call(&mut self, r: &MethodRef, receiver: &Value, args: &[Value]) -> Option<Value> {
-        if let Some(item) = self.vanilla_as_item(r, receiver) {
-            return Some(item);
-        }
-        if let Some(color) = self.vanilla_map_color(r, receiver) {
-            return Some(color);
-        }
         // Only objects the runtime actually allocated can be recorded as a
         // mod's Item/Block.  Game handles (the P16 representation of
         // vanilla Items/Blocks) are left for the game-object/client surface;
@@ -8635,6 +8632,16 @@ impl StdHost {
         None
     }
 
+    /// `answer` of the `ItemStack` member `r`, or its count when a selected Mixin may change what
+    /// the member or what it runs does ([`recipe_models::empty_stack_member_exact`]).
+    fn stack_answer(&mut self, r: &MethodRef, answer: Value) -> Result<Value, NativeError> {
+        if recipe_models::empty_stack_member_exact(self, r) {
+            Ok(answer)
+        } else {
+            self.unknown_host_call(r)
+        }
+    }
+
     /// Host-side dispatch for `ItemStack`, `Item` (`requiredFeatures`/`isEnabled`/`toString`),
     /// and fallback `FabricCreativeModeTabOutput.accept` outside a client frame.
     fn item_stack_and_item_instance_call(
@@ -8657,11 +8664,15 @@ impl StdHost {
         {
             match (r.name.as_str(), r.descriptor.as_str(), args) {
                 // `ItemStack.isEmpty()` (`server-26.3.jar` offsets 0..34).
-                ("isEmpty", "()Z", []) => return Some(Ok(Value::Int(i32::from(is_empty)))),
+                ("isEmpty", "()Z", []) => {
+                    return Some(self.stack_answer(r, Value::Int(i32::from(is_empty))));
+                }
                 // `ItemStack.getCount()` (`server-26.3.jar` offsets 0..15).
-                ("getCount", "()I", []) => return Some(Ok(Value::Int(count))),
+                ("getCount", "()I", []) => return Some(self.stack_answer(r, Value::Int(count))),
                 // `ItemStack.getItem()` (`server-26.3.jar` offsets 0..12 via `typeHolder` 0..20).
-                ("getItem", "()Lnet/minecraft/world/item/Item;", []) => return Some(Ok(item)),
+                ("getItem", "()Lnet/minecraft/world/item/Item;", []) => {
+                    return Some(self.stack_answer(r, item));
+                }
                 // `ItemStack.is(Item)` (`server-26.3.jar` offsets 0..12): `this.getItem() == item`.
                 ("is", "(Lnet/minecraft/world/item/Item;)Z", [other]) => {
                     let same = match (&item, other) {
@@ -8669,11 +8680,14 @@ impl StdHost {
                         (_, Value::Ref(None)) => false,
                         _ => item == *other,
                     };
-                    return Some(Ok(Value::Int(i32::from(same))));
+                    return Some(self.stack_answer(r, Value::Int(i32::from(same))));
                 }
                 // `ItemStack.isItemEnabled(FeatureFlagSet)` (`server-26.3.jar` offsets 0..23):
                 // offsets 0..4 return `true` when `isEmpty()` before reading `flags`.
                 ("isItemEnabled", "(Lnet/minecraft/world/flag/FeatureFlagSet;)Z", [flags]) => {
+                    if !recipe_models::empty_stack_member_exact(self, r) {
+                        return Some(self.unknown_host_call(r));
+                    }
                     if is_empty {
                         return Some(Ok(Value::Int(1)));
                     }
@@ -8700,7 +8714,18 @@ impl StdHost {
                     } else {
                         self.registered_item_id_impl(&item)?
                     };
-                    return Some(Ok(Value::Ref(Some(format!("{count} {item_text}")))));
+                    let text = Value::Ref(Some(format!("{count} {item_text}")));
+                    // It calls `getCount`, `getItem` and the item's `toString`: a Mixin on any of
+                    // them (the one that arrives as `Object#toString` too) changes the text.
+                    return Some(
+                        if recipe_models::empty_stack_member_exact(self, r)
+                            && recipe_models::item_member_exact(self, &r.name, &r.descriptor)
+                        {
+                            Ok(text)
+                        } else {
+                            self.unknown_host_call(r)
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -8717,6 +8742,9 @@ impl StdHost {
                 // `Item.requiredFeatures()` (`server-26.3.jar` offsets 0..4, `final`).
                 ("requiredFeatures", "()Lnet/minecraft/world/flag/FeatureFlagSet;", []) => {
                     let mask = self.item_required_features_mask_impl(receiver)?;
+                    if !recipe_models::item_member_exact(self, &r.name, &r.descriptor) {
+                        return Some(self.unknown_host_call(r));
+                    }
                     let set = if mask == host_creative_tab::FEATURE_VANILLA_SET {
                         host_creative_tab::vanilla_feature_flag_set()
                     } else {
@@ -8727,6 +8755,9 @@ impl StdHost {
                 // `FeatureElement.isEnabled(FeatureFlagSet)` (`server-26.3.jar` offsets 0..10).
                 ("isEnabled", "(Lnet/minecraft/world/flag/FeatureFlagSet;)Z", [flags]) => {
                     let req = self.item_required_features_mask_impl(receiver)?;
+                    if !recipe_models::item_member_exact(self, &r.name, &r.descriptor) {
+                        return Some(self.unknown_host_call(r));
+                    }
                     if req == 0 {
                         return Some(Ok(Value::Int(1)));
                     }
@@ -8746,7 +8777,13 @@ impl StdHost {
                 // `BuiltInRegistries.ITEM.wrapAsHolder(this).getRegisteredName()`.
                 ("toString", "()Ljava/lang/String;", []) => {
                     if let Some(id) = self.registered_item_id_impl(receiver) {
-                        return Some(Ok(Value::Ref(Some(id))));
+                        return Some(
+                            if recipe_models::item_member_exact(self, &r.name, &r.descriptor) {
+                                Ok(Value::Ref(Some(id)))
+                            } else {
+                                self.unknown_host_call(r)
+                            },
+                        );
                     }
                 }
                 _ => {}
@@ -9851,6 +9888,23 @@ impl StdHost {
             return None;
         }
         if registry == vanilla_entity_types::REGISTRY && self.entity_type_conflict(&id, &value) {
+            return None;
+        }
+        // `MappedRegistry.register` throws for an occupied key and for a value that is already
+        // registered (`IllegalStateException: Adding duplicate value`) before it records
+        // anything. A registry this host has no model of that throw for is counted at either,
+        // and an object it cannot tell from a registered one counts as registered.
+        if self.registrations.iter().any(|entry| {
+            entry.registry == registry
+                && (entry.id == id
+                    || match same_java_object(&entry.value, &value) {
+                        Some(same) => same,
+                        // Unknown identity: only two values of one shape could be one object.
+                        None => {
+                            std::mem::discriminant(&entry.value) == std::mem::discriminant(&value)
+                        }
+                    })
+        }) {
             return None;
         }
         // Every `register` overload ends in `MappedRegistry.register(key, value, info)`, whose

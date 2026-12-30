@@ -932,6 +932,98 @@ fn jdk(owner: &str) -> bool {
         || owner.starts_with("com/sun/")
 }
 
+/// The JDK types whose methods run the code of whoever made the object: a lambda, a method
+/// reference or a mod's own class (`Runnable.run`, `Function.apply`, `Comparator.compare`).
+fn callback_type(class: &str) -> bool {
+    class.starts_with("java/util/function/")
+        || matches!(
+            class,
+            "java/lang/Runnable" | "java/util/concurrent/Callable" | "java/util/Comparator"
+        )
+}
+
+/// [`callback_type`] of a field descriptor.
+fn callback_descriptor(descriptor: &str) -> bool {
+    descriptor
+        .strip_prefix('L')
+        .and_then(|name| name.strip_suffix(';'))
+        .is_some_and(callback_type)
+}
+
+/// Why the JDK call `callee` may run code the walk did not read, or `None`. Code that was read is
+/// in the closure already: a lambda or method reference made in the closure is followed where it
+/// is made ([`Walk::dynamic`]). What the JDK runs is a different object when
+/// - the call is an instance method of a [`callback_type`] (`run`, `apply`, `get`, `accept`,
+///   `test`, `compare`): its receiver may be a lambda a mod made in `preLaunch` and stored in a
+///   field, or an object of a mod's class, which the walk cannot see; or
+/// - the call is handed a [`callback_type`] argument that is not the one lambda the instruction
+///   before it made (`fresh`).
+///
+/// Other JDK calls that can end in mod code (`hashCode`, `equals`, `toString` and `compareTo` of
+/// a mod's object a collection or a string builder is given, an iterator, a thread's body) are
+/// what [`Effects::instances`] is for, and are not asked here.
+fn unread_callback(
+    op: u8,
+    callee: &crate::runtime::MethodRef,
+    fresh: impl FnOnce() -> bool,
+) -> Option<String> {
+    const INVOKEVIRTUAL: u8 = 0xb6;
+    const INVOKEINTERFACE: u8 = 0xb9;
+    if !jdk(&callee.owner) {
+        return None;
+    }
+    let receiver = matches!(op, INVOKEVIRTUAL | INVOKEINTERFACE) && callback_type(&callee.owner);
+    let handed = crate::runtime::descriptor_arguments(&callee.descriptor)
+        .iter()
+        .any(|argument| callback_descriptor(argument));
+    if receiver || handed && !fresh() {
+        Some(format!(
+            "{}#{} may run code the walk did not read",
+            callee.owner, callee.name
+        ))
+    } else {
+        None
+    }
+}
+
+/// Whether the one callback `descriptor` takes is its last argument, and the instruction at
+/// `before` (just before the call at `pc`) is the `invokedynamic` that made it.
+fn last_argument_is_fresh_lambda(
+    file: &ClassFile,
+    code: &[u8],
+    pc: usize,
+    descriptor: &str,
+) -> bool {
+    let arguments = crate::runtime::descriptor_arguments(descriptor);
+    let handed = arguments
+        .iter()
+        .filter(|argument| callback_descriptor(argument))
+        .count();
+    if handed != 1
+        || !arguments
+            .last()
+            .is_some_and(|last| callback_descriptor(last))
+    {
+        return false;
+    }
+    let mut before = None;
+    let mut at = 0;
+    while at < pc {
+        before = Some(at);
+        let Some(len) = crate::runtime::reference_identity::instruction_length(code, at) else {
+            return false;
+        };
+        at += len;
+    }
+    let Some(before) = before.filter(|before| code[*before] == 0xba) else {
+        return false;
+    };
+    code.get(before + 1..before + 3)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+        .and_then(|index| file.invoke_dynamic_descriptor(index).ok())
+        .is_some_and(|site| callback_descriptor(crate::runtime::return_desc(&site)))
+}
+
 /// The members [`reflective`] would flag that reach no field and no method:
 /// `(owner, name, descriptor)`, each read from the JDK 25 source. Pinned
 /// exactly, so an overload or a new member stays flagged.
@@ -990,7 +1082,7 @@ const FIELD: &str = "java/lang/reflect/Field";
 
 /// Feed every policy constant of this module into the persistent selection cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"mixin_handlers-v3");
+    sink(b"mixin_handlers-v4");
     for name in PLAIN_ANNOTATIONS {
         sink(name.as_bytes());
     }
@@ -1465,6 +1557,11 @@ impl Walk<'_, '_> {
                         return;
                     };
                     let callee = site.method.clone();
+                    if let Some(why) = unread_callback(op, &callee, || {
+                        last_argument_is_fresh_lambda(&file, code, pc, &callee.descriptor)
+                    }) {
+                        effects.opaque.insert(why);
+                    }
                     if public_field_read(&callee)
                         && *lists_fields.get_or_init(|| lists_public_fields(&file, method))
                     {
@@ -1852,6 +1949,11 @@ impl Walk<'_, '_> {
                             Some(7) | Some(8) => 0xb7,
                             _ => 0xb6,
                         };
+                        // A method reference to a callback's own method (`runnable::run`) runs
+                        // whatever its bound receiver is.
+                        if let Some(why) = unread_callback(op, &target, || false) {
+                            effects.opaque.insert(why);
+                        }
                         // The body runs when the function is applied: include it.
                         self.call(mixin, op, &target, effects, queue);
                     }
@@ -2766,6 +2868,58 @@ mod tests {
         let again = summarize("demo/WriteMixin", &lookup);
         assert!(!member(&again, "viaHelper").effects.complete());
         assert!(member(&again, "direct").effects.complete());
+    }
+
+    /// Review D4: a call into the JDK that runs a callback (`Runnable.run`, `Function.apply`,
+    /// `forEach`, a method reference handed on) may run code the walk did not read, so the
+    /// handler is not complete. Only a lambda made right at the call, whose body the closure
+    /// holds, is read.
+    #[test]
+    fn a_jdk_call_that_runs_a_callback_may_run_unread_code() {
+        let Some(classes) = compile(
+            "callbacks",
+            &[(
+                "demo/CallbackMixin.java",
+                "package demo;\n\
+                 import org.spongepowered.asm.mixin.*;\n\
+                 import org.spongepowered.asm.mixin.injection.*;\n\
+                 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                 import java.util.function.*;\n\
+                 @Mixin(net.minecraft.Target.class)\n\
+                 public abstract class CallbackMixin {\n\
+                   @Shadow @Mutable @Final protected Object graph;\n\
+                   private static void plain(Object s) {}\n\
+                   @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                   private void none(Object s, CallbackInfo ci) { this.graph = s; }\n\
+                   @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                   private void runs(Object s, CallbackInfo ci, Runnable r) { r.run(); }\n\
+                   @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                   private void applies(Object s, CallbackInfo ci, Function<Object, Object> f) { f.apply(s); }\n\
+                   @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                   private void each(Object s, CallbackInfo ci) { java.util.List.of(s).forEach(CallbackMixin::plain); }\n\
+                   @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                   private void handed(Object s, CallbackInfo ci, Consumer<Object> c) { java.util.List.of(s).forEach(c); }\n\
+                   @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                   private void fresh(Object s, CallbackInfo ci) { java.util.List.of(s).forEach(o -> { this.graph = o; }); }\n\
+                 }\n",
+            )],
+        ) else {
+            return;
+        };
+        let s = summary(&classes, "demo/CallbackMixin");
+        // Before: the JDK call was only recorded, so every one of them was complete.
+        assert!(member(&s, "none").effects.complete());
+        for name in ["runs", "applies", "handed"] {
+            let effects = &member(&s, name).effects;
+            assert!(!effects.complete(), "{name} must be incomplete");
+        }
+        // A method reference made at the call is followed to the method it names.
+        let each = member(&s, "each");
+        assert!(each.effects.complete(), "{:?}", each.effects.opaque);
+        // The lambda made at the call is in the closure and writes `graph`.
+        let fresh = member(&s, "fresh");
+        assert!(fresh.effects.complete(), "{:?}", fresh.effects.opaque);
+        assert!(fresh.effects.may_write("graph", "Ljava/lang/Object;"));
     }
 
     /// 1220c review P2-2: a class nested in the Mixin reaches the target's
