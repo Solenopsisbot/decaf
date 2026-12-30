@@ -631,9 +631,6 @@ const TOOL_COMPONENT_CLASSES: [&str; 7] = [
     "net/minecraft/world/item/enchantment/Repairable",
 ];
 
-const ITEM: &str = "net/minecraft/world/item/Item";
-const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
-
 /// The vanilla `Item` subclasses whose constructors the host declares as `Item.<init>`
 /// (`horizon_native_java`'s `ITEM_SUPER_ONLY_SUBCLASSES`).
 const SUPER_ONLY_ITEMS: [&str; 3] = [
@@ -856,21 +853,6 @@ impl State {
     ) -> Result<Option<Produced<'l>>, Fail> {
         let r = &route.member;
         let owner = r.owner.as_str();
-        if route.is_constructor
-            && (SUPER_ONLY_ITEMS.contains(&owner) || matches!(owner, ITEM | BLOCK_ITEM))
-            && let Some(item) = receiver.filter(|value| java_allocated(value))
-            && self.backend.host().asks_item_classes()
-        {
-            // Core Lib's Mixin on `Item.<init>` asks what the object is an instance of, and
-            // Fabric's transfer API hashes it there. `Item` has `Object`'s `hashCode`.
-            let classes = block_item_put::class_chain(env, recv)?;
-            let object = env.find_class("java/lang/Object")?;
-            let own_hash = block_item_put::overrides(env, recv, &object, &[("hashCode", "()I")])?;
-            env.delete_local_ref(object)?;
-            self.backend
-                .host()
-                .offer_item_classes(item, &classes, own_hash);
-        }
         // The host declares these constructors from their 26.3 bodies. A selected Mixin on the
         // class counts the call unless the host proves that it leaves the constructor and what
         // the object inherits alone.

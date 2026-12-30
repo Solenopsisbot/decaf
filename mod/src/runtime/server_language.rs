@@ -168,19 +168,96 @@ fn language_file(name: &str) -> Option<bool> {
         .then_some(false)
 }
 
+/// Inherited methods of `ModNioPackResources` (`Object`, `AutoCloseable`, `PackMetadataResources`,
+/// `PackResources`, `ModPackResources`; verified via `javap` of 26.3 and Fabric API 0.168.0+26.3).
+const INHERITED_NAMESPACE_METHODS: &[(&str, &str)] = &[
+    // java/lang/Object
+    ("getClass", "()Ljava/lang/Class;"),
+    ("hashCode", "()I"),
+    ("equals", "(Ljava/lang/Object;)Z"),
+    ("clone", "()Ljava/lang/Object;"),
+    ("toString", "()Ljava/lang/String;"),
+    ("notify", "()V"),
+    ("notifyAll", "()V"),
+    ("wait", "()V"),
+    ("wait", "(J)V"),
+    ("wait", "(JI)V"),
+    ("finalize", "()V"),
+    // java/lang/AutoCloseable & PackMetadataResources
+    ("close", "()V"),
+    (
+        "location",
+        "()Lnet/minecraft/server/packs/PackLocationInfo;",
+    ),
+    (
+        "getRootResource",
+        "([Ljava/lang/String;)Lnet/minecraft/server/packs/resources/IoSupplier;",
+    ),
+    (
+        "getMetadataSection",
+        "(Lnet/minecraft/server/packs/metadata/MetadataSectionType;)Ljava/lang/Object;",
+    ),
+    // PackResources
+    (
+        "getResource",
+        "(Lnet/minecraft/server/packs/PackType;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/server/packs/resources/IoSupplier;",
+    ),
+    (
+        "listResources",
+        "(Lnet/minecraft/server/packs/PackType;Ljava/lang/String;Ljava/lang/String;Lnet/minecraft/server/packs/PackResources$ResourceOutput;)V",
+    ),
+    (
+        "getNamespaces",
+        "(Lnet/minecraft/server/packs/PackType;)Ljava/util/Set;",
+    ),
+    ("packId", "()Ljava/lang/String;"),
+    ("knownPackInfo", "()Ljava/util/Optional;"),
+    // ModPackResources
+    (
+        "getFabricModMetadata",
+        "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
+    ),
+    (
+        "createOverlay",
+        "(Ljava/lang/String;)Lnet/fabricmc/fabric/api/resource/v1/pack/ModPackResources;",
+    ),
+];
+
 /// Whether `file` is a Mixin interface targeting `target` that adds only non-colliding `@Invoker`
-/// methods (no fields, no superinterfaces, no `<clinit>`, no `@Mutable`, no injectors/overwrites).
+/// methods (abstract instance or public static; no default instance methods, no fields, no
+/// superinterfaces, no `@Implements`, no `<clinit>`/`<init>`, no `@Mutable`, no injectors/overwrites,
+/// no unresolved selectors). Anything unrecognised returns `false`.
 fn pure_invoker_mixin(
     file: &crate::runtime::ClassFile,
     target: &str,
     target_methods: &BTreeSet<(String, String)>,
 ) -> bool {
+    const ACC_PUBLIC: u16 = 0x0001;
+    const ACC_STATIC: u16 = 0x0008;
     const ACC_INTERFACE: u16 = 0x0200;
+    const ACC_ABSTRACT: u16 = 0x0400;
+    const ACC_SYNTHETIC: u16 = 0x1000;
     if file.access_flags().is_none_or(|f| f & ACC_INTERFACE == 0)
         || !file.interfaces().is_empty()
+        || !file.meta.soft_implements.is_empty()
         || !file.fields.is_empty()
-        || file.methods.iter().any(|m| m.name == "<clinit>")
+        || file.methods.is_empty()
     {
+        return false;
+    }
+    let methods_shape_ok = file.methods.iter().all(|m| {
+        if matches!(m.name.as_str(), "<clinit>" | "<init>") {
+            return false;
+        }
+        let abstract_instance =
+            m.access & ACC_ABSTRACT != 0 && m.access & ACC_STATIC == 0 && m.code.is_none();
+        let public_static = m.access & ACC_STATIC != 0
+            && m.access & ACC_PUBLIC != 0
+            && m.access & ACC_ABSTRACT == 0
+            && m.access & ACC_SYNTHETIC == 0;
+        abstract_instance || public_static
+    });
+    if !methods_shape_ok {
         return false;
     }
     let summary =
@@ -190,10 +267,41 @@ fn pure_invoker_mixin(
         && summary.interfaces.is_empty()
         && summary.added_fields.is_empty()
         && summary.mutable.is_empty()
+        && !summary.members.is_empty()
         && summary.members.iter().all(|member| {
             member.role == crate::runtime::mixin_handlers::Role::Invoker
+                && !member.selectors.is_empty()
+                && member
+                    .selectors
+                    .iter()
+                    .all(|sel| matches!(sel, crate::runtime::mixin_handlers::Selector::Exact { .. }))
                 && !target_methods.contains(&(member.name.clone(), member.descriptor.clone()))
         })
+}
+
+/// Whether `mixin` (internal name) is listed in at least one Mixin config of the pack and every
+/// config that covers it has no `plugin`, no `refmap`, and no `parent`.
+fn plain_mixin_config(mixin: &str, configs: &[crate::runtime::MixinConfig]) -> bool {
+    let dotted = mixin.replace('/', ".");
+    let mut matched = false;
+    for config in configs {
+        let listed = (config.package.is_none() && config.plugin.is_some())
+            || config.package.as_deref().is_some_and(|package| {
+                dotted
+                    .strip_prefix(package.trim_end_matches('.'))
+                    .is_some_and(|rest| rest.starts_with('.'))
+            })
+            || [&config.mixins, &config.client, &config.server]
+                .iter()
+                .any(|list| list.contains(&dotted));
+        if listed {
+            matched = true;
+            if config.plugin.is_some() || config.refmap.is_some() || config.parent.is_some() {
+                return false;
+            }
+        }
+    }
+    matched
 }
 
 impl ModLanguage {
@@ -210,8 +318,19 @@ impl ModLanguage {
         let mut files = Vec::new();
         let mut found = BTreeSet::new();
         let mut other = BTreeSet::new();
-        let mut namespace_methods = BTreeSet::new();
+        let mut namespace_methods: BTreeSet<(String, String)> = INHERITED_NAMESPACE_METHODS
+            .iter()
+            .map(|&(name, desc)| (name.to_owned(), desc.to_owned()))
+            .collect();
+        let mut all_configs = Vec::new();
+        let mut has_root_refmap_or_config_error = false;
         for jar in jars {
+            if jar.resources.contains_key("mixin.refmap.json")
+                || !jar.mixin_config_errors().is_empty()
+            {
+                has_root_refmap_or_config_error = true;
+            }
+            all_configs.extend(jar.mixin_configs());
             let id = jar.fabric_id.as_deref().unwrap_or("a jar without an id");
             if let Some(class) = GSON
                 .iter()
@@ -275,18 +394,22 @@ impl ModLanguage {
         }
         let mut valid_invokers = BTreeSet::new();
         let mut bad_invokers = BTreeSet::new();
-        for jar in jars {
-            for name in &jar.classes.versioned {
-                bad_invokers.insert(name.clone());
-            }
-            for (name, file) in jar
-                .classes
-                .annotated_iter("Lorg/spongepowered/asm/mixin/Mixin;")
-            {
-                if pure_invoker_mixin(file, NAMESPACES, &namespace_methods) {
-                    valid_invokers.insert(name.to_string());
-                } else {
-                    bad_invokers.insert(name.to_string());
+        if !has_root_refmap_or_config_error {
+            for jar in jars {
+                for name in &jar.classes.versioned {
+                    bad_invokers.insert(name.clone());
+                }
+                for (name, file) in jar
+                    .classes
+                    .annotated_iter("Lorg/spongepowered/asm/mixin/Mixin;")
+                {
+                    if pure_invoker_mixin(file, NAMESPACES, &namespace_methods)
+                        && plain_mixin_config(name, &all_configs)
+                    {
+                        valid_invokers.insert(name.to_string());
+                    } else {
+                        bad_invokers.insert(name.to_string());
+                    }
                 }
             }
         }
@@ -479,11 +602,13 @@ mod tests {
 
     fn jar(entries: &[(&str, &[u8])]) -> NativeJar {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let has_meta = entries.iter().any(|(name, _)| *name == "fabric.mod.json");
         let metadata: (&str, &[u8]) = (
             "fabric.mod.json",
             br#"{"schemaVersion": 1, "id": "demo", "version": "1"}"#,
         );
-        for (name, bytes) in entries.iter().chain([&metadata]) {
+        let extra = (!has_meta).then_some(&metadata);
+        for (name, bytes) in entries.iter().chain(extra) {
             zip.start_file(*name, zip::write::SimpleFileOptions::default())
                 .unwrap();
             zip.write_all(bytes).unwrap();
@@ -783,10 +908,18 @@ mod tests {
             ] {
                 classes.push((format!("{invoker}.class"), &self.compiled[invoker][..]));
             }
-            let classes: Vec<(&str, &[u8])> = classes
+            let mut classes: Vec<(&str, &[u8])> = classes
                 .iter()
                 .map(|(name, bytes)| (name.as_str(), *bytes))
                 .collect();
+            classes.push((
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"demo","version":"1","mixins":["demo.mixins.json"]}"#,
+            ));
+            classes.push((
+                "demo.mixins.json",
+                br#"{"required":true,"package":"demo","mixins":["PureNamespaceInvoker","CollidingNamespaceInvoker"]}"#,
+            ));
             let mods = jar(&[(
                 "assets/demo/lang/en_us.json",
                 br#"{"demo.config.permissions": "Cheat Permissions", "demo.name": "Name: %s"}"#,
@@ -1124,5 +1257,129 @@ mod tests {
         );
         with_mixin = with_mixin.with("demo/GsonHelperMixin", GSON_HELPER);
         assert!(!answered(&with_mixin));
+    }
+
+    #[test]
+    fn bf7_pure_invoker_mixin_rejects_plugin_default_implements_and_inherited_collision() {
+        let Some(compiled) = compiled() else {
+            return;
+        };
+        let Some(extra) = javac(
+            "server-language-bf7",
+            &[
+                (
+                    "org/spongepowered/asm/mixin/Interface.java",
+                    "package org.spongepowered.asm.mixin; import java.lang.annotation.*; \
+                     @Retention(RetentionPolicy.CLASS) public @interface Interface { Class<?> iface(); String prefix(); }",
+                ),
+                (
+                    "org/spongepowered/asm/mixin/Implements.java",
+                    "package org.spongepowered.asm.mixin; import java.lang.annotation.*; \
+                     @Retention(RetentionPolicy.CLASS) public @interface Implements { Interface[] value(); }",
+                ),
+                (
+                    "demo/Bf7Invokers.java",
+                    r#"package demo;
+                    import org.spongepowered.asm.mixin.*;
+                    import org.spongepowered.asm.mixin.gen.Invoker;
+                    @Mixin(targets = "net.fabricmc.fabric.impl.resource.pack.ModNioPackResources")
+                    interface DefaultBodyInvoker {
+                        @Invoker("readNamespaces")
+                        default java.util.Set<String> demo$readWithBody() { return null; }
+                    }
+                    @Mixin(targets = "net.fabricmc.fabric.impl.resource.pack.ModNioPackResources")
+                    @Implements(@Interface(iface = Runnable.class, prefix = "demo$"))
+                    interface SoftImplementsInvoker {
+                        @Invoker("readNamespaces")
+                        java.util.Set<String> demo$call();
+                    }
+                    @Mixin(targets = "net.fabricmc.fabric.impl.resource.pack.ModNioPackResources")
+                    interface InheritedObjectCollisionInvoker {
+                        @Invoker("readNamespaces")
+                        String toString();
+                    }
+                    @Mixin(targets = "net.fabricmc.fabric.impl.resource.pack.ModNioPackResources")
+                    interface InheritedPackCollisionInvoker {
+                        @Invoker("readNamespaces")
+                        java.util.Optional knownPackInfo();
+                    }
+                    @Mixin(targets = "net.fabricmc.fabric.impl.resource.pack.ModNioPackResources")
+                    interface PluginConfigInvoker {
+                        @Invoker("readNamespaces")
+                        java.util.Set<String> demo$fromPluginConfig();
+                    }
+                    @Mixin(targets = "net.fabricmc.fabric.impl.resource.pack.ModNioPackResources")
+                    interface RefmapConfigInvoker {
+                        @Invoker("readNamespaces")
+                        java.util.Set<String> demo$fromRefmapConfig();
+                    }"#,
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let digests: Vec<(&'static str, String)> = FABRIC_API_CLASSES
+            .iter()
+            .map(|(class, _)| {
+                let digest = sha256(&compiled[*class])
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                (*class, digest)
+            })
+            .collect();
+        let known: Vec<(&'static str, &str)> = digests
+            .iter()
+            .map(|(class, digest)| (*class, digest.as_str()))
+            .collect();
+        let build_lang = |mixin_name: &str, config_json: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let mut add = |name: &str, bytes: &[u8]| {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(bytes).unwrap();
+            };
+            for (c, _) in FABRIC_API_CLASSES {
+                add(&format!("{c}.class"), &compiled[c]);
+            }
+            add(&format!("{mixin_name}.class"), &extra[mixin_name]);
+            add(
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"demo","version":"1","mixins":["demo.mixins.json"]}"#,
+            );
+            add("demo.mixins.json", config_json.as_bytes());
+            let j = NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap();
+            ModLanguage::known(&[j], &known).unwrap()
+        };
+        let plain_cfg =
+            |simple: &str| format!(r#"{{"required":true,"package":"demo","mixins":["{simple}"]}}"#);
+        // Offending cases: default body, @Implements, inherited Object.toString,
+        // inherited PackResources.knownPackInfo, config plugin, and config refmap must all fail.
+        for (name, cfg) in [
+            ("demo/DefaultBodyInvoker", plain_cfg("DefaultBodyInvoker")),
+            ("demo/SoftImplementsInvoker", plain_cfg("SoftImplementsInvoker")),
+            (
+                "demo/InheritedObjectCollisionInvoker",
+                plain_cfg("InheritedObjectCollisionInvoker"),
+            ),
+            (
+                "demo/InheritedPackCollisionInvoker",
+                plain_cfg("InheritedPackCollisionInvoker"),
+            ),
+            (
+                "demo/PluginConfigInvoker",
+                r#"{"required":true,"package":"demo","plugin":"demo.EditPlugin","mixins":["PluginConfigInvoker"]}"#.to_owned(),
+            ),
+            (
+                "demo/RefmapConfigInvoker",
+                r#"{"required":true,"package":"demo","refmap":"demo.refmap.json","mixins":["RefmapConfigInvoker"]}"#.to_owned(),
+            ),
+        ] {
+            let lang = build_lang(name, &cfg);
+            assert!(
+                !lang.is_pure_namespace_invoker(name),
+                "BF7: {name} must not be accepted as a pure namespace invoker"
+            );
+        }
     }
 }

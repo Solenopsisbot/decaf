@@ -192,6 +192,7 @@ pub(crate) const PLACE_SETTINGS: &str =
 const SERVER_LEVEL: &str = "net/minecraft/server/level/ServerLevel";
 const LEVEL: &str = "net/minecraft/world/level/Level";
 const LEVEL_CHUNK: &str = "net/minecraft/world/level/chunk/LevelChunk";
+const BEACON_CLASS: &str = "net/minecraft/world/level/block/entity/BeaconBlockEntity";
 
 fn placement_read<'a>(
     target: &str,
@@ -255,7 +256,7 @@ const MAX_DEPTH: usize = 16;
 
 /// Feed every policy constant of this module into the persistent selection cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"plugin_edits-v5");
+    sink(b"plugin_edits-v6");
     for (name, digest) in PLACEMENT_FILES.into_iter().chain([PLACE_SETTINGS_MIXIN]) {
         sink(name.as_bytes());
         sink(&digest);
@@ -278,6 +279,9 @@ pub struct PluginConfigs {
     /// Mixin → the plugins (internal names) of the configs whose package it is in; `None` when it
     /// is in no known config.
     plugins: BTreeMap<String, Option<BTreeSet<String>>>,
+    /// Mixin → whether any matching config declares a `refmap` or `parent` (which can rename
+    /// accessed fields or attach a plugin/refmap).
+    remaps_or_parents: BTreeMap<String, bool>,
     /// The methods an overridable call hands the node to: every one the pack declares must be
     /// known before the plugins can be judged.
     watched: BTreeSet<(String, String)>,
@@ -313,6 +317,7 @@ impl Selection {
             let dotted = mixin.replace('/', ".");
             let mut plugins = BTreeSet::new();
             let mut known = false;
+            let mut remaps_or_parent = false;
             for config in configs {
                 let listed = (config.package.is_none() && config.plugin.is_some())
                     || config.package.as_deref().is_some_and(|package| {
@@ -326,10 +331,15 @@ impl Selection {
                 if listed {
                     known = true;
                     plugins.extend(config.plugin.as_ref().map(|p| p.replace('.', "/")));
+                    if config.refmap.is_some() || config.parent.is_some() {
+                        remaps_or_parent = true;
+                    }
                 }
             }
             out.plugins
                 .insert(mixin.to_owned(), known.then_some(plugins));
+            out.remaps_or_parents
+                .insert(mixin.to_owned(), remaps_or_parent);
         }
         let distinct: BTreeSet<&String> = out.plugins.values().flatten().flatten().collect();
         let mut judge = Judge::new(lookup, None);
@@ -367,18 +377,43 @@ impl Selection {
         self.replace_mixins(|target, selected| {
             let mixin = &selected.summary.mixin;
             let edit = match configs.plugins.get(mixin) {
-                Some(Some(plugins)) => plugins.iter().find_map(|plugin| {
-                    let idle = *idle.entry(plugin).or_insert_with(|| {
-                        Judge::new(lookup, Some(scan)).plugin(plugin, None).is_ok()
-                    });
-                    if idle {
-                        return None;
+                Some(Some(plugins)) => {
+                    if target == BEACON_CLASS {
+                        if let Some(plugin) = plugins.iter().next() {
+                            Some((
+                                Some(plugin.clone()),
+                                "config plugin may supply a refmap or edit BeaconBlockEntity"
+                                    .to_owned(),
+                            ))
+                        } else if configs
+                            .remaps_or_parents
+                            .get(mixin)
+                            .copied()
+                            .unwrap_or(true)
+                        {
+                            Some((
+                                None,
+                                "config refmap or parent may remap BeaconBlockEntity accessors"
+                                    .to_owned(),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        plugins.iter().find_map(|plugin| {
+                            let idle = *idle.entry(plugin).or_insert_with(|| {
+                                Judge::new(lookup, Some(scan)).plugin(plugin, None).is_ok()
+                            });
+                            if idle {
+                                return None;
+                            }
+                            Judge::new(lookup, Some(scan))
+                                .plugin(plugin, Some((target, mixin)))
+                                .err()
+                                .map(|why| (Some(plugin.clone()), why))
+                        })
                     }
-                    Judge::new(lookup, Some(scan))
-                        .plugin(plugin, Some((target, mixin)))
-                        .err()
-                        .map(|why| (Some(plugin.clone()), why))
-                }),
+                }
                 _ => Some((None, "it is in no Mixin config of the pack".to_owned())),
             };
             // A prior opaque row is never excused for the C2ME handlers.
@@ -1358,6 +1393,7 @@ mod tests {
             mixin_priority: None,
             plugin: plugin.map(str::to_owned),
             refmap: None,
+            parent: None,
         }
     }
 

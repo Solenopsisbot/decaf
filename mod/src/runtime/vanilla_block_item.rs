@@ -18,18 +18,62 @@ use super::*;
 
 const BLOCK: &str = "Lnet/minecraft/world/level/block/Block;";
 const AS_ITEM: &str = "()Lnet/minecraft/world/item/Item;";
+/// `BlockItem` and every class of 26.3 that extends it, with each class's `<init>` descriptor.
+pub(crate) const BLOCK_ITEM_INITS: [(&str, &str); 10] = [
+    (
+        "net/minecraft/world/item/BannerItem",
+        "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
+    ),
+    (
+        "net/minecraft/world/item/BlockItem",
+        "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
+    ),
+    (
+        "net/minecraft/world/item/DoubleHighBlockItem",
+        "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
+    ),
+    (
+        "net/minecraft/world/item/GameMasterBlockItem",
+        "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
+    ),
+    (
+        "net/minecraft/world/item/HangingSignItem",
+        "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
+    ),
+    (
+        "net/minecraft/world/item/PlaceOnWaterBlockItem",
+        "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
+    ),
+    (
+        "net/minecraft/world/item/PlayerHeadItem",
+        "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
+    ),
+    (
+        "net/minecraft/world/item/ScaffoldingBlockItem",
+        "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
+    ),
+    (
+        "net/minecraft/world/item/SolidBucketItem",
+        "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/sounds/SoundEvent;Lnet/minecraft/world/item/Item$Properties;)V",
+    ),
+    (
+        "net/minecraft/world/item/StandingAndWallBlockItem",
+        "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/core/Direction;Lnet/minecraft/world/item/Item$Properties;)V",
+    ),
+];
+
 /// `BlockItem` and every class of 26.3 that extends it.
 pub(crate) const BLOCK_ITEMS: [&str; 10] = [
-    "net/minecraft/world/item/BannerItem",
-    "net/minecraft/world/item/BlockItem",
-    "net/minecraft/world/item/DoubleHighBlockItem",
-    "net/minecraft/world/item/GameMasterBlockItem",
-    "net/minecraft/world/item/HangingSignItem",
-    "net/minecraft/world/item/PlaceOnWaterBlockItem",
-    "net/minecraft/world/item/PlayerHeadItem",
-    "net/minecraft/world/item/ScaffoldingBlockItem",
-    "net/minecraft/world/item/SolidBucketItem",
-    "net/minecraft/world/item/StandingAndWallBlockItem",
+    BLOCK_ITEM_INITS[0].0,
+    BLOCK_ITEM_INITS[1].0,
+    BLOCK_ITEM_INITS[2].0,
+    BLOCK_ITEM_INITS[3].0,
+    BLOCK_ITEM_INITS[4].0,
+    BLOCK_ITEM_INITS[5].0,
+    BLOCK_ITEM_INITS[6].0,
+    BLOCK_ITEM_INITS[7].0,
+    BLOCK_ITEM_INITS[8].0,
+    BLOCK_ITEM_INITS[9].0,
 ];
 
 /// What a mod may have done to vanilla's rows of `Item.BY_BLOCK`. Block ids and a flag: no Java

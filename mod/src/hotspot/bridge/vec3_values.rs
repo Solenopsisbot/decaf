@@ -235,6 +235,12 @@ impl State {
             self.vec3.number = self.vec3.number || host.counted_call_gave_a_number();
             self.vec3.thread_number = self.vec3.number && !host.dispatch_call_gave_a_number();
         }
+        // Deterministically require bytecode provenance whenever any unjoined mod thread/task
+        // exists, so background `Math.random()` never races with dispatch `Vec3.<init>(DDD)`.
+        if self.has_unjoined_mod_work() {
+            self.vec3.number = true;
+            self.vec3.thread_number = false;
+        }
         // After `look`: what a closed gate leaves behind must not answer once it opens.
         if !self.backend.model_context().vec3_coordinates_open() {
             self.vec3.forget();

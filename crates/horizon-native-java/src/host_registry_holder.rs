@@ -816,6 +816,46 @@ const BLOCK: &str = "minecraft:block";
 const ITEM: &str = "minecraft:item";
 const BLOCK_HOLDER_DESC: &str = "Lnet/minecraft/core/Holder$Reference;";
 
+/// Game methods checked by [`StdHost::item_holder_kept`] (verified against 26.3 bytecode).
+#[cfg(test)]
+pub(crate) const ITEM_HOLDER_GATE_METHODS: &[(&str, &str, &str)] = &[
+    (
+        crate::ITEM_CLASS,
+        "<init>",
+        "(Lnet/minecraft/world/item/Item$Properties;)V",
+    ),
+    (
+        crate::ITEM_CLASS,
+        "builtInRegistryHolder",
+        "()Lnet/minecraft/core/Holder$Reference;",
+    ),
+    (
+        "net/minecraft/core/MappedRegistry",
+        "createIntrusiveHolder",
+        "(Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+    ),
+    (
+        "net/minecraft/core/DefaultedMappedRegistry",
+        "createIntrusiveHolder",
+        "(Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+    ),
+];
+
+/// Game fields checked by [`StdHost::item_holder_kept`] (verified against 26.3 bytecode).
+#[cfg(test)]
+pub(crate) const ITEM_HOLDER_GATE_FIELDS: &[(&str, &str, &str)] = &[
+    (
+        crate::ITEM_CLASS,
+        "builtInRegistryHolder",
+        BLOCK_HOLDER_DESC,
+    ),
+    (
+        "net/minecraft/world/item/Items",
+        "AIR",
+        "Lnet/minecraft/world/item/Item;",
+    ),
+];
+
 impl StdHost {
     /// `Block.builtInRegistryHolder()` of one of the game's own blocks.
     ///
@@ -873,24 +913,32 @@ impl StdHost {
         let subclasses_untouched = match self.game_mixins() {
             crate::GameMixins::Absent => true,
             crate::GameMixins::Pending => false,
-            crate::GameMixins::Selected(selection) => selection
-                .by_target
-                .keys()
-                .filter(|target| target.starts_with(ITEM_PKG))
-                .all(|target| {
-                    self.game_method_untouched(
-                        target,
-                        "builtInRegistryHolder",
-                        HOLDER_METHOD,
-                        &none,
-                    )
-                }),
+            crate::GameMixins::Selected(selection) => {
+                selection.whole()
+                    && selection
+                        .by_target
+                        .keys()
+                        .filter(|target| target.starts_with(ITEM_PKG))
+                        .all(|target| {
+                            self.game_method_untouched(
+                                target,
+                                "builtInRegistryHolder",
+                                HOLDER_METHOD,
+                                &none,
+                            )
+                        })
+            }
         };
         self.intrusive_holder_kept(
             crate::ITEM_CLASS,
             "(Lnet/minecraft/world/item/Item$Properties;)V",
             &none,
         ) && self.game_method_untouched(AIR_ITEM, "builtInRegistryHolder", HOLDER_METHOD, &none)
+            && self.game_static_final_kept(
+                "net/minecraft/world/item/Items",
+                "AIR",
+                "Lnet/minecraft/world/item/Item;",
+            )
             && subclasses_untouched
     }
 
@@ -4490,5 +4538,90 @@ mod tests {
                 "NB2: {label} must be counted"
             );
         }
+    }
+
+    #[test]
+    fn bf5_item_holder_kept_refuses_incomplete_item_subclass_and_items_air_mixin() {
+        use crate::mixin_handlers::testing::javac;
+        use crate::{ClassFile, GameMixins, Selection};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        const POTION_ITEM: &str = "net/minecraft/world/item/PotionItem";
+        const ITEMS: &str = "net/minecraft/world/item/Items";
+        let Some(files) = javac(
+            "host-registry-holder-bf5",
+            &[
+                (
+                    "net/minecraft/world/item/Item.java",
+                    "package net.minecraft.world.item; public class Item {}",
+                ),
+                (
+                    "net/minecraft/world/item/PotionItem.java",
+                    "package net.minecraft.world.item; public class PotionItem extends Item { public void use() {} }",
+                ),
+                (
+                    "net/minecraft/world/item/Items.java",
+                    "package net.minecraft.world.item; public class Items { public static final Item AIR = null; }",
+                ),
+                (
+                    "demo/Bf5Mixins.java",
+                    r#"package demo;
+                    import org.spongepowered.asm.mixin.*;
+                    import org.spongepowered.asm.mixin.injection.*;
+                    import org.spongepowered.asm.mixin.injection.callback.*;
+                    @Mixin(targets = "net.minecraft.world.item.PotionItem")
+                    class CleanPotionUse {
+                        @Inject(method = "use", at = @At("HEAD"))
+                        private void h(CallbackInfo ci) {}
+                    }
+                    @Mixin(targets = "net.minecraft.world.item.Items")
+                    class ItemsClinitAir {
+                        @Shadow @Mutable @Final public static net.minecraft.world.item.Item AIR;
+                        @Inject(method = "<clinit>", at = @At("TAIL"))
+                        private static void h(CallbackInfo ci) { AIR = null; }
+                    }"#,
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let classes: BTreeMap<String, ClassFile> = files
+            .into_iter()
+            .map(|(n, b)| (n, ClassFile::parse(&b).unwrap()))
+            .collect();
+        let select = |mixins: &[(&str, &str)]| {
+            let rows: BTreeMap<String, BTreeSet<String>> = mixins
+                .iter()
+                .map(|(m, t)| ((*m).to_owned(), [(*t).to_owned()].into()))
+                .collect();
+            Selection::build(&rows, vec![], &|k| classes.get(k))
+        };
+
+        // Negative twin: complete selection with unrelated PotionItem hook keeps item_holder_kept.
+        let mut clean = StdHost::new();
+        clean.install_game_mixins(GameMixins::Selected(
+            select(&[("demo/CleanPotionUse", POTION_ITEM)]).into(),
+        ));
+        assert!(clean.item_holder_kept());
+
+        // Offending 1 (reviewer's smallest input): PotionItem in selection.incomplete must refuse.
+        let mut incomplete_potion = select(&[]);
+        incomplete_potion.mark_incomplete(&[POTION_ITEM.to_owned()].into());
+        let mut host_inc = StdHost::new();
+        host_inc.install_game_mixins(GameMixins::Selected(incomplete_potion.into()));
+        assert!(
+            !host_inc.item_holder_kept(),
+            "incomplete net/minecraft/world/item/PotionItem must close item_holder_kept"
+        );
+
+        // Offending 2 (second of same kind): Mixin replacing Items.AIR must refuse.
+        let mut host_air = StdHost::new();
+        host_air.install_game_mixins(GameMixins::Selected(
+            select(&[("demo/ItemsClinitAir", ITEMS)]).into(),
+        ));
+        assert!(
+            !host_air.item_holder_kept(),
+            "Mixin modifying Items.AIR must close item_holder_kept"
+        );
     }
 }

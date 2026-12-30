@@ -232,6 +232,7 @@ mod tests {
             mixin_priority: None,
             plugin: None,
             refmap: None,
+            parent: None,
         };
         let mut selection = Selection::build(&rows(CCA, OWNER), vec![], &lookup);
         selection.judge_graph(

@@ -1,6 +1,6 @@
 //! Set types and wood types a mod makes: Fabric API's `BlockSetTypeBuilder` and `WoodTypeBuilder`
-//! (fabric-object-builder-api-v1 24.1.15), the short constructors of 26.3's `BlockSetType` and
-//! `WoodType`, and `register` of both.
+//! (fabric-object-builder-api-v1 24.1.15) and the short constructors of 26.3's `BlockSetType` and
+//! `WoodType` (`register` of both is counted by the generic `registers_block_type` path).
 //!
 //! javap: a builder is private fields with no class initializer; its constructor stores the
 //! constants of [`DEFAULTS`], each setter stores its argument and returns `this`, `copyOf` is the

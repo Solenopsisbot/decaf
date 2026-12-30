@@ -515,11 +515,12 @@ final class Configs {
 
     /**
      * Whether the loader routes every proxy of static {@code @Accessor} mixin {@code name}
-     * ({@link Weaving.Owners#shimStaticAccessor}). A refmap or parent config can rename the
-     * accessed field, so configs with either keep the ordinary filter.
+     * ({@link Weaving.Owners#shimStaticAccessor}). A refmap, parent config, or config plugin
+     * (via {@code getRefMapperConfig()} or {@code preApply}/{@code postApply}) can rename the
+     * accessed field or edit the target, so configs with any of them keep the ordinary filter.
      */
     private boolean shimStaticAccessor(JsonObject config, String name) {
-        if (config.has("parent") || config.has("refmap")) return false;
+        if (config.has("plugin") || config.has("parent") || config.has("refmap")) return false;
         try {
             return owners.shimStaticAccessor(name, Service.classBytes(name));
         } catch (IOException | ClassNotFoundException unreadable) {

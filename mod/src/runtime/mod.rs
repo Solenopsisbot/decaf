@@ -5569,8 +5569,6 @@ pub struct StdHost {
     /// Latched `true` once any play/server event firing has been installed, so startup-only
     /// `Level`/`ServerLevel` Mixin exemptions never re-open after a firing ends.
     pub(crate) play_started: bool,
-    /// Block positions answered and not counted yet (`facade_block_position.rs`).
-    block_position_reads: usize,
     /// Identity of the last play login seen by this host. Clones of one JOIN share a token.
     last_client_join: Option<Arc<()>>,
     /// The client surface's registrations and current firing
@@ -5994,7 +5992,6 @@ impl StdHost {
             retained_shape_probes: false,
             game_event: None,
             play_started: false,
-            block_position_reads: 0,
             last_client_join: None,
             client: client_surface::ClientState::default(),
             render_objects: BTreeMap::new(),
@@ -13337,6 +13334,12 @@ impl Host for StdHost {
             return Ok(value);
         }
         if let Some(value) = dfu_codec::static_field(r) {
+            if r.owner == "net/minecraft/world/item/crafting/Ingredient"
+                && r.name == "CODEC"
+                && !self.game_ingredient_codec_kept()
+            {
+                return self.unknown_host_call(r);
+            }
             return Ok(value);
         }
         if let Some(value) = recipe_models::static_field(r) {
@@ -28147,6 +28150,8 @@ pub struct MixinConfig {
     pub plugin: Option<String>,
     /// Optional refmap resource name.
     pub refmap: Option<String>,
+    /// Optional parent Mixin config path (may supply a plugin or refmap).
+    pub parent: Option<String>,
 }
 
 impl MixinConfig {
@@ -53369,6 +53374,11 @@ fn parse_mixin_config(path: &str, bytes: &[u8]) -> Result<MixinConfig, String> {
             .get("refmap")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
+        parent: object.get("parent").map(|value| {
+            value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned)
+        }),
     })
 }
 
@@ -56913,6 +56923,7 @@ mod tests {
             mixin_priority: None,
             plugin: None,
             refmap: None,
+            parent: None,
         };
         let target = method_ref("demo/T", "m");
         let open = jar.load_time_inject_plan(
@@ -56954,6 +56965,7 @@ mod tests {
                 mixin_priority: None,
                 plugin: plugin.map(str::to_owned),
                 refmap: None,
+                parent: None,
             }
         };
         let gate = |configs: &[MixinConfig], text: &str, side| {
@@ -57008,6 +57020,7 @@ mod tests {
             mixin_priority: None,
             plugin: plugin.map(str::to_owned),
             refmap: None,
+            parent: None,
         }
     }
 

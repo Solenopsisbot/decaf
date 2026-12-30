@@ -80,7 +80,9 @@ pub(super) fn changes(member: &MethodRef) -> bool {
 /// Whether a refused operation, by its text, may be one that changes a table in the game.
 pub(super) fn refusal_hides(text: &str) -> bool {
     let site = refused_site(text);
-    site.contains("BeaconBlockEntity") || REFLECTION.iter().any(|package| site.contains(package))
+    site.contains("BeaconBlockEntity")
+        || text.contains("target=net.minecraft.world.level.block.entity.BeaconBlockEntity")
+        || REFLECTION.iter().any(|package| site.contains(package))
 }
 
 /// `Bridge.readValidBeaconEffects()`: the set, or null when the read is to be counted.
@@ -324,9 +326,10 @@ impl State {
         {
             return false;
         }
-        let routed = block_entities::entrypoints_say(env, "beaconAccessorsRouted", OWNER);
         let host = self.backend.host();
-        host.game_beacon_effects_kept(routed) && host.keyed_by_identity(&[REFERENCE.to_owned()])
+        host.game_beacon_effects_kept(&mut |mixin| {
+            block_entities::entrypoints_say(env, "beaconAccessorRouted", mixin)
+        }) && host.keyed_by_identity(&[REFERENCE.to_owned()])
     }
 
     /// Whether `holder` is the registry's own holder of the effect `MobEffects.<field>` names.

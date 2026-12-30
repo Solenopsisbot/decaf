@@ -19,7 +19,7 @@
 //! The three subclasses need one proof more when a Mixin names the class itself: the object is
 //! then answered as an `Item` for every method it inherits, so the Mixin may not override one
 //! ([`StdHost::game_item_overrides_nothing`]).
-use crate::runtime::game_mixin_gate::{SelectedMixin, may_run_in, plain_inject};
+use crate::runtime::game_mixin_gate::{SelectedMixin, descriptor_returns_void, may_run_in};
 use crate::runtime::mixin_handlers::{MemberSummary, Role};
 use crate::runtime::{
     GameMixins, ITEM_CLASS, ITEM_PROPERTIES_CLASS, MethodRef, NativeError, StdHost, Value,
@@ -275,9 +275,8 @@ const ROWS: &[Row] = &[
         )],
         ..row(UTIL)
     },
-    // ModernFix may install a replacement background executor in Util.<clinit>.
-    // The pinned Mixin calls this record constructor. A hook there can add
-    // effects even when the caller's own bytes are unchanged.
+    // TracingExecutor is constructed during Util.<clinit>; a hook on its
+    // constructor can add effects even when Util's own bytes are unchanged.
     Row {
         methods: &[("<init>", "(Ljava/util/concurrent/ExecutorService;)V")],
         makes: Makes::Helper,
@@ -441,48 +440,60 @@ impl Row {
             return true;
         }
         match &member.role {
-            Role::Injector(kind) if may_run_in(member, self.class, "<clinit>", "()V") => {
-                // Any injector running in `<clinit>` of a closure class may mutate statics,
-                // freeze registries, or throw unless it is a non-cancellable `@Inject` on a
-                // non-Item class whose closure is proved completely side-effect-free.
-                let side_effect_free = self.makes != Makes::Item
-                    && plain_inject(member, kind)
-                    && member.effects.complete()
-                    && !member.effects.reflective()
-                    && member.effects.writes.is_empty()
-                    && member.effects.calls.is_empty()
-                    && member.effects.instances.is_empty()
-                    && !member.effects.array_stores;
-                !side_effect_free
+            Role::Injector(_) | Role::Overwrite | Role::Merged => {
+                // Any injector, overwrite, or merged method that may run in `<clinit>` of a
+                // closure class can throw, loop, freeze registries, or mutate statics.
+                may_run_in(member, self.class, "<clinit>", "()V")
             }
             Role::Accessor => {
-                member.descriptor.ends_with(")V")
+                descriptor_returns_void(&member.descriptor)
                     && self
                         .statics
                         .iter()
                         .any(|name| member.selectors.iter().any(|sel| sel.may_select(name)))
             }
-            _ => false,
+            Role::Shadow | Role::Invoker | Role::Initializer | Role::StaticInitializer => false,
         }
     }
 }
 
+/// Every `(owner, method, descriptor)` checked by [`ITEMS`] and [`ROWS`] (excluding inherited
+/// `Object.hashCode` on `ITEMS`, verified against 26.3 bytecode).
+#[cfg(test)]
+pub(crate) fn gate_methods() -> Vec<(&'static str, &'static str, &'static str)> {
+    ITEMS
+        .iter()
+        .chain(ROWS)
+        .flat_map(|row| {
+            row.methods
+                .iter()
+                .filter(|&&(name, desc)| (name, desc) != HASH)
+                .map(move |&(name, desc)| (row.class, name, desc))
+        })
+        .collect()
+}
+
+/// Every `(owner, field)` named in [`ITEMS`] and [`ROWS`] (verified against 26.3 bytecode).
+#[cfg(test)]
+pub(crate) fn gate_fields() -> Vec<(&'static str, &'static str)> {
+    ITEMS
+        .iter()
+        .chain(ROWS)
+        .flat_map(|row| {
+            row.statics
+                .iter()
+                .chain(row.fields.into_iter().flatten())
+                .map(move |&name| (row.class, name))
+        })
+        .collect()
+}
+
 /// Feed what a stored selection depends on into a cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"item-constructors-v2");
+    sink(b"item-constructors-v3");
 }
 
 impl StdHost {
-    /// Whether what a selected Mixin does in `Item.<init>` depends on the class of the object.
-    /// Without mod-specific constructor pins, any Mixin reaching `Item.<init>` is counted directly.
-    pub fn asks_item_classes(&self) -> bool {
-        false
-    }
-
-    /// Retained hook for embedders that report an item's runtime class hierarchy before
-    /// `Item.<init>`. No-op now that pack-specific constructor pins are removed.
-    pub fn offer_item_classes(&mut self, _item: &Value, _classes: &[String], _own_hash: bool) {}
-
     /// Whether the constructor of the vanilla item class `owner`, called on the item `marker`,
     /// leaves in it what 26.3 does, as far as the launch's Mixins go (module docs). `false` while
     /// the selection is pending, incomplete or changed since it was read, and for a class
@@ -1292,7 +1303,7 @@ mod tests {
             REGISTRIES,
             &[ITEM_CLASS, EGG],
             &[
-                (noop, true),
+                (noop, false),
                 (side_effect, false),
                 (&other, false),
                 (&made, false),
@@ -1344,7 +1355,6 @@ mod tests {
             let mut host = StdHost::new();
             let b = builder(&mut host);
             host.install_game_mixins(GameMixins::Selected(selection.into()));
-            assert!(!host.asks_item_classes());
             construct(&mut host, b, ITEM_CLASS, ITEM_CLASS, false);
             assert!(!answered(&host, ITEM_CLASS, ITEM_CLASS), "{name}");
         }
@@ -1385,5 +1395,62 @@ mod tests {
         );
         assert!(wrong_props.is_empty(), "{wrong_props:#?}");
         assert!(wrong_reg.is_empty(), "{wrong_reg:#?}");
+    }
+
+    #[test]
+    fn bf3_clinit_inject_that_throws_divides_or_loops_counts_constructor() {
+        const REGISTRIES: &str = "net/minecraft/core/registries/BuiltInRegistries";
+        let throws = "{ @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) \
+             private static void h(CallbackInfo ci) { throw null; } }";
+        let divides = "{ @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) \
+             private static void h(CallbackInfo ci) { int x = 1 / 0; } }";
+        let loops = "{ @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) \
+             private static void h(CallbackInfo ci) { while (true) {} } }";
+        let unrelated = hook("demo$other");
+
+        let wrong_reg = misjudged(
+            REGISTRIES,
+            &[ITEM_CLASS, BLOCK_ITEM],
+            &[
+                (&unrelated, true),
+                (throws, false),
+                (divides, false),
+                (loops, false),
+            ],
+        );
+        let wrong_props = misjudged(
+            ITEM_PROPERTIES_CLASS,
+            &[ITEM_CLASS, BLOCK_ITEM],
+            &[
+                (&unrelated, true),
+                (throws, false),
+                (divides, false),
+                (loops, false),
+            ],
+        );
+        assert!(wrong_reg.is_empty(), "{wrong_reg:#?}");
+        assert!(wrong_props.is_empty(), "{wrong_props:#?}");
+    }
+
+    #[test]
+    fn tests_b4_3_data_component_builder_add_all_and_common_components_count_constructor() {
+        const BUILDER: &str = "net/minecraft/core/component/DataComponentMap$Builder";
+        const DATA_COMPONENTS: &str = "net/minecraft/core/component/DataComponents";
+        let unrelated = hook("demo$other");
+        let add_all = "{ @Inject(method = \"addAll\", at = @At(\"HEAD\")) \
+             private void h(CallbackInfo ci) {} }";
+        let mutable_common = "{ @Shadow @Mutable static Object COMMON_ITEM_COMPONENTS; }";
+        let wrong_builder = misjudged(
+            BUILDER,
+            &[ITEM_CLASS, BLOCK_ITEM],
+            &[(&unrelated, true), (add_all, false)],
+        );
+        let wrong_components = misjudged(
+            DATA_COMPONENTS,
+            &[ITEM_CLASS, BLOCK_ITEM],
+            &[(&unrelated, true), (mutable_common, false)],
+        );
+        assert!(wrong_builder.is_empty(), "{wrong_builder:#?}");
+        assert!(wrong_components.is_empty(), "{wrong_components:#?}");
     }
 }

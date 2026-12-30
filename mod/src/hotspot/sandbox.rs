@@ -286,6 +286,11 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: mt_file_edge as *mut c_void,
             },
             NativeMethod {
+                name: "taskUnjoinedNative".into(),
+                sig: "(JZ)V".into(),
+                fn_ptr: mt_task_unjoined as *mut c_void,
+            },
+            NativeMethod {
                 name: "filePoolEdgeNative".into(),
                 sig: "(JJZ)V".into(),
                 fn_ptr: mt_file_pool_edge as *mut c_void,
@@ -609,6 +614,21 @@ extern "system" fn mt_file_edge<'l>(
     bridge::worker_boundary(&mut env, (), |env| {
         let key = context_key(context);
         if let Err(fail) = bridge::try_with_context(|s| s.file_edge(key, observed != 0))
+            && !matches!(fail, bridge::Fail::Inactive)
+        {
+            bridge::reject(env, fail);
+        }
+    });
+}
+
+extern "system" fn mt_task_unjoined<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    task_id: i64,
+    joined: u8,
+) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        if let Err(fail) = bridge::try_with_context(|s| s.note_unjoined_task(task_id, joined != 0))
             && !matches!(fail, bridge::Fail::Inactive)
         {
             bridge::reject(env, fail);
@@ -1020,12 +1040,9 @@ fn counted<'l>(
         };
         let answer = match bridge::try_with_context_model(|s| {
             // A failed receiver lookup must not bypass the normal count or its effects.
-            let compared = s.host().compared_numbers();
             let preparation = before(s, env, &call);
             let answer = s.host().unknown_operand_call(&call);
-            if let FileEffect::Classify(tier) = effect
-                && s.host().compared_numbers() == compared
-            {
+            if let FileEffect::Classify(tier) = effect {
                 s.host().note_thread_inert(&call, tier);
             }
             s.note_counted_poi_write(&call);

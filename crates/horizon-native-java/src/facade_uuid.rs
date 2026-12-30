@@ -24,12 +24,16 @@
 //! writes or changes performed by ordinary mod code.
 
 use crate::facade_stance::RECEIVERS;
-use crate::game_mixin_gate::{SelectedMixin, may_run_in};
+use crate::game_mixin_gate::{
+    SelectedMixin, descriptor_params, descriptor_return, descriptor_returns_void, may_run_in,
+};
 use crate::mixin_handlers::{MemberSummary, Owner, Role};
 use crate::{GameMixins, StdHost};
 
 const SERVER_PLAYER: &str = RECEIVERS[0];
 const PLAYER: &str = RECEIVERS[1];
+#[cfg(test)]
+const ENTITY: &str = RECEIVERS[4];
 const GAME_PROFILE: &str = "com/mojang/authlib/GameProfile";
 const PLAYER_LIST: &str = "net/minecraft/server/players/PlayerList";
 const LOGIN_LISTENER: &str = "net/minecraft/server/network/ServerLoginPacketListenerImpl";
@@ -37,12 +41,44 @@ const GET: (&str, &str) = ("getUUID", "()Ljava/util/UUID;");
 const GET_TEXT: (&str, &str) = ("getStringUUID", "()Ljava/lang/String;");
 const SET: (&str, &str) = ("setUUID", "(Ljava/util/UUID;)V");
 const LOAD: (&str, &str) = ("load", "(Lnet/minecraft/world/level/storage/ValueInput;)V");
+const READ_SAVE: (&str, &str) = (
+    "readAdditionalSaveData",
+    "(Lnet/minecraft/world/level/storage/ValueInput;)V",
+);
+const RESTORE_ENTITY: (&str, &str) = ("restoreFrom", "(Lnet/minecraft/world/entity/Entity;)V");
+const RESTORE_PLAYER: (&str, &str) = (
+    "restoreFrom",
+    "(Lnet/minecraft/server/level/ServerPlayer;Z)V",
+);
 const FIELDS: [(&str, &str); 2] = [
     ("uuid", "Ljava/util/UUID;"),
     ("stringUUID", "Ljava/lang/String;"),
 ];
 const SERVER_PLAYER_CTOR: &str = "(Lnet/minecraft/server/MinecraftServer;Lnet/minecraft/server/level/ServerLevel;Lcom/mojang/authlib/GameProfile;Lnet/minecraft/server/level/ClientInformation;)V";
 const PLAYER_CTOR: &str = "(Lnet/minecraft/world/level/Level;Lcom/mojang/authlib/GameProfile;)V";
+
+/// Game methods checked by [`StdHost::player_uuid_kept`] (verified against 26.3 bytecode).
+#[cfg(test)]
+pub(crate) const GATE_METHODS: &[(&str, &str, &str)] = &[
+    (ENTITY, GET.0, GET.1),
+    (ENTITY, GET_TEXT.0, GET_TEXT.1),
+    (ENTITY, SET.0, SET.1),
+    (ENTITY, LOAD.0, LOAD.1),
+    (ENTITY, READ_SAVE.0, READ_SAVE.1),
+    (ENTITY, RESTORE_ENTITY.0, RESTORE_ENTITY.1),
+    (PLAYER, "<init>", PLAYER_CTOR),
+    (PLAYER, READ_SAVE.0, READ_SAVE.1),
+    (SERVER_PLAYER, "<init>", SERVER_PLAYER_CTOR),
+    (SERVER_PLAYER, READ_SAVE.0, READ_SAVE.1),
+    (SERVER_PLAYER, RESTORE_PLAYER.0, RESTORE_PLAYER.1),
+];
+
+/// Game fields checked by [`StdHost::player_uuid_kept`] (verified against 26.3 bytecode).
+#[cfg(test)]
+pub(crate) const GATE_FIELDS: &[(&str, &str, &str)] = &[
+    (ENTITY, FIELDS[0].0, FIELDS[0].1),
+    (ENTITY, FIELDS[1].0, FIELDS[1].1),
+];
 
 /// MixinExtras' references to a target method's locals, which a handler may write.
 const LOCAL_REFS: &str = "Lcom/llamalad7/mixinextras/sugar/ref/";
@@ -59,23 +95,75 @@ const IDENTITY_TYPES: [&str; 8] = [
     LOCAL_REFS,
 ];
 
+fn type_touches_identity(ty: &str) -> bool {
+    let base = ty.trim_start_matches('[');
+    IDENTITY_TYPES
+        .iter()
+        .any(|kind| base == *kind || base.starts_with(kind))
+}
+
+fn descriptor_touches_identity(descriptor: &str) -> bool {
+    let Some(params) = descriptor_params(descriptor) else {
+        return true;
+    };
+    let Some(ret) = descriptor_return(descriptor) else {
+        return true;
+    };
+    params.iter().any(|p| type_touches_identity(p)) || type_touches_identity(ret)
+}
+
 /// A handler that only runs beside the target's code: it neither skips any nor writes a local.
 fn runs_beside(member: &MemberSummary) -> bool {
+    let Some(params) = descriptor_params(&member.descriptor) else {
+        return false;
+    };
     matches!(&member.role, Role::Injector(kind) if kind == "Inject")
         && !member.cancellable
-        && !member.descriptor.contains(LOCAL_REFS)
+        && !params
+            .iter()
+            .any(|p| p.trim_start_matches('[').starts_with(LOCAL_REFS))
 }
 
 /// Whether `member`, in a constructor that is given the profile, may change which id is stored.
+/// Any unrecognised role or injector kind fails closed (`true`).
 fn may_change_identity(member: &MemberSummary) -> bool {
-    !runs_beside(member)
-        && (!matches!(&member.role, Role::Injector(kind) if kind != "Inject")
-            || IDENTITY_TYPES
-                .iter()
-                .any(|kind| member.descriptor.contains(kind)))
+    if runs_beside(member) {
+        return false;
+    }
+    match &member.role {
+        Role::Injector(kind)
+            if matches!(
+                kind.as_str(),
+                "ModifyArg"
+                    | "ModifyArgs"
+                    | "ModifyVariable"
+                    | "ModifyExpressionValue"
+                    | "ModifyReturnValue"
+                    | "ModifyReceiver"
+                    | "Redirect"
+                    | "WrapOperation"
+            ) =>
+        {
+            descriptor_touches_identity(&member.descriptor)
+        }
+        _ => true,
+    }
+}
+
+/// Whether `call` invokes a game method on the player hierarchy that sets or reloads the UUID.
+fn calls_uuid_mutator(call: &crate::mixin_handlers::CallKey) -> bool {
+    let matches_desc = |expected: &str| call.descriptor.is_empty() || call.descriptor == expected;
+    (call.name == SET.0 && matches_desc(SET.1))
+        || (call.name == LOAD.0 && matches_desc(LOAD.1))
+        || (call.name == READ_SAVE.0 && matches_desc(READ_SAVE.1))
+        || (call.name == RESTORE_ENTITY.0
+            && (call.descriptor.is_empty()
+                || call.descriptor == RESTORE_ENTITY.1
+                || call.descriptor == RESTORE_PLAYER.1))
 }
 
 /// Why `m`, selected on the player's class `owner`, may change the id a player answers.
+/// Truly opaque Mixins and unselected super-Mixins are checked by `Selection::mixin_blocker`.
 fn changes_uuid(m: &SelectedMixin, owner: &str) -> Option<String> {
     // The woven target itself, one of the player's classes, or the super-Mixin merged above.
     let on_player = |named: &Owner| match named {
@@ -95,7 +183,7 @@ fn changes_uuid(m: &SelectedMixin, owner: &str) -> Option<String> {
             || generated
                 && [GET, GET_TEXT].contains(&(member.name.as_str(), member.descriptor.as_str()))
             || member.role == Role::Accessor
-                && member.descriptor.ends_with(")V")
+                && descriptor_returns_void(&member.descriptor)
                 && FIELDS
                     .iter()
                     .any(|(name, _)| member.selectors.iter().any(|s| s.may_select(name)))
@@ -104,18 +192,21 @@ fn changes_uuid(m: &SelectedMixin, owner: &str) -> Option<String> {
                     && on_player(&field.owner)
             })
             // An invoker's call is recorded without a descriptor.
-            || member.effects.calls.iter().any(|call| {
-                call.name == SET.0
-                    && (call.descriptor == SET.1 || call.descriptor.is_empty())
-                    && on_player(&call.owner)
-            })
+            || member
+                .effects
+                .calls
+                .iter()
+                .any(|call| calls_uuid_mutator(call) && on_player(&call.owner))
             || owner == SERVER_PLAYER
                 && runs_in(("<init>", SERVER_PLAYER_CTOR))
                 && may_change_identity(member)
             || owner == PLAYER
                 && runs_in(("<init>", PLAYER_CTOR))
                 && may_change_identity(member)
-            || (runs_in(LOAD) || runs_in(("readAdditionalSaveData", LOAD.1))) && !runs_beside(member)
+            || [LOAD, READ_SAVE, RESTORE_ENTITY, RESTORE_PLAYER]
+                .into_iter()
+                .any(runs_in)
+                && !runs_beside(member)
     };
     m.summary
         .members
@@ -124,13 +215,11 @@ fn changes_uuid(m: &SelectedMixin, owner: &str) -> Option<String> {
         .map(|member| format!("{:?} {}", member.role, member.name))
 }
 
-/// Why a Mixin on a non-player class may mutate a player's UUID (calling the public
-/// `Entity.setUUID`, writing `Entity.uuid`/`stringUUID`, or having incomplete/reflective effects
-/// on login/join classes).
-fn external_changes_uuid(m: &SelectedMixin, strict: bool) -> Option<String> {
-    if strict && m.summary.opaque.is_some() {
-        return Some("unread or opaque Mixin".to_owned());
-    }
+/// Why a Mixin on a non-player class may mutate a player's UUID (incomplete, cut, reflective,
+/// writing `Entity.uuid`/`stringUUID`, or calling `setUUID`/`load`/`readAdditionalSaveData`/
+/// `restoreFrom` on the player hierarchy). Truly opaque Mixins and unselected super-Mixins are
+/// checked by `Selection::mixin_blocker`.
+fn external_changes_uuid(m: &SelectedMixin) -> Option<String> {
     let on_player = |named: &Owner| match named {
         Owner::Target => false,
         Owner::Class(class) => RECEIVERS.contains(&class.as_str()),
@@ -139,15 +228,14 @@ fn external_changes_uuid(m: &SelectedMixin, strict: bool) -> Option<String> {
         .members
         .iter()
         .find(|member| {
-            (strict
-                && (member.effects.cut
-                    || !member.effects.complete()
-                    || member.effects.reflective()))
-                || member.effects.calls.iter().any(|call| {
-                    call.name == SET.0
-                        && (call.descriptor == SET.1 || call.descriptor.is_empty())
-                        && on_player(&call.owner)
-                })
+            member.effects.cut
+                || !member.effects.complete()
+                || member.effects.reflective()
+                || member
+                    .effects
+                    .calls
+                    .iter()
+                    .any(|call| calls_uuid_mutator(call) && on_player(&call.owner))
                 || member.effects.writes.iter().any(|field| {
                     FIELDS.contains(&(field.name.as_str(), field.descriptor.as_str()))
                         && on_player(&field.owner)
@@ -169,14 +257,13 @@ impl StdHost {
             }) && self.game_member_untouched(GAME_PROFILE, "id()Ljava/util/UUID;", &|_| {
                 Some("a Mixin on GameProfile".to_owned())
             }) && [PLAYER_LIST, LOGIN_LISTENER].iter().all(|owner| {
-                self.game_member_untouched(owner, "Entity.setUUID", &|m| {
-                    external_changes_uuid(m, true)
-                })
-            }) && matches!(self.game_mixins(), GameMixins::Selected(selection) if selection
-                .by_target
-                .values()
-                .flatten()
-                .all(|m| external_changes_uuid(m, false).is_none()))
+                self.game_member_untouched(owner, "Entity.setUUID", &|m| external_changes_uuid(m))
+            }) && matches!(self.game_mixins(), GameMixins::Selected(selection) if selection.whole()
+                && selection
+                    .by_target
+                    .values()
+                    .flatten()
+                    .all(|m| selection.mixin_blocker(m, &external_changes_uuid).is_none()))
         };
         let checked = [
             RECEIVERS[0],
@@ -193,7 +280,12 @@ impl StdHost {
             GameMixins::Pending => false,
             // Coverage can be lost after the first answer, so it is asked for each time. Without it
             // `ask` refuses whatever the Mixins say, and logs why.
-            GameMixins::Selected(selection) if !selection.covers(&checked) => ask(&|_, _| None),
+            GameMixins::Selected(selection)
+                if !selection.whole() || !selection.covers(&checked) =>
+            {
+                let _ = ask(&|_, _| None);
+                false
+            }
             GameMixins::Selected(selection) => *selection
                 .player_uuid_kept
                 .get_or_init(|| ask(&changes_uuid)),
@@ -308,13 +400,16 @@ mod tests {
             host.install_game_mixins(GameMixins::Selected(unread(target).into()));
             assert!(!answers(&mut host), "{target}");
         }
+        // An unread Mixin anywhere (even on ServerLevel) can call Entity.setUUID, so it refuses.
         let elsewhere = || unread("net/minecraft/server/level/ServerLevel");
         host.install_game_mixins(GameMixins::Selected(elsewhere().into()));
+        assert!(!answers(&mut host));
+        // Clean whole selection answers, and the kept answer does not outlive what it was read from.
+        host.install_game_mixins(GameMixins::Selected(Selection::default().into()));
         assert!(answers(&mut host));
-        // The kept answer does not outlive what it was read from.
         host.note_late_selection();
         assert!(!answers(&mut host));
-        let mut partial = elsewhere();
+        let mut partial = Selection::default();
         partial.mark_incomplete(&[LIVING.to_owned()].into());
         host.install_game_mixins(GameMixins::Selected(partial.into()));
         assert!(!answers(&mut host));
@@ -649,6 +744,115 @@ abstract class ExternalSetUuid {
         assert!(
             !probe(select(&[("ExternalSetUuid", PLAYER_LIST)])),
             "cross-class Entity.setUUID call must refuse"
+        );
+    }
+
+    #[test]
+    fn bf4_uuid_gate_refuses_cross_class_opaque_incomplete_and_game_load_calls() {
+        const SERVER_LEVEL: &str = "net/minecraft/server/level/ServerLevel";
+        let source = r#"
+package demo;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.*;
+interface LevelMutator { void run(net.minecraft.world.entity.Entity e); }
+@Mixin(targets = "net.minecraft.server.level.ServerPlayer")
+abstract class CleanTick2 {
+    @Inject(method = "tick", at = @At("HEAD"))
+    private void onTick(CallbackInfo ci) {}
+}
+@Mixin(targets = "net.minecraft.server.level.ServerLevel")
+abstract class CrossClassInterfaceHelper {
+    private static LevelMutator M;
+    @Inject(method = "tick", at = @At("HEAD"))
+    private void onTick(net.minecraft.world.entity.Entity e, CallbackInfo ci) {
+        M.run(e);
+    }
+}
+@Mixin(targets = "net.minecraft.server.level.ServerLevel")
+abstract class CrossClassReflective {
+    @Inject(method = "tick", at = @At("HEAD"))
+    private void onTick(net.minecraft.world.entity.Entity e, CallbackInfo ci) throws Exception {
+        java.lang.reflect.Field f = net.minecraft.world.entity.Entity.class.getDeclaredField("uuid");
+        f.set(e, java.util.UUID.randomUUID());
+    }
+}
+@Mixin(targets = "net.minecraft.server.level.ServerPlayer")
+abstract class CallsEntityLoad {
+    @Shadow public abstract void load(net.minecraft.world.level.storage.ValueInput input);
+    @Inject(method = "tick", at = @At("HEAD"))
+    private void onTick(CallbackInfo ci) {
+        this.load(null);
+    }
+}
+@Mixin(targets = "net.minecraft.server.level.ServerPlayer")
+abstract class CallsRestoreFrom {
+    @Shadow public abstract void restoreFrom(net.minecraft.server.level.ServerPlayer old, boolean alive);
+    @Inject(method = "tick", at = @At("HEAD"))
+    private void onTick(CallbackInfo ci) {
+        this.restoreFrom(null, false);
+    }
+}
+"#;
+        let mut sources = STUBS.to_vec();
+        sources.push((
+            "net/minecraft/server/level/ServerLevel.java",
+            "package net.minecraft.server.level; public class ServerLevel { public void tick(net.minecraft.world.entity.Entity e) {} }",
+        ));
+        sources.push((
+            "net/minecraft/server/level/ServerPlayer.java",
+            "package net.minecraft.server.level; public class ServerPlayer extends net.minecraft.world.entity.Entity { public void restoreFrom(ServerPlayer old, boolean alive) {} }",
+        ));
+        sources.push(("demo/Bf4Mixins.java", source));
+        let Some(files) = javac("facade-uuid-bf4", &sources) else {
+            return;
+        };
+        let classes: BTreeMap<_, _> = files
+            .into_iter()
+            .map(|(name, bytes)| (name, ClassFile::parse(&bytes).unwrap()))
+            .collect();
+        let select = |mixins: &[(&str, &str)]| {
+            let rows: BTreeMap<String, BTreeSet<String>> = mixins
+                .iter()
+                .map(|(name, target)| (format!("demo/{name}"), [(*target).to_owned()].into()))
+                .collect();
+            Selection::build(&rows, vec![], &|key| classes.get(key))
+        };
+        let mut host = host();
+        let mut probe = |selection: Selection| {
+            host.install_game_mixins(GameMixins::Selected(selection.into()));
+            answers(&mut host)
+        };
+        // Negative twin: clean tick hook on ServerPlayer keeps exact UUID answers.
+        assert!(probe(select(&[("CleanTick2", SERVER_PLAYER)])));
+        // Reviewer's 3 bypasses + second input of the same kind (restoreFrom, cross-class reflection):
+        assert!(
+            !probe(select(&[("CrossClassInterfaceHelper", SERVER_LEVEL)])),
+            "cross-class unfollowed interface helper on ServerLevel must refuse"
+        );
+        assert!(
+            !probe(select(&[("CrossClassReflective", SERVER_LEVEL)])),
+            "cross-class reflective write on ServerLevel must refuse"
+        );
+        let mut opaque_external = select(&[("CleanTick2", SERVER_LEVEL)]);
+        opaque_external.replace_mixins(|_, m| Some(Arc::new(m.opaque("plugin edit".into()))));
+        assert!(
+            !probe(opaque_external),
+            "opaque Mixin on ServerLevel must refuse"
+        );
+        let mut incomplete_level = select(&[]);
+        incomplete_level.mark_incomplete(&[SERVER_LEVEL.to_owned()].into());
+        assert!(
+            !probe(incomplete_level),
+            "incomplete ServerLevel target must refuse"
+        );
+        assert!(
+            !probe(select(&[("CallsEntityLoad", SERVER_PLAYER)])),
+            "call to Entity.load must refuse"
+        );
+        assert!(
+            !probe(select(&[("CallsRestoreFrom", SERVER_PLAYER)])),
+            "call to ServerPlayer.restoreFrom must refuse"
         );
     }
 }

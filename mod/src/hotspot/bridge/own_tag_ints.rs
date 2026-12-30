@@ -71,6 +71,12 @@ impl State {
             self.own_tag_ints.thread_seen = now;
             self.own_tag_ints.thread = !self.backend.host().dispatch_call_gave_a_number();
         }
+        // Deterministically require bytecode provenance whenever any unjoined mod thread/task
+        // exists, so background `Math.random()` never races with dispatch `CompoundTag.putInt`.
+        if self.has_unjoined_mod_work() {
+            self.own_tag_ints.counted = true;
+            self.own_tag_ints.thread = false;
+        }
         if !self.backend.model_context().own_tag_ints_open() {
             return Ok(None);
         }

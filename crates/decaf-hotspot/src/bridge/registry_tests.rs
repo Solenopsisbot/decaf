@@ -397,7 +397,10 @@ fn counted_calls_that_return_an_operand_answer_it() {
             .backend
             .dispatch(&setter, Some(&builder), &[unknown], &[])
             .unwrap();
-        assert_eq!(answer, builder);
+        assert!(
+            placeholder_call(&answer).is_some(),
+            "counted codec setter must return a refusing placeholder, not the builder: {answer:?}"
+        );
         assert_eq!(state.host().unknown_host_call_count(), before + 1);
     }
 }

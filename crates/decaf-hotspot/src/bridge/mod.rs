@@ -273,6 +273,10 @@ pub struct State {
     vec3: vec3_values::Coordinates,
     /// Whether a mod's `putInt` may still be kept (`own_tag_ints.rs`).
     own_tag_ints: own_tag_ints::Numbers,
+    /// Supervised mod tasks/threads admitted by the dispatch thread and not yet joined on it.
+    /// While non-empty, numeric-taint gates (`vec3_values`, `own_tag_ints`) conservatively treat
+    /// numeric provenance as tainted deterministically rather than racing with background workers.
+    unjoined_mod_work: std::collections::HashSet<i64>,
     /// Whether `ItemStack.EMPTY` has its Java object (`empty_stack.rs`).
     empty_stack: empty_stack::EmptyStack,
     /// The mod block's placement that runs now (`placement.rs`).
@@ -2707,6 +2711,7 @@ impl State {
             translations: live_translations::Translations::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
+            unjoined_mod_work: std::collections::HashSet::new(),
             empty_stack: empty_stack::EmptyStack::default(),
             placement: None,
             counted_holder_fields: BTreeMap::new(),
@@ -2749,6 +2754,22 @@ impl State {
             session_id,
             ledger: Arc::new(std::sync::Mutex::new(SessionLedger::new(session_id))),
         })
+    }
+
+    /// Record whether supervised mod task `task_id` is currently unjoined on the dispatch thread
+    /// (`joined == false` on admission; `joined == true` on rollback or untimed join on dispatch).
+    pub(crate) fn note_unjoined_task(&mut self, task_id: i64, joined: bool) {
+        if joined {
+            self.unjoined_mod_work.remove(&task_id);
+        } else {
+            self.unjoined_mod_work.insert(task_id);
+        }
+    }
+
+    /// Whether any supervised mod thread or async task admitted in this session has not yet been
+    /// observed by an untimed join on the dispatch thread.
+    pub(super) fn has_unjoined_mod_work(&self) -> bool {
+        !self.unjoined_mod_work.is_empty()
     }
 
     /// Number of refusals raised in `exec_ctx` in this session (per-`ExecContext` window for
@@ -5527,6 +5548,9 @@ impl State {
         // The same for the two codecs of an item tint source.
         if (owner == TINT_SOURCES && !self.backend.host().item_tint_codec_exact())
             || (argb && !self.backend.host().argb_color_codec_exact())
+            || (owner == "net/minecraft/world/item/crafting/Ingredient"
+                && name == "CODEC"
+                && !self.backend.host().game_ingredient_codec_kept())
         {
             return Ok(false);
         }
@@ -8048,6 +8072,9 @@ impl State {
                     return Ok(Some(env.new_local_ref(cached.as_obj())?));
                 }
                 if owner == "net/minecraft/world/item/crafting/Ingredient" && name == "CODEC" {
+                    if !self.backend.host().game_ingredient_codec_kept() {
+                        return Ok(None);
+                    }
                     self.require_initialized("net/minecraft/core/registries/codec/HolderSetCodec")?;
                 }
                 let j_owner = env.new_string(&owner)?;
@@ -9531,8 +9558,6 @@ impl Backend {
             self.host()
                 .note_unanswered_world_call(&route.member, receiver, args);
         }
-        // Last: a count made earlier would take the position back (`facade_block_position.rs`).
-        self.host().count_block_position_reads();
         answer
     }
 
@@ -9963,9 +9988,6 @@ impl Backend {
         if let (Ok(answer), Some(before)) = (&result, before)
             && before != self.host().unknown_host_call_count()
             && !route.returns_registered_object(answer, args)
-            // The model counted the codec it was given, and answered `return this`.
-            && !(receiver == Some(answer)
-                && horizon_native_java::ContentBuilderEvent::is_codec_setter(r))
             && !self.omission_only_registration(
                 route,
                 args,
@@ -17243,6 +17265,245 @@ mod collection_point_tests {
             counted,
             [(format!("bridge: {COLLECTION_POINT_FAILED}"), 1)],
             "{error}"
+        );
+    }
+
+    #[test]
+    fn b3_is_dfu_codec_available_rejects_ingredient_codec_under_mixins() {
+        use crate::threads_test_support as rt;
+        use crate::vm::{Vm, VmConfig};
+        use horizon_native_java::{ClassFile, GameMixins, Selection};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::process::Command;
+
+        if std::env::var_os("DECAF_B3_CODEC_CHILD").is_none() {
+            let name = format!(
+                "{}::b3_is_dfu_codec_available_rejects_ingredient_codec_under_mixins",
+                module_path!().split_once("::").unwrap().1
+            );
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("DECAF_B3_CODEC_CHILD", "1")
+                .env("DECAF_SPIKE_FACTS", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "stdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let classes = rt::compile_runtime_with_probe(
+            tmp.path(),
+            "decaf/rt/B3CodecProbe.java",
+            "package decaf.rt; public final class B3CodecProbe { public static void bindLoader(String facts) throws Exception { Driver.open(new String[0], facts); } }",
+        );
+        // Compile minimal DFU + HolderSetCodec shims directly into `classes` so DfuCodecs.isAvailable
+        // evaluates the Ingredient.CODEC check without needing external jars.
+        let stub_dir = tmp.path().join("dfu_stubs");
+        let write_stub = |rel: &str, body: &str| {
+            let p = stub_dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        let stub_srcs = vec![
+            write_stub(
+                "com/mojang/serialization/DynamicOps.java",
+                "package com.mojang.serialization; public interface DynamicOps<T> {}",
+            ),
+            write_stub(
+                "com/mojang/serialization/DataResult.java",
+                "package com.mojang.serialization; import java.util.function.Supplier; \
+                 public interface DataResult<R> { static <R> DataResult<R> success(R r) { return null; } \
+                 static <R> DataResult<R> error(Supplier<String> msg) { return null; } }",
+            ),
+            write_stub(
+                "com/mojang/serialization/Codec.java",
+                "package com.mojang.serialization; import java.util.function.Function; \
+                 public interface Codec<A> { \
+                   <T> DataResult<Object> decode(DynamicOps<T> ops, T input); \
+                   <T> DataResult<T> encode(A input, DynamicOps<T> ops, T prefix); \
+                   default Codec<A> validate(Function<A, DataResult<A>> f) { return this; } \
+                   default <S> Codec<S> xmap(Function<? super A, ? extends S> to, Function<? super S, ? extends A> from) { return null; } }",
+            ),
+            write_stub(
+                "net/minecraft/core/registries/codec/HolderSetCodec.java",
+                "package net.minecraft.core.registries.codec; import com.mojang.serialization.*; \
+                 public class HolderSetCodec implements Codec<Object> { \
+                   public HolderSetCodec(decaf.rt.Marker m) {} \
+                   public <T> DataResult<Object> decode(DynamicOps<T> ops, T input) { return null; } \
+                   public <T> DataResult<T> encode(Object input, DynamicOps<T> ops, T prefix) { return null; } }",
+            ),
+        ];
+        let javac_bin = std::env::var("JAVA_HOME")
+            .map(|h| std::path::PathBuf::from(h).join("bin/javac"))
+            .unwrap_or_else(|_| std::path::PathBuf::from("javac"));
+        let st_stubs = Command::new(&javac_bin)
+            .args(["--release", "25", "-nowarn", "-cp"])
+            .arg(&classes)
+            .arg("-d")
+            .arg(&classes)
+            .args(&stub_srcs)
+            .output()
+            .unwrap();
+        assert!(
+            st_stubs.status.success(),
+            "stub javac failed: {}",
+            String::from_utf8_lossy(&st_stubs.stderr)
+        );
+        // Compile synthetic Mixin classes with javac so Selection::build parses real bytecode.
+        let mdir = tmp.path().join("mixins");
+        std::fs::create_dir_all(&mdir).unwrap();
+        let write_src = |rel: &str, body: &str| {
+            let p = mdir.join("src").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        let srcs = vec![
+            write_src(
+                "org/spongepowered/asm/mixin/Mixin.java",
+                "package org.spongepowered.asm.mixin; import java.lang.annotation.*; \
+                 @Retention(RetentionPolicy.RUNTIME) public @interface Mixin { String[] targets() default {}; }",
+            ),
+            write_src(
+                "org/spongepowered/asm/mixin/Shadow.java",
+                "package org.spongepowered.asm.mixin; import java.lang.annotation.*; \
+                 @Retention(RetentionPolicy.RUNTIME) public @interface Shadow {}",
+            ),
+            write_src(
+                "org/spongepowered/asm/mixin/Mutable.java",
+                "package org.spongepowered.asm.mixin; import java.lang.annotation.*; \
+                 @Retention(RetentionPolicy.RUNTIME) public @interface Mutable {}",
+            ),
+            write_src(
+                "org/spongepowered/asm/mixin/Final.java",
+                "package org.spongepowered.asm.mixin; import java.lang.annotation.*; \
+                 @Retention(RetentionPolicy.RUNTIME) public @interface Final {}",
+            ),
+            write_src(
+                "org/spongepowered/asm/mixin/injection/At.java",
+                "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; \
+                 @Retention(RetentionPolicy.RUNTIME) public @interface At { String value(); }",
+            ),
+            write_src(
+                "org/spongepowered/asm/mixin/injection/Inject.java",
+                "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; \
+                 @Retention(RetentionPolicy.RUNTIME) public @interface Inject { String[] method(); At[] at(); }",
+            ),
+            write_src(
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfo.java",
+                "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfo {}",
+            ),
+            write_src(
+                "com/mojang/serialization/Codec.java",
+                "package com.mojang.serialization; public interface Codec {}",
+            ),
+            write_src(
+                "demo/IngredientWrap.java",
+                "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; \
+                 import org.spongepowered.asm.mixin.injection.callback.*; \
+                 @Mixin(targets = \"net.minecraft.world.item.crafting.Ingredient\") public class IngredientWrap { \
+                   @Shadow @Mutable @Final public static com.mojang.serialization.Codec CODEC; \
+                   @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void h(CallbackInfo ci) { CODEC = null; } }",
+            ),
+            write_src(
+                "demo/HolderSetWrap.java",
+                "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; \
+                 import org.spongepowered.asm.mixin.injection.callback.*; \
+                 @Mixin(targets = \"net.minecraft.core.registries.codec.HolderSetCodec\") public class HolderSetWrap { \
+                   @Inject(method = \"decode\", at = @At(\"HEAD\")) private void h(CallbackInfo ci) {} }",
+            ),
+            write_src(
+                "demo/IngredientRead.java",
+                "package demo; import org.spongepowered.asm.mixin.*; \
+                 @Mixin(targets = \"net.minecraft.world.item.crafting.Ingredient\") public class IngredientRead { \
+                   @Shadow @Final public static com.mojang.serialization.Codec CODEC; }",
+            ),
+        ];
+        let out_dir = mdir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let jc = Command::new("javac")
+            .args(["--release", "25", "-nowarn", "-d"])
+            .arg(&out_dir)
+            .args(&srcs)
+            .output()
+            .unwrap();
+        assert!(
+            jc.status.success(),
+            "{}",
+            String::from_utf8_lossy(&jc.stderr)
+        );
+        let mut parsed = BTreeMap::new();
+        for name in [
+            "demo/IngredientWrap",
+            "demo/HolderSetWrap",
+            "demo/IngredientRead",
+        ] {
+            let bytes = std::fs::read(out_dir.join(format!("{name}.class"))).unwrap();
+            parsed.insert(name.to_owned(), ClassFile::parse(&bytes).unwrap());
+        }
+        let select = |mixin: &str, target: &str| {
+            let rows: BTreeMap<String, BTreeSet<String>> =
+                [(mixin.to_owned(), [target.to_owned()].into())].into();
+            Selection::build(&rows, Vec::new(), &|c| parsed.get(c))
+        };
+
+        let vm = Vm::create(&VmConfig::from_env(classes.to_str().unwrap()).unwrap()).unwrap();
+        let mut att = vm.attach().unwrap();
+        let mut env = unsafe { att.raw_env() };
+        let empty_facts = tmp.path().join("empty_facts.txt");
+        std::fs::write(&empty_facts, "").unwrap();
+        let j_facts = env.new_string(empty_facts.to_str().unwrap()).unwrap();
+        env.call_static_method(
+            "decaf/rt/B3CodecProbe",
+            "bindLoader",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&j_facts)],
+        )
+        .unwrap();
+        let check_avail = |env: &mut JNIEnv<'_>, mixin: &str, target: &str| -> bool {
+            let mut host = StdHost::default();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(select(mixin, target))));
+            let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+            let mut state = State::try_new(host, facts).unwrap();
+            state
+                .is_dfu_codec_available(
+                    env,
+                    "net/minecraft/world/item/crafting/Ingredient",
+                    "CODEC",
+                )
+                .unwrap()
+        };
+
+        // Negative twin: read-only @Shadow on Ingredient leaves Ingredient.CODEC available.
+        assert!(check_avail(
+            &mut env,
+            "demo/IngredientRead",
+            "net/minecraft/world/item/crafting/Ingredient"
+        ));
+        // Offending 1 (Driver B3): Fabric's IngredientMixin modifying CODEC must make it unavailable.
+        assert!(
+            !check_avail(
+                &mut env,
+                "demo/IngredientWrap",
+                "net/minecraft/world/item/crafting/Ingredient"
+            ),
+            "Driver B3: is_dfu_codec_available must return false for Ingredient.CODEC under IngredientMixin"
+        );
+        // Offending 2 (second of same kind): Mixin on HolderSetCodec must also make it unavailable.
+        assert!(
+            !check_avail(
+                &mut env,
+                "demo/HolderSetWrap",
+                "net/minecraft/core/registries/codec/HolderSetCodec"
+            ),
+            "Driver B3: is_dfu_codec_available must return false for Ingredient.CODEC under HolderSetCodec Mixin"
         );
     }
 }

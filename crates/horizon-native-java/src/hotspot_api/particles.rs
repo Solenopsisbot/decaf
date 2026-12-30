@@ -47,6 +47,59 @@ impl HostContext<'_, '_> {
     }
 }
 
+/// Game methods checked by [`open`] (verified against 26.3 bytecode).
+#[cfg(test)]
+pub(crate) const GATE_METHODS: &[(&str, &str, &str)] = &[
+    (PARTICLE_TYPE, "<init>", "(Z)V"),
+    (PARTICLE_TYPE, "getOverrideLimiter", "()Z"),
+    (
+        PARTICLE_TYPE,
+        "codec",
+        "()Lcom/mojang/serialization/MapCodec;",
+    ),
+    (
+        PARTICLE_TYPE,
+        "streamCodec",
+        "()Lnet/minecraft/network/codec/StreamCodec;",
+    ),
+    (SIMPLE_PARTICLE_TYPE, "<init>", "(Z)V"),
+    (
+        SIMPLE_PARTICLE_TYPE,
+        "codec",
+        "()Lcom/mojang/serialization/MapCodec;",
+    ),
+    (
+        SIMPLE_PARTICLE_TYPE,
+        "streamCodec",
+        "()Lnet/minecraft/network/codec/StreamCodec;",
+    ),
+    (
+        SIMPLE_PARTICLE_TYPE,
+        "getType",
+        "()Lnet/minecraft/core/particles/SimpleParticleType;",
+    ),
+    (
+        SIMPLE_PARTICLE_TYPE,
+        "getType",
+        "()Lnet/minecraft/core/particles/ParticleType;",
+    ),
+];
+
+/// Game fields checked by [`open`] (verified against 26.3 bytecode).
+pub(crate) const GATE_FIELDS: &[(&str, &str, &str)] = &[
+    (PARTICLE_TYPE, "overrideLimiter", "Z"),
+    (
+        SIMPLE_PARTICLE_TYPE,
+        "codec",
+        "Lcom/mojang/serialization/MapCodec;",
+    ),
+    (
+        SIMPLE_PARTICLE_TYPE,
+        "streamCodec",
+        "Lnet/minecraft/network/codec/StreamCodec;",
+    ),
+];
+
 /// `unmixed` is the runtime's own index, which is all there is when no launch handed a selection
 /// over.
 fn open(host: &StdHost, unmixed: &dyn Fn(&str) -> bool) -> bool {
@@ -68,7 +121,7 @@ fn open(host: &StdHost, unmixed: &dyn Fn(&str) -> bool) -> bool {
     built.iter().all(|class| {
         host.target_unedited(class)
             && host.game_method_untouched(class, "<init>", "(Z)V", &none)
-            && host.game_method_untouched(class, "overrideLimiter", "()Z", &none)
+            && host.game_method_untouched(class, "getOverrideLimiter", "()Z", &none)
             && host.game_method_untouched(
                 class,
                 "codec",
@@ -107,7 +160,9 @@ fn open(host: &StdHost, unmixed: &dyn Fn(&str) -> bool) -> bool {
                             .is_some_and(|stores| stores.is_empty())
                 })
             })
-    })
+    }) && GATE_FIELDS
+        .iter()
+        .all(|&(owner, name, descriptor)| host.game_field_untouched(owner, name, descriptor))
 }
 
 #[cfg(test)]
@@ -301,7 +356,7 @@ mod tests {
                     private static final Object demo$s = SideEffect.ping();
                 }
                 @Mixin(ParticleType.class) class OverrideLimiter {
-                    public boolean overrideLimiter() { return true; }
+                    public boolean getOverrideLimiter() { return true; }
                 }
                 @Mixin(targets = "net.minecraft.network.codec.StreamCodec") class StreamEdit {
                     @Inject(method = "unit", at = @At("HEAD")) private static void h(CallbackInfo ci) {}
@@ -327,6 +382,51 @@ mod tests {
             ("demo/OverrideLimiter", PARTICLE_TYPE),
             ("demo/StreamEdit", STREAM_CODEC),
             ("demo/MapEdit", MAP_CODEC),
+        ] {
+            assert!(!open(&launch(&files, &[opens, bad]), &asked), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn bf1_fabric_simple_particle_refuses_get_override_limiter_and_field_mutations() {
+        let extra = [
+            (
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable.java",
+                "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfoReturnable<R> { public void setReturnValue(R value) {} }",
+            ),
+            (
+                "demo/Bf1Mixins.java",
+                r#"package demo;
+                import net.minecraft.core.particles.*;
+                import org.spongepowered.asm.mixin.Mixin;
+                import org.spongepowered.asm.mixin.Mutable;
+                import org.spongepowered.asm.mixin.gen.Accessor;
+                import org.spongepowered.asm.mixin.injection.*;
+                import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+                @Mixin(ParticleType.class) class OverrideGetLimiter {
+                    public boolean getOverrideLimiter() { return true; }
+                }
+                @Mixin(ParticleType.class) class InjectGetLimiter {
+                    @Inject(method = "getOverrideLimiter", at = @At("HEAD"), cancellable = true)
+                    private void h(CallbackInfoReturnable<Boolean> cir) { cir.setReturnValue(true); }
+                }
+                @Mixin(ParticleType.class) interface MutateLimiterField {
+                    @Mutable @Accessor("overrideLimiter") void setOverrideLimiter(boolean b);
+                }"#,
+            ),
+        ];
+        let mut all = SOURCES.to_vec();
+        all.extend(extra);
+        let Some(files) = javac("fabric-particles-bf1", &all) else {
+            return;
+        };
+        let asked = |_: &str| -> bool { panic!("selection handed over") };
+        let opens = ("demo/Opens", SIMPLE_PARTICLE_TYPE);
+        assert!(open(&launch(&files, &[opens]), &asked));
+        for bad in [
+            ("demo/OverrideGetLimiter", PARTICLE_TYPE),
+            ("demo/InjectGetLimiter", PARTICLE_TYPE),
+            ("demo/MutateLimiterField", PARTICLE_TYPE),
         ] {
             assert!(!open(&launch(&files, &[opens, bad]), &asked), "{bad:?}");
         }

@@ -136,7 +136,9 @@ public final class LoaderProbe {
                                 cacheKey(loader, context + suffix, false);
                                 cacheKey(loader, suffix + "\nbeacon-accessor-v2", false);
                                 cacheKey(loader, context + suffix + "\nbeacon-accessor-v2", false);
-                                suffix += "\nbeacon-accessor-v3";
+                                cacheKey(loader, suffix + "\nbeacon-accessor-v3", false);
+                                cacheKey(loader, context + suffix + "\nbeacon-accessor-v3", false);
+                                suffix += "\nbeacon-accessor-v4";
                                 cacheKey(loader, suffix, loader == last && side.equals("SERVER"));
                                 cacheKey(loader, context + suffix, loader == first && side.equals("SERVER"));
                             }

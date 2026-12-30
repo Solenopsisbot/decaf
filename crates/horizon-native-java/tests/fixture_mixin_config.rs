@@ -76,6 +76,7 @@ fn reads_fabric_declared_and_root_configs() {
             mixin_priority: Some(1200),
             plugin: Some("demo.Plugin".into()),
             refmap: Some("demo.refmap.json".into()),
+            parent: None,
         }
     );
     // A config that omits them keeps Mixin's defaults: sponge-mixin 0.17.5 sets

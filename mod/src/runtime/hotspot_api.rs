@@ -7,7 +7,7 @@ mod block_item_state;
 pub mod blocks;
 pub(crate) mod category_extension;
 mod own_tag_ints;
-mod particles;
+pub(crate) mod particles;
 mod place_settings;
 mod vec3;
 pub use block_item_state::block_item_state_with;

@@ -902,13 +902,13 @@ impl Selection {
     }
 
     /// Whether no Mixin of the launch can be missing from the selection, on any target.
-    fn whole(&self) -> bool {
+    pub(crate) fn whole(&self) -> bool {
         self.incomplete.is_empty() && self.unlisted.is_empty() && !self.late.load(Ordering::Relaxed)
     }
 
     /// Why `m` stops an answer that every selected Mixin must leave alone: `touches`, or a class
     /// nothing was read of ([`Self::chain_blocker`]).
-    fn mixin_blocker(
+    pub(crate) fn mixin_blocker(
         &self,
         m: &SelectedMixin,
         touches: &dyn Fn(&SelectedMixin) -> Option<String>,
@@ -1927,27 +1927,121 @@ fn class_safe_beside(m: &SelectedMixin, beside: Option<&str>) -> bool {
 const BEACON_CLASS: &str = "net/minecraft/world/level/block/entity/BeaconBlockEntity";
 const MOB_EFFECTS_CLASS: &str = "net/minecraft/world/effect/MobEffects";
 
+/// Parse a single JVM field type token at the start of `s`, returning `(token, rest)`.
+fn take_descriptor_type(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while bytes.get(i) == Some(&b'[') {
+        i += 1;
+    }
+    match bytes.get(i).copied()? {
+        b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' => Some((&s[..=i], &s[i + 1..])),
+        b'L' => {
+            let semi = s[i + 1..].find(';')?;
+            let end = i + 1 + semi + 1;
+            if semi == 0 {
+                return None;
+            }
+            Some((&s[..end], &s[end..]))
+        }
+        _ => None,
+    }
+}
+
+/// Parse the parameter types of a JVM method descriptor `(P1P2...)R`, splitting strictly at `)`.
+/// Returns `None` for any malformed descriptor (never falls back to substring matching).
+pub(crate) fn descriptor_params(descriptor: &str) -> Option<Vec<&str>> {
+    let rest = descriptor.strip_prefix('(')?;
+    let (mut params_str, ret) = rest.split_once(')')?;
+    if ret.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    while !params_str.is_empty() {
+        let (ty, next) = take_descriptor_type(params_str)?;
+        out.push(ty);
+        params_str = next;
+    }
+    // Validate return type too so malformed descriptors always return `None`.
+    if ret != "V" {
+        let (_, tail) = take_descriptor_type(ret)?;
+        if !tail.is_empty() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Parse the return type of a JVM method descriptor `(P1P2...)R`, returning `None` if malformed.
+pub(crate) fn descriptor_return(descriptor: &str) -> Option<&str> {
+    let _ = descriptor_params(descriptor)?;
+    descriptor.split_once(')').map(|(_, ret)| ret)
+}
+
+/// Whether `descriptor` is a valid JVM method descriptor whose return type is `V`.
+pub(crate) fn descriptor_returns_void(descriptor: &str) -> bool {
+    descriptor_return(descriptor) == Some("V")
+}
+
+/// Whether `descriptor` is a valid JVM method descriptor with a parameter of exact type `wanted`.
+fn descriptor_has_param(descriptor: &str, wanted: &str) -> bool {
+    descriptor_params(descriptor).is_some_and(|params| params.contains(&wanted))
+}
+
 /// Whether `m` targets only `BeaconBlockEntity` and holds only static `@Accessor`s of
-/// `BEACON_EFFECTS` / `VALID_EFFECTS` (no added fields, no interfaces, no initializers, no
-/// injectors or overwrites). They add no code to `<clinit>`. What a mod stores through them is
-/// the caller's to follow (`routed`).
+/// `BEACON_EFFECTS` / `VALID_EFFECTS` with exact field descriptors and `@Mutable` on setters (no
+/// added fields, no interfaces, no initializers, no injectors or overwrites). Anything unrecognised
+/// returns `false`.
 fn beacon_accessor(m: &SelectedMixin) -> bool {
-    let table = |name: &str| matches!(name, "BEACON_EFFECTS" | "VALID_EFFECTS");
+    const BEACON_EFFECTS_DESC: &str = "Ljava/util/List;";
+    const VALID_EFFECTS_DESC: &str = "Ljava/util/Set;";
+    let field_desc = |name: &str| match name {
+        "BEACON_EFFECTS" => Some(BEACON_EFFECTS_DESC),
+        "VALID_EFFECTS" => Some(VALID_EFFECTS_DESC),
+        _ => None,
+    };
     let s = &*m.summary;
     s.opaque.is_none()
+        && !s.targets.is_empty()
         && s.targets.iter().all(|target| target == BEACON_CLASS)
         && s.interfaces.is_empty()
         && s.added_fields.is_empty()
         && m.initializers
+            .instance
+            .as_ref()
+            .is_some_and(BTreeSet::is_empty)
+        && m.initializers
             .class
             .as_ref()
             .is_some_and(BTreeSet::is_empty)
-        && s.mutable.iter().all(|(name, _)| table(name))
+        && s.mutable.iter().all(|(name, desc)| {
+            field_desc(name).is_some_and(|want| desc.is_empty() || desc == want)
+        })
+        && !s.members.is_empty()
         && s.members.iter().all(|member| {
-            member.role == Role::Accessor
-                && member.access & 0x0008 != 0
-                && matches!(member.selectors.as_slice(),
-                    [Selector::Exact { name, .. }] if table(name))
+            if member.role != Role::Accessor || member.access & 0x0008 == 0 {
+                return false;
+            }
+            let [Selector::Exact { name, .. }] = member.selectors.as_slice() else {
+                return false;
+            };
+            let Some(want_desc) = field_desc(name) else {
+                return false;
+            };
+            let Some(params) = descriptor_params(&member.descriptor) else {
+                return false;
+            };
+            let Some(ret) = descriptor_return(&member.descriptor) else {
+                return false;
+            };
+            match (params.as_slice(), ret) {
+                ([], r) if r == want_desc => true,
+                ([p], "V") if *p == want_desc => s
+                    .mutable
+                    .iter()
+                    .any(|(n, d)| n == name && (d.is_empty() || d == want_desc)),
+                _ => false,
+            }
         })
 }
 
@@ -2718,20 +2812,21 @@ fn sets_block_item_link(s: &MixinSummary, member: &MemberSummary) -> bool {
 /// Whether `member` reaches `Item.BY_BLOCK` or runs one of the game's writers of it.
 fn may_write_rows(s: &MixinSummary, member: &MemberSummary) -> bool {
     let e = &member.effects;
+    let writes_owner = |owner: &str, name: &str| {
+        matches!(name, "registerBlocks")
+            || owner == "net/minecraft/world/item/Items"
+                && matches!(name, "registerBlock" | "registerItem")
+            || name == "<init>" && crate::vanilla_block_item::is_vanilla_block_item_class(owner)
+    };
     e.reads
         .iter()
         .chain(&e.writes)
         .any(|f| f.name == "BY_BLOCK")
-        || e.calls.iter().any(|c| {
-            let owner = match &c.owner {
-                Owner::Target => s.targets.first().map_or("", String::as_str),
-                Owner::Class(owner) => owner,
-            };
-            matches!(c.name.as_str(), "registerBlocks")
-                || owner == "net/minecraft/world/item/Items"
-                    && matches!(c.name.as_str(), "registerBlock" | "registerItem")
-                || c.name == "<init>"
-                    && crate::vanilla_block_item::is_vanilla_block_item_class(owner)
+        || e.calls.iter().any(|c| match &c.owner {
+            Owner::Target => {
+                s.targets.is_empty() || s.targets.iter().any(|target| writes_owner(target, &c.name))
+            }
+            Owner::Class(owner) => writes_owner(owner, &c.name),
         })
 }
 
@@ -2739,9 +2834,10 @@ fn may_write_rows(s: &MixinSummary, member: &MemberSummary) -> bool {
 /// entrypoint has returned, so it has not run while one does.
 fn needs_server_level(member: &MemberSummary) -> bool {
     matches!(member.role, Role::Injector(_))
-        && member
-            .descriptor
-            .contains("Lnet/minecraft/server/level/ServerLevel;")
+        && descriptor_has_param(
+            &member.descriptor,
+            "Lnet/minecraft/server/level/ServerLevel;",
+        )
 }
 
 /// Whether `member` is a handler that is given the builder of the client's built-in block models.
@@ -2751,9 +2847,10 @@ fn needs_server_level(member: &MemberSummary) -> bool {
 /// calls `createBlockModels` itself ([`BLOCK_MODELS`]).
 fn needs_block_models(member: &MemberSummary) -> bool {
     matches!(member.role, Role::Injector(_))
-        && member
-            .descriptor
-            .contains("Lnet/minecraft/client/renderer/block/BuiltInBlockModels$Builder;")
+        && descriptor_has_param(
+            &member.descriptor,
+            "Lnet/minecraft/client/renderer/block/BuiltInBlockModels$Builder;",
+        )
 }
 
 /// The call that makes the builder of [`needs_block_models`].
@@ -2763,13 +2860,14 @@ const BLOCK_MODELS: (&str, &str, &str) = (
     "(Lnet/minecraft/client/color/block/BlockColors;)Ljava/util/Map;",
 );
 
-/// Whether `member` is given a `Level`: none exists before the last entrypoint has returned, so
-/// the member has not run while an entrypoint does.
+/// Whether `member` is an injector given a `Level`: none exists before the last entrypoint has
+/// returned, so the member has not run while an entrypoint does.
 fn needs_level(member: &MemberSummary) -> bool {
-    member.descriptor.split(')').next().is_some_and(|params| {
-        params.contains("Lnet/minecraft/server/level/ServerLevel;")
-            || params.contains("Lnet/minecraft/world/level/Level;")
-    })
+    matches!(member.role, Role::Injector(_))
+        && (descriptor_has_param(
+            &member.descriptor,
+            "Lnet/minecraft/server/level/ServerLevel;",
+        ) || descriptor_has_param(&member.descriptor, "Lnet/minecraft/world/level/Level;"))
 }
 
 /// Whether the walk did not bound what the member does: it was cut, reaches something it does not
@@ -3554,11 +3652,11 @@ impl StdHost {
     }
 
     /// Whether `BeaconBlockEntity.<clinit>` still stores vanilla's `BEACON_EFFECTS` and
-    /// `VALID_EFFECTS`, built from vanilla's `MobEffects` holders, and nothing but
-    /// [`BEACON_ACCESSOR`] may store or hand them out later. `routed` says that the caller sees
-    /// every call of that Mixin. Weaker than [`Self::game_static_exact`], which its setters fail.
-    /// `Absent`: true; `Pending`: false.
-    pub fn game_beacon_effects_kept(&self, routed: bool) -> bool {
+    /// `VALID_EFFECTS`, built from vanilla's `MobEffects` holders, and at most one routed static
+    /// `@Accessor` Mixin on `BeaconBlockEntity` may read or store them. `routed` asks the caller
+    /// per Mixin internal name whether that Mixin's proxies are routed. Any second Mixin on
+    /// `BeaconBlockEntity` fails closed. `Absent`: true; `Pending`: false.
+    pub fn game_beacon_effects_kept(&self, routed: &mut dyn FnMut(&str) -> bool) -> bool {
         let selection = match &*self.game_mixins {
             GameMixins::Absent => return true,
             GameMixins::Pending => return false,
@@ -3566,14 +3664,15 @@ impl StdHost {
         };
         let known =
             |class: &str| selection.complete(class) && !self.linked_classes.contains_key(class);
+        let on_beacon = selection.on(BEACON_CLASS);
         selection.unlisted.is_empty()
             && !selection.late.load(Ordering::Relaxed)
             && known(BEACON_CLASS)
             && known(MOB_EFFECTS_CLASS)
-            && selection
-                .on(BEACON_CLASS)
+            && on_beacon.len() <= 1
+            && on_beacon
                 .iter()
-                .all(|m| routed && beacon_accessor(m))
+                .all(|m| beacon_accessor(m) && routed(&m.summary.mixin))
             && selection
                 .on(MOB_EFFECTS_CLASS)
                 .iter()
@@ -3653,11 +3752,10 @@ impl StdHost {
     }
 
     /// Whether `Ingredient.CODEC` writes and reads an ingredient made of items as the game's own
-    /// codec does. Weaker than [`Self::game_static_exact`], and no evidence for its name: Fabric
-    /// API's Mixin may have put its `Codec.either` around it ([`INGREDIENT_CODEC_FILES`]), so an
-    /// uncertain row passes too. Any other Mixin gets the class-level rule. The holder set's own
-    /// codec, `Item.CODEC` and what builds them must be untouched. `Absent`: true; `Pending`:
-    /// false.
+    /// codec does. Any Mixin that mutates `Ingredient.CODEC` (including Fabric API's
+    /// `IngredientMixin`) closes this gate so reads, encoding, and decoding stay counted. The
+    /// holder set's own codec, `Item.CODEC` and what builds them must be untouched. `Absent`: true;
+    /// `Pending`: false.
     pub fn game_ingredient_codec_kept(&self) -> bool {
         const CODEC: &str = "Lcom/mojang/serialization/Codec;";
         const HOLDER_SET_CODEC: &str = "net/minecraft/core/registries/codec/HolderSetCodec";
@@ -4048,10 +4146,28 @@ impl StdHost {
                 GameMixins::Absent => true,
                 GameMixins::Pending => false,
                 GameMixins::Selected(selection) => selection.on(owner).iter().all(|m| {
-                    m.summary.members.iter().all(|member| match member.role {
-                        Role::StaticInitializer => !member.effects.may_write(name, descriptor),
-                        _ => !may_run_in(member, owner, "<clinit>", "()V"),
-                    })
+                    m.summary.opaque.is_none()
+                        && m.summary.members.iter().all(|member| {
+                            if member.effects.cut
+                                || !member.effects.complete()
+                                || member.effects.reflective()
+                            {
+                                return false;
+                            }
+                            match &member.role {
+                                Role::StaticInitializer => {
+                                    !member.effects.may_write(name, descriptor)
+                                }
+                                Role::Shadow | Role::Invoker | Role::Initializer => true,
+                                Role::Accessor => {
+                                    !(descriptor_returns_void(&member.descriptor)
+                                        && member.selectors.iter().any(|sel| sel.may_select(name)))
+                                }
+                                Role::Injector(_) | Role::Overwrite | Role::Merged => {
+                                    !may_run_in(member, owner, "<clinit>", "()V")
+                                }
+                            }
+                        })
                 }),
             }
     }
@@ -4627,7 +4743,11 @@ impl StdHost {
                     .as_ref()
                     .is_some_and(|stores| !stores.iter().any(|(n, _)| n == FIELD))
                 && s.members.iter().all(|member| {
-                    if member.effects.may_write(FIELD, DESCRIPTOR) {
+                    if member.effects.cut
+                        || !member.effects.complete()
+                        || member.effects.reflective()
+                        || member.effects.may_write(FIELD, DESCRIPTOR)
+                    {
                         return false;
                     }
                     match &member.role {
@@ -4636,7 +4756,7 @@ impl StdHost {
                         | Role::Initializer
                         | Role::StaticInitializer => true,
                         Role::Accessor => {
-                            !(member.descriptor.ends_with(")V")
+                            !(descriptor_returns_void(&member.descriptor)
                                 && member.selectors.iter().any(|sel| sel.may_select(FIELD)))
                         }
                         Role::Injector(_) | Role::Overwrite | Role::Merged => {
@@ -4957,10 +5077,14 @@ impl StdHost {
             "byBlock",
             "(Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/world/item/Item;",
             &none,
-        ) && crate::vanilla_block_item::BLOCK_ITEMS.iter().all(|class| {
-            self.game_method_untouched(class, "registerBlocks", REGISTER, &none)
-                && self.game_method_untouched(class, "getBlock", GET_BLOCK, &none)
-        }) && self.game_static_final_kept(ITEM, "BY_BLOCK", "Ljava/util/Map;")
+        ) && crate::vanilla_block_item::BLOCK_ITEM_INITS
+            .iter()
+            .all(|&(class, init_desc)| {
+                self.game_method_untouched(class, "<init>", init_desc, &none)
+                    && self.game_method_untouched(class, "registerBlocks", REGISTER, &none)
+                    && self.game_method_untouched(class, "getBlock", GET_BLOCK, &none)
+            })
+            && self.game_static_final_kept(ITEM, "BY_BLOCK", "Ljava/util/Map;")
             && self.game_member_untouched("net/minecraft/world/item/Items", "<clinit>()V", &|_| {
                 Some("a Mixin on it".to_owned())
             })
@@ -5111,6 +5235,12 @@ impl StdHost {
                         })
                         .map(|member| format!("{:?} {}", member.role, member.name))
                 },
+            )
+            && self.game_method_untouched(
+                DYE_COLOR,
+                "<init>",
+                "(Ljava/lang/String;IILjava/lang/String;ILnet/minecraft/world/level/material/MapColor;Lnet/minecraft/world/level/material/MapColor;II)V",
+                &none,
             )
             && self.game_method_untouched(
                 DYE_COLOR,
@@ -6323,7 +6453,8 @@ mod tests {
         let inject = || Role::Injector("Inject".to_owned());
         let init = || Role::StaticInitializer;
         assert!(kept(inject(), "<init>", None, false, false));
-        assert!(kept(inject(), "appendHoverText", None, false, true));
+        // A cut walk outside `<clinit>` cannot exclude a reflective/Unsafe store to the field.
+        assert!(!kept(inject(), "appendHoverText", None, false, true));
         assert!(kept(init(), "<clinit>", Some("OWN"), false, false));
         assert!(!kept(init(), "<clinit>", Some("BY_BLOCK"), false, false));
         assert!(!kept(init(), "<clinit>", None, false, true));
@@ -8640,7 +8771,7 @@ mod tests {
         let kept = |selection: Selection| {
             let mut host = StdHost::new();
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
-            [true, false].map(|routed| host.game_beacon_effects_kept(routed))
+            [true, false].map(|routed| host.game_beacon_effects_kept(&mut |_| routed))
         };
         let own = ("demo/BeaconAccessor", BEACON_CLASS);
         let on = |mixin: &'static str| (mixin, MOB_EFFECTS_CLASS);
@@ -8654,10 +8785,15 @@ mod tests {
             ])),
             [true, false]
         );
-        // Any pure static-accessor Mixin on BEACON_EFFECTS / VALID_EFFECTS passes when routed.
+        // Any single pure static-accessor Mixin on BEACON_EFFECTS / VALID_EFFECTS passes when routed.
+        assert_eq!(
+            kept(select(&[("demo/OtherAccessor", BEACON_CLASS)])),
+            [true, false]
+        );
+        // A second Mixin on BeaconBlockEntity is always refused, even if both are accessors.
         assert_eq!(
             kept(select(&[own, ("demo/OtherAccessor", BEACON_CLASS)])),
-            [true, false]
+            [false, false]
         );
         // A Mixin touching any other field on BeaconBlockEntity is refused even when routed.
         assert_eq!(
@@ -8681,9 +8817,9 @@ mod tests {
         edited.replace_mixins(|_, m| Some(Arc::new(m.opaque("its plugin may edit it".into()))));
         assert_eq!(kept(edited), [false, false]);
         let mut host = StdHost::new();
-        assert!(host.game_beacon_effects_kept(false));
+        assert!(host.game_beacon_effects_kept(&mut |_| false));
         host.install_game_mixins(GameMixins::Pending);
-        assert!(!host.game_beacon_effects_kept(true));
+        assert!(!host.game_beacon_effects_kept(&mut |_| true));
     }
 
     /// `Ingredient.CODEC` beside Fabric API's own Mixin, which stores it anew: kept by that
@@ -8730,7 +8866,7 @@ mod tests {
             (
                 "demo/ItemHover.java".into(),
                 format!(
-                    "package demo; {} ItemHover {{ @Inject(method = \"appendHoverText\", at = @At(\"HEAD\"), cancellable = true) private void hook(CallbackInfo ci) {{ ci.cancel(); }} }}",
+                    "package demo; {} ItemHover {{ @Inject(method = \"appendHoverText\", at = @At(\"HEAD\")) private void hook(CallbackInfo ci) {{}} }}",
                     on(crate::ITEM_CLASS)
                 ),
             ),
@@ -9127,6 +9263,521 @@ mod tests {
             crate::events::EventContext::default(),
         )));
         assert!(!play.vanilla_map_color_kept("minecraft:white_wool"));
+    }
+
+    #[test]
+    fn bf2_beacon_accessor_rejects_second_mixin_empty_targets_and_bad_accessor() {
+        let accessor = |name: &str, body: &str| {
+            (
+                format!("demo/{name}.java"),
+                format!(
+                    "package demo; import java.util.*; import org.spongepowered.asm.mixin.*; \
+                     import org.spongepowered.asm.mixin.gen.*; \
+                     @Mixin(targets = \"net.minecraft.world.level.block.entity.BeaconBlockEntity\") \
+                     public interface {name} {{ {body} }}"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            accessor(
+                "FirstBeacon",
+                "@Accessor(\"BEACON_EFFECTS\") static List getEffects() { throw new AssertionError(); }",
+            ),
+            accessor(
+                "SecondBeacon",
+                "@Mutable @Accessor(\"BEACON_EFFECTS\") static void setEffects(List l) { throw new AssertionError(); }",
+            ),
+            accessor(
+                "WrongDescBeacon",
+                "@Accessor(\"BEACON_EFFECTS\") static Object getEffects() { throw new AssertionError(); }",
+            ),
+            accessor(
+                "NoMutableSetterBeacon",
+                "@Accessor(\"BEACON_EFFECTS\") static void setEffects(List l) { throw new AssertionError(); }",
+            ),
+        ]) else {
+            return;
+        };
+        let select = |mixins: &[&str]| {
+            let selected: BTreeMap<String, BTreeSet<String>> = mixins
+                .iter()
+                .map(|m| ((*m).to_owned(), [BEACON_CLASS.to_owned()].into()))
+                .collect();
+            Selection::build(&selected, Vec::new(), &|name| classes.get(name))
+        };
+        // Negative twin: single valid static accessor passes only when that specific Mixin is routed.
+        let mut single = StdHost::new();
+        single.install_game_mixins(GameMixins::Selected(Arc::new(select(&[
+            "demo/FirstBeacon",
+        ]))));
+        assert!(single.game_beacon_effects_kept(&mut |m| m == "demo/FirstBeacon"));
+        assert!(!single.game_beacon_effects_kept(&mut |m| m == "demo/SecondBeacon"));
+        assert!(!single.game_beacon_effects_kept(&mut |_| false));
+
+        // Offending 1 (reviewer's smallest input): two static accessors on BeaconBlockEntity
+        // must NEVER both be admitted; any second Mixin closes the gate.
+        let mut two = StdHost::new();
+        two.install_game_mixins(GameMixins::Selected(Arc::new(select(&[
+            "demo/FirstBeacon",
+            "demo/SecondBeacon",
+        ]))));
+        assert!(
+            !two.game_beacon_effects_kept(&mut |_| true),
+            "BF2: second Mixin on BeaconBlockEntity must not be admitted"
+        );
+
+        // Offending 2 (second of same kind): wrong descriptor and non-@Mutable setter must fail.
+        for bad in ["demo/WrongDescBeacon", "demo/NoMutableSetterBeacon"] {
+            let mut h = StdHost::new();
+            h.install_game_mixins(GameMixins::Selected(Arc::new(select(&[bad]))));
+            assert!(
+                !h.game_beacon_effects_kept(&mut |_| true),
+                "BF2: {bad} must not pass beacon_accessor"
+            );
+        }
+
+        // Offending 3: empty s.targets must fail (not vacuously true).
+        let mut empty_targets = select(&["demo/FirstBeacon"]);
+        empty_targets.replace_mixins(|_, m| {
+            let mut copy = (**m).clone();
+            let mut summary = (*copy.summary).clone();
+            summary.targets.clear();
+            copy.summary = Arc::new(summary);
+            Some(Arc::new(copy))
+        });
+        let mut h_empty = StdHost::new();
+        h_empty.install_game_mixins(GameMixins::Selected(Arc::new(empty_targets)));
+        assert!(
+            !h_empty.game_beacon_effects_kept(&mut |_| true),
+            "BF2: empty targets must not pass beacon_accessor"
+        );
+    }
+
+    /// BF1: verify against the 26.3 server/client jar that every game method name, field name,
+    /// and JVM descriptor mentioned by the PR #778 gates exists verbatim in the declared 26.3 jar.
+    #[test]
+    #[ignore = "requires DECAF_VANILLA_JAR, the 26.3 server or client jar"]
+    fn gate_member_names_and_descriptors_exist_in_26_3_jar() {
+        let path = std::env::var_os("DECAF_VANILLA_JAR")
+            .expect("set DECAF_VANILLA_JAR to the 26.3 server/client jar");
+        let raw_bytes = std::fs::read(&path).unwrap();
+        let inner_bytes = {
+            let mut outer = zip::ZipArchive::new(std::io::Cursor::new(&raw_bytes)).unwrap();
+            if let Ok(mut nested) = outer.by_name("META-INF/versions/26.3/server-26.3.jar") {
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut nested, &mut buf).unwrap();
+                buf
+            } else {
+                raw_bytes
+            }
+        };
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(inner_bytes)).unwrap();
+        let mut cache: BTreeMap<String, ClassFile> = BTreeMap::new();
+        fn load_class<'a>(
+            archive: &mut zip::ZipArchive<std::io::Cursor<Vec<u8>>>,
+            cache: &'a mut BTreeMap<String, ClassFile>,
+            owner: &str,
+        ) -> &'a ClassFile {
+            cache.entry(owner.to_owned()).or_insert_with(|| {
+                let entry_name = format!("{owner}.class");
+                let mut entry = archive
+                    .by_name(&entry_name)
+                    .unwrap_or_else(|e| panic!("missing class {entry_name} in 26.3 jar: {e}"));
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+                ClassFile::parse(&bytes).unwrap()
+            })
+        }
+
+        let mut methods: Vec<(&str, &str, &str)> = Vec::new();
+        methods.extend_from_slice(crate::hotspot_api::particles::GATE_METHODS);
+        methods.extend(crate::item_constructors::gate_methods());
+        methods.extend_from_slice(crate::facade_uuid::GATE_METHODS);
+        methods.extend_from_slice(crate::host_registry_holder::ITEM_HOLDER_GATE_METHODS);
+        for &(class, init_desc) in &crate::vanilla_block_item::BLOCK_ITEM_INITS {
+            methods.push((class, "<init>", init_desc));
+        }
+        methods.extend_from_slice(&[
+            (
+                "net/minecraft/world/item/DyeColor",
+                "<init>",
+                "(Ljava/lang/String;IILjava/lang/String;ILnet/minecraft/world/level/material/MapColor;Lnet/minecraft/world/level/material/MapColor;II)V",
+            ),
+            (
+                "net/minecraft/world/item/DyeColor",
+                "getMapColor",
+                "()Lnet/minecraft/world/level/material/MapColor;",
+            ),
+            (
+                crate::ITEM_CLASS,
+                "byBlock",
+                "(Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/world/item/Item;",
+            ),
+            (
+                "net/minecraft/world/item/BlockItem",
+                "registerBlocks",
+                "(Ljava/util/Map;Lnet/minecraft/world/item/Item;)V",
+            ),
+            (
+                "net/minecraft/world/item/BlockItem",
+                "getBlock",
+                "()Lnet/minecraft/world/level/block/Block;",
+            ),
+            (
+                crate::BLOCK_CLASS,
+                "asItem",
+                "()Lnet/minecraft/world/item/Item;",
+            ),
+            (
+                crate::BLOCK_CLASS,
+                "defaultMapColor",
+                "()Lnet/minecraft/world/level/material/MapColor;",
+            ),
+        ]);
+
+        fn has_method(
+            archive: &mut zip::ZipArchive<std::io::Cursor<Vec<u8>>>,
+            cache: &mut BTreeMap<String, ClassFile>,
+            owner: &str,
+            name: &str,
+            desc: &str,
+        ) -> bool {
+            let mut current = owner.to_owned();
+            let mut hops = 0;
+            while !current.is_empty() && current != "java/lang/Object" && hops < 16 {
+                hops += 1;
+                let cf = load_class(archive, cache, &current);
+                if cf
+                    .methods
+                    .iter()
+                    .any(|m| m.name == name && m.descriptor == desc)
+                {
+                    return true;
+                }
+                current = cf.super_name.clone();
+            }
+            false
+        }
+
+        let mut missing = Vec::new();
+        for (owner, name, desc) in &methods {
+            if !has_method(&mut archive, &mut cache, owner, name, desc) {
+                missing.push(format!("METHOD {owner}#{name}{desc}"));
+            }
+        }
+
+        let mut typed_fields: Vec<(&str, &str, &str)> = Vec::new();
+        typed_fields.extend_from_slice(crate::hotspot_api::particles::GATE_FIELDS);
+        typed_fields.extend_from_slice(crate::facade_uuid::GATE_FIELDS);
+        typed_fields.extend_from_slice(crate::host_registry_holder::ITEM_HOLDER_GATE_FIELDS);
+        typed_fields.extend_from_slice(&[
+            (BEACON_CLASS, "BEACON_EFFECTS", "Ljava/util/List;"),
+            (BEACON_CLASS, "VALID_EFFECTS", "Ljava/util/Set;"),
+            (
+                crate::host_ids::IDENTIFIER,
+                "STREAM_CODEC",
+                "Lnet/minecraft/network/codec/StreamCodec;",
+            ),
+            (
+                "net/minecraft/network/codec/ByteBufCodecs",
+                "STRING_UTF8",
+                "Lnet/minecraft/network/codec/StreamCodec;",
+            ),
+            (
+                INGREDIENT_CLASS,
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ),
+            (crate::ITEM_CLASS, "BY_BLOCK", "Ljava/util/Map;"),
+            (
+                "net/minecraft/world/item/DyeColor",
+                "mapColor",
+                "Lnet/minecraft/world/level/material/MapColor;",
+            ),
+        ]);
+        for (owner, name, desc) in &typed_fields {
+            let cf = load_class(&mut archive, &mut cache, owner);
+            let found = cf
+                .fields
+                .iter()
+                .any(|f| f.name == *name && f.descriptor == *desc);
+            if !found {
+                missing.push(format!("FIELD {owner}#{name}:{desc}"));
+            }
+        }
+
+        let untyped_fields = crate::item_constructors::gate_fields();
+        for (owner, name) in &untyped_fields {
+            let cf = load_class(&mut archive, &mut cache, owner);
+            let found = cf.fields.iter().any(|f| f.name == *name);
+            if !found {
+                missing.push(format!("FIELD {owner}#{name}"));
+            }
+        }
+
+        assert!(
+            missing.is_empty(),
+            "BF1: 26.3 jar is missing {} gate member(s):\n{}",
+            missing.len(),
+            missing.join("\n")
+        );
+        eprintln!(
+            "BF1 verified {} methods, {} typed fields, {} named fields against 26.3 jar",
+            methods.len(),
+            typed_fields.len(),
+            untyped_fields.len()
+        );
+    }
+
+    #[test]
+    fn bf6_dyecolor_blockitem_init_modify_variable_and_descriptor_parsing() {
+        const DYE: &str = "net.minecraft.world.item.DyeColor";
+        const BLOCK_ITEM: &str = "net.minecraft.world.item.BlockItem";
+        const DOUBLE_HIGH: &str = "net.minecraft.world.item.DoubleHighBlockItem";
+        const ITEM: &str = "net.minecraft.world.item.Item";
+        const BLOCK: &str = "net.minecraft.world.level.block.Block";
+        const LEVEL: &str = "net.minecraft.world.level.Level";
+        const SERVER_LEVEL: &str = "net.minecraft.server.level.ServerLevel";
+        let Some(classes) = classes(&[
+            (
+                "org/spongepowered/asm/mixin/injection/ModifyVariable.java".into(),
+                "package org.spongepowered.asm.mixin.injection; public @interface ModifyVariable { String[] method() default {}; At at(); boolean argsOnly() default false; int ordinal() default -1; }".into(),
+            ),
+            (
+                "net/minecraft/world/level/material/MapColor.java".into(),
+                "package net.minecraft.world.level.material; public class MapColor {}".into(),
+            ),
+            (
+                "net/minecraft/world/item/DyeColor.java".into(),
+                "package net.minecraft.world.item; public class DyeColor {}".into(),
+            ),
+            (
+                "net/minecraft/world/level/block/Block.java".into(),
+                "package net.minecraft.world.level.block; public class Block {}".into(),
+            ),
+            (
+                "net/minecraft/world/level/block/state/BlockBehaviour.java".into(),
+                "package net.minecraft.world.level.block.state; public class BlockBehaviour { \
+                 public static class Properties { public Properties mapColor(net.minecraft.world.level.material.MapColor c) { return this; } } }".into(),
+            ),
+            (
+                "net/minecraft/world/item/Item.java".into(),
+                "package net.minecraft.world.item; public class Item { public static java.util.Map BY_BLOCK; }".into(),
+            ),
+            (
+                "net/minecraft/world/level/Level.java".into(),
+                "package net.minecraft.world.level; public class Level {}".into(),
+            ),
+            (
+                "net/minecraft/server/level/ServerLevel.java".into(),
+                "package net.minecraft.server.level; public class ServerLevel {}".into(),
+            ),
+            mixin(
+                "DyeInitSwap",
+                DYE,
+                "public class DyeInitSwap { \
+                 @ModifyVariable(method = \"<init>\", at = @At(\"HEAD\"), argsOnly = true, ordinal = 0) \
+                 private static net.minecraft.world.level.material.MapColor swap(net.minecraft.world.level.material.MapColor c) { return c; } }",
+            ),
+            mixin(
+                "BlockItemInitSwap",
+                BLOCK_ITEM,
+                "public class BlockItemInitSwap { \
+                 @ModifyVariable(method = \"<init>\", at = @At(\"HEAD\"), argsOnly = true) \
+                 private static net.minecraft.world.level.block.Block swap(net.minecraft.world.level.block.Block b) { return b; } }",
+            ),
+            mixin(
+                "DoubleHighInitSwap",
+                DOUBLE_HIGH,
+                "public class DoubleHighInitSwap { \
+                 @ModifyVariable(method = \"<init>\", at = @At(\"HEAD\"), argsOnly = true) \
+                 private static net.minecraft.world.level.block.Block swap(net.minecraft.world.level.block.Block b) { return b; } }",
+            ),
+            mixin(
+                "ReturnsServerLevel",
+                ITEM,
+                &format!(
+                    "public class ReturnsServerLevel {{ @Shadow @Final public static java.util.Map BY_BLOCK; \
+                     @Inject(method = \"getLevel\", at = @At(\"HEAD\")) private {SERVER_LEVEL} hook(CallbackInfo ci) {{ BY_BLOCK.clear(); return null; }} }}"
+                ),
+            ),
+            mixin(
+                "UniqueLevelHelper",
+                BLOCK,
+                &format!(
+                    "public class UniqueLevelHelper {{ @Shadow protected net.minecraft.world.level.block.state.BlockBehaviour.Properties properties; \
+                     @Unique private void helper({LEVEL} l) {{ properties.mapColor(null); }} }}"
+                ),
+            ),
+        ]) else {
+            return;
+        };
+        assert!(
+            !host(
+                &classes,
+                &[("demo/DyeInitSwap", "net/minecraft/world/item/DyeColor")]
+            )
+            .vanilla_map_color_kept("minecraft:white_wool"),
+            "BF6: DyeColor.<init> @ModifyVariable must close vanilla_map_color_kept"
+        );
+        assert!(
+            !host(
+                &classes,
+                &[(
+                    "demo/BlockItemInitSwap",
+                    "net/minecraft/world/item/BlockItem"
+                )]
+            )
+            .vanilla_block_items_kept(),
+            "BF6: BlockItem.<init> @ModifyVariable must close vanilla_block_items_kept"
+        );
+        assert!(
+            !host(
+                &classes,
+                &[(
+                    "demo/DoubleHighInitSwap",
+                    "net/minecraft/world/item/DoubleHighBlockItem"
+                )]
+            )
+            .vanilla_block_items_kept(),
+            "BF6: DoubleHighBlockItem.<init> @ModifyVariable must close vanilla_block_items_kept"
+        );
+        assert!(
+            !host(&classes, &[("demo/ReturnsServerLevel", crate::ITEM_CLASS)])
+                .vanilla_block_items_kept(),
+            "BF6: return type ServerLevel must NOT trigger needs_server_level exemption"
+        );
+        assert!(
+            !host(&classes, &[("demo/UniqueLevelHelper", crate::BLOCK_CLASS)])
+                .vanilla_map_color_kept("minecraft:white_wool"),
+            "BF6: non-injector @Unique taking Level must NOT trigger needs_level exemption"
+        );
+    }
+
+    #[test]
+    fn bf7_leaves_stream_codec_rejects_reflective_unsafe_and_unfollowed_helpers() {
+        const IDENTIFIER: &str = crate::host_ids::IDENTIFIER;
+        const DESCRIPTOR: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+        let Some(classes) = classes(&[
+            (
+                "demo/IdHelper.java".into(),
+                "package demo; public interface IdHelper { void run(); }".into(),
+            ),
+            mixin(
+                "CleanIdToString",
+                "net.minecraft.resources.Identifier",
+                "public class CleanIdToString { @Inject(method = \"toString\", at = @At(\"HEAD\")) private void h(CallbackInfo ci) {} }",
+            ),
+            mixin(
+                "ReflectiveIdToString",
+                "net.minecraft.resources.Identifier",
+                "public class ReflectiveIdToString { @Inject(method = \"toString\", at = @At(\"HEAD\")) \
+                 private void h(CallbackInfo ci) throws Exception { \
+                   java.lang.reflect.Field f = Object.class.getDeclaredField(\"x\"); f.set(null, null); } }",
+            ),
+            mixin(
+                "UnfollowedIdToString",
+                "net.minecraft.resources.Identifier",
+                "public class UnfollowedIdToString { private static demo.IdHelper H; \
+                 @Inject(method = \"toString\", at = @At(\"HEAD\")) private void h(CallbackInfo ci) { H.run(); } }",
+            ),
+        ]) else {
+            return;
+        };
+        let with_decisions = |mixin_name: &str| {
+            let mut h = host(&classes, &[(mixin_name, IDENTIFIER)]);
+            h.set_launch_mixin_decisions(
+                crate::LaunchMixinDecisions::parse(&[format!("{mixin_name}\t1\t{IDENTIFIER}")])
+                    .unwrap(),
+            );
+            h
+        };
+        // Negative twin: clean complete non-reflective toString hook keeps STREAM_CODEC.
+        let clean = with_decisions("demo/CleanIdToString");
+        assert!(clean.identifier_stream_codec_exact());
+        assert!(clean.game_static_final_kept(IDENTIFIER, "STREAM_CODEC", DESCRIPTOR));
+
+        // Offending 1: reflective write outside <clinit> must fail both leaves_stream_codec and game_static_final_kept.
+        let refl = with_decisions("demo/ReflectiveIdToString");
+        assert!(
+            !refl.identifier_stream_codec_exact(),
+            "BF7: reflective Mixin on Identifier must fail identifier_stream_codec_exact"
+        );
+        assert!(
+            !refl.game_static_final_kept(IDENTIFIER, "STREAM_CODEC", DESCRIPTOR),
+            "BF7: reflective Mixin on Identifier must fail game_static_final_kept"
+        );
+
+        // Offending 2: unfollowed interface helper outside <clinit> must fail both.
+        let unfollowed = with_decisions("demo/UnfollowedIdToString");
+        assert!(
+            !unfollowed.identifier_stream_codec_exact(),
+            "BF7: unfollowed helper on Identifier must fail identifier_stream_codec_exact"
+        );
+        assert!(
+            !unfollowed.game_static_final_kept(IDENTIFIER, "STREAM_CODEC", DESCRIPTOR),
+            "BF7: unfollowed helper on Identifier must fail game_static_final_kept"
+        );
+    }
+
+    #[test]
+    fn b3_ingredient_codec_static_field_is_counted_under_ingredient_mixin() {
+        use crate::{Host, HostKind, MethodRef, Value};
+        const HOLDER_SET_CODEC: &str = "net/minecraft/core/registries/codec/HolderSetCodec";
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            mixin(
+                "IngredientRead2",
+                "net.minecraft.world.item.crafting.Ingredient",
+                "public class IngredientRead2 { @Shadow @Final public static com.mojang.serialization.Codec CODEC; }",
+            ),
+            mixin(
+                "IngredientWrap2",
+                "net.minecraft.world.item.crafting.Ingredient",
+                "public class IngredientWrap2 { @Shadow @Mutable @Final public static com.mojang.serialization.Codec CODEC; \
+                 @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void h(CallbackInfo ci) { CODEC = null; } }",
+            ),
+            mixin(
+                "HolderSetWrap2",
+                "net.minecraft.core.registries.codec.HolderSetCodec",
+                "public class HolderSetWrap2 { @Inject(method = \"decode\", at = @At(\"HEAD\")) private void h(CallbackInfo ci) {} }",
+            ),
+        ]) else {
+            return;
+        };
+        let field = MethodRef {
+            owner: INGREDIENT_CLASS.into(),
+            name: "CODEC".into(),
+            descriptor: "Lcom/mojang/serialization/Codec;".into(),
+        };
+        // Negative twin: read-only Mixin still returns DfuCodec with 0 counts.
+        let mut clean = host(&classes, &[("demo/IngredientRead2", INGREDIENT_CLASS)]);
+        let val = clean.get_static(&field).unwrap();
+        assert_eq!(clean.unknown_host_call_count(), 0);
+        assert!(matches!(val, Value::Host(h) if h.kind() == HostKind::DfuCodec));
+
+        // Offending 1 (reviewer's smallest input): IngredientMixin mutating CODEC must count and not return DfuCodec.
+        let mut mixed = host(&classes, &[("demo/IngredientWrap2", INGREDIENT_CLASS)]);
+        let val = mixed.get_static(&field).unwrap();
+        assert_eq!(
+            mixed.unknown_host_call_count(),
+            1,
+            "Driver B3: Ingredient.CODEC under IngredientMixin must be counted"
+        );
+        assert!(!matches!(val, Value::Host(h) if h.kind() == HostKind::DfuCodec));
+
+        // Offending 2 (second of same kind): Mixin on HolderSetCodec must also count Ingredient.CODEC.
+        let mut holder_mixed = host(&classes, &[("demo/HolderSetWrap2", HOLDER_SET_CODEC)]);
+        let val = holder_mixed.get_static(&field).unwrap();
+        assert_eq!(
+            holder_mixed.unknown_host_call_count(),
+            1,
+            "Driver B3: Ingredient.CODEC under HolderSetCodec Mixin must be counted"
+        );
+        assert!(!matches!(val, Value::Host(h) if h.kind() == HostKind::DfuCodec));
     }
 
     /// Which Mixins leave `Blocks.STONE.defaultMapColor()` the color `Blocks.<clinit>` gave it.
@@ -11704,8 +12355,13 @@ mod tests {
                 "HeightNames",
                 TYPES,
                 "implements HeightBytes { private byte[] nameBytes; \
-                 @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void postInit(CallbackInfo ci) { demo.Absent.call(); this.nameBytes = new byte[0]; } \
+                 @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void postInit(CallbackInfo ci) { this.nameBytes = new byte[0]; } \
                  public byte[] getNameBytes() { return this.nameBytes; } }",
+            ),
+            on(
+                "HeightUnread",
+                TYPES,
+                "{ @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void postInit(CallbackInfo ci) { demo.Absent.call(); } }",
             ),
             hook("HeightClinit", TYPES, "<clinit>"),
             hook("HeightEvery", TYPES, "*"),
@@ -11735,6 +12391,7 @@ mod tests {
         };
         for (name, target, kept) in [
             ("HeightNames", TYPES, true),
+            ("HeightUnread", TYPES, false),
             ("HeightClinit", TYPES, false),
             ("HeightEvery", TYPES, false),
             ("HeightMutable", TYPES, false),
@@ -11871,7 +12528,7 @@ mod tests {
                 name,
                 &target.replace('/', "."),
                 &format!(
-                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{}} }}"
                 ),
             )
         };
@@ -11983,7 +12640,7 @@ mod tests {
                     name,
                     &target.replace('/', "."),
                     &format!(
-                        "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                        "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{}} }}"
                     ),
                 )
             })
@@ -12033,7 +12690,7 @@ mod tests {
                 name,
                 &target.replace('/', "."),
                 &format!(
-                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{}} }}"
                 ),
             )
         };
@@ -12139,7 +12796,7 @@ mod tests {
                     name,
                     &target.replace('/', "."),
                     &format!(
-                        "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                        "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{}} }}"
                     ),
                 )
             })
@@ -13353,6 +14010,7 @@ mod codec {
             }
             self.opt_string(c.plugin.as_deref());
             self.opt_string(c.refmap.as_deref());
+            self.opt_string(c.parent.as_deref());
         }
 
         fn owner(&mut self, owner: &Owner) {
@@ -13796,6 +14454,7 @@ mod codec {
                 mixin_priority: priority(self)?,
                 plugin: self.opt_string()?,
                 refmap: self.opt_string()?,
+                parent: self.opt_string()?,
             }))
         }
 

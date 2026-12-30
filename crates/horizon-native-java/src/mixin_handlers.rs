@@ -780,6 +780,10 @@ impl Default for SoftImplements {
 }
 
 impl SoftImplements {
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self.0.as_deref(), Some([]))
+    }
+
     pub(crate) fn unreadable(&mut self) {
         self.0 = None;
     }

@@ -50,12 +50,6 @@ impl StdHost {
     ) -> Option<Value> {
         None
     }
-
-    /// Retained hook for embedders that previously flushed deferred `blockPosition()` counts.
-    /// Always a no-op now that `player_block_position` refuses immediately.
-    pub fn count_block_position_reads(&mut self) {
-        self.block_position_reads = 0;
-    }
 }
 
 #[cfg(test)]
@@ -147,7 +141,6 @@ mod tests {
         for owner in crate::facade_stance::RECEIVERS {
             assert_eq!(ask(&mut host, owner, &player(ALEX, "2.1")), None, "{owner}");
         }
-        host.count_block_position_reads();
         assert_eq!(host.unknown_host_call_count(), 0);
     }
 

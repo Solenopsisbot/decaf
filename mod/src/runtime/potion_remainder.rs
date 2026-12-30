@@ -513,4 +513,58 @@ mod tests {
         });
         assert!(!host.potion_remainder_known());
     }
+
+    /// A refused access to an unwoven game interface on `Item` ends the answer.
+    #[test]
+    fn a_refused_use_of_the_accessor_ends_the_answer() {
+        let clean = pack(&["demo"]);
+        let Some(sel) = selection(&[], &clean) else {
+            return;
+        };
+        let mut host = launched(&[], sel);
+        assert!(host.potion_remainder_known());
+        host.note_refused_access(
+            "unwoven game interface: mod=demo mixin=demo.ItemAccessor \
+             target=net.minecraft.world.item.Item observation=demo/Other",
+        );
+        assert!(!host.potion_remainder_known());
+    }
+
+    /// Verify against the 26.3 server/client jar that only `Item` and `Item$Properties` name
+    /// `craftingRemainingItem`.
+    #[test]
+    #[ignore = "requires DECAF_VANILLA_JAR, the 26.3 server or client jar"]
+    fn the_real_game_classes_are_the_ones_that_were_read() {
+        let path = std::env::var_os("DECAF_VANILLA_JAR").unwrap();
+        let raw_bytes = std::fs::read(&path).unwrap();
+        let inner_bytes = {
+            let mut outer = zip::ZipArchive::new(std::io::Cursor::new(&raw_bytes)).unwrap();
+            if let Ok(mut nested) = outer.by_name("META-INF/versions/26.3/server-26.3.jar") {
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut nested, &mut buf).unwrap();
+                buf
+            } else {
+                raw_bytes
+            }
+        };
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(inner_bytes)).unwrap();
+        let mut named = Vec::new();
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let Some(name) = name.strip_suffix(".class") else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+            if bytes
+                .windows(FIELD.len())
+                .any(|part| part == FIELD.as_bytes())
+            {
+                named.push(name.to_owned());
+            }
+        }
+        named.sort();
+        assert_eq!(named, [ITEM_CLASS, ITEM_PROPERTIES_CLASS]);
+    }
 }

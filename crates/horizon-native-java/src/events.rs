@@ -1114,7 +1114,6 @@ impl GameListener {
     /// The second half: what the callback did to the firing (a cancellation, its sounds) goes
     /// back into `firing`, and the host's call log is rolled back to [`Self::enter`]'s mark.
     pub fn leave(&self, call: ListenerCall, firing: &mut EventFiring, host: &mut StdHost) {
-        host.count_block_position_reads();
         if let Some(after) = host.game_event.take() {
             firing.cancelled = after.cancelled;
             firing.sounds = after.sounds;
@@ -2410,7 +2409,6 @@ impl StdHost {
     /// Install or clear the active [`EventFiring`] snapshot for direct `invoke_method`
     /// calls against server façade handles.
     pub fn set_game_event_firing(&mut self, firing: Option<EventFiring>) {
-        self.count_block_position_reads();
         if let Some(ref firing) = firing {
             self.play_started = true;
             firing.notify_client_join(self);

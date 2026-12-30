@@ -110,6 +110,7 @@ public final class ModThreads {
     private static native int modelledProcessorsNative();
     private static native Thread timerThreadNative(Timer timer);
     private static native void fileEdgeNative(long context, boolean observed);
+    private static native void taskUnjoinedNative(long taskId, boolean joined);
     /** {@code task} is submitted to the single-thread executor {@code pool}, or starts on its one worker. */
     private static native void filePoolEdgeNative(long pool, long task, boolean started);
     /** Mixin's selection waits for {@code task}, or has ended (0). */
@@ -2277,6 +2278,9 @@ public final class ModThreads {
                     observed.addAll(out.observedFutures);
                 }
                 fileEdgeNative(next.rawThread == null ? taskContextId(next.taskId) : next.rawThreadKey, true);
+                if (Thread.currentThread() == dispatchThread) {
+                    taskUnjoinedNative(next.taskId, true);
+                }
                 next.completedObserved.set(true);
             }
             if (external || !next.observesUpstreams) continue;
@@ -2852,6 +2856,7 @@ public final class ModThreads {
             throw new Refused("unregistered mod thread");
         // Admission closing in between is refused after both monitors are released.
         boolean closed = false;
+        TrackedTask enrolled = null;
         synchronized (tag) {
             if (!tag.rawStarted) {
                 requireOrigin(tag.origin);
@@ -2867,6 +2872,7 @@ public final class ModThreads {
                         SESSION_THREADS.add(st);
                         THREAD_RECORDS.put(t, st);
                     }
+                    enrolled = task;
                 } catch (AdmissionClosed c) {
                     closed = true;
                 }
@@ -2874,9 +2880,11 @@ public final class ModThreads {
             if (!closed) tag.startCalls++;
         }
         if (closed) throw admissionRefused("Thread#start");
+        if (enrolled != null) taskUnjoinedNative(enrolled.taskId, false);
         try {
             return (Object) original.invokeExact(args);
         } finally {
+            TrackedTask rolledBack = null;
             synchronized (tag) {
                 // A competing or nested start may still enter start0. Only the
                 // last return can roll back a thread left NEW by an override.
@@ -2888,10 +2896,12 @@ public final class ModThreads {
                         if (st != null) {
                             SESSION_THREADS.remove(st);
                             SESSION_TASKS.remove(st.task);
+                            rolledBack = st.task;
                         }
                     }
                 }
             }
+            if (rolledBack != null) taskUnjoinedNative(rolledBack.taskId, true);
         }
     }
 
@@ -2968,6 +2978,7 @@ public final class ModThreads {
             } catch (AdmissionClosed closed) {
                 throw admissionRefused("Timer#<init>");
             }
+            taskUnjoinedNative(task.taskId, false);
         } catch (RuntimeException | Error failure) {
             timer.cancel();
             throw failure;
@@ -3312,6 +3323,7 @@ public final class ModThreads {
         admit("CompletableFuture#" + name);
         for (Upstream parent : parents) countUnobservedFutureAccess(parent.task, owner, name, desc);
         TrackedTask task = newTrackedTask(taskOrigin(resolveOrigin(null), fn), parents, true, true);
+        taskUnjoinedNative(task.taskId, false);
         try {
             args[last] = switch (name) {
                 case "thenRun", "runAfterBoth" -> (Runnable) () -> runInTaskWindow(task, (Runnable) fn);
@@ -3403,6 +3415,7 @@ public final class ModThreads {
         } catch (AdmissionClosed closed) {
             throw admissionRefused("Thread#start");
         }
+        taskUnjoinedNative(task.taskId, false);
         return t;
     }
 
@@ -3463,6 +3476,7 @@ public final class ModThreads {
             task.epilogueDone.countDown();
             synchronized (STATE_LOCK) { SESSION_TASKS.remove(task); }
             CONTEXT_OBSERVED_FUTURES.remove(taskContextId(task.taskId));
+            taskUnjoinedNative(task.taskId, true);
         }
     }
 
@@ -3488,6 +3502,7 @@ public final class ModThreads {
             rollbackSubmission(task);
             throw admissionRefused(member);
         }
+        taskUnjoinedNative(task.taskId, false);
         if (pool != null && pool.orderedId != 0) {
             // Before the executor can start it, and never under STATE_LOCK.
             try {
@@ -3645,6 +3660,7 @@ public final class ModThreads {
         Origin origin = resolveOrigin(constructingClass);
         TrackedTask task = newTrackedTask(
                 origin, upTask == null ? List.of() : List.of(new Upstream(upstream, upTask)), true, true);
+        taskUnjoinedNative(task.taskId, false);
         CompletableFuture<U> dep = upstream.thenApply(
                 value -> supplyInTaskWindow(task, () -> fn.apply(value)));
         return exposeStage(dep, task);
@@ -3661,6 +3677,7 @@ public final class ModThreads {
         Origin origin = resolveOrigin(constructingClass);
         TrackedTask task = newTrackedTask(
                 origin, upTask == null ? List.of() : List.of(new Upstream(upstream, upTask)), true, true);
+        taskUnjoinedNative(task.taskId, false);
         CompletableFuture<Void> dep = upstream.thenAccept(
                 value -> runInTaskWindow(task, () -> action.accept(value)));
         return exposeStage(dep, task);

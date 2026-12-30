@@ -273,6 +273,10 @@ pub struct State {
     vec3: vec3_values::Coordinates,
     /// Whether a mod's `putInt` may still be kept (`own_tag_ints.rs`).
     own_tag_ints: own_tag_ints::Numbers,
+    /// Supervised mod tasks/threads admitted by the dispatch thread and not yet joined on it.
+    /// While non-empty, numeric-taint gates (`vec3_values`, `own_tag_ints`) conservatively treat
+    /// numeric provenance as tainted deterministically rather than racing with background workers.
+    unjoined_mod_work: std::collections::HashSet<i64>,
     /// Whether `ItemStack.EMPTY` has its Java object (`empty_stack.rs`).
     empty_stack: empty_stack::EmptyStack,
     /// The mod block's placement that runs now (`placement.rs`).
@@ -2707,6 +2711,7 @@ impl State {
             translations: live_translations::Translations::default(),
             vec3: vec3_values::Coordinates::default(),
             own_tag_ints: own_tag_ints::Numbers::default(),
+            unjoined_mod_work: std::collections::HashSet::new(),
             empty_stack: empty_stack::EmptyStack::default(),
             placement: None,
             counted_holder_fields: BTreeMap::new(),
@@ -2749,6 +2754,22 @@ impl State {
             session_id,
             ledger: Arc::new(std::sync::Mutex::new(SessionLedger::new(session_id))),
         })
+    }
+
+    /// Record whether supervised mod task `task_id` is currently unjoined on the dispatch thread
+    /// (`joined == false` on admission; `joined == true` on rollback or untimed join on dispatch).
+    pub(crate) fn note_unjoined_task(&mut self, task_id: i64, joined: bool) {
+        if joined {
+            self.unjoined_mod_work.remove(&task_id);
+        } else {
+            self.unjoined_mod_work.insert(task_id);
+        }
+    }
+
+    /// Whether any supervised mod thread or async task admitted in this session has not yet been
+    /// observed by an untimed join on the dispatch thread.
+    pub(super) fn has_unjoined_mod_work(&self) -> bool {
+        !self.unjoined_mod_work.is_empty()
     }
 
     /// Number of refusals raised in `exec_ctx` in this session (per-`ExecContext` window for
@@ -5527,6 +5548,9 @@ impl State {
         // The same for the two codecs of an item tint source.
         if (owner == TINT_SOURCES && !self.backend.host().item_tint_codec_exact())
             || (argb && !self.backend.host().argb_color_codec_exact())
+            || (owner == "net/minecraft/world/item/crafting/Ingredient"
+                && name == "CODEC"
+                && !self.backend.host().game_ingredient_codec_kept())
         {
             return Ok(false);
         }
@@ -8048,6 +8072,9 @@ impl State {
                     return Ok(Some(env.new_local_ref(cached.as_obj())?));
                 }
                 if owner == "net/minecraft/world/item/crafting/Ingredient" && name == "CODEC" {
+                    if !self.backend.host().game_ingredient_codec_kept() {
+                        return Ok(None);
+                    }
                     self.require_initialized("net/minecraft/core/registries/codec/HolderSetCodec")?;
                 }
                 let j_owner = env.new_string(&owner)?;
@@ -9531,8 +9558,6 @@ impl Backend {
             self.host()
                 .note_unanswered_world_call(&route.member, receiver, args);
         }
-        // Last: a count made earlier would take the position back (`facade_block_position.rs`).
-        self.host().count_block_position_reads();
         answer
     }
 
@@ -9963,9 +9988,6 @@ impl Backend {
         if let (Ok(answer), Some(before)) = (&result, before)
             && before != self.host().unknown_host_call_count()
             && !route.returns_registered_object(answer, args)
-            // The model counted the codec it was given, and answered `return this`.
-            && !(receiver == Some(answer)
-                && crate::runtime::ContentBuilderEvent::is_codec_setter(r))
             && !self.omission_only_registration(
                 route,
                 args,

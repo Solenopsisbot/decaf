@@ -353,7 +353,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v3\nvoice-packs-v1" : "")
                         + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
                         + "\nstatic-invokers-v2"
-                        + "\nbeacon-accessor-v3"
+                        + "\nbeacon-accessor-v4"
                         + (transfer ? "\nmod-events-v1" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-v2-" + LatticeVersion.DIGEST : "")
@@ -429,7 +429,8 @@ final class FabricClassLoader extends ModClassLoader {
                 if (!(clientMods || serverMaps) || name.startsWith("net.fabricmc.")
                         || owner(name) != Weaving.MOD || !isShim(BeaconAccessor.TARGET)
                         || owner(BeaconAccessor.TARGET.replace('/', '.')) != Weaving.PARENT
-                        || findResource("mixin.refmap.json") != null) return false;
+                        || findResource("mixin.refmap.json") != null
+                        || !beaconAccessorClasses.isEmpty()) return false;
                 Map<String, BeaconAccessor> found;
                 try {
                     found = BeaconAccessor.read(ClassFile.of().parse(mixin));
@@ -499,14 +500,17 @@ final class FabricClassLoader extends ModClassLoader {
     private static final String BUILDER_INTERFACE =
             "net/fabricmc/fabric/api/object/builder/v1/entity/FabricEntityType$Builder";
 
-    /** Whether every selected Mixin on {@code target} is a routed {@link BeaconAccessor}. */
-    boolean beaconAccessorsRouted(String target) {
-        if (!BeaconAccessor.TARGET.equals(target) || reselected
-                || gameFileTweaks.enums().containsKey(target)
-                || gameFileTweaks.injected().containsKey(target)
+    /** Whether {@code mixin} (internal name) is the sole selected Mixin on {@link BeaconAccessor#TARGET} and is routed. */
+    boolean beaconAccessorRouted(String mixin) {
+        if (mixin == null || mixin.isEmpty() || reselected
+                || gameFileTweaks.enums().containsKey(BeaconAccessor.TARGET)
+                || gameFileTweaks.injected().containsKey(BeaconAccessor.TARGET)
                 || weaving == null || weaving.auditRows() == null
-                || weaving.selectionUncertain(target)) return false;
-        return beaconAccessorClasses.containsAll(mixinsOn(target));
+                || weaving.selectionUncertain(BeaconAccessor.TARGET)) return false;
+        String binary = mixin.replace('/', '.');
+        Set<String> onTarget = Set.copyOf(mixinsOn(BeaconAccessor.TARGET));
+        return onTarget.size() == 1 && onTarget.contains(binary)
+                && beaconAccessorClasses.size() == 1 && beaconAccessorClasses.contains(binary);
     }
 
     boolean entityOwnerKnown(String owner) {

@@ -71,6 +71,12 @@ impl State {
             self.own_tag_ints.thread_seen = now;
             self.own_tag_ints.thread = !self.backend.host().dispatch_call_gave_a_number();
         }
+        // Deterministically require bytecode provenance whenever any unjoined mod thread/task
+        // exists, so background `Math.random()` never races with dispatch `CompoundTag.putInt`.
+        if self.has_unjoined_mod_work() {
+            self.own_tag_ints.counted = true;
+            self.own_tag_ints.thread = false;
+        }
         if !self.backend.model_context().own_tag_ints_open() {
             return Ok(None);
         }
@@ -200,6 +206,216 @@ mod tests {
             (RouteKind::Static, of(CUSTOM_DATA, "of", "()V")),
         ] {
             assert!(!custom_data_of(kind, &r), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn b2_unjoined_background_math_random_is_deterministic_regardless_of_timing() {
+        use crate::threads_test_support as rt;
+        use crate::vm::{Vm, VmConfig};
+        use jni::objects::JValue;
+        use std::process::Command;
+
+        if std::env::var_os("DECAF_B2_RANDOM_CHILD").is_none() {
+            let name = format!(
+                "{}::b2_unjoined_background_math_random_is_deterministic_regardless_of_timing",
+                module_path!().split_once("::").unwrap().1
+            );
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("DECAF_B2_RANDOM_CHILD", "1")
+                .env("DECAF_SPIKE_FACTS", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "stdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        const PROBE: &str = r#"package decaf.rt.sandbox;
+import decaf.rt.Driver;
+import java.util.concurrent.*;
+public final class B2RandomProbe {
+    public static volatile double sink;
+    public static CountDownLatch go;
+    public static CountDownLatch ran;
+    public static Thread spawnedThread;
+    public static CompletableFuture<?> spawnedFuture;
+    public static void startUnjoinedThread(String jar, String facts, boolean releaseBeforeReturn) throws Throwable {
+        Driver.open(new String[]{jar}, facts);
+        go = new CountDownLatch(1);
+        ran = new CountDownLatch(1);
+        spawnedThread = null;
+        spawnedFuture = null;
+        ModThreads.pushDispatchOrigin("cicada", "main");
+        try {
+            Class<?> mod = Class.forName("mod.BgRandom", true, Driver.loader);
+            spawnedThread = (Thread) mod.getMethod("spawnThread", CountDownLatch.class, CountDownLatch.class)
+                    .invoke(null, go, ran);
+        } finally {
+            ModThreads.popDispatchOrigin();
+        }
+        if (releaseBeforeReturn) {
+            go.countDown();
+            if (!ran.await(5, TimeUnit.SECONDS)) throw new AssertionError("worker did not run");
+        }
+    }
+    public static void startUnjoinedAsync(String jar, String facts, boolean releaseBeforeReturn) throws Throwable {
+        Driver.open(new String[]{jar}, facts);
+        go = new CountDownLatch(1);
+        ran = new CountDownLatch(1);
+        spawnedThread = null;
+        spawnedFuture = null;
+        ModThreads.pushDispatchOrigin("cicada", "main");
+        try {
+            Class<?> mod = Class.forName("mod.BgRandom", true, Driver.loader);
+            spawnedFuture = (CompletableFuture<?>) mod.getMethod("spawnAsync", CountDownLatch.class, CountDownLatch.class)
+                    .invoke(null, go, ran);
+        } finally {
+            ModThreads.popDispatchOrigin();
+        }
+        if (releaseBeforeReturn) {
+            go.countDown();
+            if (!ran.await(5, TimeUnit.SECONDS)) throw new AssertionError("async worker did not run");
+        }
+    }
+    public static void releaseAndDrain() throws Throwable {
+        if (go != null) go.countDown();
+        if (ran != null && !ran.await(5, TimeUnit.SECONDS)) throw new AssertionError("drain timeout");
+        Class<?> mod = Class.forName("mod.BgRandom", true, Driver.loader);
+        if (spawnedThread != null) mod.getMethod("joinThread", Thread.class).invoke(null, spawnedThread);
+        if (spawnedFuture != null) mod.getMethod("joinFuture", CompletableFuture.class).invoke(null, spawnedFuture);
+    }
+}"#;
+        const MOD: &str = r#"package mod;
+import java.util.concurrent.*;
+public class BgRandom {
+    public static volatile double sink;
+    public static Thread spawnThread(CountDownLatch go, CountDownLatch ran) {
+        Thread t = new Thread(() -> {
+            try { go.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
+            sink = Math.random();
+            ran.countDown();
+        });
+        t.start();
+        return t;
+    }
+    public static CompletableFuture<Void> spawnAsync(CountDownLatch go, CountDownLatch ran) {
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        CompletableFuture<Void> f = CompletableFuture.runAsync(() -> {
+            try { go.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
+            sink = Math.random();
+            ran.countDown();
+        }, pool);
+        pool.shutdown();
+        return f;
+    }
+    public static void joinThread(Thread t) throws InterruptedException { t.join(); }
+    public static void joinFuture(CompletableFuture<?> f) throws Exception { f.get(); }
+}"#;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let classes = rt::compile_runtime_with_probe(
+            tmp.path(),
+            "decaf/rt/sandbox/B2RandomProbe.java",
+            PROBE,
+        );
+        let mod_src = tmp.path().join("mod_src");
+        let mod_out = tmp.path().join("mod_out");
+        std::fs::create_dir_all(mod_src.join("mod")).unwrap();
+        std::fs::create_dir_all(&mod_out).unwrap();
+        let java_file = mod_src.join("mod/BgRandom.java");
+        std::fs::write(&java_file, MOD).unwrap();
+        let javac = std::env::var("JAVA_HOME")
+            .map(|h| std::path::PathBuf::from(h).join("bin/javac"))
+            .unwrap_or_else(|_| std::path::PathBuf::from("javac"));
+        let st = Command::new(javac)
+            .args(["-d", mod_out.to_str().unwrap(), java_file.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success(), "javac BgRandom failed");
+        let jar = tmp.path().join("bg_random.jar");
+        {
+            use std::io::Write as _;
+            let file = std::fs::File::create(&jar).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("fabric.mod.json", opts).unwrap();
+            zw.write_all(br#"{"schemaVersion":1,"id":"cicada","version":"1.0"}"#)
+                .unwrap();
+            let bytes = std::fs::read(mod_out.join("mod/BgRandom.class")).unwrap();
+            zw.start_file("mod/BgRandom.class", opts).unwrap();
+            zw.write_all(&bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let facts_path = tmp.path().join("facts.txt");
+        std::fs::write(&facts_path, "").unwrap();
+
+        let vm = Vm::create(&VmConfig::from_env(classes.to_str().unwrap()).unwrap()).unwrap();
+        let mut att = vm.attach().unwrap();
+        let mut env = unsafe { att.raw_env() };
+        rt::register_sandbox(&mut env).unwrap();
+
+        let run_case = |env: &mut JNIEnv<'_>,
+                        method: &str,
+                        release_before: bool|
+         -> (Option<jint>, serde_json::Value) {
+            rt::scope(env, |env| {
+                let _session = rt::try_install_empty()?;
+                let session_id = rt::active_session_id();
+                let j_jar = env.new_string(jar.to_str().unwrap()).unwrap();
+                let j_facts = env.new_string(facts_path.to_str().unwrap()).unwrap();
+                env.call_static_method(
+                    "decaf/rt/sandbox/B2RandomProbe",
+                    method,
+                    "(Ljava/lang/String;Ljava/lang/String;Z)V",
+                    &[
+                        JValue::Object(&j_jar),
+                        JValue::Object(&j_facts),
+                        JValue::Bool(u8::from(release_before)),
+                    ],
+                )
+                .map_err(|_| rt::java_error(env))?;
+                let op = with(|s| s.own_tag_int_op()).unwrap();
+                if let Some(op_code) = op {
+                    with(|s| s.own_tag_int_left(op_code)).unwrap();
+                }
+                let (_, timing) = with(|s| launch_notes::report(s));
+                env.call_static_method(
+                    "decaf/rt/sandbox/B2RandomProbe",
+                    "releaseAndDrain",
+                    "()V",
+                    &[],
+                )
+                .map_err(|_| rt::java_error(env))?;
+                let _ = rt::finish_window(env);
+                let _ = rt::close_empty_session()?;
+                rt::teardown_threads(env, session_id, false)?;
+                Ok((op, timing))
+            })
+            .unwrap()
+        };
+
+        for method in ["startUnjoinedThread", "startUnjoinedAsync"] {
+            let (op_fast, timing_fast) = run_case(&mut env, method, true);
+            let (op_slow, timing_slow) = run_case(&mut env, method, false);
+            assert_eq!(
+                op_fast, op_slow,
+                "Driver B2 ({method}): unjoined background Math.random() must not race with own_tag_int_op (fast={op_fast:?}, slow={op_slow:?})"
+            );
+            assert_eq!(
+                timing_fast, timing_slow,
+                "Driver B2 ({method}): timing_dependent must not differ between fast and slow background thread"
+            );
+            assert_ne!(
+                op_slow,
+                Some(PUT_INT),
+                "Driver B2 ({method}): unjoined worker must deterministically require proven tag literals"
+            );
         }
     }
 }
