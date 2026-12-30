@@ -218,7 +218,9 @@ mod tests {
                 [(mixin.to_owned(), [EQUIPMENT_ASSETS.to_owned()].into())].into();
             let mut host = StdHost::with_counted_history().with_neoforge_game_classes(false);
             host.install_game_mixins(GameMixins::Selected(
-                Selection::build(&rows, vec![], &|name| classes.get(name)).into(),
+                Selection::build(&rows, vec![], &|name| classes.get(name))
+                    .with_empty_field_stores()
+                    .into(),
             ));
             let _ = host.invoke(&create_id(), &[text("demo_crown")]);
             assert_eq!(host.unknown_host_call_count(), counted, "{mixin}");

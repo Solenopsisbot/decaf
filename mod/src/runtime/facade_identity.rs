@@ -312,14 +312,16 @@ mod tests {
                 rows.insert(format!("demo/{p}"), [LIVING.to_owned()].into());
             }
             if parent == Some("Parent") {
-                let missing = Selection::build(&rows, vec![], &|key| classes.get(key));
+                let missing = Selection::build(&rows, vec![], &|key| classes.get(key))
+                    .with_empty_field_stores();
                 assert_eq!(probe(&mut host, missing), None, "missing ancestor {rows:?}");
                 rows.insert(
                     "demo/Ancestor".into(),
                     ["net/minecraft/world/entity/Entity".into()].into(),
                 );
             }
-            let selected = Selection::build(&rows, vec![], &|key| classes.get(key));
+            let selected =
+                Selection::build(&rows, vec![], &|key| classes.get(key)).with_empty_field_stores();
             let saved = selected.to_bytes();
             let read = || Selection::from_bytes(&saved).unwrap();
             let answer = expected.then(|| (ALEX, "Alex".to_owned()));
@@ -366,7 +368,9 @@ mod tests {
         ] {
             let selected = [("demo/Unread".to_owned(), [target.to_owned()].into())].into();
             host.install_game_mixins(crate::runtime::GameMixins::Selected(
-                crate::runtime::Selection::build(&selected, vec![], &|_| None).into(),
+                crate::runtime::Selection::build(&selected, vec![], &|_| None)
+                    .with_empty_field_stores()
+                    .into(),
             ));
             assert_eq!(answers(&host), expected, "{target}");
         }

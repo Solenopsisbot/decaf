@@ -102,7 +102,7 @@ pub(super) fn fast_rows(routes: &Routes) -> Vec<(i32, FastChat)> {
     let mut rows = Vec::new();
     let mut add = |owner: &str, name: &str, descriptor: &str, op| {
         if let Some(id) = routes.declared(owner, name, descriptor)
-            && routes.get(id).is_some_and(|r| r.kind == RouteKind::Virtual)
+            && routes.kind(id) == Some(RouteKind::Virtual)
         {
             rows.push((id, op));
         }
@@ -255,7 +255,9 @@ impl State {
     /// surface, and no selected Mixin that may change what the member runs or reads.
     pub(super) fn admits_chat_call(&mut self, id: jint) -> Result<Option<u64>, Fail> {
         self.ensure_models_bound()?;
-        let route = Arc::clone(self.route(id)?);
+        let Some(route) = self.admit_route(id, None)? else {
+            return Ok(None);
+        };
         if self.backend.host_only
             || route.kind != RouteKind::Virtual
             || self.check_chat_route(id).is_err()

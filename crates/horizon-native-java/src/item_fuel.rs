@@ -821,7 +821,7 @@ mod tests {
             .iter()
             .map(|(mixin, target)| ((*mixin).to_owned(), [(*target).to_owned()].into()))
             .collect();
-        Selection::build(&rows, vec![], &|name| classes.get(name))
+        Selection::build(&rows, vec![], &|name| classes.get(name)).with_empty_field_stores()
     }
 
     /// Only a selection known to be whole proves that nothing changes the fuel.
@@ -830,13 +830,16 @@ mod tests {
         let selected = |selection: Selection| GameMixins::Selected(selection.into());
         let unread = |target: &str| selection(&BTreeMap::new(), &[("demo/Unread", target)]);
         let incomplete = |target: &str| {
-            let mut selection = Selection::default();
+            let mut selection = Selection::default().with_empty_field_stores();
             selection.mark_incomplete(&[target.to_owned()].into());
             selection
         };
         assert!(declares_wood(GameMixins::Absent, BLOCK_ITEM));
         assert!(!declares_wood(GameMixins::Pending, BLOCK_ITEM));
-        assert!(declares_wood(selected(Selection::default()), BLOCK_ITEM));
+        assert!(declares_wood(
+            selected(Selection::default().with_empty_field_stores()),
+            BLOCK_ITEM
+        ));
         let level = "net/minecraft/world/level/Level";
         assert!(declares_wood(selected(unread(level)), BLOCK_ITEM));
         let owners: BTreeSet<&str> = METHODS
@@ -864,7 +867,9 @@ mod tests {
         let builder = builder(&mut host, "late", 1);
         fuel(&mut host, &builder, WOOD);
         let item = item(&mut host, &builder, BLOCK_ITEM, 1);
-        host.install_game_mixins(GameMixins::Selected(Selection::default().into()));
+        host.install_game_mixins(GameMixins::Selected(
+            Selection::default().with_empty_field_stores().into(),
+        ));
         register(&mut host, "late", &item);
         assert_eq!(host.declared_item_fuels().len(), 1);
         host.note_late_selection();

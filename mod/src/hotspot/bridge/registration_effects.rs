@@ -27,14 +27,12 @@
 //! too: [`Backend::note_game_mixin_hooked_answer`] after a dispatch, and, since the re-check
 //! (R-P1-2), [`Backend::note_hooked_route_entry`] where every boxed, scalar and fast call enters.
 
-use super::member_gate::Entry;
 use super::{
     Backend, Fail, JNIEnv, JObject, JObjectArray, JString, Route, RouteKind, State, Value,
     string_value,
 };
 use crate::runtime::{HostKind, MethodRef};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
 
@@ -292,78 +290,8 @@ impl Backend {
 }
 
 impl State {
-    /// The entry of every boxed call (`boxed_answer`: `call`, `get_static`, `get_field`): the
-    /// models are bound, the route's kind matches the shim's, and the hooked-answer note runs
-    /// before any answer path (w1220 P5 re-check, R-P1-2). Re-check 2 (R1-P2-2) moved it here
-    /// from `boxed_answer` so its note has a revert proof without a JVM.
-    pub(super) fn enter_boxed_route(
-        &mut self,
-        id: i32,
-        kind: Option<RouteKind>,
-    ) -> Result<Entry, Fail> {
-        self.ensure_models_bound()?;
-        let route = Arc::clone(self.route(id)?);
-        self.translations.enter(&route.member);
-        if kind.is_some_and(|kind| kind != route.kind)
-            || (kind.is_none() && !matches!(route.kind, RouteKind::Static | RouteKind::Virtual))
-        {
-            return Err(Fail::Refuse("route kind does not match the shim".into()));
-        }
-        let unseen = self.backend.poi_map_exposed;
-        let brush_unseen = self.backend.brush_behavior_exposed;
-        let set_unseen = self.backend.valid_blocks_unseen;
-        self.backend.note_hooked_route_entry(&route);
-        if !set_unseen && super::valid_blocks::adds(&route.member) {
-            // `boxed_answer` marks it, unless the receiver turns out to be another type.
-            self.backend.valid_blocks_unseen = false;
-            self.backend.valid_block_add_open = true;
-        }
-        if !brush_unseen && super::dispenser::registers(&route.member) {
-            // `boxed_answer` marks it, unless the item turns out to be another one.
-            self.backend.brush_behavior_exposed = false;
-            self.backend.brush_register_open = true;
-        }
-        if !unseen && super::poi_types::registers(&route.member) {
-            // Every write of an answered registration is kept. `boxed_answer` marks any other.
-            self.backend.poi_map_exposed = false;
-            self.backend.poi_register_open = true;
-        }
-        Ok(self.entry(route))
-    }
-
-    /// The entry of every scalar lane call (`lanes.rs`'s `$scalar`), like the other two. `false`:
-    /// the call is counted.
-    pub(super) fn enter_scalar_lane(&mut self, id: i32) -> Result<bool, Fail> {
-        // A route linked since the model session was built binds now, before the
-        // route is read.
-        self.ensure_models_bound()?;
-        self.translations.close();
-        let Some(route) = self.routes.get(id) else {
-            return Ok(true);
-        };
-        // w1220 P5 re-check (R-P1-2): before any answer path.
-        self.backend.note_hooked_route_entry(route);
-        Ok(self.backend.admits(route, None))
-    }
-
-    /// The entry of every object-lane call (`lanes.rs`'s `$object`): the models are bound, the
-    /// route has a reference result, and the hooked-answer note runs before any answer path.
-    /// [`Self::enter_boxed_route`]'s twin, for the same reason.
-    pub(super) fn enter_object_lane(&mut self, id: i32) -> Result<Entry, Fail> {
-        self.ensure_models_bound()?;
-        let route = Arc::clone(self.route(id)?);
-        self.translations.close();
-        if !route.reference_result() {
-            return Err(Fail::Refuse(
-                "scalar route through reference result entry point".into(),
-            ));
-        }
-        self.backend.note_hooked_route_entry(&route);
-        if super::entity_data::needs_boxed_route(&route.member) {
-            return self.count_entity_call(&route.member);
-        }
-        Ok(self.entry(route))
-    }
+    // `enter_boxed_route`, `enter_scalar_lane`, `enter_object_lane`, and `note_fast_route_entry`
+    // live in `member_gate.rs` so they hold `GateToken(())`.
 }
 
 /// w1220 P5 re-check 2 (R2-P2-1): the owner a firing's note names. Every firing is game code
@@ -515,21 +443,7 @@ pub(super) static FAST_ROUTE_NOTES_DUE: AtomicBool = AtomicBool::new(true);
 
 impl State {
     /// [`Backend::note_hooked_route_entry`] for a route the `call` native answers in Java.
-    pub(super) fn note_fast_route_entry(&mut self, id: i32) {
-        if let Some(route) = self.routes.get(id) {
-            self.backend.note_hooked_route_entry(route);
-        }
-        // The runtime's view, which is the one the note reads: the host's own file table only
-        // catches up when the runtime persists into it.
-        if self
-            .backend
-            .session
-            .as_mut()
-            .is_some_and(|session| session.enter().file_epoch().0)
-        {
-            FAST_ROUTE_NOTES_DUE.store(false, Ordering::Release);
-        }
-    }
+    // `note_fast_route_entry` lives in `member_gate.rs`.
     /// Before a boxed `route` is dispatched: proves to the host which of its Java arguments
     /// (`raw`, converted to `args`) are objects whose class hierarchy, as the JVM gives it, holds
     /// no `BlockItem` ([`extends_named`]). Only

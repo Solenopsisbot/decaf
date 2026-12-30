@@ -272,6 +272,13 @@ public final class WorkerAnswersProbe {
         } catch (Throwable e) { throw new AssertionError(e); }
     }
 
+    /** B-W1: under GameMixins::Pending, worker Identifier factories must refuse, not answer. */
+    public static void identifiersPending() throws Exception {
+        refused(onWorker(() -> Identifier.fromNamespaceAndPath("fixture", "a/b"), "main"));
+        refused(onWorker(() -> Identifier.withDefaultNamespace("a"), "main"));
+        refused(onWorker(() -> Identifier.tryParse("fixture:a"), "main"));
+    }
+
     /** The surface here is not the pinned release's, so its version name is not known. */
     public static void version() throws Exception {
         for (String stage : new String[]{"main", "mixin-plugin:onLoad"}) {
@@ -484,6 +491,24 @@ fn a_mod_thread_is_answered_only_from_what_the_launch_fixed() {
                 let counted = s.backend.host().unknown_host_calls();
                 assert_eq!(counted, [], "exact: {exact}");
             });
+            // B-W1: when GameMixins::Pending is installed, worker Identifier factories must refuse.
+            if exact {
+                with(|s| {
+                    s.backend
+                        .host()
+                        .install_game_mixins(horizon_native_java::GameMixins::Pending)
+                });
+                let before = crate::threads_test_support::bridge_events_for(sid).len();
+                env.call_static_method(
+                    "decaf/rt/WorkerAnswersProbe",
+                    "identifiersPending",
+                    "()V",
+                    &[],
+                )
+                .map_err(|_| format!("identifiersPending: {}", crate::java_error(env)))?;
+                let events = crate::threads_test_support::bridge_events_for(sid);
+                assert_eq!(events.len() - before, 3, "identifiersPending: {events:?}");
+            }
         }
         Ok(())
     });

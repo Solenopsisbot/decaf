@@ -2309,7 +2309,8 @@ mod tests {
         for (name, target, _, kept) in cases {
             let rows: BTreeMap<String, BTreeSet<String>> =
                 [(format!("demo/{name}"), [target.to_owned()].into())].into();
-            let selection = Selection::build(&rows, vec![], &|class| classes.get(class));
+            let selection = Selection::build(&rows, vec![], &|class| classes.get(class))
+                .with_empty_field_stores();
             assert_eq!(
                 answers(GameMixins::Selected(selection.into())),
                 kept,
@@ -2320,14 +2321,18 @@ mod tests {
         // Only a selection known to be whole proves anything.
         assert!(answers(GameMixins::Absent));
         assert!(!answers(GameMixins::Pending));
-        assert!(answers(GameMixins::Selected(Selection::default().into())));
+        assert!(answers(GameMixins::Selected(
+            Selection::default().with_empty_field_stores().into()
+        )));
         for target in [block, REGISTRY, DEFAULTED] {
-            let mut selection = Selection::default();
+            let mut selection = Selection::default().with_empty_field_stores();
             selection.mark_incomplete(&[target.to_owned()].into());
             assert!(!answers(GameMixins::Selected(selection.into())), "{target}");
         }
         let mut host = StdHost::with_counted_history();
-        host.install_game_mixins(GameMixins::Selected(Selection::default().into()));
+        host.install_game_mixins(GameMixins::Selected(
+            Selection::default().with_empty_field_stores().into(),
+        ));
         host.note_late_selection();
         assert!(!answers_stone(&mut host));
     }

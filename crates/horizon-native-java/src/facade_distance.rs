@@ -482,7 +482,8 @@ mod tests {
             .iter()
             .map(|(mixin, target)| ((*mixin).to_owned(), [(*target).to_owned()].into()))
             .collect();
-        let mut selection = Selection::build(&rows, vec![], &|name| classes.get(name));
+        let mut selection =
+            Selection::build(&rows, vec![], &|name| classes.get(name)).with_empty_field_stores();
         let mut launch = LaunchClasses::default();
         if let Some(digest) = digest {
             let edges = MixinInterfaces {

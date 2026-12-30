@@ -38,8 +38,9 @@
 //! A failure to read or install leaves the host `Pending`, so the gated answers stay counted:
 //! the launch does not fail over it.
 use crate::runtime::{
-    ArrayAccessor, ClassFile, FieldScan, GameMixins, GraphEvidence, GraphPins, MixinConfig,
-    NameScan, PackScan, PluginConfigs, PluginEdit, SchemaScan, SelectedRow, Selection, Supplied,
+    ArrayAccessor, ClassFile, FieldScan, FieldStores, GameMixins, GraphEvidence, GraphPins,
+    MixinConfig, NameScan, PackScan, PluginConfigs, PluginEdit, SchemaScan, SelectedRow, Selection,
+    Supplied,
 };
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JValue};
@@ -52,7 +53,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const SERVICE: &str = "decaf/rt/mixin/impl/Service";
-const CACHE_MAGIC: &[u8; 8] = b"DCGC0016";
+const CACHE_MAGIC: &[u8; 8] = b"DCGC0017";
 
 /// One manifest `Class-Path` token recorded for cache validation: `(jar_idx, token,
 /// resolved_path_idx)` where `resolved_path_idx` is `None` if the sibling file was absent during
@@ -623,9 +624,8 @@ fn build_or_load<'a>(
     Ok((selection, false))
 }
 
-/// Which game fields some class of the launch's jars may store, of those its class tweakers open
-/// and those that never were final, or `None` when that is not known.
-fn stored_fields(opened: Option<&[String]>, paths: &[String]) -> Option<BTreeSet<String>> {
+/// Which game fields some class of the launch's jars may store, or `None` when that is not known.
+fn stored_fields(opened: Option<&[String]>, paths: &[String]) -> Option<FieldStores> {
     let mut fields: Vec<String> = crate::runtime::storable_fields().collect();
     fields.extend_from_slice(opened?);
     let start = || FieldScan::new(&fields);
@@ -633,8 +633,11 @@ fn stored_fields(opened: Option<&[String]>, paths: &[String]) -> Option<BTreeSet
         each_pack_class(paths, start, FieldScan::add, FieldScan::merge).and_then(FieldScan::finish);
     match &stored {
         Ok(stored) => eprintln!(
-            "decaf: game mixin gate: a class may store {} of {} game fields that are not final",
-            stored.len(),
+            "decaf: game mixin gate: field scan saw {} exact stores, {} reflective owners, any_reflective={}, any_unsafe={} across {} fields",
+            stored.exact_count(),
+            stored.reflective_owners.len(),
+            stored.any_reflective,
+            stored.any_unsafe,
             fields.len(),
         ),
         Err(why) => eprintln!("decaf: game mixin gate: any game field may be stored: {why}"),
@@ -756,7 +759,7 @@ fn compute_cache_key(
     let jar_digests = hash_paths(digests_dir, paths)?;
 
     let mut h = Sha256::new();
-    hash_field(&mut h, b"decaf-game-mixin-cache-v17");
+    hash_field(&mut h, b"decaf-game-mixin-cache-v18");
     hash_field(&mut h, &exe_digest);
     hash_field(&mut h, &policy);
     hash_field(&mut h, &evidence.digest);
@@ -835,6 +838,7 @@ fn compute_cache_key(
         hash_opt_i32(&mut h, cfg.mixin_priority);
         hash_opt_str(&mut h, cfg.plugin.as_deref());
         hash_opt_str(&mut h, cfg.refmap.as_deref());
+        hash_opt_str(&mut h, cfg.parent.as_deref());
     }
     Some(h.finalize().into())
 }

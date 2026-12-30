@@ -369,7 +369,8 @@ mod tests {
             .map(|(name, bytes)| (name, ClassFile::parse(&bytes).unwrap()))
             .collect();
         let rows = [(name.to_owned(), [target.to_owned()].into())].into();
-        let mut selection = Selection::build(&rows, vec![], &|name| classes.get(name));
+        let mut selection =
+            Selection::build(&rows, vec![], &|name| classes.get(name)).with_empty_field_stores();
         let mut launch = LaunchClasses::default();
         let edges = MixinInterfaces {
             is_interface: kind == "interface",

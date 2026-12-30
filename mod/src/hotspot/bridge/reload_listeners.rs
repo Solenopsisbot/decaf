@@ -77,7 +77,7 @@ pub(super) fn fast_rows(routes: &Routes) -> Vec<(i32, FastReload)> {
     .filter_map(|(owner, name, descriptor, op)| {
         routes
             .declared(owner, name, descriptor)
-            .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Virtual))
+            .filter(|&id| routes.kind(id) == Some(RouteKind::Virtual))
             .map(|id| (id, op))
     })
     .collect()
@@ -242,7 +242,11 @@ impl State {
             .routes
             .declared(LOADER, name, descriptor)
             .ok_or_else(|| Fail::Refuse(format!("no route for {LOADER}#{name}{descriptor}")))?;
-        let route = std::sync::Arc::clone(self.route(id)?);
+        let Some(route) = self.admit_route(id, Some(loader))? else {
+            return Err(Fail::Refuse(format!(
+                "{LOADER}#{name}{descriptor} was not admitted"
+            )));
+        };
         let mut values = Vec::with_capacity(operands.len());
         for (object, ty) in operands {
             let value = self.decode_value(env, object, ty)?;

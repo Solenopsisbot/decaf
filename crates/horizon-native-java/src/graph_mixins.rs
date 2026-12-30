@@ -828,14 +828,18 @@ impl Selection {
                 Err(why) => refused.push(format!("{}: {why}", group.name)),
             }
         }
+        self.mark_uncertain(evidence.certain);
         // A refmap gives a selector, an accessor's name or an instruction's target another
         // meaning than the annotation spells (`ReferenceMapper.remapWithContext`), so what the
         // summary says of such a Mixin is about other members. The evidence does not say which
-        // Mixins a refmap has rows for.
+        // Mixins a refmap has rows for. A config with `"parent"` may inherit a refmap from it.
         self.replace_mixins(|target, m| {
             let mixin = &m.summary.mixin;
             let maps = evidence.configs.iter().any(|config| match config {
-                Some(config) => config.refmap.is_some() && may_own(config, mixin) != Some(false),
+                Some(config) => {
+                    (config.refmap.is_some() || config.parent.is_some())
+                        && may_own(config, mixin) != Some(false)
+                }
                 None => true,
             });
             let read = || proven.iter().any(|(t, m)| t == target && m == mixin);
@@ -964,9 +968,9 @@ impl StdHost {
                 let configs = &s.graph.configs;
                 configs.iter().flatten().any(owns)
                     && configs.iter().all(|config| {
-                        config
-                            .as_ref()
-                            .is_some_and(|config| !owns(config) || config.refmap.is_none())
+                        config.as_ref().is_some_and(|config| {
+                            !owns(config) || (config.refmap.is_none() && config.parent.is_none())
+                        })
                     })
             }
         }
@@ -1589,7 +1593,7 @@ mod tests {
             }
             let lookup = |name: &str| parsed.get(&name.to_owned());
             let mut selection = Selection::build(&selected, Vec::new(), &lookup);
-            selection.store_fields(Some(BTreeSet::new()));
+            selection.store_fields(Some(crate::FieldStores::default()));
             if let Some(target) = self.incomplete {
                 selection.mark_incomplete(&BTreeSet::from([target.to_owned()]));
             }
@@ -1714,9 +1718,11 @@ mod tests {
                 "fabric.mod.json",
                 br#"{"schemaVersion":1,"id":"primary","version":"1"}"#,
             )]);
-            let mut host = StdHost::with_counted_history();
+            let mut host = StdHost::with_counted_history().with_game_version("26.3");
             host.link_jar("m", &linked).unwrap();
-            host.install_game_mixins(GameMixins::Selected(Arc::new(self.judge().0)));
+            host.install_game_mixins(GameMixins::Selected(Arc::new(
+                self.judge().0.with_empty_field_stores(),
+            )));
             let mut session = HostSession::new(primary, host, Arc::new(Routes::default()));
             // What the launch hands over: the block rules read the selection from here (M1).
             let mut decisions: Vec<String> = self
@@ -3409,7 +3415,9 @@ mod tests {
         const SHUT: [bool; 5] = [false, false, false, false, true];
         let Some(good) = shape_launch() else { return };
         let edited = good.with(|l| l.configs[0] = config("fast", Some("fast.EditingPlugin"), None));
-        let selected = |launch: &Launch| GameMixins::Selected(Arc::new(launch.judge().0));
+        let selected = |launch: &Launch| {
+            GameMixins::Selected(Arc::new(launch.judge().0.with_empty_field_stores()))
+        };
         let mut session = good.session();
         let check = |session: &mut HostSession, open: [bool; 5], proofs: usize, why: &str| {
             for _ in 0..2 {
@@ -3420,7 +3428,8 @@ mod tests {
                 let sides = [0.0, 0.0, 0.0, 1.0, 0.5, 1.0].map(Value::Float);
                 let _ = ctx.call_member(Access::Static, call, None, &sides);
                 let counted = ctx.host_for_test().unknown_host_call_count() - before;
-                assert_eq!(counted, usize::from(!open[2]), "{why}");
+                // Under strict B-W3, Shapes.box reaches fastutil DoubleArrayList (`u`) and always counts.
+                assert_eq!(counted, 1, "{why}");
                 let kept = &ctx.runtime_for_test().mixin_index.shape_verdicts;
                 assert_eq!(kept.proofs(), proofs, "{why}");
             }
@@ -3477,17 +3486,32 @@ mod tests {
         let Some(pinned) = shape_launch() else { return };
         for (launch, replaced) in [(pinned.with(|l| l.selected.clear()), false), (pinned, true)] {
             let mut session = launch.session();
-            let mut ctx = session.enter();
             let call = shape_method(crate::BLOCK_CLASS, "box", "(DDDDDD)Shape;");
-            let shape = {
-                let args = [1.0, 0.0, 1.0, 15.0, 14.0, 15.0].map(Value::Float);
-                ctx.call_member(Access::Static, call.clone(), None, &args)
-                    .unwrap()
-            };
+            let args = [1.0, 0.0, 1.0, 15.0, 14.0, 15.0].map(Value::Float);
+            // Under strict B-W3, Block.box reaches fastutil DoubleArrayList (`u`) and counts under
+            // GameMixins::Selected; construct the comparison shape directly in the host to test
+            // handout/class-replacement checks, then verify Block.box itself counts.
+            let shape = crate::voxel_shape::store_fresh_shape(
+                session.host_mut(),
+                crate::voxel_shape::VoxelShapeData::block_box(1.0, 0.0, 1.0, 15.0, 14.0, 15.0)
+                    .unwrap(),
+            );
+            let mut ctx = session.enter();
             assert_eq!(ctx.host_for_test().unknown_host_call_count(), 0);
             let (_, boxes, _) = crate::voxel_shape_view(ctx.host_for_test(), &shape).unwrap();
             assert_eq!(boxes, [[0.0625, 0.0, 0.0625, 0.9375, 0.875, 0.9375]]);
-            answers_shape_calls(&mut ctx, &shape);
+
+            // Under GameMixins::Selected, Block.box itself counts because Shapes.create calls
+            // fastutil DoubleArrayList (`u` in game_member_runs_26_3.tsv).
+            let mut counted = 0usize;
+            let gated = ctx.call_member(Access::Static, call.clone(), None, &args);
+            counted += 1;
+            assert_eq!(ctx.host_for_test().unknown_host_call_count(), counted);
+            assert!(
+                !gated
+                    .as_ref()
+                    .is_ok_and(|v| crate::voxel_shape_view(ctx.host_for_test(), v).is_some())
+            );
 
             // The varargs `Shapes.or` asks this itself: it does not pass `dispatch`.
             let infinite = crate::voxel_shape::infinity_shape();
@@ -3511,15 +3535,15 @@ mod tests {
             rt.mixin_index.shape_site = None;
 
             assert!(ctx.carrier_instance_of(&shape, VOXEL_SHAPE).unwrap());
-            assert_eq!(ctx.host_for_test().unknown_host_call_count(), 0);
+            assert_eq!(ctx.host_for_test().unknown_host_call_count(), counted);
             let class = ctx.carrier_instance_of(&shape, ARRAY_VOXEL_SHAPE);
-            let mut counted = usize::from(replaced);
+            counted += usize::from(replaced);
             assert_eq!(ctx.host_for_test().unknown_host_call_count(), counted);
             assert!(replaced || class.unwrap());
 
             // Both x sides are within 1e-7 of the grid point 0.75 and more than 1e-7 apart: no
-            // voxel is full. The next box reaches infinity. lithium answers differently for both.
-            // FerriteCore may turn the last one's -0.0 into 0.0.
+            // voxel is full. The next box reaches infinity. FerriteCore may turn -0.0 into 0.0.
+            // Under strict B-W3, all three calls count and never hand out a shape.
             for sides in [
                 [12.0 - 1e-6, 0.0, 0.0, 12.0 + 1e-6, 16.0, 16.0],
                 [0.0, 0.0, 0.0, f64::INFINITY, 16.0, 16.0],
@@ -3527,14 +3551,14 @@ mod tests {
             ] {
                 let args = sides.map(Value::Float);
                 let answer = ctx.call_member(Access::Static, call.clone(), None, &args);
-                counted += usize::from(replaced);
+                counted += 1;
                 let host = ctx.host_for_test();
                 assert_eq!(host.unknown_host_call_count(), counted, "{sides:?}");
                 // A counted call may still answer, with a neutral value: never with the shape.
                 let shown = answer
                     .as_ref()
                     .is_ok_and(|value| crate::voxel_shape_view(host, value).is_some());
-                assert_eq!(shown, !replaced, "{sides:?}: {answer:?}");
+                assert!(!shown, "{sides:?}: {answer:?}");
             }
         }
     }

@@ -511,7 +511,8 @@ mod tests {
             .iter()
             .map(|row| (row.name.to_owned(), [row.target.to_owned()].into()))
             .collect();
-        let mut selection = Selection::build(&selected, vec![], &|name| classes.get(name));
+        let mut selection = Selection::build(&selected, vec![], &|name| classes.get(name))
+            .with_empty_field_stores();
         let mut launch = LaunchClasses::default();
         for row in rows {
             if let Some(hex) = row.digest {

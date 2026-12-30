@@ -736,7 +736,9 @@ mod tests {
         let builder = builder(&mut host, 1);
         assert!(attributes(&mut host, &builder, 1, &one(1.0)));
         let item = item(&mut host, &builder, 1);
-        host.install_game_mixins(GameMixins::Selected(Selection::default().into()));
+        host.install_game_mixins(GameMixins::Selected(
+            Selection::default().with_empty_field_stores().into(),
+        ));
         register(&mut host, &item);
         assert!(declared(&host).is_some());
         assert!(host.item_attribute_type_known());
@@ -747,7 +749,10 @@ mod tests {
     #[test]
     fn a_pending_selection_withholds_the_list() {
         for (mixins, kept) in [
-            (GameMixins::Selected(Selection::default().into()), true),
+            (
+                GameMixins::Selected(Selection::default().with_empty_field_stores().into()),
+                true,
+            ),
             (GameMixins::Pending, false),
         ] {
             let mut host = StdHost::new();

@@ -595,7 +595,9 @@ mod tests {
             let mut host = host_with(event);
             let rows = [("demo/Unread".to_owned(), [target.to_owned()].into())].into();
             host.install_game_mixins(GameMixins::Selected(
-                Selection::build(&rows, vec![], &|_| None).into(),
+                Selection::build(&rows, vec![], &|_| None)
+                    .with_empty_field_stores()
+                    .into(),
             ));
             assert_eq!(pose(&mut host, player(ALEX, "2.1")), None, "{target}");
         }
@@ -651,7 +653,8 @@ mod tests {
                 ((*name).to_owned(), [target.to_owned()].into())
             })
             .collect();
-        let mut selection = Selection::build(&rows, vec![], &|name| classes.get(name));
+        let mut selection =
+            Selection::build(&rows, vec![], &|name| classes.get(name)).with_empty_field_stores();
         let mut launch = LaunchClasses::default();
         for (name, digest) in mixins {
             let edges = MixinInterfaces {
@@ -817,7 +820,7 @@ mod tests {
             ("net/minecraft/server/level/ServerLevel", Some(true)),
         ] {
             let rows = [("demo/Unread".to_owned(), [target.to_owned()].into())].into();
-            let selection = Selection::build(&rows, vec![], &|_| None);
+            let selection = Selection::build(&rows, vec![], &|_| None).with_empty_field_stores();
             assert_eq!(
                 answers(GameMixins::Selected(selection.into())),
                 expected,

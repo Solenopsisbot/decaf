@@ -35,8 +35,21 @@ impl StdHost {
                 self.version_mixin_proven(mixin)
             })
         };
+        let GameMixins::Selected(selection) = self.game_mixins() else {
+            return false;
+        };
         if self.game_version.as_deref() != Some("26.3")
-            || !matches!(self.game_mixins(), GameMixins::Selected(_))
+            || !crate::game_member_gate::jar_matches(self.game_jar_sha256.as_deref())
+            || selection.stored(
+                "net/minecraft/DetectedVersion",
+                "BUILT_IN",
+                "Lnet/minecraft/WorldVersion;",
+                selection.opens(
+                    "net/minecraft/DetectedVersion",
+                    "BUILT_IN",
+                    "Lnet/minecraft/WorldVersion;",
+                ),
+            )
             || [
                 "net/minecraft/DetectedVersion",
                 "net/minecraft/WorldVersion",
@@ -63,6 +76,12 @@ impl StdHost {
             Some(Value::Host(handle)) => {
                 handle.kind() == HostKind::WorldVersion
                     && matches!(handle.held(), [Value::Ref(Some(name))] if name == "26.3")
+                    && !selection.stored(
+                        SHARED,
+                        "CURRENT_VERSION",
+                        "Lnet/minecraft/WorldVersion;",
+                        true,
+                    )
                     && exact("getCurrentVersion", "()Lnet/minecraft/WorldVersion;")
                     && exact("tryDetectVersion", "()V")
                     && exact("setVersion", "(Lnet/minecraft/WorldVersion;)V")
@@ -3070,7 +3089,9 @@ mod tests {
         fn seeded(version: &str, rows: &[String]) -> StdHost {
             let mut host = StdHost::new().with_game_version(version);
             host.set_launch_mixin_decisions(LaunchMixinDecisions::parse(rows).unwrap());
-            host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::default())));
+            let mut selection = Selection::default();
+            selection.store_fields(Some(crate::FieldStores::default()));
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
             host
         }
         let current = host_neoforge_loader::world_version("26.3");

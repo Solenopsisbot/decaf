@@ -231,7 +231,10 @@ pub struct Selection {
     /// takes off ([`Self::open_fields`]).
     opened: Opened,
     /// The game fields that a class of the launch may store ([`Self::store_fields`]).
-    stored: Option<BTreeSet<String>>,
+    stored: Option<crate::runtime::FieldStores>,
+    /// Selected `(target, mixin)` pairs whose plugin/config decision was uncertain (treated as
+    /// both applied and not applied -> counted).
+    uncertain: BTreeSet<(String, String)>,
     /// What [`StdHost::admits_game_member`] answered so far.
     pub(crate) asked: crate::runtime::game_member_gate::Asked,
     /// Methods [`StdHost::game_method_exact`] refused, each logged once with its Mixin.
@@ -882,6 +885,7 @@ impl Selection {
             player_uuid_kept: Default::default(),
             opened: Default::default(),
             stored: None,
+            uncertain: BTreeSet::new(),
             asked: Default::default(),
             refused: Default::default(),
         }
@@ -1078,7 +1082,9 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v41");
+        sink(b"game-mixin-selection-v42");
+        sink(crate::runtime::game_member_gate::TABLE.as_bytes());
+        sink(crate::runtime::field_stores::SCHEMA_VERSION);
         crate::runtime::inert_initializers::feed_cache_schema(&mut sink);
         crate::runtime::item_constructors::feed_cache_schema(&mut sink);
         crate::runtime::facade_resource_manager::feed_cache_schema(&mut sink);
@@ -2590,8 +2596,8 @@ fn injector_static_safe(
         return false;
     }
     if kind == "Inject" {
-        // Cancellable: cancelling at the very end skips nothing.
-        return at_end(member);
+        // Cancellable: only safe at TAIL/RETURN when the handler writes nothing.
+        return at_end(member) && bounded(member).is_some_and(|e| e.writes.is_empty());
     }
     !member.points.is_empty()
         && member
@@ -2639,7 +2645,7 @@ fn static_safe(
                         && member.selectors.iter().any(|sel| sel.may_select(field)))
             }
             Role::Initializer => !fact.producers.contains("<init>") || initializer_safe(s, member),
-            Role::StaticInitializer => bounded(member).is_some(),
+            Role::StaticInitializer => initializer_safe(s, member),
             Role::Merged => m.unique.contains(&own) || !fact.producers.contains(&member.name),
             Role::Overwrite => !fact.producers.contains(&member.name),
             Role::Injector(kind) => injector_static_safe(m, member, kind, field, fact, rule),
@@ -3090,25 +3096,52 @@ impl Selection {
         };
     }
 
-    /// Which game fields a class of the launch may store ([`crate::runtime::FieldScan`]): of the opened
-    /// ones and of those `game_member_gate`'s table has that never were final. Until this is said,
-    /// any may be.
-    pub fn store_fields(&mut self, stored: Option<BTreeSet<String>>) {
+    /// Which game fields a class of the launch may store ([`crate::runtime::FieldScan`]). Until this is
+    /// said, any field may be stored.
+    pub fn store_fields(&mut self, stored: Option<crate::runtime::FieldStores>) {
         self.stored = stored;
     }
 
-    /// Whether some class of the launch, whatever its mod, may store the field, as far as `final`
-    /// lets it.
-    pub(crate) fn stored(&self, owner: &str, name: &str, descriptor: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn with_empty_field_stores(mut self) -> Self {
+        self.store_fields(Some(crate::runtime::FieldStores::default()));
+        self
+    }
+
+    /// Record which selected `(target, mixin)` pairs have uncertain selection decisions.
+    pub(crate) fn mark_uncertain(&mut self, certain: &dyn Fn(&str, &str) -> bool) {
+        self.uncertain.clear();
+        for (target, mixins) in &self.by_target {
+            for m in mixins {
+                if !certain(target, &m.summary.mixin) {
+                    self.uncertain
+                        .insert((target.clone(), m.summary.mixin.clone()));
+                }
+            }
+        }
+    }
+
+    /// Whether `mixin` on `target` had an uncertain selection decision.
+    pub(crate) fn is_uncertain(&self, target: &str, mixin: &str) -> bool {
+        self.uncertain
+            .contains(&(target.to_owned(), mixin.to_owned()))
+    }
+
+    /// Whether some class of the launch, whatever its mod, may store the field.
+    /// `open` is true when the field is non-final or a class tweaker removed `final`.
+    /// Reflective / `VarHandle` / `Lookup` / `Atomic*FieldUpdater` / `Unsafe` stores count even
+    /// when `open` is false.
+    pub(crate) fn stored(&self, owner: &str, name: &str, descriptor: &str, open: bool) -> bool {
         self.stored
             .as_ref()
-            .is_none_or(|stored| stored.contains(&format!("{owner}#{name}:{descriptor}")))
+            .is_none_or(|stored| stored.may_store(owner, name, descriptor, open))
     }
 
     /// Whether a class tweaker takes `final` off the field and some class of the launch, whatever
-    /// its mod, may then store it.
+    /// its mod, may then store it (or reflectively stores it without a tweaker).
     pub(crate) fn opened_and_stored(&self, owner: &str, name: &str, descriptor: &str) -> bool {
-        self.opens(owner, name, descriptor) && self.stored(owner, name, descriptor)
+        let open = self.opens(owner, name, descriptor);
+        self.stored(owner, name, descriptor, open)
     }
 
     /// Whether a class tweaker may have taken `final` off the field.
@@ -6246,7 +6279,7 @@ mod tests {
         }
         let mut host = StdHost::new();
         let mut selection = Selection::build(&selected, Vec::new(), &lookup);
-        selection.store_fields(Some(BTreeSet::new()));
+        selection.store_fields(Some(crate::runtime::FieldStores::default()));
         selection.judge_graph(
             &crate::runtime::GraphPins::default(),
             &crate::runtime::GraphEvidence {
@@ -6399,10 +6432,13 @@ mod tests {
                 separate_biome_codecs: false,
             };
             let mut host = StdHost::new();
-            host.install_game_mixins(GameMixins::Selected(Arc::new(Selection {
-                by_target: [(ITEM.to_owned(), vec![Arc::new(mixin)])].into(),
-                ..Selection::default()
-            })));
+            host.install_game_mixins(GameMixins::Selected(Arc::new(
+                Selection {
+                    by_target: [(ITEM.to_owned(), vec![Arc::new(mixin)])].into(),
+                    ..Selection::default()
+                }
+                .with_empty_field_stores(),
+            )));
             host.game_static_final_kept(ITEM, "BY_BLOCK", MAP)
         };
         let inject = || Role::Injector("Inject".to_owned());
@@ -6488,10 +6524,13 @@ mod tests {
                 separate_biome_codecs: false,
             };
             let mut host = StdHost::new();
-            host.install_game_mixins(GameMixins::Selected(Arc::new(Selection {
-                by_target: [(PROPS.to_owned(), vec![Arc::new(mixin)])].into(),
-                ..Selection::default()
-            })));
+            host.install_game_mixins(GameMixins::Selected(Arc::new(
+                Selection {
+                    by_target: [(PROPS.to_owned(), vec![Arc::new(mixin)])].into(),
+                    ..Selection::default()
+                }
+                .with_empty_field_stores(),
+            )));
             host.game_field_never_stored(PROPS, "drops", DROPS)
         };
         let getter = format!("(){DROPS}");
@@ -7233,11 +7272,10 @@ mod tests {
                 crate::runtime::LaunchMixinDecisions::parse(&[format!("{mixin}\t0\t{MINECRAFT_CLASS}")])
                     .unwrap(),
             );
-            host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::build(
-                &selected,
-                Vec::new(),
-                &|class| classes.get(class),
-            ))));
+            host.install_game_mixins(GameMixins::Selected(Arc::new(
+                Selection::build(&selected, Vec::new(), &|class| classes.get(class))
+                    .with_empty_field_stores(),
+            )));
             host.client_method_kept("getWindow")
                 && host.client_field_unstored("window", "Lcom/mojang/blaze3d/platform/Window;")
         };
@@ -7507,11 +7545,9 @@ mod tests {
             host.set_launch_mixin_decisions(
                 crate::runtime::LaunchMixinDecisions::parse(&[format!("{mixin}\t0\t{target}")]).unwrap(),
             );
-            host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::build(
-                &selected,
-                Vec::new(),
-                &lookup,
-            ))));
+            host.install_game_mixins(GameMixins::Selected(Arc::new(
+                Selection::build(&selected, Vec::new(), &lookup).with_empty_field_stores(),
+            )));
             host
         };
         let name = |path: &str| path["demo/".len()..path.len() - ".java".len()].to_owned();
@@ -7620,11 +7656,10 @@ mod tests {
             host.set_launch_mixin_decisions(
                 crate::runtime::LaunchMixinDecisions::parse(&[format!("{mixin}\t0\t{target}")]).unwrap(),
             );
-            host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::build(
-                &selected,
-                Vec::new(),
-                &|class| classes.get(class),
-            ))));
+            host.install_game_mixins(GameMixins::Selected(Arc::new(
+                Selection::build(&selected, Vec::new(), &|class| classes.get(class))
+                    .with_empty_field_stores(),
+            )));
             assert!(!host.client_submit_exact(), "{path} before the entrypoints");
             host.begin_client_entrypoints();
             // Only a Mixin on the getter itself may run code in it.
@@ -9012,7 +9047,8 @@ mod tests {
                 .iter()
                 .map(|(name, target)| ((*name).to_owned(), [(*target).to_owned()].into()))
                 .collect();
-            let mut selection = Selection::build(&selected, Vec::new(), &|name| classes.get(name));
+            let mut selection = Selection::build(&selected, Vec::new(), &|name| classes.get(name))
+                .with_empty_field_stores();
             if pinned {
                 // As if the bytes were the pinned ones.
                 selection.replace_mixins(|_, m| {
@@ -10051,7 +10087,8 @@ mod tests {
                 &BTreeMap::from([("demo/EmptyChild".into(), BTreeSet::from([BLOCK.into()]))]),
                 Vec::new(),
                 &|name| classes.get(name),
-            );
+            )
+            .with_empty_field_stores();
             if vetoed {
                 let configs = selection.plugin_configs(&[], &|_| None);
                 let edits = selection.judge_plugins(&configs, &|_| None, &PackScan::new([]));
@@ -10766,13 +10803,18 @@ mod tests {
             ("demo/IdRead", path(), None, false),
             ("demo/IdRead", None, path(), false),
             ("demo/IdRead", none(), path(), true),
-            ("demo/IdRead", none(), None, true),
+            // Unknown FieldScan fails closed even for final fields (reflective store may exist).
+            ("demo/IdRead", none(), None, false),
             ("demo/IdRead", path(), Some(vec![field("namespace")]), true),
         ] {
             let selected = BTreeMap::from([(mixin.to_owned(), BTreeSet::from([ID.to_owned()]))]);
-            let mut selection = Selection::build(&selected, Vec::new(), &|name| classes.get(name));
+            let mut selection = Selection::build(&selected, Vec::new(), &|name| classes.get(name))
+                .with_empty_field_stores();
             selection.open_fields(opened.clone());
-            selection.store_fields(stored.clone().map(BTreeSet::from_iter));
+            selection.store_fields(stored.clone().map(|direct| crate::runtime::FieldStores {
+                direct: BTreeSet::from_iter(direct),
+                ..Default::default()
+            }));
             let mut host = StdHost::new();
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
             assert_eq!(
@@ -12083,7 +12125,8 @@ mod tests {
                     [CLIMATE_POINT_CLASS.to_owned()].into(),
                 );
             }
-            let mut selection = Selection::build(&selected, Vec::new(), &|n| classes.get(n));
+            let mut selection = Selection::build(&selected, Vec::new(), &|n| classes.get(n))
+                .with_empty_field_stores();
             selection.replace_mixins(|_, m| {
                 (m.summary.mixin == name).then(|| {
                     let mut copy = why.map_or_else(|| (**m).clone(), |why| m.opaque(why.into()));
@@ -12354,7 +12397,8 @@ mod tests {
         let getter: BTreeMap<String, BTreeSet<String>> =
             [("demo/Getter".to_owned(), [PROPERTIES.to_owned()].into())].into();
         let exact = |edited: bool, incomplete: bool| {
-            let mut selection = Selection::build(&getter, Vec::new(), &|n| classes.get(n));
+            let mut selection = Selection::build(&getter, Vec::new(), &|n| classes.get(n))
+                .with_empty_field_stores();
             if edited {
                 selection.replace_mixins(|_, m| {
                     Some(Arc::new(m.opaque("its plugin may edit the class".into())))
@@ -13559,8 +13603,8 @@ mod codec {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    // Other builds wrote v35 and v36 with other fields. This layout has a number of its own.
-    const MAGIC: &[u8; 8] = b"DCGM0041";
+    // Other builds wrote v35..v41 with other fields. This layout has a number of its own.
+    const MAGIC: &[u8; 8] = b"DCGM0042";
 
     struct Encoder {
         intern: HashMap<String, u32>,
@@ -13642,6 +13686,7 @@ mod codec {
             }
             self.opt_string(c.plugin.as_deref());
             self.opt_string(c.refmap.as_deref());
+            self.opt_string(c.parent.as_deref());
         }
 
         fn owner(&mut self, owner: &Owner) {
@@ -14006,7 +14051,18 @@ mod codec {
         enc.bool(selection.category_sort_verified);
         enc.strings(&selection.reviewed_key_mixins);
         enc.bool(selection.stored.is_some());
-        enc.strings(selection.stored.as_ref().unwrap_or(&BTreeSet::new()));
+        if let Some(stores) = &selection.stored {
+            enc.strings(&stores.direct);
+            enc.strings(&stores.reflective);
+            enc.strings(&stores.reflective_owners);
+            enc.bool(stores.any_reflective);
+            enc.bool(stores.any_unsafe);
+        }
+        enc.len(selection.uncertain.len());
+        for (target, mixin) in &selection.uncertain {
+            enc.string(target);
+            enc.string(mixin);
+        }
         enc.finish()
     }
 
@@ -14112,6 +14168,7 @@ mod codec {
                 mixin_priority: priority(self)?,
                 plugin: self.opt_string()?,
                 refmap: self.opt_string()?,
+                parent: self.opt_string()?,
             }))
         }
 
@@ -14567,8 +14624,25 @@ mod codec {
         let potion_remainder_unwritten = dec.bool()?;
         let category_sort_verified = dec.bool()?;
         let reviewed_key_mixins = dec.string_set()?;
-        let stored = dec.bool()?;
-        let stored = dec.string_set().map(|fields| stored.then_some(fields))?;
+        let stored = if dec.bool()? {
+            Some(crate::runtime::FieldStores {
+                direct: dec.string_set()?,
+                reflective: dec.string_set()?,
+                reflective_owners: dec.string_set()?,
+                any_reflective: dec.bool()?,
+                any_unsafe: dec.bool()?,
+            })
+        } else {
+            None
+        };
+        let uncertain_len = dec.len()?;
+        if uncertain_len > dec.remaining() / 8 {
+            return None;
+        }
+        let mut uncertain = BTreeSet::new();
+        for _ in 0..uncertain_len {
+            uncertain.insert((dec.string()?, dec.string()?));
+        }
         if dec.pos != dec.bytes.len() {
             return None;
         }
@@ -14589,6 +14663,7 @@ mod codec {
             player_uuid_kept: Default::default(),
             opened: Default::default(),
             stored,
+            uncertain,
             refused: Default::default(),
             asked: Default::default(),
             graph,

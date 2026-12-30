@@ -92,42 +92,42 @@ pub(super) fn invoke<const N: usize>(
     recv: jlong,
     args: [jlong; N],
 ) -> Result<jlong, Fail> {
-    let admitted = state.enter_scalar_lane(id)?;
-    if let Some(route) = state.routes.get(id) {
-        if super::entity_data::needs_boxed_route(&route.member) {
-            let route = Arc::clone(route);
-            return state.count_entity_call(&route.member);
-        }
-        if !admitted {
+    let route = match state.enter_scalar_lane(id, recv)? {
+        Entry::Answer(route) => route,
+        Entry::Count(route) => {
+            if super::entity_data::needs_boxed_route(&route.member) {
+                return state.count_entity_call(&route.member);
+            }
             if route.reference_result() {
                 return Err(Fail::Refuse(
                     "reference route through scalar result entry point".into(),
                 ));
             }
-            let route = Arc::clone(route);
             let answer = state.count_lane(&route, recv, args)?;
             return bits(route.result_code, answer);
         }
+    };
+    if super::entity_data::needs_boxed_route(&route.member) {
+        return state.count_entity_call(&route.member);
     }
-    if let Some(route) = state.routes.get(id)
-        && matches!(
-            route.member.owner.as_str(),
-            super::STYLE | super::TEXT_COLOR
-        )
-    {
+    if route.reference_result() {
+        return Err(Fail::Refuse(
+            "reference route through scalar result entry point".into(),
+        ));
+    }
+    if matches!(
+        route.member.owner.as_str(),
+        super::STYLE | super::TEXT_COLOR
+    ) {
         state.check_chat_route(id)?;
     }
-    if state
-        .routes
-        .get(id)
-        .is_some_and(|route| route.member.owner == super::FILE_TO_ID)
-    {
+    if route.member.owner == super::FILE_TO_ID {
         state.check_converter_route(id)?;
     }
     if N == 0
         && recv != 0
         && let Some(env) = env.as_deref_mut()
-        && let Some(hash) = state.block_items.hash(env, state.route(id)?, recv)?
+        && let Some(hash) = state.block_items.hash(env, &route, recv)?
     {
         state.backend.host_calls += 1;
         return Ok(i64::from(hash));
@@ -136,8 +136,7 @@ pub(super) fn invoke<const N: usize>(
         && recv != 0
         && !state.fabric_attachments.is_empty()
         && let Some(env) = env.as_deref_mut()
-        && let Some(route) = state.routes.get(id)
-        && state.attachment_call(id, route)
+        && state.attachment_call(id, &route)
             == Some(super::fabric_attachment::AttachmentCall::IsPersistent)
     {
         let object = object_for_id(env, recv)?;
@@ -148,54 +147,31 @@ pub(super) fn invoke<const N: usize>(
             return Ok(i64::from(present));
         }
     }
-    // The tables are read while the backend answers; nothing is cloned on this path.
-    let (answer, result_code, keeps, is_constructor) = {
-        let State {
-            routes,
-            backend,
-            handles,
-            ..
-        } = &mut *state;
-        let route = routes
-            .get(id)
-            .ok_or_else(|| Fail::Refuse(format!("invalid route {id}")))?;
-        if route.reference_result() {
-            return Err(Fail::Refuse(
-                "reference route through scalar result entry point".into(),
-            ));
-        }
-        if route.has_array_param {
-            // A Java array argument needs the whole state to be read.
-            let route = Arc::clone(route);
-            let arrays = match env.as_deref_mut() {
-                Some(env) => state.lane_arrays(env, &route, args)?,
-                None => Vec::new(),
-            };
-            let answer = dispatch(
-                &mut state.backend,
-                &state.handles,
-                &route,
-                recv,
-                args,
-                &arrays,
-            )?;
-            (answer, route.result_code, route.keeps, route.is_constructor)
-        } else {
-            let answer = dispatch(backend, handles, route, recv, args, &[])?;
-            (answer, route.result_code, route.keeps, route.is_constructor)
-        }
+    let answer = if route.has_array_param {
+        let arrays = match env.as_deref_mut() {
+            Some(env) => state.lane_arrays(env, &route, args)?,
+            None => Vec::new(),
+        };
+        dispatch(
+            &mut state.backend,
+            &state.handles,
+            &route,
+            recv,
+            args,
+            &arrays,
+        )?
+    } else {
+        dispatch(&mut state.backend, &state.handles, &route, recv, args, &[])?
     };
-    if is_constructor && let Some(route) = state.routes.get(id).cloned() {
+    if route.is_constructor {
         state.install_constructor(&route, recv, &answer)?;
     }
     if let Some(env) = env
-        && keeps != Keeps::None
-        && let Some(route) = state.routes.get(id)
+        && route.keeps != Keeps::None
     {
-        let route = Arc::clone(route);
         state.keep_model_arguments(env, &route, recv, &args, &answer)?;
     }
-    bits(result_code, answer)
+    bits(route.result_code, answer)
 }
 
 macro_rules! lane {
@@ -210,7 +186,7 @@ macro_rules! lane {
             native_object(&mut env, |s| s.member_text(id), |s, env| {
                 // Binds models, checks the route and notes it (w1220 P5 re-check, R-P1-2).
                 let args = [$($arg),*];
-                let route = match s.enter_object_lane(id)? {
+                let route = match s.enter_object_lane(id, recv)? {
                     Entry::Answer(route) => route,
                     Entry::Count(route) => {
                         let answer = s.count_lane(&route, recv, args)?;

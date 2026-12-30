@@ -249,7 +249,8 @@ mod tests {
                 .iter()
                 .map(|mixin| ((*mixin).to_owned(), [SOURCE.to_owned()].into()))
                 .collect();
-            let mut selection = Selection::build(&rows, vec![], &|name| parsed.get(name));
+            let mut selection =
+                Selection::build(&rows, vec![], &|name| parsed.get(name)).with_empty_field_stores();
             let mut launch = LaunchClasses::default();
             if let Some(digest) = digest {
                 let edges = MixinInterfaces {
@@ -408,7 +409,7 @@ mod tests {
         assert!(unread.source_silent_unstored().is_err());
 
         // The verdict is the scan's, and a later scan can take it back.
-        let mut selection = Selection::default();
+        let mut selection = Selection::default().with_empty_field_stores();
         let mut clean = PackScan::new([]);
         clean.add("demo/Plain", &compiled["demo/Plain"]);
         assert!(!selection.source_silent_unstored);

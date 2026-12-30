@@ -869,7 +869,7 @@ mod tests {
         assert!(!answers(&mut host, starting()));
         let unread = |target: &str| {
             let rows = [("demo/Unread".to_owned(), [target.to_owned()].into())].into();
-            Selection::build(&rows, vec![], &|_| None)
+            Selection::build(&rows, vec![], &|_| None).with_empty_field_stores()
         };
         for target in [
             SERVER,
@@ -1109,7 +1109,7 @@ mod tests {
             .collect();
         let select = |name: &str, target: &str| {
             let rows = [(format!("demo/{name}"), [target.to_owned()].into())].into();
-            Selection::build(&rows, vec![], &|key| classes.get(key))
+            Selection::build(&rows, vec![], &|key| classes.get(key)).with_empty_field_stores()
         };
         for (name, target, _, _, expected) in CASES {
             let selected = select(name, target);
@@ -1256,6 +1256,7 @@ mod tests {
             mixin_priority: None,
             plugin: None,
             refmap: refmap.map(str::to_owned),
+            parent: None,
         })
     }
 

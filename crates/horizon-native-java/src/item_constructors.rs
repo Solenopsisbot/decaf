@@ -925,7 +925,7 @@ mod tests {
             .iter()
             .map(|(name, target)| ((*name).to_owned(), [(*target).to_owned()].into()))
             .collect();
-        Selection::build(&rows, vec![], &|name| classes.get(name))
+        Selection::build(&rows, vec![], &|name| classes.get(name)).with_empty_field_stores()
     }
 
     fn call(owner: &str, name: &str, descriptor: &str) -> MethodRef {
@@ -1222,7 +1222,9 @@ mod tests {
         }
         // It grew after it was read.
         let mut host = StdHost::new();
-        host.install_game_mixins(GameMixins::Selected(Selection::default().into()));
+        host.install_game_mixins(GameMixins::Selected(
+            Selection::default().with_empty_field_stores().into(),
+        ));
         host.note_late_selection();
         assert!(!host.item_constructor_kept(ITEM_CLASS, &format!("{ITEM_CLASS}#1")));
         assert!(
@@ -1258,7 +1260,11 @@ mod tests {
         };
         for (name, (body, kept)) in names.iter().zip(cases) {
             for owner in owners {
-                let mixins = GameMixins::Selected(select(&classes, &[(name, target)]).into());
+                let mixins = GameMixins::Selected(
+                    select(&classes, &[(name, target)])
+                        .with_empty_field_stores()
+                        .into(),
+                );
                 let named = target == *owner && SUPER_ONLY.contains(owner);
                 if answers(mixins, owner, owner, named) != *kept {
                     wrong.push(format!("{owner}, {kept} is right: {target} {body}"));

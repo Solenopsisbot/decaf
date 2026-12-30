@@ -546,11 +546,15 @@ pub(crate) fn run<'vm>(
         std::process::exit(0);
     }
     // Match `ticks`: the resolver verified the minecraft builtin. Seed the game-side
-    // WorldVersion after interpreter bootstrap and before opening the bridge.
-    let host = host.with_game_version(real::MINECRAFT);
+    // WorldVersion and game jar digest (when pinned) after interpreter bootstrap and before
+    // opening the bridge.
+    let mut host = host.with_game_version(real::MINECRAFT);
     // The bridge takes the jar by shared reference.
     let jar = std::sync::Arc::new(jar);
     let facts = facts?;
+    if let Some(game_jar) = super::builtin_roots::server_game_jar(&facts) {
+        host = host.with_game_jar_sha256(game_jar);
+    }
     if args.fabric_config.game_effects.is_some() && !facts.pinned_fabric_surface() {
         return Err("--fabric-game-file-effects requires the pinned Fabric 26.3 facts".into());
     }

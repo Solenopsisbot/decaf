@@ -3737,7 +3737,9 @@ mod tests {
         h.install_game_mixins(crate::runtime::GameMixins::Pending);
         assert!(!h.admits_command_success(&r, &source, false));
         assert!(!h.send_command_success(&r, &source, &literal));
-        h.install_game_mixins(crate::runtime::GameMixins::Selected(Default::default()));
+        h.install_game_mixins(crate::runtime::GameMixins::Selected(
+            crate::runtime::Selection::default().with_empty_field_stores().into(),
+        ));
         assert!(h.admits_command_success(&r, &source, false));
         assert_eq!(
             h.close_command_source(run).unwrap(),
@@ -3782,7 +3784,9 @@ mod tests {
         let literal = [crate::runtime::host_component::literal("no")];
         h.install_game_mixins(crate::runtime::GameMixins::Pending);
         assert!(!h.send_command_failure(&send_failure(), &source, &literal));
-        h.install_game_mixins(crate::runtime::GameMixins::Selected(Default::default()));
+        h.install_game_mixins(crate::runtime::GameMixins::Selected(
+            crate::runtime::Selection::default().with_empty_field_stores().into(),
+        ));
         assert!(h.send_command_failure(&send_failure(), &source, &literal));
         assert_eq!(h.close_command_source(run).unwrap().len(), 1);
     }

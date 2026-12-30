@@ -759,7 +759,8 @@ mod tests {
         for (class, target, _, expected) in cases {
             let rows: BTreeMap<String, BTreeSet<String>> =
                 [(format!("demo/{class}"), [target.to_owned()].into())].into();
-            let selection = Selection::build(&rows, vec![], &|name| classes.get(name));
+            let selection = Selection::build(&rows, vec![], &|name| classes.get(name))
+                .with_empty_field_stores();
             let mut host = StdHost::new();
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
             host.set_game_event_firing(Some(attack(stack("minecraft:bread", 2))));
@@ -1053,7 +1054,8 @@ mod tests {
                 .iter()
                 .map(|(mixin, target)| ((*mixin).to_owned(), [(*target).to_owned()].into()))
                 .collect();
-            let mut selection = Selection::build(&rows, vec![], &|name| classes.get(name));
+            let mut selection = Selection::build(&rows, vec![], &|name| classes.get(name))
+                .with_empty_field_stores();
             let mut launch = LaunchClasses::default();
             for (file, digest) in files {
                 let edges = MixinInterfaces {

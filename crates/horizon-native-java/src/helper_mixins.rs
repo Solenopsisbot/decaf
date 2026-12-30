@@ -1469,11 +1469,13 @@ pub(crate) mod tests {
             })
             .collect();
         let lookup = |name: &str| mods.get(name);
-        let mut selection = Selection::build(&by_mixin, listed, &lookup);
+        let mut selection = Selection::build(&by_mixin, listed, &lookup).with_empty_field_stores();
         selection
             .resolve_graph_classes(&lookup, &|name| files.get(name).cloned().map(Supplied::Mod));
         edit(&mut selection);
-        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut host = StdHost::new()
+            .with_strict_unknown_host_calls()
+            .with_game_version("26.3");
         host.set_launch_mixin_decisions(LaunchMixinDecisions::parse(rows).unwrap());
         host.install_game_mixins(GameMixins::Selected(selection.into()));
         host

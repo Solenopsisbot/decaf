@@ -1187,7 +1187,7 @@ fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
         .filter_map(|(descriptor, consumer)| {
             routes
                 .declared(UTIL, "make", descriptor)
-                .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
+                .filter(|&id| routes.kind(id) == Some(RouteKind::Static))
                 .map(|id| (id, Fast::UtilMake { consumer }))
         });
     let list_tag = LIST_TAG_OPS.iter().filter_map(|&(name, descriptor, op)| {
@@ -1209,7 +1209,7 @@ fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
             .filter_map(|&(name, descriptor, op)| {
                 routes
                     .declared(GSON_HELPER, name, descriptor)
-                    .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
+                    .filter(|&id| routes.kind(id) == Some(RouteKind::Static))
                     .map(|id| (id, Fast::GsonRead(op)))
             });
     // The chat rows are for the pinned surface only too.
@@ -1224,7 +1224,7 @@ fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
             "mapOrDefault",
             "(Ljava/lang/Object;Ljava/util/function/Function;Ljava/lang/Object;)Ljava/lang/Object;",
         )
-        .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
+        .filter(|&id| routes.kind(id) == Some(RouteKind::Static))
         .map(|id| (id, Fast::MapOrDefault));
     let attachments = attachment_targets::fast_rows(routes)
         .into_iter()
@@ -1243,7 +1243,7 @@ fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
             "sendSuccess",
             crate::runtime::brigadier::SEND_SUCCESS,
         )
-        .filter(|&id| pinned && routes.get(id).is_some_and(|r| r.kind == RouteKind::Virtual))
+        .filter(|&id| pinned && routes.kind(id) == Some(RouteKind::Virtual))
         .map(|id| (id, Fast::SendSuccess));
     make.chain(list_tag)
         .chain(compound_tag)
@@ -2007,8 +2007,8 @@ fn refused_store(text: &str) -> Option<jint> {
 impl Refusal {
     fn record(self, state: &mut State) {
         let stored = refused_store(&self.text)
-            .and_then(|id| state.routes.get(id))
-            .map(|route| route.member.clone());
+            .and_then(|id| state.routes.spec(id))
+            .map(|(_, member)| member);
         if valid_blocks::refusal_hides(&self.text)
             || stored.as_ref().is_some_and(valid_blocks::changes)
         {
@@ -2835,7 +2835,9 @@ impl State {
     #[allow(dead_code, reason = "an embedder's entry; the fixture exercises it")]
     pub fn model_call(&mut self, route: i32, args: &[Value]) -> Result<Value, Fail> {
         self.ensure_models_bound()?;
-        let route = Arc::clone(self.route(route)?);
+        let Some(route) = self.admit_route(route, None)? else {
+            return Err(Fail::Counted);
+        };
         let model = self.backend.models(&route)?.model.ok_or_else(|| {
             let r = &route.member;
             Fail::Refuse(format!(
@@ -2919,6 +2921,7 @@ impl State {
         Ok(())
     }
 
+    #[cfg(test)]
     fn route(&self, id: i32) -> Result<&Arc<Route>, Fail> {
         self.routes
             .get(id)
@@ -4511,6 +4514,26 @@ impl State {
 
     // ---- Java → Value ----------------------------------------------------------------------
 
+    /// Peek at an already-linked handle's `Value` without minting or mutating state (for N6
+    /// receiver admission checks before early returns).
+    fn peek_receiver_value(&mut self, env: &mut JNIEnv, obj: &JObject) -> Option<Value> {
+        if obj.is_null() {
+            return None;
+        }
+        let code = match self
+            .upcall(env, Upcall::Describe, &[JValue::Object(obj).as_jni()])
+            .ok()?
+        {
+            Answer::Long(code) => code,
+            Answer::Object(_) => return None,
+        };
+        if code >= 0 {
+            self.handles.get(code).cloned()
+        } else {
+            None
+        }
+    }
+
     fn decode_value(&mut self, env: &mut JNIEnv, obj: &JObject, ty: &str) -> Result<Value, Fail> {
         if obj.is_null() {
             return Ok(Value::Ref(None));
@@ -5064,10 +5087,13 @@ impl State {
             kind: RouteKind::StaticField,
             member: r,
         };
-        let id = self.routes.link(route).map_err(Fail::Refuse)?;
-        let route = Arc::clone(self.route(id)?);
+        let _id = self.routes.link(route).map_err(Fail::Refuse)?;
         // Which constant a Java enum object is, and not what a member answers: no gate.
-        let v = self.backend.static_field(&route.member)?;
+        let v = self.backend.static_field(&MethodRef {
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+            descriptor: format!("L{owner};"),
+        })?;
         self.enum_values
             .insert((owner.to_owned(), name.to_owned()), v.clone());
         Ok(v)
@@ -8422,15 +8448,15 @@ impl State {
             self.backend.poi_map_exposed = true;
         }
         if let Err(fail) = &answer
-            && let Some(route) = self.routes.get(id).cloned()
-            && refused_key_create(&route.member, fail)
+            && let Some((member, params)) = self.routes.params_and_member(id)
+            && refused_key_create(&member, fail)
         {
             // An operand may have been refused before the dispatch, which notes its own.
             let args = args.filter(|args| !args.is_null());
             let decoded = if let Some(args) = args
                 && !env.exception_check().unwrap_or(true)
             {
-                let decoded = self.args(env, args, &route.params, None).ok();
+                let decoded = self.args(env, args, &params, None).ok();
                 block_entities::clear_pending_exception(env);
                 decoded
             } else {
@@ -8438,7 +8464,7 @@ impl State {
             };
             self.backend
                 .host()
-                .note_refused_key_create(&route.member, decoded.as_deref());
+                .note_refused_key_create(&member, decoded.as_deref());
         }
         answer
     }
@@ -8456,6 +8482,15 @@ impl State {
             Entry::Answer(route) => route,
             Entry::Count(route) => return self.count_boxed(env, &route, recv, args),
         };
+        // N6: check `admits(&route, receiver)` BEFORE any early return path.
+        if matches!(route.kind, RouteKind::Virtual | RouteKind::InstanceField)
+            && !recv.is_null()
+            && !route.is_constructor
+            && let Some(recv_val) = self.peek_receiver_value(env, recv)
+            && !self.backend.admits(&route, Some(&recv_val))
+        {
+            return self.count_boxed(env, &route, recv, args);
+        }
         if self.backend.brush_register_open && self.registers_other_item(env, args)? {
             self.backend.brush_register_open = false;
         }
@@ -14018,13 +14053,7 @@ fn refused<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fail> {
 
 impl State {
     pub(crate) fn member_text(&self, id: jint) -> String {
-        self.routes.get(id).map_or_else(
-            || format!("route {id}"),
-            |r| {
-                let r = &r.member;
-                format!("{}#{}{}", r.owner, r.name, r.descriptor)
-            },
-        )
+        self.routes.member_text(id)
     }
 }
 
@@ -14142,9 +14171,14 @@ extern "system" fn call<'l>(
                 if due {
                     s.note_fast_route_entry(id);
                 }
-                Ok(s.admits_fast_route(id))
+                let receiver = if recv.is_null() {
+                    None
+                } else {
+                    s.peek_receiver_value(&mut env, &recv)
+                };
+                Ok(s.admits_fast_route(id, receiver.as_ref()))
             })
-            .unwrap_or_else(|_| !due && member_gate::last_admitted(id))
+            .unwrap_or_else(|_| !due && recv.is_null() && member_gate::last_admitted(id))
         });
         if fast.is_some() {
             live_translations::note_fast_call();
@@ -14289,7 +14323,9 @@ fn map_or_default<'l>(
     ];
     let (session, route) = retrying(env, |state, env| {
         state.ensure_models_bound()?;
-        let route = Arc::clone(state.route(id)?);
+        let Some(route) = state.admit_route(id, None)? else {
+            return Err(Fail::Counted);
+        };
         for (operand, ty) in operands.iter().zip(&route.params) {
             validate_map_reference(state, env, operand, ty)?;
         }
@@ -14955,13 +14991,14 @@ extern "system" fn note_enum_read<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>) {
                 .backend
                 .answers_for(registration_effects::ENUM_READ_MEMBERS)
             {
-                // Java has the value already. It stays counted, as a read the bridge refused.
+                // N3: refuse instead of returning an unadmitted enum decode.
                 let (owner, name, descriptor) = registration_effects::ENUM_READ_MEMBERS[0];
                 s.backend.record_counted_member(&MethodRef {
                     owner: owner.into(),
                     name: name.into(),
                     descriptor: descriptor.into(),
                 })?;
+                return Err(Fail::Counted);
             }
             Ok(())
         },
@@ -15472,18 +15509,20 @@ extern "system" fn alias(
         |s| s.member_text(declaration),
         |s, env| {
             let owner: String = env.get_string(&owner)?.into();
-            let route = s.route(declaration)?;
-            if route.member.owner == owner {
+            let (kind, declaration_member) = s
+                .routes
+                .spec(declaration)
+                .ok_or_else(|| Fail::Refuse(format!("invalid route {declaration}")))?;
+            if declaration_member.owner == owner {
                 return Ok(declaration);
             }
             let spec = RouteSpec {
-                kind: route.kind,
+                kind,
                 member: MethodRef {
                     owner,
-                    ..route.member.clone()
+                    ..declaration_member.clone()
                 },
             };
-            let declaration_member = route.member.clone();
             let member = spec.member.clone();
             let id = s.routes.link(spec).map_err(Fail::Refuse)?;
             // The gate asks about the member that answers, not the name the call has for it.
@@ -15513,7 +15552,7 @@ extern "system" fn refuse_constructor(
         // The count is taken under the borrow. The exception is built after it,
         // since its constructor logs the refusal through a native.
         let text = retrying(env, |s, env| {
-            if s.route(id)?.member.name != "<init>" {
+            if !s.routes.is_constructor(id) {
                 return Err(Fail::Refuse(
                     "external superclass diagnostic requires a constructor route".into(),
                 ));
@@ -15621,14 +15660,15 @@ extern "system" fn set_component_codec(
             ) else {
                 return Ok(0);
             };
-            let field = Arc::clone(s.route(field)?);
-            let setter = Arc::clone(s.route(setter)?);
-            if setter.kind != RouteKind::Virtual {
-                return Ok(0);
-            }
             s.ensure_models_bound()?;
             // Either counts on its own when it runs.
-            if !s.backend.admits(&field, None) || !s.backend.admits(&setter, Some(&receiver)) {
+            let (Some(field), Some(setter)) = (
+                s.admit_route(field, None)?,
+                s.admit_route(setter, Some(&receiver))?,
+            ) else {
+                return Ok(0);
+            };
+            if setter.kind != RouteKind::Virtual {
                 return Ok(0);
             }
             let codec = if source == CONTAINER_CONTENTS {
@@ -16047,11 +16087,7 @@ fn native(name: &str, sig: &str, fn_ptr: *mut std::ffi::c_void) -> jni::NativeMe
     }
 }
 
-fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
-    // Capture the active JVM before any bridge install or reset can run (R7 NB1).
-    if let Ok(vm) = env.get_java_vm() {
-        *BRIDGE_VM.lock().unwrap_or_else(|e| e.into_inner()) = Some(vm);
-    }
+pub(super) fn bridge_native_methods() -> Vec<jni::NativeMethod> {
     let mut methods = vec![
         native(
             "call",
@@ -16358,69 +16394,86 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
         native("hot", "(J)J", hot as *mut std::ffi::c_void),
     ];
     methods.extend(lanes::natives());
+    methods
+}
+
+pub(super) fn worker_answer_native_methods() -> Vec<jni::NativeMethod> {
+    vec![
+        native(
+            "readyLoader",
+            "()V",
+            worker_answers::ready_loader as *mut std::ffi::c_void,
+        ),
+        native(
+            "modLoaded",
+            "(Ljava/lang/Object;Ljava/lang/String;)I",
+            worker_answers::mod_loaded as *mut std::ffi::c_void,
+        ),
+        native(
+            "modContainer",
+            "(Ljava/lang/Object;Ljava/lang/String;)I",
+            worker_answers::mod_container as *mut std::ffi::c_void,
+        ),
+        native(
+            "pinnedVersion",
+            "()Z",
+            worker_answers::pinned_version as *mut std::ffi::c_void,
+        ),
+    ]
+}
+
+pub(super) fn carrier_native_methods() -> Vec<jni::NativeMethod> {
+    vec![
+        native(
+            "exactVersionQuery",
+            "(Ljava/lang/Object;)Z",
+            exact_version_query as *mut std::ffi::c_void,
+        ),
+        native(
+            "packComponent",
+            "(Ljava/lang/Object;Ljava/lang/Object;Z)I",
+            pack_component as *mut std::ffi::c_void,
+        ),
+        native(
+            "noteEnumRead",
+            "()V",
+            note_enum_read as *mut std::ffi::c_void,
+        ),
+        native(
+            "isShimClass",
+            "(Ljava/lang/String;)Z",
+            carrier_is_shim_class as *mut std::ffi::c_void,
+        ),
+        native(
+            "factsEpoch",
+            "()J",
+            carrier_facts_epoch as *mut std::ffi::c_void,
+        ),
+        native(
+            "shimDeclaresMethod",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
+            carrier_shim_declares_method as *mut std::ffi::c_void,
+        ),
+    ]
+}
+
+fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
+    // Capture the active JVM before any bridge install or reset can run (R7 NB1).
+    if let Ok(vm) = env.get_java_vm() {
+        *BRIDGE_VM.lock().unwrap_or_else(|e| e.into_inner()) = Some(vm);
+    }
+    let methods = bridge_native_methods();
     env.register_native_methods(class, &methods)
         .map_err(|e| format!("RegisterNatives: {e}"))?;
     if let Ok(answers) = env.find_class("decaf/rt/WorkerAnswers") {
-        let answer_methods = [
-            native(
-                "readyLoader",
-                "()V",
-                worker_answers::ready_loader as *mut std::ffi::c_void,
-            ),
-            native(
-                "modLoaded",
-                "(Ljava/lang/Object;Ljava/lang/String;)I",
-                worker_answers::mod_loaded as *mut std::ffi::c_void,
-            ),
-            native(
-                "modContainer",
-                "(Ljava/lang/Object;Ljava/lang/String;)I",
-                worker_answers::mod_container as *mut std::ffi::c_void,
-            ),
-            native(
-                "pinnedVersion",
-                "()Z",
-                worker_answers::pinned_version as *mut std::ffi::c_void,
-            ),
-        ];
+        let answer_methods = worker_answer_native_methods();
         env.register_native_methods(&answers, &answer_methods)
             .map_err(|e| format!("RegisterNatives WorkerAnswers: {e}"))?;
     } else {
         let _ = env.exception_clear();
     }
     if let Ok(carriers) = env.find_class("decaf/rt/Carriers") {
-        let carrier_methods = [
-            native(
-                "exactVersionQuery",
-                "(Ljava/lang/Object;)Z",
-                exact_version_query as *mut std::ffi::c_void,
-            ),
-            native(
-                "packComponent",
-                "(Ljava/lang/Object;Ljava/lang/Object;Z)I",
-                pack_component as *mut std::ffi::c_void,
-            ),
-            native(
-                "noteEnumRead",
-                "()V",
-                note_enum_read as *mut std::ffi::c_void,
-            ),
-            native(
-                "isShimClass",
-                "(Ljava/lang/String;)Z",
-                carrier_is_shim_class as *mut std::ffi::c_void,
-            ),
-            native(
-                "factsEpoch",
-                "()J",
-                carrier_facts_epoch as *mut std::ffi::c_void,
-            ),
-            native(
-                "shimDeclaresMethod",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
-                carrier_shim_declares_method as *mut std::ffi::c_void,
-            ),
-        ];
+        let carrier_methods = carrier_native_methods();
         env.register_native_methods(&carriers, &carrier_methods)
             .map_err(|e| format!("RegisterNatives(Carriers): {e}"))?;
         let _ = env.delete_local_ref(carriers);

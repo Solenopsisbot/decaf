@@ -108,7 +108,6 @@ impl State {
         broadcast: &JObject,
     ) -> Result<Option<(u64, Value)>, Fail> {
         self.ensure_models_bound()?;
-        let route = Arc::clone(self.route(id)?);
         if self.command.is_none() {
             return Ok(None);
         }
@@ -116,9 +115,11 @@ impl State {
         let Value::Int(broadcast) = self.decode_value(env, broadcast, "Z")? else {
             return Ok(None);
         };
+        let Some(route) = self.admit_route(id, Some(&source))? else {
+            return Ok(None);
+        };
         let admitted = route.kind == RouteKind::Virtual
             && is_source(&source)
-            && self.backend.admits(&route, Some(&source))
             && self.command_clean()
             && self
                 .backend
@@ -138,7 +139,9 @@ impl State {
         if session != self.session_id {
             return Ok(false);
         }
-        let route = Arc::clone(self.route(id)?);
+        let Some(route) = self.admit_route(id, Some(source))? else {
+            return Ok(false);
+        };
         let message = self.decode_value(env, message, COMPONENT_DESC)?;
         let sent = self.command_clean()
             && self

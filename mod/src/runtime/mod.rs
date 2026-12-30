@@ -448,7 +448,7 @@ mod registry_lookup;
 mod registry_paths;
 mod render_math;
 mod schema_flag;
-pub use field_stores::FieldScan;
+pub use field_stores::{FieldScan, FieldStores};
 pub use game_member_gate::storable_fields;
 pub use schema_flag::{SCHEMA_FLAG, SCHEMA_FLAG_OWNER, SavedScan, SchemaScan};
 mod sequenced;
@@ -5123,6 +5123,8 @@ pub struct StdHost {
     /// The game version a caller seeded for `ModList` and `DetectedVersion`.
     /// `None` keeps both questions unanswered instead of inventing a release.
     game_version: Option<String>,
+    /// Optional SHA-256 hex digest of the launch's game jar (when declared).
+    game_jar_sha256: Option<String>,
     development_environment: bool,
     calls: call_log::Log<MethodRef>,
     call_context: Option<call_log::MethodContext>,
@@ -5847,6 +5849,7 @@ impl StdHost {
             fabric_exact_paths: 0,
             environment_type: "CLIENT".into(),
             game_version: None,
+            game_jar_sha256: None,
             development_environment: false,
             calls: Default::default(),
             call_context: None,
@@ -7721,6 +7724,14 @@ impl StdHost {
     /// questions empty rather than inventing a release.
     pub fn with_game_version(mut self, game_version: impl Into<String>) -> Self {
         self.game_version = Some(game_version.into());
+        self
+    }
+
+    /// Declare the SHA-256 hex digest of the game jar this launch runs against.
+    /// When declared, `game_member_gate` refuses every game member if the digest does not match
+    /// one of the jars the member table was generated from.
+    pub fn with_game_jar_sha256(mut self, sha256: impl Into<String>) -> Self {
+        self.game_jar_sha256 = Some(sha256.into());
         self
     }
 
@@ -28336,6 +28347,8 @@ pub struct MixinConfig {
     pub plugin: Option<String>,
     /// Optional refmap resource name.
     pub refmap: Option<String>,
+    /// Optional parent Mixin config resource path (`"parent"` in raw JSON).
+    pub parent: Option<String>,
 }
 
 impl MixinConfig {
@@ -53627,6 +53640,10 @@ fn parse_mixin_config(path: &str, bytes: &[u8]) -> Result<MixinConfig, String> {
             .get("refmap")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
+        parent: object
+            .get("parent")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
     })
 }
 
@@ -57171,6 +57188,7 @@ mod tests {
             mixin_priority: None,
             plugin: None,
             refmap: None,
+            parent: None,
         };
         let target = method_ref("demo/T", "m");
         let open = jar.load_time_inject_plan(
@@ -57212,6 +57230,7 @@ mod tests {
                 mixin_priority: None,
                 plugin: plugin.map(str::to_owned),
                 refmap: None,
+                parent: None,
             }
         };
         let gate = |configs: &[MixinConfig], text: &str, side| {
@@ -57266,6 +57285,7 @@ mod tests {
             mixin_priority: None,
             plugin: plugin.map(str::to_owned),
             refmap: None,
+            parent: None,
         }
     }
 

@@ -1,80 +1,39 @@
-//! One question in front of every answer a model gives for a game member: may a selected Mixin
-//! have changed it?
+//! One question in front of every answer a model gives for a game member: may a selected Mixin,
+//! class tweaker, or reflective/bytecode store have changed it?
 //!
 //! A model answers a game member as 26.3's own code does. A selected Mixin may change the member,
-//! what it calls, a field it reads, or the method a virtual call selects. Rules for single models
-//! are in `game_mixin_gate.rs` and beside the models; the review of `hotspot-fullpack-walker-closed`
-//! found models without one (`SoundEvent.getRange`, the getters of `Identifier`,
-//! `ResourceKey.create`). So the question is asked here for every member, by default, before any
-//! model runs, and a model's own rule can only refuse more.
+//! what it calls, a field it reads, or the method a virtual call selects; a class tweaker or
+//! reflective/`VarHandle`/`Lookup`/`Unsafe` store may mutate a field it reads. Every member passes
+//! through this gate by default before any model runs, and a model's own rule can only refuse
+//! more.
 //!
-//! # What is asked
+//! # Fail-closed rules (walker-closed-3)
 //!
-//! `game_member_runs_26_3.tsv` says what 26.3 runs to answer a member
-//! (`tools/generate_game_member_runs.py`, from the game's own class files). The member is
-//! answered when each of these holds for every node its row reaches:
+//! `game_member_runs_26_3.tsv` (`tools/generate_game_member_runs.py`, from Mojang's 26.3 jars)
+//! binds itself to a game version and input jar SHA-256 digests. A member is answered only when
+//! ALL of these hold:
 //!
-//! * no Mixin that may be on the class has code in, or in place of, the method: no injector,
-//!   overwrite, merged method, accessor or invoker of its name ([`may_run_in`]). An injector that
-//!   only reads (it cannot cancel, touches no local, returns, and writes no field) is let through.
-//!   One that writes a mod's own field is not: a model runs no handler, so the mod would miss it;
-//! * for a constructor that only made an object which is asked now, no Mixin changes what it was
-//!   called with or ends it early (`a` rows, [`leaves_arguments`]). What the object holds is asked
-//!   of its fields;
-//! * for a virtual call, no Mixin gives a class below the named one a method that the call would
-//!   then select, or an interface with such a method. An interface nobody read may have one;
-//! * nothing stores a field that is read, but what 26.3 stores: no member of a Mixin on the class,
-//!   and, for a field that is not final or that a class tweaker opens, no class of any mod
-//!   ([`crate::FieldScan`]);
-//! * no Mixin is on a library class that is called.
-//!
-//! For what a static field holds, an `@Inject` into the class's initializer that runs at its
-//! return is let through too: the class has stored the field by then. What such a handler does to
-//! the object in the field is no part of the field's answer.
-//!
-//! A handler that does nothing unless its argument is one static field ([`MemberSummary::guard`], or
-//! a MixinExtras expression that needs it) changes what was made from that field alone. So it is let
-//! through below a static field whose row does not reach the one it needs, and nowhere else: a
-//! caller may pass anything.
-//!
-//! A row says what 26.3 does with an object, and not what a caller put in it. For a vanilla block or
-//! item that is asked beside it: the static field of `Blocks` or `Items` that made it must be
-//! admitted too ([`StdHost::admits_game_call`]).
-//!
-//! A member without a row, a row the table leaves out, a class the selection may not know whole,
-//! a Mixin that was not read and a launch whose selection is pending all count. So a new name in
-//! the table's source list, or a new model, can only make the gate refuse until the table is
-//! written again.
-//!
-//! # What may stand in for the rule
-//!
-//! A shape call whose answers were compared with the real game's under the pinned shape Mixins is
-//! not asked about those ([`Asker::Shape`]).
-//!
-//! [`read_in_full`]: the Mixins on two classes, and on `MappedRegistry` for a registration, whose
-//! files were read whole and are pinned by their hash (`helper_mixins.rs`). A static field may also
-//! pass by [`StdHost::game_static_exact`], which knows which calls of an initializer make it.
-//!
-//! # Where it is asked
-//!
-//! [`StdHost::admits_game_member`] is asked by `HostSession::dispatch`, by the interpreter's three
-//! host calls, and by decaf-hotspot's bridge where a call enters and again where it is
-//! dispatched (`bridge/member_gate.rs`).
-//!
-//! # What this does not see
-//!
-//! A method the table asks about without what it runs (`d`): one call deep below a class's
-//! initializer, below a method other than a constructor that stores a field, and below a slot with
-//! many overrides. A lambda that a constructor or an initializer makes is asked about, and not
-//! followed. A member reached by reflection from inside the game is not an edge.
-//!
-//! What an unread handler does elsewhere when its method runs. A call that runs the method counts,
-//! so what follows is the caller's of a counted call. But the game runs some methods at startup with
-//! no call that a mod makes, and what a handler there does to an object is asked of no one.
+//! * the runtime `game_version` equals the table's version (`"26.3"`), and any declared
+//!   `game_jar_sha256` matches one of the table's jar digests;
+//! * the member has a complete row in the table (not absent and not `u` "left out");
+//! * every Mixin on every class reached by the row is certain (`!selection.is_uncertain`) and read;
+//!   an uncertain Mixin is treated as both applied and not applied (the member counts);
+//! * no Mixin on a reached class has code in, or in place of, the method or initializer
+//!   (`Role::Injector`, `Role::Overwrite`, `Role::Merged`, `Role::Accessor`, `Role::Invoker`,
+//!   `Role::Initializer`, `Role::StaticInitializer`). Only a pure-reading `@Inject` at known
+//!   injection points (`only_reads`), or an `initializer_safe` `<init>`/`<clinit>` initializer
+//!   touching only its own added fields, is allowed through;
+//! * for a virtual call (`v`), no Mixin on any class in the slot's cone OR any ancestor of a class
+//!   in the cone (including sibling interfaces) may supply/modify the method;
+//! * nothing stores a field that is read (`f`, `g`, `s`, `t`): no Mixin member on the owner or a
+//!   subclass, and no class in [`crate::FieldScan`] (direct bytecode stores on open fields, or
+//!   reflective/`VarHandle`/`Lookup`/`Atomic*FieldUpdater`/`Unsafe` stores on ANY field including
+//!   final instance fields);
+//! * no Mixin is on a library class that is called (`x`).
 use crate::game_mixin_gate::SelectedMixin;
 use crate::game_mixin_gate::{bounded, initializer_safe, may_run_in, plain_inject};
 use crate::helper_mixins::{BUILD_PINS, pinned};
-use crate::host_ids::{IDENTIFIER, RESOURCE_KEY};
+use crate::host_ids::RESOURCE_KEY;
 use crate::host_registry::MAPPED_REGISTRY;
 use crate::mixin_handlers::{MemberSummary, Point, Role};
 use crate::voxel_shape_gate::is_shape_class;
@@ -84,10 +43,12 @@ use std::sync::{Mutex, OnceLock};
 
 const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
 
-const TABLE: &str = include_str!("game_member_runs_26_3.tsv");
+pub(crate) const TABLE: &str = include_str!("game_member_runs_26_3.tsv");
 
 /// The table, parsed. Classes, words and nodes are sorted, so each is found by bisection.
 struct Runs {
+    version: &'static str,
+    jars: Vec<&'static str>,
     classes: Vec<Class>,
     words: Vec<&'static str>,
     nodes: Vec<Node>,
@@ -127,8 +88,28 @@ fn runs() -> &'static Runs {
     RUNS.get_or_init(|| parse(TABLE).expect("the generated member table is well formed"))
 }
 
+/// Whether `jar_sha256` (when declared) matches one of the jars the member table was generated from.
+pub(crate) fn jar_matches(jar_sha256: Option<&str>) -> bool {
+    match jar_sha256 {
+        None => true,
+        Some(digest) => runs().jars.contains(&digest),
+    }
+}
+
 fn parse(table: &'static str) -> Option<Runs> {
     let mut lines = table.lines().filter(|line| !line.starts_with('#'));
+    let version = lines.next()?.strip_prefix("version ")?.trim();
+    if version.is_empty() {
+        return None;
+    }
+    let jars: Vec<&'static str> = lines
+        .next()?
+        .strip_prefix("jars ")?
+        .split_whitespace()
+        .collect();
+    if jars.is_empty() {
+        return None;
+    }
     let count = |lines: &mut dyn Iterator<Item = &'static str>, what: &str| {
         let line = lines.next()?;
         line.strip_prefix(what)?.trim().parse::<usize>().ok()
@@ -183,6 +164,8 @@ fn parse(table: &'static str) -> Option<Runs> {
                 && (n.descriptor as usize) < words.len()
         });
     whole.then_some(Runs {
+        version,
+        jars,
         classes,
         words,
         nodes,
@@ -293,6 +276,19 @@ impl Runs {
             })
     }
 
+    /// Every class `c` in the table whose ancestors include `root` (the subtype cone), plus all
+    /// ancestors of every class in that cone (including sibling interfaces of subclasses).
+    fn cone_ancestors(&self, root: u32) -> BTreeSet<u32> {
+        let mut out = self.ancestors(root);
+        for c in 0..self.classes.len() as u32 {
+            let anc = self.ancestors(c);
+            if anc.contains(&root) {
+                out.extend(anc);
+            }
+        }
+        out
+    }
+
     fn text(&self, node: &Node) -> String {
         let (name, descriptor) = (
             self.words[node.name as usize],
@@ -316,13 +312,13 @@ pub(crate) fn game_ancestors(name: &str) -> Option<Vec<&'static str>> {
     )
 }
 
-/// Every field of the table that some class may store, as `owner#name:descriptor`: for
-/// [`crate::FieldScan`].
+/// Every field of the table that some class may store (final or non-final, instance or static),
+/// as `owner#name:descriptor`: for [`crate::FieldScan`].
 pub fn storable_fields() -> impl Iterator<Item = String> {
     let runs = runs();
     runs.nodes
         .iter()
-        .filter(|node| matches!(node.kind, b'g' | b't'))
+        .filter(|node| matches!(node.kind, b'f' | b'g' | b's' | b't'))
         .map(|node| {
             let (name, descriptor) = (node.name as usize, node.descriptor as usize);
             let (name, descriptor) = (runs.words[name], runs.words[descriptor]);
@@ -331,7 +327,7 @@ pub fn storable_fields() -> impl Iterator<Item = String> {
 }
 
 /// Whether `owner` is a class of the game itself. Its other `com/mojang` packages are libraries.
-fn game_class(owner: &str) -> bool {
+pub(crate) fn game_class(owner: &str) -> bool {
     [
         "net/minecraft/",
         "com/mojang/blaze3d/",
@@ -364,18 +360,20 @@ fn registration(root: &MethodRef) -> bool {
         )
 }
 
-/// Whether `m`, on `class`, is a file that was read whole and found to leave every method and
-/// field of the class with an equal answer (`helper_mixins.rs`, [`BUILD_PINS`]):
+/// Whether `m`, on `class`, is a certain, read-in-full pin (`helper_mixins.rs`, [`BUILD_PINS`])
+/// that preserves value and object identity:
 ///
-/// * `Identifier`: a listed Mixin keeps the text of `toString`, adds a method of its own name, or
-///   swaps the two strings for equal ones;
-/// * `ResourceKey`: keys are kept for good, and equal ones are one object as before;
-/// * `MappedRegistry`, for a registration only: what it returns and what it stores. What the
-///   listeners of its handlers do is `fabric_registry.rs`' question ("Registration effects").
-///   Lookups and `freeze` are not covered.
+/// * `ResourceKey`: keys are interned as before and equal ones are one object;
+/// * `MappedRegistry`, for a registration only: what it returns and what it stores.
+///
+/// `Identifier` is intentionally excluded (B-W6): C2ME's `MixinIdentifier` caches `toString()`
+/// and ModernFix's `MixinIdentifier` deduplicates `namespace`/`path`, changing `String` `==`
+/// identity relative to vanilla. Uncertain Mixins are never waived.
 fn read_in_full(selection: &Selection, class: &str, m: &SelectedMixin, asked: Asker) -> bool {
-    (matches!(class, IDENTIFIER | RESOURCE_KEY)
-        || asked == Asker::Registration && class == MAPPED_REGISTRY)
+    if selection.is_uncertain(class, &m.summary.mixin) {
+        return false;
+    }
+    (class == RESOURCE_KEY || asked == Asker::Registration && class == MAPPED_REGISTRY)
         && pinned(BUILD_PINS, selection, class, &m.summary).is_some()
 }
 
@@ -411,44 +409,42 @@ impl Asker {
     }
 }
 
-/// An injector whose handler leaves the method, its fields and every mod as they were.
+/// Whether every injection point of `member` is a known point that Mixin places deterministically.
+/// An empty point list, `Point::Other`, `Point::Invoke(None)`, or `Point::Field(None)` fails closed.
+fn known_points(member: &MemberSummary) -> bool {
+    !member.points.is_empty()
+        && member.points.iter().all(|point| {
+            matches!(
+                point,
+                Point::Head
+                    | Point::Tail
+                    | Point::Return
+                    | Point::Invoke(Some(_))
+                    | Point::Field(Some(_))
+            )
+        })
+}
+
+/// An injector whose handler is at known points and leaves the method, its fields and every mod as
+/// they were (no writes, no stops, non-cancellable `@Inject`).
 fn only_reads(member: &MemberSummary) -> bool {
     matches!(&member.role, Role::Injector(kind) if plain_inject(member, kind))
+        && known_points(member)
         && bounded(member).is_some_and(|effects| effects.writes.is_empty())
 }
 
 /// Whether `member` may have code in `owner.name(descriptor)`, its class's initializers included.
+/// Every unknown role or writing `@Inject` handler counts (no `leaves_arguments` or `<clinit>`
+/// `TAIL`/`RETURN` waivers).
 fn runs_in(m: &SelectedMixin, member: &MemberSummary, owner: &str, name: &str, desc: &str) -> bool {
     match member.role {
+        Role::Shadow => false,
         Role::Initializer => name == "<init>" && !initializer_safe(&m.summary, member),
         Role::StaticInitializer => name == "<clinit>" && !initializer_safe(&m.summary, member),
-        // Like a merged initializer, a handler in one may fill the fields its own Mixin adds.
-        Role::Injector(ref kind)
-            if matches!(name, "<init>" | "<clinit>") && plain_inject(member, kind) =>
-        {
-            may_run_in(member, owner, name, desc) && !initializer_safe(&m.summary, member)
-        }
-        _ => may_run_in(member, owner, name, desc) && !only_reads(member),
+        Role::Overwrite => may_run_in(member, owner, name, desc),
+        Role::Injector(_) => may_run_in(member, owner, name, desc) && !only_reads(member),
+        Role::Merged | Role::Accessor | Role::Invoker => may_run_in(member, owner, name, desc),
     }
-}
-
-/// Whether `member`, in a constructor, leaves what the constructor was called with, and lets it
-/// store that. A handler that was not read may throw, but then there is no object to ask.
-fn leaves_arguments(member: &MemberSummary) -> bool {
-    match &member.role {
-        Role::Initializer => true,
-        Role::Injector(kind) => {
-            plain_inject(member, kind) && !member.walked.read().is_ok_and(|e| e.stops)
-        }
-        _ => false,
-    }
-}
-
-/// Whether the handler only runs once the method it is in has done all it does.
-fn runs_after(member: &MemberSummary) -> bool {
-    matches!(&member.role, Role::Injector(kind) if plain_inject(member, kind))
-        && !member.points.is_empty()
-        && (member.points.iter()).all(|point| matches!(point, Point::Return | Point::Tail))
 }
 
 /// A field a row asks about.
@@ -456,7 +452,7 @@ struct Field<'a> {
     name: &'a str,
     descriptor: &'a str,
     fixed: bool,
-    /// Whether any class may store it: it is not final, or a class tweaker opens it.
+    /// Whether any class may store it by bytecode: it is not final, or a class tweaker opens it.
     open: bool,
 }
 
@@ -522,19 +518,26 @@ struct Verdict {
 
 impl StdHost {
     /// Whether a model may answer the game member `m` in this launch (module docs). True for a
-    /// member of no game class, and for every one where no selection applies (`Absent`).
+    /// member of no game class, and for every one where no selection applies (`Absent`) unless a
+    /// declared game jar digest disagrees with the table.
     pub fn admits_game_member(&self, m: &MethodRef) -> bool {
         let m = self.inherited_members.get(m).unwrap_or(m);
         if !m.owner.starts_with("net/minecraft/") && !m.owner.starts_with("com/mojang/") {
             return true;
+        }
+        let runs = runs();
+        if let Some(jar) = self.game_jar_sha256.as_deref()
+            && !runs.jars.contains(&jar)
+        {
+            return false;
         }
         let selection = match self.game_mixins() {
             GameMixins::Absent => return true,
             GameMixins::Pending => return false,
             GameMixins::Selected(selection) => selection,
         };
-        if selection.type_targets().next().is_none() && selection.covers(&[]) {
-            return true;
+        if self.game_version.as_deref() != Some(runs.version) {
+            return false;
         }
         if !selection.covers(&[]) {
             return false;
@@ -571,7 +574,14 @@ impl StdHost {
         if !self.admits_maker(handle.key()) {
             return false;
         }
-        if m.owner.starts_with("net/minecraft/") || !m.descriptor.starts_with('(') {
+        // `Object.getClass()` is `final native` in the JDK (cannot be overridden by any game class
+        // or Mixin); `admits_maker` above already verified the handle's producer.
+        if game_class(&m.owner)
+            || !m.descriptor.starts_with('(')
+            || (m.owner == "java/lang/Object"
+                && m.name == "getClass"
+                && m.descriptor == "()Ljava/lang/Class;")
+        {
             return true;
         }
         crate::game_text::classes_with_text(handle)
@@ -585,8 +595,7 @@ impl StdHost {
     }
 
     /// Whether the vanilla block or item of this handle was made with what 26.3's `Blocks` or
-    /// `Items` passes. A row of its member asks what its constructor and its builder do, and
-    /// cannot say what the class's initializer handed them.
+    /// `Items` passes. Covers both `game/item/` and `client/item/`.
     fn admits_maker(&self, key: &str) -> bool {
         const ITEMS: &str = "net/minecraft/world/item/Items";
         let kinds = [
@@ -606,6 +615,7 @@ impl StdHost {
                 "Lnet/minecraft/world/level/block/Block;",
             ),
             ("game/item/", ITEMS, "Lnet/minecraft/world/item/Item;"),
+            ("client/item/", ITEMS, "Lnet/minecraft/world/item/Item;"),
         ];
         let Some((id, owner, descriptor)) = kinds
             .iter()
@@ -622,43 +632,59 @@ impl StdHost {
         } else {
             Some(path.to_ascii_uppercase())
         };
-        let member = |name: String| MethodRef {
+        let Some(name) = field else {
+            return false;
+        };
+        self.admits_game_member(&MethodRef {
             owner: owner.into(),
             name,
             descriptor: descriptor.into(),
-        };
-        match field.map(member) {
-            Some(field) if runs().roots(&field).is_ok() => self.admits_game_member(&field),
-            // One of a family that no field of its own holds.
-            _ => {
-                let initializer = |m: &SelectedMixin| {
-                    let mut members = m.summary.members.iter();
-                    members
-                        .find(|member| {
-                            runs_in(m, member, owner, "<clinit>", "()V") && !runs_after(member)
-                        })
-                        .map(crate::game_mixin_gate::describe)
-                };
-                self.member_toucher(owner, &initializer).is_none()
-            }
-        }
+        })
     }
 
     /// The same for a member that a mod class inherits from the first of `above` to have it.
+    /// Fails closed if any game parent has a `u` row or is missing/incomplete in the table, or if
+    /// any `com/mojang/*` library parent is blocked by a Mixin.
     pub(crate) fn admits_inherited_member(&self, above: &[String], m: &MethodRef) -> bool {
-        if matches!(self.game_mixins(), GameMixins::Absent) {
-            return true;
+        if let Some(jar) = self.game_jar_sha256.as_deref()
+            && !runs().jars.contains(&jar)
+        {
+            return false;
         }
-        let game: Vec<MethodRef> = above
-            .iter()
-            .filter(|class| game_class(class))
-            .map(|class| MethodRef {
-                owner: class.clone(),
-                ..m.clone()
-            })
-            .collect();
-        let known: Vec<&MethodRef> = game.iter().filter(|m| runs().roots(m).is_ok()).collect();
-        game.is_empty() || !known.is_empty() && known.iter().all(|m| self.admits_game_member(m))
+        match self.game_mixins() {
+            GameMixins::Absent => return true,
+            GameMixins::Pending => return false,
+            GameMixins::Selected(_) => {}
+        }
+        if self.game_version.as_deref() != Some(runs().version) {
+            return false;
+        }
+        let mut saw_game = false;
+        let mut resolved_game = false;
+        for class in above {
+            if game_class(class) {
+                saw_game = true;
+                let candidate = MethodRef {
+                    owner: class.clone(),
+                    ..m.clone()
+                };
+                match runs().roots(&candidate) {
+                    Ok(_) => {
+                        if !self.admits_game_member(&candidate) {
+                            return false;
+                        }
+                        resolved_game = true;
+                    }
+                    // Class is rooted (`*`) and genuinely does not declare this member: continue up.
+                    Err("the member table has no row for it") => {}
+                    // Left out (`u`), missing class, or non-rooted class: fail closed.
+                    Err(_) => return false,
+                }
+            } else if class.starts_with("com/mojang/") && self.library_blocker(class).is_some() {
+                return false;
+            }
+        }
+        !saw_game || resolved_game
     }
 
     /// Say that `member` names, by a class that inherits it, the member `declaration`.
@@ -759,10 +785,11 @@ impl StdHost {
         let name = runs.words[node.name as usize];
         let descriptor = runs.words[node.descriptor as usize];
         let read = |class: &str, m: &SelectedMixin| {
-            read_in_full(selection, class, m, asker)
-                || asker == Asker::Shape && self.shape_mixin_proven(class, &m.summary.mixin)
+            !selection.is_uncertain(class, &m.summary.mixin)
+                && (read_in_full(selection, class, m, asker)
+                    || asker == Asker::Shape && self.shape_mixin_proven(class, &m.summary.mixin))
         };
-        let runs_there = |class: &str, arguments: bool| {
+        let runs_there = |class: &str| {
             self.member_toucher(class, &|m| {
                 if read(class, m) {
                     return None;
@@ -771,7 +798,6 @@ impl StdHost {
                     .members
                     .iter()
                     .filter(|member| runs_in(m, member, class, name, descriptor))
-                    .filter(|member| !arguments || !leaves_arguments(member))
                     .find_map(|member| {
                         let why = crate::game_mixin_gate::describe(member);
                         excuse(m, member, why, &mut unless.borrow_mut())
@@ -779,20 +805,21 @@ impl StdHost {
             })
         };
         match node.kind {
+            b'u' => Some("the member table leaves it out".into()),
             b'x' => self.library_blocker(owner),
-            b'm' | b'd' | b'i' => runs_there(owner, false),
-            // The arguments: a plain handler changes none.
-            b'a' => runs_there(owner, true),
+            b'm' | b'a' => runs_there(owner),
             b'v' => {
-                let targets = targets(selection, runs);
-                let above = runs.ancestors(node.class);
+                let Some(targets) = targets(selection, runs) else {
+                    return Some("target cache lock poisoned".into());
+                };
+                let cone_ancestors = runs.cone_ancestors(node.class);
                 targets.iter().find_map(|(target, ancestors)| {
                     let below = ancestors.contains(&node.class);
-                    if !below && !above.contains(target) {
+                    if !below && !cone_ancestors.contains(target) {
                         return None;
                     }
                     let class = runs.name(*target);
-                    runs_there(class, false)
+                    runs_there(class)
                         .or_else(|| {
                             // A method that an interface has of its own hides one from above it.
                             let kept = runs.slot_has_body(node, ancestors)
@@ -825,7 +852,10 @@ impl StdHost {
                 let fixed = matches!(node.kind, b's' | b't');
                 let final_ = matches!(node.kind, b'f' | b's');
                 let open = !final_ || selection.opens(owner, name, descriptor);
-                if open && selection.stored(owner, name, descriptor) {
+                // Consult FieldScan for ALL fields (including final instance fields `b'f'` and
+                // final static fields `b's'`): reflection / VarHandle / Lookup / Unsafe can mutate
+                // final fields without any class tweaker.
+                if selection.stored(owner, name, descriptor, open) {
                     return Some("a class of the launch may store it".into());
                 }
                 let stored = |class: &str| {
@@ -847,7 +877,10 @@ impl StdHost {
                 }
                 if open && !fixed {
                     // A Mixin below may store what its target inherits.
-                    let below = targets(selection, runs).iter().find_map(|(target, above)| {
+                    let Some(targets) = targets(selection, runs) else {
+                        return Some("target cache lock poisoned".into());
+                    };
+                    let below = targets.iter().find_map(|(target, above)| {
                         (*target != node.class && above.contains(&node.class))
                             .then(|| stored(runs.name(*target)))
                             .flatten()
@@ -859,27 +892,25 @@ impl StdHost {
                 if !fixed {
                     return None;
                 }
-                // What makes a static field's value is the class's initializer.
+                // What makes a static field's value is the class's initializer: every role
+                // (including StaticInitializer, Overwrite, Injector, Merged, Accessor, Invoker)
+                // with no `TAIL`/`RETURN` waiver and no `game_static_exact` bypass.
                 let made_unless = std::cell::RefCell::new(Vec::new());
                 let made = self.member_toucher(owner, &|m| {
+                    if read(owner, m) {
+                        return None;
+                    }
                     m.summary
                         .members
                         .iter()
-                        .filter(|member| {
-                            matches!(member.role, Role::Injector(_) | Role::Merged)
-                                && runs_in(m, member, owner, "<clinit>", "()V")
-                                && !runs_after(member)
-                        })
+                        .filter(|member| runs_in(m, member, owner, "<clinit>", "()V"))
                         .find_map(|member| {
                             let why = crate::game_mixin_gate::describe(member);
                             excuse(m, member, why, &mut made_unless.borrow_mut())
                         })
                 });
                 let made_unless = made_unless.into_inner();
-                if made.is_none() && made_unless.is_empty()
-                    || self.game_static_exact(owner, name, descriptor)
-                    || owner == BLOCKS && self.game_block_static_exact(name)
-                {
+                if made.is_none() && made_unless.is_empty() {
                     return None;
                 }
                 unless.borrow_mut().extend(made_unless);
@@ -890,6 +921,8 @@ impl StdHost {
     }
 
     /// Why a Mixin that may be on `class` touches what is asked, or why that is not known.
+    /// Any uncertain Mixin on `class` (selection could not decide whether it applies) is treated
+    /// as both applied and not applied, so it always counts.
     fn member_toucher(
         &self,
         class: &str,
@@ -902,29 +935,34 @@ impl StdHost {
             return Some("a Mixin on it may be unknown".into());
         }
         let mut mixins = selection.on(class).iter();
-        mixins.find_map(|m| selection.chain_blocker(m, touches, 8))
+        mixins.find_map(|m| {
+            if selection.is_uncertain(class, &m.summary.mixin) {
+                return Some(format!("{}: selection is uncertain", m.summary.mixin));
+            }
+            selection.chain_blocker(m, touches, 8)
+        })
     }
 }
 
-/// Every class a Mixin of the launch may be on, as far as the table knows it. It has every class
-/// below a slot, so one it does not know is below none.
-fn targets(selection: &Selection, runs: &Runs) -> Vec<(u32, BTreeSet<u32>)> {
-    let Ok(mut answers) = selection.asked.0.lock() else {
-        return Vec::new();
-    };
-    answers
-        .targets
-        .get_or_insert_with(|| {
-            let mut targets: Vec<u32> = selection
-                .type_targets()
-                .filter_map(|target| runs.class(target))
-                .collect();
-            targets.sort_unstable();
-            targets.dedup();
-            let ancestors = |&class: &u32| (class, runs.ancestors(class));
-            targets.iter().map(ancestors).collect()
-        })
-        .clone()
+/// Every class a Mixin of the launch may be on, as far as the table knows it. Returns `None` if
+/// the cache mutex is poisoned (caller fails closed).
+fn targets(selection: &Selection, runs: &Runs) -> Option<Vec<(u32, BTreeSet<u32>)>> {
+    let mut answers = selection.asked.0.lock().ok()?;
+    Some(
+        answers
+            .targets
+            .get_or_insert_with(|| {
+                let mut targets: Vec<u32> = selection
+                    .type_targets()
+                    .filter_map(|target| runs.class(target))
+                    .collect();
+                targets.sort_unstable();
+                targets.dedup();
+                let ancestors = |&class: &u32| (class, runs.ancestors(class));
+                targets.iter().map(ancestors).collect()
+            })
+            .clone(),
+    )
 }
 
 #[cfg(test)]

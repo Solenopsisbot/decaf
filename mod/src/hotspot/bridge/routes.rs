@@ -1256,8 +1256,23 @@ impl Routes {
         Ok(routes)
     }
 
-    /// The route with this ID, built on its first read.
+    /// The route with this ID, built on its first read. Only [`super::member_gate`] can construct
+    /// [`super::member_gate::GateToken`], so no other production module can read a [`Route`] out
+    /// of the table without passing through the gate.
+    pub(super) fn get_gated(
+        &self,
+        id: i32,
+        _gate: super::member_gate::GateToken,
+    ) -> Option<&Arc<Route>> {
+        self.get_inner(id)
+    }
+
+    #[cfg(test)]
     pub(super) fn get(&self, id: i32) -> Option<&Arc<Route>> {
+        self.get_inner(id)
+    }
+
+    fn get_inner(&self, id: i32) -> Option<&Arc<Route>> {
         if id < 0 {
             return None;
         }
@@ -1303,6 +1318,43 @@ impl Routes {
             };
             Arc::new(Route::new(spec).expect("a row's descriptor is validated when it is added"))
         }))
+    }
+
+    /// Metadata-only helpers: none of these return a [`Route`] or dispatch a call.
+    pub(super) fn kind(&self, id: i32) -> Option<RouteKind> {
+        self.get_inner(id).map(|r| r.kind)
+    }
+
+    pub(super) fn spec(&self, id: i32) -> Option<(RouteKind, MethodRef)> {
+        self.get_inner(id).map(|r| (r.kind, r.member.clone()))
+    }
+
+    pub(super) fn is_constructor(&self, id: i32) -> bool {
+        self.get_inner(id).is_some_and(|r| r.is_constructor)
+    }
+
+    pub(super) fn is_schema_flag(&self, id: i32) -> bool {
+        self.get_inner(id).is_some_and(|r| {
+            r.kind == RouteKind::StaticField
+                && r.member.name == crate::runtime::SCHEMA_FLAG
+                && r.member.owner == crate::runtime::SCHEMA_FLAG_OWNER
+                && r.member.descriptor == "Z"
+        })
+    }
+
+    pub(super) fn member_text(&self, id: i32) -> String {
+        self.get_inner(id).map_or_else(
+            || format!("route {id}"),
+            |r| {
+                let r = &r.member;
+                format!("{}#{}{}", r.owner, r.name, r.descriptor)
+            },
+        )
+    }
+
+    pub(super) fn params_and_member(&self, id: i32) -> Option<(MethodRef, Vec<String>)> {
+        self.get_inner(id)
+            .map(|r| (r.member.clone(), r.params.clone()))
     }
 
     /// How many routes the table holds.

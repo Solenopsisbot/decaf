@@ -1869,6 +1869,7 @@ mod tests {
                     Selection::build(&ctx.runtime.selected_game_mixins(), Vec::new(), &|n| {
                         ctx.runtime.mixin_class(n)
                     })
+                    .with_empty_field_stores()
                 };
                 selection.judge_graph(
                     &crate::GraphPins::default(),
@@ -2084,6 +2085,7 @@ mod tests {
             crate::Selection::build(&ctx.runtime.selected_game_mixins(), Vec::new(), &|name| {
                 ctx.runtime.mixin_class(name)
             })
+            .with_empty_field_stores()
         };
         let config: &[u8] = if harmless {
             br#"{"package":"demo"}"#

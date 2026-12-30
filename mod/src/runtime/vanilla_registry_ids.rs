@@ -94,7 +94,12 @@ mod tests {
         const PARTICLE: &str = "core/particles/SimpleParticleType";
         for (registry, id, value, refused) in [
             ("item", "minecraft:stone", own("world/item/Item", 1), true),
-            ("item", "demo:stone", vanilla("game/item/minecraft:stone"), true),
+            (
+                "item",
+                "demo:stone",
+                vanilla("game/item/minecraft:stone"),
+                true,
+            ),
             ("item", "demo:stone", own("world/item/Item", 1), false),
             (
                 "block",
@@ -111,7 +116,12 @@ mod tests {
             ("particle_type", "minecraft:flame", own(PARTICLE, 3), true),
             ("particle_type", "demo:flame", own(PARTICLE, 3), false),
             // A free name in vanilla's own namespace is free.
-            ("particle_type", "minecraft:demo_flame", own(PARTICLE, 3), false),
+            (
+                "particle_type",
+                "minecraft:demo_flame",
+                own(PARTICLE, 3),
+                false,
+            ),
             (
                 "sound_event",
                 "minecraft:ambient.cave",
@@ -122,10 +132,7 @@ mod tests {
             let registry = format!("minecraft:{registry}");
             for (name, result) in [
                 ("register", "Ljava/lang/Object;"),
-                (
-                    "registerForHolder",
-                    "Lnet/minecraft/core/Holder$Reference;",
-                ),
+                ("registerForHolder", "Lnet/minecraft/core/Holder$Reference;"),
             ] {
                 let mut host = StdHost::new().with_strict_unknown_host_calls();
                 let call = MethodRef {

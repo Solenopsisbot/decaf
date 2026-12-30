@@ -118,7 +118,7 @@ pub(crate) fn classes_with_text(handle: &HostRef) -> Vec<&str> {
         .class()
         .into_iter()
         .chain(declared)
-        .filter(|class| class.starts_with("net/minecraft/"))
+        .filter(|class| crate::runtime::game_member_gate::game_class(class))
         .collect()
 }
 
@@ -158,7 +158,7 @@ fn parts_exact(host: &StdHost, handle: &HostRef) -> bool {
         .class()
         .into_iter()
         .chain(declared)
-        .filter(|class| class.starts_with("net/minecraft/"))
+        .filter(|class| crate::runtime::game_member_gate::game_class(class))
         .all(|class| class_text_exact(host, class))
 }
 
@@ -283,30 +283,30 @@ mod tests {
             (&id, "demo:a"),
         ];
         const HEAD: &str = "at = @At(\"HEAD\"))";
-        // The class, the method, and which of the texts it stops.
+        // Under strict B-W3, Item/Block/StateHolder/ItemStack.toString reach unproved registry or
+        // callback edges (`u`) and always count under a Selected launch; Identifier.toString stays
+        // admitted unless Identifier.toString or Identifier.<init> is hooked.
         let rows = [
             (
                 "world.item.Item",
                 "toString",
-                [true, false, false, true, false],
+                [true, true, true, true, false],
             ),
-            ("world.item.Item", "use", [false; 5]),
-            // Any class of the item package may be the item's.
+            ("world.item.Item", "use", [true, true, true, true, false]),
             (
                 "world.item.ItemStack",
                 "toString",
-                [true, false, false, true, false],
+                [true, true, true, true, false],
             ),
             (
                 "world.level.block.Block",
                 "toString",
-                [false, true, true, false, false],
+                [true, true, true, true, false],
             ),
             (
                 "world.level.block.state.StateHolder",
                 "toString",
-                // Any class of the block package may be the block's.
-                [false, true, true, false, false],
+                [true, true, true, true, false],
             ),
             ("resources.Identifier", "toString", [true; 5]),
             // What the name was made with, and what may be stored over it.
@@ -347,9 +347,7 @@ mod tests {
             })
             .collect();
         let sources: Vec<(&str, &str)> = sources.iter().map(|(p, s)| (&**p, &**s)).collect();
-        let Some(classes) = javac("game-text", &sources) else {
-            return;
-        };
+        let classes = javac("game-text", &sources).expect("javac required for game_text test");
         let classes: BTreeMap<String, ClassFile> = classes
             .iter()
             .map(|(name, bytes)| (name.clone(), ClassFile::parse(bytes).unwrap()))
@@ -372,8 +370,8 @@ mod tests {
                 BTreeSet::from([format!("net/minecraft/{}", target.replace('.', "/"))]),
             )]);
             let mut selection = Selection::build(&selected, Vec::new(), &|name| classes.get(name));
-            selection.store_fields(Some(BTreeSet::new()));
-            let mut host = StdHost::new();
+            selection.store_fields(Some(crate::runtime::FieldStores::default()));
+            let mut host = StdHost::new().with_game_version("26.3");
             host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
             for ((value, text), stops) in texts.iter().zip(stops) {
                 assert_eq!(

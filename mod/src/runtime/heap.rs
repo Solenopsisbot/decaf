@@ -3934,6 +3934,7 @@ mod tests {
             "loaded_nested_hashes",
             "environment_type",
             "game_version",
+            "game_jar_sha256",
             "development_environment",
             "random_bit_scope",
             "console_out",

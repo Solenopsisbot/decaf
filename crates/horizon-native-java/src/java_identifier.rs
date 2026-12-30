@@ -213,6 +213,9 @@ impl StdHost {
             name: name.into(),
             descriptor: descriptor.into(),
         };
+        if !self.admits_game_member(&r) {
+            return None;
+        }
         let (namespace, path) = match (name, text) {
             ("fromNamespaceAndPath" | "tryBuild", &[namespace, path]) => (namespace, path),
             ("withDefaultNamespace", &[path]) => ("minecraft", path),

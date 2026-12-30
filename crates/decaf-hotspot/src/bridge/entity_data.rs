@@ -2272,7 +2272,7 @@ mod tests {
             super::super::lanes::invoke(&mut state, None, 0, 1, []),
             Err(Fail::Counted)
         ));
-        assert!(matches!(state.enter_object_lane(1), Err(Fail::Counted)));
+        assert!(matches!(state.enter_object_lane(1, 0), Err(Fail::Counted)));
         assert!(matches!(
             super::super::lanes::invoke(&mut state, None, 2, 1, []),
             Err(Fail::Counted)

@@ -219,7 +219,7 @@ const MEMBERS: &[(&str, &str, TargetOp)] = &[
 /// subclass links (`Player#getAttachedOrCreate`, carryon's own `invokevirtual`) inherits its
 /// declaration's fast route (`mod.rs`, `alias`).
 pub(super) fn fast_rows(routes: &Routes) -> Vec<(i32, FastAttachment)> {
-    let kind_is = |id: i32, kind: RouteKind| routes.get(id).is_some_and(|r| r.kind == kind);
+    let kind_is = |id: i32, kind: RouteKind| routes.kind(id) == Some(kind);
     let creates = CREATES.iter().filter_map(|&(name, desc, which)| {
         routes
             .declared(REGISTRY, name, desc)

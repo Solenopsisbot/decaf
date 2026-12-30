@@ -616,7 +616,11 @@ mod tests {
         for (target, expected) in every.chain(others) {
             let selected = || {
                 let rows = [("demo/Unread".to_owned(), [target.to_owned()].into())].into();
-                GameMixins::Selected(Selection::build(&rows, vec![], &|_| None).into())
+                GameMixins::Selected(
+                    Selection::build(&rows, vec![], &|_| None)
+                        .with_empty_field_stores()
+                        .into(),
+                )
             };
             assert_eq!(answers(&selected), expected, "{target}");
         }
@@ -644,7 +648,11 @@ mod tests {
         for (target, expected) in every.chain(team).chain(other) {
             let selected = || {
                 let rows = [("demo/Unread".to_owned(), [target.to_owned()].into())].into();
-                GameMixins::Selected(Selection::build(&rows, vec![], &|_| None).into())
+                GameMixins::Selected(
+                    Selection::build(&rows, vec![], &|_| None)
+                        .with_empty_field_stores()
+                        .into(),
+                )
             };
             assert_eq!(answers(&selected), expected, "{target}");
         }

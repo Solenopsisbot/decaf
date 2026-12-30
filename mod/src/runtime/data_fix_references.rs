@@ -192,7 +192,9 @@ mod tests {
     fn seeded(rows: &[String]) -> StdHost {
         let mut host = StdHost::new().with_game_version("26.3");
         host.set_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(rows).unwrap());
-        host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::default())));
+        host.install_game_mixins(GameMixins::Selected(Arc::new(
+            Selection::default().with_empty_field_stores(),
+        )));
         host
     }
 

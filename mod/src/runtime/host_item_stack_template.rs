@@ -659,7 +659,8 @@ mod tests {
     #[test]
     fn an_unknown_selection_withdraws_the_template() {
         let mut host = StdHost::with_counted_history();
-        let selected = || GameMixins::Selected(Selection::default().into());
+        let selected =
+            || GameMixins::Selected(Selection::default().with_empty_field_stores().into());
         host.install_game_mixins(selected());
         let bottle = item("GLASS_BOTTLE", &mut host);
         let (made, _, counted) = construct(&mut host, ITEM_ONLY, std::slice::from_ref(&bottle));
@@ -671,7 +672,7 @@ mod tests {
         read(&mut host, &made, "count", "I");
         assert_eq!(host.unknown_host_call_count(), before + 1);
         for target in [OWNER, PATCH_CLASS, crate::runtime::ITEM_CLASS, REGISTRY] {
-            let mut selection = Selection::default();
+            let mut selection = Selection::default().with_empty_field_stores();
             selection.mark_incomplete(&[target.to_owned()].into());
             host.install_game_mixins(GameMixins::Selected(selection.into()));
             assert_eq!(host.constructed_item_template(&made), None, "{target}");
@@ -784,7 +785,7 @@ mod tests {
         let select = |name: &str, target: &str| {
             let rows: BTreeMap<String, BTreeSet<String>> =
                 [(format!("demo/{name}"), [target.to_owned()].into())].into();
-            Selection::build(&rows, vec![], &|class| classes.get(class))
+            Selection::build(&rows, vec![], &|class| classes.get(class)).with_empty_field_stores()
         };
         let answers = |selection: Selection| {
             let mut host = StdHost::with_counted_history();

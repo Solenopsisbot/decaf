@@ -471,7 +471,7 @@ mod tests {
             .iter()
             .map(|(mixin, target)| (format!("demo/{mixin}"), [(*target).to_owned()].into()))
             .collect();
-        Selection::build(&rows, vec![], &|name| classes.get(name))
+        Selection::build(&rows, vec![], &|name| classes.get(name)).with_empty_field_stores()
     }
 
     /// Each Mixin that may come between the builder's color and the state's withholds it. The
@@ -614,7 +614,7 @@ mod tests {
     fn an_unsettled_selection_withholds_the_color() {
         let unread = |target: &str| selection(&BTreeMap::new(), &[("Unread", target)]);
         let incomplete = |target: &str| {
-            let mut selection = Selection::default();
+            let mut selection = Selection::default().with_empty_field_stores();
             selection.mark_incomplete(&[target.to_owned()].into());
             selection
         };
@@ -622,7 +622,10 @@ mod tests {
         let mut cases = vec![
             (GameMixins::Absent, true),
             (GameMixins::Pending, false),
-            (selected(Selection::default()), true),
+            (
+                selected(Selection::default().with_empty_field_stores()),
+                true,
+            ),
             (selected(unread("net/minecraft/world/level/Level")), true),
             (
                 selected(incomplete("net/minecraft/world/level/Level")),
@@ -660,7 +663,9 @@ mod tests {
         for before in [false, true] {
             let mut host = StdHost::new();
             let block = wood_block(&mut host);
-            host.install_game_mixins(GameMixins::Selected(Selection::default().into()));
+            host.install_game_mixins(GameMixins::Selected(
+                Selection::default().with_empty_field_stores().into(),
+            ));
             if before {
                 host.note_late_selection();
             }

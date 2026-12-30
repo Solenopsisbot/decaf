@@ -130,7 +130,7 @@ pub(super) fn answer(
             .iter()
             .position(|route| id == route.load(Ordering::Acquire));
         match factory {
-            Some(at) => identifier(env, at, args),
+            Some(at) => identifier(env, id, at, args),
             None => (id == LOADER_ROUTE.load(Ordering::Acquire)).then(|| loader(env))?,
         }
     } else if let Some(at) = LOADER_MEMBER_ROUTES
@@ -153,13 +153,18 @@ pub(super) fn answer(
 ///
 /// The object is made between two reads of the state, not under it: only this thread has it until
 /// the call returns, so nothing can ask for its value before the second one records it.
-fn identifier(env: &mut JNIEnv, at: usize, args: &JObjectArray) -> jobject {
+fn identifier(env: &mut JNIEnv, route_id: jint, at: usize, args: &JObjectArray) -> jobject {
     worker_boundary(env, std::ptr::null_mut(), |env| {
-        make_identifier(env, at, args).unwrap_or(std::ptr::null_mut())
+        make_identifier(env, route_id, at, args).unwrap_or(std::ptr::null_mut())
     })
 }
 
-fn make_identifier(env: &mut JNIEnv, at: usize, args: &JObjectArray) -> Option<jobject> {
+fn make_identifier(
+    env: &mut JNIEnv,
+    route_id: jint,
+    at: usize,
+    args: &JObjectArray,
+) -> Option<jobject> {
     let mut text = Vec::new();
     for index in 0..env.get_array_length(args).ok()? {
         let string = JString::from(env.get_object_array_element(args, index).ok()?);
@@ -170,6 +175,9 @@ fn make_identifier(env: &mut JNIEnv, at: usize, args: &JObjectArray) -> Option<j
     }
     let text: Vec<&str> = text.iter().map(String::as_str).collect();
     let value = ask(|state| {
+        if !state.admits_worker_route(route_id) {
+            return Ok(None);
+        }
         let Some(value) = state.backend.host().exact_identifier(at, &text) else {
             return Ok(None);
         };

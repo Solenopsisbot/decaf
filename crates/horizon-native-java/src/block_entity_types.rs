@@ -148,7 +148,9 @@ mod tests {
                 assert_eq!(host.counted_unknown_method_calls(&read), before + 1);
             }
         }
-        host.install_game_mixins(GameMixins::Selected(Default::default()));
+        host.install_game_mixins(GameMixins::Selected(
+            Selection::default().with_empty_field_stores().into(),
+        ));
         for _ in 0..2 {
             let Value::Host(restored) = host.get_static(&chest).unwrap() else {
                 panic!()

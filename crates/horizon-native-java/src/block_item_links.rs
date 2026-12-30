@@ -538,7 +538,8 @@ mod tests {
         assert!(!pending.keyed_by_identity(&bases));
         assert!(host().keyed_by_identity(&bases));
         for class in [BLOCK_ITEM, GAME_MASTER, ITEM_CLASS, BLOCK_CLASS] {
-            let mut selection = crate::game_mixin_gate::Selection::default();
+            let mut selection =
+                crate::game_mixin_gate::Selection::default().with_empty_field_stores();
             selection.mark_incomplete(&BTreeSet::from([class.to_owned()]));
             let mut host = host();
             host.install_game_mixins(GameMixins::Selected(selection.into()));

@@ -135,7 +135,7 @@ impl State {
     /// A `putstatic` of a boolean by the initializer of `initializer`, or by other code (""):
     /// whether the session takes it. Any other member is not this module's, and is refused.
     fn schema_flag_store(&mut self, id: i32, initializer: &str, value: bool) -> bool {
-        if self.poisoned.is_some() || !self.routes.get(id).is_some_and(|r| is_schema_flag(r)) {
+        if self.poisoned.is_some() || !self.routes.is_schema_flag(id) {
             return false;
         }
         let qualified = self.schema_flag_qualified();

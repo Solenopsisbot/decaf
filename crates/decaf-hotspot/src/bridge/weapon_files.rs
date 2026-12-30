@@ -64,7 +64,7 @@ pub(super) fn fast_rows(routes: &Routes) -> Vec<(i32, FastWeapon)> {
     .filter_map(|(owner, name, descriptor, op)| {
         routes
             .declared(owner, name, descriptor)
-            .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Virtual))
+            .filter(|&id| routes.kind(id) == Some(RouteKind::Virtual))
             .map(|id| (id, op))
     })
     .collect()

@@ -1365,6 +1365,7 @@ mod tests {
             mixin_priority: None,
             plugin: plugin.map(str::to_owned),
             refmap: None,
+            parent: None,
         }
     }
 

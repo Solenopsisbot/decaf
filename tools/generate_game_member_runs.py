@@ -3,9 +3,10 @@
 
 For each game member a model may answer, the table says what vanilla runs to answer it: the
 methods it calls, the fields it reads, and what writes those fields. It holds class, method and
-field names and the edges between them. It holds no code and no values. `game_member_gate.rs`
-walks it and asks the launch's Mixins about every node, so a member with no row, a row that is
-cut, and a class the table does not know all count.
+field names, jar SHA-256 digests, access bits and edges only. It holds no code, constants or
+values. `game_member_gate.rs` walks it and asks the launch's Mixins and `FieldScan` about every
+node, so a member with no row, a `u` row (not known whole), a mismatched game version or jar
+digest, and a class the table does not know all count.
 
     python3 tools/generate_game_member_runs.py --jar client.jar --jar server-game.jar \\
         --sources crates/horizon-native-java/src --sources crates/decaf-hotspot/src \\
@@ -14,35 +15,30 @@ cut, and a class the table does not know all count.
 Pass Mojang's own jars, never woven ones. A member whose code differs between the two jars has
 the edges of both. `--check` compares with the committed table instead of writing.
 
-What an edge is
----------------
-* A static or special call names the one method it reaches. A virtual or interface call names a
-  slot: the declaration, and every override below the named class (`v`).
-* A lambda or method reference counts as run where it is made.
-* A string concatenation, a JDK collection, `Objects`, `Optional` or a record's own methods can
-  call `equals`, `hashCode`, `compareTo` and `toString`. The game classes that the method names
-  (descriptors, generic signatures, casts) and that have one are edges. A call that is handed one
-  object, of a type that the instruction before it tells, has an edge for that type only.
-* A field read has an edge to whatever stores the field, and, for a field that holds a container
-  or an array, to every method that reads it and calls something that may change it.
-* A static field read (`s`) stands for the calls its initializer makes for that field, or the
-  whole initializer when that cannot be told. The constructor of a plain object is left out: the
-  field's answer is which object it holds (`plain_object`).
-* `a` is a constructor that is handed what the field gets: only what may change its arguments is
-  asked, there and in each constructor of the class and those below it that calls it.
-* `i` is a class's whole initializer with each method it calls, one deep; `d` is a method asked
-  about without what it runs.
-* A call out of the game (not the JDK) names the class it goes to (`x`).
+Fail-closed design (walker-closed-3)
+------------------------------------
+Every place where the walk would otherwise truncate or guess marks the node "not known whole"
+(`u`), so the gate counts it:
 
-A field that is not final is `g` (of an instance) or `t` (static) in the table: any class may
-store it. `u` is a member of the asked name that the table leaves out. A class marked `*` has a
-row for each of its members of an asked name, so one without a row is inherited. `i` marks an
-interface.
+* No `shallow()`, no `MANY = 8` virtual-slot cap, no `d`/`i` truncated nodes, no `plain_object`
+  constructor skip, no `above` superclass-constructor subtraction, and no `<init>`/`<clinit>`
+  lambda downgrade.
+* A `native` method (`ACC_NATIVE`), an `ldc` of a `MethodHandle` (tag 15) or `ConstantDynamic`
+  (tag 17), an unknown `invokedynamic` bootstrap, an external field store, an unapproved external
+  field read, a closure exceeding `CAP`, or any call leaving the game's own classes that is not on
+  the short explicit pure-JDK `NO_CALLBACK_EXTERNAL` allow-list (tested in
+  `game_member_gate_tests.rs`) marks the node `u`.
+* Straight-line `<clinit>` slicing runs only when a class has a single bytecode version, no
+  branches or exception handlers, no foreign `putstatic`, and at most one `putstatic` per static
+  field; any other `<clinit>` falls back to walking the whole `<clinit>`.
+* A virtual call (`v`) with no concrete game implementation is marked `u`; otherwise it links to
+  its resolved declaration and every concrete override in the game cone.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import struct
 import sys
@@ -51,65 +47,61 @@ from collections import defaultdict
 from pathlib import Path
 
 CAP = 1600
-# A slot with more overrides than this is asked about each, one call deep.
-MANY = 8
 JDK = ("java/", "javax/", "jdk/", "sun/")
 IDENTITY = {
     ("equals", "(Ljava/lang/Object;)Z"),
     ("hashCode", "()I"),
     ("toString", "()Ljava/lang/String;"),
 }
-# A call into the JDK that runs a method of the one object it is handed.
-ONE_OPERAND = {
-    ("valueOf", "(Ljava/lang/Object;)Ljava/lang/String;"),
-    ("append", "(Ljava/lang/Object;)Ljava/lang/StringBuilder;"),
-    ("toString", "()Ljava/lang/String;"),
-    ("hashCode", "()I"),
+PRIMS = set("BCDFIJSZ")
+BOXES = {
+    "java/lang/Boolean",
+    "java/lang/Byte",
+    "java/lang/Short",
+    "java/lang/Character",
+    "java/lang/Integer",
+    "java/lang/Long",
+    "java/lang/Float",
+    "java/lang/Double",
 }
-ORDER = "compareTo"
-EQUAL = frozenset({"equals", "hashCode"})
-TEXT = frozenset({"toString"})
-# Collections by identity call nothing of their elements.
-BY_IDENTITY = re.compile(r"Identity|Reference2|Reference(Open|Linked|Set)|EnumMap|EnumSet")
-BY_ORDER = re.compile(r"Tree|Sorted|Navigable|PriorityQueue|ConcurrentSkipList|Comparator|Comparable")
-# What only moves elements about, or runs a function that is an edge of its own.
-MOVES = re.compile(
-    r"^(java/util/(function/|concurrent/atomic/|Iterator$|ListIterator$|Random|UUID|BitSet|Locale)"
-    r"|java/util/(Optional\w*|stream/\w+)$)"
-)
+STD_EXCEPTIONS = {
+    "java/lang/RuntimeException",
+    "java/lang/IllegalArgumentException",
+    "java/lang/IllegalStateException",
+    "java/lang/NullPointerException",
+    "java/lang/IndexOutOfBoundsException",
+    "java/lang/UnsupportedOperationException",
+    "java/lang/AssertionError",
+    "java/lang/MatchException",
+    "java/util/NoSuchElementException",
+}
+OPT_CLASSES = {
+    "java/util/Optional",
+    "java/util/OptionalInt",
+    "java/util/OptionalLong",
+    "java/util/OptionalDouble",
+}
+# Immutable JDK static final constants that cannot be modified by mods or call back.
+FINAL_JDK_STATIC_FIELDS = {
+    ("java/lang/Boolean", "TRUE", "Ljava/lang/Boolean;"),
+    ("java/lang/Boolean", "FALSE", "Ljava/lang/Boolean;"),
+    ("java/util/Locale", "ROOT", "Ljava/util/Locale;"),
+}
+# Sentinel edge indicating a node cannot be proved whole -> becomes `u` in the output table.
+UNKNOWN_EDGE = ("!", "", "", "")
 
-
-def called_back(owner: str, name: str) -> frozenset:
-    """The methods of its operands that a call into the JDK may run."""
-    if name in ("sort", "sorted", "compareTo", "compare", "min", "max", "naturalOrder"):
-        return frozenset({ORDER, "compare"})
-    if owner in ("java/lang/String", "java/lang/StringBuilder", "java/io/PrintStream", "java/util/StringJoiner"):
-        return TEXT if name in ("valueOf", "append", "format", "formatted", "print", "println", "join") else frozenset()
-    if owner == "java/lang/Object" or name in ("equals", "hashCode", "toString"):
-        return frozenset({name}) & (EQUAL | TEXT)
-    if owner == "java/util/Objects":
-        return {"hash": frozenset({"hashCode"}), "requireNonNull": frozenset()}.get(name, EQUAL | TEXT)
-    if name in ("distinct", "collect", "toSet", "toMap", "groupingBy"):
-        return EQUAL
-    if not owner.startswith("java/util/") or MOVES.match(owner) or BY_IDENTITY.search(owner):
-        return frozenset()
-    if BY_ORDER.search(owner):
-        return frozenset({ORDER, "compare"})
-    if re.search(r"(List|Collection|Deque|Queue|ArrayDeque|Arrays|Collections|Vector|Stack)$", owner):
-        return EQUAL if name in ("contains", "containsAll", "indexOf", "lastIndexOf", "remove", "removeAll", "retainAll", "copyOf", "deepEquals", "deepHashCode") else frozenset()
-    return frozenset() if name in ("size", "isEmpty", "values", "clear", "forEach", "iterator", "entrySet", "keySet", "getKey", "getValue", "stream") else EQUAL
 READS_ONLY = re.compile(
     r"^(get|is|has|contains|size|stream|iterator|values|keySet|entrySet|length|equals|hashCode|"
     r"toString|forEach|peek|first|last|indexOf|test|apply|accept|run|intValue|longValue|"
     r"floatValue|doubleValue|booleanValue|ordinal|name|charAt|compare|matcher|elements|nextElement)"
 )
-# Library types whose objects never change: a call on one makes another.
 FIXED = re.compile(
     r"^(com/mojang/serialization/(?!\w*Builder)|java/util/(regex/Pattern|UUID|Locale|Optional|function/)"
     r"|java/lang/(String|Integer|Long|Float|Double|Boolean|Class|Enum)$|org/slf4j/Logger$"
     r"|com/google/common/collect/Immutable\w+$)"
 )
-# opcode -> operand bytes; the variable ones are handled in `code`.
+
+# opcode -> operand bytes; the variable ones are handled in `Class.code`.
 SIZE = {}
 for _op in range(256):
     SIZE[_op] = 0
@@ -120,6 +112,96 @@ for _op in (17, 19, 20, 132, *range(153, 169), *range(178, 185), 187, 189, 192, 
 SIZE[197] = 3
 for _op in (185, 186, 200, 201):
     SIZE[_op] = 4
+
+
+def game(name: str) -> bool:
+    return name.startswith(
+        (
+            "net/minecraft/",
+            "com/mojang/blaze3d/",
+            "com/mojang/math/",
+            "com/mojang/renderpearl/",
+            "com/mojang/realmsclient/",
+        )
+    )
+
+
+def params(desc: str) -> list[str]:
+    return re.findall(r"\[*(?:L[^;]+;|[A-Z])", desc[1 : desc.index(")")])
+
+
+def prim_only(desc: str) -> bool:
+    return all(t in PRIMS for t in params(desc))
+
+
+def prim_or_string(desc: str) -> bool:
+    return all(t in PRIMS or t == "Ljava/lang/String;" for t in params(desc))
+
+
+def no_callback_external(owner: str, name: str, desc: str) -> bool:
+    """Short, pure-JDK allow-list of external calls proven never to call back into game/mod code.
+
+    Every family here is verified by `no_callback_external_allowlist_cannot_call_back` in
+    `crates/horizon-native-java/src/game_member_gate_tests.rs`.
+    """
+    if owner == "java/lang/Object":
+        return (name, desc) in {("<init>", "()V"), ("getClass", "()Ljava/lang/Class;")}
+    if owner == "java/lang/Record":
+        return (name, desc) == ("<init>", "()V")
+    if owner == "java/lang/Enum":
+        return (name, desc) in {
+            ("<init>", "(Ljava/lang/String;I)V"),
+            ("ordinal", "()I"),
+            ("name", "()Ljava/lang/String;"),
+            ("getDeclaringClass", "()Ljava/lang/Class;"),
+        }
+    if owner in ("java/lang/Math", "java/lang/StrictMath"):
+        return prim_only(desc)
+    if owner in BOXES:
+        return prim_or_string(desc)
+    if owner == "java/lang/String":
+        if (name, desc) == ("equals", "(Ljava/lang/Object;)Z"):
+            return True
+        if name in ("toLowerCase", "toUpperCase") and desc == "(Ljava/util/Locale;)Ljava/lang/String;":
+            return True
+        return prim_or_string(desc)
+    if owner in ("java/lang/StringBuilder", "java/lang/StringBuffer"):
+        if name in ("<init>", "append", "toString", "length", "charAt", "setLength"):
+            return prim_or_string(desc)
+        return False
+    if owner in STD_EXCEPTIONS:
+        return name == "<init>" and desc in ("()V", "(Ljava/lang/String;)V")
+    if owner == "java/lang/System":
+        return (name, desc) == ("arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V")
+    if owner == "java/lang/Class":
+        return (name, desc) in {
+            ("desiredAssertionStatus", "()Z"),
+            ("isInstance", "(Ljava/lang/Object;)Z"),
+            ("cast", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+            ("getName", "()Ljava/lang/String;"),
+            ("getSimpleName", "()Ljava/lang/String;"),
+        }
+    if owner == "java/util/Objects":
+        return (name, desc) in {
+            ("requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+            ("requireNonNull", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;"),
+            ("isNull", "(Ljava/lang/Object;)Z"),
+            ("nonNull", "(Ljava/lang/Object;)Z"),
+        }
+    if owner in OPT_CLASSES:
+        return name in (
+            "empty",
+            "of",
+            "ofNullable",
+            "isPresent",
+            "isEmpty",
+            "get",
+            "getAsInt",
+            "getAsLong",
+            "getAsDouble",
+            "orElse",
+        )
+    return False
 
 
 class Class:
@@ -177,6 +259,7 @@ class Class:
                     args = struct.unpack_from(f">{argc}H", data, p + 4)
                     p += 4 + 2 * argc
                     self.bootstraps.append((ref, args))
+        self.targets: set[int] | None = None
 
     def cls(self, i: int) -> str:
         return self.cp[self.cp[i][1]]
@@ -210,8 +293,7 @@ class Class:
         return out, at
 
     def code(self, attrs):
-        """`(offset, opcode, operand)` of a method, its branch flag, or `None`. Leaves where its
-        branches go in `targets`, or `None` there for one with a switch."""
+        """`(offset, opcode, operand)` of a method, its branch/handler flag, or `None`."""
         for name, start, _ in attrs:
             if name != "Code":
                 continue
@@ -258,22 +340,12 @@ class Class:
         return None, False
 
 
-def game(name: str) -> bool:
-    return name.startswith(("net/minecraft/", "com/mojang/blaze3d/", "com/mojang/math/", "com/mojang/renderpearl/", "com/mojang/realmsclient/"))
-
-
-def named(text: str) -> set[str]:
-    return {c for c in re.findall(r"L([\w/$]+)", text) if game(c)}
-
-
-def params(desc: str) -> list[str]:
-    return re.findall(r"\[*(?:L[^;]+;|[A-Z])", desc[1 : desc.index(")")])
-
-
 class World:
-    def __init__(self, jars):
+    def __init__(self, jars: list[str]):
         self.classes: dict[str, list[Class]] = {}
+        self.jar_digests: list[str] = []
         for jar in jars:
+            self.jar_digests.append(hashlib.sha256(Path(jar).read_bytes()).hexdigest())
             with zipfile.ZipFile(jar) as z:
                 for entry in z.namelist():
                     if entry.endswith(".class") and game(entry):
@@ -282,6 +354,7 @@ class World:
                         have = self.classes.setdefault(c.name, [])
                         if all(h.data != data for h in have):
                             have.append(c)
+        self.jar_digests.sort()
         self.below = defaultdict(set)
         for name, versions in self.classes.items():
             for c in versions:
@@ -291,19 +364,16 @@ class World:
         self.cones: dict[str, frozenset] = {}
         self.holds: dict[str, bool] = {}
         self.edges: dict = {}
-        self.sites = defaultdict(set)
-        # The call of the constructor above, of each constructor that makes no such object.
-        self.above: dict = {}
+        self.unknown: set = set()
+        self.has_code: set = set()
         self.writers = defaultdict(set)
         self.changers = defaultdict(set)
-        # Whether each store of a field by a method is of that method's own argument.
-        self.hands_over: dict = {}
         self.slices: dict = {}
         self.lists: dict = {}
         for name in self.classes:
             for c in self.classes[name]:
-                for key, (_flags, attrs) in c.methods.items():
-                    self.scan(c, key, attrs)
+                for key, (flags, attrs) in c.methods.items():
+                    self.scan(c, key, flags, attrs)
 
     def cone(self, name: str) -> frozenset:
         if name not in self.cones:
@@ -316,7 +386,7 @@ class World:
             self.cones[name] = frozenset(out)
         return self.cones[name]
 
-    def ups(self, name: str):
+    def ups(self, name: str) -> list[str]:
         out, todo = [], [name]
         while todo:
             x = todo.pop(0)
@@ -334,114 +404,29 @@ class World:
         """The game class that declares the member, or `None` for one outside the game."""
         return next((u for u in self.ups(owner) if self.declares(u, kind, key)), None)
 
-    def edge_of(self, ref, special: bool):
-        owner, name, desc, _ = ref
-        if owner.startswith("["):
-            return None
-        if not game(owner):
-            return None if owner.startswith(JDK) else ("x", owner, "", "")
-        where = self.resolve(owner, "methods", (name, desc))
-        if special:
-            return ("m", where or owner, name, desc)
-        return ("v", owner, name, desc)
-
-    def scan(self, c: Class, key, attrs):
-        me = ("m", c.name, *key)
-        code, branches = c.code(attrs)
-        edges = self.edges.setdefault(me, set())
-        if code is None:
-            return
-        types = named(key[1])
-        back: dict[str, set] = defaultdict(set)
-        wide: set = set()
-        for name, start, _ in attrs:
-            if name == "Signature":
-                types |= named(c.cp[struct.unpack_from(">H", c.data, start)[0]])
-        read_fields = set()
-        stores = made_above = False
-        changes = set()
-        arguments = self.arguments(c, key, code)
-        for at, (_pc, op, arg) in enumerate(code):
-            if op in (178, 179, 180, 181):
-                owner, name, desc, _ = c.ref(arg)
-                if not game(owner):
-                    continue
-                where = self.resolve(owner, "fields", (name, desc)) or owner
-                node = ("s" if op in (178, 179) else "f", where, name, desc)
-                types |= named(desc) | self.field_types(where, (name, desc))
-                if op in (178, 180):
-                    edges.add(node)
-                    read_fields.add(node)
-                else:
-                    self.writers[node].add(me)
-                    whole = at > 1 and code[at - 2][1] == 42 and code[at - 1][0] in arguments
-                    self.hands_over[node, me] = self.hands_over.get((node, me), True) and whole
-            elif op in (182, 183, 184, 185):
-                ref = c.ref(arg)
-                types |= named(ref[2])
-                if not game(ref[0]) and not (op == 183 and ref[1] != "<init>"):
-                    told = self.operand(c, code, at) if ref[1:3] in ONE_OPERAND else None
-                    if told is None:
-                        wide |= called_back(ref[0], ref[1])
-                    elif told and called_back(ref[0], ref[1]) & (EQUAL | TEXT):
-                        run = "hashCode" if ref[1] == "hashCode" else "toString"
-                        edges.add(("v", told, run, "()I" if run == "hashCode" else "()Ljava/lang/String;"))
-                if not game(ref[0]) and not READS_ONLY.match(ref[1]) and ref[1] != "<init>" and not FIXED.match(ref[0]):
-                    changes.add(f"L{ref[0]};")
-                special = op in (183, 184)
-                edge = self.edge_of(ref, special)
-                if edge:
-                    edges.add(edge)
-                    if op == 183 and key[0] == ref[1] == "<init>" and ref[0] == c.super:
-                        self.above.setdefault(me, set()).add(edge)
-            elif op == 186:
-                boot, nat = c.cp[arg][1:]
-                factory, args = c.bootstraps[boot]
-                types |= named(c.nat(nat)[1])
-                by = c.ref(c.cp[factory][2])[0]
-                made: set = set()
-                for a in args:
-                    made |= self.handle(c, a, types)
-                if key[0] in ("<init>", "<clinit>"):
-                    # Kept for later: whoever runs it is asked about it then.
-                    made = {("d", *e[1:]) if e[0] in "mv" else e for e in made}
-                if by == "java/lang/runtime/ObjectMethods":
-                    # A record's own method: that of each component.
-                    edges |= {e for e in made if e[0] != "v"}
-                    for e in made:
-                        for t in named(e[3]) | self.field_types(e[1], e[2:4]):
-                            back[t].add(c.nat(nat)[0])
-                    continue
-                edges |= made
-                if by == "java/lang/invoke/StringConcatFactory":
-                    for t in named(c.nat(nat)[1]):
-                        back[t].add("toString")
-            elif op in (192, 193, 187, 189):
-                name = c.cls(arg)
-                types |= {name} if game(name) else named(name)
-                if op == 187 and name == c.super:
-                    made_above = True
-            elif 79 <= op <= 86:
-                stores = True
-            elif op in (18, 19):
-                k = c.cp[arg]
-                if k[0] == 7 and game(c.cls(arg)):
-                    types.add(c.cls(arg))
-        for t in types:
-            back[t] |= wide
-        edges |= {("b", t, *sorted(names)) for t, names in back.items() if names}
-        for node in read_fields:
-            if node[3] in changes or (stores and node[3][0] == "["):
-                self.changers[node].add(me)
-        if made_above:
-            self.above.pop(me, None)
-        if key[0] == "<clinit>":
-            self.slice(c, code, branches)
+    def is_concrete_non_generic_game(self, name: str) -> bool:
+        if not game(name):
+            return False
+        if name not in self.holds:
+            self.holds[name] = any(
+                flags & 8 == 0
+                and any(
+                    attr == "Signature"
+                    and re.search(
+                        r"(^|[;<*+\-\[])T[^;<]+;",
+                        v.cp[struct.unpack_from(">H", v.data, start)[0]],
+                    )
+                    for attr, start, _ in attrs
+                )
+                for t in {u for low in self.cone(name) for u in self.ups(low)}
+                for v in self.classes.get(t, ())
+                for flags, attrs in v.fields.values()
+            )
+        return not self.holds[name]
 
     def operand(self, c: Class, code, at: int) -> str | None:
-        """The game class of what the instruction before a call hands it, `""` for a text, and
-        `None` when that is not told: a value of two origins, of an erased or a library type, or
-        of a class that holds values of a type parameter and may ask those in turn."""
+        """The game class of what the instruction before a call hands it, `""` for a `String`, or
+        `None` when that cannot be proved."""
         if not at or c.targets is None or code[at][0] in c.targets:
             return None
         _pc, op, arg = code[at - 1]
@@ -455,99 +440,210 @@ class World:
             return None
         if desc == "Ljava/lang/String;":
             return ""
-        name = desc[1:-1]
-        if desc[0] != "L" or not game(name):
+        if desc[0] != "L":
             return None
-        if name not in self.holds:
-            self.holds[name] = any(
-                flags & 8 == 0 and any(
-                    attr == "Signature" and re.search(r"(^|[;<*+\-\[])T[^;<]+;", v.cp[struct.unpack_from(">H", v.data, start)[0]])
-                    for attr, start, _ in attrs
-                )
-                for t in {u for low in self.cone(name) for u in self.ups(low)}
-                for v in self.classes.get(t, ())
-                for flags, attrs in v.fields.values()
-            )
-        return None if self.holds[name] else name
+        name = desc[1:-1]
+        return name if self.is_concrete_non_generic_game(name) else None
 
-    @staticmethod
-    def arguments(c: Class, key, code) -> set:
-        """Where a constructor loads an argument that it never stores over."""
-        if key[0] != "<init>":
-            return set()
-        slots, at = set(), 1
-        for t in params(key[1]):
-            slots.add(at)
-            at += 2 if t in ("J", "D") else 1
-        loads = {}
-        for pc, op, arg in code:
-            if 21 <= op <= 25:
-                loads[pc] = arg
-            elif 26 <= op <= 45:
-                loads[pc] = (op - 26) % 4
-            elif 54 <= op <= 58 or op == 132:
-                # `iinc` keeps its slot in the high byte.
-                slots.discard(arg >> 8 if op == 132 and arg > 255 else arg)
-            elif 59 <= op <= 78:
-                slots.discard((op - 59) % 4)
-        return {pc for pc, slot in loads.items() if slot in slots}
-
-    def handle(self, c: Class, a: int, types) -> set:
+    def handle(self, c: Class, a: int) -> tuple[set, bool]:
         k = c.cp[a]
         if k[0] != 15:
-            return set()
+            return set(), False
         ref = c.ref(k[2])
-        types |= named(ref[2])
         if k[1] in (1, 2, 3, 4):
             if not game(ref[0]):
-                return set()
+                if k[1] == 2 and (ref[0], ref[1], ref[2]) in FINAL_JDK_STATIC_FIELDS:
+                    return set(), False
+                return set(), True
             where = self.resolve(ref[0], "fields", ref[1:3]) or ref[0]
-            return {("s" if k[1] in (2, 4) else "f", where, *ref[1:3])}
-        edge = self.edge_of(ref, k[1] in (6, 7, 8))
-        return {edge} if edge else set()
+            return {("s" if k[1] in (2, 4) else "f", where, *ref[1:3])}, False
+        if not game(ref[0]):
+            if no_callback_external(ref[0], ref[1], ref[2]):
+                return set(), False
+            return set(), True
+        where = self.resolve(ref[0], "methods", (ref[1], ref[2]))
+        if k[1] in (6, 7, 8):
+            return {("m", where or ref[0], ref[1], ref[2])}, False
+        return {("v", ref[0], ref[1], ref[2])}, False
 
-    def field_types(self, owner, key) -> set[str]:
-        out = set()
-        for c in self.classes.get(owner, ()):
-            if key in c.fields:
-                for name, start, _ in c.fields[key][1]:
-                    if name == "Signature":
-                        out |= named(c.cp[struct.unpack_from(">H", c.data, start)[0]])
-        return out
+    def check_external(self, c: Class, code, at: int, ref) -> tuple[set, bool]:
+        owner, name, desc, _ = ref
+        if owner.startswith("["):
+            if (name, desc) == ("clone", "()Ljava/lang/Object;"):
+                return set(), False
+            return set(), True
+        if no_callback_external(owner, name, desc):
+            return set(), False
+        if (owner, name, desc) in {
+            ("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;"),
+            ("java/lang/StringBuilder", "append", "(Ljava/lang/Object;)Ljava/lang/StringBuilder;"),
+            ("java/lang/StringBuffer", "append", "(Ljava/lang/Object;)Ljava/lang/StringBuffer;"),
+        }:
+            told = self.operand(c, code, at)
+            if told == "":
+                return set(), False
+            if told:
+                return {("v", told, "toString", "()Ljava/lang/String;")}, False
+        return set(), True
 
-    def slice(self, c: Class, code, branches):
-        """What an initializer calls for each static field it stores before its first branch.
-        After it, a field stands for the whole initializer."""
+    def check_indy(self, c: Class, arg: int) -> tuple[set, bool]:
+        boot, nat = c.cp[arg][1:]
+        factory, args = c.bootstraps[boot]
+        by_owner, by_name, _, _ = c.ref(c.cp[factory][2])
+        nat_name, nat_desc = c.nat(nat)
+        if by_owner == "java/lang/invoke/LambdaMetafactory":
+            made = set()
+            for a in args:
+                e, unk = self.handle(c, a)
+                if unk:
+                    return set(), True
+                made |= e
+            return made, False
+        if by_owner == "java/lang/invoke/StringConcatFactory":
+            made = set()
+            for t in params(nat_desc):
+                if t in PRIMS or t == "Ljava/lang/String;":
+                    continue
+                if t[0] == "L" and self.is_concrete_non_generic_game(t[1:-1]):
+                    made.add(("v", t[1:-1], "toString", "()Ljava/lang/String;"))
+                else:
+                    return set(), True
+            return made, False
+        if by_owner == "java/lang/runtime/ObjectMethods":
+            made = set()
+            for a in args:
+                e, unk = self.handle(c, a)
+                if unk:
+                    return set(), True
+                made |= e
+            for e in list(made):
+                if e[0] in ("f", "s"):
+                    t = e[3]
+                    if t in PRIMS or t == "Ljava/lang/String;":
+                        continue
+                    if t[0] == "L" and self.is_concrete_non_generic_game(t[1:-1]):
+                        if nat_name == "equals":
+                            made.add(("v", t[1:-1], "equals", "(Ljava/lang/Object;)Z"))
+                        elif nat_name == "hashCode":
+                            made.add(("v", t[1:-1], "hashCode", "()I"))
+                        elif nat_name == "toString":
+                            made.add(("v", t[1:-1], "toString", "()Ljava/lang/String;"))
+                        else:
+                            return set(), True
+                    else:
+                        return set(), True
+            return made, False
+        if by_owner == "java/lang/runtime/SwitchBootstraps" and by_name in ("typeSwitch", "enumSwitch"):
+            return set(), False
+        return set(), True
+
+    def scan(self, c: Class, key, flags: int, attrs):
+        me = ("m", c.name, *key)
+        if flags & 0x100:  # ACC_NATIVE
+            self.unknown.add(me)
+            return
+        code, branches = c.code(attrs)
+        edges = self.edges.setdefault(me, set())
+        if code is None:
+            return
+        self.has_code.add(me)
+        read_fields = set()
+        stores = False
+        changes = set()
+        for at, (_pc, op, arg) in enumerate(code):
+            if op in (178, 179, 180, 181):
+                owner, name, desc, _ = c.ref(arg)
+                if not game(owner):
+                    if op == 178 and (owner, name, desc) in FINAL_JDK_STATIC_FIELDS:
+                        continue
+                    self.unknown.add(me)
+                    continue
+                where = self.resolve(owner, "fields", (name, desc)) or owner
+                node = ("s" if op in (178, 179) else "f", where, name, desc)
+                if op in (178, 180):
+                    edges.add(node)
+                    read_fields.add(node)
+                else:
+                    self.writers[node].add(me)
+            elif op in (182, 183, 184, 185):
+                ref = c.ref(arg)
+                if not game(ref[0]):
+                    ext_edges, unk = self.check_external(c, code, at, ref)
+                    if unk:
+                        self.unknown.add(me)
+                    else:
+                        edges |= ext_edges
+                    if not READS_ONLY.match(ref[1]) and ref[1] != "<init>" and not FIXED.match(ref[0]):
+                        changes.add(f"L{ref[0]};")
+                else:
+                    where = self.resolve(ref[0], "methods", (ref[1], ref[2]))
+                    if op in (183, 184):
+                        edges.add(("m", where or ref[0], ref[1], ref[2]))
+                    else:
+                        edges.add(("v", ref[0], ref[1], ref[2]))
+            elif op == 186:
+                made, unk = self.check_indy(c, arg)
+                if unk:
+                    self.unknown.add(me)
+                else:
+                    edges |= made
+            elif 79 <= op <= 86:
+                stores = True
+            elif op in (18, 19, 20):
+                k = c.cp[arg]
+                if k[0] in (15, 17):
+                    self.unknown.add(me)
+        for node in read_fields:
+            if node[3] in changes or (stores and node[3][0] == "["):
+                self.changers[node].add(me)
+        if key[0] == "<clinit>" and not branches and len(self.classes[c.name]) == 1:
+            self.slice(c, code)
+
+    def slice(self, c: Class, code):
+        """Straight-line dataflow slice of a single-version, branchless `<clinit>`.
+
+        Aborts (leaving every static field of `c` to walk `<clinit>` whole) on any branch,
+        exception handler, foreign `putstatic`, repeated `putstatic` to the same field, or
+        unrecognized opcode. Any unknown external call or field access marks the value with
+        `UNKNOWN_EDGE` so the static field becomes `u`.
+        """
         stack: list[set] = []
         local: dict[int, set] = {}
+        written: dict = {}
 
-        def pop(n):
+        def pop(n: int):
             out = [stack.pop() for _ in range(n)]
             return out[::-1]
 
-        def width(t):
+        def width(t: str) -> int:
             return 2 if t in "JD" else 1
 
         try:
-            for _pc, op, arg in code:
+            for at, (_pc, op, arg) in enumerate(code):
                 if 153 <= op <= 171 or op in (198, 199, 200, 201):
-                    break
-                if op in (0, 190, 191, 192, 193, 194, 195, 177) or 145 <= op <= 147 or op in (116, 118, 134, 139, 117, 119, 138, 143):
+                    raise IndexError
+                if (
+                    op in (0, 190, 191, 192, 193, 194, 195, 177)
+                    or 145 <= op <= 147
+                    or op in (116, 118, 134, 139, 117, 119, 138, 143)
+                ):
                     if op in (194, 195, 191):
                         pop(1)
-                    if op == 193 or op == 190:
+                    if op in (193, 190):
                         stack[-1] = set(stack[-1])
-                elif op in (133, 135, 140, 141):  # to a wider value
+                elif op in (133, 135, 140, 141):
                     stack.append(stack[-1])
                 elif op in (136, 137, 142, 144):
                     pop(1)
                 elif op in (9, 10, 14, 15, 20):
                     v: set = set()
+                    if op == 20 and c.cp[arg][0] in (15, 17):
+                        v.add(UNKNOWN_EDGE)
                     stack += [v, v]
                 elif op <= 19:
                     v = set()
-                    if op in (18, 19) and c.cp[arg][0] == 7:
-                        pass
+                    if op in (18, 19) and c.cp[arg][0] in (15, 17):
+                        v.add(UNKNOWN_EDGE)
                     stack.append(v)
                 elif 21 <= op <= 53:
                     if op in (21, 23, 25) or 26 <= op <= 29 or 34 <= op <= 37 or 42 <= op <= 45:
@@ -597,35 +693,59 @@ class World:
                     pass
                 elif op == 178:
                     owner, name, desc, _ = c.ref(arg)
-                    where = self.resolve(owner, "fields", (name, desc)) or owner
-                    v = self.slices.get(("s", where, name, desc)) if where == c.name else None
-                    if v is None:
-                        v = {("s", where, name, desc)} if game(where) else set()
+                    if not game(owner):
+                        v = set() if (owner, name, desc) in FINAL_JDK_STATIC_FIELDS else {UNKNOWN_EDGE}
+                    else:
+                        where = self.resolve(owner, "fields", (name, desc)) or owner
+                        v = written.get(("s", where, name, desc)) if where == c.name else None
+                        if v is None:
+                            v = {("s", where, name, desc)}
                     stack += [v] * width(desc)
                 elif op == 179:
                     owner, name, desc, _ = c.ref(arg)
-                    v = pop(width(desc))[0]
-                    self.slices[("s", c.name, name, desc)] = v
+                    if owner != c.name:
+                        raise IndexError
+                    slot_key = ("s", c.name, name, desc)
+                    if slot_key in written:
+                        raise IndexError
+                    written[slot_key] = pop(width(desc))[0]
                 elif op == 180:
+                    owner, name, desc, _ = c.ref(arg)
                     v = pop(1)[0]
-                    stack += [v] * width(c.ref(arg)[2])
+                    if game(owner):
+                        where = self.resolve(owner, "fields", (name, desc)) or owner
+                        v = v | {("f", where, name, desc)}
+                    else:
+                        v = v | {UNKNOWN_EDGE}
+                    stack += [v] * width(desc)
                 elif op == 181:
-                    desc = c.ref(arg)[2]
+                    owner, name, desc, _ = c.ref(arg)
                     v = pop(width(desc))[0]
-                    pop(1)[0].update(v)
+                    recv = pop(1)[0]
+                    recv.update(v)
+                    if not game(owner):
+                        recv.add(UNKNOWN_EDGE)
                 elif op in (182, 183, 184, 185, 186):
                     if op == 186:
-                        boot, nat = c.cp[arg][1:]
-                        name, desc = c.nat(nat)
-                        edge = set()
-                        for a in c.bootstraps[boot][1]:
-                            for e in self.handle(c, a, set()):
-                                edge.add(("d", *e[1:]) if e[0] in "mv" else e)
+                        _boot, nat = c.cp[arg][1:]
+                        _name, desc = c.nat(nat)
+                        edge, unk = self.check_indy(c, arg)
+                        if unk:
+                            edge = {UNKNOWN_EDGE}
                     else:
                         ref = c.ref(arg)
-                        name, desc = ref[1], ref[2]
-                        e = self.edge_of(ref, op in (183, 184))
-                        edge = {e} if e else set()
+                        _name, desc = ref[1], ref[2]
+                        if not game(ref[0]):
+                            edge, unk = self.check_external(c, code, at, ref)
+                            if unk:
+                                edge = {UNKNOWN_EDGE}
+                        else:
+                            where = self.resolve(ref[0], "methods", (ref[1], ref[2]))
+                            edge = (
+                                {("m", where or ref[0], ref[1], ref[2])}
+                                if op in (183, 184)
+                                else {("v", ref[0], ref[1], ref[2])}
+                            )
                     used = pop(sum(width(t) for t in params(desc)))
                     if op not in (184, 186):
                         used = pop(1) + used
@@ -641,138 +761,65 @@ class World:
                     if op != 187:
                         pop(1)
                     stack.append(set())
-                elif op == 197:
-                    raise IndexError
                 else:
                     raise IndexError
+            self.slices.update(written)
         except (IndexError, KeyError):
-            for key in [k for k in self.slices if k[1] == c.name]:
-                del self.slices[key]
+            pass
 
     def constant(self, node) -> bool:
-        """A static field with a `ConstantValue`: a reader has the value in its own code."""
         return any(
             node[2:] in c.fields and any(a[0] == "ConstantValue" for a in c.fields[node[2:]][1])
             for c in self.classes.get(node[1], ())
         )
 
-    def plain_object(self, e) -> bool:
-        """Whether an edge constructs an object that is asked by rows of the game alone: no argument
-        is an array or a codec, and one of an interface or of a library type goes to a class that
-        is itself of no library type. What the constructor does is then a question about the
-        object's members, which have their own rows. It cannot change which object it is."""
-        if e[0] != "m" or e[2] != "<init>":
-            return False
-        ups = self.ups(e[1])
-        supers = {u for t in ups for c in self.classes[t] for u in [c.super, *c.interfaces] if u}
-        if any("Codec" in u for u in supers | set(ups)):
-            return False
-        own = all(game(u) or u in ("java/lang/Object", "java/lang/Record", "java/lang/Enum") for u in supers)
-        for t in params(e[3]):
-            if t[0] == "[" or "Codec" in t:
-                return False
-            if not own and t[0] == "L" and t[1:-1] not in ("java/lang/String", "com/mojang/serialization/Lifecycle"):
-                versions = self.classes.get(t[1:-1], ())
-                if not versions or any(c.flags & 0x200 for c in versions):
-                    return False
-        return True
-
     def next(self, node) -> set:
-        """The edges of a node, as nodes."""
         kind = node[0]
         if kind == "m":
-            out = set()
-            for e in self.edges.get(node, ()):
-                if e[0] == "b":
-                    for k in IDENTITY:
-                        where = self.resolve(e[1], "methods", k) if k[0] in e[2:] else None
-                        if where:
-                            out.add(("m", where, *k))
-                    for low in self.cone(e[1]):
-                        for c in self.classes.get(low, ()):
-                            out |= {
-                                ("m", low, *k)
-                                for k in c.methods
-                                if k[0] in e[2:] and (k in IDENTITY or k[0] in (ORDER, "compare"))
-                            }
-                else:
-                    out.add(e)
-            return out
+            return set(self.edges.get(node, ()))
         if kind == "v":
             _, owner, name, desc = node
             out = set()
             where = self.resolve(owner, "methods", (name, desc))
             if where:
                 out.add(("m", where, name, desc))
-            over = {low for low in self.cone(owner) if self.declares(low, "methods", (name, desc))}
-            over.discard(where)
-            for low in over:
-                if len(over) > MANY:
-                    out |= self.shallow(("m", low, name, desc))
-                else:
+            for low in self.cone(owner):
+                if low != where and self.declares(low, "methods", (name, desc)):
                     out.add(("m", low, name, desc))
+            if (name, desc) not in IDENTITY and not any(m in self.has_code for m in out):
+                return {UNKNOWN_EDGE}
             return out
         if kind == "a":
             made = ("m", *node[1:])
-            return {
-                ("a", low, *k)
-                for low in self.cone(node[1])
-                for c in self.classes.get(low, ())
-                for k in c.methods
-                if k[0] == "<init>" and made in self.edges.get(("m", low, *k), ())
-            } - {node}
-        if kind == "i":
-            return self.shallow(("m", *node[1:]))
+            out = set()
+            for low in self.cone(node[1]):
+                for c in self.classes.get(low, ()):
+                    for k in c.methods:
+                        if k[0] == "<init>" and made in self.edges.get(("m", low, *k), ()):
+                            if ("a", low, *k) != node:
+                                out.add(("a", low, *k))
+                                out.add(("m", low, *k))
+            return out
         if kind == "f":
             return self.stored(node)
         if kind == "s":
-            # `$assertionsDisabled` is javac's, and the JVM's flags decide it.
             if self.constant(node) or node[2] == "$assertionsDisabled":
                 return set()
             if node in self.slices:
                 out = {w for w in self.stored(node) if w[2] != "<clinit>"}
                 if ("m", node[1], "<clinit>", "()V") in self.changers[node]:
-                    out.add(("d", node[1], "<clinit>", "()V"))
-                for e in self.slices[node]:
-                    if self.plain_object(e):
-                        continue
-                    calls = {e} if e[0] == "m" and e[2] != "<init>" else self.next(e) if e[0] == "v" else set()
-                    if calls:
-                        for t in calls:
-                            out |= {x for x in self.shallow(t) if not self.plain_object(("m", *x[1:]))}
-                    elif e[0] == "v":
-                        pass
-                    else:
-                        out.add(e)
+                    out.add(("m", node[1], "<clinit>", "()V"))
+                out |= self.slices[node]
                 return out
             return self.stored(node)
         return set()
 
     def stored(self, node) -> set:
-        """What stores a field, or changes what it holds. A constructor is asked about in full, but
-        for its call of the one above it.
-        Any other method, an initializer included, may do a great deal besides: it is asked
-        about itself, and so is each method it calls, and no more."""
         out = set()
         for w in self.writers[node] | self.changers[node]:
+            out.add(w)
             if w[2] == "<init>":
                 out.add(("a", *w[1:]))
-                if w in self.changers[node] or not self.hands_over[node, w]:
-                    # What the constructor above stored, the field's own value can only come from by
-                    # a field that has a row.
-                    out.add(("d", *w[1:]))
-                    out |= self.next(("m", *w[1:])) - self.above.get(w, set())
-            elif w[2] == "<clinit>":
-                out.add(("i", *w[1:]))
-            else:
-                out |= self.shallow(w)
-        return out
-
-    def shallow(self, m) -> set:
-        out = {("d", *m[1:])}
-        for e in self.edges.get(("m", *m[1:]), ()):
-            if e[0] in "mvd":
-                out.add(("d", *e[1:]))
         return out
 
     def letter(self, node) -> str:
@@ -786,7 +833,14 @@ class World:
     def closure(self, root, cap: int):
         seen, todo = {root}, [root]
         while todo:
-            for y in self.edge_list(todo.pop()):
+            x = todo.pop()
+            if x == UNKNOWN_EDGE or x in self.unknown:
+                return None
+            if x[0] == "a" and ("m", *x[1:]) in self.unknown:
+                return None
+            for y in self.edge_list(x):
+                if y == UNKNOWN_EDGE or y in self.unknown:
+                    return None
                 if y not in seen:
                     seen.add(y)
                     todo.append(y)
@@ -800,9 +854,9 @@ class World:
         return self.lists[node]
 
 
-def rows(w: World, sources: list[Path]) -> str:
+def rows(w: World, sources: list[Path], version: str) -> str:
     """The table: every static field of a class the sources name, and every other member of one by a
-    name they name, whose closure has at most `CAP` nodes."""
+    name they name, whose whole closure is known and has at most `CAP` nodes."""
     text = "".join(
         f.read_text(errors="replace") for d in sources for f in sorted(d.rglob("*.rs"))
     )
@@ -832,7 +886,6 @@ def rows(w: World, sources: list[Path]) -> str:
                     else:
                         keep |= found
         for key in IDENTITY:
-            # `Object`'s own, where no game class above declares it.
             if w.resolve(owner, "methods", key) is None:
                 found = w.closure(("v", owner, *key), CAP)
                 if found is None:
@@ -848,14 +901,25 @@ def rows(w: World, sources: list[Path]) -> str:
         classes.update(w.ups(name))
     order = sorted(classes)
     at = {c: i for i, c in enumerate(order)}
-    out = ["# Written by tools/generate_game_member_runs.py from 26.3's jars. Names and edges only.", f"classes {len(order)}"]
+    out = [
+        f"# Written by tools/generate_game_member_runs.py from {version}'s jars. Names, digests and edges only.",
+        f"version {version}",
+        f"jars {' '.join(w.jar_digests)}",
+        f"classes {len(order)}",
+    ]
     last = ""
     for name in order:
         same = 0
         while same < min(len(name), len(last)) and name[same] == last[same]:
             same += 1
-        ups = sorted({at[u] for c in w.classes.get(name, ()) for u in [c.super, *c.interfaces] if u in at})
-        out.append(f"{same} {name[same:]} {','.join(map(str, ups)) if name in w.classes else 'x'}{'i' if any(c.flags & 0x200 for c in w.classes.get(name, ())) else ''}{'*' if name in owners else ''}")
+        ups = sorted(
+            {at[u] for c in w.classes.get(name, ()) for u in [c.super, *c.interfaces] if u in at}
+        )
+        out.append(
+            f"{same} {name[same:]} {','.join(map(str, ups)) if name in w.classes else 'x'}"
+            f"{'i' if any(c.flags & 0x200 for c in w.classes.get(name, ())) else ''}"
+            f"{'*' if name in owners else ''}"
+        )
         last = name
     words = sorted({n[2] for n in keep} | {n[3] for n in keep})
     word = {t: i for i, t in enumerate(words)}
@@ -876,9 +940,10 @@ def main():
     p.add_argument("--jar", action="append", required=True)
     p.add_argument("--sources", action="append", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--version", default="26.3")
     p.add_argument("--check", action="store_true")
     a = p.parse_args()
-    table = rows(World(a.jar), a.sources)
+    table = rows(World(a.jar), a.sources, a.version)
     if a.check:
         if a.output.read_text() != table:
             sys.exit(f"{a.output} is not what these jars and sources give")

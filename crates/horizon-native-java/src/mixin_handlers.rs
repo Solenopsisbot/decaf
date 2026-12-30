@@ -682,15 +682,17 @@ fn derived_name(method: &str, prefixes: &[&str]) -> Option<String> {
 /// the target's member of that name. Mixin tries the name and then each of the `aliases`
 /// (`TargetClassContext.findAliasedField`, sponge-mixin 0.17.5), and takes a `prefix`, `shadow$`
 /// unless it is given, off a method. Which one the target has is the game's to say.
-fn other_names(name: &str, tags: &[Annotation]) -> Option<Vec<String>> {
-    let tag = tags.iter().find(|a| a.descriptor.as_str() == SHADOW)?;
+fn other_names(name: &str, tags: &[Annotation]) -> Result<Option<Vec<String>>, &'static str> {
+    let Some(tag) = tags.iter().find(|a| a.descriptor.as_str() == SHADOW) else {
+        return Ok(None);
+    };
     let aliases = match tag.values.get("aliases") {
         None => Vec::new(),
-        // One that cannot be read may be any name: it still makes the shadow uncertain.
-        value => strings(value).unwrap_or_else(|| vec![String::new()]),
+        // One that cannot be read may be any name: mark the Mixin opaque rather than guessing.
+        value => strings(value).ok_or("unreadable @Shadow aliases")?,
     };
     let prefixed = tag.values.contains_key("prefix") || name.starts_with("shadow$");
-    (prefixed || !aliases.is_empty()).then_some(aliases)
+    Ok((prefixed || !aliases.is_empty()).then_some(aliases))
 }
 
 fn tagged(tags: &[Annotation], descriptor: &str) -> bool {
@@ -941,7 +943,14 @@ impl Walk<'_, '_> {
             let tags = fields.get(&format!("{}|{}", field.name, field.descriptor));
             let key = (field.name.to_string(), field.descriptor.to_string());
             if has(tags, SHADOW) {
-                let aliases = tags.and_then(|tags| other_names(&field.name, tags));
+                let aliases = match tags.map(|tags| other_names(&field.name, tags)) {
+                    Some(Ok(aliases)) => aliases,
+                    Some(Err(why)) => {
+                        summary.opaque = Some(why.into());
+                        None
+                    }
+                    None => None,
+                };
                 if let Some(aliases) = &aliases {
                     renamed.insert(key.clone());
                     if has(tags, MUTABLE) {
@@ -961,8 +970,15 @@ impl Walk<'_, '_> {
                 && tagged(tags, SHADOW)
             {
                 let key = (method.name.to_string(), method.descriptor.to_string());
-                if other_names(&method.name, tags).is_some() {
-                    renamed.insert(key.clone());
+                match other_names(&method.name, tags) {
+                    Ok(Some(_)) => {
+                        renamed.insert(key.clone());
+                    }
+                    Err(why) => {
+                        summary.opaque = Some(why.into());
+                        renamed.insert(key.clone());
+                    }
+                    Ok(None) => {}
                 }
                 self.shadows.insert(key);
             }

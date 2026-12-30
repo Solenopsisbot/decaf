@@ -50,10 +50,9 @@ impl State {
         ) else {
             return Ok(None);
         };
-        let read = Arc::clone(self.route(id)?);
-        if !self.backend.admits(&read, None) {
+        let Some(read) = self.admit_route(id, None)? else {
             return Ok(None);
-        }
+        };
         let value = self.backend.dispatch(&read, None, &[], &[])?;
         if matches!(&value,Value::Host(h) if h.kind()==HostKind::OpaqueCodec && h.class()==Some("com/mojang/serialization/Codec$2") && h.canonical() && self.backend.host().is_strongly_reachable_handle(h))
         {

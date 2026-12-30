@@ -488,6 +488,9 @@ pub(crate) fn prepare_fabric_with_config(
     if let Some(version) = launch.game_version {
         host = host.with_game_version(version);
     }
+    if let Some(game_jar) = game_jar {
+        host = host.with_game_jar_sha256(game_jar);
+    }
     Ok(Prepared {
         start_deadline: None,
         progress: Arc::default(),
