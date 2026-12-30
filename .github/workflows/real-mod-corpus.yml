@@ -40,6 +40,7 @@ concurrency:
 env:
   # Ephemeral runners never reuse [profile.fast]'s incremental dep graphs.
   CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: -C link-arg=-fuse-ld=mold
 jobs:
   corpus:
     runs-on: ubuntu-latest
@@ -55,6 +56,10 @@ jobs:
           java-version: '25'
       - name: Install Rust toolchain
         run: rustup toolchain install stable --profile minimal
+      - name: Install mold linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: real-mod-corpus

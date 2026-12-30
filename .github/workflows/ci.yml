@@ -29,6 +29,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  RUSTFLAGS: -C link-arg=-fuse-ld=mold
 
 jobs:
   gates:
@@ -60,6 +61,10 @@ jobs:
           java-version: '25'
       - name: Install Rust toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Install mold linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
       - uses: Swatinem/rust-cache@v2
         with:
           env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_INCREMENTAL
@@ -132,6 +137,10 @@ jobs:
           java-version: '25'
       - name: Install Rust toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Install mold linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: mod
