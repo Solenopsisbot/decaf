@@ -254,8 +254,9 @@ def compare(report, kept, runs, table=None, more=(), keys=None, started=None, ru
         [folder(run / "game") for run in runs_started],
     )
     left_out = [path.with_name("left-out.sha256") for path in (kept, *(run / "game" for run in runs))]
-    if left_out[0].exists():
-        result["left_out"] = compare_left_out(left_out[0], [path for path in left_out[1:] if path.exists()])
+    recorded = [path for path in left_out[1:] if path.exists()]
+    if left_out[0].exists() and recorded:
+        result["left_out"] = compare_left_out(left_out[0], recorded)
     result["reported_digests_wrong"] = reported_files_agree(report, files)
     result["eula_untouched"] = report.get("eula_untouched")
     result["equal"] = (
@@ -284,7 +285,8 @@ def summary(result):
         f"{len(varied)} differ as real launches do, {len(f['kept'])} kept from the launch before, {len(f['logs'])} logs not compared, "
         f"{len(f['after_the_stop'])} written after the stop, {len(f['different'])} different"
         + (f"; {result['left_out']['files']} files of .fabric, libraries, versions and mods, "
-           f"{len(result['left_out']['different'])} different" if "left_out" in result else "")
+           f"{len(result['left_out']['different'])} different" if "left_out" in result
+           else "; .fabric, libraries, versions and mods not compared")
     )
 
 

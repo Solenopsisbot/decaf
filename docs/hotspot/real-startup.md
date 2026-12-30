@@ -62,6 +62,7 @@ It is a fact about the class the JVM holds, not a filter on what it does:
 * Nothing leads to the code after that any more. The class file writer replaces such code with `nop`, so the defined
   class **does not contain it**. Decaf then reads the result back: no instruction of `main` may name the settings, `Eula`,
   the services lookup, `Services`, the world storage or a server class (`GAME.after`). One that does refuses the launch.
+* `main`'s table of local variable names, which only a debugger reads, goes with it.
 * Before that, a walk over every branch, switch and exception handler of the original code checks that nothing reaches
   those classes past the stop, for example a handler a Mixin adds (`Patch.main`).
 * `Gate.stop` is a native that never returns, neither normally nor by an exception. If it did, the `throw` is next, and
@@ -139,8 +140,8 @@ thrown), `failed`, `timing`, `verdict`. Fields that describe models are `null` a
 * `returned_before_first_failure`: the honest number. Real Fabric aborts at the first stage with a failure.
 * `registries`: for every registry its size and the SHA-256 of its keys, in the registry's own order and sorted, read from
   the frozen registry objects. `DECAF_REAL_REGISTRY_KEYS=<file>` also writes every key.
-* `files_at_stop` and `files` (after the shutdown hooks): what was created, changed or deleted in the game folder, with
-  digests. `eula.txt` is never opened, only looked up; `eula_untouched` says it is as it was.
+* `files_at_stop` and `files` (after the shutdown hooks): what was created, changed, rewritten with the same content,
+  deleted, or only touched (a link or a rename: same size and time of writing) in the game folder, with digests. `eula.txt` is never opened, only looked up; `eula_untouched` says it is as it was.
 * `at_stop`: resident memory, heap used and committed, threads, the main thread's stack. `classes`: loaded classes by source.
 * `decaf_changes`: the two changed classes, and what is left and cut of the game's `main`.
 
@@ -150,8 +151,9 @@ thrown), `failed`, `timing`, `verdict`. Fields that describe models are `null` a
 Java agent. It excuses nothing by name: it finds what real launches do differently **among themselves**, and Decaf's may
 differ in the same way and no other. A file counts only when it differs in a date, a random id or the order of the same
 words, and real launches differ in that file in that way. A registry in another order counts only when real launches vary
-in it and every key they all keep in place is in that place. The reason for both is the JDK's `Set.of` and `Map.of`, whose
-order is random in every JVM, and a few mods that register or save in that order.
+in it and every key they all keep in place is in that place. The report names each such file and registry.
+Two things of the JDK make the order: `Set.of` and `Map.of` have a random order in every JVM, and a `HashMap` or `HashSet`
+of objects without a `hashCode` of their own is ordered by identity hash. A few mods register or save in such an order.
 
 Log files are not compared: they are full of times. `server.properties` and `eula.txt` are written by the real server after
 the stop and are absent here.

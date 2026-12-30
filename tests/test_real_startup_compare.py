@@ -184,11 +184,13 @@ class CompareTest(unittest.TestCase):
             write(self.root / folder, {"left-out.sha256": "".join(f"{d * 64}  ./{n}\n" for n, d in rows)})
 
         self.assertNotIn("left_out", self.run_it())
-        record("one", [(".fabric/a.jar", "1"), ("libraries/b.jar", "2")])
         ours = self.root / "ours"
         ours.mkdir()
         (self.root / "kept").rename(ours / "kept")
         runs = [self.root / "one", self.root / "two"]
+        record("ours", [(".fabric/a.jar", "1")])
+        self.assertNotIn("left_out", compare.compare(self.report, ours / "kept", runs), "nothing to compare with")
+        record("one", [(".fabric/a.jar", "1"), ("libraries/b.jar", "2")])
         for rows, different in (
             ([(".fabric/a.jar", "1"), ("libraries/b.jar", "2")], []),
             ([(".fabric/a.jar", "3")], [".fabric/a.jar", "libraries/b.jar"]),
