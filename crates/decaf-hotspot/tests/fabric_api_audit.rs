@@ -5421,6 +5421,23 @@ fn an_items_own_register_blocks_runs_when_it_is_registered() {
         "{calls:?}"
     );
 
+    // Registering a BlockItem into any registry other than BuiltInRegistries.ITEM must NOT
+    // invoke registerBlocks (Fabric's BlockItemTracker listens to BuiltInRegistries.ITEM only).
+    let other_registry = run(r#"
+        Seeds seeds = new Seeds() {
+            @Override void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {
+                throw new AssertionError("registerBlocks must not run for a non-item registry");
+            }
+        };
+        @SuppressWarnings("unchecked")
+        var other = (net.minecraft.core.Registry<Object>) (Object) BuiltInRegistries.SOUND_EVENT;
+        Registry.register(other, Identifier.fromNamespaceAndPath("entityprobe", "not_an_item"), seeds);
+        if (!RAN.isEmpty()) throw new AssertionError(RAN);
+        melon();
+    "#);
+    assert_eq!(probe_results(&other_registry), [true], "{other_registry}");
+    assert_eq!(other_registry["failed"], json!([]), "{other_registry}");
+
     // The game's exception is the mod's own.
     let thrown = run(r#"
         try {

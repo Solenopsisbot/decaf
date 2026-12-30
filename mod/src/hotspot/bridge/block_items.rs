@@ -221,7 +221,7 @@ impl State {
         answer: &Value,
     ) -> Result<Option<Registration>, Fail> {
         let counted = super::placeholder_call(answer).is_some();
-        self.doubt_rows_of(env, args, !counted)?;
+        self.doubt_rows_of(env, route, receiver, args, !counted)?;
         if counted {
             return Ok(None);
         }

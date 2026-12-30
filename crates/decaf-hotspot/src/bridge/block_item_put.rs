@@ -118,13 +118,44 @@ pub(super) fn write_rows(env: &mut JNIEnv) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Which registry a registration call targets, for Fabric's `BlockItemTracker` (which
+/// listens exclusively to `BuiltInRegistries.ITEM` in `fabric-registry-sync-v0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistrationTarget {
+    ItemRegistry,
+    OtherRegistry,
+    Unknown,
+}
+
+fn target_registry(route: &Route, receiver: Option<&Value>, args: &[Value]) -> RegistrationTarget {
+    let registry = match (route.kind, receiver) {
+        (RouteKind::Static, None) if route.member.owner == "net/minecraft/core/Registry" => {
+            args.first()
+        }
+        (RouteKind::Virtual, Some(r)) if route.member.owner != "net/minecraft/core/Registry" => {
+            Some(r)
+        }
+        _ => None,
+    };
+    match registry {
+        Some(Value::Host(handle)) if handle.kind() == HostKind::Registry => {
+            match handle.key().get(1..) {
+                Some("minecraft:item") if handle.canonical() => RegistrationTarget::ItemRegistry,
+                Some(id) if id != "minecraft:item" => RegistrationTarget::OtherRegistry,
+                _ => RegistrationTarget::Unknown,
+            }
+        }
+        _ => RegistrationTarget::Unknown,
+    }
+}
+
 /// Whether every row the method wrote is known.
 fn write_rows_of(env: &mut JNIEnv, item: &GlobalRef) -> Result<bool, Fail> {
     let map = env
         .call_static_method(ROWS, "create", "()Ljava/lang/Object;", &[])?
         .l()?;
     let operands = [JValue::Object(&map), JValue::Object(item.as_obj())];
-    env.call_method(item, ROW_METHODS[0].0, ROW_METHODS[0].1, &operands)?;
+    mod_call(|| env.call_method(item, ROW_METHODS[0].0, ROW_METHODS[0].1, &operands))?;
     Ok(!env.call_method(&map, "refused", "()Z", &[])?.z()?)
 }
 
@@ -150,12 +181,24 @@ impl State {
     /// Before the answer of a registration with the operands `args` goes back to the mod: an item
     /// that may write other rows ([`writes_own_rows`]) is left for [`write_rows`], or the host
     /// gives up vanilla's rows. `registered`: the host recorded the registration.
+    ///
+    /// Fabric's `BlockItemTracker` listens exclusively to `BuiltInRegistries.ITEM`. Registrations
+    /// into any other known registry do not run `registerBlocks` and do not affect `Item.BY_BLOCK`.
+    /// When the target registry is unknown/counted, `registerBlocks` is never run speculatively,
+    /// and vanilla block-item rows are doubted conservatively.
     pub(super) fn doubt_rows_of(
         &mut self,
         env: &mut JNIEnv,
+        route: &Route,
+        receiver: Option<&Value>,
         args: &[Value],
         registered: bool,
     ) -> Result<(), Fail> {
+        let target = target_registry(route, receiver, args);
+        if target == RegistrationTarget::OtherRegistry {
+            return Ok(());
+        }
+        let run_tracker = target == RegistrationTarget::ItemRegistry && registered;
         for arg in args.iter().filter(|arg| java_allocated(arg)) {
             let Some(id) = self.handles.id(arg) else {
                 self.backend.host().doubt_vanilla_block_items();
@@ -165,7 +208,7 @@ impl State {
             if object.is_null() {
                 self.backend.host().doubt_vanilla_block_items();
             } else if writes_own_rows(env, &object)? {
-                if registered && self.rows_run(env, arg, &object)? {
+                if run_tracker && self.rows_run(env, arg, &object)? {
                     self.row_writers.push(env.new_global_ref(&object)?);
                     PENDING.store(true, Ordering::Relaxed);
                 } else {
@@ -304,5 +347,108 @@ impl State {
         self.backend.host().put_block_item(item, &block);
         self.backend.host_calls += 1;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_native_java::{Host, HostKind, HostRef};
+
+    fn make_route(kind: RouteKind, owner: &str, name: &str, descriptor: &str) -> Arc<Route> {
+        let mut state = State::new(StdHost::with_counted_history(), Facts::default())
+            .with_routes([RouteSpec {
+                kind,
+                member: MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            }])
+            .unwrap();
+        state.ensure_models_bound().unwrap();
+        Arc::clone(state.route(0).unwrap())
+    }
+
+    #[test]
+    fn target_registry_distinguishes_item_other_and_unknown() {
+        let static_reg = make_route(
+            RouteKind::Static,
+            "net/minecraft/core/Registry",
+            "register",
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let virtual_reg = make_route(
+            RouteKind::Virtual,
+            "net/minecraft/core/MappedRegistry",
+            "register",
+            "(Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;Lnet/minecraft/core/RegistrationInfo;)Lnet/minecraft/core/Holder$Reference;",
+        );
+        let mut host = StdHost::with_counted_history();
+        let item_reg = host
+            .get_static(&MethodRef {
+                owner: "net/minecraft/core/registries/BuiltInRegistries".into(),
+                name: "ITEM".into(),
+                descriptor: "Lnet/minecraft/core/DefaultedRegistry;".into(),
+            })
+            .unwrap();
+        let block_reg = host
+            .get_static(&MethodRef {
+                owner: "net/minecraft/core/registries/BuiltInRegistries".into(),
+                name: "BLOCK".into(),
+                descriptor: "Lnet/minecraft/core/DefaultedRegistry;".into(),
+            })
+            .unwrap();
+        let custom_reg = Value::Host(HostRef::new(HostKind::Registry, "1demo:custom"));
+        let unknown_reg = placeholder_value(&MethodRef {
+            owner: "demo/Regs".into(),
+            name: "mystery".into(),
+            descriptor: "()Lnet/minecraft/core/Registry;".into(),
+        });
+        let id = Value::Host(HostRef::new(HostKind::Identifier, "demo:seeds"));
+        let val = Value::Host(HostRef::new(HostKind::JarObject, "demo/Seeds"));
+
+        // Positive: BuiltInRegistries.ITEM (static and virtual) runs BlockItemTracker.
+        assert_eq!(
+            target_registry(
+                &static_reg,
+                None,
+                &[item_reg.clone(), id.clone(), val.clone()]
+            ),
+            RegistrationTarget::ItemRegistry
+        );
+        assert_eq!(
+            target_registry(&virtual_reg, Some(&item_reg), &[id.clone(), val.clone()]),
+            RegistrationTarget::ItemRegistry
+        );
+
+        // Negative twin 1: known non-ITEM registries (built-in or custom) must NOT run registerBlocks.
+        assert_eq!(
+            target_registry(
+                &static_reg,
+                None,
+                &[block_reg.clone(), id.clone(), val.clone()]
+            ),
+            RegistrationTarget::OtherRegistry
+        );
+        assert_eq!(
+            target_registry(&static_reg, None, &[custom_reg, id.clone(), val.clone()]),
+            RegistrationTarget::OtherRegistry
+        );
+        assert_eq!(
+            target_registry(&virtual_reg, Some(&block_reg), &[id.clone(), val.clone()]),
+            RegistrationTarget::OtherRegistry
+        );
+
+        // Negative twin 2: unknown/counted or Java-object registries stay Unknown (never run
+        // registerBlocks speculatively; conservatively doubt vanilla rows).
+        assert_eq!(
+            target_registry(&static_reg, None, &[unknown_reg, id.clone(), val.clone()]),
+            RegistrationTarget::Unknown
+        );
+        assert_eq!(
+            target_registry(&static_reg, None, &[val.clone(), id, val]),
+            RegistrationTarget::Unknown
+        );
     }
 }
