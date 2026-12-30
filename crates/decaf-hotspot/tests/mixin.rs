@@ -24999,8 +24999,15 @@ fn loader_closed_classes_b_ks_and_b_ln() {
         (
             "B-KS1.typeAdapterMhToJson",
             "typeAdapterMhToJson",
+            false,
             true,
+            false,
+        ),
+        (
+            "B-KS1.modToJsonMhInvoke",
+            "modToJsonMhInvoke",
             true,
+            false,
             false,
         ),
         (
@@ -25494,6 +25501,12 @@ public class LoaderClosed {
         MethodHandle mh = MethodHandles.publicLookup().findVirtual(
                 TypeAdapter.class, "toJson", MethodType.methodType(String.class, Object.class));
         String unused = (String) mh.invokeExact(adapter, (Object) new Holder());
+        if (unused == null) throw new AssertionError();
+    }
+    public static void modToJsonMhInvoke() throws Throwable {
+        MethodHandle mh = MethodHandles.lookup().findVirtual(
+                ModToJson.class, "toJson", MethodType.methodType(String.class, Object.class));
+        String unused = (String) mh.invokeExact((ModToJson) new SubAdapter(), (Object) new Holder());
         if (unused == null) throw new AssertionError();
     }
     public static void objectEqualsMhBind() throws Throwable {
