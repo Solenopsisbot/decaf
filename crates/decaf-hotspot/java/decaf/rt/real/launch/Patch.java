@@ -18,6 +18,8 @@ import java.lang.classfile.instruction.ExceptionCatch;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.LabelTarget;
 import java.lang.classfile.instruction.LoadInstruction;
+import java.lang.classfile.instruction.LocalVariable;
+import java.lang.classfile.instruction.LocalVariableType;
 import java.lang.classfile.instruction.LookupSwitchInstruction;
 import java.lang.classfile.instruction.NewObjectInstruction;
 import java.lang.classfile.instruction.ReturnInstruction;
@@ -154,7 +156,8 @@ public final class Patch {
      * {@code new type}, {@link Gate#stop} and then a throw, should that ever come back. What Mixins
      * put before that instruction still runs. Nothing leads to the rest any more, and the class
      * file writer replaces code nothing leads to by {@code nop}s, so the class the JVM defines does
-     * not hold it at all; this method checks that.
+     * not hold it at all; this method checks that. The debugger's names for local variables go too:
+     * they would name slots only the cut code had, which the JVM refuses.
      *
      * @throws IllegalStateException when the instruction is not there once, or an instruction that
      *     names one of {@code after} is left
@@ -165,6 +168,7 @@ public final class Patch {
         ClassFile file = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(
                 ClassHierarchyResolver.defaultResolver().orElse(ClassHierarchyResolver.ofResourceParsing(game))));
         byte[] changed = method(file, bytes, "main", MAIN, (code, element) -> {
+            if (element instanceof LocalVariable || element instanceof LocalVariableType) return;
             if (makes(element, type)) {
                 found[0]++;
                 code.invokestatic(GATE, "stop", NOTHING).aconst_null().athrow();

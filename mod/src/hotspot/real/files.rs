@@ -18,6 +18,7 @@ pub(super) struct Seen {
     size: u64,
     inode: u64,
     changed_ns: i128,
+    written_ns: i128,
     sha256: Option<String>,
     link: Option<String>,
 }
@@ -70,6 +71,8 @@ pub(super) fn scan(root: &Path) -> Result<Folder, String> {
                     inode: meta.ino(),
                     changed_ns: i128::from(meta.ctime()) * 1_000_000_000
                         + i128::from(meta.ctime_nsec()),
+                    written_ns: i128::from(meta.mtime()) * 1_000_000_000
+                        + i128::from(meta.mtime_nsec()),
                     sha256,
                     link: meta
                         .is_symlink()
@@ -88,7 +91,10 @@ fn digest(path: &Path) -> Option<String> {
 }
 
 /// Every file `after` has that `before` had not, or had another way, and every file gone. `state`
-/// is `created`, `changed`, `rewritten` (the same bytes written again) or `deleted`.
+/// is `created`, `changed`, `rewritten` (the same bytes written again), `touched` or `deleted`.
+/// `touched` is the same file with the same size and time of its last write, and another change time:
+/// another link to it, or other permissions. A large file that something wrote and then gave its old
+/// time back reads the same; its content before the launch is not known.
 pub(super) fn changes(before: &Folder, after: &Folder) -> Value {
     let mut rows = Vec::new();
     for (name, now) in &after.files {
@@ -103,6 +109,13 @@ pub(super) fn changes(before: &Folder, after: &Folder) -> Value {
         };
         let state = match was {
             None => "created",
+            Some(was)
+                if (was.inode, was.size, was.written_ns)
+                    == (now.inode, now.size, now.written_ns)
+                    && (was.sha256.is_none() || was.sha256 == sha256) =>
+            {
+                "touched"
+            }
             Some(was) if was.sha256.is_some() && was.sha256 == sha256 => "rewritten",
             Some(_) => "changed",
         };

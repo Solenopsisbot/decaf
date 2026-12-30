@@ -40,6 +40,7 @@ for name in decaf fabric1 fabric2; do
     export AGENT="-javaagent:$RIG/agent.jar=$RIG/boot.jar,$out/files.log,$work/$name/run,$out/entries.jsonl,$out/net.tsv,$out/registry.tsv"
     REGISTRY_KEYS=$out/registry.tsv "$here/launch.sh" "${name%[12]}" "$work/$name/run" "$out/launch" > /dev/null
     keep "$work/$name/run" "$out/game"
+    (cd "$work/$name/run" && find .fabric libraries versions mods -type f -print0 | sort -z | xargs -0 sha256sum) > "$out/left-out.sha256"
     check "$name launch $i does not name a service" '! grep -v org_redlance_common-utils_services "$out/launch.out" | grep -qi services'
   done
   rm -rf "${work:?}/$name/run"

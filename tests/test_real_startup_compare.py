@@ -179,6 +179,25 @@ class CompareTest(unittest.TestCase):
         write(self.root / "cold", {"config/list.toml": "other\n"})
         self.assertFalse(warm()["equal"], "Decaf's launch did change it")
 
+    def test_the_large_folders_are_compared_by_digest_when_recorded(self):
+        def record(folder, rows):
+            write(self.root / folder, {"left-out.sha256": "".join(f"{d * 64}  ./{n}\n" for n, d in rows)})
+
+        self.assertNotIn("left_out", self.run_it())
+        record("one", [(".fabric/a.jar", "1"), ("libraries/b.jar", "2")])
+        ours = self.root / "ours"
+        ours.mkdir()
+        (self.root / "kept").rename(ours / "kept")
+        runs = [self.root / "one", self.root / "two"]
+        for rows, different in (
+            ([(".fabric/a.jar", "1"), ("libraries/b.jar", "2")], []),
+            ([(".fabric/a.jar", "3")], [".fabric/a.jar", "libraries/b.jar"]),
+        ):
+            record("ours", rows)
+            result = compare.compare(self.report, ours / "kept", runs)
+            self.assertEqual(result["left_out"]["different"], different)
+            self.assertEqual(result["equal"], not different)
+
     def test_a_wrong_digest_and_a_touched_eula_count(self):
         report = copy.deepcopy(self.report)
         report["files"] = {"files": [{"file": "config/a.toml", "sha256": "00"}, {"file": "mods/x", "sha256": "0"}]}

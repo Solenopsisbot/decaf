@@ -6,7 +6,8 @@
                [--keys REGISTRY_TSV] [--outcomes TABLE] [--json OUT]
 
 REPORT is Decaf's report. KEPT_FOLDER is the game folder it left, without mods, libraries, versions
-and .fabric. A RUN is a folder of the reference rig (docs/hotspot/real-startup.md): `entries.jsonl`
+and .fabric; those are compared by digest when `left-out.sha256` lies beside it and beside a RUN's
+`game`. A RUN is a folder of the reference rig (docs/hotspot/real-startup.md): `entries.jsonl`
 (what each entrypoint did), `registry.tsv` (every key of every registry when the JVM ended) and
 `game` (the folder it left, kept the same way). Runs that started from another folder, such as cold
 ones for a warm launch, are references for the registries alone. For a warm launch, `--started` is the
@@ -208,6 +209,18 @@ def compare_files(ours, references, started=None, references_started=()):
     return result
 
 
+def compare_left_out(ours, references):
+    """The folders that are too large to keep, by digest: `left-out.sha256` as `sha256sum` writes it."""
+
+    def rows(path):
+        return {line[66:].removeprefix("./"): line[:64] for line in path.read_text().splitlines()}
+
+    mine, real = rows(ours), [rows(path) for path in references]
+    names = set(mine).union(*real)
+    different = sorted(n for n in names if mine.get(n) not in [r.get(n) for r in real] or n not in mine)
+    return {"files": len(names), "different": different}
+
+
 def reported_files_agree(report, ours):
     """Whether the report's own digests are those of the folder that was kept."""
     return [
@@ -240,6 +253,9 @@ def compare(report, kept, runs, table=None, more=(), keys=None, started=None, ru
         started and folder(started),
         [folder(run / "game") for run in runs_started],
     )
+    left_out = [path.with_name("left-out.sha256") for path in (kept, *(run / "game" for run in runs))]
+    if left_out[0].exists():
+        result["left_out"] = compare_left_out(left_out[0], [path for path in left_out[1:] if path.exists()])
     result["reported_digests_wrong"] = reported_files_agree(report, files)
     result["eula_untouched"] = report.get("eula_untouched")
     result["equal"] = (
@@ -250,6 +266,7 @@ def compare(report, kept, runs, table=None, more=(), keys=None, started=None, ru
         and not result["registries"]["different"]
         and not result["files"]["different"]
         and not result["reported_digests_wrong"]
+        and not result.get("left_out", {}).get("different")
         and result["eula_untouched"] is True
     )
     return result
@@ -266,6 +283,8 @@ def summary(result):
         f"launches vary, {len(r['different'])} different; files {f['equal']} of {f['files']} equal, "
         f"{len(varied)} differ as real launches do, {len(f['kept'])} kept from the launch before, {len(f['logs'])} logs not compared, "
         f"{len(f['after_the_stop'])} written after the stop, {len(f['different'])} different"
+        + (f"; {result['left_out']['files']} files of .fabric, libraries, versions and mods, "
+           f"{len(result['left_out']['different'])} different" if "left_out" in result else "")
     )
 
 
@@ -298,6 +317,8 @@ def main(words):
     for part in ("outcomes", "registries", "files"):
         for one in result[part].get("differences", result[part].get("different"))[:20]:
             print(f"  {part}: {json.dumps(one)[:600]}")
+    for one in result.get("left_out", {}).get("different", [])[:20]:
+        print("  left out:", one)
     if result["reported_digests_wrong"]:
         print("  the report's digests are not the folder's:", result["reported_digests_wrong"][:10])
     return 0 if result["equal"] else 1
