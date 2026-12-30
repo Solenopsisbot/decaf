@@ -15743,7 +15743,26 @@ fn block_initialization_follows_the_loaders_mixin_and_interface_winners() {
     let shim_copy = copy("mod_shim", SHIM_IFACE, &rt.class(SHIM_IFACE).1, false);
     for hit in [false, true] {
         run(&[&shim_mod], &extra, false, hit);
-        run(&[&shim_mod, &shim_copy], &extra, true, hit);
+        let (r, _, log) = rt.launch_output(&cwd, &[&shim_mod, &shim_copy], "main", &extra);
+        assert_eq!(
+            r["unknown_host_calls"],
+            json!([[
+                "net/minecraft/world/level/block/Block#<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V",
+                1
+            ]]),
+            "{r}\n{log}"
+        );
+        assert_eq!(
+            log.contains("game mixin gate: cache hit"),
+            hit,
+            "shim copy hit={hit}\n{log}"
+        );
+        if !hit {
+            assert!(
+                log.contains("a mod supplies its own copy of a library class"),
+                "expected supplied-library-copy reason in log:\n{log}"
+            );
+        }
     }
 }
 
@@ -24829,6 +24848,889 @@ public class FailClosed {
             StackWalker.getInstance().walk(s -> s.limit(2).map(f -> f.toStackTraceElement().getClassLoaderName()).toList());
             return x;
         }).get(0);
+    }
+}
+"##;
+
+/// End-to-end regression suite for lane `loader-closed` (B-KS1..B-KS7, B-LN1..B-LN3, NB-KS1/2/4,
+/// plus at least one additional unreviewed route per class of route).
+#[test]
+fn loader_closed_classes_b_ks_and_b_ln() {
+    let work = work("loader-closed");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let libs_dir = rt.libs[0].parent().unwrap();
+    let mut extra_libs: Vec<PathBuf> = fs::read_dir(libs_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.ends_with(".jar")
+                    && (n.starts_with("guava-")
+                        || n.starts_with("failureaccess-")
+                        || n.starts_with("commons-lang3-")
+                        || n.starts_with("slf4j-api-")
+                        || n.starts_with("log4j-"))
+            })
+        })
+        .collect();
+    extra_libs.sort();
+    if !extra_libs
+        .iter()
+        .any(|p| p.to_string_lossy().contains("commons-lang3-"))
+        || !extra_libs
+            .iter()
+            .any(|p| p.to_string_lossy().contains("log4j-api-"))
+    {
+        return;
+    }
+
+    let early = write(
+        &work.0.join("PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    javac(&[], &[early], &rt.classes);
+
+    let mut compile_cp = vec![rt.classes.clone(), rt.fixture.clone()];
+    compile_cp.extend(rt.libs.iter().cloned());
+    compile_cp.extend(extra_libs.iter().cloned());
+    rt.compile_with(
+        &[
+            (
+                "demo/MissingBound.java",
+                "package demo; public interface MissingBound {}",
+            ),
+            ("demo/LoaderClosed.java", LOADER_CLOSED_SRC),
+        ],
+        &compile_cp,
+    );
+
+    // Include every compiled demo/* class EXCEPT demo/MissingBound so WithTv's type-variable bound
+    // is genuinely absent at runtime (B-KS6).
+    let mut classes: Vec<String> = fs::read_dir(rt.fixture.join("demo"))
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().into_string().ok()?;
+            let stem = name.strip_suffix(".class")?;
+            if stem == "MissingBound" {
+                return None;
+            }
+            Some(format!("demo/{stem}"))
+        })
+        .collect();
+    classes.sort();
+    let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    for lib in &extra_libs {
+        if !parent.iter().any(|p| *p == lib.as_path()) {
+            parent.push(lib.as_path());
+        }
+    }
+
+    let launch = |method: &str, extra_files: Vec<(&str, Vec<u8>)>| {
+        let jar = rt.jar(
+            &format!("lc-{method}.jar"),
+            json!({
+                "schemaVersion": 1,
+                "id": "loaderclosed",
+                "version": "1",
+                "entrypoints": { "preLaunch": [format!("demo.LoaderClosed::{method}")] }
+            }),
+            &classes,
+            extra_files,
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+            .current_dir(&rt.work)
+            .env("TMPDIR", &rt.tmp)
+            .args(["run", "--kind", "preLaunch,main,server", "--cp"])
+            .arg(class_path(&parent))
+            .arg("--facts")
+            .arg(&rt.facts)
+            .env("DECAF_SPIKE_FACTS", "1")
+            .args(["--fabric-epoch-ladder"])
+            .arg(&jar)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "launch {method} failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "launch {method} bad json ({e}):\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    };
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut check = |label: &str, cond: bool, detail: String| {
+        if !cond {
+            failures.push(format!("{label}: {detail}"));
+        }
+    };
+
+    // Clean baseline: ordinary Gson JsonObject, record equals on strings, mod interface to mod impl,
+    // and clean mod-started thread stack trace must stay ran-clean.
+    let clean = launch("cleanControls", vec![]);
+    check(
+        "clean.controls",
+        clean["verdict"] == "ran-clean" && clean["unknown_host_call_count"] == 0,
+        format!(
+            "verdict={}, unknown={}, failed={}, calls={}",
+            clean["verdict"],
+            clean["unknown_host_call_count"],
+            clean["failed"],
+            clean["unknown_host_calls"]
+        ),
+    );
+
+    // Every case below must NOT be ran-clean and must be counted or refused.
+    // (label, method, expect_reached, allow_refusal, must_return_cleanly_without_throw)
+    let cases: &[(&str, &str, bool, bool, bool)] = &[
+        // B-KS1: TypeAdapter#toJson via MethodHandle (+ unreviewed: MethodHandle to Object#equals & bind)
+        (
+            "B-KS1.typeAdapterMhToJson",
+            "typeAdapterMhToJson",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-KS1.objectEqualsMhBind",
+            "objectEqualsMhBind",
+            true,
+            false,
+            false,
+        ),
+        (
+            "B-KS1.doubleReflectiveTypeAdapterToJson",
+            "doubleReflectiveTypeAdapterToJson",
+            true,
+            true,
+            false,
+        ),
+        // B-KS2: GsonBuilder#registerTypeAdapterFactory -> toJson(builder) & toJson(gson)
+        // (+ unreviewed: JsonPrimitive(ModNumber(L)), Constructor#newInstance(ToStringBuilder, Holder(L)))
+        (
+            "B-KS2.gsonBuilderFactoryToJsonBuilder",
+            "gsonBuilderFactoryToJsonBuilder",
+            true,
+            true,
+            false,
+        ),
+        (
+            "B-KS2.gsonBuilderFactoryToJsonGson",
+            "gsonBuilderFactoryToJsonGson",
+            true,
+            true,
+            false,
+        ),
+        (
+            "B-KS2.jsonPrimitiveModNumber",
+            "jsonPrimitiveModNumber",
+            true,
+            true,
+            false,
+        ),
+        (
+            "B-KS2.ctorNewInstanceToStringBuilder",
+            "ctorNewInstanceToStringBuilder",
+            true,
+            false,
+            false,
+        ),
+        (
+            "B-KS2.guavaInvokableToStringBuilder",
+            "guavaInvokableToStringBuilder",
+            true,
+            false,
+            false,
+        ),
+        (
+            "B-KS2.modListEqualsLib",
+            "modListEqualsLib",
+            true,
+            false,
+            false,
+        ),
+        // B-KS3: ASM SimpleVerifier via Interpreter#merge, BasicVerifier ops
+        // (+ unreviewed: mod interface ModMerge, Frame#execute, CheckClassAdapter#verify, SubCw COMPUTE_FRAMES)
+        (
+            "B-KS3.interpreterMergeGson",
+            "interpreterMergeGson",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-KS3.interpreterMergeKnotAccess",
+            "interpreterMergeKnotAccess",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-KS3.basicVerifierBinaryOp",
+            "basicVerifierBinaryOp",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-KS3.modInterfaceMerge",
+            "modInterfaceMerge",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-KS3.frameExecuteSimpleVerifier",
+            "frameExecuteSimpleVerifier",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-KS3.checkClassAdapterVerify",
+            "checkClassAdapterVerify",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-KS3.subClassWriterComputeFrames",
+            "subClassWriterComputeFrames",
+            false,
+            false,
+            false,
+        ),
+        // B-KS4: Mod-declared interface dispatch to inherited JDK/library methods
+        // (+ unreviewed: mod interface to TypeAdapter#toJson, abstract class dispatch, Method.invoke on mod iface, lambda ref)
+        (
+            "B-KS4.modInterfaceSetLoader",
+            "modInterfaceSetLoader",
+            true,
+            false,
+            false,
+        ),
+        (
+            "B-KS4.modInterfaceTreeMapPut",
+            "modInterfaceTreeMapPut",
+            true,
+            false,
+            false,
+        ),
+        (
+            "B-KS4.modInterfaceTypeAdapterToJson",
+            "modInterfaceTypeAdapterToJson",
+            true,
+            true,
+            false,
+        ),
+        (
+            "B-KS4.abstractModClassGetOrDefault",
+            "abstractModClassGetOrDefault",
+            true,
+            false,
+            false,
+        ),
+        (
+            "B-KS4.methodInvokeModInterfaceToJson",
+            "methodInvokeModInterfaceToJson",
+            true,
+            true,
+            false,
+        ),
+        (
+            "B-KS4.lambdaRefModInterfaceSetLoader",
+            "lambdaRefModInterfaceSetLoader",
+            true,
+            false,
+            false,
+        ),
+        // B-KS5: record equals via ObjectMethods.bootstrap (+ unreviewed: record holding List of Holder(L))
+        (
+            "B-KS5.recordEqualsLibVsLoader",
+            "recordEqualsLibVsLoader",
+            true,
+            false,
+            false,
+        ),
+        (
+            "B-KS5.recordEqualsListHoldingLoader",
+            "recordEqualsListHoldingLoader",
+            true,
+            false,
+            false,
+        ),
+        (
+            "B-KS5.recordEqualsLeftHoldsLoader",
+            "recordEqualsLeftHoldsLoader",
+            true,
+            false,
+            false,
+        ),
+        // B-KS6: inserted helper must NEVER throw TypeNotPresentException into mod try block
+        // (+ unreviewed: ParameterizedType with missing type arg)
+        (
+            "B-KS6.typeVariableMissingBoundNoThrow",
+            "typeVariableMissingBoundNoThrow",
+            true,
+            false,
+            true,
+        ),
+        (
+            "B-KS6.parameterizedTypeMissingArgNoThrow",
+            "parameterizedTypeMissingArgNoThrow",
+            true,
+            false,
+            true,
+        ),
+        // B-KS7: Throwable#getStackTrace on mod-started Thread exposes library 'app' frame
+        // (+ unreviewed: Throwables.getStackTraceAsString on mod thread, StackWalker through jdk.proxy on app, Finding 5 CCE msg)
+        (
+            "B-KS7.threadThrowableGetStackTrace",
+            "threadThrowableGetStackTrace",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-KS7.threadThrowablesAsString",
+            "threadThrowablesAsString",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-KS7.stackWalkerAppProxyFrame",
+            "stackWalkerAppProxyFrame",
+            false,
+            true,
+            false,
+        ),
+        (
+            "NB-KS4.classCastAppMessage",
+            "classCastAppMessage",
+            false,
+            true,
+            false,
+        ),
+        // NB-KS1 & NB-KS2
+        (
+            "NB-KS1.parameterizedTypeParam",
+            "parameterizedTypeParam",
+            true,
+            false,
+            false,
+        ),
+        (
+            "NB-KS2.julLoggerLogLoader",
+            "julLoggerLogLoader",
+            true,
+            false,
+            false,
+        ),
+        // B-LN1 & B-LN2 & B-LN3 sandbox forms (+ unreviewed: LoaderUtil.isClassAvailable, ServiceLoader null TCCL)
+        (
+            "B-LN1.convertClassNamesToClassesOshi",
+            "convertClassNamesToClassesOshi",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-LN1.convertClassNamesToClassesOwnMod",
+            "convertClassNamesToClassesOwnMod",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-LN1.loaderUtilIsClassAvailable",
+            "loaderUtilIsClassAvailable",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-LN2.methodTypeMissingTypeNotPresent",
+            "methodTypeMissingTypeNotPresent",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-LN3.serviceLoaderNonModTccl",
+            "serviceLoaderNonModTccl",
+            false,
+            true,
+            false,
+        ),
+        (
+            "B-LN3.serviceLoaderNullTccl",
+            "serviceLoaderNullTccl",
+            false,
+            true,
+            false,
+        ),
+    ];
+
+    let svc_files = vec![(
+        "META-INF/services/demo.LoaderClosed$OwnSvc",
+        b"demo.LoaderClosed$OwnSvcImpl\n".to_vec(),
+    )];
+    for &(label, method, expect_reached, allow_refusal, must_return) in cases {
+        let extra = if method.starts_with("serviceLoader") {
+            svc_files.clone()
+        } else {
+            vec![]
+        };
+        let report = launch(method, extra);
+        let unknown = report["unknown_host_call_count"].as_u64().unwrap_or(0);
+        let refusals = report["bridge_refusals"].as_array().map_or(0, Vec::len);
+        let detected = unknown > 0 || (allow_refusal && refusals > 0);
+        let not_clean = report["verdict"] != "ran-clean";
+        check(
+            label,
+            detected && not_clean,
+            format!(
+                "verdict={}, unknown={}, refusals={}, failed={}, calls={}",
+                report["verdict"],
+                unknown,
+                refusals,
+                report["failed"],
+                report["unknown_host_calls"]
+            ),
+        );
+        if must_return {
+            check(
+                &format!("{label}.noThrow"),
+                report["failed"].as_array().is_some_and(Vec::is_empty),
+                format!("failed={}", report["failed"]),
+            );
+        }
+        if expect_reached {
+            check(
+                &format!("{label}.reached"),
+                !report["fabric_loader_reached"].is_null()
+                    && report["exact_returns"]["count"] == 0
+                    && report["exact_returns"]["ended_by"]["stage"] == "fabric_loader_reached",
+                format!(
+                    "fabric_loader_reached={}, exact_returns={}",
+                    report["fabric_loader_reached"], report["exact_returns"]
+                ),
+            );
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "{} loader-closed checks failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+const LOADER_CLOSED_SRC: &str = r##"package demo;
+
+import com.google.common.base.Throwables;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Ordering;
+import com.google.common.reflect.Invokable;
+import com.google.gson.ExclusionStrategy;
+import com.google.gson.FieldAttributes;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.google.gson.JsonSerializer;
+import com.google.gson.TypeAdapter;
+import com.google.gson.TypeAdapterFactory;
+import com.google.gson.reflect.TypeToken;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonWriter;
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Proxy;
+import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.ServiceLoader;
+import java.util.TreeMap;
+import java.util.function.BiConsumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import org.apache.commons.lang3.ClassUtils;
+import org.apache.commons.lang3.builder.ReflectionToStringBuilder;
+import org.apache.commons.lang3.builder.ToStringBuilder;
+import org.apache.commons.lang3.reflect.TypeUtils;
+import org.apache.logging.log4j.util.LoaderUtil;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.analysis.BasicValue;
+import org.objectweb.asm.tree.analysis.BasicVerifier;
+import org.objectweb.asm.tree.analysis.Frame;
+import org.objectweb.asm.tree.analysis.Interpreter;
+import org.objectweb.asm.tree.analysis.SimpleVerifier;
+import org.objectweb.asm.util.CheckClassAdapter;
+
+public class LoaderClosed {
+    static final ClassLoader L = LoaderClosed.class.getClassLoader();
+    static final String KNOT = "net/fabricmc/loader/impl/launch/knot/KnotClassLoader";
+    static final String ACCESS = "net/fabricmc/loader/impl/launch/knot/KnotClassDelegate$ClassLoaderAccess";
+
+    public static class Holder { public ClassLoader loader = L; }
+    public record Box(Object x) {}
+    public interface OwnSvc {}
+    public static final class OwnSvcImpl implements OwnSvc {}
+
+    public static class ModNumber extends Number {
+        public final ClassLoader loader;
+        ModNumber(ClassLoader l) { this.loader = l; }
+        public int intValue() { return 1; }
+        public long longValue() { return 1L; }
+        public float floatValue() { return 1f; }
+        public double doubleValue() { return 1.0; }
+        public String toString() { return "1"; }
+    }
+    public static class ModList extends java.util.AbstractList<Object> {
+        private final Object item;
+        ModList(Object item) { this.item = item; }
+        public Object get(int index) { return item; }
+        public int size() { return 1; }
+    }
+
+    public static class MyFactory implements TypeAdapterFactory {
+        public final ClassLoader captured;
+        MyFactory(ClassLoader l) { this.captured = l; }
+        public <T> TypeAdapter<T> create(Gson g, TypeToken<T> t) { return null; }
+    }
+
+    public interface ModSetLoader { void setClassLoader(ClassLoader l); }
+    public interface ModMerge { BasicValue merge(BasicValue a, BasicValue b); }
+    public static class SubVerifier extends SimpleVerifier implements ModSetLoader, ModMerge {
+        SubVerifier() { super(Opcodes.ASM9, null, null, null, false); }
+    }
+
+    public interface ModPut { Object put(Object k, Object v); }
+    public static abstract class AbstractGetOrDefault extends java.util.AbstractMap<Object, Object> {
+    }
+    public static class SubAbstractMap extends AbstractGetOrDefault {
+        public java.util.Set<Entry<Object, Object>> entrySet() { return java.util.Collections.emptySet(); }
+    }
+    public static class SubTreeMap extends TreeMap<Object, Object> implements ModPut {
+        SubTreeMap(Comparator<Object> c) { super(c); }
+    }
+    public static class ModLocalPut implements ModPut {
+        public Object put(Object k, Object v) { return v; }
+    }
+    public interface ModToJson { String toJson(Object value); }
+    public static class SubAdapter extends TypeAdapter<Object> implements ModToJson {
+        public void write(JsonWriter out, Object value) throws IOException { out.value(String.valueOf(value)); }
+        public Object read(JsonReader in) { return null; }
+    }
+    public static class SubCw extends ClassWriter {
+        SubCw() { super(ClassWriter.COMPUTE_FRAMES); }
+    }
+
+    public static class WithTv<T extends MissingBound> {}
+    public static class WithPt<T extends MissingBound> { public List<T> xs; }
+
+    private static Gson skippingJavaGson() {
+        return new GsonBuilder().setExclusionStrategies(new ExclusionStrategy() {
+            public boolean shouldSkipField(FieldAttributes f) {
+                return f.getDeclaringClass().getName().startsWith("java.");
+            }
+            public boolean shouldSkipClass(Class<?> c) { return false; }
+        }).create();
+    }
+
+    public static void cleanControls() throws Throwable {
+        JsonObject jo = new JsonObject();
+        jo.addProperty("k", "v");
+        if (!new Gson().toJson(jo).contains("\"k\"")) throw new AssertionError();
+        if (!new Box("a").equals(new Box("a"))) throw new AssertionError();
+        if (new Box("a").equals(new Box("b"))) throw new AssertionError();
+        if (!"ok".equals(new ModLocalPut().put(L.getClass(), "ok"))) throw new AssertionError();
+        // Clean mod-only thread stack trace (no library/decaf frames)
+        Throwable[] err = new Throwable[1];
+        Thread t = new Thread(() -> {
+            try {
+                StackTraceElement[] st = new Throwable().getStackTrace();
+                if (st.length == 0) throw new AssertionError("empty");
+            } catch (Throwable x) { err[0] = x; }
+        });
+        t.start();
+        t.join();
+        if (err[0] != null) throw err[0];
+    }
+
+    // B-KS1
+    public static void typeAdapterMhToJson() throws Throwable {
+        Gson gson = skippingJavaGson();
+        TypeAdapter<Holder> adapter = gson.getAdapter(Holder.class);
+        MethodHandle mh = MethodHandles.publicLookup().findVirtual(
+                TypeAdapter.class, "toJson", MethodType.methodType(String.class, Object.class));
+        mh.invokeExact(adapter, (Object) new Holder());
+    }
+    public static void objectEqualsMhBind() throws Throwable {
+        MethodHandle mh = MethodHandles.publicLookup().findVirtual(
+                Object.class, "equals", MethodType.methodType(boolean.class, Object.class));
+        boolean unused = (boolean) mh.bindTo(JsonNull.INSTANCE).invokeExact((Object) L);
+    }
+    public static void doubleReflectiveTypeAdapterToJson() throws Throwable {
+        Gson gson = skippingJavaGson();
+        TypeAdapter<Holder> adapter = gson.getAdapter(Holder.class);
+        Method toJson = TypeAdapter.class.getMethod("toJson", Object.class);
+        Method invoke = Method.class.getMethod("invoke", Object.class, Object[].class);
+        invoke.invoke(toJson, adapter, new Object[] { new Holder() });
+    }
+
+    // B-KS2
+    public static void gsonBuilderFactoryToJsonBuilder() {
+        GsonBuilder b = new GsonBuilder().registerTypeAdapterFactory(new MyFactory(L));
+        skippingJavaGson().toJson(b);
+    }
+    public static void gsonBuilderFactoryToJsonGson() {
+        GsonBuilder b = new GsonBuilder().registerTypeAdapterFactory(new MyFactory(L));
+        Gson g1 = b.create();
+        skippingJavaGson().toJson(g1);
+    }
+    public static void jsonPrimitiveModNumber() {
+        JsonObject jo = new JsonObject();
+        jo.add("n", new JsonPrimitive(new ModNumber(L)));
+        new Gson().toJson(jo);
+    }
+    public static void ctorNewInstanceToStringBuilder() throws Throwable {
+        Constructor<ToStringBuilder> c = ToStringBuilder.class.getConstructor(Object.class);
+        c.newInstance(new Holder());
+    }
+    public static void guavaInvokableToStringBuilder() throws Throwable {
+        Method m = ReflectionToStringBuilder.class.getMethod("toString", Object.class);
+        Invokable.from(m).invoke(null, new Holder());
+    }
+    public static void modListEqualsLib() {
+        boolean eq = List.of(JsonNull.INSTANCE).equals(new ModList(L));
+        if (eq) throw new AssertionError();
+    }
+
+    // B-KS3
+    public static void interpreterMergeGson() {
+        Interpreter<BasicValue> interp = new SimpleVerifier();
+        interp.merge(
+                new BasicValue(org.objectweb.asm.Type.getObjectType("com/google/gson/JsonObject")),
+                new BasicValue(org.objectweb.asm.Type.getObjectType("com/google/gson/JsonArray")));
+    }
+    public static void interpreterMergeKnotAccess() {
+        Interpreter<BasicValue> interp = new SimpleVerifier();
+        interp.merge(
+                new BasicValue(org.objectweb.asm.Type.getObjectType(KNOT)),
+                new BasicValue(org.objectweb.asm.Type.getObjectType(ACCESS)));
+    }
+    public static void basicVerifierBinaryOp() throws Throwable {
+        BasicVerifier bv = new SimpleVerifier();
+        try {
+            bv.binaryOperation(
+                    new InsnNode(Opcodes.AALOAD),
+                    new BasicValue(org.objectweb.asm.Type.getObjectType("[Lcom/google/gson/JsonObject;")),
+                    BasicValue.INT_VALUE);
+        } catch (Exception ignored) {}
+    }
+    public static void modInterfaceMerge() {
+        ModMerge v = new SubVerifier();
+        v.merge(
+                new BasicValue(org.objectweb.asm.Type.getObjectType("com/google/gson/JsonObject")),
+                new BasicValue(org.objectweb.asm.Type.getObjectType("com/google/gson/JsonArray")));
+    }
+    public static void frameExecuteSimpleVerifier() throws Throwable {
+        Frame<BasicValue> f = new Frame<>(1, 2);
+        f.setLocal(0, new BasicValue(org.objectweb.asm.Type.getObjectType("com/google/gson/JsonObject")));
+        f.push(new BasicValue(org.objectweb.asm.Type.getObjectType("[Lcom/google/gson/JsonObject;")));
+        f.push(BasicValue.INT_VALUE);
+        try { f.execute(new InsnNode(Opcodes.AALOAD), new SimpleVerifier()); } catch (Exception ignored) {}
+    }
+    public static void checkClassAdapterVerify() {
+        ClassWriter cw = new ClassWriter(0);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "demo/Empty", null, "java/lang/Object", null);
+        cw.visitEnd();
+        CheckClassAdapter.verify(new ClassReader(cw.toByteArray()), false, new PrintWriter(new StringWriter()));
+    }
+    public static void subClassWriterComputeFrames() {
+        new SubCw();
+    }
+
+    // B-KS4
+    public static void modInterfaceSetLoader() {
+        ModSetLoader v = new SubVerifier();
+        v.setClassLoader(L);
+    }
+    public static void modInterfaceTreeMapPut() {
+        ModPut m = new SubTreeMap(Ordering.usingToString());
+        m.put(L.getClass(), "x");
+    }
+    public static void modInterfaceTypeAdapterToJson() {
+        ModToJson a = new SubAdapter();
+        a.toJson(new Holder());
+    }
+    public static void abstractModClassGetOrDefault() {
+        AbstractGetOrDefault m = new SubAbstractMap();
+        m.getOrDefault(L, "x");
+    }
+    public static void methodInvokeModInterfaceToJson() throws Throwable {
+        Method m = ModToJson.class.getMethod("toJson", Object.class);
+        m.invoke(new SubAdapter(), new Holder());
+    }
+    public static void lambdaRefModInterfaceSetLoader() {
+        BiConsumer<ModSetLoader, ClassLoader> fn = ModSetLoader::setClassLoader;
+        fn.accept(new SubVerifier(), L);
+    }
+
+    // B-KS5
+    public static void recordEqualsLibVsLoader() {
+        boolean eq = new Box(JsonNull.INSTANCE).equals(new Box(L));
+        if (eq) throw new AssertionError();
+    }
+    public static void recordEqualsListHoldingLoader() {
+        boolean eq = new Box(List.of("a")).equals(new Box(List.of(new Holder())));
+        if (eq) throw new AssertionError();
+    }
+    public static void recordEqualsLeftHoldsLoader() {
+        boolean eq = new Box(List.of(new Holder())).equals(new Box(List.of("a")));
+        if (eq) throw new AssertionError();
+    }
+
+    // B-KS6
+    public static void typeVariableMissingBoundNoThrow() {
+        TypeVariable<?> tv = WithTv.class.getTypeParameters()[0];
+        try {
+            List<Object> xs = List.of(tv);
+            if (xs.size() != 1) throw new AssertionError();
+        } catch (TypeNotPresentException e) {
+            throw new AssertionError("inserted helper threw TypeNotPresentException into mod try block", e);
+        }
+    }
+    public static void parameterizedTypeMissingArgNoThrow() throws Exception {
+        Type t = WithPt.class.getDeclaredField("xs").getGenericType();
+        try {
+            List<Object> xs = List.of(t);
+            if (xs.size() != 1) throw new AssertionError();
+        } catch (TypeNotPresentException e) {
+            throw new AssertionError("inserted helper threw TypeNotPresentException into mod try block", e);
+        }
+    }
+
+    // B-KS7
+    public static void threadThrowableGetStackTrace() throws Exception {
+        String[] got = new String[1];
+        Thread t = new Thread(() -> {
+            Lists.transform(new ArrayList<>(List.of(1)), x -> {
+                for (StackTraceElement e : new Throwable().getStackTrace()) {
+                    if (e.getClassName().startsWith("com.google.common.")) got[0] = e.getClassLoaderName();
+                }
+                return x;
+            }).get(0);
+        });
+        t.start();
+        t.join();
+    }
+    public static void threadThrowablesAsString() throws Exception {
+        String[] got = new String[1];
+        Thread t = new Thread(() -> {
+            Lists.transform(new ArrayList<>(List.of(1)), x -> {
+                got[0] = Throwables.getStackTraceAsString(new Throwable());
+                return x;
+            }).get(0);
+        });
+        t.start();
+        t.join();
+    }
+    public static void stackWalkerAppProxyFrame() {
+        JsonSerializer<?> proxy = (JsonSerializer<?>) Proxy.newProxyInstance(
+                JsonSerializer.class.getClassLoader(),
+                new Class<?>[] { JsonSerializer.class },
+                (p, m, a) -> {
+                    StackWalker.getInstance().walk(s -> s.limit(4).map(f -> f.toStackTraceElement().getClassLoaderName()).toList());
+                    return JsonNull.INSTANCE;
+                });
+        proxy.serialize(null, null, null);
+    }
+    public static void classCastAppMessage() {
+        try {
+            Object o = JsonNull.INSTANCE;
+            JsonObject bad = (JsonObject) o;
+            if (bad != null) throw new AssertionError();
+        } catch (ClassCastException e) {
+            String msg = e.getMessage();
+            if (msg == null) throw new AssertionError();
+        }
+    }
+
+    // NB-KS1 & NB-KS2
+    public static void parameterizedTypeParam() {
+        ParameterizedType pt = TypeUtils.parameterize(List.class, L.getClass());
+        TypeUtils.getTypeArguments(pt);
+    }
+    public static void julLoggerLogLoader() {
+        Logger.getLogger("loader-closed-test").log(Level.INFO, "{0}", L);
+    }
+
+    // B-LN1, B-LN2, B-LN3 (sandbox-runnable without shims)
+    public static void convertClassNamesToClassesOshi() {
+        List<Class<?>> out = ClassUtils.convertClassNamesToClasses(List.of("oshi.SystemInfo"));
+        if (out == null) throw new AssertionError();
+    }
+    public static void convertClassNamesToClassesOwnMod() {
+        List<Class<?>> out = ClassUtils.convertClassNamesToClasses(List.of("demo.LoaderClosed$Holder"));
+        if (out == null) throw new AssertionError();
+    }
+    public static void loaderUtilIsClassAvailable() {
+        boolean unused = LoaderUtil.isClassAvailable("oshi.SystemInfo");
+    }
+    public static void methodTypeMissingTypeNotPresent() {
+        try {
+            MethodType.fromMethodDescriptorString("()Loshi/SystemInfo;", new ClassLoader() {});
+            throw new AssertionError("expected miss");
+        } catch (TypeNotPresentException expected) {}
+    }
+    public static void serviceLoaderNonModTccl() {
+        ClassLoader prev = Thread.currentThread().getContextClassLoader();
+        Thread.currentThread().setContextClassLoader(new ClassLoader() {});
+        try {
+            ServiceLoader.load(OwnSvc.class).iterator().hasNext();
+        } finally {
+            Thread.currentThread().setContextClassLoader(prev);
+        }
+    }
+    public static void serviceLoaderNullTccl() {
+        ClassLoader prev = Thread.currentThread().getContextClassLoader();
+        Thread.currentThread().setContextClassLoader(null);
+        try {
+            ServiceLoader.load(OwnSvc.class).iterator().hasNext();
+        } finally {
+            Thread.currentThread().setContextClassLoader(prev);
+        }
     }
 }
 "##;

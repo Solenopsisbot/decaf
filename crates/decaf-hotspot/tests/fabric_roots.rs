@@ -1885,6 +1885,7 @@ fn resource_requests_answer_as_knot_or_count() {
         ("bootCpCopies", "ClassLoader#getResources"),
         ("bootCpSystemUrl", "ClassLoader#getSystemResource"),
         ("bootCpSystemCopies", "ClassLoader#getSystemResources"),
+        ("bootCpNamedModule", "Class#getResource"),
     ];
     for (class, call) in [
         ("Late", "late"),
@@ -1953,8 +1954,77 @@ fn resource_requests_answer_as_knot_or_count() {
          if (app.loadClass(\"java.lang.String\") != String.class) throw new AssertionError();\n            \
          if (app.loadClass(\"com.sun.tools.javac.Main\") == null) throw new AssertionError();\n            \
          if (app.loadClass(\"net.fabricmc.loader.api.FabricLoader\") == null) throw new AssertionError();\n            \
+         if (org.apache.commons.lang3.ClassUtils.getClass(app, \"org.objectweb.asm.Opcodes\") == null) throw new AssertionError();\n            \
+         var okBulk = org.apache.commons.lang3.ClassUtils.convertClassNamesToClasses(java.util.List.of(\"java.lang.String\", \"no.such.Missing\"));\n            \
+         if (okBulk.size() != 2 || okBulk.get(0) != String.class || okBulk.get(1) != null) throw new AssertionError();\n            \
          ClassLoader underMod = new ClassLoader(ForeignOk.class.getClassLoader()) {};\n            \
          if (underMod.loadClass(\"com.google.gson.Gson\") == null) throw new AssertionError();\n        } catch (ClassNotFoundException e) { throw new AssertionError(e); }\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/BulkOshi.java",
+        "package probe;\npublic class BulkOshi implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        var out = org.apache.commons.lang3.ClassUtils.convertClassNamesToClasses(java.util.List.of(\"oshi.SystemInfo\"));\n        \
+         if (out.get(0) == null) throw new AssertionError(\"returned null uncounted\");\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/BulkOwnMod.java",
+        "package probe;\npublic class BulkOwnMod implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        var out = org.apache.commons.lang3.ClassUtils.convertClassNamesToClasses(java.util.List.of(\"probe.BulkOwnMod\"));\n        \
+         if (out.get(0) == null) throw new AssertionError(\"returned null uncounted\");\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/ForeignClassUtils.java",
+        "package probe;\npublic class ForeignClassUtils implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        try {\n            Class<?> c = org.apache.commons.lang3.ClassUtils.getClass(new ClassLoader() {}, \"com.google.gson.Gson\");\n            \
+         if (c.getName().contains(\"Gson\")) throw new AssertionError(\"got Gson\");\n        } catch (ClassNotFoundException e) { throw new AssertionError(e); }\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/ForeignMethodType.java",
+        "package probe;\npublic class ForeignMethodType implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        var mt = java.lang.invoke.MethodType.fromMethodDescriptorString(\"()Lcom/google/gson/Gson;\", new ClassLoader() {});\n        \
+         if (mt.returnType().getName().contains(\"Gson\")) throw new AssertionError(\"got Gson\");\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/ForeignMethodTypeNull.java",
+        "package probe;\npublic class ForeignMethodTypeNull implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        var mt = java.lang.invoke.MethodType.fromMethodDescriptorString(\"()Lcom/google/gson/Gson;\", null);\n        \
+         if (mt.returnType().getName().contains(\"Gson\")) throw new AssertionError(\"got Gson\");\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/ForeignClassDesc.java",
+        "package probe;\npublic class ForeignClassDesc implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        try {\n            var lk = java.lang.invoke.MethodHandles.publicLookup().in(org.objectweb.asm.Opcodes.class);\n            \
+         Class<?> c = java.lang.constant.ClassDesc.of(\"com.google.gson.Gson\").resolveConstantDesc(lk);\n            \
+         if (c.getName().contains(\"Gson\")) throw new AssertionError(\"got Gson\");\n        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/LoaderUtilAvail.java",
+        "package probe;\npublic class LoaderUtilAvail implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        if (org.apache.logging.log4j.util.LoaderUtil.isClassAvailable(\"oshi.SystemInfo\")) throw new AssertionError();\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/OwnServiceNonModTccl.java",
+        "package probe;\npublic class OwnServiceNonModTccl implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        ClassLoader prev = Thread.currentThread().getContextClassLoader();\n        \
+         Thread.currentThread().setContextClassLoader(new ClassLoader() {});\n        \
+         try {\n            if (java.util.ServiceLoader.load(OwnSvc.class).iterator().hasNext()) throw new AssertionError(\"returned mod provider\");\n        \
+         } finally { Thread.currentThread().setContextClassLoader(prev); }\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/OwnServiceNullTccl.java",
+        "package probe;\npublic class OwnServiceNullTccl implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        ClassLoader prev = Thread.currentThread().getContextClassLoader();\n        \
+         Thread.currentThread().setContextClassLoader(null);\n        \
+         try {\n            if (java.util.ServiceLoader.load(OwnSvc.class).iterator().hasNext()) throw new AssertionError(\"returned mod provider\");\n        \
+         } finally { Thread.currentThread().setContextClassLoader(prev); }\n    }\n}\n",
+    ));
+    sources.push(source(
+        "src/OwnServiceChildTccl.java",
+        "package probe;\npublic class OwnServiceChildTccl implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        ClassLoader prev = Thread.currentThread().getContextClassLoader();\n        \
+         Thread.currentThread().setContextClassLoader(new ClassLoader(prev) {});\n        \
+         try {\n            if (java.util.ServiceLoader.load(OwnSvc.class).iterator().hasNext()) throw new AssertionError(\"returned mod provider\");\n        \
+         } finally { Thread.currentThread().setContextClassLoader(prev); }\n    }\n}\n",
     ));
     for (class, call) in [
         ("Gone", "Class.forName(\"no.such.Missing\")"),
@@ -2367,22 +2437,69 @@ fn resource_requests_answer_as_knot_or_count() {
     // NB3: a non-mod `ClassLoader` subclass (`new ClassLoader() {}`, parent = application loader)
     // must not return server-only library classes from Decaf's `--cp`, while JDK and launcher
     // classes (and a subclass parented to the mod loader) still succeed cleanly.
-    for (id, class, member) in [
+    for (id, class, member, has_anon) in [
         (
             "zzz_foreign_app",
             "ForeignApp",
             "java/lang/ClassLoader#loadClass(Ljava/lang/String;)Ljava/lang/Class;",
+            true,
         ),
         (
             "zzz_foreign_forname",
             "ForeignForName",
             "java/lang/Class#forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+            true,
+        ),
+        (
+            "zzz_bulk_oshi",
+            "BulkOshi",
+            "org/apache/commons/lang3/ClassUtils#convertClassNamesToClasses(Ljava/util/List;)Ljava/util/List;",
+            false,
+        ),
+        (
+            "zzz_bulk_own_mod",
+            "BulkOwnMod",
+            "org/apache/commons/lang3/ClassUtils#convertClassNamesToClasses(Ljava/util/List;)Ljava/util/List;",
+            false,
+        ),
+        (
+            "zzz_foreign_classutils",
+            "ForeignClassUtils",
+            "org/apache/commons/lang3/ClassUtils#getClass(Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/Class;",
+            true,
+        ),
+        (
+            "zzz_foreign_mt",
+            "ForeignMethodType",
+            "java/lang/invoke/MethodType#fromMethodDescriptorString(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
+            true,
+        ),
+        (
+            "zzz_foreign_mt_null",
+            "ForeignMethodTypeNull",
+            "java/lang/invoke/MethodType#fromMethodDescriptorString(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
+            false,
+        ),
+        (
+            "zzz_foreign_classdesc",
+            "ForeignClassDesc",
+            "java/lang/constant/ClassDesc#resolveConstantDesc(Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/Class;",
+            false,
+        ),
+        (
+            "zzz_loaderutil_avail",
+            "LoaderUtilAvail",
+            "org/apache/logging/log4j/util/LoaderUtil#isClassAvailable(Ljava/lang/String;)Z",
+            false,
         ),
     ] {
-        let mut extra_classes = vec![(
-            format!("probe/{class}$1.class"),
-            bytes(&format!("probe/{class}$1.class")),
-        )];
+        let mut extra_classes = Vec::new();
+        if has_anon {
+            extra_classes.push((
+                format!("probe/{class}$1.class"),
+                bytes(&format!("probe/{class}$1.class")),
+            ));
+        }
         let extra_refs: Vec<(&str, &[u8])> = extra_classes
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_slice()))
@@ -2436,6 +2553,35 @@ fn resource_requests_answer_as_knot_or_count() {
     );
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+
+    // B-LN3: 1-arg ServiceLoader.load with a non-mod, null, or child TCCL must count and never
+    // return mod providers uncounted.
+    for (id, class, has_anon) in [
+        ("zzz_own_svc_nonmod_tccl", "OwnServiceNonModTccl", true),
+        ("zzz_own_svc_null_tccl", "OwnServiceNullTccl", false),
+        ("zzz_own_svc_child_tccl", "OwnServiceChildTccl", true),
+    ] {
+        let mut extra = own_svc_extra.to_vec();
+        let anon_name = format!("probe/{class}$1.class");
+        if has_anon {
+            extra.push((&anon_name, bytes(&anon_name)));
+        }
+        let refs: Vec<(&str, &[u8])> = extra.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        let report = launch(&inputs, "main", &lone(id, "main", &[class], &refs));
+        assert_eq!(
+            counted(&report),
+            BTreeMap::from([(
+                "java/util/ServiceLoader#load(Ljava/lang/Class;)Ljava/util/ServiceLoader;"
+                    .to_owned(),
+                1
+            )]),
+            "{id}: {report}"
+        );
+        assert!(
+            !report["failed"].to_string().contains("AssertionError"),
+            "{id}: {report}"
+        );
+    }
 
     let shaded_svc_extra = [(
         "reactor/blockhound/integration/BlockHoundIntegration.class",

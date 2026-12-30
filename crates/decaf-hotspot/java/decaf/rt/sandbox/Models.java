@@ -111,7 +111,7 @@ final class Models {
             // calls-r4 ruling 1: never Guava's StandardSystemProperty (or an array class of it,
             // "[Lcom.google.common.base.StandardSystemProperty;"), resolved by name.
             if (Boundary.exposesStandardSystemProperty(type)) return Boundary.counted(owner, name, desc, Class.class);
-            if (RealLoads.foreignAppClass(loader, requested, type)) {
+            if (RealLoads.auditClassLookup(loader, requested, type)) {
                 return Boundary.counted(owner, name, desc, Class.class);
             }
             if (args.length == 1 || (boolean) args[1]) {
@@ -129,9 +129,12 @@ final class Models {
         if (owner.equals("java/nio/charset/Charset")) return StandardCharsets.UTF_8;
         if (owner.equals("java/util/ServiceLoader")) {
             Class<?> service = (Class<?>) args[0];
+            ClassLoader effective = args.length == 1
+                    ? ModThreads.getContextClassLoader(InlineExecutor.currentThread())
+                    : (ClassLoader) args[1];
             if (loader instanceof ModClassLoader modLoader &&
                     service != null && service.getClassLoader() == loader &&
-                    (args.length == 1 || args[1] == loader)) {
+                    effective == loader) {
                 if (modLoader.fabricSources() != null
                         && !ClassResources.serviceComplete(modLoader, service.getName())) {
                     return Boundary.counted(owner, name, desc, java.util.ServiceLoader.class);

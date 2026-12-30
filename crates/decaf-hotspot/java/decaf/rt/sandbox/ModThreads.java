@@ -1394,6 +1394,10 @@ public final class ModThreads {
                 || s.contains("[Terminated"))) {
             return countStringPlaceholder("hotspot", "concurrency toString", "()Ljava/lang/String;");
         }
+        if (s != null && s.length() >= 36 && s.indexOf("of loader 'app'") >= 0
+                && RealLoads.castMessageNamesKnotClass(s)) {
+            return countStringPlaceholder("java/lang/ClassCastException", "getMessage", "()Ljava/lang/String;");
+        }
         return s;
     }
 

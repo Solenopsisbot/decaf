@@ -799,6 +799,11 @@ pub(crate) fn run<'vm>(
                     }
                     Err(why) => {
                         // What this stage would run is not known, nor then anything after it.
+                        if reached.entrypoint.is_none()
+                            && bridge::bootstrap_hold::loader_reached().is_some()
+                        {
+                            reached.entrypoint = Some(index);
+                        }
                         failures.push(format!("{kind}: {why}"));
                         break;
                     }
@@ -877,11 +882,19 @@ pub(crate) fn run<'vm>(
         if booted && fabric.is_some() && launch_main.is_none() {
             // Only `preLaunch` entrypoints, or none.
             let failure = run_launch_main(env, &mut pre_launch, &mut launch_main)?;
-            reached.launch_main = bridge::bootstrap_hold::loader_reached().is_some();
+            let now_reached = bridge::bootstrap_hold::loader_reached().is_some();
+            reached.launch_main = now_reached;
+            if now_reached && reached.entrypoint.is_none() {
+                reached.entrypoint = Some(entrypoints.len());
+            }
             if failure.is_none() {
                 let failure =
                     run_bootstrap_tail(env, fabric.as_ref(), &mut pre_launch, &mut bootstrap_tail)?;
-                reached.bootstrap_tail = bridge::bootstrap_hold::loader_reached().is_some();
+                let now_reached = bridge::bootstrap_hold::loader_reached().is_some();
+                reached.bootstrap_tail = now_reached;
+                if now_reached && reached.entrypoint.is_none() {
+                    reached.entrypoint = Some(entrypoints.len());
+                }
                 failures.extend(failure);
             }
             failures.extend(failure);
@@ -975,6 +988,9 @@ pub(crate) fn run<'vm>(
             results.push(result);
         }
         let loader_reach = bridge::bootstrap_hold::loader_reached();
+        if loader_reach.is_some() && reached.entrypoint.is_none() {
+            reached.entrypoint = Some(entrypoints.len());
+        }
         let exact = exact_returns(
             booted,
             &failures,
@@ -1188,13 +1204,14 @@ pub(crate) fn run<'vm>(
                     }
                 }
             }
-            // Finding 5 (B5, docs/hotspot/fabric.md): JVM-generated ClassCastException messages
-            // naming parent-loaded library or game shim classes say `'app'` rather than `'knot'`
-            // without crossing the boundary, so a run that observes one can still end `ran-clean`.
+            // Finding 5 (B5, docs/hotspot/fabric.md): mod-visible reads of JVM-generated
+            // ClassCastException messages naming parent-loaded Knot classes as `'app'` are counted
+            // in ModThreads.checkString; library-internal inspection of the message without
+            // returning it to mod code is not caught.
             report["fabric_loader_notices"] = json!([
                 {
                     "kind": "library_class_cast_message",
-                    "summary": "parent-loaded library and game shim classes are defined by AppClassLoader ('app'), not KnotClassLoader ('knot'); JVM-generated ClassCastException messages naming them say 'app' instead of 'knot' without being counted, so a run that observes one can still end ran-clean",
+                    "summary": "parent-loaded library and game shim classes are defined by AppClassLoader ('app'), not KnotClassLoader ('knot'); mod-visible reads of JVM-generated ClassCastException messages naming them are counted, while library-internal inspection of the message without returning it to mod code is not counted and can still end ran-clean",
                     "counted": false,
                     "can_end_ran_clean": true,
                 }
@@ -1304,7 +1321,12 @@ fn exact_returns<'a>(
     reached_by: Option<&str>,
 ) -> serde_json::Value {
     let entries: Vec<(&str, &str, bool)> = entries.into_iter().collect();
-    let reach = reached_by.and_then(|by| reached_from.map(|from| (from, by)));
+    let reach = reached_by.map(|by| {
+        (
+            reached_from.unwrap_or(if booted { entries.len() } else { 0 }),
+            by,
+        )
+    });
     if !booted {
         if let Some((from, by)) = reach {
             return json!({
@@ -1858,6 +1880,20 @@ mod epoch_ladder_tests {
                 Some(0),
                 Some(by),
             ),
+            json!({"count": 0, "ended_by": {
+                "stage": "fabric_loader_reached", "member": by, "by": by, "entrypoints_from": 0
+            }})
+        );
+        // NB-KS3: reach recorded without an entrypoint index (post-loop launch_main / background
+        // thread) still reports ended_by = fabric_loader_reached instead of null.
+        assert_eq!(
+            super::exact_returns(true, &[], entries[..2].iter().copied(), None, Some(by)),
+            json!({"count": 2, "ended_by": {
+                "stage": "fabric_loader_reached", "member": by, "by": by, "entrypoints_from": 2
+            }})
+        );
+        assert_eq!(
+            super::exact_returns(true, &[], std::iter::empty(), None, Some(by)),
             json!({"count": 0, "ended_by": {
                 "stage": "fabric_loader_reached", "member": by, "by": by, "entrypoints_from": 0
             }})

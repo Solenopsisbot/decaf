@@ -211,7 +211,8 @@ final class LibraryPolicy {
                             ? commonsIoAction(owner, name, type)
                     : counted(name);
             case TAINT -> {
-                if (gameLoggingState(owner, name) || answersFromTheStack(owner, name)) yield counted(name);
+                if (gameLoggingState(owner, name) || answersFromTheStack(owner, name)
+                        || unAuditedLibraryClassLookup(owner, name)) yield counted(name);
                 // H10 in-game round 4: a read of the game command dispatcher's tree is counted,
                 // per receiver (GameCommands).
                 if (GameCommands.member(owner, name)) yield Action.MODEL;
@@ -661,8 +662,47 @@ final class LibraryPolicy {
         if (name.equals("<init>")) return false;
         return switch (owner) {
             case "com/google/gson/Gson",
+                    "com/google/gson/GsonBuilder",
+                    "com/google/gson/TypeAdapter",
                     "com/google/gson/reflect/TypeToken",
                     "com/google/gson/internal/bind/ReflectiveTypeAdapterFactory" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Library class-lookup helpers that probe TCCL/AppClassLoader or swallow/wrap
+     * {@code ClassNotFoundException} outside the audited lookup entry points (B-LN1 / B-LN2).
+     */
+    private static boolean unAuditedLibraryClassLookup(String owner, String name) {
+        if (owner.equals("org/apache/logging/log4j/util/LoaderUtil")) {
+            return switch (name) {
+                case "isClassAvailable", "loadClass", "loadClassUnchecked",
+                        "newInstanceOf", "newInstanceOfUnchecked",
+                        "newCheckedInstanceOf", "newCheckedInstanceOfProperty",
+                        "getClassLoader", "getThreadContextClassLoader", "findResources" -> true;
+                default -> false;
+            };
+        }
+        return owner.equals("com/google/common/reflect/ClassPath$ClassInfo") && name.equals("load");
+    }
+
+    /**
+     * Virtual library methods that must route through {@code Action.SELECT} when declared on a
+     * mod interface or abstract class so inherited library implementations cannot bypass
+     * {@code Boundary} guards (B-KS3 / B-KS4).
+     */
+    static boolean gatedVirtual(String name, String desc) {
+        return switch (name) {
+            case "getCommonSuperClass" -> desc.equals("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+            case "setFlags" -> desc.equals("(I)V");
+            case "analyze", "analyzeAndComputeMaxs" -> desc.startsWith("(Ljava/lang/String;Lorg/objectweb/asm/tree/MethodNode;)");
+            case "merge", "isSubTypeOf", "isAssignableFrom", "getSuperClass", "getClass",
+                    "isInterface", "newValue", "isArrayValue", "getElementValue",
+                    "copyOperation", "unaryOperation", "binaryOperation", "ternaryOperation",
+                    "naryOperation", "returnOperation", "execute" ->
+                    desc.contains("Lorg/objectweb/asm/");
+            case "create" -> desc.equals("(Lcom/google/gson/Gson;Lcom/google/gson/reflect/TypeToken;)Lcom/google/gson/TypeAdapter;");
             default -> false;
         };
     }
@@ -730,14 +770,32 @@ final class LibraryPolicy {
             if (name.equals("getCommonSuperClass") || name.equals("setFlags")) return Action.GUARD;
         }
         if (owner.equals("org/objectweb/asm/tree/analysis/SimpleVerifier")) {
-            if (name.equals("getSuperClass") || name.equals("getClass")
-                    || name.equals("isAssignableFrom") || name.equals("isInterface")
-                    || name.equals("isSubTypeOf") || name.equals("merge")) {
+            if (!name.equals("<init>") && !name.equals("getClass") && !name.equals("hashCode")
+                    && !name.equals("equals") && !name.equals("toString")) {
+                return Action.GUARD;
+            }
+            if (name.equals("getClass") && !type.equals("()Ljava/lang/Class;")) return Action.GUARD;
+        }
+        if (owner.equals("org/objectweb/asm/tree/analysis/BasicVerifier")
+                || owner.equals("org/objectweb/asm/tree/analysis/BasicInterpreter")
+                || owner.equals("org/objectweb/asm/tree/analysis/Interpreter")) {
+            if (switch (name) {
+                case "merge", "copyOperation", "unaryOperation", "binaryOperation",
+                        "ternaryOperation", "naryOperation", "returnOperation",
+                        "isSubTypeOf", "isArrayValue", "getElementValue", "newValue" -> true;
+                default -> false;
+            }) {
                 return Action.GUARD;
             }
         }
         if (owner.equals("org/objectweb/asm/tree/analysis/Analyzer")) {
             if (name.equals("analyze") || name.equals("analyzeAndComputeMaxs")) return Action.GUARD;
+        }
+        if (owner.equals("org/objectweb/asm/tree/analysis/Frame")) {
+            if (name.equals("execute") || name.equals("merge")) return Action.GUARD;
+        }
+        if (owner.equals("org/objectweb/asm/util/CheckClassAdapter") && name.equals("verify")) {
+            return Action.COUNT;
         }
         // The util classes' command lines read files by name and print to System.out.
         return name.equals("main") ? Action.COUNT : Action.PASS;

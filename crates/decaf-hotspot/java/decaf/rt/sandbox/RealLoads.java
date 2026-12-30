@@ -117,6 +117,68 @@ public final class RealLoads {
     }
 
     /**
+     * Whether a swallowed class miss inside a library wrapper ({@code ClassUtils.convertClassNamesToClasses})
+     * diverges from the reference launch: true whenever the class is not proven absent.
+     */
+    static boolean swallowedClassMiss(Class<?> caller, String name) {
+        if (name == null) return false;
+        if (!(caller.getClassLoader() instanceof decaf.rt.ModClassLoader mods)) return true;
+        String trimmed = name.trim();
+        if (trimmed.isEmpty()) return false;
+        String internal = DecafNames.element(trimmed).replace('.', '/');
+        if (internal.isEmpty()) return false;
+        if (declared(mods, internal) == Declared.NO && !launcher(internal)) return false;
+        sign(DIFFERS, "a lookup of " + internal + ", which Decaf lacks");
+        return true;
+    }
+
+    /**
+     * Single audited post-check for every name-to-class and descriptor-to-class route:
+     * {@code Class.forName}, {@code ClassLoader#loadClass/find*}, {@code MethodType.fromMethodDescriptorString},
+     * {@code ConstantDesc#resolveConstantDesc}, {@code Lookup#findClass}, and library class-lookup wrappers.
+     * Refuses {@code decaf.*} names; returns {@code true} (caller counts) if a resolved class is absent
+     * on the launch side or comes from Decaf's application class path on a non-mod loader where the
+     * reference launch's application loader lacks it.
+     */
+    static boolean auditClassLookup(ClassLoader caller, ClassLoader requested, Object answer) {
+        if (answer == null) return false;
+        if (answer instanceof Class<?> found) {
+            return auditSingleClass(caller, requested, found);
+        }
+        if (answer instanceof Class<?>[] array) {
+            for (Class<?> each : array) {
+                if (each != null && auditSingleClass(caller, requested, each)) return true;
+            }
+            return false;
+        }
+        if (answer instanceof java.lang.invoke.MethodType mt) {
+            if (auditSingleClass(caller, requested, mt.returnType())) return true;
+            for (Class<?> p : mt.parameterArray()) {
+                if (auditSingleClass(caller, requested, p)) return true;
+            }
+            return false;
+        }
+        if (answer instanceof Enum<?> e) {
+            return auditSingleClass(caller, requested, e.getDeclaringClass());
+        }
+        return false;
+    }
+
+    private static boolean auditSingleClass(ClassLoader caller, ClassLoader requested, Class<?> found) {
+        Class<?> element = DecafNames.element(found);
+        if (element.isPrimitive()) return false;
+        String binary = element.getName();
+        if (DecafNames.isDecafName(binary)) {
+            throw decaf.rt.Bridge.refuse("class lookup resolved Decaf internal class " + binary);
+        }
+        if (caller instanceof decaf.rt.ModClassLoader mods && mods.isAbsentOnSide(binary)) {
+            sign(DIFFERS, "a lookup of " + binary.replace('.', '/') + ", absent on this side");
+            return true;
+        }
+        return foreignAppClass(caller, requested, found);
+    }
+
+    /**
      * Whether a lookup through a non-mod loader ({@code requested}, not under {@code caller}'s
      * {@link decaf.rt.ModClassLoader}) resolved {@code answer} from Decaf's application class path
      * where the reference launch's application class loader does not hold it.
@@ -210,6 +272,11 @@ public final class RealLoads {
         return loaderClass(target) && !name.equals("getClassLoader") && !name.equals("newInstance");
     }
 
+    /** Whether {@code type} is Decaf's mod class loader or one of its Decaf superclasses. */
+    static boolean isLoaderClass(Class<?> type) {
+        return type != null && loaderClass(type);
+    }
+
     private static boolean loaderClass(Class<?> type) {
         return ClassLoader.class.isAssignableFrom(type) && type.getClassLoader() == RealLoads.class.getClassLoader();
     }
@@ -254,17 +321,24 @@ public final class RealLoads {
      */
     public static void checkUnwrappedLambda(java.lang.invoke.MethodHandleInfo info) {
         if (info == null) return;
-        Class<?> declaring = info.getDeclaringClass();
-        if (declaring.isArray() || modDefined(declaring)) return;
-        String owner = declaring.getName().replace('.', '/');
-        if (owner.startsWith("decaf/")) return;
-        String member = info.getName();
-        String desc = info.getMethodType().toMethodDescriptorString();
-        int kind = info.getReferenceKind();
-        boolean isStatic = kind == java.lang.invoke.MethodHandleInfo.REF_invokeStatic
-                || kind == java.lang.invoke.MethodHandleInfo.REF_newInvokeSpecial;
-        if (LoaderWatch.operands(owner, member, desc, isStatic) != null) {
-            handed(owner + "#" + member + desc);
+        try {
+            Class<?> declaring = info.getDeclaringClass();
+            if (declaring.isArray()) return;
+            boolean polymorphicMod = modDefined(declaring)
+                    && (declaring.isInterface() || java.lang.reflect.Modifier.isAbstract(info.getModifiers()));
+            if (modDefined(declaring) && !polymorphicMod) return;
+            String owner = declaring.getName().replace('.', '/');
+            if (owner.startsWith("decaf/")) return;
+            String member = info.getName();
+            String desc = info.getMethodType().toMethodDescriptorString();
+            int kind = info.getReferenceKind();
+            boolean isStatic = kind == java.lang.invoke.MethodHandleInfo.REF_invokeStatic
+                    || kind == java.lang.invoke.MethodHandleInfo.REF_newInvokeSpecial;
+            if (LoaderWatch.operands(owner, member, desc, isStatic) != null) {
+                handed(owner + "#" + member + desc);
+            }
+        } catch (LinkageError | RuntimeException unread) {
+            handed("java/lang/invoke/LambdaMetafactory#metafactory()V");
         }
     }
 
@@ -279,12 +353,12 @@ public final class RealLoads {
      * {@code value} is an operand of {@code call}, written {@code owner#name} and descriptor.
      */
     public static void seen(Object value, String call) {
-        if (value != null && isLoader(value, 0)) handed(call);
+        if (value != null && (isLoader(value, 0) || modStructuralHoldsLoader(value))) handed(call);
     }
 
     /** {@link #seen} before a counted or refused call: the count records it, and the real call runs. */
     public static void seenCounted(Object value, String call) {
-        if (value != null && isLoader(value, 0)) reached(call);
+        if (value != null && (isLoader(value, 0) || modStructuralHoldsLoader(value))) reached(call);
     }
 
     /** {@link #seenCounted} for code that reads the fields of what it is given. */
@@ -302,12 +376,58 @@ public final class RealLoads {
     /**
      * {@link #seen} for a parameter of a virtual or interface call. Where the call runs a mod's own
      * code on {@code receiver}, the value stays with the mod, whose code is looked at itself.
+     * Where the runtime receiver inherits a {@code readsFields} class (e.g. a mod interface on a
+     * {@code TypeAdapter} subclass), also check {@link #holdsLoader}.
      */
     public static void seenBy(Object value, Object receiver, String call) {
-        if (value != null && isLoader(value, 0) && !runsModCode(receiver, call)
+        if (value == null) return;
+        boolean direct = isLoader(value, 0);
+        if (!direct) {
+            if (receiver != null && mayReadFields(receiver.getClass())) {
+                if (runsModCode(receiver, call)) return;
+                if (holdsLoader(value, new java.util.IdentityHashMap<>(),
+                        new java.util.IdentityHashMap<>(), 0)) {
+                    handed(call);
+                }
+                return;
+            }
+            if (modStructuralHoldsLoader(value) && !runsModCode(receiver, call)
+                    && !runsExactMember(receiver, call) && !exactReceiverCall(receiver, call)) {
+                handed(call);
+            }
+            return;
+        }
+        if (!runsModCode(receiver, call)
                 && !runsExactMember(receiver, call) && !exactReceiverCall(receiver, call)) {
             handed(call);
         }
+    }
+
+    /** Cached O(1) check whether a runtime class hierarchy includes any {@code LoaderWatch.readsFields} type. */
+    private static final ClassValue<Boolean> MAY_READ_FIELDS = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            return hierarchyReadsFields(type, new java.util.IdentityHashMap<>());
+        }
+    };
+
+    private static boolean mayReadFields(Class<?> type) {
+        try {
+            return type != null && MAY_READ_FIELDS.get(type);
+        } catch (LinkageError | RuntimeException unread) {
+            return true;
+        }
+    }
+
+    private static boolean hierarchyReadsFields(Class<?> type, java.util.IdentityHashMap<Class<?>, Boolean> seen) {
+        if (type == null || type == Object.class || seen.put(type, Boolean.TRUE) != null) return false;
+        String internal = type.getName().replace('.', '/');
+        if (LoaderWatch.readsFields(internal)) return true;
+        if (hierarchyReadsFields(type.getSuperclass(), seen)) return true;
+        for (Class<?> iface : type.getInterfaces()) {
+            if (hierarchyReadsFields(iface, seen)) return true;
+        }
+        return false;
     }
 
     /** Compact helpers emitted by {@link LoaderWatch#check} to keep rewritten methods small. */
@@ -432,8 +552,6 @@ public final class RealLoads {
         return switch (owner) {
             case "java/io/PrintStream" -> cls == java.io.PrintStream.class || Boundary.isConsoleStream(receiver);
             case "java/io/PrintWriter" -> cls == java.io.PrintWriter.class;
-            case "java/util/logging/Logger" -> cls == java.util.logging.Logger.class
-                    || (cls.getClassLoader() == null && cls.getName().equals("java.util.logging.LogManager$RootLogger"));
             case "org/slf4j/Logger", "org/apache/logging/log4j/Logger" ->
                     cls.getClassLoader() == RealLoads.class.getClassLoader() && switch (cls.getName()) {
                         case "org.apache.logging.slf4j.Log4jLogger",
@@ -461,8 +579,204 @@ public final class RealLoads {
         try {
             var member = java.lang.invoke.MethodHandles.publicLookup().revealDirect(handle);
             return exactThroughHandle(member.getDeclaringClass().getName().replace('.', '/'), member.getName());
-        } catch (IllegalArgumentException | SecurityException unread) {
+        } catch (LinkageError | RuntimeException unread) {
             return false;
+        }
+    }
+
+    private static final java.lang.invoke.MethodHandle WATCH_HANDLE_ARGS = watchHandleArgsMethod();
+
+    private static java.lang.invoke.MethodHandle watchHandleArgsMethod() {
+        try {
+            return java.lang.invoke.MethodHandles.lookup().findStatic(RealLoads.class, "watchHandleInvocation",
+                    java.lang.invoke.MethodType.methodType(void.class, String.class, boolean.class, boolean.class,
+                            Object.class, Object[].class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /**
+     * Wraps a {@link java.lang.invoke.MethodHandle} obtained from {@code MethodHandles.Lookup} so
+     * every invocation (including via {@code invokeExact}, {@code invoke}, {@code bindTo},
+     * {@code insertArguments}, {@code invokeWithArguments}, or library callbacks) checks operands
+     * against {@link #isLoader} or {@link #holdsLoader} at the point where the target is known.
+     */
+    static java.lang.invoke.MethodHandle wrapLookupHandle(java.lang.invoke.MethodHandles.Lookup caller,
+            String lookupOp, Object[] lookupArgs, java.lang.invoke.MethodHandle handle) {
+        if (handle == null) return null;
+        boolean isBind = lookupOp.equals("bind");
+        boolean isStaticOp = lookupOp.equals("findStatic") || lookupOp.equals("findConstructor")
+                || lookupOp.equals("unreflectConstructor");
+        boolean isMethodOp = isBind || isStaticOp || lookupOp.equals("findVirtual")
+                || lookupOp.equals("findSpecial") || lookupOp.equals("unreflect")
+                || lookupOp.equals("unreflectSpecial");
+        if (!isMethodOp) return handle;
+        Class<?> declaring = null;
+        String member = null;
+        String desc = null;
+        boolean isStatic = isStaticOp;
+        boolean dispatched = !isStaticOp && !lookupOp.equals("findSpecial") && !lookupOp.equals("unreflectSpecial");
+        boolean isAbstract = false;
+        Object boundReceiver = isBind ? lookupArgs[1] : null;
+        if (isBind) {
+            declaring = lookupArgs[1].getClass();
+            member = (String) lookupArgs[2];
+            desc = ((java.lang.invoke.MethodType) lookupArgs[3]).toMethodDescriptorString();
+            try {
+                var m = declaring.getMethod(member, ((java.lang.invoke.MethodType) lookupArgs[3]).parameterArray());
+                declaring = m.getDeclaringClass();
+            } catch (ReflectiveOperationException | LinkageError ignored) {}
+        } else if (lookupArgs[1] instanceof java.lang.reflect.Method m) {
+            declaring = m.getDeclaringClass();
+            member = m.getName();
+            desc = Boundary.descriptor(m);
+            isStatic = java.lang.reflect.Modifier.isStatic(m.getModifiers());
+            dispatched = !isStatic && !lookupOp.equals("unreflectSpecial");
+            isAbstract = java.lang.reflect.Modifier.isAbstract(m.getModifiers());
+        } else if (lookupArgs[1] instanceof java.lang.reflect.Constructor<?> c) {
+            declaring = c.getDeclaringClass();
+            member = "<init>";
+            desc = Boundary.descriptor(c);
+            isStatic = true;
+            dispatched = false;
+        } else if (lookupArgs[1] instanceof Class<?> target) {
+            declaring = target;
+            member = lookupOp.equals("findConstructor") ? "<init>"
+                    : lookupArgs.length > 2 && lookupArgs[2] instanceof String s ? s : "";
+            for (Object a : lookupArgs) {
+                if (a instanceof java.lang.invoke.MethodType mt) desc = mt.toMethodDescriptorString();
+            }
+            try {
+                var info = caller.revealDirect(handle);
+                declaring = info.getDeclaringClass();
+                member = info.getName();
+                desc = info.getMethodType().toMethodDescriptorString();
+                int kind = info.getReferenceKind();
+                isStatic = kind == java.lang.invoke.MethodHandleInfo.REF_invokeStatic
+                        || kind == java.lang.invoke.MethodHandleInfo.REF_newInvokeSpecial;
+                dispatched = kind == java.lang.invoke.MethodHandleInfo.REF_invokeVirtual
+                        || kind == java.lang.invoke.MethodHandleInfo.REF_invokeInterface;
+                isAbstract = java.lang.reflect.Modifier.isAbstract(info.getModifiers());
+            } catch (IllegalArgumentException | SecurityException ignored) {}
+        }
+        if (declaring == null || member == null || desc == null || declaring.isArray()) return handle;
+        String owner = declaring.getName().replace('.', '/');
+        if (owner.startsWith("decaf/") || exactThroughHandle(owner, member)) return handle;
+        boolean polymorphicMod = modDefined(declaring)
+                && (declaring.isInterface() || isAbstract || java.lang.reflect.Proxy.isProxyClass(declaring));
+        if (modDefined(declaring) && !polymorphicMod) {
+            // Check whether a concrete mod class inherits a non-mod interface default method
+            // (HotSpot revealDirect(findVirtual) reports the subclass for default methods).
+            try {
+                var specLookup = java.lang.invoke.MethodHandles.privateLookupIn(
+                        declaring, java.lang.invoke.MethodHandles.lookup());
+                var mtCheck = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, declaring.getClassLoader());
+                Class<?> actual = specLookup.revealDirect(
+                        specLookup.findSpecial(declaring, member, mtCheck, declaring)).getDeclaringClass();
+                if (modDefined(actual)) return handle;
+                declaring = actual;
+                owner = declaring.getName().replace('.', '/');
+                if (owner.startsWith("decaf/") || exactThroughHandle(owner, member)) return handle;
+            } catch (ReflectiveOperationException | LinkageError | RuntimeException ignored) {
+                return handle;
+            }
+        }
+        boolean reflectiveInvoke = (owner.equals("java/lang/reflect/Method") && member.equals("invoke"))
+                || (owner.equals("java/lang/reflect/Constructor") && member.equals("newInstance"));
+        boolean reads = reflectiveInvoke || LoaderWatch.readsFields(owner) || (dispatched && mayReadFields(declaring));
+        if (!reads && LoaderWatch.operands(owner, member, desc, isStatic) == null) return handle;
+        // Never wrap a handle whose parameters are all primitives (no object can carry a loader).
+        var mt = handle.type();
+        boolean hasRef = false;
+        for (int i = 0; i < mt.parameterCount(); i++) {
+            if (!mt.parameterType(i).isPrimitive()) {
+                hasRef = true;
+                break;
+            }
+        }
+        if (!hasRef) return handle;
+        String key = owner + "#" + member + desc;
+        try {
+            var collector = java.lang.invoke.MethodHandles.insertArguments(
+                            WATCH_HANDLE_ARGS, 0, key, dispatched, reads, boundReceiver)
+                    .asCollector(Object[].class, mt.parameterCount())
+                    .asType(mt.changeReturnType(void.class));
+            var wrapped = java.lang.invoke.MethodHandles.foldArguments(handle, collector);
+            return handle.isVarargsCollector() ? wrapped.withVarargs(true) : wrapped;
+        } catch (RuntimeException | LinkageError failed) {
+            return handle;
+        }
+    }
+
+    private static void watchHandleInvocation(String key, boolean dispatched, boolean reads,
+            Object boundReceiver, Object[] args) {
+        try {
+            Object receiver = boundReceiver != null ? boundReceiver
+                    : (dispatched && args.length > 0 ? args[0] : null);
+            if (dispatched && receiver != null && runsModCode(receiver, key)) return;
+            if (dispatched && receiver != null && !reads && !mayReadFields(receiver.getClass())
+                    && exactReceiverCall(receiver, key)) {
+                return;
+            }
+            boolean checkFields = reads || (dispatched && receiver != null && mayReadFields(receiver.getClass()));
+            int start = (dispatched && boundReceiver == null) ? 1 : 0;
+            if (dispatched && boundReceiver == null && args.length > 0 && args[0] != null) {
+                if (isLoader(args[0], 0)) {
+                    handed(key);
+                    return;
+                }
+            }
+            for (int i = start; i < args.length; i++) {
+                Object arg = args[i];
+                if (arg == null) continue;
+                boolean hit = checkFields
+                        ? holdsLoader(arg, new java.util.IdentityHashMap<>(),
+                                new java.util.IdentityHashMap<>(), 0)
+                        : isLoader(arg, 0);
+                if (hit) {
+                    handed(key);
+                    return;
+                }
+            }
+        } catch (LinkageError | RuntimeException unread) {
+            handed(key);
+        }
+    }
+
+    /**
+     * Guard folded before {@code ObjectMethods.bootstrap("equals")} on mod records (B-KS5):
+     * counts whenever comparing two non-identical, non-null component values {@code a} and {@code b}
+     * runs non-mod, non-exact {@code a.equals(b)} with {@code b} being or holding the mod loader.
+     * Never throws into mod code.
+     */
+    public static void checkRecordEquals(Class<?> recordClass, java.lang.invoke.MethodHandle[] getters,
+            String call, Object self, Object other) {
+        if (self == null || other == null || self == other || other.getClass() != recordClass) return;
+        for (var getter : getters) {
+            try {
+                Object a = getter.invokeExact(self);
+                Object b = getter.invokeExact(other);
+                if (a == null || b == null || a == b) continue;
+                if (a instanceof Class<?> || a instanceof decaf.rt.ModClassLoader) continue;
+                if (runsModCode(a, "java/lang/Object#equals(Ljava/lang/Object;)Z")) continue;
+                if (isLoader(a, 0) || isLoader(b, 0)) {
+                    handed(call);
+                    return;
+                }
+                if (!pureLeaf(a.getClass())
+                        && (holdsLoader(a, new java.util.IdentityHashMap<>(),
+                                new java.util.IdentityHashMap<>(), 0)
+                            || holdsLoader(b, new java.util.IdentityHashMap<>(),
+                                new java.util.IdentityHashMap<>(), 0))) {
+                    handed(call);
+                    return;
+                }
+            } catch (Throwable unread) {
+                if (unread instanceof decaf.rt.Refused r) throw r;
+                handed(call);
+                return;
+            }
         }
     }
 
@@ -492,10 +806,20 @@ public final class RealLoads {
             // A method handle's lookup reads this one member. `getDeclaredMethods` would load the
             // types of every other one, which the call never does.
             var lookup = java.lang.invoke.MethodHandles.privateLookupIn(type, java.lang.invoke.MethodHandles.lookup());
-            var handle = lookup.findVirtual(type, call.substring(name + 1, at),
-                    java.lang.invoke.MethodType.fromMethodDescriptorString(call.substring(at), type.getClassLoader()));
-            return modDefined(lookup.revealDirect(handle).getDeclaringClass());
-        } catch (ReflectiveOperationException | LinkageError | TypeNotPresentException unread) {
+            var mt = java.lang.invoke.MethodType.fromMethodDescriptorString(call.substring(at), type.getClassLoader());
+            String methodName = call.substring(name + 1, at);
+            var handle = lookup.findVirtual(type, methodName, mt);
+            Class<?> decl = lookup.revealDirect(handle).getDeclaringClass();
+            if (!modDefined(decl)) return false;
+            // HotSpot's revealDirect(findVirtual) reports the receiver class for inherited
+            // interface default methods (e.g. Map#getOrDefault). findSpecial resolves the actual
+            // declaring class or interface without loading unrelated method signatures.
+            var specLookup = decl == type ? lookup
+                    : java.lang.invoke.MethodHandles.privateLookupIn(decl, java.lang.invoke.MethodHandles.lookup());
+            Class<?> actual = specLookup.revealDirect(
+                    specLookup.findSpecial(decl, methodName, mt, decl)).getDeclaringClass();
+            return modDefined(actual);
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException unread) {
             return false;
         }
     }
@@ -505,25 +829,70 @@ public final class RealLoads {
     }
 
     /**
+     * Whether {@code value} is a mod-defined structural container ({@code Iterable}, {@code Map},
+     * {@code Map.Entry}, {@code Iterator}, {@code Spliterator}) whose object graph holds the mod
+     * loader. Passing such a mod container to non-mod code (e.g. {@code List#equals},
+     * {@code Objects.equals}, {@code Map#putAll}) lets non-mod code pull the loader back out via
+     * structural iteration without passing the loader as a direct argument.
+     */
+    private static boolean modStructuralHoldsLoader(Object value) {
+        if (value == null || !modDefined(value.getClass())) return false;
+        if (!(value instanceof Iterable<?> || value instanceof java.util.Map<?, ?>
+                || value instanceof java.util.Map.Entry<?, ?> || value instanceof java.util.Iterator<?>
+                || value instanceof java.util.Spliterator<?>)) {
+            return false;
+        }
+        return holdsLoader(value, new java.util.IdentityHashMap<>(), new java.util.IdentityHashMap<>(), 0);
+    }
+
+    /**
      * {@link #seen} for {@code method.invoke(target, arguments)}. A member of {@code Class} is the
      * boundary's to answer, and an exact member is as exact through reflection.
      */
     public static void invoked(java.lang.reflect.Method method, Object target, Object[] arguments) {
         if (method == null) return;
-        Class<?> declaring = method.getDeclaringClass();
-        String owner = declaring.getName().replace('.', '/');
-        if (declaring == Class.class || LoaderWatch.exact(owner, method.getName())
-                || exactReceiverCall(target, owner, method.getName())) {
-            return;
+        try {
+            Class<?> declaring = method.getDeclaringClass();
+            String owner = declaring.getName().replace('.', '/');
+            if (declaring == Class.class || LoaderWatch.exact(owner, method.getName())
+                    || exactReceiverCall(target, owner, method.getName())) {
+                return;
+            }
+            // A mod's own concrete class, whose code is looked at itself.
+            if (modDefined(declaring) && !declaring.isInterface()
+                    && !java.lang.reflect.Modifier.isAbstract(method.getModifiers())
+                    && !java.lang.reflect.Proxy.isProxyClass(declaring)) return;
+            boolean reflectiveInvoke = (declaring == java.lang.reflect.Method.class && method.getName().equals("invoke"))
+                    || (declaring == java.lang.reflect.Constructor.class && method.getName().equals("newInstance"));
+            boolean reads = reflectiveInvoke || LoaderWatch.readsFields(owner)
+                    || (target != null && mayReadFields(target.getClass()));
+            boolean handed = reads
+                    ? holdsLoader(new Object[] {target, arguments}, new java.util.IdentityHashMap<>(),
+                            new java.util.IdentityHashMap<>(), 0)
+                    : target != null && isLoader(target, 0) || arguments != null && isLoader(arguments, 0);
+            if (handed) handed(owner + "#" + method.getName() + Boundary.descriptor(method));
+        } catch (LinkageError | RuntimeException unread) {
+            handed("java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;");
         }
-        // A mod's own class, whose code is looked at itself.
-        if (modDefined(declaring) && !declaring.isInterface()
-                && !java.lang.reflect.Proxy.isProxyClass(declaring)) return;
-        boolean handed = LoaderWatch.readsFields(owner)
-                ? holdsLoader(new Object[] {target, arguments}, new java.util.IdentityHashMap<>(),
-                        new java.util.IdentityHashMap<>(), 0)
-                : target != null && isLoader(target, 0) || arguments != null && isLoader(arguments, 0);
-        if (handed) handed(owner + "#" + method.getName() + Boundary.descriptor(method));
+    }
+
+    /** {@link #seen} for {@code constructor.newInstance(arguments)}. */
+    public static void constructed(java.lang.reflect.Constructor<?> ctor, Object[] arguments) {
+        if (ctor == null || arguments == null) return;
+        try {
+            Class<?> declaring = ctor.getDeclaringClass();
+            String owner = declaring.getName().replace('.', '/');
+            if (LoaderWatch.exact(owner, "<init>")) return;
+            if (modDefined(declaring) && !java.lang.reflect.Proxy.isProxyClass(declaring)) return;
+            boolean reads = LoaderWatch.readsFields(owner) || mayReadFields(declaring);
+            boolean handed = reads
+                    ? holdsLoader(arguments, new java.util.IdentityHashMap<>(),
+                            new java.util.IdentityHashMap<>(), 0)
+                    : isLoader(arguments, 0);
+            if (handed) handed(owner + "#<init>" + Boundary.descriptor(ctor));
+        } catch (LinkageError | RuntimeException unread) {
+            handed("java/lang/reflect/Constructor#newInstance([Ljava/lang/Object;)Ljava/lang/Object;");
+        }
     }
 
     /** {@link #seen} for code that reads the fields of what it is given. */
@@ -548,38 +917,48 @@ public final class RealLoads {
         }
         if (value instanceof decaf.rt.ModClassLoader) return true;
         if (value instanceof java.lang.invoke.MethodType mt) {
-            if (isDirectLoader(mt.returnType(), depth)) return true;
-            for (Class<?> p : mt.parameterArray()) {
-                if (isDirectLoader(p, depth)) return true;
+            try {
+                if (isDirectLoader(mt.returnType(), depth)) return true;
+                for (Class<?> p : mt.parameterArray()) {
+                    if (isDirectLoader(p, depth)) return true;
+                }
+                return false;
+            } catch (LinkageError | RuntimeException unread) {
+                return true;
             }
-            return false;
         }
         if (value instanceof java.lang.reflect.Type) {
             if (depth >= TYPE_DEPTH) return true;
             Class<?> cls = value.getClass();
             if (!knownPureType(cls)) return true;
-            if (value instanceof java.lang.reflect.ParameterizedType pt) {
-                if (typeHoldsLoader(pt.getRawType(), depth + 1)
-                        || typeHoldsLoader(pt.getOwnerType(), depth + 1)) return true;
-                for (var arg : pt.getActualTypeArguments()) {
-                    if (typeHoldsLoader(arg, depth + 1)) return true;
+            try {
+                if (value instanceof java.lang.reflect.ParameterizedType pt) {
+                    if (typeHoldsLoader(pt.getRawType(), depth + 1)
+                            || typeHoldsLoader(pt.getOwnerType(), depth + 1)) return true;
+                    for (var arg : pt.getActualTypeArguments()) {
+                        if (typeHoldsLoader(arg, depth + 1)) return true;
+                    }
+                    return false;
                 }
-                return false;
+                if (value instanceof java.lang.reflect.GenericArrayType gat) {
+                    return typeHoldsLoader(gat.getGenericComponentType(), depth + 1);
+                }
+                if (value instanceof java.lang.reflect.WildcardType wt) {
+                    for (var b : wt.getUpperBounds()) if (typeHoldsLoader(b, depth + 1)) return true;
+                    for (var b : wt.getLowerBounds()) if (typeHoldsLoader(b, depth + 1)) return true;
+                    return false;
+                }
+                if (value instanceof java.lang.reflect.TypeVariable<?> tv) {
+                    for (var b : tv.getBounds()) if (typeHoldsLoader(b, depth + 1)) return true;
+                    var decl = tv.getGenericDeclaration();
+                    return decl instanceof Class<?> c && isDirectLoader(c, depth + 1);
+                }
+                return true;
+            } catch (LinkageError | RuntimeException unread) {
+                // Never throw TypeNotPresentException or any reflective/linkage error from an
+                // inserted helper into mod code: fail closed (count) instead (B-KS6).
+                return true;
             }
-            if (value instanceof java.lang.reflect.GenericArrayType gat) {
-                return typeHoldsLoader(gat.getGenericComponentType(), depth + 1);
-            }
-            if (value instanceof java.lang.reflect.WildcardType wt) {
-                for (var b : wt.getUpperBounds()) if (typeHoldsLoader(b, depth + 1)) return true;
-                for (var b : wt.getLowerBounds()) if (typeHoldsLoader(b, depth + 1)) return true;
-                return false;
-            }
-            if (value instanceof java.lang.reflect.TypeVariable<?> tv) {
-                for (var b : tv.getBounds()) if (typeHoldsLoader(b, depth + 1)) return true;
-                var decl = tv.getGenericDeclaration();
-                return decl instanceof Class<?> c && isDirectLoader(c, depth + 1);
-            }
-            return true;
         }
         return false;
     }
@@ -604,20 +983,24 @@ public final class RealLoads {
      * (which {@code invoke} and varargs nest). Fails closed when an array exceeds {@link #ARRAY_DEPTH}.
      */
     private static boolean isLoader(Object value, int depth) {
-        if (isDirectLoader(value, 0)) return true;
-        if (value instanceof Object[] values) {
-            if (values.length == 0) return false;
-            Class<?> comp = values.getClass().getComponentType();
-            if (!comp.isArray() && java.lang.reflect.Modifier.isFinal(comp.getModifiers())
-                    && comp != Class.class && comp != java.lang.invoke.MethodType.class
-                    && !ClassLoader.class.isAssignableFrom(comp)
-                    && !java.lang.reflect.Type.class.isAssignableFrom(comp)) {
-                return false;
+        try {
+            if (isDirectLoader(value, 0)) return true;
+            if (value instanceof Object[] values) {
+                if (values.length == 0) return false;
+                Class<?> comp = values.getClass().getComponentType();
+                if (!comp.isArray() && java.lang.reflect.Modifier.isFinal(comp.getModifiers())
+                        && comp != Class.class && comp != java.lang.invoke.MethodType.class
+                        && !ClassLoader.class.isAssignableFrom(comp)
+                        && !java.lang.reflect.Type.class.isAssignableFrom(comp)) {
+                    return false;
+                }
+                if (depth >= ARRAY_DEPTH) return true;
+                for (Object each : values) if (each != null && isLoader(each, depth + 1)) return true;
             }
-            if (depth >= ARRAY_DEPTH) return true;
-            for (Object each : values) if (each != null && isLoader(each, depth + 1)) return true;
+            return false;
+        } catch (LinkageError | RuntimeException unread) {
+            return true;
         }
-        return false;
     }
 
     private static final int WALK_DEPTH = 16, WALK_OBJECTS = 4096;
@@ -678,15 +1061,52 @@ public final class RealLoads {
         if (type.getClassLoader() == null || type.getClassLoader() == ClassLoader.getPlatformClassLoader()) {
             return jdkHolds(value, seen, seenClasses, depth);
         }
-        // Gson's JSON AST and Gson/GsonBuilder instances hold no mod loader unless one was given
-        // to them (and watched) first. TypeToken is NOT exempted: it can hold L.getClass().
-        if (type.getClassLoader() == RealLoads.class.getClassLoader() && switch (type.getName()) {
-            case "com.google.gson.Gson", "com.google.gson.GsonBuilder",
-                    "com.google.gson.JsonObject", "com.google.gson.JsonArray",
-                    "com.google.gson.JsonPrimitive", "com.google.gson.JsonNull" -> true;
-            default -> false;
-        }) {
-            return false;
+        // Gson JSON AST nodes: JsonNull is a stateless singleton; JsonPrimitive, JsonArray, and
+        // JsonObject are walked for nested values (catching e.g. a mod Number subclass holding L).
+        // Gson and GsonBuilder are NEVER exempted (B-KS2: registered TypeAdapterFactory can hold L).
+        if (type.getClassLoader() == RealLoads.class.getClassLoader()) {
+            String tname = type.getName();
+            if (tname.equals("com.google.gson.JsonNull")
+                    || tname.equals("com.google.gson.internal.LazilyParsedNumber")) {
+                return false;
+            }
+            if (tname.equals("com.google.gson.JsonPrimitive")) {
+                try {
+                    var f = type.getDeclaredField("value");
+                    if (!f.trySetAccessible()) return true;
+                    return holdsLoader(f.get(value), seen, seenClasses, depth + 1);
+                } catch (ReflectiveOperationException | LinkageError | RuntimeException unread) {
+                    return true;
+                }
+            }
+            if (tname.equals("com.google.gson.JsonArray") && value instanceof Iterable<?> it) {
+                try {
+                    for (Object each : it) {
+                        if (holdsLoader(each, seen, seenClasses, depth + 1)) return true;
+                    }
+                    return false;
+                } catch (LinkageError | RuntimeException unread) {
+                    return true;
+                }
+            }
+            if (tname.equals("com.google.gson.JsonObject")) {
+                try {
+                    var entries = (java.util.Set<?>) type.getMethod("entrySet").invoke(value);
+                    for (Object each : entries) {
+                        if (each instanceof java.util.Map.Entry<?, ?> entry) {
+                            if (holdsLoader(entry.getKey(), seen, seenClasses, depth + 1)
+                                    || holdsLoader(entry.getValue(), seen, seenClasses, depth + 1)) {
+                                return true;
+                            }
+                        } else {
+                            return true;
+                        }
+                    }
+                    return false;
+                } catch (ReflectiveOperationException | LinkageError | RuntimeException unread) {
+                    return true;
+                }
+            }
         }
         for (Class<?> at = type; at != null && at != Object.class; at = at.getSuperclass()) {
             if (at.getClassLoader() == null) {
@@ -705,7 +1125,7 @@ public final class RealLoads {
                     Object fieldValue = field.get(isStatic ? null : value);
                     if (holdsLoader(fieldValue, seen, seenClasses, depth + 1)) return true;
                 }
-            } catch (IllegalAccessException | LinkageError | TypeNotPresentException | SecurityException unread) {
+            } catch (IllegalAccessException | LinkageError | RuntimeException unread) {
                 return true;
             }
         }
@@ -718,37 +1138,37 @@ public final class RealLoads {
      */
     private static boolean jdkHolds(Object value, java.util.IdentityHashMap<Object, Boolean> seen,
             java.util.IdentityHashMap<Class<?>, Boolean> seenClasses, int depth) {
-        Class<?> type = value.getClass();
-        if (pureJdkLeaf(type)) return false;
-        // A mod's subclass of a JDK class may hold hidden state or override accessors.
-        if (type.getClassLoader() != null) return true;
-        if (value instanceof java.util.concurrent.atomic.AtomicReference<?> ref) {
-            return holdsLoader(ref.get(), seen, seenClasses, depth + 1);
-        }
-        if (value instanceof java.util.concurrent.atomic.AtomicReferenceArray<?> arr) {
-            for (int i = 0, len = arr.length(); i < len; i++) {
-                if (holdsLoader(arr.get(i), seen, seenClasses, depth + 1)) return true;
+        try {
+            Class<?> type = value.getClass();
+            if (pureJdkLeaf(type)) return false;
+            // A mod's subclass of a JDK class may hold hidden state or override accessors.
+            if (type.getClassLoader() != null) return true;
+            if (value instanceof java.util.concurrent.atomic.AtomicReference<?> ref) {
+                return holdsLoader(ref.get(), seen, seenClasses, depth + 1);
             }
-            return false;
-        }
-        if (value instanceof java.util.concurrent.atomic.AtomicStampedReference<?> ref) {
-            return holdsLoader(ref.getReference(), seen, seenClasses, depth + 1);
-        }
-        if (value instanceof java.util.concurrent.atomic.AtomicMarkableReference<?> ref) {
-            return holdsLoader(ref.getReference(), seen, seenClasses, depth + 1);
-        }
-        if (value instanceof java.lang.ref.Reference<?> ref) {
-            return holdsLoader(ref.get(), seen, seenClasses, depth + 1);
-        }
-        if (value instanceof java.util.Optional<?> optional) {
-            return holdsLoader(optional.orElse(null), seen, seenClasses, depth + 1);
-        }
-        if (value instanceof java.util.Map.Entry<?, ?> entry) {
-            return holdsLoader(entry.getKey(), seen, seenClasses, depth + 1)
-                    || holdsLoader(entry.getValue(), seen, seenClasses, depth + 1);
-        }
-        if (value instanceof java.util.Map<?, ?> map) {
-            try {
+            if (value instanceof java.util.concurrent.atomic.AtomicReferenceArray<?> arr) {
+                for (int i = 0, len = arr.length(); i < len; i++) {
+                    if (holdsLoader(arr.get(i), seen, seenClasses, depth + 1)) return true;
+                }
+                return false;
+            }
+            if (value instanceof java.util.concurrent.atomic.AtomicStampedReference<?> ref) {
+                return holdsLoader(ref.getReference(), seen, seenClasses, depth + 1);
+            }
+            if (value instanceof java.util.concurrent.atomic.AtomicMarkableReference<?> ref) {
+                return holdsLoader(ref.getReference(), seen, seenClasses, depth + 1);
+            }
+            if (value instanceof java.lang.ref.Reference<?> ref) {
+                return holdsLoader(ref.get(), seen, seenClasses, depth + 1);
+            }
+            if (value instanceof java.util.Optional<?> optional) {
+                return holdsLoader(optional.orElse(null), seen, seenClasses, depth + 1);
+            }
+            if (value instanceof java.util.Map.Entry<?, ?> entry) {
+                return holdsLoader(entry.getKey(), seen, seenClasses, depth + 1)
+                        || holdsLoader(entry.getValue(), seen, seenClasses, depth + 1);
+            }
+            if (value instanceof java.util.Map<?, ?> map) {
                 for (var entry : map.entrySet()) {
                     if (holdsLoader(entry.getKey(), seen, seenClasses, depth + 1)
                             || holdsLoader(entry.getValue(), seen, seenClasses, depth + 1)) {
@@ -756,22 +1176,18 @@ public final class RealLoads {
                     }
                 }
                 return false;
-            } catch (RuntimeException unread) {
-                return true;
             }
-        }
-        if (value instanceof java.util.Collection<?> col) {
-            try {
+            if (value instanceof java.util.Collection<?> col) {
                 for (Object each : col) {
                     if (holdsLoader(each, seen, seenClasses, depth + 1)) return true;
                 }
                 return false;
-            } catch (RuntimeException unread) {
-                return true;
             }
+            // Fail closed on any JDK object type we do not know how to walk.
+            return true;
+        } catch (LinkageError | RuntimeException unread) {
+            return true;
         }
-        // Fail closed on any JDK object type we do not know how to walk.
-        return true;
     }
 
     private static void handed(String call) {
@@ -814,10 +1230,58 @@ public final class RealLoads {
         sign(DIFFERS, "Class#" + name + " on a proxy the mod loader defines");
     }
 
+    /** Whether this launch models Fabric's Knot class loader. */
+    static boolean isKnotLaunch() {
+        return decaf.rt.Driver.loader instanceof decaf.rt.ModClassLoader mods && mods.knot();
+    }
+
+    /**
+     * Positive list of binary class-name prefixes that real Fabric Loader 0.20.1 defines on
+     * {@code AppClassLoader} (not Knot): Loader, Fabric API's loader interfaces, Mixin, and ASM.
+     */
+    private static boolean isAppLoaderClass(String binaryName) {
+        return binaryName.startsWith("net.fabricmc.loader.")
+                || binaryName.startsWith("net.fabricmc.api.")
+                || binaryName.startsWith("org.spongepowered.")
+                || binaryName.startsWith("org.objectweb.asm.");
+    }
+
+    /**
+     * Whether {@code el} is a stack-trace frame whose loader is {@code "app"} on Decaf while real
+     * Fabric defines that class (or proxy) on {@code "knot"} (B-KS7 / Finding 3).
+     */
+    static boolean knotDefinesFrameOnKnot(StackTraceElement el) {
+        if (el == null || !isKnotLaunch()) return false;
+        if (!"app".equals(el.getClassLoaderName())) return false;
+        String cls = el.getClassName();
+        return cls == null || !isAppLoaderClass(cls);
+    }
+
+    /**
+     * Whether a JVM-generated {@code ClassCastException} message names a class in
+     * {@code "unnamed module of loader 'app'"} that real Fabric defines on {@code 'knot'} (Finding 5).
+     */
+    static boolean castMessageNamesKnotClass(String message) {
+        if (message == null || !isKnotLaunch()) return false;
+        String suffix = "in unnamed module of loader 'app'";
+        for (int idx = message.indexOf(suffix); idx >= 0; idx = message.indexOf(suffix, idx + suffix.length())) {
+            // HotSpot formats either "<A> is in unnamed module of loader 'app'" or
+            // "<A> and <B> are in unnamed module of loader 'app'".
+            int clauseStart = Math.max(message.lastIndexOf('(', idx), message.lastIndexOf(';', idx)) + 1;
+            String clause = message.substring(clauseStart, idx).trim();
+            if (clause.endsWith(" is")) clause = clause.substring(0, clause.length() - 3).trim();
+            else if (clause.endsWith(" are")) clause = clause.substring(0, clause.length() - 4).trim();
+            for (String part : clause.split(" and ")) {
+                String cls = part.trim();
+                if (!cls.isEmpty() && !isAppLoaderClass(cls)) return true;
+            }
+        }
+        return false;
+    }
+
     /** Whether this is a Knot launch and real Knot would define {@code type} (Finding 3). */
     static boolean knotDefinesOnKnot(Class<?> type) {
-        return decaf.rt.Driver.loader instanceof decaf.rt.ModClassLoader mods && mods.knot()
-                && knotDefines(type);
+        return isKnotLaunch() && knotDefines(type);
     }
 
     /** Whether a hidden frame name {@code pkg.Host$$Lambda/0x...} belongs to a Knot-defined parent class. */

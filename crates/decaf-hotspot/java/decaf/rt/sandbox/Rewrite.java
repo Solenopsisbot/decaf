@@ -190,7 +190,16 @@ public final class Rewrite {
             Set<String> dependencies = new HashSet<>();
             declared = declaration(owner, name + type, new HashSet<>(), dependencies);
             inputs.dependAll(dependencies);
-            if (!declared.isEmpty() && !Policy.jdk(declared) && inputs.modClass(declared)) return null;
+            // B-KS4: an INVOKEINTERFACE or abstract/selecting INVOKEVIRTUAL on a mod type can
+            // dispatch at runtime to an inherited JDK or library method (e.g. SimpleVerifier or
+            // TreeMap). Never skip LoaderWatch on polymorphic mod declarations; RealLoads.seenBy
+            // skips true mod implementations at runtime.
+            boolean polymorphicMod = i.opcode() == Opcode.INVOKEINTERFACE
+                    || (i.opcode() == Opcode.INVOKEVIRTUAL && !declared.isEmpty()
+                        && shape(declared, dependencies).selecting.contains(name + type));
+            if (!declared.isEmpty() && !Policy.jdk(declared) && inputs.modClass(declared) && !polymorphicMod) {
+                return null;
+            }
             // Fail closed when the declaring class cannot be resolved from class inputs: watch
             // operands against `owner` and let runtime dispatch decide whether mod code runs.
             if (declared.isEmpty()) declared = owner;
@@ -266,10 +275,11 @@ public final class Rewrite {
         ORIGIN_CLASS.set(internalName);
     }
 
-    /** Stage 0 + Stage 1: ensure {@link #SUPERCLASS} and {@link #ORIGIN_CLASS} are always cleared. */
+    /** Stage 0 + Stage 1: ensure {@link #SUPERCLASS}, {@link #ORIGIN_CLASS} and scratch locals are always cleared. */
     public static void clearSuperclass() {
         SUPERCLASS.remove();
         ORIGIN_CLASS.remove();
+        LoaderWatch.clearScratch();
     }
 
     /** Instance signatures from IMixinConfigPlugin, including inherited implementations. */
@@ -1260,10 +1270,11 @@ public final class Rewrite {
         boolean concat = owner.equals("Ljava/lang/invoke/StringConcatFactory;")
                 && (name.equals("makeConcat") || name.equals("makeConcatWithConstants"));
         boolean typeSwitch = owner.equals("Ljava/lang/runtime/SwitchBootstraps;") && name.equals("typeSwitch");
-        boolean recordToString = owner.equals("Ljava/lang/runtime/ObjectMethods;")
-                && name.equals("bootstrap") && i.name().equalsString("toString");
-        if (!(concat || typeSwitch || recordToString) || deniedBootstrap(i)) return null;
-        return recordToString ? "recordToString" : name;
+        boolean recordObj = owner.equals("Ljava/lang/runtime/ObjectMethods;") && name.equals("bootstrap");
+        boolean recordToString = recordObj && i.name().equalsString("toString");
+        boolean recordEquals = recordObj && i.name().equalsString("equals");
+        if (!(concat || typeSwitch || recordToString || recordEquals) || deniedBootstrap(i)) return null;
+        return recordToString ? "recordToString" : recordEquals ? "recordEquals" : name;
     }
 
     /**
@@ -1678,8 +1689,9 @@ public final class Rewrite {
                 if (inherited != Action.PASS) site = new Site(declared, name, descriptor, inherited, member.kind);
             }
         }
-        if (site.action == Action.PASS && member.kind == 0 && GatedMembers.gated(name, descriptor) &&
-                selects(member, declaration(owner, key, new HashSet<>(), dependencies), key, dependencies)) {
+        if (site.action == Action.PASS && member.kind == 0
+                && (GatedMembers.gated(name, descriptor) || LibraryPolicy.gatedVirtual(name, descriptor))
+                && selects(member, declaration(owner, key, new HashSet<>(), dependencies), key, dependencies)) {
             site = new Site(owner, name, descriptor, Action.SELECT, 0);
         }
         return new Resolution(site, Set.copyOf(dependencies));
@@ -1711,7 +1723,9 @@ public final class Rewrite {
      * own policy per receiver class. Every other call through the declaration stays PASS.
      */
     private boolean selects(Member member, String declared, String key, Set<String> dependencies) {
-        if (member.kind != 0 || declared.isEmpty() || !GatedMembers.gated(member.name, member.descriptor)) {
+        if (member.kind != 0 || declared.isEmpty()
+                || !(GatedMembers.gated(member.name, member.descriptor)
+                        || LibraryPolicy.gatedVirtual(member.name, member.descriptor))) {
             return false;
         }
         return shape(declared, dependencies).selecting.contains(key);

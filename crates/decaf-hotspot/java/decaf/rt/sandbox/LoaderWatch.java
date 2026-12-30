@@ -32,48 +32,59 @@ final class LoaderWatch {
             CD_Object, CD_Object, CD_Object, CD_Object, CD_Object, CD_String);
     private static final MethodTypeDesc INVOKED = MethodTypeDesc.of(CD_void,
             ClassDesc.of("java.lang.reflect.Method"), CD_Object, CD_Object.arrayType());
+    private static final MethodTypeDesc CONSTRUCTED = MethodTypeDesc.of(CD_void,
+            ClassDesc.of("java.lang.reflect.Constructor"), CD_Object.arrayType());
 
     /** {@code Method.invoke}, whose member says at run time what is handed to what. */
     private static boolean reflective(String owner, String name) {
         return owner.equals("java/lang/reflect/Method") && name.equals("invoke");
     }
 
-    /** The types the mod loader, or its class, or a {@code MethodType} naming it, is an instance of. */
+    /** {@code Constructor.newInstance}, whose declaring class says whether fields are read. */
+    private static boolean reflectiveConstructor(String owner, String name) {
+        return owner.equals("java/lang/reflect/Constructor") && name.equals("newInstance");
+    }
+
+    /** The types the mod loader, or its class, or a {@code Type}/{@code MethodType} naming it, is an instance of. */
     private static final Set<String> HOLDS = Set.of("java/lang/Object", "java/lang/ClassLoader",
             "java/security/SecureClassLoader", Policy.KNOT_SUPERCLASS, "java/lang/Class",
             "java/lang/reflect/AnnotatedElement", "java/lang/reflect/Type",
+            "java/lang/reflect/ParameterizedType", "java/lang/reflect/GenericArrayType",
+            "java/lang/reflect/WildcardType", "java/lang/reflect/TypeVariable",
             "java/lang/reflect/GenericDeclaration", "java/io/Serializable", "java/lang/constant/Constable",
             "java/lang/invoke/TypeDescriptor", "java/lang/invoke/TypeDescriptor$OfField",
-            "java/lang/invoke/MethodType");
+            "java/lang/invoke/TypeDescriptor$OfMethod", "java/lang/invoke/MethodType");
 
     /**
      * Libraries that read the fields of an object they are given: what the object holds is handed
      * to them too. JSON AST nodes, parsers and character streams do not reflect on Java fields.
      */
     static boolean readsFields(String owner) {
-        return owner.equals("com/google/gson/Gson")
-                || owner.equals("com/google/gson/TypeAdapter")
-                || owner.equals("com/google/gson/TypeAdapterFactory")
-                || owner.equals("com/google/gson/reflect/TypeToken")
-                || owner.startsWith("com/google/gson/internal/bind/")
+        return (owner.startsWith("com/google/gson/") && !owner.startsWith("com/google/gson/stream/")
+                        && !jsonAstType(owner))
                 || owner.startsWith("org/apache/commons/lang3/builder/")
                 || owner.startsWith("org/apache/commons/lang3/reflect/")
+                || owner.equals("com/google/common/reflect/Invokable")
                 || owner.startsWith("com/electronwill/nightconfig/core/conversion/")
                 || owner.startsWith("com/electronwill/nightconfig/core/serde/")
                 || owner.equals("java/io/ObjectOutputStream");
     }
 
-    /** Parameter types that are I/O sinks/sources or JSON AST nodes, never reflected for Java fields. */
-    private static boolean ioOrJsonParameter(String element) {
+    /** Gson JSON AST classes (not reflective field readers themselves). */
+    private static boolean jsonAstType(String owner) {
+        return owner.equals("com/google/gson/JsonElement")
+                || owner.equals("com/google/gson/JsonObject")
+                || owner.equals("com/google/gson/JsonArray")
+                || owner.equals("com/google/gson/JsonPrimitive")
+                || owner.equals("com/google/gson/JsonNull");
+    }
+
+    /** Parameter types that are pure character I/O sinks/sources, never reflected for Java fields. */
+    private static boolean ioStreamParameter(String element) {
         return element.equals("java/io/Reader") || element.equals("java/io/Writer")
                 || element.equals("java/lang/Appendable")
                 || element.equals("com/google/gson/stream/JsonReader")
-                || element.equals("com/google/gson/stream/JsonWriter")
-                || element.equals("com/google/gson/JsonElement")
-                || element.equals("com/google/gson/JsonObject")
-                || element.equals("com/google/gson/JsonArray")
-                || element.equals("com/google/gson/JsonPrimitive")
-                || element.equals("com/google/gson/JsonNull");
+                || element.equals("com/google/gson/stream/JsonWriter");
     }
 
     /**
@@ -118,7 +129,7 @@ final class LoaderWatch {
         return switch (owner) {
             case "java/io/PrintStream", "java/io/PrintWriter" -> name.equals("print") || name.equals("println")
                     || name.equals("printf") || name.equals("format") || name.equals("append");
-            case "org/slf4j/Logger", "org/apache/logging/log4j/Logger", "java/util/logging/Logger" -> switch (name) {
+            case "org/slf4j/Logger", "org/apache/logging/log4j/Logger" -> switch (name) {
                 case "trace", "debug", "info", "warn", "error", "fatal", "log", "printf" -> true;
                 default -> false;
             };
@@ -149,7 +160,7 @@ final class LoaderWatch {
             String element = parameter.substring(parameter.lastIndexOf('[') + 1);
             if (element.length() < 2) continue;
             element = element.substring(1, element.length() - 1);
-            if (!HOLDS.contains(element) && (!reads || ioOrJsonParameter(element))) continue;
+            if (!HOLDS.contains(element) && (!reads || ioStreamParameter(element))) continue;
             // A library's lookup of a class by name asks the loader what `loadClass` answers.
             if (element.equals("java/lang/ClassLoader") && LibraryPolicy.classLookup(owner, name, descriptor)) continue;
             watch[p + 1] = any = true;
@@ -282,6 +293,10 @@ final class LoaderWatch {
                     .invokestatic(REAL_LOADS, "invoked", INVOKED).aload(target).aload(arguments);
             return;
         }
+        if (reflectiveConstructor(owner, call.name().stringValue())) {
+            code.dup2().invokestatic(REAL_LOADS, "constructed", CONSTRUCTED);
+            return;
+        }
         int count = type.parameterCount();
         boolean dispatched = call.opcode() == Opcode.INVOKEVIRTUAL || call.opcode() == Opcode.INVOKEINTERFACE;
         boolean reads = readsFields(owner);
@@ -407,9 +422,15 @@ final class LoaderWatch {
     /** A forwarder's parameters are the call's operands: look at those {@code watch} names. */
     static void checkParameters(CodeBuilder code, MethodTypeDesc forwarder, String owner, String key,
             boolean isStatic, boolean dispatched, boolean[] watch, boolean counted) {
-        if (reflective(owner, key.substring(owner.length() + 1, key.indexOf('(')))) {
+        String memberName = key.substring(owner.length() + 1, key.indexOf('('));
+        if (reflective(owner, memberName)) {
             for (int p = 0; p < 3; p++) code.aload(code.parameterSlot(p));
             code.invokestatic(REAL_LOADS, "invoked", INVOKED);
+            return;
+        }
+        if (reflectiveConstructor(owner, memberName)) {
+            for (int p = 0; p < 2; p++) code.aload(code.parameterSlot(p));
+            code.invokestatic(REAL_LOADS, "constructed", CONSTRUCTED);
             return;
         }
         int base = isStatic ? 1 : 0;

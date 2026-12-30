@@ -267,6 +267,12 @@ final class GameGson {
 
         private Object check(Class<?> rawClass) {
             String name = rawClass.getName();
+            if (RealLoads.isLoaderClass(rawClass) || name.startsWith("decaf.")) {
+                RealLoads.loaderHanded("com/google/gson/Gson", "reflect");
+                Boundary.countInert("com/google/gson/Gson", "reflect", "(Ljava/lang/Class;)V");
+                throw decaf.rt.Refused.alreadyCounted("com/google/gson/Gson: reflection into "
+                        + name.replace('.', '/'));
+            }
             for (String prefix : FILTERED) {
                 if (name.startsWith(prefix)) {
                     throw decaf.rt.Bridge.refuse("com/google/gson/Gson: reflection into "

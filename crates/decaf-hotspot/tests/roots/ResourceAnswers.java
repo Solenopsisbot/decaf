@@ -326,6 +326,7 @@ public final class ResourceAnswers {
             case "bootCpSystemUrl" -> ClassLoader.getSystemResource("no/such/Missing.class");
             case "bootCpSystemCopies" ->
                     ClassLoader.getSystemResources("no/such/Missing.class").hasMoreElements();
+            case "bootCpNamedModule" -> String.class.getResource("String.class");
             case "clientService" ->
                     loader.getResourceAsStream("META-INF/services/java.nio.file.spi.FileSystemProvider").read();
             case "clientCopies" -> loader.getResources("fabric.mod.json").hasMoreElements();

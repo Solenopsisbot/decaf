@@ -1831,6 +1831,33 @@ public final class Placeholders {
         return result;
     }
 
+    /**
+     * B-KS5: guard {@code ObjectMethods.bootstrap("equals", ...)} for Java {@code record}
+     * {@code equals(Object)} so comparing components holding the mod loader against a non-mod,
+     * non-exact library object (e.g. {@code JsonNull.INSTANCE.equals(L)}) counts instead of
+     * running uncounted. Matches {@code ObjectMethods.bootstrap}'s exact signature.
+     */
+    public static Object recordEquals(MethodHandles.Lookup lookup, String name,
+            java.lang.invoke.TypeDescriptor type, Class<?> recordClass, String names,
+            MethodHandle... getters) throws Throwable {
+        Object result = java.lang.runtime.ObjectMethods.bootstrap(
+                lookup, name, type, recordClass, names, getters);
+        if (result instanceof CallSite base && type instanceof MethodType mt
+                && mt.parameterCount() == 2 && mt.returnType() == boolean.class) {
+            MethodHandle[] refGetters = java.util.Arrays.stream(getters)
+                    .filter(g -> !g.type().returnType().isPrimitive())
+                    .map(g -> g.asType(MethodType.methodType(Object.class, Object.class)))
+                    .toArray(MethodHandle[]::new);
+            if (refGetters.length == 0) return base;
+            String call = recordClass.getName().replace('.', '/') + "#equals(Ljava/lang/Object;)Z";
+            MethodHandle check = MethodHandles.insertArguments(
+                            RECORD_EQUALS_CHECK, 0, recordClass, refGetters, call)
+                    .asType(MethodType.methodType(void.class, mt.parameterType(0), mt.parameterType(1)));
+            return new ConstantCallSite(MethodHandles.foldArguments(base.getTarget(), check));
+        }
+        return result;
+    }
+
     private static CallSite checkConcatResult(CallSite site, MethodType type) {
         boolean hasRef = false;
         for (int i = 0; i < type.parameterCount(); i++) {
@@ -1865,6 +1892,7 @@ public final class Placeholders {
 
     private static final MethodHandle CHECKED_HANDLE = checkedHandle();
     private static final MethodHandle CHECK_STRING_HANDLE = checkStringHandle();
+    private static final MethodHandle RECORD_EQUALS_CHECK = recordEqualsCheckHandle();
     private static final MethodHandle IS_UNKNOWN_CARRIER = isUnknownCarrierHandle();
     private static final MethodHandle CARRIER_TYPE_SWITCH = carrierTypeSwitchHandle();
 
@@ -1881,6 +1909,16 @@ public final class Placeholders {
         try {
             return MethodHandles.lookup().findStatic(decaf.rt.sandbox.ModThreads.class, "checkString",
                     MethodType.methodType(String.class, String.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static MethodHandle recordEqualsCheckHandle() {
+        try {
+            return MethodHandles.lookup().findStatic(decaf.rt.sandbox.RealLoads.class, "checkRecordEquals",
+                    MethodType.methodType(void.class, Class.class, MethodHandle[].class, String.class,
+                            Object.class, Object.class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }

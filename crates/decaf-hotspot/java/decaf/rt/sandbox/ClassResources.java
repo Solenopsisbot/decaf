@@ -270,8 +270,9 @@ final class ClassResources {
                 else c.getResource(asked);
             }
             var element = DecafNames.element(c);
-            // A class of a named module asks that module: the same JDK answers the same.
-            if (element.getModule().isNamed()) {
+            // A class of a named module asks that module: the same JDK answers the same,
+            // unless -Xbootclasspath/a or module options make boot/module resources unproven.
+            if (element.getModule().isNamed() && !MODULES_UNPROVEN) {
                 return stream ? c.getResourceAsStream(asked) : c.getResource(asked);
             }
             if (element.getClassLoader() instanceof ModClassLoader own && own.fabricSources() != null) {

@@ -640,11 +640,26 @@ public final class Boundary {
         Class<?> cls = writer.getClass();
         if (cls.getName().equals("org.objectweb.asm.ClassWriter")
                 || !(cls.getClassLoader() instanceof ModClassLoader)
-                || overridesClassWriterLoader(cls)) {
+                || overridesClassWriterLoader(cls)
+                || !overridesGetCommonSuperClass(cls)) {
             RealLoads.asmDivergent("org/objectweb/asm/ClassWriter", "getCommonSuperClass");
             countInert("org/objectweb/asm/ClassWriter", "getCommonSuperClass",
                     "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
         }
+    }
+
+    private static boolean overridesGetCommonSuperClass(Class<?> cls) {
+        for (Class<?> at = cls; at != null && !at.getName().equals("org.objectweb.asm.ClassWriter");
+                at = at.getSuperclass()) {
+            try {
+                at.getDeclaredMethod("getCommonSuperClass", String.class, String.class);
+                return true;
+            } catch (NoSuchMethodException ignored) {
+            } catch (LinkageError | SecurityException unreadable) {
+                return false;
+            }
+        }
+        return false;
     }
 
     private static boolean overridesClassWriterLoader(Class<?> cls) {
@@ -724,55 +739,61 @@ public final class Boundary {
      * touches a loader/launcher type or resolves differently from real Knot on AppClassLoader.
      */
     private static boolean asmHierarchyCounts(String owner, String name, Object receiver, Object[] args) {
-        if (owner.equals("org/objectweb/asm/ClassWriter")) {
+        if (owner.equals("org/objectweb/asm/ClassWriter")
+                || isInstanceByName(receiver, "org.objectweb.asm.ClassWriter")) {
             if (name.equals("setFlags")) {
                 if (args.length > 1 && args[1] instanceof Integer flags) checkClassWriter(receiver, flags);
                 return false;
             }
-            if (!name.equals("getCommonSuperClass")) return false;
-            boolean plainOrCustom = receiver == null
-                    || receiver.getClass().getName().equals("org.objectweb.asm.ClassWriter")
-                    || !(receiver.getClass().getClassLoader() instanceof ModClassLoader)
-                    || overridesClassWriterLoader(receiver.getClass());
-            for (int i = 1; i < args.length; i++) {
-                String internal = asmElementInternal(args[i]);
-                if (internal == null) continue;
-                if (internal.equals("net/fabricmc/loader/impl/launch/knot/KnotClassDelegate$ClassLoaderAccess")
-                        || internal.startsWith("decaf/")) {
-                    RealLoads.asmDivergent(owner, name);
-                    return true;
+            if (name.equals("getCommonSuperClass")) {
+                boolean plainOrCustom = receiver == null
+                        || receiver.getClass().getName().equals("org.objectweb.asm.ClassWriter")
+                        || !(receiver.getClass().getClassLoader() instanceof ModClassLoader)
+                        || overridesClassWriterLoader(receiver.getClass());
+                for (int i = 1; i < args.length; i++) {
+                    String internal = asmElementInternal(args[i]);
+                    if (internal == null) continue;
+                    if (internal.equals("net/fabricmc/loader/impl/launch/knot/KnotClassDelegate$ClassLoaderAccess")
+                            || internal.startsWith("decaf/")) {
+                        RealLoads.asmDivergent("org/objectweb/asm/ClassWriter", name);
+                        return true;
+                    }
+                    if (plainOrCustom && (RealLoads.launcher(internal) || RealLoads.appLoaderResolvesKnot(internal))) {
+                        RealLoads.asmDivergent("org/objectweb/asm/ClassWriter", name);
+                        return true;
+                    }
                 }
-                if (plainOrCustom && (RealLoads.launcher(internal) || RealLoads.appLoaderResolvesKnot(internal))) {
-                    RealLoads.asmDivergent(owner, name);
+                return false;
+            }
+        }
+        // B-KS3: match SimpleVerifier by runtime type regardless of static owner (SimpleVerifier,
+        // BasicVerifier, BasicInterpreter, Interpreter, or mod interface via SELECT). Count all
+        // SimpleVerifier verification/hierarchy operations broadly: SimpleVerifier resolves types
+        // through its ClassLoader field inside ASM without crossing the boundary.
+        if (isInstanceByName(receiver, "org.objectweb.asm.tree.analysis.SimpleVerifier")) {
+            if (!name.equals("setClassLoader") && !name.equals("hashCode")
+                    && !name.equals("equals") && !name.equals("toString")) {
+                RealLoads.asmDivergent("org/objectweb/asm/tree/analysis/SimpleVerifier", name);
+                return true;
+            }
+            return false;
+        }
+        if ((owner.equals("org/objectweb/asm/tree/analysis/Frame")
+                || isInstanceByName(receiver, "org.objectweb.asm.tree.analysis.Frame"))
+                && (name.equals("execute") || name.equals("merge"))) {
+            for (int i = 1; i < args.length; i++) {
+                if (isInstanceByName(args[i], "org.objectweb.asm.tree.analysis.SimpleVerifier")) {
+                    RealLoads.asmDivergent("org/objectweb/asm/tree/analysis/Frame", name);
                     return true;
                 }
             }
             return false;
         }
-        if (owner.equals("org/objectweb/asm/tree/analysis/SimpleVerifier")) {
-            boolean plainOrNonMod = receiver == null
-                    || receiver.getClass().getName().equals("org.objectweb.asm.tree.analysis.SimpleVerifier")
-                    || !(receiver.getClass().getClassLoader() instanceof ModClassLoader);
-            for (int i = 1; i < args.length; i++) {
-                String internal = asmElementInternal(args[i]);
-                if (internal == null) continue;
-                // SimpleVerifier.getSuperClass / getClass / merge on any launcher class can expose
-                // Decaf's FabricClassLoader/ModClassLoader even on a mod subclass without setClassLoader.
-                if (RealLoads.launcher(internal) || internal.startsWith("decaf/")) {
-                    RealLoads.asmDivergent(owner, name);
-                    return true;
-                }
-                if (plainOrNonMod && RealLoads.appLoaderResolvesKnot(internal)) {
-                    RealLoads.asmDivergent(owner, name);
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (owner.equals("org/objectweb/asm/tree/analysis/Analyzer")
+        if ((owner.equals("org/objectweb/asm/tree/analysis/Analyzer")
+                || isInstanceByName(receiver, "org.objectweb.asm.tree.analysis.Analyzer"))
                 && (name.equals("analyze") || name.equals("analyzeAndComputeMaxs"))) {
             if (analyzerUsesSimpleVerifier(receiver)) {
-                RealLoads.asmDivergent(owner, name);
+                RealLoads.asmDivergent("org/objectweb/asm/tree/analysis/Analyzer", name);
                 return true;
             }
         }
@@ -1059,7 +1080,9 @@ public final class Boundary {
         if (trace == null || trace.length == 0) return false;
         for (int i = 0; i < trace.length; i++) {
             StackTraceElement el = trace[i];
-            if (el != null && (el.getClassName().startsWith("decaf.") || isForwarderMethod(el.getMethodName()))) {
+            if (el != null && (el.getClassName().startsWith("decaf.")
+                    || isForwarderMethod(el.getMethodName())
+                    || RealLoads.knotDefinesFrameOnKnot(el))) {
                 return true;
             }
         }
@@ -1219,7 +1242,21 @@ public final class Boundary {
                 return true;
             }
             if (!aligned(cls)) {
-                if (cls.indexOf('/') >= 0 && RealLoads.knotDefinesHiddenOnKnot(cls)) counts = true;
+                if (cls.indexOf('/') >= 0 && RealLoads.knotDefinesHiddenOnKnot(cls)) {
+                    counts = true;
+                } else if (cls.startsWith("jdk.proxy") && RealLoads.isKnotLaunch()) {
+                    // B-KS7 / Finding 3: a proxy frame defined on AppClassLoader for a library
+                    // interface reports 'app' instead of 'knot'. Check the private retaining walk
+                    // and fail closed if the proxy's loader is not proven non-Knot.
+                    boolean provenNonKnot = false;
+                    for (var pf : path.frames) {
+                        if (pf.getClassName().equals(cls)) {
+                            provenNonKnot = !RealLoads.knotDefinesOnKnot(pf.getDeclaringClass());
+                            break;
+                        }
+                    }
+                    if (!provenNonKnot) counts = true;
+                }
                 return true;
             }
             StackWalker.StackFrame original = peekApplication();
@@ -1874,12 +1911,15 @@ public final class Boundary {
             long missesBefore = mods != null ? mods.threadMissingLoads() : 0;
             try {
                 return answer(args);
-            } catch (ClassNotFoundException | NoClassDefFoundError failed) {
+            } catch (ClassNotFoundException | NoClassDefFoundError | TypeNotPresentException failed) {
                 // Any loader may have been asked. The declared launch may have the class.
                 // A mod's own subclass has a getMessage of its own, which is its code and which
                 // the real launch does not call here: only the JDK's types are read.
                 if (bootstrapAsked(args)) {
                     // The same loader there, with the same classes: the answer is the launch's.
+                } else if (failed instanceof TypeNotPresentException tnp
+                        && failed.getClass().getClassLoader() == null && tnp.typeName() != null) {
+                    RealLoads.failed(lookup.lookupClass(), tnp.typeName(), missesBefore);
                 } else if (failed.getClass().getClassLoader() == null && failed.getMessage() != null) {
                     RealLoads.failed(lookup.lookupClass(), failed.getMessage(), missesBefore);
                 } else {
@@ -2982,6 +3022,23 @@ public final class Boundary {
             } else if (asmHierarchyCounts(owner, name, receiver, args)) {
                 return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
             }
+            // B-LN1: snapshot bulkClassLookup input before invocation so any swallowed miss
+            // (null slot in the returned list) is checked against the exact input name.
+            boolean isBulkLookup = isStatic && LibraryPolicy.bulkClassLookup(owner, name, desc);
+            Object[] bulkInput = null;
+            boolean bulkInputUnreadable = false;
+            if (isBulkLookup && args.length > 0 && args[0] != null) {
+                if (args[0] instanceof java.util.Collection<?> col
+                        && PURE_JDK_CONTAINERS.contains(args[0].getClass().getName())) {
+                    try {
+                        bulkInput = col.toArray();
+                    } catch (RuntimeException changed) {
+                        bulkInputUnreadable = true;
+                    }
+                } else {
+                    bulkInputUnreadable = true;
+                }
+            }
             // R4 P1-2: before invoking a library class-lookup wrapper inside PluginCalls.inWindow(),
             // inspect String (and bulkClassLookup collection) arguments so calls that throw CNFE on
             // another loader or return [null] for an unshimmed game / absent loader class still count.
@@ -2993,6 +3050,11 @@ public final class Boundary {
                 countedClassLookup = true;
             }
             Object answer = (Object) originalArray.invokeExact(args);
+            // B-KS1 / B-KS4: wrap every non-exact / readsFields / polymorphic MethodHandle returned
+            // by MethodHandles.Lookup so LoaderWatch / holdsLoader runs at every invocation site.
+            if (receiver instanceof MethodHandles.Lookup lk && answer instanceof MethodHandle mh) {
+                answer = RealLoads.wrapLookupHandle(lk, name, args, mh);
+            }
             // The JDK infers a record's source from the stack at its first reading.
             if (answer instanceof String source && owner.equals("java/util/logging/LogRecord")
                     && (source.startsWith("decaf.") || isForwarderMethod(source))) {
@@ -3007,20 +3069,74 @@ public final class Boundary {
             // library member returning Class) is GUARD; none may hand mod code Guava's
             // StandardSystemProperty, an array class of it, a constant or a MethodType naming it.
             if (exposesStandardSystemProperty(answer)) return counted(owner, name, desc, result);
-            // A non-mod ClassLoader reaches Decaf's application class path; refuse classes that
-            // the reference launch's application class loader does not hold.
-            if (Policy.classLoaderLookup(owner, name) && answer instanceof Class<?> found) {
+            // B-LN2: single audited post-check for every name-to-class and descriptor-to-class
+            // entry point (ClassLoader lookups, MethodType.fromMethodDescriptorString,
+            // ConstantDesc#resolveConstantDesc, Lookup#findClass, and library class lookups).
+            ClassLoader callerLoader = lookup.lookupClass().getClassLoader();
+            if (Policy.classLoaderLookup(owner, name)) {
                 ClassLoader asked = name.equals("findSystemClass")
                         ? Boundary.class.getClassLoader() : (ClassLoader) receiver;
-                if (RealLoads.foreignAppClass(lookup.lookupClass().getClassLoader(), asked, found)) {
+                if (RealLoads.auditClassLookup(callerLoader, asked, answer)) {
+                    return counted(owner, name, desc, result);
+                }
+            } else if (owner.equals("java/lang/invoke/MethodType") && name.equals("fromMethodDescriptorString")) {
+                // JDK 25 MethodType.fromMethodDescriptorString defaults a null loader to
+                // ClassLoader.getSystemClassLoader() (AppClassLoader).
+                ClassLoader asked = args.length > 1 && args[1] instanceof ClassLoader cl
+                        ? cl : Boundary.class.getClassLoader();
+                if (RealLoads.auditClassLookup(callerLoader, asked, answer)) {
+                    return counted(owner, name, desc, result);
+                }
+            } else if (name.equals("resolveConstantDesc")
+                    && (owner.startsWith("java/lang/constant/") || owner.equals("java/lang/Enum$EnumDesc"))) {
+                ClassLoader asked = args.length > 1 && args[1] instanceof MethodHandles.Lookup lk
+                        ? lk.lookupClass().getClassLoader() : null;
+                if (RealLoads.auditClassLookup(callerLoader, asked, answer)) {
+                    return counted(owner, name, desc, result);
+                }
+            } else if (receiver instanceof MethodHandles.Lookup lk && name.equals("findClass")) {
+                if (RealLoads.auditClassLookup(callerLoader, lk.lookupClass().getClassLoader(), answer)) {
+                    return counted(owner, name, desc, result);
+                }
+            } else if (!isBulkLookup && LibraryPolicy.classLookup(owner, name, desc)
+                    && (desc.contains("Ljava/lang/String;") || desc.contains("Ljava/lang/ClassLoader;"))) {
+                ClassLoader asked = null;
+                boolean hasLoaderParam = false;
+                for (int i = isStatic ? 0 : 1; i < args.length; i++) {
+                    if (args[i] instanceof ClassLoader cl) {
+                        asked = cl;
+                        hasLoaderParam = true;
+                        break;
+                    }
+                }
+                if (!hasLoaderParam && !desc.contains("Ljava/lang/ClassLoader;")) {
+                    ClassLoader tccl = ModThreads.getContextClassLoader(InlineExecutor.currentThread());
+                    asked = tccl != null ? tccl : Boundary.class.getClassLoader();
+                }
+                if (RealLoads.auditClassLookup(callerLoader, asked, answer)) {
                     return counted(owner, name, desc, result);
                 }
             }
-            // Commons Lang 3.20.0 builds a fresh list, with null for unresolved names.
-            // Never traverse arbitrary mod-supplied results.
-            if (isStatic && LibraryPolicy.bulkClassLookup(owner, name, desc) && answer instanceof List<?> classes) {
-                for (Object entry : classes) {
+            // B-LN1: Commons Lang convertClassNamesToClasses builds a fresh list with null for
+            // unresolved names. Audit every slot: any swallowed miss not proven absent counts,
+            // and any resolved class is checked through the same audit gate.
+            if (isBulkLookup && answer instanceof List<?> classes) {
+                if (bulkInputUnreadable || (bulkInput != null && bulkInput.length != classes.size())) {
+                    return counted(owner, name, desc, result);
+                }
+                for (int i = 0; i < classes.size(); i++) {
+                    Object entry = classes.get(i);
                     if (exposesStandardSystemProperty(entry)) return counted(owner, name, desc, result);
+                    if (entry == null) {
+                        if (bulkInput == null) return counted(owner, name, desc, result);
+                        Object raw = bulkInput[i];
+                        if (raw != null && (!(raw instanceof String rawName)
+                                || RealLoads.swallowedClassMiss(lookup.lookupClass(), rawName))) {
+                            return counted(owner, name, desc, result);
+                        }
+                    } else if (RealLoads.auditClassLookup(callerLoader, callerLoader, entry)) {
+                        return counted(owner, name, desc, result);
+                    }
                 }
             }
             // P2-B: inside PluginCalls.inWindow(), a library class-lookup wrapper resolving a
@@ -3047,10 +3163,15 @@ public final class Boundary {
             return answer;
         }
 
-        // Match Rewrite.resolvedSite for a passing virtual call through a JDK interface.
+        // Match Rewrite.resolvedSite for passing virtual calls through JDK interfaces or
+        // polymorphic mod/library interfaces declaring gated JDK or library signatures.
         private static boolean selectsInterface(Class<?> target, String member, String desc) {
             String owner = internal(target);
-            return target.isInterface() && Policy.jdk(owner) && GatedMembers.interfaceSelects(owner, member, desc);
+            if (target.isInterface() && Policy.jdk(owner) && GatedMembers.interfaceSelects(owner, member, desc)) {
+                return true;
+            }
+            return (target.isInterface() || Modifier.isAbstract(target.getModifiers()))
+                    && (GatedMembers.gated(member, desc) || LibraryPolicy.gatedVirtual(member, desc));
         }
 
         private static boolean gsonFactory(String owner, String name, String desc) {

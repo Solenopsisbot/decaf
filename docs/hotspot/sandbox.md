@@ -2433,9 +2433,10 @@ request is counted, `getResources` too, since another jar may hold a copy.
 
 The module set is this JVM's. Where `JDK_JAVA_OPTIONS`, which `java` reads and an embedded JVM
 does not, names a module option, `-Xbootclasspath`, or an argument file, or where
-`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` or `DECAF_JVM_OPTS` names `-Xbootclasspath`, a JDK answer is
-counted instead. A `Class` of a JDK module asks that module, under its encapsulation rules, and
-`Class#getResource(null)` throws the JDK's own exception.
+`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` or `DECAF_JVM_OPTS` names `-Xbootclasspath`, every JDK answer
+(including `Class#getResource*` on a named JDK module class) is counted instead. Otherwise a `Class`
+of a JDK module asks that module, under its encapsulation rules, and `Class#getResource(null)` throws
+the JDK's own exception.
 
 A stream over a mod's entry is the JDK's own jar stream, as Knot's is, so `markSupported`, `reset`
 and a read after `close` behave as there. A file that is not a class is read through the host
@@ -2455,18 +2456,29 @@ file hold.
 
 A lookup of a class that finds nothing asks `holders` too: any miss that is not proven absent
 (whether a jar surely has it or only may have it) ends the file hold and is counted once (mod
-loader misses via `ModClassLoader.missingLoads`, misses on any other loader via
-`RealLoads.failed`), and only a proven absence leaves the hold and counts nothing. The one
+loader misses via `ModClassLoader.missingLoads`, misses on any other loader — including
+`TypeNotPresentException` from `MethodType.fromMethodDescriptorString` — via `RealLoads.failed`,
+and swallowed `null` slots in `ClassUtils.convertClassNamesToClasses` via `RealLoads.swallowedClassMiss`
+returning a counted placeholder list), and only a proven absence leaves the hold and counts nothing.
+Unaudited library class-lookup wrappers (`org.apache.logging.log4j.util.LoaderUtil` and
+`com.google.common.reflect.ClassPath$ClassInfo#load`) are counted unconditionally. The one
 exception is `Class.forName(name, initialize, null)` when `JDK_JAVA_OPTIONS` is unset: the
 bootstrap loader is the same here as in the real launch, so its `ClassNotFoundException` is
-neither signed nor counted. Conversely, a lookup through a non-mod `ClassLoader` (not inheriting
+neither signed nor counted. Conversely, every audited name-to-class and descriptor-to-class entry
+point (`Class.forName`, `ClassLoader#{loadClass,findClass,findSystemClass,findLoadedClass}`,
+`ClassUtils#getClass`, `MethodType.fromMethodDescriptorString` — where a null loader defaults to
+`AppClassLoader`, `ConstantDesc#resolveConstantDesc`, and `MethodHandles.Lookup#findClass`) passes
+through `RealLoads.auditClassLookup`: a lookup through a non-mod `ClassLoader` (not inheriting
 from the mod loader, or `findSystemClass`) that resolves a class from Decaf's application class
 path is counted and refused when the reference launch's application class loader does not hold
-that class (such as server libraries on a dedicated server).
+that class (such as server libraries on a dedicated server; on an unproven launch where
+`referenceSide == UNKNOWN`, direct `AppClassLoader` lookups remain handled by `RealLoads.named`).
 
-`ServiceLoader.load` on a mod-defined service also asks `holders` for `META-INF/services/<service>`
-and counts when the launch is unproven or a jar Decaf lacks may hold a provider file (pinned
-`client.jar` has no `META-INF/services/` entries, verified against the jar).
+`ServiceLoader.load` on a mod-defined service requires the effective loader (the explicit second
+argument for the 2-arg form, or the current thread's context class loader for the 1-arg form) to be
+the mod loader itself; on Fabric launches (`fabricSources() != null`) it also asks `holders` for
+`META-INF/services/<service>` and counts when the launch is unproven or a jar Decaf lacks may hold
+a provider file (pinned `client.jar` has no `META-INF/services/` entries, verified against the jar).
 
 Counted still: `ClassLoader#resources` (a placeholder), reflective and method-handle calls of
 these methods, `URL#openStream`,
