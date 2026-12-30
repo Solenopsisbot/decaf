@@ -1429,10 +1429,17 @@ Five fail-closed rules determine when `exact_returns` ends (with no dependence o
    while `PLUGIN_WINDOW_DEPTH == 0`, verified against pinned jar digests and allowed package
    prefixes, snapshotted for initialization at `finish_open_watch` (so post-`open` `<clinit>` marks
    the run), and blocked on any mod or plugin access via `FabricClassLoader.lookUp`,
-   `RealLoads.checkParentResult` at `Boundary.Site.publicCallSite()`, and `Rewrite`'s post-call
-   `RealLoads.checkParent*` checks on `Action.PASS` class-carrying JDK/library calls. A process-wide
-   taint latch prevents a later run in the same JVM from starting clean after an `Outside` class
-   loaded.
+   `RealLoads.checkParentResult` at `Boundary.Site.publicCallSite()`, `Rewrite`'s post-call
+   `RealLoads.checkParent*` checks on `Action.PASS` class-carrying JDK/library calls, and
+   `FileStreams.jdkClass` for `Object#getClass()` / `Object::getClass`. `RealLoads` inspection is
+   strictly unobservable, non-throwing, and identity-preserving: no `Stream.peek` or iteration of
+   single-use objects; methods are invoked only on exact allowlisted boot/platform JDK classes
+   (reading allowlisted JDK lists by index, checking proxy interfaces via `Class#getInterfaces()`,
+   skipping lazy `TypeVariable`/`WildcardType` bounds); `VarHandle$VarHandleDesc` is refused in
+   `Policy`; and `VarHandle`/`MethodHandle` declaring classes are verified via
+   `describeConstable()` (failing closed when absent or uninspectable at watched boundaries). A
+   process-wide taint latch prevents a later run in the same JVM from starting clean after an
+   `Outside` class loaded.
 2. **Parent library targets and absent server classpath lookups:** when a selected Mixin (or a class
    tweaker's `inject-interface` / `extend-enum`) targets any parent-loaded non-shim library class
    that Knot transforms (decided by `PlatformClassLoader.getResource`, not `jdk.`/`javax.`/`sun.`

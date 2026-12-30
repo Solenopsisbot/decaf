@@ -167,6 +167,7 @@ public final class FileStreams {
             if (type.getName().startsWith("decaf.rt.mixin.impl.")) {
                 return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
             }
+            RealLoads.checkParentClass(RealLoads.activeModLoader(), type);
             return type;
         }
         if (type == Output.class) return FileOutputStream.class;
@@ -179,7 +180,6 @@ public final class FileStreams {
         if (type == ChannelOutput.class || type == ChannelInput.class) {
             return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
         }
-        RealLoads.checkParentClass(RealLoads.activeModLoader(), type);
         return type;
     }
 

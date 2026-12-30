@@ -25286,14 +25286,30 @@ public class F1Quiet {
                 "demo/F1MethodParams.java",
                 r#"package demo;
 import java.lang.reflect.Method;
+import java.util.List;
 import java.util.function.Function;
 public class F1MethodParams {
     public static void helperTakingGson(com.google.gson.Gson g) {}
+    public List<com.google.gson.Gson> genericGsonList;
     public static void viaMethodGetParameterTypes() throws Exception {
-        Method m = F1MethodParams.class.getDeclaredMethod("helperTakingGson", com.google.gson.Gson.class);
+        // NB2: do not embed `Gson.class` via ldc in this method; locate the method by name.
+        Method target = null;
+        for (Method m : F1MethodParams.class.getDeclaredMethods()) {
+            if ("helperTakingGson".equals(m.getName())) {
+                target = m;
+                break;
+            }
+        }
         Function<Method, Class<?>[]> fn = Method::getParameterTypes;
-        Class<?>[] params = fn.apply(m);
+        Class<?>[] params = fn.apply(target);
         F1Quiet.sum += params.length;
+    }
+    public static void viaGenericFieldType() throws Exception {
+        // NB2: raw field type is java.util.List (JDK), so getDeclaredField does not mark;
+        // only Field#getGenericType() exposes ParameterizedTypeImpl<List, [Gson]>.
+        java.lang.reflect.Field f = F1MethodParams.class.getDeclaredField("genericGsonList");
+        java.lang.reflect.Type t = f.getGenericType();
+        F1Quiet.sum += t.getTypeName().length();
     }
 }"#,
             ),
@@ -25309,22 +25325,17 @@ import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Optional;
 public class F1V7 {
-    // 1. Review F1 smallest input #1: MethodType.fromMethodDescriptorString -> Gson
-    public static void viaFromMethodDescriptor() throws Exception {
+    // 1. Review F1 smallest input #1: MethodType.fromMethodDescriptorString -> Gson (no toJson/JsonWriter)
+    public static void viaFromMethodDescriptor() {
         MethodType mt = MethodType.fromMethodDescriptorString("(Lcom/google/gson/Gson;)V", null);
-        Class<?> gson = mt.parameterType(0);
-        Object g = gson.getDeclaredConstructor().newInstance();
-        String s = (String) gson.getMethod("toJson", Object.class).invoke(g, "a");
-        F1Quiet.sum += s.length();
+        F1Quiet.sum += mt.parameterCount();
     }
 
-    // 2. Review F1 smallest input #2: ClassDesc.resolveConstantDesc -> Gson
+    // 2. Review F1 smallest input #2: ClassDesc.resolveConstantDesc -> Gson (no toJson/JsonWriter)
     public static void viaClassDesc() throws Exception {
         Class<?> gson = ClassDesc.of("com.google.gson.Gson")
                 .resolveConstantDesc(MethodHandles.publicLookup().in(org.objectweb.asm.Opcodes.class));
-        Object g = gson.getDeclaredConstructor().newInstance();
-        String s = (String) gson.getMethod("toJson", Object.class).invoke(g, "a");
-        F1Quiet.sum += s.length();
+        F1Quiet.sum += gson.getName().length();
     }
 
     // 3. Review F1 smallest input #3: MethodTypeDesc.resolveConstantDesc -> Gson
@@ -25334,7 +25345,8 @@ public class F1V7 {
         F1Quiet.sum += mt.parameterType(0).getName().length();
     }
 
-    // 4. Review F1 Class<?>[] route #1: MethodType#parameterArray()
+    // 4. Class<?>[] route: MethodType#parameterArray() (MethodType already marks at Boundary.Site;
+    // kept alongside clean twin to verify Class[] inspection stays exact on JDK types).
     public static void viaParameterArray() {
         MethodType mt = MethodType.fromMethodDescriptorString("(Lcom/google/gson/Gson;)V", null);
         Class<?>[] arr = mt.parameterArray();
@@ -25356,7 +25368,7 @@ public class F1V7 {
         F1Quiet.sum += e.name().length();
     }
 
-    // 8. Unseen route #3: MethodType#parameterList() (List<Class<?>>)
+    // 8. Unseen route #3: MethodType#parameterList() (List<Class<?>>, ImmutableCollections$List12)
     public static void viaParameterList() {
         List<Class<?>> list = MethodType.fromMethodDescriptorString("(Lcom/google/gson/Gson;)V", null)
                 .parameterList();
@@ -25370,7 +25382,7 @@ public class F1V7 {
         F1Quiet.sum += t.getTypeName().length();
     }
 
-    // 10. Negative twin: clean JDK/mod calls returning Class, Class[], MethodType, List, Optional
+    // 10. Negative twin: clean JDK/mod calls returning Class, Class[], MethodType, List, Optional, getClass
     public static void cleanJdkRoutes() throws Exception {
         MethodType mt = MethodType.fromMethodDescriptorString("(Ljava/lang/String;)V", null);
         Class<?> s1 = ClassDesc.of("java.lang.String")
@@ -25381,7 +25393,10 @@ public class F1V7 {
         Class<?>[] p2 = String.class.getMethod("concat", String.class).getParameterTypes();
         List<Class<?>> l = mt2.parameterList();
         Optional<Class<?>> opt = Optional.of(s1);
-        F1Quiet.sum += p1.length + p2.length + l.size() + opt.get().getName().length();
+        Class<?> viaGetClass = "hello".getClass();
+        java.util.function.Function<Object, Class<?>> getClsRef = Object::getClass;
+        F1Quiet.sum += p1.length + p2.length + l.size() + opt.get().getName().length()
+                + viaGetClass.getName().length() + getClsRef.apply(new F1Quiet()).getName().length();
     }
 }"#,
             ),
@@ -25405,6 +25420,10 @@ public class F1V7 {
         ("inert-field-type", "demo.F1V7::viaProvenInertFieldType"),
         ("enum-desc", "demo.F1V7::viaEnumDesc"),
         ("param-list", "demo.F1V7::viaParameterList"),
+        (
+            "generic-list-field",
+            "demo.F1MethodParams::viaGenericFieldType",
+        ),
         ("inert-generic-type", "demo.F1V7::viaProvenInertGenericType"),
     ] {
         let j = rt.jar(
@@ -25528,6 +25547,32 @@ public class F1NoCall {
             sum += c.getName().length();
         }
     }
+    public static class InstanceOfNonNull {
+        public static void run() {
+            Object o = "not-a-gson";
+            if (o instanceof com.google.gson.Gson) sum += 99;
+            else sum += 1;
+        }
+    }
+    public static class CheckCastNonNull {
+        public static void run() {
+            Object o = "not-a-gson";
+            try {
+                com.google.gson.Gson g = (com.google.gson.Gson) o;
+                sum += g.hashCode();
+            } catch (ClassCastException expected) {
+                sum += 1;
+            }
+        }
+    }
+    public static class InstanceOfAndCastNull {
+        public static void run() {
+            Object o = null;
+            if (o instanceof com.google.gson.Gson) sum += 99;
+            com.google.gson.Gson g = (com.google.gson.Gson) o;
+            if (g == null) sum += 1;
+        }
+    }
 }"#,
             ),
             (
@@ -25627,6 +25672,24 @@ public class GenLdcMt {
                 "demo/F1NoCall$LazyAnnotation",
             ],
         ),
+        (
+            "instanceof-nonnull",
+            "demo.F1NoCall$InstanceOfNonNull",
+            vec![
+                "demo/Plug",
+                "demo/F1NoCall",
+                "demo/F1NoCall$InstanceOfNonNull",
+            ],
+        ),
+        (
+            "checkcast-nonnull",
+            "demo.F1NoCall$CheckCastNonNull",
+            vec![
+                "demo/Plug",
+                "demo/F1NoCall",
+                "demo/F1NoCall$CheckCastNonNull",
+            ],
+        ),
     ] {
         let j = rt.jar(
             &format!("f1nc-{tag}.jar"),
@@ -25647,6 +25710,26 @@ public class GenLdcMt {
             "F1 no-call {tag} must end exact_returns at 1: {r}"
         );
     }
+
+    // Negative twin for instanceof/checkcast on null: HotSpot short-circuits without resolving Gson.
+    let j_null = rt.jar(
+        "f1nc-null-cast.jar",
+        json!({"schemaVersion":1,"id":"f1nc_null_cast","version":"1",
+               "mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.F1NoCall::quiet","demo.F1NoCall$InstanceOfAndCastNull::run","demo.F1NoCall::quiet"]}}),
+        &["demo/Plug", "demo/F1NoCall", "demo/F1NoCall$InstanceOfAndCastNull"],
+        vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+    );
+    let r_null = rt.launch_with(&cwd, &[&j_null], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        r_null["failed"],
+        json!([]),
+        "F1 no-call null instanceof/checkcast must not fail: {r_null}"
+    );
+    assert_eq!(
+        r_null["exact_returns"]["count"], 3,
+        "F1 no-call null instanceof/checkcast must stay exact (HotSpot never resolves Gson): {r_null}"
+    );
 }
 
 /// F2 (review-bootstrap-jvm-6): `RealLoads.isVerifiedInertClass` must require a verified code

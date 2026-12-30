@@ -667,15 +667,22 @@ and Sponge Mixin during `open` (`is_open_internal_parent`, excluding `com/google
 verified against pinned jar SHA-256s and allowed package prefixes, snapshotted for initialization at
 `finish_open_watch` (so post-`open` `<clinit>` marks the run), and blocked on any mod or
 Mixin-plugin access via `FabricClassLoader.lookUp`, `RealLoads.checkParentResult` at the single
-`Boundary.Site.publicCallSite()` exit point (all `GUARD`/`MODEL`/`SELECT`/`COUNT` calls), and
+`Boundary.Site.publicCallSite()` exit point (all `GUARD`/`MODEL`/`SELECT`/`COUNT` calls),
 `Rewrite`'s post-call `RealLoads.checkParent*` hooks on `Action.PASS` JDK/library calls returning
-class-carrying descriptors (`Class`, `Class[]`, `MethodType`, `MethodHandle`, `VarHandle`,
-`java.lang.reflect.*`, `Annotation`, `java.lang.constant.*`, `Enum`, `Object`, and watched
-`Optional`/`Collection`/`Map`/`Stream` returns, failing closed on uninspectable containers/streams).
-VM no-call resolution routes (`ldc` class/array/`MethodType`, `invokedynamic` static args, verifier
-descriptors, `catch` types, lazy generics, lazy annotations) resolve through `FabricClassLoader.lookUp`
-or return through the guarded/passed reflection hooks. A process-wide latch carries any `Outside`
-load into subsequent runs in the same JVM.
+class-carrying descriptors, and `FileStreams.jdkClass` for `Object#getClass()` / `Object::getClass`.
+Every `RealLoads` post-return check is strictly unobservable, non-throwing, and identity-preserving:
+it never consumes, wraps, or calls `Stream.peek` on single-use/lazy values (`Stream`, `Iterator`,
+`Spliterator`, `Enumeration`), dispatches solely by exact runtime class and boot/platform defining
+loader (reading allowlisted JDK lists by index, inspecting proxy interfaces via
+`Class#getInterfaces()`, skipping lazy `TypeVariable`/`WildcardType` bounds, and never calling into
+mod-defined objects, proxies, hidden/lambda classes, or wrapper collections), refuses
+`VarHandle$VarHandleDesc` in `Policy`, and verifies declaring classes on `VarHandle` and
+`MethodHandle` via `describeConstable()` (failing closed with `Sign::ExactOutside` when absent or
+uninspectable at watched boundaries). VM no-call resolution routes (`ldc` class/array/`MethodType`,
+`invokedynamic` static args, verifier descriptors, `catch` types, `instanceof`/`checkcast`, lazy
+generics, lazy annotations) resolve through `FabricClassLoader.lookUp` or return through the
+guarded/passed reflection hooks. A process-wide latch carries any `Outside` load into subsequent
+runs in the same JVM.
 
 Absent-class lookups (`ClassNotFoundException`) and unwoven Mixin targets are checked against the
 digest-verified 26.3 server classpath index (`data/server-26.3-classpath.txt`, generated and checked

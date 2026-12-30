@@ -430,7 +430,9 @@ public final class RealLoads {
         String ret = descriptor.substring(close + 1);
         char c0 = ret.charAt(0);
         if (c0 != 'L' && c0 != '[') return PASS_NONE;
-        if (ret.equals("Ljava/lang/Object;")) return PASS_OBJECT;
+        if (ret.equals("Ljava/lang/Object;")) {
+            return watchedContainerOwner(owner) ? PASS_WATCHED_VALUE : PASS_OBJECT;
+        }
         if (ret.equals("Ljava/lang/String;") || ret.equals("[Ljava/lang/String;")) return PASS_NONE;
         int elemStart = 0;
         while (elemStart < ret.length() && ret.charAt(elemStart) == '[') elemStart++;

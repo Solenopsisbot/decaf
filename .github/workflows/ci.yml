@@ -38,6 +38,10 @@ jobs:
         # regenerates it and compares byte for byte, which catches a hand edit to the copy and a
         # runtime change that was not re-vendored alike. Fix with `python3 tools/vendor.py`.
         run: python3 tools/vendor.py --check
+      - name: Declared server classpath index
+        # Verify crates/decaf-hotspot/data/server-26.3-classpath.txt against the 48 declared jars
+        # and SHA-256 digests in fabric-api-preinit-26.3.txt (offline, zero network access).
+        run: python3 tools/generate_server_classpath.py --check
       - name: Format
         run: cargo +stable fmt --check
       - name: Clippy
@@ -65,6 +69,7 @@ jobs:
           2cbd119bf1961c28788310963dc80ba65f58cdeec1dd139c8bdb1240faa2c36f  gson-2.14.0.jar
           SUMS
           cd "$GITHUB_WORKSPACE"
+          python3 tools/generate_server_classpath.py --check --libs-dir "$RUNNER_TEMP/jars"
           cargo +stable test --locked -p horizon-native-java \
             --test fixture_jdk_calls --test fixture_guava_multimap \
             --test fixture_host_fabric_runtime --test fixture_gson_to_json_tree \
