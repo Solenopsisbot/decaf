@@ -2056,7 +2056,7 @@ public final class Boundary {
                         return invokeGson(selected, args);
                     }
                     // Its logger is named for its caller, which through reflection is this class here.
-                    if (decision.member instanceof Method factory && namesLoggerForCaller(factory)) {
+                    if (name.equals("invoke") && member instanceof Method factory && namesLoggerForCaller(factory)) {
                         countInert(internal(factory.getDeclaringClass()), factory.getName(), descriptor(factory));
                     }
                     if (decision.action == Action.MODEL && name.equals("invoke")
@@ -2950,6 +2950,7 @@ public final class Boundary {
             if (member == null || FileStreams.standIn(receiver)) return false;
             if (member.getDeclaringClass() == Class.class && GameMixins.query(member.getName())
                     || GameMixins.reflective(member)) return false;
+            if (member instanceof Method factory && namesLoggerForCaller(factory)) return false;
             if (member instanceof Field && member.getName().equals("classNode")
                     && MixinNodes.models(member.getDeclaringClass(), member.getName())) return false;
             var decision = reflectionRule(member).decision(receiver);

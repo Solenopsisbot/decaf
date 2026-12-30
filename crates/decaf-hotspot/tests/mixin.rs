@@ -23135,6 +23135,23 @@ fn code_that_is_handed_the_mod_loader_is_counted_and_marks_what_runs_after() {
             false,
         ),
         ("context", Some("#getClassContext".into()), false),
+        // The read that puts a mod's class transformer into real Knot.
+        (
+            "delegate",
+            Some("java/lang/Class#getDeclaredField".into()),
+            true,
+        ),
+        // Both answer from the caller on the stack, which here would be Decaf.
+        (
+            "recordReflected",
+            Some("java/lang/reflect/Method#invoke".into()),
+            false,
+        ),
+        (
+            "loggerReflected",
+            Some("org/apache/logging/log4j/LogManager#getLogger".into()),
+            false,
+        ),
         // The JDK's own function behind the interface a mod's lambda also has.
         (
             "composed",
@@ -23300,6 +23317,16 @@ public class Main {
     public static void look() {
         try { java.nio.file.Files.newOutputStream(java.nio.file.Path.of("config/after.toml")); }
         catch (Throwable ignored) {}
+    }
+    public static void delegate() throws Exception {
+        try { LOADER.getClass().getDeclaredField("delegate"); } catch (NoSuchFieldException absent) {}
+    }
+    public static void recordReflected() throws Exception {
+        java.util.logging.LogRecord record = new java.util.logging.LogRecord(java.util.logging.Level.INFO, "x");
+        java.util.logging.LogRecord.class.getMethod("getSourceClassName").invoke(record);
+    }
+    public static void loggerReflected() throws Exception {
+        org.apache.logging.log4j.LogManager.class.getMethod("getLogger").invoke(null);
     }
     public static void composed() throws Exception {
         Function<Object, Object> through = Function.identity();

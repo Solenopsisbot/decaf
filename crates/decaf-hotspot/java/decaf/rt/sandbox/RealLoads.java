@@ -212,20 +212,16 @@ public final class RealLoads {
             return false;
         }
         int name = call.indexOf('#'), at = call.indexOf('(', name);
-        String member = call.substring(name + 1, at), descriptor = call.substring(at);
         try {
-            for (Class<?> declaring = type; modDefined(declaring); declaring = declaring.getSuperclass()) {
-                for (java.lang.reflect.Method method : declaring.getDeclaredMethods()) {
-                    int modifiers = method.getModifiers();
-                    if (method.getName().equals(member) && !java.lang.reflect.Modifier.isStatic(modifiers)
-                            && !java.lang.reflect.Modifier.isAbstract(modifiers)
-                            && Boundary.descriptor(method).equals(descriptor)) return true;
-                }
-            }
-        } catch (LinkageError | TypeNotPresentException unread) {
+            // A method handle's lookup reads this one member. `getDeclaredMethods` would load the
+            // types of every other one, which the call never does.
+            var lookup = java.lang.invoke.MethodHandles.privateLookupIn(type, java.lang.invoke.MethodHandles.lookup());
+            var handle = lookup.findVirtual(type, call.substring(name + 1, at),
+                    java.lang.invoke.MethodType.fromMethodDescriptorString(call.substring(at), type.getClassLoader()));
+            return modDefined(lookup.revealDirect(handle).getDeclaringClass());
+        } catch (ReflectiveOperationException | LinkageError | TypeNotPresentException unread) {
             return false;
         }
-        return false;
     }
 
     private static boolean modDefined(Class<?> type) {

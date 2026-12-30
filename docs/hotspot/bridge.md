@@ -470,7 +470,15 @@ The Commons Lang root-cause readers build a list using equality. They count a ca
 
 **Conservative counts.** Benign destinations built through `PrintWriter::new` or a `PrintStream` constructor with an explicit charset lack a verified constructor record. The formatter check also counts a fixed `MissingFormatArgumentException` even though its JDK message reads only a string. Each of these prints loses otherwise valid output and charges the call. The logging path still formats a throwable handed to a logger. Throwing and reading a message alone cost zero counts.
 
-**Open (uncounted, and so on 659f6da3d too; listed for a later round):** (1) library code that reads the stack itself and hands the mod the answer: Log4j's public `StackLocatorUtil` (`getCallerClass(int)`, `getCurrentStackTrace()`, `getStackTraceElement(int)`) and slf4j's `Util.getCallingClass()`, called from an entrypoint, answer Decaf's launcher frames (`decaf.rt.fabric.Entrypoints`); (2) the mod class loader is unnamed, so a `ClassCastException`/`LinkageError` message names it `decaf.rt.fabric.FabricClassLoader @hash` where the game says `'knot' @hash`, and a mod frame's `StackTraceElement#toString()` lacks the game's `knot//` prefix: reading such a message is not exact; (3) an entrypoint class is initialised through a method handle rather than Fabric's `Class.forName(name, true, loader)`, so `getCallerClass()` in its static initialiser answers `jdk.internal.misc.Unsafe` where the game answers `java.lang.Class`.
+**Library code that reads the stack itself.** Log4j's `StackLocator` and `StackLocatorUtil`, slf4j's
+`Util.getCallingClass()` and `SecurityManager#getClassContext` count: their answer would be Decaf's launcher frames
+(`decaf.rt.fabric.Entrypoints`) or its boundary.
+
+**Open (uncounted; listed for a later round):** (1) the libraries are defined by the parent loader, so their frames
+and the JVM's messages about them say loader `'app'` where the game says `'knot'`
+([fabric.md](fabric.md), "What a mod can see of its class loader"); (2) an entrypoint class is initialised through a
+method handle rather than Fabric's `Class.forName(name, true, loader)`, so `getCallerClass()` in its static
+initialiser answers `jdk.internal.misc.Unsafe` where the game answers `java.lang.Class`.
 
 `tests/placeholders.rs` runs each kind on both runtimes from a synthetic surface (`tests/placeholders/`; its `Token` shim is made final, as the full ShimGen keeps it). Each kind is stored, passed to jar code and to another host route, captured by a lambda, and held in a `static final`. It is then used through each of the following:
 

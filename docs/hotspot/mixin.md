@@ -1032,7 +1032,8 @@ library classes with dangerous members have private constructors.
 
 Mods run in `net.fabricmc.loader.impl.launch.knot.KnotClassLoader`, a subclass of `FabricClassLoader` that has
 nothing of its own (source: `java/decaf/rt/fabric/KnotClassLoader.java`). It is a second class of Decaf's under a name
-of Fabric Loader's, for the same reason as the service's. Decaf's runtime must come before every shim jar.
+of Fabric Loader's, for the same reason as the service's. Its superclass under `ModClassLoader` is a third,
+`net.fabricmc.loader.impl.mrj.AbstractSecureClassLoader`. Decaf's runtime must come before every shim jar.
 
 **The same as Knot's, and not counted:**
 - the class's name, modifiers and class loader; `getName()` "knot"; `toString`; the JVM's messages about mod classes;
@@ -1046,14 +1047,14 @@ of Fabric Loader's, for the same reason as the service's. Decaf's runtime must c
   constructors, annotations, package, jar and resources beside it (`RealLoads.loaderShape`);
 - what the loader or its parent has defined so far, and the assertion settings (`Policy.loaderState`). A mod's own
   loader keeps its own answers;
-- a load of Knot's superclass or interface, which a cast or type test needs, and a lookup of a class of the Loader's
-  launch packages that Decaf lacks;
-- a library's reflection that is handed the loader or its class, directly or in an array.
+- a load of Knot's interface, which a cast or type test needs, and a lookup of a class of the Loader's launch
+  packages that Decaf lacks;
+- every call into a library or the JDK that is given the loader or its class, but for the members of
+  `LoaderWatch.exact` ([fabric.md](fabric.md), "What a mod can see of its class loader").
 
 `getParent` and a method handle on a counted member are refused, as before. A refusal ends the wait too.
 
-**Not covered:** a library's stack frames and the JVM's messages about a library's class say loader `'app'`, where
-the real launch says `'knot'`. A loader inside another object that a library's reflection gets is not seen.
+What still differs and is not counted is listed in [fabric.md](fabric.md), in the same section.
 
 ## Target classes
 
