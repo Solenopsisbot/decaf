@@ -7,13 +7,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn custom_value_defaults_match_loader() {
     let (Some(dir), Some(loader)) = (
         std::env::var_os("DECAF_MODMETA_SHIMS"),
         std::env::var_os("DECAF_FABRIC_LOADER_JAR"),
     ) else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs Fabric Loader and production shims");
+        crate::test_skip::skip_missing(
+            "custom_value_defaults_match_loader",
+            "needs DECAF_MODMETA_SHIMS and DECAF_FABRIC_LOADER_JAR",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     if std::env::var_os("DECAF_CUSTOM_VALUE_CHILD").is_none() {
@@ -21,6 +25,7 @@ fn custom_value_defaults_match_loader() {
             .args([
                 "--exact",
                 "bridge::custom_value_tests::custom_value_defaults_match_loader",
+                "--include-ignored",
                 "--nocapture",
             ])
             .env("DECAF_CUSTOM_VALUE_CHILD", "1")

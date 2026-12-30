@@ -30,11 +30,10 @@ pub fn mixin_libs() -> Option<Vec<PathBuf>> {
     let missing = gson.is_none() || jars.iter().any(|jar| !jar.is_file());
     if missing {
         let note = format!(
-            "H7 tests skipped: no Mixin runtime in {} (run scripts/fetch_mixin.sh)",
+            "no Mixin runtime in {} (run scripts/fetch_mixin.sh)",
             dir.display()
         );
-        assert!(std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(), "{note}");
-        eprintln!("{note}");
+        decaf_hotspot::test_skip::skip_missing("mixin_libs", &note, &["DECAF_REQUIRE_MIXIN"]);
         return None;
     }
     jars.extend(gson);

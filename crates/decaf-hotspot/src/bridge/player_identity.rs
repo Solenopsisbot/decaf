@@ -597,13 +597,17 @@ mod tests {
 
     /// The JourneyMap path (`getPlayerList().isOp(player.nameAndId())`) on the pinned shims.
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn operator_check_uses_the_live_players_own_record() {
         let (Ok(shims), Ok(cp)) = (
             std::env::var("DECAF_MODMETA_SHIMS"),
             std::env::var("DECAF_FABRIC_CP"),
         ) else {
-            assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-            eprintln!("skipped: needs production Fabric shims and runtime");
+            crate::test_skip::skip_missing(
+                "operator_check_uses_the_live_players_own_record",
+                "needs DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP",
+                &["DECAF_REQUIRE_MODMETA"],
+            );
             return;
         };
         if std::env::var_os("DECAF_PLAYER_IDENTITY_CHILD").is_none() {
@@ -612,7 +616,7 @@ mod tests {
                 module_path!().split_once("::").unwrap().1
             );
             let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
+                .args(["--exact", &name, "--include-ignored", "--nocapture"])
                 .env("DECAF_PLAYER_IDENTITY_CHILD", "1")
                 .output()
                 .unwrap();

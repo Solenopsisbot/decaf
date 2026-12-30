@@ -1694,7 +1694,11 @@ mod tests {
         const EXTENSION: &str = "de/ambertation/wover/poi/api/PoiTypeExtension";
         const UNDELIVERED: &str = "decaf/PoiTypes#<tag not delivered>()V";
         let Some(root) = std::env::var_os("DECAF_BLOCK_CACHE_JARS").map(PathBuf::from) else {
-            eprintln!("poi tags not checked: set DECAF_BLOCK_CACHE_JARS to the 26.3 pack");
+            crate::test_skip::skip_missing(
+                "poi_tags",
+                "needs DECAF_BLOCK_CACHE_JARS (pinned 26.3 pack)",
+                &[],
+            );
             return Ok(());
         };
         fn entry(jar: Vec<u8>, name: &str) -> Vec<u8> {

@@ -1954,7 +1954,8 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
         STAGE1_PROBE,
     );
 
-    let require_mixin = std::env::var_os("DECAF_REQUIRE_MIXIN").is_some();
+    let require_mixin = std::env::var_os("DECAF_REQUIRE_MIXIN").is_some()
+        || std::env::var_os("DECAF_REQUIRE_INPUTS").is_some_and(|v| !v.is_empty() && v != "0");
     let mut identity_sources = vec![("testmod/IdentityMod.java", MOD_IDENTITY_SRC)];
     let libs = require_mixin.then(|| {
         identity_sources.push(("testmod/LoggingMod.java", MOD_LOGGING_SRC));

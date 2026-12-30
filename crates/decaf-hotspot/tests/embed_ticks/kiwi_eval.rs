@@ -65,11 +65,11 @@ const UNKNOWN_ERROR: &str = "BaseException(startPosition=2, endPosition=11, toke
 fn kiwi_jar() -> Option<PathBuf> {
     let jar = std::env::var_os("DECAF_KIWI_JAR").map(PathBuf::from);
     if jar.is_none() {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_KIWI").is_none(),
-            "DECAF_REQUIRE_KIWI is set but DECAF_KIWI_JAR is not"
+        decaf_hotspot::test_skip::skip_missing(
+            "kiwi_jar",
+            "needs DECAF_KIWI_JAR (pinned pack mod jar)",
+            &["DECAF_REQUIRE_KIWI"],
         );
-        eprintln!("skipped: needs DECAF_KIWI_JAR");
     }
     jar
 }
@@ -472,6 +472,7 @@ fn cases(env: &mut JNIEnv<'_>, session: &Session) {
 
 /// HotSpot permits one VM per process, so the case runs in a child of its own.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) and pinned pack mod jar (DECAF_KIWI_JAR)"]
 fn kiwis_own_eval_runs_from_the_live_tree_only() {
     const TEST: &str = "kiwi_eval::kiwis_own_eval_runs_from_the_live_tree_only";
     const CHILD: &str = "DECAF_TEST_KIWI_EVAL";
@@ -479,7 +480,7 @@ fn kiwis_own_eval_runs_from_the_live_tree_only() {
     let Some(kiwi) = kiwi_jar() else { return };
     if std::env::var_os(CHILD).is_none() {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
+            .args(["--exact", TEST, "--nocapture", "--include-ignored"])
             .env(CHILD, "1")
             .output()
             .unwrap();

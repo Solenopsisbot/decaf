@@ -621,6 +621,7 @@ fn run(inputs: &Inputs, jar: &Path) -> Vec<(&'static str, Ran)> {
 
 /// See the module docs.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_mod_block_places_its_own_exact_state_or_says_why_not() {
     let Some(inputs) = inputs() else { return };
     let work = work("embed-placement");

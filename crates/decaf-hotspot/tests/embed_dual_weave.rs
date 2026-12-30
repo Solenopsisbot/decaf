@@ -173,6 +173,7 @@ const NEOFORGE_TOML: &[u8] =
           modId=\"dualb5_mod\"\n[[mixins]]\nconfig=\"dualb5.neoforge.mixins.json\"\n";
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_plugin_reading_the_real_metadata_weaves_its_fabric_mixin() {
     let Some(inputs) = inputs() else { return };
     let work = work("dual-weave");

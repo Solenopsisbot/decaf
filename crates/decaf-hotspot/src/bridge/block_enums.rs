@@ -472,8 +472,11 @@ mod tests {
             std::env::var("DECAF_MODMETA_SHIMS"),
             std::env::var("DECAF_FABRIC_CP"),
         ) else {
-            assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-            eprintln!("skipped: needs the production Fabric shims and runtime");
+            crate::test_skip::skip_missing(
+                test,
+                "needs DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP",
+                &["DECAF_REQUIRE_MODMETA"],
+            );
             return;
         };
         if std::env::var_os("DECAF_BLOCK_ENUM_CHILD").is_none() {
@@ -491,7 +494,7 @@ mod tests {
             };
             for case in 0..cases {
                 let output = Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", &name, "--nocapture"])
+                    .args(["--exact", &name, "--include-ignored", "--nocapture"])
                     .env("DECAF_BLOCK_ENUM_CHILD", case.to_string())
                     .output()
                     .unwrap();
@@ -538,6 +541,7 @@ mod tests {
     /// A selected Mixin that may change `DyeColor`, its codec, a set type or Fabric's builder
     /// leaves `DyeColor.byName` and `BlockSetTypeBuilder.copyOf` counted.
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn mixed_dye_names_and_set_type_builders_are_counted() {
         const SET: &str = "net/minecraft/world/level/block/state/properties/BlockSetType";
         const BUILDER: &str =
@@ -603,6 +607,7 @@ mod tests {
     /// Every constant's three text getters on the pinned shims, then the Mixin
     /// selections that may change them, and a getter nothing here answers.
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn dye_text_is_the_constants_own_literal() {
         on_pinned_shims("dye_text_is_the_constants_own_literal", |env| {
             for (field, literal) in LITERALS {
@@ -676,6 +681,7 @@ mod tests {
 
     /// Every constant's id on the pinned shims, then the Mixin selections that may change one.
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn dye_ids_are_the_constructor_arguments() {
         on_pinned_shims("dye_ids_are_the_constructor_arguments", |env| {
             // javap of 26.3 DyeColor.<clinit>: each constant's third argument.
@@ -772,6 +778,7 @@ mod tests {
     /// Both constants' directories on the pinned shims, then the Mixin selections that may
     /// change one, and an object that only has a constant's name.
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn pack_directories_are_the_constructor_arguments() {
         on_pinned_shims("pack_directories_are_the_constructor_arguments", |env| {
             // javap of 26.3 PackType.<clinit>: each constant's third argument.
@@ -866,6 +873,7 @@ mod tests {
     /// an object that only has a constant's name, and a getter nothing here answers.
     /// CreativeCore writes `CREATIVE.getId()` when it saves its default config.
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn game_type_ids_are_the_constructor_arguments() {
         on_pinned_shims("game_type_ids_are_the_constructor_arguments", |env| {
             // javap of 26.3 GameType.<clinit>: each constant's third argument.
@@ -1001,6 +1009,7 @@ mod tests {
     /// Sound Physics Remastered keys a `HashMap` by these constants. Their hash is the live
     /// object's own, and is counted again as soon as a Mixin may give the class another one.
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn sound_types_hash_by_identity_unless_mixed() {
         on_pinned_shims("sound_types_hash_by_identity_unless_mixed", |env| {
             let clean = LaunchMixinDecisions::default;
@@ -1142,6 +1151,7 @@ mod tests {
     /// What Stoneworks does with a vanilla family: one Java object per family, whose members are
     /// the blocks' own objects or `null`. Then the calls that must stay counted.
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn vanilla_block_families_hold_the_blocks_own_objects() {
         on_pinned_shims(
             "vanilla_block_families_hold_the_blocks_own_objects",
@@ -1240,6 +1250,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn direction_stream_yields_each_live_constant_in_order() {
         on_pinned_shims(
             "direction_stream_yields_each_live_constant_in_order",
@@ -1279,6 +1290,7 @@ mod tests {
     /// own ends and refusals, a new cursor per call, then the selections that leave the
     /// call counted, and a method of the plane nothing here answers.
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn plane_iterators_walk_the_live_directions() {
         on_pinned_shims("plane_iterators_walk_the_live_directions", |env| {
             const GUAVA: &str = "com/google/common/collect/UnmodifiableListIterator";

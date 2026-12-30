@@ -551,7 +551,11 @@ mod tests {
                     assert!(env.is_same_object(&stored, &fix).unwrap());
                     assert_eq!(count(), before);
                 }
-                None => eprintln!("pack Mixins not checked: set DECAF_BLOCK_CACHE_JARS"),
+                None => crate::test_skip::skip_missing(
+                    "saved_data_types",
+                    "needs DECAF_BLOCK_CACHE_JARS for pack Mixins check",
+                    &[],
+                ),
             }
             mixins(GameMixins::Absent);
 

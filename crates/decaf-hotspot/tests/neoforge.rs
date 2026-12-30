@@ -438,9 +438,12 @@ fn neoforge_mods_log_through_fmls_configuration() {
     .map(|name| libs.join(name))
     .collect();
     if jars.iter().any(|jar| !jar.is_file()) {
-        let note = format!("skipped: no logging jars in {}", libs.display());
-        assert!(std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(), "{note}");
-        eprintln!("{note}");
+        let note = format!("no logging jars in {}", libs.display());
+        decaf_hotspot::test_skip::skip_missing(
+            "neoforge_mods_log_through_fmls_configuration",
+            &note,
+            &["DECAF_REQUIRE_MIXIN"],
+        );
         return;
     }
     let temp = build();

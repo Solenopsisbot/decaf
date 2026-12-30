@@ -113,6 +113,7 @@ fn launch(cp: &str, facts: &Path, jar: &Path, known: bool) {
 
 /// HotSpot permits one VM per process, so each launch is a child of its own.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) and pinned pack mod jar (DECAF_FALLINGTREE_JAR)"]
 fn only_falling_trees_own_break_listener_keeps_no_stack() {
     const TEST: &str = "falling_tree::only_falling_trees_own_break_listener_keeps_no_stack";
     const CASE: &str = "DECAF_TEST_FALLINGTREE_CASE";
@@ -124,11 +125,11 @@ fn only_falling_trees_own_break_listener_keeps_no_stack() {
         return;
     }
     let Some(tree) = std::env::var_os("DECAF_FALLINGTREE_JAR").map(PathBuf::from) else {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_FALLINGTREE").is_none(),
-            "DECAF_REQUIRE_FALLINGTREE is set but DECAF_FALLINGTREE_JAR is not"
+        decaf_hotspot::test_skip::skip_missing(
+            "only_falling_trees_own_break_listener_keeps_no_stack",
+            "needs DECAF_FALLINGTREE_JAR (pinned pack mod jar)",
+            &["DECAF_REQUIRE_FALLINGTREE"],
         );
-        eprintln!("skipped: needs DECAF_FALLINGTREE_JAR");
         return;
     };
     assert_eq!(sha256(&fs::read(&tree).unwrap()), JAR_SHA256);
@@ -140,7 +141,7 @@ fn only_falling_trees_own_break_listener_keeps_no_stack() {
         let jar = work.0.join(format!("fta-{case}.jar"));
         with_falling_tree(&fixture, &tree, &jar, case == "changed");
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
+            .args(["--exact", TEST, "--nocapture", "--include-ignored"])
             .env(CASE, case)
             .env(JAR, &jar)
             .output()

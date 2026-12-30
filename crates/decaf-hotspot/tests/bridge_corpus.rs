@@ -17,7 +17,11 @@ struct Corpus {
 impl Corpus {
     fn load() -> Option<Self> {
         let Some(dir) = std::env::var_os("DECAF_BRIDGE_CORPUS") else {
-            eprintln!("DECAF_BRIDGE_CORPUS is unset; external H3 fixture skipped");
+            decaf_hotspot::test_skip::skip_missing(
+                "bridge_corpus",
+                "needs DECAF_BRIDGE_CORPUS (external H3 shims and mod jars)",
+                &[],
+            );
             return None;
         };
         Some(Self { dir: dir.into() })
@@ -120,6 +124,7 @@ fn listeners(jar: &NativeJar, host: &StdHost) -> Value {
 }
 
 #[test]
+#[ignore = "requires external H3 shims and mod corpus (DECAF_BRIDGE_CORPUS)"]
 fn runes_matches_all_interpreter_registrations_in_order() {
     let Some(corpus) = Corpus::load() else { return };
     let path = corpus.dir.join("jars/runes-fabric-1.3.2+26.3.jar");
@@ -140,6 +145,7 @@ fn runes_matches_all_interpreter_registrations_in_order() {
 /// the call's return), so the entrypoint stops at the same call on both. The
 /// listeners it registered before that are the same.
 #[test]
+#[ignore = "requires external H3 shims and mod corpus (DECAF_BRIDGE_CORPUS)"]
 fn collective_matches_the_interpreters_fabric_entrypoint_listeners() {
     let Some(corpus) = Corpus::load() else { return };
     let path = corpus.dir.join("jars/collective-26.3.0-8.88.jar");
@@ -207,6 +213,7 @@ fn collective_matches_the_interpreters_fabric_entrypoint_listeners() {
 }
 
 #[test]
+#[ignore = "requires external H3 shims and mod corpus (DECAF_BRIDGE_CORPUS)"]
 fn natures_compass_matches_interpreter_subscribers_and_counts() {
     let Some(corpus) = Corpus::load() else { return };
     let path = corpus

@@ -36,11 +36,10 @@ fn logging_jars() -> Option<Vec<PathBuf>> {
     let jars: Vec<PathBuf> = LOGGING_JARS.iter().map(|name| dir.join(name)).collect();
     if jars.iter().any(|jar| !jar.is_file()) {
         let note = format!(
-            "game logging tests skipped: no logging jars in {} (run scripts/fetch_logging.sh)",
+            "no logging jars in {} (run scripts/fetch_logging.sh)",
             dir.display()
         );
-        assert!(std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(), "{note}");
-        eprintln!("{note}");
+        decaf_hotspot::test_skip::skip_missing("game_logging", &note, &["DECAF_REQUIRE_MIXIN"]);
         return None;
     }
     Some(jars)

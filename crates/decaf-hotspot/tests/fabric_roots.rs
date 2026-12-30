@@ -80,13 +80,10 @@ fn inputs() -> Option<Inputs> {
     let shims = std::env::var_os("DECAF_MODMETA_SHIMS");
     let cp = std::env::var("DECAF_FABRIC_CP").ok();
     let (Some(loader), Some(shims), Some(cp)) = (loader, shims, cp) else {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_MODMETA").is_none(),
-            "DECAF_REQUIRE_MODMETA is set but DECAF_FABRIC_LOADER_JAR, DECAF_MODMETA_SHIMS or \
-             DECAF_FABRIC_CP is not"
-        );
-        eprintln!(
-            "skipped: needs DECAF_FABRIC_LOADER_JAR, DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP"
+        decaf_hotspot::test_skip::skip_missing(
+            "fabric_roots",
+            "needs DECAF_FABRIC_LOADER_JAR, DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP",
+            &["DECAF_REQUIRE_MODMETA"],
         );
         return None;
     };
@@ -273,6 +270,7 @@ fn probe_assets() -> Vec<(&'static str, Vec<u8>)> {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn source_urls_match_knot_for_root_and_extracted_jar() {
     let Some(inputs) = inputs() else { return };
     let work = tempfile::tempdir().unwrap();
@@ -456,6 +454,7 @@ public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
 /// next to them that must stay counted or refused. With a network the port refuses: anyone who
 /// reaches the machine could connect to it.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn ephemeral_ports_and_secure_draws_are_the_jdks_own() {
     let Some(inputs) = inputs() else { return };
     let work = tempfile::tempdir().unwrap();
@@ -565,7 +564,11 @@ public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
         assert_eq!(report["random_sources"], serde_json::json!([]), "{report}");
     }
     let Some(report) = launch_alone(&inputs, "main", probe) else {
-        eprintln!("no user namespaces here: the answers without a network were not checked");
+        decaf_hotspot::test_skip::skip_missing(
+            "ephemeral_ports_and_secure_draws_are_the_jdks_own",
+            "no Linux user namespaces (unshare -rn unavailable)",
+            &[],
+        );
         return;
     };
     assert_eq!(report["verdict"], "ran-clean", "{report}");
@@ -608,6 +611,7 @@ public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
     let Some(inputs) = inputs() else {
         return;
@@ -1371,6 +1375,7 @@ final class Ops {
 /// which `Entrypoints.open` runs first, and which calls no native) around `JarRoots`, the
 /// bridge's answer for a root member, over one jar path whose file is replaced in between.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_second_launch_in_the_jvm_reads_its_own_jar() {
     let Some(inputs) = inputs() else {
         return;
@@ -1477,6 +1482,7 @@ public class TwoLaunches {
 /// Deleting the withdrawal in `Plan::open` turns the second launch's count into an answer, so
 /// this test pins that layer of the tie (`builtin_roots.rs` "Only for that game jar").
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn the_minecraft_names_root_needs_the_pinned_shim_bytes() {
     let Some(inputs) = inputs() else { return };
     let work = tempfile::tempdir().unwrap();
@@ -1573,9 +1579,14 @@ public class NamesProbe implements net.fabricmc.api.ModInitializer {
 /// read of any other entry, is counted once each: the names zip does not hold those bytes.
 /// Needs the client jar too (`DECAF_FABRIC_CLIENT_JAR`).
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) and local Minecraft client jar (DECAF_FABRIC_CLIENT_JAR)"]
 fn a_client_reads_the_games_structure_sets_and_nothing_else() {
     let Some(client) = std::env::var_os("DECAF_FABRIC_CLIENT_JAR").map(PathBuf::from) else {
-        eprintln!("skipped: needs DECAF_FABRIC_CLIENT_JAR");
+        decaf_hotspot::test_skip::skip_missing(
+            "a_client_reads_the_games_structure_sets_and_nothing_else",
+            "needs DECAF_FABRIC_CLIENT_JAR",
+            &[],
+        );
         return;
     };
     let Some(inputs) = inputs() else { return };

@@ -191,6 +191,7 @@ fn dual_jar(work: &Path, inputs: &Inputs) -> PathBuf {
 
 /// See the module docs.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_dual_loader_jar_reads_as_it_is_on_both_sides() {
     let Some(inputs) = inputs() else { return };
     let work = work("embed-dual-reads");

@@ -186,13 +186,14 @@ impl Runs<'_, '_> {
 
 /// HotSpot permits one VM per process, so the case runs in a child of its own.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_command_runs_once_with_the_context_brigadier_builds() {
     const TEST: &str = "command_run::a_command_runs_once_with_the_context_brigadier_builds";
     const CHILD: &str = "DECAF_TEST_COMMAND_RUN";
     let Some(inputs) = inputs() else { return };
     if std::env::var_os(CHILD).is_none() {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
+            .args(["--exact", TEST, "--nocapture", "--include-ignored"])
             .env(CHILD, "1")
             .output()
             .unwrap();

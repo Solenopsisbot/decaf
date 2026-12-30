@@ -282,3 +282,76 @@ jobs:
         run: cargo clippy --locked --manifest-path mod-horizon/Cargo.toml --all-targets -- -D warnings
       - name: Unit tests (mod-horizon)
         run: cargo test --locked --manifest-path mod-horizon/Cargo.toml --lib
+
+  # `crates/decaf-hotspot` is excluded from the root workspace (its own Cargo.lock). This job runs
+  # its unit, doc, and integration tests on the project's pinned Temurin 25.0.5+8 build against the
+  # built Java half + spike shims and pinned public Maven libraries (never game or mod jars).
+  # `DECAF_REQUIRE_INPUTS=1` turns any missing required input into a failure; `known-failures.txt`
+  # is an exact allow-list (an unlisted failure OR a listed test that starts passing fails the job).
+  hotspot-tests:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: "8388608"
+      DECAF_REQUIRE_INPUTS: "1"
+    # 48 executables (~4.2 GiB target with debug=0); ~20-30 min on 4 vCPU with --test-threads=3.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Cache pinned Temurin 25.0.5+8 JDK
+        id: cache-jdk25
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/temurin-25.0.5+8
+          key: temurin-25.0.5+8-linux-x64-68982529869257d0
+      - name: Install pinned Temurin 25.0.5+8 JDK
+        # Exact Adoptium release pinned in crates/decaf-hotspot/scripts/runtime/provision.py.
+        run: |
+          set -euo pipefail
+          DEST="$RUNNER_TEMP/temurin-25.0.5+8"
+          JDK="$DEST/jdk-25.0.5+8"
+          if [ ! -x "$JDK/bin/java" ]; then
+            mkdir -p "$DEST"
+            cd "$DEST"
+            ARCHIVE="OpenJDK25U-jdk_x64_linux_hotspot_25.0.5_8.tar.gz"
+            curl -fsSL --retry 4 --retry-delay 2 \
+              "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/$ARCHIVE" \
+              -o "$ARCHIVE.part"
+            mv "$ARCHIVE.part" "$ARCHIVE"
+            echo "68982529869257d0ee6b824ec5aa270ff8b118bb438670da0b97ebdab178d7fb  $ARCHIVE" | sha256sum -c -
+            tar -xzf "$ARCHIVE"
+            rm -f "$ARCHIVE"
+          fi
+          "$JDK/bin/java" -version
+          echo "JAVA_HOME=$JDK" >> "$GITHUB_ENV"
+          echo "$JDK/bin" >> "$GITHUB_PATH"
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/decaf-hotspot
+      - name: Cache pinned public test libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            scratch/libs
+            scratch/gamelibs
+            scratch/loader
+            scratch/nightconfig
+          key: hotspot-ci-libs-${{ hashFiles('crates/decaf-hotspot/ci/fetch_ci_inputs.sh', 'crates/decaf-hotspot/scripts/fetch_*.sh') }}
+      - name: Fetch pinned libraries and build Java half
+        run: |
+          set -euo pipefail
+          bash crates/decaf-hotspot/ci/fetch_ci_inputs.sh "$GITHUB_WORKSPACE/scratch"
+          # Export DECAF_* paths into subsequent workflow steps.
+          sed 's/^export //' "$GITHUB_WORKSPACE/scratch/ci-env.sh" | tr -d '"' >> "$GITHUB_ENV"
+      - name: Run crates/decaf-hotspot tests (loud skips + exact allow-list)
+        run: |
+          set -euo pipefail
+          python3 crates/decaf-hotspot/ci/run_ci_tests.py --self-test
+          python3 crates/decaf-hotspot/ci/run_ci_tests.py --test-threads 3

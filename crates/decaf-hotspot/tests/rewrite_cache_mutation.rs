@@ -45,11 +45,11 @@ struct Inputs {
 
 fn inputs() -> Option<Inputs> {
     let Some(cp) = std::env::var("DECAF_FABRIC_CP").ok() else {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
-            "DECAF_REQUIRE_MIXIN is set but DECAF_FABRIC_CP is not; source scripts/build.sh"
+        decaf_hotspot::test_skip::skip_missing(
+            "rewrite_cache_mutation",
+            "DECAF_FABRIC_CP is unset (source scripts/build.sh)",
+            &["DECAF_REQUIRE_MIXIN"],
         );
-        eprintln!("skipped: DECAF_FABRIC_CP is unset");
         return None;
     };
     let facts = std::env::var_os("DECAF_FABRIC_FACTS").map_or_else(

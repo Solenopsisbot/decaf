@@ -71,13 +71,10 @@ fn inputs() -> Option<Inputs> {
     let shims = std::env::var_os("DECAF_MODMETA_SHIMS");
     let cp = std::env::var("DECAF_FABRIC_CP").ok();
     let (Some(loader), Some(shims), Some(cp)) = (loader, shims, cp) else {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_MODMETA").is_none(),
-            "DECAF_REQUIRE_MODMETA is set but DECAF_FABRIC_LOADER_JAR, DECAF_MODMETA_SHIMS or \
-             DECAF_FABRIC_CP is not"
-        );
-        eprintln!(
-            "skipped: needs DECAF_FABRIC_LOADER_JAR, DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP"
+        decaf_hotspot::test_skip::skip_missing(
+            "fabric_modmeta",
+            "needs DECAF_FABRIC_LOADER_JAR, DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP",
+            &["DECAF_REQUIRE_MODMETA"],
         );
         return None;
     };
@@ -285,6 +282,7 @@ fn is_loader_log(line: &str) -> bool {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
     let Some(inputs) = inputs() else {
         return;
@@ -907,6 +905,7 @@ public class Counted implements DedicatedServerModInitializer {
 /// mutable list, so each refuses after a mod changes it. The real loader's own answers are
 /// compared line by line by the test above (`Lines.java`).
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_root_jars_origin_paths_are_one_mutable_list_of_the_presented_jar() {
     let Some(inputs) = inputs() else {
         return;
@@ -1051,6 +1050,7 @@ public class Paths implements ModInitializer {{
 /// origin's `toString`, and still answers `getParentModId()` and `getKind()`. The control nests
 /// both copies under the same name: then every answer is exact and the launch is `ran-clean`.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_nested_entry_fabric_picks_by_a_race_is_counted() {
     let Some(inputs) = inputs() else {
         return;
@@ -1294,6 +1294,7 @@ public class Race implements ModInitializer {
 /// * a call that does not go through a rewritten call site (a method reference) reaches the
 ///   shim's own method, which the host counts.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn an_entrypoint_fabric_cannot_build_refuses() {
     let Some(inputs) = inputs() else {
         return;
@@ -1561,6 +1562,7 @@ public class Cases {
 /// (`LoaderStorage.java`). The map is the one the real loader builds, an added entry runs last in
 /// its stage and every query sees it. Anything else done to the storage stops its stage.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn entrypoints_added_to_the_loader_storage_run_in_their_stage() {
     let Some(inputs) = inputs() else {
         return;
@@ -1754,6 +1756,7 @@ fn entrypoints_added_to_the_loader_storage_run_in_their_stage() {
 /// stream over it. The probe's answers are the running JDK's own, taken in a plain JVM first, and
 /// each descriptor's one close is counted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_closed_console_descriptor_answers_as_the_jdk_does() {
     let Some(inputs) = inputs() else {
         return;
@@ -1833,6 +1836,7 @@ fn a_closed_console_descriptor_answers_as_the_jdk_does() {
 /// no more known than a counted one. `Vec3` keeps the coordinates a mod gives it only while every
 /// number is the mod's own.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_number_from_a_temporary_files_name_is_not_known() {
     let Some(inputs) = inputs() else {
         return;
@@ -1927,6 +1931,7 @@ fn a_number_from_a_temporary_files_name_is_not_known() {
 /// realpack-r6: a resolve-only launch (`DECAF_RESOLVE_ONLY`) writes its report to
 /// `--report-file`, as every other launch does, instead of to stdout past an empty file.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_resolve_only_launch_writes_the_report_file() {
     let Some(inputs) = inputs() else {
         return;
@@ -1966,6 +1971,7 @@ fn a_resolve_only_launch_writes_the_report_file() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn every_loader_exact_shim_matches_the_real_loader() {
     let Some(inputs) = inputs() else {
         return;
@@ -1997,6 +2003,7 @@ fn every_loader_exact_shim_matches_the_real_loader() {
 /// `V1ModMetadataParser` calls it) makes that class and prints the text unchanged, so a
 /// container's `toString` is the text as written. Everything else is counted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn the_version_classifier_agrees_with_fabrics_parser() {
     let Some(inputs) = inputs() else {
         return;
@@ -2078,6 +2085,7 @@ fn the_version_classifier_agrees_with_fabrics_parser() {
 /// Only immediate observations of a proven 26.3 PackFormat have scalar answers.
 /// A mod implementation still runs its own code, and identity observations remain unknown.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn world_version_pack_components_are_immediate_only() {
     let Some(inputs) = inputs() else {
         return;
@@ -2230,6 +2238,7 @@ public final class Packs implements WorldVersion {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn builtins_raw_game_version_invoke_entrypoints_and_field_entrypoint() {
     let Some(inputs) = inputs() else {
         return;
@@ -2499,6 +2508,7 @@ public class FieldEntry implements ModInitializer {
 /// unwrapping (`CompletionException`, `ExecutionException`, `UncheckedIOException`, null-cause
 /// wrapper) and duplicate suppression (both identity-same and `equals`-equal throwables).
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn invoke_entrypoints_exception_gathering_matches_real_loader_0_20_1() {
     let Some(inputs) = inputs() else {
         return;
@@ -2733,6 +2743,7 @@ public class GatherMod implements ModInitializer {{
 /// Stage-only and client launches still count `getLaunchArguments(boolean)`. The full
 /// standalone server command verifies both views of its resolver's arguments.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn fabric_loader_mod_set_and_side_resolution_on_api_and_legacy_owners() {
     let Some(inputs) = inputs() else { return };
     let work = work("loader-modset-side");
@@ -3149,6 +3160,7 @@ fn with_changed_facts(work: &Work, inputs: &Inputs) -> Inputs {
 /// from an initializer that saves it, clears it and puts it back (Friends & Foes 5.0.6). Every
 /// other pack keeps the counted read and the refused `putstatic`, whichever class runs first.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn schema_check_flag_is_put_back_by_the_initializer_that_cleared_it_or_refuses() {
     const MEMBER: &str = "net/minecraft/SharedConstants#CHECK_DATA_FIXER_SCHEMAZ";
     const RESTORES: &str = r#"package probe;
@@ -3313,6 +3325,7 @@ public final class Off {
 /// only where the mod's own call pushes it as a constant (182 blocks of the 198 pack, all
 /// `Properties.of().strength(2.0F, 3.0F)` in the Macaw's jars' `BlockInit.<clinit>`).
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn literal_block_numbers_stay_known_after_a_counted_answer() {
     const MAIN: &str = r#"package probe;
 import java.util.function.BiFunction;
@@ -3450,6 +3463,7 @@ public final class Main {
 /// the full ShimFields resolver and a second, independent Class.forName lookup. The
 /// error is catchable at the caller and each failed lookup remains counted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn dedicated_server_cannot_link_the_client_application_shim() {
     let Some(inputs) = inputs() else { return };
     let work = work("client-application");
@@ -3535,6 +3549,7 @@ public class Side {
 /// Compile against just the 5.0.4 declarations. The game libraries are absent
 /// from the tested mod unless a case explicitly supplies a conflicting class.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn verified_empty_server_options_stay_local() {
     let Some(inputs) = inputs() else { return };
     let work = work("server-options");
@@ -3892,6 +3907,7 @@ public class OptionProof {
 /// ModernFixEarlyConfig reads both flags. A reference checkcast on either boolean
 /// breaks rewriting the whole class, even when the read is on an untaken branch.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn lang3_machine_flags_are_exact_for_direct_and_reflective_reads() {
     let Some(inputs) = inputs() else { return };
     let work = work("lang3-flags");
@@ -3941,6 +3957,7 @@ public class Flags {
 /// `System.getProperty` on (a) intrinsic keys, count (b) launch-dependent keys (never leaking
 /// Decaf's classpath, cwd, or `decaf.rewrite.cache`), and never leak (c) writes across launches.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn parent_library_property_readers_follow_overlay_and_launch_key_policy() {
     let Some(inputs) = inputs() else { return };
     let work = work("lib-sysprops");
@@ -4781,6 +4798,7 @@ public final class SspHolder {
 /// the session at open, naming the flag: mod code's `new String(bytes)` would otherwise decode
 /// with a charset that disagrees with the property it was just told.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_host_jvm_with_a_non_utf8_default_charset_refuses_at_open() {
     let Some(inputs) = inputs() else { return };
     let work = work("host-charset");
@@ -4855,6 +4873,7 @@ public final class EncProbe {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn particle_holder_registration_preserves_java_identity_after_collection() {
     let Some(inputs) = inputs() else {
         return;
@@ -5170,6 +5189,7 @@ fn assert_vec3_unknown_after(what: &str, rep: &Value, axis: &str, failure: &str)
 /// When a mod thread's counted call or refusal comes is chance, so it takes a `Vec3`'s numbers only
 /// where it may have changed them, and the report then says that the next launch may differ.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_mod_threads_calls_do_not_silently_decide_what_a_vec3_holds() {
     let Some(inputs) = inputs() else { return };
     // Joined, so each case has one order here. A real mod's thread may run on either side.
@@ -5262,6 +5282,7 @@ fn a_mod_threads_calls_do_not_silently_decide_what_a_vec3_holds() {
 /// A library of the game opens its connections in its own code, which Decaf does not rewrite, so
 /// the call into it is what counts (`docs/hotspot/sandbox.md`, "Host names").
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_librarys_way_to_the_network_is_counted_at_the_call_into_it() {
     let Some(inputs) = inputs() else { return };
     const TRY: &str = r#"
@@ -5383,6 +5404,7 @@ const VEC3_ROTATE: &str = r#"
 /// A mod that turns a shape through `Vec3` corners gets the boxes the game gives, with Cicada's
 /// Mixin on `Vec3` in the pack and without it.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_shape_rotated_through_vec3_corners_keeps_its_exact_bounds() {
     let Some(inputs) = inputs() else {
         return;
@@ -5418,11 +5440,11 @@ const COUNTED_HEAP: &str = "java/lang/Runtime#maxMemory()J";
 /// configs, or `None` to skip.
 fn cobblefurnies() -> Option<Vec<(String, Vec<u8>)>> {
     let Some(path) = std::env::var_os("DECAF_COBBLEFURNIES_JAR") else {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_COBBLEFURNIES").is_none(),
-            "DECAF_REQUIRE_COBBLEFURNIES is set but DECAF_COBBLEFURNIES_JAR is not"
+        decaf_hotspot::test_skip::skip_missing(
+            "cobblefurnies",
+            "needs DECAF_COBBLEFURNIES_JAR (pinned pack mod jar)",
+            &["DECAF_REQUIRE_COBBLEFURNIES"],
         );
-        eprintln!("skipped: needs DECAF_COBBLEFURNIES_JAR");
         return None;
     };
     let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
@@ -5494,6 +5516,7 @@ const COBBLE_TURN: &str = "com.lunazstudios.cobblefurnies.util.block.ShapeUtil.r
 /// CobbleFurnies' own classes, run after a counted number: every shape its blocks turn in their
 /// initializers has the game's sides, and no `Vec3` is counted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) and pinned pack mod jar (DECAF_COBBLEFURNIES_JAR)"]
 fn cobblefurnies_turns_its_constant_shapes_after_a_counted_number() {
     let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
         return;
@@ -5532,6 +5555,7 @@ fn cobblefurnies_turns_its_constant_shapes_after_a_counted_number() {
 
 /// The real `ShapeUtil` proves nothing about a shape, a direction or a caller of another kind.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) and pinned pack mod jar (DECAF_COBBLEFURNIES_JAR)"]
 fn cobblefurnies_turns_of_anything_else_refuse_after_a_counted_number() {
     let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
         return;
@@ -5654,6 +5678,7 @@ fn counter(north: &str) -> String {
 /// The sink and the stove turn their shapes through `ConnectedCounterShapes`. The sides below are
 /// the union of the turned tank with that class's own counter boxes, by hand from its bytecode.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) and pinned pack mod jar (DECAF_COBBLEFURNIES_JAR)"]
 fn cobblefurnies_counters_turn_their_constant_shapes_after_a_counted_number() {
     let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
         return;
@@ -5722,6 +5747,7 @@ fn cobblefurnies_counters_turn_their_constant_shapes_after_a_counted_number() {
 /// The real `ConnectedCounterShapes` proves nothing for another shape or caller, and neither does
 /// another file of that name.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) and pinned pack mod jar (DECAF_COBBLEFURNIES_JAR)"]
 fn cobblefurnies_counters_of_anything_else_refuse_after_a_counted_number() {
     let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
         return;
@@ -5824,6 +5850,7 @@ public final class ConnectedCounterShapes {
 /// Which check refuses a counter. A launch that refuses for want of any proved call would not show
 /// that the digest, the offset or the caller is looked at.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) and pinned pack mod jar (DECAF_COBBLEFURNIES_JAR)"]
 fn the_ladder_names_the_check_that_refuses_a_cobblefurnies_counter() {
     let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
         return;
@@ -5925,6 +5952,7 @@ public final class ShapeUtil {
 /// Without CobbleFurnies' own class file nothing is proven, whatever the code says it is: a
 /// class of that name that turns in the same way, and the same turn in the mod's own class.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn another_copy_of_the_turn_refuses_after_a_counted_number() {
     let Some(inputs) = inputs() else {
         return;
@@ -5997,6 +6025,7 @@ fn traced_vec3_probe(
 
 /// `--fabric-epoch-ladder` tells apart why a corner is unknown after a launch that refuses it.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn the_ladder_names_what_left_a_vec3_unknown_and_changes_no_answer() {
     let Some(inputs) = inputs() else {
         return;
@@ -6126,6 +6155,7 @@ fn the_ladder_names_what_left_a_vec3_unknown_and_changes_no_answer() {
 
 /// CobbleFurnies' own turns are proved with the trace on, and it has nothing to explain.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) and pinned pack mod jar (DECAF_COBBLEFURNIES_JAR)"]
 fn the_ladder_finds_no_refused_corner_in_cobblefurnies_constant_shapes() {
     let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
         return;
@@ -6166,6 +6196,7 @@ fn the_ladder_finds_no_refused_corner_in_cobblefurnies_constant_shapes() {
 /// The numbers belong to the object: every alias finds them, no other object does, and they are
 /// the very bits, however many `Vec3`s come and go.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn vec3_numbers_follow_the_object_and_its_aliases() {
     let Some(inputs) = inputs() else {
         return;
@@ -6195,6 +6226,7 @@ fn vec3_numbers_follow_the_object_and_its_aliases() {
 
 /// A `Vec3` whose numbers Decaf never had: the read counts and refuses, on each axis.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_vec3_of_unknown_origin_refuses_its_coordinates() {
     let Some(inputs) = inputs() else {
         return;
@@ -6241,6 +6273,7 @@ fn a_vec3_of_unknown_origin_refuses_its_coordinates() {
 
 /// Whatever may have written a `Vec3` takes its numbers, although the mod goes on.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_vec3_that_may_have_been_written_refuses_its_old_coordinates() {
     let Some(inputs) = inputs() else {
         return;
@@ -6316,6 +6349,7 @@ fn a_vec3_that_may_have_been_written_refuses_its_old_coordinates() {
 
 /// Only the Mixins that were read leave the model open, and only while they are all there is.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn another_vec3_mixin_or_a_late_selection_refuses_the_coordinates() {
     let Some(inputs) = inputs() else {
         return;
@@ -6408,6 +6442,7 @@ fn another_vec3_mixin_or_a_late_selection_refuses_the_coordinates() {
 /// A counted coordinate is not zero. Reconstruct a box from a consumer's two endpoints, made by a
 /// constructor Decaf does not model.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_counted_vec3_coordinate_cannot_flatten_a_box() {
     let Some(inputs) = inputs() else {
         return;
@@ -6475,6 +6510,7 @@ fn place_settings_counts(report: &Value) -> BTreeMap<String, u64> {
 /// Repurposed Structures' `NbtFeature.<clinit>`: the chain hands back the one object the mod made,
 /// and each of its calls is still counted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_mods_place_settings_chain_returns_the_settings_and_stays_counted() {
     let Some(inputs) = inputs() else {
         return;
@@ -6506,6 +6542,7 @@ fn a_mods_place_settings_chain_returns_the_settings_and_stays_counted() {
 
 /// What the settings hold is not known, and neither is what any other call or object returns.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn place_settings_refuse_what_the_counted_calls_did_not_keep() {
     let Some(inputs) = inputs() else {
         return;
@@ -6615,6 +6652,7 @@ fn template_counts(report: &Value) -> BTreeMap<String, u64> {
 /// BCLib's `new ItemStackTemplate(Items.GLASS_BOTTLE)` on the pinned surface: the item's own
 /// holder, one, and `DataComponentPatch.EMPTY` itself. Its remainder accessor is not in this test.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_mods_glass_bottle_template_keeps_its_parts() {
     let Some(inputs) = inputs() else {
         return;
@@ -6647,6 +6685,7 @@ fn a_mods_glass_bottle_template_keeps_its_parts() {
 
 /// A Mixin on the record that nobody read leaves its constructor counted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_mixin_on_the_template_leaves_its_constructor_counted() {
     let Some(inputs) = inputs() else {
         return;
@@ -6675,6 +6714,7 @@ fn a_mixin_on_the_template_leaves_its_constructor_counted() {
 /// Architectury's `RegistrarImpl.register` drops what `Registry.register` returns and its
 /// supplier reads the entry back with `getValue`. The registry alone keeps the object.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn direct_registration_preserves_java_identity_after_collection() {
     let Some(inputs) = inputs() else {
         return;
@@ -6796,6 +6836,7 @@ public class DirectProbe implements ModInitializer {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn registry_object_identity_hash_code_answers_without_advancing_file_epoch_and_block_state_stays_counted()
  {
     let Some(inputs) = inputs() else {
@@ -6915,6 +6956,7 @@ public class HashProbe implements ModInitializer {
 /// The field's canonical host value can be stored without exposing a Java codec. A stored
 /// field read, a branch join and direct observation still need an actual JVM Codec.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn data_component_registration_retains_exact_inputs_and_builder_identity() {
     let Some(mut inputs) = inputs() else {
         return;
@@ -7363,6 +7405,7 @@ public class ComponentProbe {
 /// a simulated inline task it can read permitted properties and consume a shared
 /// jar stream. Future.get publishes the result and the stream position to the caller.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn supervised_library_reads_use_the_worker_and_preserve_property_guards() {
     let Some(inputs) = inputs() else { return };
     let work = work("worker-library");
@@ -7519,6 +7562,7 @@ public final class WorkerProbe {
 /// advancing the file epoch, while keeping non-jar streams, `URL` overloads, and custom
 /// `CharsetProvider` names counted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn commons_io_to_string_decodes_jar_resources_and_counts_other_streams_and_urls() {
     let Some(inputs) = inputs() else {
         return;
@@ -7738,6 +7782,7 @@ public final class IoProbe {
 /// reads and writes and agree with `File#getAbsolutePath` / `Path#toAbsolutePath`, while
 /// parent-library reads of `user.dir` and mod writes to `user.dir` remain counted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn user_dir_matches_fabric_game_dir_and_resolves_through_vfs_while_library_reads_stay_counted() {
     let Some(inputs) = inputs() else {
         return;
@@ -7888,6 +7933,7 @@ public final class UserDirProbe {
 /// FabricTransformer only visits classes present on the selected side. Even
 /// an extension field reference must resolve the owner before the field.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn dedicated_server_ignores_a_tweaker_for_the_absent_recipe_category() {
     let Some(inputs) = inputs() else { return };
     let work = work("recipe-category");
@@ -7948,6 +7994,7 @@ public class SideRecipes {
 /// Reader.java runs the pinned Loader visitor itself. A stub is a field,
 /// not an initialized entry in the enum's values array.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn recipe_book_extension_without_a_mixin_only_adds_a_stub() {
     let Some(inputs) = inputs() else { return };
     let work = work("recipe-stub");
@@ -8018,6 +8065,7 @@ public class Cook {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn class_for_name_initializes_resource_keys_before_the_next_factory() {
     let Some(inputs) = inputs() else { return };
     let work = work("resource-key-reflection");
@@ -8083,21 +8131,25 @@ public class Noises {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn resource_keys_retain_their_identifiers_only_while_live() {
     run_key_fixture("ResourceKeyLifetime", "main");
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn static_identifier_registration_keeps_the_first_key_location() {
     run_key_fixture("StaticIdentifierRegistration", "main");
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn reflective_key_owners_cross_bootstrap_only_with_live_generations() {
     run_key_fixture("KeyOwnerBootstrap", "preLaunch,main");
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn resource_keys_cross_bootstrap_only_if_still_live() {
     run_key_fixture("ResourceKeyBootstrap", "preLaunch,main");
 }

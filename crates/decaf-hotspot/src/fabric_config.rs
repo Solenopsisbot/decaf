@@ -543,9 +543,14 @@ mod tests {
 
     /// Needs the real client jar, which is never committed (`DECAF_FABRIC_CLIENT_JAR`).
     #[test]
+    #[ignore = "requires local Minecraft client jar (DECAF_FABRIC_CLIENT_JAR)"]
     fn the_client_jar_gives_its_structure_sets_and_no_other_bytes() {
         let Some(path) = std::env::var_os("DECAF_FABRIC_CLIENT_JAR") else {
-            eprintln!("skipped: needs DECAF_FABRIC_CLIENT_JAR");
+            crate::test_skip::skip_missing(
+                "the_client_jar_gives_its_structure_sets_and_no_other_bytes",
+                "needs DECAF_FABRIC_CLIENT_JAR",
+                &[],
+            );
             return;
         };
         let input = ClientVersion::read(path.to_str().unwrap()).unwrap();
@@ -562,9 +567,14 @@ mod tests {
 
     /// Needs the real client jar, as above.
     #[test]
+    #[ignore = "requires local Minecraft client jar (DECAF_FABRIC_CLIENT_JAR)"]
     fn the_client_jar_gives_the_default_language_after_its_deprecations() {
         let Some(path) = std::env::var_os("DECAF_FABRIC_CLIENT_JAR") else {
-            eprintln!("skipped: needs DECAF_FABRIC_CLIENT_JAR");
+            crate::test_skip::skip_missing(
+                "the_client_jar_gives_the_default_language_after_its_deprecations",
+                "needs DECAF_FABRIC_CLIENT_JAR",
+                &[],
+            );
             return;
         };
         let input = ClientVersion::read(path.to_str().unwrap()).unwrap();

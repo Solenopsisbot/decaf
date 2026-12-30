@@ -17120,11 +17120,13 @@ mod upcall_allocation_floor_tests {
     /// A shim constructor leaves a row in the resident heap. Collecting it must not
     /// make the next model allocation look like a collected Java object (WorldWeaver).
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn fresh_builder_after_collecting_java_objects() {
         after_collection("fresh_builder_after_collecting_java_objects", false);
     }
 
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn same_class_allocations_after_collection_do_not_alias() {
         after_collection("same_class_allocations_after_collection_do_not_alias", true);
     }
@@ -17137,15 +17139,18 @@ mod upcall_allocation_floor_tests {
             std::env::var("DECAF_MODMETA_SHIMS"),
             std::env::var("DECAF_FABRIC_CP"),
         ) else {
-            assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-            eprintln!("skipped: needs the production Fabric shims and runtime");
+            crate::test_skip::skip_missing(
+                test,
+                "needs DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP",
+                &["DECAF_REQUIRE_MODMETA"],
+            );
             return;
         };
         // One HotSpot VM per process.
         if std::env::var_os("DECAF_BUILDER_CHILD").is_none() {
             let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
             let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
+                .args(["--exact", &name, "--include-ignored", "--nocapture"])
                 .env("DECAF_BUILDER_CHILD", "1")
                 .output()
                 .unwrap();

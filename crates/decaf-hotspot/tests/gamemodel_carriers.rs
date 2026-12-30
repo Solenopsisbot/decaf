@@ -3758,16 +3758,11 @@ fn real_libs_dir() -> Option<PathBuf> {
     if required.iter().all(|name| dir.join(name).is_file()) {
         return Some(dir);
     }
-    if std::env::var_os("DECAF_REQUIRE_MIXIN").is_some() {
-        panic!(
-            "DECAF_REQUIRE_MIXIN is set but required real library jars are missing from {}",
-            dir.display()
-        );
-    }
-    eprintln!(
-        "skipped: required real library jars missing from {}",
+    let note = format!(
+        "required real library jars missing from {} (datafixerupper, gson, guava, commons-lang3)",
         dir.display()
     );
+    decaf_hotspot::test_skip::skip_missing("real_libs_dir", &note, &["DECAF_REQUIRE_MIXIN"]);
     None
 }
 
@@ -6273,10 +6268,14 @@ public class PhCheck {{
 /// The real class tweaker must already provide a counted PUTSTATIC. Neither
 /// an ordinary write nor use of the unmodeled field gains any authority.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_tag_mapping_requires_mutable_tweaker_and_opaque_write() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -6435,10 +6434,14 @@ public class TagMapping {{
 /// A name derived from a pair of real field suppliers is never exposed.
 /// The anonymous codec must have a single capture and a pure guarded name.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_blockstate_pair_mapping_requires_a_guarded_name() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -6593,10 +6596,14 @@ public class PairMapping {{
 /// A pinned, non-capturing set copy and the empty Set.of() singleton cannot
 /// reach a UUID element. Exercise the actual parent JSON encoder and field.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_uuid_set_encodes_only_the_empty_json_default() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -6731,10 +6738,14 @@ public class UuidSet {{
 /// ListCodec.xmap keeps its two captures alive without supplying a name.
 /// Static registration is counted. An actual observation must still fail.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_uuid_list_mapping_registers_without_forcing_a_name() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -6918,10 +6929,14 @@ public class UuidLists {{
 /// Match 26.3 ExtraCodecs.converter(JsonOps.INSTANCE), including both
 /// Dynamic conversions, validation timing, and the original name callback.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn pinned_json_converter_runs_the_original_dfu_pipeline() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -7036,10 +7051,14 @@ public class JsonFields {{
 /// read those names back. A tag, air and a name that is not vanilla keep the refusal. This test
 /// needs the full pinned surface.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn vanilla_items_pass_the_ingredient_and_registry_codecs() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -7174,10 +7193,14 @@ public class ItemCodecs {{
 /// that exact reference, while observations, conversions and shim arguments
 /// keep the original #705 refusal. This test needs the full pinned surface.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_codec_fields_support_lazy_dfu_registration_only() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -7566,10 +7589,14 @@ public class CodecFields {{
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_registry_codec_fields_keep_unread_leaves() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -7936,10 +7963,14 @@ public class CodecFields {{
 /// The inherited helper builds a fresh product for registration. Its original
 /// counted operation remains the sole charge when DFU later observes a field.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_uniform_loot_fields_register_fresh_builders_and_refuse_data() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -8302,10 +8333,14 @@ public class LootFields {{
 /// The game's structure helper returns one final builder. Registration may
 /// compose it, but every observation refuses against the counted helper.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_structure_settings_codec_registers_fresh_builder_and_refuses_data() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -8463,10 +8498,14 @@ public class SettingsBuilder {{
 /// Both unknown inputs and the default-valued registration count separately.
 /// Even an absent input would read a counted fallback, so it must refuse.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_float_defaults_are_getter_registrations_only() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -8605,10 +8644,14 @@ public class FloatFields {{
 /// `ShapedRecipePattern.MAP_CODEC` with the final `forGetter`. Each read counts. Keys, names and
 /// data still refuse, naming the field.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_shaped_recipe_map_codecs_register_only_their_final_getter() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -8749,10 +8792,14 @@ public class ShapedRecipeFields {{
 /// StructureSettings.CODEC is a stateful MapCodec. Its sole final method
 /// just captures the getter. Unlisted MapCodec fields still refuse on read.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_structure_settings_map_codec_registers_only_its_final_getter() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -8904,10 +8951,14 @@ public class StructureSettingsField {{
 /// Both the source and each eager mapping count. A result can be retained
 /// and registered, while its name and all leaf operations stay unknown.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_compound_mappings_hold_callbacks_and_refuse_observations() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -9088,10 +9139,14 @@ public class CompoundMappings {{
 /// `ItemStack.OPTIONAL_CODEC.xmap(..)` (Traveler's Backpack's attachment codec). The read and
 /// the mapping count apart, neither function runs, and no name or stack data is answered.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_optional_stack_mapping_holds_callbacks_and_refuses_observations() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -9211,10 +9266,14 @@ public class StackMappings {{
 /// The pinned Fabric attachment builder stores the exact DFU reference. Both
 /// producing calls still count and no data conversion or callback may run.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn pinned_fabric_attachment_keeps_counted_mapping_and_registration_identity() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -9591,10 +9650,14 @@ public class AttachmentMapping {{
 /// A sealed Holder may be retained in a mod record, with no claim about
 /// which implementation, registry key or value the counted field holds.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn pinned_sealed_holder_placeholder_preserves_counts_and_refuses_observation() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -9770,10 +9833,14 @@ public class HolderStorage {{
 /// bundle-api 5.0.0 (nested in Runes 1.3.2) locks the loot map and writes one row to it. The
 /// lock and the write have an outcome without the map's contents. Nothing else does.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn container_manipulators_take_a_lock_and_counted_writes_only() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -9953,10 +10020,14 @@ public class Manipulators {{
 /// another: it built a `BlockItem` for the block, has the map, or registered an item whose class
 /// writes rows of its own.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_vanilla_block_answers_its_item_until_a_mod_may_have_replaced_it() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -10089,10 +10160,14 @@ public class AsItem {{
 /// `defaultMapColor()` of a vanilla block and the two colors of a `DyeColor` are the `MapColor`
 /// constants. A log's color is its state's.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn vanilla_map_colors_are_the_constants_objects() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -10176,10 +10251,14 @@ public class Colors {{
 /// reads it through a class tweaker, keeps it and casts it back. A builder that was given another
 /// one, and a call of the function, are counted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_block_builders_first_loot_function_is_one_object() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -10309,10 +10388,14 @@ public class Drops {{
 /// Each `ArmorMaterials` constant is one real record holding what `ArmorMaterials.<clinit>` gave
 /// it: Wover's armor tiers copy the values into materials of their own.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn vanilla_armor_materials_are_one_record_each_with_their_values() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -10401,10 +10484,14 @@ public class Materials {
 /// A mod's set types and wood types, from Fabric API's builders and the game's constructors, are
 /// real records of what the mod gave: Better End and Wover copy a vanilla type under a new name.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn mod_made_wood_types_keep_what_the_mod_gave_them() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -10541,10 +10628,14 @@ public class Woods {{
 /// The `ColorCollection` constants of `Items` hold the items of the registry, one record each:
 /// Farmer's Delight, Better Nether and Traveler's Backpack read `Items.DYE` while they start.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn vanilla_item_colors_are_the_registry_items() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -10611,10 +10702,14 @@ public class Dyes {{
 /// `Field.get` of a game constant is the mod's own read of it: the same value, and the same count
 /// and refusal when the value is not known.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_reflective_read_of_a_game_constant_is_the_direct_read() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -10700,10 +10795,14 @@ public class Reflected {{
 /// Wover's marker blocks put their own item in `Item.BY_BLOCK`. The map is a counted read, and
 /// only a mod's own row can be written to it.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_block_item_files_itself_under_its_own_block_only() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -10862,10 +10961,14 @@ public class ByBlock {{
 /// Only the pinned Fabric field yields an EnumCodec. Exercise the same DFU
 /// interface calls a registration makes, then cross the shim boundary.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn direction_codec_field_and_list_use_the_pinned_enum_codec() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -10964,10 +11067,14 @@ public class DirectionCodec {{
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn pinned_registry_by_name_creates_fresh_codecs_and_counts_data_use() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -11090,10 +11197,14 @@ public class RegistryCodec {{
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn pinned_tag_codec_round_trips_plain_identifiers() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -11178,10 +11289,14 @@ public class TagCodec {
 /// Pinned enum ordinals exercise both the JVM lookup and the existing host's
 /// idMapper/composite/map handles. No callback should run at codec construction.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn pinned_ordinal_stream_codecs_and_counted_inputs() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -11623,10 +11738,14 @@ public class OrdinalCodecs {{
 /// the result can reach `ConsumeEffect.Type`. That constructor, its accessors and every wire
 /// operation stay counted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn pinned_tag_stream_codec_reaches_a_counted_consume_effect_type() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -11765,10 +11884,14 @@ public class TagStreams {{
 /// `dispatch(..)`, a wrapping codec, a collection, `map` and `composite`. The defaults run on
 /// the mod's own object, which the built codec keeps.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_mods_own_stream_codec_casts_and_dispatches() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -11889,10 +12012,14 @@ public class OwnCodec {{
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn pinned_or_compressed_keeps_the_anonymous_codec_and_counts_observations() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -11994,10 +12121,14 @@ public class CompressedCodec {{
 /// An unresolved lookup is a real #705 placeholder. Only the integer resolver
 /// can retain this particular argument without evaluating it.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_enum_lookup_is_deferred_only_as_a_resolver_capture() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -12171,10 +12302,14 @@ public class CountedLookup {{
 /// Pinned 26.3 shim bodies. A fresh record holds two interned keys. Its
 /// factories and accessors do not register anything on their own.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn pinned_block_item_id_holds_the_original_keys_and_registers_each_component() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -17879,10 +18014,14 @@ fn codecs_r5_overridden_method_reference_observations() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn fresh_enum_codec_optional_requires_a_verified_receiver() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -18204,10 +18343,14 @@ public class EnumFields {{
 /// Cristel Lib's bootstrap callback parses `config_type` with a codec from
 /// `StringRepresentable.fromEnum` over its own enum. The fixture's `main` holds on the real game.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn fresh_enum_codec_reads_the_mods_own_enum() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -18292,10 +18435,14 @@ fn fresh_enum_codec_reads_the_mods_own_enum() {
 /// `GsonHelper.getAsString`, inside a DFU decode, and its config step reads structure sets with
 /// the object and array members. The fixture's `main` holds on the real game.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn gson_helper_reads_the_mods_own_tree() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -18391,10 +18538,14 @@ fn gson_helper_reads_the_mods_own_tree() {
     assert!(hotspot_counts(&report).is_empty(), "{report}");
 }
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn pinned_json_converter_preserves_prefix_and_record_identity() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -18596,10 +18747,14 @@ public class Converter {{
     }
 }
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_weighted_spawns_only_permit_a_record_getter() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -18764,6 +18919,7 @@ public class SpawnWeights {{
 /// VillagersPlus' `OreVeinProcessor.CODEC` (26.3-4.1.0): `WeightedList.codec(BlockState.CODEC)`
 /// as a required record field. Both reads stay counted and only `fieldOf` accepts the result.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_weighted_block_states_only_permit_a_required_field() {
     let list = "WeightedList#codec(Lcom/mojang/serialization/Codec;)";
     let leaf = "BlockState#CODEC";
@@ -18886,6 +19042,7 @@ fn counted_weighted_block_states_only_permit_a_required_field() {
 /// Athena's `ModelConnectionCondition$State.<clinit>` (4.8.0): the empty predicate is the game's
 /// own value, and the predicate codec's read is the one count.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn empty_state_predicates_are_exact_defaults_for_their_counted_codec() {
     const BUILDER: &str =
         "net.minecraft.advancements.predicates.StatePropertiesPredicate.Builder.properties()";
@@ -19001,6 +19158,7 @@ fn empty_state_predicates_are_exact_defaults_for_their_counted_codec() {
 /// `EntityTypeTest.forClass` is the game's own value, so a typed array takes it. What is not
 /// modelled still counts, and its placeholder is still refused by the array.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn entity_type_tests_for_a_class_are_exact_and_the_rest_count() {
     const TEST: &str = "net.minecraft.world.level.entity.EntityTypeTest";
     const ENEMY: &str = "net.minecraft.world.entity.monster.Enemy";
@@ -19091,6 +19249,7 @@ fn entity_type_tests_for_a_class_are_exact_and_the_rest_count() {
 /// registration is not delivered and counts. A serializer over an unknown codec, or on another
 /// surface, stays a counted placeholder that refuses its first use.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn value_type_serializers_are_the_games_lambda_and_their_registration_counts() {
     const SYNCHER: &str = "net.minecraft.network.syncher";
     const STREAM: &str = "net.minecraft.network.codec.StreamCodec";
@@ -19217,6 +19376,7 @@ fn value_type_serializers_are_the_games_lambda_and_their_registration_counts() {
 /// Athena's `MultiVariantBlockModel.<clinit>` (4.8.0): the factory, the unknown name and the
 /// mapping each count, and the mapped codec can only be stored.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_nonempty_weighted_codec_only_maps_beside_its_own_element() {
     let list = "WeightedList#nonEmptyCodec(Lcom/mojang/serialization/MapCodec;)";
     let xmap = "com/mojang/serialization/Codec#xmap(";
@@ -19349,6 +19509,7 @@ fn counted_nonempty_weighted_codec_only_maps_beside_its_own_element() {
 /// LeavesBeGone's `ModRegistry.<clinit>` (26.3.0): `Unit.CODEC.orElse(Unit.INSTANCE)` as an
 /// attachment's codec. The read counts and nothing else of the field is known.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_unit_codec_only_takes_a_default_value() {
     let unit = "net/minecraft/util/Unit#CODEC";
     let patch = "DataComponentPatch#CODEC";
@@ -19480,8 +19641,11 @@ fn assert_registration(
 
 fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -> Value, &Path)) {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -19552,6 +19716,7 @@ public class CodecFields {{
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn custom_stat_type_is_static_and_the_cache_lookup_counts() {
     registration_probe("custom-stat", |launch, facts| {
         let custom = launch(
@@ -19580,6 +19745,7 @@ fn custom_stat_type_is_static_and_the_cache_lookup_counts() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn rgb_color_alternative_formats_both_operands_with_dfu() {
     registration_probe("rgb-color", |launch, facts| {
         let result = launch(
@@ -19610,6 +19776,7 @@ fn rgb_color_alternative_formats_both_operands_with_dfu() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn dye_codec_is_a_distinct_pinned_enum_with_lazy_fields() {
     registration_probe("dye-codec", |launch, facts| {
         let result = launch(
@@ -19702,6 +19869,7 @@ const DYE_SHELL: &str = r#"
 /// Naturalist's snail shell: `component(CUSTOM_DATA, SnailShellBlock.colorData(DyeColor.BROWN))`,
 /// whose tag holds the dye's id, in a launch where a counted call has answered a number.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
     registration_probe("dye-id-data", |launch, facts| {
         let count = |report: &Value, member: &str| -> usize {
@@ -19769,6 +19937,7 @@ fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
 /// A mod thread's made-up number may come before a mod's `putInt` or after it, so the report says
 /// when one was left to the host for that alone. A constant is kept either way.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_mod_threads_number_is_named_when_it_ends_a_tags_numbers() {
     registration_probe("dye-id-thread", |launch, facts| {
         for (case, left) in [("brown", 0), ("shifted", 1)] {
@@ -19799,6 +19968,7 @@ fn a_mod_threads_number_is_named_when_it_ends_a_tags_numbers() {
 /// FriendsAndFoes' `registerBeehive`: `component(BLOCK_STATE, EMPTY.with(HONEY_LEVEL, 0))`, in a
 /// launch where a counted call has answered a number.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_beehive_items_literal_honey_level_is_a_block_state_component() {
     // `DyeColor.getTextColor` is not modelled. Its refusal is caught in a method of its own, as a
     // handler ends what `StateLiterals` follows in the method it is in.
@@ -19934,6 +20104,7 @@ fn a_beehive_items_literal_honey_level_is_a_block_state_component() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn loot_table_key_uses_resource_key_registration_defaults() {
     registration_probe("loot-key", |launch, facts| {
         let result = launch(
@@ -19960,6 +20131,7 @@ fn loot_table_key_uses_resource_key_registration_defaults() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn loot_condition_list_defers_its_element() {
     registration_probe("condition-list", |launch, facts| {
         let result = launch(
@@ -20000,6 +20172,7 @@ fn loot_condition_list_defers_its_element() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn registration_pairs_only_allow_getter_capture() {
     registration_probe("registration-defaults", |launch, facts| {
         let pairs = launch(
@@ -20056,6 +20229,7 @@ fn registration_pairs_only_allow_getter_capture() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn processor_list_name_matches_dfu_composition() {
     registration_probe("processor-name", |launch, facts| {
         let processor = launch(
@@ -20087,6 +20261,7 @@ fn processor_list_name_matches_dfu_composition() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn empty_component_patch_and_spreading_placement_keep_lazy_defaults() {
     registration_probe("patch-spreading", |launch, facts| {
         let patch = launch(
@@ -20173,10 +20348,14 @@ fn empty_component_patch_and_spreading_placement_keep_lazy_defaults() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn registry_leaf_names_follow_the_live_dfu_wrappers() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -20290,6 +20469,7 @@ public class CodecFields {{
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn vector3f_alternative_keeps_the_original_dfu_name() {
     registration_probe("vector-codec", |launch, facts| {
         let result = launch(
@@ -20317,6 +20497,7 @@ fn vector3f_alternative_keeps_the_original_dfu_name() {
 /// Athena, Jade, MRU and Lost Cities declare records over these fields. Each read counts and
 /// each `Codec.validate` or `xmap` on `Material.CODEC` counts under the DFU mapping it runs.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn client_codec_constants_admit_only_their_declarations() {
     const MATERIAL: &str = "net.minecraft.client.resources.model.sprite.Material.CODEC";
     const VEC2: &str = "net.minecraft.world.phys.Vec2.CODEC";
@@ -20536,6 +20717,7 @@ fn client_codec_constants_admit_only_their_declarations() {
 /// and the constant. The read counts, an absent field gives that constant, and anything that
 /// needs the codec's name or data still refuses.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn heightmap_codec_admits_a_captured_default() {
     const TYPES: &str = "net.minecraft.world.level.levelgen.Heightmap.Types";
     const STRUCTURE: &str = "net.minecraft.world.level.levelgen.structure.Structure";
@@ -20670,6 +20852,7 @@ fn heightmap_codec_admits_a_captured_default() {
 /// Lithostitched and Tectonic declare records over these fields. Each read counts, and only
 /// DFU's lazy constructors can hold the unknown codec.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn worldgen_codec_constants_admit_only_their_declarations() {
     const BIOMES: &str = "net.minecraft.world.level.biome.Biome.LIST_CODEC";
     const BIOME: &str = "net.minecraft.world.level.biome.Biome.CODEC";
@@ -20801,6 +20984,7 @@ fn worldgen_codec_constants_admit_only_their_declarations() {
 /// `StructurePoolElement.CODEC`. Each read counts, and only DFU's lazy constructors can hold the
 /// unknown codec. No Mixin is selected here. The gate's own tests cover C2ME's.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn pool_element_codec_admits_only_its_lazy_declarations() {
     const ELEMENT: &str =
         "net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement.CODEC";
@@ -20872,6 +21056,7 @@ fn pool_element_codec_admits_only_its_lazy_declarations() {
 /// as a list, once optional and twice as a field. Each read counts, and only DFU's lazy
 /// constructors can hold the unknown codec. No Mixin is selected here.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn slot_display_codec_admits_only_its_lazy_declarations() {
     const SLOT: &str = "net.minecraft.world.item.crafting.display.SlotDisplay";
     let member = "crafting/display/SlotDisplay#CODEC";
@@ -20949,6 +21134,7 @@ fn slot_display_codec_admits_only_its_lazy_declarations() {
 /// count. The result only allows `forGetter`. Another default or another codec refuses. No Mixin is
 /// selected here.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn slot_display_optional_defaults_only_to_any_fuel() {
     const SLOT: &str = "net.minecraft.world.item.crafting.display.SlotDisplay";
     let codec = "crafting/display/SlotDisplay#CODEC";
@@ -21063,6 +21249,7 @@ fn slot_display_optional_defaults_only_to_any_fuel() {
 /// beside the counted pattern and display codecs (JEI's result codec is left out). Each read
 /// counts, and only DFU's lazy constructors can hold the unknown codec. No Mixin is selected here.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn crafting_category_codec_admits_only_its_lazy_declarations() {
     const CATEGORY: &str = "net.minecraft.world.item.crafting.CraftingBookCategory";
     const PATTERN: &str = "net.minecraft.world.item.crafting.ShapedRecipePattern";
@@ -21146,6 +21333,7 @@ fn crafting_category_codec_admits_only_its_lazy_declarations() {
 /// `Codec.list` and `Codec.dispatchedMap` store theirs, so those two fields need no permission.
 /// No Mixin is selected here. The gate's own tests cover the pack's.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn modifier_codec_constants_admit_only_their_declarations() {
     const ALIAS: &str =
         "net.minecraft.world.level.levelgen.structure.pools.alias.PoolAliasBinding.CODEC";
@@ -21303,6 +21491,7 @@ fn modifier_codec_constants_admit_only_their_declarations() {
 /// DFU's own for the graph `ExtraCodecs.intervalCodec` builds, with that method's `Pair::of`
 /// identity put in. The read and each call count, and no data is ever converted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn inclusive_range_codecs_reach_only_their_name_and_an_alternative() {
     const INT: &str = "net.minecraft.util.InclusiveRange.INT";
     let field = "net/minecraft/util/InclusiveRange#INT";
@@ -21455,6 +21644,7 @@ fn inclusive_range_codecs_reach_only_their_name_and_an_alternative() {
 /// `ExtraCodecs.compactListCodec` over a record codec of its own and over `Identifier.CODEC`. The
 /// result is DFU's own codec, so nothing counts. The element is asked what the game asks, in order.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn compact_list_codecs_are_exact_over_a_known_element() {
     const COMPACT: &str = "net.minecraft.util.ExtraCodecs.compactListCodec";
     registration_probe("compact-list", |launch, facts| {
@@ -21550,6 +21740,7 @@ fn compact_list_codecs_are_exact_over_a_known_element() {
 /// as two record fields, one with a default. The read and the call both count, and only
 /// `fieldOf(String)` accepts the result.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_compact_lists_only_permit_a_required_field_of_the_processor_codec() {
     const COMPACT: &str = "net.minecraft.util.ExtraCodecs.compactListCodec";
     let call = "util/ExtraCodecs#compactListCodec(Lcom/mojang/serialization/Codec;)";
@@ -21676,6 +21867,7 @@ fn counted_compact_lists_only_permit_a_required_field_of_the_processor_codec() {
 /// placeholder takes only DFU's lazy wrappers, exactly as `Timeline.CODEC` does; its name, its data
 /// and every mapping stay refused, and so do the element overload and unpinned facts.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_fixed_holder_fields() {
     const HOLDER: &str = "net.minecraft.core.registries.codec.RegistryCodecs.holder";
     const KEY: &str = "(net.minecraft.resources.ResourceKey) null";
@@ -21855,6 +22047,7 @@ fn counted_fixed_holder_fields() {
 /// `EnchantmentValueEffect.CODEC`, as a list. The read and the call both count. DFU's three
 /// registration wrappers hold the result, and nothing names it or reads data through it.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_conditional_effect_codec_is_only_wrapped() {
     const CODEC: &str = "net.minecraft.world.item.enchantment.ConditionalEffect.codec";
     const VALUE: &str = "net.minecraft.world.item.enchantment.effects.EnchantmentValueEffect.CODEC";
@@ -21925,6 +22118,7 @@ fn a_conditional_effect_codec_is_only_wrapped() {
 /// Better Archeology's recipe: `SingleItemRecipe.simpleMapCodec` over a factory of the mod, stored
 /// in a `RecipeSerializer`. The factory does not run, and nothing reads through the codec.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_simple_recipe_codec_is_only_stored() {
     const RECIPE: &str = "net.minecraft.world.item.crafting.SingleItemRecipe";
     let call = "crafting/SingleItemRecipe#simpleMapCodec(";
@@ -21985,6 +22179,7 @@ fn a_simple_recipe_codec_is_only_stored() {
 /// `PlacedFeature.LIST_CODEC` as two required record fields. Each read and each call counts, and
 /// only `fieldOf(String)` accepts the result.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_nonempty_holder_sets_only_permit_a_required_field_of_the_placed_feature_codec() {
     const CHECK: &str = "net.minecraft.util.ExtraCodecs.nonEmptyHolderSet";
     let call = "util/ExtraCodecs#nonEmptyHolderSet(Lcom/mojang/serialization/Codec;)";
@@ -22121,6 +22316,7 @@ fn counted_nonempty_holder_sets_only_permit_a_required_field_of_the_placed_featu
 /// `Biome.CODEC.fieldOf("biome")` as a required record field. The read and the call both count,
 /// and only `fieldOf` accepts the result.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn counted_climate_lists_only_permit_a_required_field_of_the_biome_codec() {
     let list = "Climate$ParameterList#codec(Lcom/mojang/serialization/MapCodec;)";
     let leaf = "biome/Biome#CODEC";
@@ -22285,6 +22481,7 @@ fn counted_climate_lists_only_permit_a_required_field_of_the_biome_codec() {
 /// `Material.CODEC` and of its two counted mappings. The expected text is DFU's own for the graph
 /// `Material.<clinit>` builds, with the record constructor's lambda identity put in.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn material_codec_names_reach_only_enclosing_dfu_codecs() {
     const MATERIAL: &str = "net.minecraft.client.resources.model.sprite.Material.CODEC";
     registration_probe("material-names", |launch, facts| {
@@ -22365,6 +22562,7 @@ fn material_codec_names_reach_only_enclosing_dfu_codecs() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn nested_structure_set_names_and_holder_set_capture() {
     registration_probe("structure-set", |launch, facts| {
         let result = launch(
@@ -22419,6 +22617,7 @@ fn nested_structure_set_names_and_holder_set_capture() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn global_pos_shares_its_pinned_record_and_builder_input() {
     registration_probe("global-position", |launch, facts| {
         let result = launch(
@@ -22446,6 +22645,7 @@ fn global_pos_shares_its_pinned_record_and_builder_input() {
 /// their own, and Farmer's Delight's skillet maps `CuboidItemModelWrapper.Unbaked.MAP_CODEC`. DFU
 /// builds both without looking into the field. Its data and its name are still counted and refused.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn client_model_record_codecs_build_a_mods_own_codec() {
     const STATE: &str =
         "net.minecraft.client.renderer.block.dispatch.Variant.SimpleModelState.MAP_CODEC";
@@ -22582,6 +22782,7 @@ fn client_model_record_codecs_build_a_mods_own_codec() {
 /// inline in a record of its own while its client entrypoint runs. DFU builds that without looking
 /// into the field. The field's data and name are still counted and refused, as is `Variant.CODEC`.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn variant_map_codec_builds_a_mods_own_codec() {
     const VARIANT: &str = "net.minecraft.client.renderer.block.dispatch.Variant";
     const MEMBER: &str = "dispatch/Variant#MAP_CODEC";
@@ -22667,6 +22868,7 @@ fn variant_map_codec_builds_a_mods_own_codec() {
 /// each of its tint sources an `ExtraCodecs.ARGB_COLOR_CODEC`. Both are DFU's own graphs, so DFU's
 /// part of them answers. The mapper's contents and the vector form are still counted and refused.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn item_tint_codecs_build_a_mods_own_codecs() {
     const TINTS: &str = "net.minecraft.client.color.item.ItemTintSources.CODEC";
     const ARGB: &str = "net.minecraft.util.ExtraCodecs.ARGB_COLOR_CODEC";
@@ -22768,6 +22970,7 @@ fn item_tint_codecs_build_a_mods_own_codecs() {
 /// The field is Fabric's record codec, whose structure DFU handles. A fluid lookup, a patch
 /// conversion and an encode are still counted and refused.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn fluid_variant_codec_is_the_transfer_apis_record() {
     registration_probe("fluid-variant", |launch, facts| {
         let result = launch(
@@ -22860,6 +23063,7 @@ fn fluid_variant_codec_is_the_transfer_apis_record() {
 /// counts nothing and runs no callback. Wire operations, an unpinned surface and a field without
 /// a proof still count.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn static_stream_codecs_take_an_applied_operation() {
     const CODECS: &str = r#"
         final class Shapes {
@@ -23006,6 +23210,7 @@ fn static_stream_codecs_take_an_applied_operation() {
 /// another, given to `DataComponentType.Builder`. Building it counts nothing. Wire operations and
 /// an unpinned surface still count.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn fluid_variant_packet_codec_reaches_a_component_builder() {
     const RECORDS: &str = r#"
         record Held(net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant variant, long amount) {}
@@ -23089,6 +23294,7 @@ fn fluid_variant_packet_codec_reaches_a_component_builder() {
 /// `ByteBufCodecs.fromCodec`, and a pair codec over `ItemStack.OPTIONAL_CODEC`. A stored codec,
 /// a read back one, wire operations and an unpinned surface still count.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn container_and_tag_codecs_reach_component_builders() {
     const CONTENTS: &str = "net.minecraft.world.item.component.ItemContainerContents";
     const TYPE: &str = "net.minecraft.core.component.DataComponentType";
@@ -23243,10 +23449,14 @@ fn container_and_tag_codecs_reach_component_builders() {
 /// streams give the snapshot's bytes, and any other caller, selector, firing or row is refused.
 /// With `DECAF_BETTER_COMBAT_JAR` the class of Better Combat 3.2.2 must be the pinned one.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn better_combats_weapon_files_are_listed_for_its_own_call_only() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -23302,10 +23512,14 @@ fn better_combats_weapon_files_are_listed_for_its_own_call_only() {
 /// `DECAF_ADVANCED_NETHERITE_JAR` it reads Advanced Netherite 2.4.4's own classes too, and
 /// compares each pickaxe with the mod's config.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_mods_mining_speed_is_measured_from_its_own_override() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "gamemodel_carriers",
+            "needs DECAF_MODMETA_SHIMS (production Fabric shims)",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
@@ -23390,6 +23604,7 @@ fn a_mods_mining_speed_is_measured_from_its_own_override() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn the_empty_bees_record_is_the_same_across_repeated_reads() {
     registration_probe("empty-bees", |launch, facts| {
         let body = r#"

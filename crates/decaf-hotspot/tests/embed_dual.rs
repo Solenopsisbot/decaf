@@ -117,6 +117,7 @@ fn dual_jar(work: &Path, inputs: &Inputs) -> PathBuf {
 
 /// See the module docs.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_neoforge_only_mixin_config_is_nobodys_on_a_fabric_launch() {
     let Some(inputs) = inputs() else { return };
     let work = work("embed-dual-ri4");

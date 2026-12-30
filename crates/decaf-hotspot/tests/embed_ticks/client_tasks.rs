@@ -122,13 +122,14 @@ fn hand_over(session: &mut Session) -> (Vec<(String, usize)>, usize) {
 
 /// HotSpot permits one VM per process, so the case runs in a child of its own.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn entrypoint_tasks_stay_pending_until_one_ordered_drain() {
     const TEST: &str = "client_tasks::entrypoint_tasks_stay_pending_until_one_ordered_drain";
     const CHILD: &str = "DECAF_TEST_CLIENT_TASKS";
     let Some(inputs) = inputs() else { return };
     if std::env::var_os(CHILD).is_none() {
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
+            .args(["--exact", TEST, "--nocapture", "--include-ignored"])
             .env(CHILD, "1")
             .output()
             .unwrap();
@@ -202,6 +203,7 @@ fn undrained() -> Value {
 
 /// `run` has no client tick: it reports the four tasks, counts each and is not clean.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn run_reports_the_tasks_it_cannot_drain() {
     let Some(inputs) = inputs() else { return };
     let work = tempfile::tempdir().unwrap();
@@ -238,6 +240,7 @@ fn run_reports_the_tasks_it_cannot_drain() {
 
 /// `ticks` runs server ticks only, and says the same.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn ticks_reports_the_tasks_it_cannot_drain() {
     let Some(inputs) = inputs() else { return };
     let work = tempfile::tempdir().unwrap();

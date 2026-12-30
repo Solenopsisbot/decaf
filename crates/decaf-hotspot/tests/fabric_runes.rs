@@ -27,7 +27,11 @@ fn runes_registers_its_menu_block_and_items() {
         std::env::var_os("RUNES_JAR"),
         std::env::var("DECAF_FABRIC_CP").ok(),
     ) else {
-        eprintln!("skipped: RUNES_JAR and DECAF_FABRIC_CP are unset");
+        decaf_hotspot::test_skip::skip_missing(
+            "runes_registers_its_menu_block_and_items",
+            "RUNES_JAR and DECAF_FABRIC_CP are unset",
+            &[],
+        );
         return;
     };
     let shims = std::path::PathBuf::from(

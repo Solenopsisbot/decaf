@@ -27,13 +27,10 @@ pub fn inputs() -> Option<Inputs> {
     let cp = std::env::var("DECAF_FABRIC_CP").ok();
     let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").ok();
     let (Some(shims), Some(cp), Some(resolver)) = (shims, cp, resolver) else {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_MODMETA").is_none(),
-            "DECAF_REQUIRE_MODMETA is set but DECAF_MODMETA_SHIMS, DECAF_FABRIC_CP or \
-             DECAF_FABRIC_RESOLVER_CP is not"
-        );
-        eprintln!(
-            "skipped: needs DECAF_MODMETA_SHIMS, DECAF_FABRIC_CP and DECAF_FABRIC_RESOLVER_CP"
+        decaf_hotspot::test_skip::skip_missing(
+            "dual::inputs",
+            "needs DECAF_MODMETA_SHIMS, DECAF_FABRIC_CP and DECAF_FABRIC_RESOLVER_CP",
+            &["DECAF_REQUIRE_MODMETA"],
         );
         return None;
     };

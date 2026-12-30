@@ -381,13 +381,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn live_server_objects_keep_java_identity() {
         let (Ok(shims), Ok(cp)) = (
             std::env::var("DECAF_MODMETA_SHIMS"),
             std::env::var("DECAF_FABRIC_CP"),
         ) else {
-            assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-            eprintln!("skipped: needs production Fabric shims and runtime");
+            crate::test_skip::skip_missing(
+                "live_server_objects_keep_java_identity",
+                "needs DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP",
+                &["DECAF_REQUIRE_MODMETA"],
+            );
             return;
         };
         if std::env::var_os("DECAF_SERVER_OBJECT_CHILD").is_none() {
@@ -396,7 +400,7 @@ mod tests {
                 module_path!().split_once("::").unwrap().1
             );
             let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
+                .args(["--exact", &name, "--include-ignored", "--nocapture"])
                 .env("DECAF_SERVER_OBJECT_CHILD", "1")
                 .output()
                 .unwrap();

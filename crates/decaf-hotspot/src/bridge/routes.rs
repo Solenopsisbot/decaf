@@ -2264,9 +2264,14 @@ mod tests {
 
     /// H3's full surface (~186,000 rows), when `DECAF_FULL_FACTS` names its `facts.txt`.
     #[test]
+    #[ignore = "requires production Fabric facts.txt (DECAF_FULL_FACTS) generated from game jars"]
     fn lazy_table_answers_as_the_eager_one_on_the_full_facts() {
         let Some(path) = std::env::var_os("DECAF_FULL_FACTS") else {
-            eprintln!("DECAF_FULL_FACTS is not set: skipped");
+            crate::test_skip::skip_missing(
+                "lazy_table_answers_as_the_eager_one_on_the_full_facts",
+                "needs DECAF_FULL_FACTS",
+                &[],
+            );
             return;
         };
         let facts = Arc::new(Facts::read(path.to_str().unwrap()).unwrap());

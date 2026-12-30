@@ -874,11 +874,14 @@ fn failed_companion_changes_another_plugins_selection() {
 /// Reduced production client with the original plugin, Fabric API and an
 /// explicit observer. As in the pack, the parent class path omits JNA.
 #[test]
+#[ignore = "requires pinned pack mod jar (DECAF_IMBLOCKER_JAR), Fabric API and production shims (DECAF_GRAPH_SHIMS)"]
 fn imblocker_failed_initialization_is_visible_to_another_plugin() {
     use sha2::{Digest, Sha256};
     let Some(imb) = std::env::var_os("DECAF_IMBLOCKER_JAR").map(PathBuf::from) else {
-        eprintln!(
-            "set DECAF_IMBLOCKER_JAR, DECAF_FABRIC_API_JAR and DECAF_GRAPH_SHIMS for IMBlocker"
+        decaf_hotspot::test_skip::skip_missing(
+            "imblocker_failed_initialization_is_visible_to_another_plugin",
+            "needs DECAF_IMBLOCKER_JAR, DECAF_FABRIC_API_JAR and DECAF_GRAPH_SHIMS",
+            &[],
         );
         return;
     };
@@ -911,12 +914,15 @@ fn imblocker_failed_initialization_is_visible_to_another_plugin() {
 /// of 26.3's client manifest on the parent class path those checks run and count, so the plugin
 /// finishes and its companion list stays uncertain. Any other input keeps the refusal.
 #[test]
+#[ignore = "requires pinned pack mod jar (DECAF_IMBLOCKER_JAR), Fabric API and production shims (DECAF_GRAPH_SHIMS)"]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn imblocker_platform_checks_run_and_stay_uncertain() {
     use sha2::{Digest, Sha256};
     let Some(jna) = std::env::var_os("DECAF_JNA_JAR").map(PathBuf::from) else {
-        eprintln!(
-            "set DECAF_JNA_JAR (5.17.0), DECAF_IMBLOCKER_JAR, DECAF_FABRIC_API_JAR and DECAF_GRAPH_SHIMS for JNA's platform checks"
+        decaf_hotspot::test_skip::skip_missing(
+            "imblocker_platform_checks_run_and_stay_uncertain",
+            "needs DECAF_JNA_JAR, DECAF_IMBLOCKER_JAR, DECAF_FABRIC_API_JAR and DECAF_GRAPH_SHIMS",
+            &[],
         );
         return;
     };
@@ -1059,12 +1065,15 @@ fn imblocker_platform_checks_run_and_stay_uncertain() {
 /// built elsewhere, its other methods, the focus code, another caller and a config some other mixin
 /// changed keep the refusal.
 #[test]
+#[ignore = "requires pinned pack mod jars (DECAF_CLOTH_CONFIG_JAR, DECAF_IMBLOCKER_JAR), client game jar (DECAF_FABRIC_CLIENT_JAR) and production shims (DECAF_GRAPH_SHIMS)"]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn imblocker_client_config_asks_the_platform() {
     use sha2::{Digest, Sha256};
     let Some(cloth) = std::env::var_os("DECAF_CLOTH_CONFIG_JAR").map(PathBuf::from) else {
-        eprintln!(
-            "set DECAF_CLOTH_CONFIG_JAR (26.3.161), DECAF_INPUT_OVERLAY, DECAF_JNA_JAR, DECAF_IMBLOCKER_JAR, DECAF_FABRIC_API_JAR, DECAF_FABRIC_CLIENT_JAR and DECAF_GRAPH_SHIMS for IMBlocker's client config"
+        decaf_hotspot::test_skip::skip_missing(
+            "imblocker_client_config_asks_the_platform",
+            "needs DECAF_CLOTH_CONFIG_JAR, DECAF_INPUT_OVERLAY, DECAF_JNA_JAR, DECAF_IMBLOCKER_JAR, DECAF_FABRIC_API_JAR, DECAF_FABRIC_CLIENT_JAR and DECAF_GRAPH_SHIMS",
+            &[],
         );
         return;
     };
@@ -1419,9 +1428,10 @@ fn declared_launch_answers_netty_and_the_heap_limit_exactly() {
         .iter()
         .any(|p| p.ends_with("netty-common-4.2.16.Final.jar"))
     {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
-            "missing pinned netty-common"
+        decaf_hotspot::test_skip::skip_missing(
+            "mixin_netty",
+            "missing pinned netty-common-4.2.16.Final.jar",
+            &["DECAF_REQUIRE_MIXIN"],
         );
         return;
     }
@@ -1707,9 +1717,10 @@ fn the_full_server_sequence_is_declared_with_its_console() {
         .iter()
         .any(|p| p.ends_with("netty-common-4.2.16.Final.jar"))
     {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
-            "missing pinned netty-common"
+        decaf_hotspot::test_skip::skip_missing(
+            "mixin_netty",
+            "missing pinned netty-common-4.2.16.Final.jar",
+            &["DECAF_REQUIRE_MIXIN"],
         );
         return;
     }
@@ -2072,12 +2083,17 @@ fn temporary(prefix: &str) -> std::collections::BTreeSet<std::ffi::OsString> {
 /// reads and no code. The real plugin's version lookup would mark the files itself.
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "requires local Minecraft client jar (DECAF_FABRIC_CLIENT_JAR) and production shims (DECAF_GRAPH_SHIMS)"]
 fn a_client_plugin_asking_for_windows_keeps_the_files_known() {
     let (Some(game), Some(shims)) = (
         std::env::var_os("DECAF_FABRIC_CLIENT_JAR").map(PathBuf::from),
         std::env::var_os("DECAF_GRAPH_SHIMS").map(PathBuf::from),
     ) else {
-        eprintln!("set DECAF_FABRIC_CLIENT_JAR and DECAF_GRAPH_SHIMS for the client's OS check");
+        decaf_hotspot::test_skip::skip_missing(
+            "a_client_plugin_asking_for_windows_keeps_the_files_known",
+            "needs DECAF_FABRIC_CLIENT_JAR and DECAF_GRAPH_SHIMS",
+            &[],
+        );
         return;
     };
     let work = work("client-windows");
@@ -2403,9 +2419,10 @@ fn an_explicitly_declared_client_answers_netty_exactly() {
         .iter()
         .any(|p| p.ends_with("netty-common-4.2.16.Final.jar"))
     {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
-            "missing pinned netty-common"
+        decaf_hotspot::test_skip::skip_missing(
+            "mixin_netty",
+            "missing pinned netty-common-4.2.16.Final.jar",
+            &["DECAF_REQUIRE_MIXIN"],
         );
         return;
     }
@@ -2693,6 +2710,7 @@ public class Main {{
 /// IMBlocker 7.3.4, beside which alone the loader gets that file. Every launch shares one rewrite
 /// cache, so a cached class carries no launch's answer to another.
 #[test]
+#[ignore = "requires pinned pack mod jar (DECAF_LATTICE_JAR), client game jar (DECAF_FABRIC_CLIENT_JAR) and production shims (DECAF_GRAPH_SHIMS)"]
 fn lattice_reading_the_client_version_keeps_the_files_known() {
     use sha2::{Digest, Sha256};
     let (Some(lattice), Some(game), Some(shims)) = (
@@ -2700,8 +2718,10 @@ fn lattice_reading_the_client_version_keeps_the_files_known() {
         std::env::var_os("DECAF_FABRIC_CLIENT_JAR").map(PathBuf::from),
         std::env::var_os("DECAF_GRAPH_SHIMS").map(PathBuf::from),
     ) else {
-        eprintln!(
-            "set DECAF_LATTICE_JAR (2.2.0), DECAF_FABRIC_CLIENT_JAR and DECAF_GRAPH_SHIMS for Lattice's version read"
+        decaf_hotspot::test_skip::skip_missing(
+            "lattice_reading_the_client_version_keeps_the_files_known",
+            "needs DECAF_LATTICE_JAR, DECAF_FABRIC_CLIENT_JAR and DECAF_GRAPH_SHIMS",
+            &[],
         );
         return;
     };
@@ -5197,9 +5217,11 @@ fn caller_scan_in_config_plugin_initializers() {
     ]
     .map(|file| dir.join(file));
     if logging.iter().any(|p| !p.is_file()) {
-        let note = "caller scan test skipped: missing logging jars (scripts/fetch_logging.sh)";
-        assert!(std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(), "{note}");
-        eprintln!("{note}");
+        decaf_hotspot::test_skip::skip_missing(
+            "caller_scan_in_config_plugin_initializers",
+            "missing logging jars (scripts/fetch_logging.sh)",
+            &["DECAF_REQUIRE_MIXIN"],
+        );
         return;
     }
     let later = plugin(
@@ -9202,11 +9224,10 @@ fn game_libs(libs: &[PathBuf]) -> Option<Vec<PathBuf>> {
     ];
     if !wanted.iter().all(|prefix| named(prefix)) {
         let note = format!(
-            "library-policy tests skipped: no game libraries (run scripts/fetch_inputs.sh; {})",
+            "no game libraries (run scripts/fetch_gamelibs.sh; {})",
             fetched.display()
         );
-        assert!(std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(), "{note}");
-        eprintln!("{note}");
+        decaf_hotspot::test_skip::skip_missing("game_libs", &note, &["DECAF_REQUIRE_MIXIN"]);
         return None;
     }
     Some(jars)
@@ -14977,9 +14998,14 @@ fn a_config_another_jar_supplies_first_is_not_known() {
 /// One immutable jar, two different Mixin bodies. The target, configs and jar digest
 /// cannot distinguish them. Check the actual host answer as well as the disk hit.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_GRAPH_SHIMS) generated from game jars"]
 fn selection_cache_follows_the_jvms_multi_release_policy() {
     let Some(shims) = std::env::var_os("DECAF_GRAPH_SHIMS").map(PathBuf::from) else {
-        eprintln!("multi-release test skipped: set DECAF_GRAPH_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "selection_cache_follows_the_jvms_multi_release_policy",
+            "needs DECAF_GRAPH_SHIMS",
+            &[],
+        );
         return;
     };
     let work = work("selection-multi-release");
@@ -15093,12 +15119,17 @@ public class Start {
 /// ever committed, so without them this says so and passes. A launch with the two keeps its
 /// proofs, and each jar that could change what real Fabric runs ends them.
 #[test]
+#[ignore = "requires pinned pack mod jars (DECAF_GRAPH_JARS) and production shims (DECAF_GRAPH_SHIMS)"]
 fn the_real_graph_mixins_are_proven_until_another_jar_interferes() {
     let (Some(jars), Some(shims)) = (
         std::env::var_os("DECAF_GRAPH_JARS").map(PathBuf::from),
         std::env::var_os("DECAF_GRAPH_SHIMS").map(PathBuf::from),
     ) else {
-        eprintln!("E1 test skipped: set DECAF_GRAPH_JARS and DECAF_GRAPH_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "mixin_graph_real",
+            "needs DECAF_GRAPH_JARS and DECAF_GRAPH_SHIMS",
+            &[],
+        );
         return;
     };
     let work = work("graph-real");
@@ -15406,9 +15437,14 @@ fn the_real_graph_mixins_are_proven_until_another_jar_interferes() {
 /// A keyed Block allocation isolates the constructor proof from getter gates.
 /// Fabric sorts the class path by mod id, independently of who declares the config.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_GRAPH_SHIMS) generated from game jars"]
 fn block_initialization_follows_the_loaders_mixin_and_interface_winners() {
     let Some(shims) = std::env::var_os("DECAF_GRAPH_SHIMS").map(PathBuf::from) else {
-        eprintln!("set DECAF_GRAPH_SHIMS to test block initialization");
+        decaf_hotspot::test_skip::skip_missing(
+            "block_initialization_follows_the_loaders_mixin_and_interface_winners",
+            "needs DECAF_GRAPH_SHIMS",
+            &[],
+        );
         return;
     };
     let work = work("block-ownership");
@@ -15572,10 +15608,15 @@ fn block_initialization_follows_the_loaders_mixin_and_interface_winners() {
 /// Set `DECAF_BETTER_ARCHEOLOGY_JAR` (betterarcheology-fabric-26.3-1.3.9.jar) and
 /// `DECAF_GRAPH_SHIMS` (the pinned Fabric shims, `facts.txt` beside them) to run it.
 #[test]
+#[ignore = "requires pinned pack mod jar (DECAF_BETTER_ARCHEOLOGY_JAR) and production shims (DECAF_GRAPH_SHIMS)"]
 fn better_archeologys_brushes_get_the_vanilla_brush_behavior_until_it_may_be_replaced() {
     let Some(archeology) = std::env::var_os("DECAF_BETTER_ARCHEOLOGY_JAR").map(PathBuf::from)
     else {
-        eprintln!("brush behavior test skipped: set DECAF_BETTER_ARCHEOLOGY_JAR");
+        decaf_hotspot::test_skip::skip_missing(
+            "better_archeologys_brushes_get_the_vanilla_brush_behavior_until_it_may_be_replaced",
+            "needs DECAF_BETTER_ARCHEOLOGY_JAR and DECAF_GRAPH_SHIMS",
+            &[],
+        );
         return;
     };
     let shims = PathBuf::from(
@@ -20370,12 +20411,17 @@ fn cached_selection(cache: &Path) -> horizon_native_java::Selection {
 }
 
 #[test]
+#[ignore = "requires pinned pack mod jars (DECAF_GRAPH_JARS) and production shims (DECAF_GRAPH_SHIMS)"]
 fn graph_pins_follow_remapped_helper_targets_cold_and_warm() {
     let (Some(jars), Some(shims)) = (
         std::env::var_os("DECAF_GRAPH_JARS").map(PathBuf::from),
         std::env::var_os("DECAF_GRAPH_SHIMS").map(PathBuf::from),
     ) else {
-        eprintln!("E1 test skipped: set DECAF_GRAPH_JARS and DECAF_GRAPH_SHIMS");
+        decaf_hotspot::test_skip::skip_missing(
+            "mixin_graph_real",
+            "needs DECAF_GRAPH_JARS and DECAF_GRAPH_SHIMS",
+            &[],
+        );
         return;
     };
     let work = work("graph-helper");

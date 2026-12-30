@@ -56,6 +56,7 @@ public class O implements ModInitializer {
 /// - `missed-stop`: what a server that never stopped registered is no part of the next one's
 ///   tree, and doesn't count as asking first there.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_shared_path_keeps_the_callbacks_requirement_or_nothing_is_published() {
     let Some(inputs) = inputs() else { return };
     if let Some(case) = std::env::var_os(CASE) {
@@ -85,7 +86,7 @@ fn a_shared_path_keeps_the_callbacks_requirement_or_nothing_is_published() {
             .args([
                 "--exact",
                 "command_order::a_shared_path_keeps_the_callbacks_requirement_or_nothing_is_published",
-                "--nocapture",
+                "--nocapture", "--include-ignored"
             ])
             .env(CASE, case)
             .env(JAR, &jar)

@@ -2128,14 +2128,11 @@ public class Main {{
 /// 1.4.3.1 ships); a single jar such as Iceberg's works too.
 fn nightconfig_classes() -> Option<Vec<(String, Vec<u8>)>> {
     let Some(paths) = std::env::var_os("DECAF_NIGHTCONFIG_JAR") else {
-        // Review F2: `scripts/build.sh` sets it (`fetch_nightconfig.sh`), so under the
-        // REQUIRE flags a missing jar is a failure, not a skip.
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none()
-                && std::env::var_os("DECAF_REQUIRE_NIGHTCONFIG").is_none(),
-            "DECAF_NIGHTCONFIG_JAR is unset; source scripts/build.sh"
+        decaf_hotspot::test_skip::skip_missing(
+            "nightconfig_classes",
+            "DECAF_NIGHTCONFIG_JAR is unset (source scripts/build.sh)",
+            &["DECAF_REQUIRE_MIXIN", "DECAF_REQUIRE_NIGHTCONFIG"],
         );
-        eprintln!("skipped: DECAF_NIGHTCONFIG_JAR is unset");
         return None;
     };
     let mut classes = Vec::new();
@@ -2176,11 +2173,11 @@ fn glitchcore_classes() -> Option<Vec<(String, Vec<u8>)>> {
         }
     }
     let Some(path) = std::env::var_os("DECAF_GLITCHCORE_JAR") else {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_GLITCHCORE").is_none(),
-            "DECAF_REQUIRE_GLITCHCORE is set but DECAF_GLITCHCORE_JAR is not"
+        decaf_hotspot::test_skip::skip_missing(
+            "glitchcore_classes",
+            "needs DECAF_GLITCHCORE_JAR (pinned pack mod jar)",
+            &["DECAF_REQUIRE_GLITCHCORE"],
         );
-        eprintln!("skipped: needs DECAF_GLITCHCORE_JAR");
         return None;
     };
     let mut found = Vec::new();
@@ -2245,6 +2242,7 @@ fn with_a_spare_constant(class: &[u8]) -> Vec<u8> {
 /// The fixture runs on the plain JDK first, so the expected classes are typetools' own answers.
 /// Each outcome is reported as a load of a missing class, which the launcher counts by name.
 #[test]
+#[ignore = "requires pinned pack mod jar (DECAF_GLITCHCORE_JAR)"]
 fn glitchcore_registers_static_method_references_under_their_event() {
     let Some(glitchcore) = glitchcore_classes() else {
         return;
@@ -6433,7 +6431,11 @@ public class Net {
         command
     };
     if !unshared("true").status().is_ok_and(|s| s.success()) {
-        eprintln!("no user namespaces here: the answers without a network were not checked");
+        decaf_hotspot::test_skip::skip_missing(
+            "network_members_run_only_in_a_process_without_a_network",
+            "no Linux user namespaces (unshare -rn unavailable)",
+            &[],
+        );
         return;
     }
     let report = launch_command(unshared(driver), &rt, &[&root], "main", false, &[]);
@@ -6685,7 +6687,11 @@ public class Own extends InetAddressResolverProvider {
         command
     };
     if !unshared("true").status().is_ok_and(|s| s.success()) {
-        eprintln!("no user namespaces here: a process without a network was not checked");
+        decaf_hotspot::test_skip::skip_missing(
+            "no_host_name_leaves_the_process_uncounted",
+            "no Linux user namespaces (unshare -rnm unavailable)",
+            &[],
+        );
         return;
     }
     let named = ["urlHash", "uriToUrlHash", "urlEquals"];
@@ -7032,9 +7038,14 @@ public class FileWatcherThread {
 /// MezzConfig 0.7.1's own watcher, started with no callback as JEI's initializer starts it. Its
 /// thread polls, and only the creation is counted against the watch service.
 #[test]
+#[ignore = "requires pinned pack mod jar (DECAF_MEZZ_CONFIG_JAR)"]
 fn mezz_configs_watcher_starts_and_polls() {
     let Some(path) = std::env::var_os("DECAF_MEZZ_CONFIG_JAR") else {
-        eprintln!("skipped: DECAF_MEZZ_CONFIG_JAR is unset");
+        decaf_hotspot::test_skip::skip_missing(
+            "mezz_configs_watcher_starts_and_polls",
+            "needs DECAF_MEZZ_CONFIG_JAR (pinned pack mod jar)",
+            &[],
+        );
         return;
     };
     let package = WATCHER.strip_suffix("FileWatcherThread.class").unwrap();

@@ -434,6 +434,7 @@ fn returned_texts(env: &mut JNIEnv) {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn get_string_reads_the_live_array_once() {
     use crate::vm::{Vm, VmConfig};
     use std::process::Command;
@@ -442,8 +443,11 @@ fn get_string_reads_the_live_array_once() {
         std::env::var("DECAF_MODMETA_SHIMS"),
         std::env::var("DECAF_FABRIC_CP"),
     ) else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs the production Fabric shims and runtime");
+        crate::test_skip::skip_missing(
+            "get_string_reads_the_live_array_once",
+            "needs DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     // One HotSpot VM per process.
@@ -453,6 +457,7 @@ fn get_string_reads_the_live_array_once() {
             .args([
                 "--exact",
                 &format!("{path}::get_string_reads_the_live_array_once"),
+                "--include-ignored",
                 "--nocapture",
             ])
             .env("DECAF_LIVE_TRANSLATION_CHILD", "1")

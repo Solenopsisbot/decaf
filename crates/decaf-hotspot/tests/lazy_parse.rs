@@ -47,11 +47,11 @@ fn collect(dir: &Path, jars: &mut Vec<PathBuf>) {
 fn every_fetched_jar_reads_the_same_lazily_and_eagerly() {
     let jars = jars();
     if jars.is_empty() {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
-            "DECAF_REQUIRE_MIXIN is set but no fetched jar was found; source fetch_inputs.sh"
+        decaf_hotspot::test_skip::skip_missing(
+            "every_fetched_jar_reads_the_same_lazily_and_eagerly",
+            "no fetched jar found in scratch/ (source fetch_inputs.sh)",
+            &["DECAF_REQUIRE_MIXIN"],
         );
-        eprintln!("no fetched jars; lazyparse corpus equivalence skipped");
         return;
     }
     let (mut classes, mut dropped, mut kept, mut errors) = (0, 0, 0, 0);

@@ -267,6 +267,7 @@ public class Views implements ModInitializer {
 ];
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn server_boundaries() {
     probe_cases(
         "server_boundaries",
@@ -290,6 +291,7 @@ fn server_boundaries() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn fresh_level_without_a_clock_after_missed_stop() {
     probe_cases(
         "fresh_level_without_a_clock_after_missed_stop",
@@ -298,6 +300,7 @@ fn fresh_level_without_a_clock_after_missed_stop() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn held_player_replacement() {
     probe_cases("held_player_replacement", &["player-swap"]);
 }
@@ -305,6 +308,7 @@ fn held_player_replacement() {
 /// A Fabric server dig gets the main hand even though Sunrise's dig hook has no hand.
 /// Missing level and player facts still prevent the whole callback.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn block_attack_receives_the_main_hand_on_the_server() {
     probe_cases(
         "block_attack_receives_the_main_hand_on_the_server",
@@ -346,6 +350,7 @@ public class Views implements ModInitializer {
 ];
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn use_block_reads_the_clicked_hand_on_the_server() {
     probe_cases("use_block_reads_the_clicked_hand_on_the_server", &["click"]);
 }
@@ -408,6 +413,7 @@ public class Views implements ModInitializer {
 /// A server attack reaches its Fabric listener with the main hand and a null hit, and Kiwi's test
 /// of the held item (`KUtil.onAttackEntity` offsets 40-52) reads the live stack.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn entity_attack_reads_the_held_item_on_the_server() {
     probe_cases(
         "entity_attack_reads_the_held_item_on_the_server",
@@ -482,6 +488,7 @@ public class Views implements ModInitializer {
 ];
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn uncertain_retirement() {
     probe_cases(
         "uncertain_retirement",
@@ -521,7 +528,12 @@ fn probe_cases(test: &str, cases: &[&str]) {
     let mut failures = Vec::new();
     for &case in cases {
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("lifecycle::{test}"), "--nocapture"])
+            .args([
+                "--exact",
+                &format!("lifecycle::{test}"),
+                "--nocapture",
+                "--include-ignored",
+            ])
             .env(CASE, case)
             .env("DECAF_TEST_STOP_JAR", &jar)
             .output()
@@ -558,6 +570,7 @@ pub(super) fn mod_class<'a>(env: &mut JNIEnv<'a>, name: &str) -> JClass<'a> {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn block_entity_keys_live_until_session_close() {
     let Some(inputs) = inputs() else { return };
     const CHILD: &str = "DECAF_TEST_BLOCK_ENTITY_KEYS";
@@ -567,6 +580,7 @@ fn block_entity_keys_live_until_session_close() {
             .args([
                 "--exact",
                 "lifecycle::block_entity_keys_live_until_session_close",
+                "--include-ignored",
             ])
             .env(CHILD, "1")
             .env("DECAF_JVM_OPTS", "-XX:+UseSerialGC -Xmx160m")
@@ -1464,6 +1478,7 @@ fn probe(
 // Exercise the actual dedicated producer independently of the explicit boundary calls above.
 // Even this synthetic empty player list is uncertain at TAIL, where disconnects can race.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn ticks_starts_before_commands_and_marks_stopped_before_dispatch() {
     let Some(inputs) = inputs() else { return };
     let work = Work(std::env::temp_dir().join(format!("decaf-ticks-start-{}", std::process::id())));

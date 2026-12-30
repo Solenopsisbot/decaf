@@ -353,7 +353,11 @@ mod tests {
                     mixins(judged(&bytes));
                     all(env, "Cardinal Components", &data, true);
                 }
-                None => eprintln!("pack Mixin not checked: set DECAF_BLOCK_CACHE_JARS"),
+                None => crate::test_skip::skip_missing(
+                    "saved_data_flags",
+                    "needs DECAF_BLOCK_CACHE_JARS for pack Mixin check",
+                    &[],
+                ),
             }
 
             // The count names the class the mod's bytecode does.

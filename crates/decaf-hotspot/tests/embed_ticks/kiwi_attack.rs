@@ -418,6 +418,7 @@ fn launch(cp: &str, facts: &Path, jar: &Path, digest: &str, case: &str) {
 
 /// HotSpot permits one VM per process, so each launch is a child of its own.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) and pinned pack mod jar (DECAF_KIWI_JAR)"]
 fn only_kiwis_own_attack_listener_keeps_no_stack() {
     const TEST: &str = "kiwi_attack::only_kiwis_own_attack_listener_keeps_no_stack";
     const CASE: &str = "DECAF_TEST_KIWI_ATTACK";
@@ -431,11 +432,11 @@ fn only_kiwis_own_attack_listener_keeps_no_stack() {
         return;
     }
     let Some(kiwi) = std::env::var_os("DECAF_KIWI_JAR").map(PathBuf::from) else {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_KIWI").is_none(),
-            "DECAF_REQUIRE_KIWI is set but DECAF_KIWI_JAR is not"
+        decaf_hotspot::test_skip::skip_missing(
+            "only_kiwis_own_attack_listener_keeps_no_stack",
+            "needs DECAF_KIWI_JAR (pinned pack mod jar)",
+            &["DECAF_REQUIRE_KIWI"],
         );
-        eprintln!("skipped: needs DECAF_KIWI_JAR");
         return;
     };
     let work = Work(std::env::temp_dir().join(format!("decaf-embed-kwa-{}", std::process::id())));
@@ -454,7 +455,7 @@ fn only_kiwis_own_attack_listener_keeps_no_stack() {
     // `changed` last: the pinned jar's rewrites are in the cache by then.
     for (case, (jar, digest)) in [("cold", &pinned), ("warm", &pinned), ("changed", &changed)] {
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
+            .args(["--exact", TEST, "--nocapture", "--include-ignored"])
             .env(CASE, case)
             .env(JAR, jar)
             .env(DIGEST, digest)

@@ -49,13 +49,17 @@ fn matching_names_and_a_forged_facts_header_give_no_authority() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn live_tab_singletons_keep_identity_across_the_bridge() {
     let (Ok(shims), Ok(cp)) = (
         std::env::var("DECAF_MODMETA_SHIMS"),
         std::env::var("DECAF_FABRIC_CP"),
     ) else {
-        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-        eprintln!("skipped: needs the production Fabric shims and runtime");
+        crate::test_skip::skip_missing(
+            "live_tab_singletons_keep_identity_across_the_bridge",
+            "needs DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP",
+            &["DECAF_REQUIRE_MODMETA"],
+        );
         return;
     };
     if std::env::var_os("DECAF_TAB_ENUM_CHILD").is_none() {
@@ -64,7 +68,7 @@ fn live_tab_singletons_keep_identity_across_the_bridge() {
             module_path!().split_once("::").unwrap().1
         );
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--nocapture"])
+            .args(["--exact", &name, "--include-ignored", "--nocapture"])
             .env("DECAF_TAB_ENUM_CHILD", "1")
             .output()
             .unwrap();

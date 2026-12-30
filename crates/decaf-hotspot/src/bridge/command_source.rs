@@ -307,13 +307,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
     fn a_running_commands_source_is_exact_and_ends_with_it() {
         let (Ok(shims), Ok(cp)) = (
             std::env::var("DECAF_MODMETA_SHIMS"),
             std::env::var("DECAF_FABRIC_CP"),
         ) else {
-            assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
-            eprintln!("skipped: needs production Fabric shims and runtime");
+            crate::test_skip::skip_missing(
+                "a_running_commands_source_is_exact_and_ends_with_it",
+                "needs DECAF_MODMETA_SHIMS and DECAF_FABRIC_CP",
+                &["DECAF_REQUIRE_MODMETA"],
+            );
             return;
         };
         if std::env::var_os("DECAF_COMMAND_SOURCE_CHILD").is_none() {
@@ -322,7 +326,7 @@ mod tests {
                 module_path!().split_once("::").unwrap().1
             );
             let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
+                .args(["--exact", &name, "--include-ignored", "--nocapture"])
                 .env("DECAF_COMMAND_SOURCE_CHILD", "1")
                 .output()
                 .unwrap();

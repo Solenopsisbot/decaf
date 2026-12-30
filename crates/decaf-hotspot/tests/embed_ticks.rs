@@ -74,13 +74,10 @@ fn inputs() -> Option<Inputs> {
     let cp = std::env::var("DECAF_FABRIC_CP").ok();
     let resolver = std::env::var_os("DECAF_FABRIC_RESOLVER_CP");
     let (Some(shims), Some(cp), Some(_)) = (shims, cp, resolver) else {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_MODMETA").is_none(),
-            "DECAF_REQUIRE_MODMETA is set but DECAF_MODMETA_SHIMS, DECAF_FABRIC_CP or \
-             DECAF_FABRIC_RESOLVER_CP is not"
-        );
-        eprintln!(
-            "skipped: needs DECAF_MODMETA_SHIMS, DECAF_FABRIC_CP and DECAF_FABRIC_RESOLVER_CP"
+        decaf_hotspot::test_skip::skip_missing(
+            "embed_ticks",
+            "needs DECAF_MODMETA_SHIMS, DECAF_FABRIC_CP and DECAF_FABRIC_RESOLVER_CP",
+            &["DECAF_REQUIRE_MODMETA"],
         );
         return None;
     };
@@ -500,6 +497,7 @@ fn ticks(inputs: &Inputs, jars: &[PathBuf], n: usize, extra: &[&str]) -> Value {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_two_jar_pack_runs_its_tick_listeners_on_hotspot() {
     let Some(inputs) = inputs() else { return };
     let work = Work(std::env::temp_dir().join(format!("decaf-embed-ticks-{}", std::process::id())));
@@ -617,6 +615,7 @@ fn a_two_jar_pack_runs_its_tick_listeners_on_hotspot() {
 /// failing every later one with `Could not initialize class` (Puzzles Lib's `ProxyImpl`), and
 /// `LinkageError`s naming shim members.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn start_failures_trace_to_a_refusal_or_a_counted_shim_gap() {
     let Some(inputs) = inputs() else { return };
     let work =
@@ -873,6 +872,7 @@ fn console_lines<'r>(report: &'r Value, prefix: &str) -> Vec<&'r str> {
 
 /// The virtual dedicated world lives directly under the loader's game folder.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn headless_server_ticks_read_the_virtual_directory() {
     let Some(inputs) = inputs() else { return };
     let work = tempfile::tempdir().unwrap();
@@ -907,6 +907,7 @@ public final class ReadDirectory implements ModInitializer {
 /// Read a true, a false and an integer rule through the real level listener path.
 /// The native runtime separately checks all 58 defaults against a fresh world's rules.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn headless_level_ticks_read_fresh_dedicated_rules() {
     let Some(inputs) = inputs() else { return };
     let work = tempfile::tempdir().unwrap();
@@ -946,6 +947,7 @@ public final class ReadRules implements ModInitializer {
 /// the `PASS` listener, then the `SUCCESS` one, whose answer stops the firing before the `FAIL`
 /// one. The clicks are all on one block face.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn use_block_listeners_decide_a_click_by_an_online_player() {
     let Some(inputs) = inputs() else { return };
     let work =
@@ -980,6 +982,7 @@ fn use_block_listeners_decide_a_click_by_an_online_player() {
 /// one object, and the next click on that face makes others, though the pack still holds the
 /// first ones. Both listeners answer `PASS`, so the click stays the game's.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_click_is_one_hit_for_every_listener_and_the_next_click_another() {
     let Some(inputs) = inputs() else { return };
     let work =
@@ -1018,6 +1021,7 @@ fn a_click_is_one_hit_for_every_listener_and_the_next_click_another() {
 /// block is named and is not. After a write without an answer that listener reads nothing more,
 /// and the next one reads the live block again. Without a state every read fails.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn use_block_listeners_read_the_clicked_blocks_live_state() {
     let Some(inputs) = inputs() else { return };
     let work =
@@ -1091,6 +1095,7 @@ fn use_block_listeners_read_the_clicked_blocks_live_state() {
 /// pack with a player who crosses. This test fails if a listener's call is ever skipped
 /// silently or answered for.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn use_block_listeners_are_dispatched_and_fail_counted_on_the_player() {
     let Some(inputs) = inputs() else { return };
     let work = Work(std::env::temp_dir().join(format!("decaf-embed-use-{}", std::process::id())));
@@ -1122,6 +1127,7 @@ fn use_block_listeners_are_dispatched_and_fail_counted_on_the_player() {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn listeners_run_in_phase_order_and_a_failure_names_its_class() {
     let Some(inputs) = inputs() else { return };
     let work =
@@ -1311,6 +1317,7 @@ fn dual_jar(work: &Path, inputs: &Inputs, package: &str) -> PathBuf {
 /// Fabric's own config still applies (`DUAL_TAG=FABRIC_MIXIN`), and nothing is counted for the
 /// NeoForge one.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_dual_loader_jar_on_fabric_weaves_only_its_fabric_mixins() {
     let Some(inputs) = inputs() else { return };
     let work = Work(std::env::temp_dir().join(format!("decaf-embed-dual-{}", std::process::id())));
@@ -1358,6 +1365,7 @@ fn a_dual_loader_jar_on_fabric_weaves_only_its_fabric_mixins() {
 /// The JVM runs in this test's process (`run_listeners` directly, as the mod's owner thread
 /// does): no other test of this file creates one in-process, so every two-worlds check is here.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_second_single_player_world_gets_a_new_server_object() {
     use decaf_hotspot::embed;
     use decaf_hotspot::vm::{Vm, VmConfig};
@@ -2035,6 +2043,7 @@ public class L implements ModInitializer {
 /// - after the walk it is refused and counted, never answered: the command would be in no tree
 ///   the game reads.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_server_starting_listener_registers_through_the_servers_dispatcher() {
     let Some(inputs) = inputs() else { return };
     let brigadier = inputs
@@ -2202,6 +2211,7 @@ public class K implements ModInitializer {
 ///   the refusal, and when the reference or handle was made before the walk;
 /// - a dispatcher of the mod's own still registers, a subclass calling super included.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_kept_dispatcher_refuses_a_registration_after_the_walk() {
     let Some(inputs) = inputs() else { return };
     let brigadier = inputs
@@ -2321,6 +2331,7 @@ fn command_fixture(
 ///   answered it;
 /// - a mod's own `requires` lambda and `suggests` provider kept and counted.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn command_listeners_build_the_real_brigadier_tree() {
     let Some(inputs) = inputs() else { return };
     let brigadier = inputs
@@ -2441,6 +2452,7 @@ fn command_listeners_build_the_real_brigadier_tree() {
 ///   the mod's own and `requires(null)` are each counted and left out: a subclass as a child
 ///   with its subtree, one as a redirect's target as a node no usage reaches.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn the_empty_dispatcher_counts_what_vanilla_would_answer() {
     let Some(inputs) = inputs() else { return };
     let brigadier = inputs
@@ -2789,6 +2801,7 @@ public class G implements ModInitializer {
 /// assertion. `observe` pins what a mod sees of its own `Gson`s: the same object handed to its
 /// factory, Gson's shared defaults, and no sign of the filter.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn gson_reaches_no_game_command_class() {
     let Some(inputs) = inputs() else { return };
     let entry = |name: &str| {
@@ -2929,6 +2942,7 @@ fn gson_reaches_no_game_command_class() {
 /// refused (`GameCommands`' class docs): each listener here is a counted failure that never
 /// prints, and the walk finds an empty tree.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn the_game_root_reaches_no_mod() {
     let Some(inputs) = inputs() else { return };
     let brigadier = inputs
@@ -3272,6 +3286,7 @@ fn bridge_gap(report: &Value, tag: &str) -> u64 {
 /// the transfer), one set of a type with `onAttachedSet` listeners that never ran, and one
 /// persistent value whose codec didn't run when the server stopped.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_player_s_fabric_attachments_answer_as_fabric_does() {
     let Some(inputs) = inputs() else { return };
     let work = tempfile::tempdir().unwrap();
@@ -3373,6 +3388,7 @@ fn assert_answered_only_counted(report: &Value) {
 /// 3, whose listener finds no player and calls nothing counted), not at the stop. The stop counts
 /// nothing more for it.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_logout_counts_the_attachment_save_it_could_not_make() {
     let Some(inputs) = inputs() else { return };
     let work = tempfile::tempdir().unwrap();
@@ -3426,6 +3442,7 @@ fn a_logout_counts_the_attachment_save_it_could_not_make() {
 /// data, which is the load counted again), and each session's life counts its own owed save; the
 /// logout and the stop each count the save of the life they drop.
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn a_rejoin_starts_its_own_store_and_counts_its_load() {
     let Some(inputs) = inputs() else { return };
     let work = tempfile::tempdir().unwrap();

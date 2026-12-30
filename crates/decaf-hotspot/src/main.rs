@@ -27,6 +27,8 @@ mod game_file_effects;
 mod game_init_trace;
 pub mod native;
 #[doc(hidden)]
+pub mod test_skip;
+#[doc(hidden)]
 pub mod threads_test_support;
 pub mod vm;
 

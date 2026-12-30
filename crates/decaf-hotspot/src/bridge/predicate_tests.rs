@@ -106,16 +106,17 @@ fn negative(env: &mut JNIEnv, text: Option<&str>, lane: bool) {
 }
 
 #[test]
+#[ignore = "requires production Fabric shims (DECAF_MODMETA_SHIMS) generated from game jars"]
 fn fabric_any_predicate_on_hotspot() {
     let (Some(dir), Some(loader)) = (
         std::env::var_os("DECAF_MODMETA_SHIMS"),
         std::env::var_os("DECAF_FABRIC_LOADER_JAR"),
     ) else {
-        assert!(
-            std::env::var_os("DECAF_REQUIRE_MODMETA").is_none(),
-            "requires production Fabric shims and Loader jar"
+        crate::test_skip::skip_missing(
+            "fabric_any_predicate_on_hotspot",
+            "needs DECAF_MODMETA_SHIMS and DECAF_FABRIC_LOADER_JAR",
+            &["DECAF_REQUIRE_MODMETA"],
         );
-        eprintln!("skipped: set DECAF_MODMETA_SHIMS and DECAF_FABRIC_LOADER_JAR");
         return;
     };
     if std::env::var_os("DECAF_PREDICATE_CHILD").is_none() {
@@ -123,6 +124,7 @@ fn fabric_any_predicate_on_hotspot() {
             .args([
                 "--exact",
                 "bridge::predicate_tests::fabric_any_predicate_on_hotspot",
+                "--include-ignored",
                 "--nocapture",
             ])
             .env("DECAF_PREDICATE_CHILD", "1")
