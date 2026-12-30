@@ -278,6 +278,17 @@ fn counted(report: &Value) -> BTreeMap<String, u64> {
         .collect()
 }
 
+/// `counted` without what the Mixins merge into classes the game's bootstrap may use, which counts
+/// whatever the probe does (docs/hotspot/mixin.md, "Mods' code inside the game's bootstrap").
+fn counted_outside_the_bootstrap(report: &Value) -> BTreeMap<String, u64> {
+    let mut calls = counted(report);
+    let members = report["bootstrap_callbacks"]["callbacks"].as_array();
+    for row in members.into_iter().flatten() {
+        calls.remove(row["target"].as_str().unwrap());
+    }
+    calls
+}
+
 /// A Fabric Loader log line: `[hh:mm:ss] [LEVEL] ...`.
 fn is_loader_log(line: &str) -> bool {
     let b = line.as_bytes();
@@ -5134,7 +5145,7 @@ const VEC3_NEW: &str = "net/minecraft/world/phys/Vec3#<init>(DDD)V";
 /// The probe ran to its end, and nothing about a `Vec3` was counted.
 fn assert_vec3_known(what: &str, rep: &Value) {
     assert_eq!(rep["failed"], serde_json::json!([]), "{what}: {rep}");
-    let calls = counted(rep);
+    let calls = counted_outside_the_bootstrap(rep);
     assert!(
         !calls.keys().any(|call| call.contains("world/phys/Vec3#")),
         "{what}: {calls:?}"
@@ -6597,7 +6608,7 @@ fn place_settings_refuse_what_the_counted_calls_did_not_keep() {
 
 /// The counted calls that concern `new ItemStackTemplate(Item)` and its readers.
 fn template_counts(report: &Value) -> BTreeMap<String, u64> {
-    counted(report)
+    counted_outside_the_bootstrap(report)
         .into_iter()
         .filter(|(call, _)| {
             [
