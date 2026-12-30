@@ -1866,7 +1866,7 @@ public class ModClassLoader extends URLClassLoader {
             var plan = tweakPlan(caller, read);
             return plan != null && plan.kind() == TweakSites.Kind.COUNT && plan.key().equals("class tweaker field "
                     + read.owner().asInternalName() + "#" + read.name().stringValue() + ":" + read.type().stringValue());
-        }, put -> !sandbox.needs(put) && !needsCustomRewrite(put) && tweakPlan(caller, put) == null
+        }, put -> !sandbox.needsPolicy(put) && !needsCustomRewrite(put) && tweakPlan(caller, put) == null
                 && (fullFields == null || fullFields.routedOwner(put) == null));
     }
 

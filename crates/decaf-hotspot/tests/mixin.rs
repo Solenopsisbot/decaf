@@ -25250,3 +25250,396 @@ fn b5_v6_caught_cnfe_on_absent_server_library_ends_exact_returns() {
         "B5 negative twin ended_by must be null: {r4}"
     );
 }
+
+/// F1 (review-bootstrap-jvm-6): every guarded or passed JDK/library call whose return type can
+/// carry a `Class` (including `MethodType.fromMethodDescriptorString`, `ClassDesc` /
+/// `MethodTypeDesc` / `EnumDesc#resolveConstantDesc`, `Class<?>[]`, `MethodType#parameterList()`,
+/// `Field#getType()` on a `ProvenInert` class, `Method#getParameterTypes()`, and `Annotation[]` on
+/// a `ProvenInert` class) must mark `exact_returns` when it exposes an already-initialized parent
+/// class (`Gson`, `Log4j`), while clean JDK/mod values stay exact.
+#[test]
+fn f1_v7_parent_result_routes_end_exact_returns() {
+    let work = work("bootstrap-v7-f1-routes");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let quiet_plug = plugin("", "return true;");
+    let extra = parent_library_jars(&rt.libs);
+    launch_main_fixture(&rt, &[], &[]);
+    rt.compile_with(
+        &[
+            ("demo/Plug.java", &quiet_plug),
+            (
+                "demo/F1Quiet.java",
+                r#"package demo;
+public class F1Quiet {
+    public static int sum;
+    public static void quiet() { sum += 1; }
+}"#,
+            ),
+            (
+                "demo/F1MethodParams.java",
+                r#"package demo;
+import java.lang.reflect.Method;
+import java.util.function.Function;
+public class F1MethodParams {
+    public static void helperTakingGson(com.google.gson.Gson g) {}
+    public static void viaMethodGetParameterTypes() throws Exception {
+        Method m = F1MethodParams.class.getDeclaredMethod("helperTakingGson", com.google.gson.Gson.class);
+        Function<Method, Class<?>[]> fn = Method::getParameterTypes;
+        Class<?>[] params = fn.apply(m);
+        F1Quiet.sum += params.length;
+    }
+}"#,
+            ),
+            (
+                "demo/F1V7.java",
+                r#"package demo;
+import java.lang.annotation.Annotation;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Field;
+import java.util.List;
+import java.util.Optional;
+public class F1V7 {
+    // 1. Review F1 smallest input #1: MethodType.fromMethodDescriptorString -> Gson
+    public static void viaFromMethodDescriptor() throws Exception {
+        MethodType mt = MethodType.fromMethodDescriptorString("(Lcom/google/gson/Gson;)V", null);
+        Class<?> gson = mt.parameterType(0);
+        Object g = gson.getDeclaredConstructor().newInstance();
+        String s = (String) gson.getMethod("toJson", Object.class).invoke(g, "a");
+        F1Quiet.sum += s.length();
+    }
+
+    // 2. Review F1 smallest input #2: ClassDesc.resolveConstantDesc -> Gson
+    public static void viaClassDesc() throws Exception {
+        Class<?> gson = ClassDesc.of("com.google.gson.Gson")
+                .resolveConstantDesc(MethodHandles.publicLookup().in(org.objectweb.asm.Opcodes.class));
+        Object g = gson.getDeclaredConstructor().newInstance();
+        String s = (String) gson.getMethod("toJson", Object.class).invoke(g, "a");
+        F1Quiet.sum += s.length();
+    }
+
+    // 3. Review F1 smallest input #3: MethodTypeDesc.resolveConstantDesc -> Gson
+    public static void viaMethodTypeDesc() throws Exception {
+        MethodType mt = MethodTypeDesc.ofDescriptor("(Lcom/google/gson/Gson;)V")
+                .resolveConstantDesc(MethodHandles.publicLookup().in(org.objectweb.asm.Opcodes.class));
+        F1Quiet.sum += mt.parameterType(0).getName().length();
+    }
+
+    // 4. Review F1 Class<?>[] route #1: MethodType#parameterArray()
+    public static void viaParameterArray() {
+        MethodType mt = MethodType.fromMethodDescriptorString("(Lcom/google/gson/Gson;)V", null);
+        Class<?>[] arr = mt.parameterArray();
+        F1Quiet.sum += arr.length;
+    }
+
+    // 6. Unseen route #1: Field#getType() on ProvenInert LoggerAdapterLog4j2 (CLASS_REFLECTION_PASSES fast path -> already-init Log4j Logger!)
+    public static void viaProvenInertFieldType() throws Exception {
+        Field f = org.spongepowered.asm.service.modlauncher.LoggerAdapterLog4j2.class
+                .getDeclaredField("logger");
+        Class<?> logCls = f.getType();
+        F1Quiet.sum += logCls.getName().length();
+    }
+
+    // 7. Unseen route #2: Enum.EnumDesc.resolveConstantDesc -> com.google.gson.FieldNamingPolicy
+    public static void viaEnumDesc() throws Exception {
+        Enum<?> e = Enum.EnumDesc.of(ClassDesc.of("com.google.gson.FieldNamingPolicy"), "IDENTITY")
+                .resolveConstantDesc(MethodHandles.publicLookup().in(org.objectweb.asm.Opcodes.class));
+        F1Quiet.sum += e.name().length();
+    }
+
+    // 8. Unseen route #3: MethodType#parameterList() (List<Class<?>>)
+    public static void viaParameterList() {
+        List<Class<?>> list = MethodType.fromMethodDescriptorString("(Lcom/google/gson/Gson;)V", null)
+                .parameterList();
+        F1Quiet.sum += list.size();
+    }
+
+    // 9. Unseen route #4: Field#getGenericType() on ProvenInert mojang.LoggerAdapterLog4j2 -> org.apache.logging.log4j.Logger
+    public static void viaProvenInertGenericType() throws Exception {
+        java.lang.reflect.Type t = org.spongepowered.asm.service.mojang.LoggerAdapterLog4j2.class
+                .getDeclaredField("logger").getGenericType();
+        F1Quiet.sum += t.getTypeName().length();
+    }
+
+    // 10. Negative twin: clean JDK/mod calls returning Class, Class[], MethodType, List, Optional
+    public static void cleanJdkRoutes() throws Exception {
+        MethodType mt = MethodType.fromMethodDescriptorString("(Ljava/lang/String;)V", null);
+        Class<?> s1 = ClassDesc.of("java.lang.String")
+                .resolveConstantDesc(MethodHandles.publicLookup().in(org.objectweb.asm.Opcodes.class));
+        MethodType mt2 = MethodTypeDesc.ofDescriptor("(Ljava/lang/String;)V")
+                .resolveConstantDesc(MethodHandles.publicLookup().in(org.objectweb.asm.Opcodes.class));
+        Class<?>[] p1 = mt.parameterArray();
+        Class<?>[] p2 = String.class.getMethod("concat", String.class).getParameterTypes();
+        List<Class<?>> l = mt2.parameterList();
+        Optional<Class<?>> opt = Optional.of(s1);
+        F1Quiet.sum += p1.length + p2.length + l.size() + opt.get().getName().length();
+    }
+}"#,
+            ),
+        ],
+        &extra,
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let cfg =
+        json!({"required": true, "package": "demo.mixin", "plugin": "demo.Plug", "mixins": []});
+
+    for (tag, entry) in [
+        ("from-mt", "demo.F1V7::viaFromMethodDescriptor"),
+        ("class-desc", "demo.F1V7::viaClassDesc"),
+        ("mt-desc", "demo.F1V7::viaMethodTypeDesc"),
+        ("param-array", "demo.F1V7::viaParameterArray"),
+        (
+            "method-params",
+            "demo.F1MethodParams::viaMethodGetParameterTypes",
+        ),
+        ("inert-field-type", "demo.F1V7::viaProvenInertFieldType"),
+        ("enum-desc", "demo.F1V7::viaEnumDesc"),
+        ("param-list", "demo.F1V7::viaParameterList"),
+        ("inert-generic-type", "demo.F1V7::viaProvenInertGenericType"),
+    ] {
+        let j = rt.jar(
+            &format!("f1v7-{tag}.jar"),
+            json!({"schemaVersion":1,"id":format!("f1v7_{}", tag.replace('-', "_")),"version":"1",
+                   "mixins":["boot.mixins.json"],
+                   "entrypoints":{"preLaunch":["demo.F1Quiet::quiet", entry, "demo.F1Quiet::quiet"]}}),
+            &["demo/Plug", "demo/F1Quiet", "demo/F1V7", "demo/F1MethodParams"],
+            vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+        );
+        let r = rt.launch_with(&cwd, &[&j], "preLaunch,main,server", &extra, "");
+        assert_eq!(r["failed"], json!([]), "F1 {tag} must not fail: {r}");
+        assert_eq!(
+            r["exact_returns"]["count"], 1,
+            "F1 {tag} must end exact_returns at 1: {r}"
+        );
+        assert!(
+            !r["exact_returns"]["ended_by"].is_null(),
+            "F1 {tag} ended_by must be set: {r}"
+        );
+    }
+
+    // Negative twin: clean JDK/mod Class, Class[], MethodType, List, Optional stay exact.
+    let j_clean = rt.jar(
+        "f1v7-clean.jar",
+        json!({"schemaVersion":1,"id":"f1v7_clean","version":"1",
+               "mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.F1Quiet::quiet","demo.F1V7::cleanJdkRoutes","demo.F1Quiet::quiet"]}}),
+        &["demo/Plug", "demo/F1Quiet", "demo/F1V7"],
+        vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+    );
+    let r_clean = rt.launch_with(&cwd, &[&j_clean], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        r_clean["failed"],
+        json!([]),
+        "F1 clean must not fail: {r_clean}"
+    );
+    assert_eq!(
+        r_clean["exact_returns"]["count"], 3,
+        "F1 clean JDK routes must stay exact: {r_clean}"
+    );
+    assert!(
+        r_clean["exact_returns"]["ended_by"].is_null(),
+        "F1 clean ended_by must be null: {r_clean}"
+    );
+}
+
+/// F1 (no-call bytecode routes): `ldc` class / array-class / `CONSTANT_MethodType`, `invokedynamic`
+/// lambda & switch static args, verifier method descriptor, `catch` type, lazy generic signature,
+/// and lazy mod annotation referencing an already-initialized `open_internal` parent class (`Gson`)
+/// all resolve through `FabricClassLoader.lookUp` -> `RealLoads.checkParentClass` and mark
+/// `exact_returns`.
+#[test]
+fn f1_v7_no_call_bytecode_routes_end_exact_returns() {
+    let work = work("bootstrap-v7-f1-nocall");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let quiet_plug = plugin("", "return true;");
+    let extra = parent_library_jars(&rt.libs);
+    launch_main_fixture(&rt, &[], &[]);
+    rt.compile_with(
+        &[
+            ("demo/Plug.java", &quiet_plug),
+            (
+                "demo/F1NoCall.java",
+                r#"package demo;
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
+import java.util.function.Function;
+public class F1NoCall {
+    public static int sum;
+    public static void quiet() { sum += 1; }
+    public static class LdcClass {
+        public static void run() { sum += com.google.gson.Gson.class.getName().length(); }
+    }
+    public static class LdcArray {
+        public static void run() { sum += com.google.gson.Gson[].class.getName().length(); }
+    }
+    public static class VerifierDesc {
+        private static void take(com.google.gson.Gson g) {}
+        public static void run() { take(null); sum += 1; }
+    }
+    public static class CatchType {
+        private static void noop() throws com.google.gson.JsonParseException {}
+        public static void run() {
+            try { noop(); } catch (com.google.gson.JsonParseException e) { sum += 2; }
+        }
+    }
+    public static class IndyLambda {
+        public static void run() {
+            Function<com.google.gson.Gson, Object> f = (com.google.gson.Gson g) -> g;
+            if (f.apply(null) == null) sum += 1;
+        }
+    }
+    public static class IndySwitch {
+        public static void run() {
+            Object o = Thread.State.RUNNABLE;
+            int v = switch (o) {
+                case com.google.gson.FieldNamingPolicy.IDENTITY -> 1;
+                default -> 0;
+            };
+            sum += v;
+        }
+    }
+    public static class LazyGeneric {
+        public List<com.google.gson.Gson> field;
+        public static void run() throws Exception {
+            Type t = LazyGeneric.class.getDeclaredField("field").getGenericType();
+            sum += ((ParameterizedType) t).getActualTypeArguments().length;
+        }
+    }
+    @Retention(RetentionPolicy.RUNTIME)
+    public @interface ModAnn { Class<?> value(); }
+    public static class LazyAnnotation {
+        @ModAnn(com.google.gson.Gson.class)
+        public int field;
+        public static void run() throws Exception {
+            Class<?> c = LazyAnnotation.class.getDeclaredField("field").getAnnotation(ModAnn.class).value();
+            sum += c.getName().length();
+        }
+    }
+}"#,
+            ),
+            (
+                "demo/GenLdcMt.java",
+                r#"package demo;
+import java.lang.classfile.*;
+import java.lang.constant.*;
+import java.nio.file.*;
+public class GenLdcMt {
+    public static void main(String[] args) throws Exception {
+        byte[] bytes = ClassFile.of().build(ClassDesc.of("demo.LdcMt"), cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("run", MethodTypeDesc.of(ConstantDescs.CD_void),
+                    ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, cob -> {
+                cob.ldc(MethodTypeDesc.ofDescriptor("(Lcom/google/gson/Gson;)V"));
+                cob.pop();
+                cob.return_();
+            });
+        });
+        Files.write(Path.of(args[0]), bytes);
+    }
+}"#,
+            ),
+        ],
+        &extra,
+    );
+    // Generate demo/LdcMt.class containing `ldc CONSTANT_MethodType "(Lcom/google/gson/Gson;)V"`.
+    let ldc_mt_path = rt.fixture.join("demo/LdcMt.class");
+    let generated = Command::new("java")
+        .args([
+            "-cp",
+            rt.fixture.to_str().unwrap(),
+            "demo.GenLdcMt",
+            ldc_mt_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "GenLdcMt failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let cfg =
+        json!({"required": true, "package": "demo.mixin", "plugin": "demo.Plug", "mixins": []});
+
+    for (tag, entry_cls, classes) in [
+        (
+            "ldc-class",
+            "demo.F1NoCall$LdcClass",
+            vec!["demo/Plug", "demo/F1NoCall", "demo/F1NoCall$LdcClass"],
+        ),
+        (
+            "ldc-array",
+            "demo.F1NoCall$LdcArray",
+            vec!["demo/Plug", "demo/F1NoCall", "demo/F1NoCall$LdcArray"],
+        ),
+        (
+            "ldc-mt",
+            "demo.LdcMt",
+            vec!["demo/Plug", "demo/F1NoCall", "demo/LdcMt"],
+        ),
+        (
+            "verifier-desc",
+            "demo.F1NoCall$VerifierDesc",
+            vec!["demo/Plug", "demo/F1NoCall", "demo/F1NoCall$VerifierDesc"],
+        ),
+        (
+            "catch-type",
+            "demo.F1NoCall$CatchType",
+            vec!["demo/Plug", "demo/F1NoCall", "demo/F1NoCall$CatchType"],
+        ),
+        (
+            "indy-lambda",
+            "demo.F1NoCall$IndyLambda",
+            vec!["demo/Plug", "demo/F1NoCall", "demo/F1NoCall$IndyLambda"],
+        ),
+        (
+            "indy-switch",
+            "demo.F1NoCall$IndySwitch",
+            vec!["demo/Plug", "demo/F1NoCall", "demo/F1NoCall$IndySwitch"],
+        ),
+        (
+            "lazy-generic",
+            "demo.F1NoCall$LazyGeneric",
+            vec!["demo/Plug", "demo/F1NoCall", "demo/F1NoCall$LazyGeneric"],
+        ),
+        (
+            "lazy-ann",
+            "demo.F1NoCall$LazyAnnotation",
+            vec![
+                "demo/Plug",
+                "demo/F1NoCall",
+                "demo/F1NoCall$ModAnn",
+                "demo/F1NoCall$LazyAnnotation",
+            ],
+        ),
+    ] {
+        let j = rt.jar(
+            &format!("f1nc-{tag}.jar"),
+            json!({"schemaVersion":1,"id":format!("f1nc_{}", tag.replace('-', "_")),"version":"1",
+                   "mixins":["boot.mixins.json"],
+                   "entrypoints":{"preLaunch":["demo.F1NoCall::quiet", format!("{entry_cls}::run"), "demo.F1NoCall::quiet"]}}),
+            &classes,
+            vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+        );
+        let r = rt.launch_with(&cwd, &[&j], "preLaunch,main,server", &extra, "");
+        assert_eq!(
+            r["failed"],
+            json!([]),
+            "F1 no-call {tag} must not fail: {r}"
+        );
+        assert_eq!(
+            r["exact_returns"]["count"], 1,
+            "F1 no-call {tag} must end exact_returns at 1: {r}"
+        );
+    }
+}

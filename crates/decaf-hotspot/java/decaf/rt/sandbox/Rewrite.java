@@ -55,7 +55,12 @@ public final class Rewrite {
     private static final ClassDesc BOUNDARY = ClassDesc.of("decaf.rt.sandbox.Boundary");
     private static final ClassDesc BRIDGE = ClassDesc.of("decaf.rt.Bridge");
     private static final ClassDesc MOD_THREADS = ClassDesc.of("decaf.rt.sandbox.ModThreads");
+    private static final ClassDesc REAL_LOADS = ClassDesc.of("decaf.rt.sandbox.RealLoads");
+    private static final ClassDesc CD_STREAM = ClassDesc.of("java.util.stream.Stream");
     private static final MethodTypeDesc CHECK_STRING = MethodTypeDesc.of(CD_String, CD_String);
+    private static final MethodTypeDesc CHECK_PARENT_OBJECT = MethodTypeDesc.of(CD_Object, CD_Object);
+    private static final MethodTypeDesc CHECK_PARENT_VALUE = MethodTypeDesc.of(CD_void, CD_Object);
+    private static final MethodTypeDesc CHECK_PARENT_STREAM = MethodTypeDesc.of(CD_STREAM, CD_STREAM);
     private static final ClassDesc OBJECTS = CD_Object.arrayType();
     private static final ClassDesc FORMAT_CALL = ClassDesc.of("decaf.rt.sandbox.ModThreads$FormatCall");
     private static final MethodTypeDesc ON_CONSTRUCT = MethodTypeDesc.of(
@@ -155,12 +160,19 @@ public final class Rewrite {
         };
     }
 
+    /** Policy/sink/guard invoke check excluding F1's pure post-return parent-class observer. */
+    public boolean needsPolicyInvoke(InvokeInstruction i) {
+        return handleConversion(i) || gameInterface(i) || site(i).action != Action.PASS || getClassCall(i)
+                || memoryPrinterConstructor(i) || checkedStringResult(i) || stringSink(i) != null;
+    }
+
     public boolean needsInvoke(InvokeInstruction i) {
         // H6: `getClass()` through any owner is rewritten so a stand-in reports its JDK class.
         // Stage 1 (M11'/M20): `toString()` / String-returning formatters & sinks pass through
         // the same guards for direct calls and method references.
-        return handleConversion(i) || gameInterface(i) || site(i).action != Action.PASS || getClassCall(i)
-                || memoryPrinterConstructor(i) || checkedStringResult(i) || stringSink(i) != null;
+        // F1: passed JDK/library calls whose return descriptor can carry a `Class` pass through
+        // `RealLoads.checkParent*`.
+        return needsPolicyInvoke(i) || checkedParentResult(i) != RealLoads.PASS_NONE;
     }
 
     /** The WorldVersion interface shares name() with other interfaces.
@@ -178,6 +190,15 @@ public final class Rewrite {
 
     public boolean needsInvokeDynamic(InvokeDynamicInstruction i) {
         return deniedBootstrap(i) || lambdaSite(i) != null;
+    }
+
+    public boolean needsPolicy(CodeElement element) {
+        if (fastNeeds(element)) return true;
+        return switch (element) {
+            case InvokeInstruction i -> needsPolicyInvoke(i);
+            case InvokeDynamicInstruction i -> needsInvokeDynamic(i);
+            default -> false;
+        };
     }
 
     public boolean needs(CodeElement element) {
@@ -748,10 +769,12 @@ public final class Rewrite {
                     }
                     StringSink sink = stringSink(i);
                     boolean check = checkedStringResult(i);
-                    if (sink == null && !check) return false;
+                    int parentCheck = checkedParentResult(i);
+                    if (sink == null && !check && parentCheck == RealLoads.PASS_NONE) return false;
                     if (sink == null) code.with(i);
                     else emitStringSink(code, i, sink, site);
                     if (check) code.invokestatic(MOD_THREADS, "checkString", CHECK_STRING);
+                    if (parentCheck != RealLoads.PASS_NONE) emitParentResultCheck(code, parentCheck);
                     return true;
                 }
                 // A newly guarded Log4j implementation can turn the interface
@@ -903,6 +926,31 @@ public final class Rewrite {
     private static boolean getClassCall(InvokeInstruction i) {
         return (i.opcode() == Opcode.INVOKEVIRTUAL || i.opcode() == Opcode.INVOKEINTERFACE)
                 && i.name().equalsString("getClass") && i.type().equalsString("()Ljava/lang/Class;");
+    }
+
+    /**
+     * F1: return-check mode for an {@code Action.PASS} call on a trusted JDK/library owner whose
+     * static return descriptor can carry a {@code Class} or non-inert parent object.
+     */
+    private static int checkedParentResult(InvokeInstruction i) {
+        if (i.name().equalsString("<init>")) return RealLoads.PASS_NONE;
+        String owner = i.owner().asInternalName();
+        if (!Policy.trusted(owner)) return RealLoads.PASS_NONE;
+        return RealLoads.passReturnCheckKind(owner, i.type().stringValue());
+    }
+
+    private static void emitParentResultCheck(CodeBuilder code, int kind) {
+        switch (kind) {
+            case RealLoads.PASS_OBJECT ->
+                    code.invokestatic(REAL_LOADS, "checkParentObject", CHECK_PARENT_OBJECT);
+            case RealLoads.PASS_VALUE ->
+                    code.dup().invokestatic(REAL_LOADS, "checkParentValue", CHECK_PARENT_VALUE);
+            case RealLoads.PASS_WATCHED_VALUE ->
+                    code.dup().invokestatic(REAL_LOADS, "checkParentWatchedValue", CHECK_PARENT_VALUE);
+            case RealLoads.PASS_STREAM ->
+                    code.invokestatic(REAL_LOADS, "checkParentStream", CHECK_PARENT_STREAM);
+            default -> {}
+        }
     }
 
     /**
@@ -1475,7 +1523,8 @@ public final class Rewrite {
             };
             InvokeInstruction call = InvokeInstruction.of(opcode, handle.reference());
             if (checkedStringResult(call) || site.action == Action.PASS && stringSink(call) != null
-                    || stringSink(call) == StringSink.LOG) {
+                    || stringSink(call) == StringSink.LOG
+                    || site.action == Action.PASS && checkedParentResult(call) != RealLoads.PASS_NONE) {
                 return new Site(call.owner().asInternalName(), h.methodName(), h.lookupDescriptor(),
                         site.action, site.kind, call);
             }

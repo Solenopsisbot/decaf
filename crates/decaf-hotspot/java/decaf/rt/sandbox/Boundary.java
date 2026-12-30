@@ -50,6 +50,7 @@ public final class Boundary {
         static final MethodHandle CLASS_REFLECTION_PASSES;
         static final MethodHandle NO_UNVERIFIED_HIDDEN;
         static final MethodHandle RUNS_DIRECT;
+        static final MethodHandle CHECK_PARENT_RESULT;
 
         static {
             try {
@@ -68,6 +69,8 @@ public final class Boundary {
                         MethodType.methodType(boolean.class));
                 RUNS_DIRECT = lookup.findVirtual(Site.class, "runsDirect",
                         MethodType.methodType(boolean.class, Object.class));
+                CHECK_PARENT_RESULT = lookup.findStatic(RealLoads.class, "checkParentResult",
+                        MethodType.methodType(Object.class, ModClassLoader.class, Class.class, Object.class));
             } catch (ReflectiveOperationException e) {
                 throw new ExceptionInInitializerError(e);
             }
@@ -737,7 +740,7 @@ public final class Boundary {
             if (direct != null) return new ConstantCallSite(direct);
         }
         Site site = new Site(caller, owner, name, desc, plan, kind, original, type, memberType);
-        return site.callSite;
+        return site.publicCallSite();
     }
 
     /**
@@ -1246,7 +1249,7 @@ public final class Boundary {
      * {@code keySet()}, a {@code TreeMap} sub-map, ...) may delegate to a mod's collection, so
      * it is not here and counts.
      */
-    private static final Set<String> PURE_JDK_CONTAINERS = Set.of(
+    static final Set<String> PURE_JDK_CONTAINERS = Set.of(
             "java.util.ArrayList", "java.util.LinkedList", "java.util.ArrayDeque",
             "java.util.HashMap", "java.util.LinkedHashMap", "java.util.TreeMap",
             "java.util.HashSet", "java.util.LinkedHashSet", "java.util.TreeSet",
@@ -1568,6 +1571,21 @@ public final class Boundary {
             } else {
                 callSite = new ConstantCallSite(slow);
             }
+        }
+
+        /**
+         * F1 single exit point: wrap every {@code Boundary.Site} whose static return type can
+         * carry a {@code Class} or non-inert parent object so fast-path and slow-path returns alike
+         * pass through {@link RealLoads#checkParentResult}.
+         */
+        CallSite publicCallSite() {
+            if (!RealLoads.canCarryClassReturnType(result)) return callSite;
+            ModClassLoader mcl = lookup.lookupClass().getClassLoader() instanceof ModClassLoader m ? m : null;
+            MethodHandle filter = MethodHandles.insertArguments(Handles.CHECK_PARENT_RESULT, 0, mcl, result)
+                    .asType(MethodType.methodType(result, result));
+            MethodHandle base = callSite instanceof ConstantCallSite
+                    ? callSite.getTarget() : callSite.dynamicInvoker();
+            return new ConstantCallSite(MethodHandles.filterReturnValue(base, filter));
         }
 
         private MethodHandle receiverTarget(Object receiver) {
@@ -2164,7 +2182,7 @@ public final class Boundary {
                     MethodHandle virtual = MethodHandles.dropArguments(bound, 0, Class.class);
                     Site site = new Site(lk, "java/lang/Class", query, bound.type().toMethodDescriptorString(),
                             Action.GUARD, 0, virtual, virtual.type(), bound.type());
-                    return site.callSite.dynamicInvoker().bindTo(args[1]);
+                    return site.publicCallSite().dynamicInvoker().bindTo(args[1]);
                 }
                 if (args[1] instanceof Member target) {
                     // Review round 3: `unreflect(Object.class.getMethod("getClass"))` is the
@@ -2211,7 +2229,7 @@ public final class Boundary {
                         MethodHandle virtual = MethodHandles.dropArguments(bound, 0, Class.class);
                         Site site = new Site(lk, "java/lang/Class", member, type, Action.MODEL, 0,
                                 virtual, virtual.type(), bound.type());
-                        return site.callSite.dynamicInvoker().bindTo(args[1]);
+                        return site.publicCallSite().dynamicInvoker().bindTo(args[1]);
                     }
                     // H6 review round 2: a handle to `getClass` would see a stand-in stream's
                     // own class. Counted, like the reflective call.
@@ -2737,20 +2755,6 @@ public final class Boundary {
                     if (exposesStandardSystemProperty(entry)) return counted(owner, name, desc, result);
                 }
             }
-            // B2 / B3 / B4: any class returned to mod code through a guarded lookup (`ClassLoader.loadClass`,
-            // `Lookup.findClass`, bulk class lookup, etc.) must pass the verified parent-class gate.
-            if (LibraryPolicy.classLookup(owner, name, desc) || Policy.classLoaderLookup(owner, name)
-                    || (receiver instanceof MethodHandles.Lookup && name.equals("findClass"))) {
-                ModClassLoader mcl = lookup.lookupClass().getClassLoader() instanceof ModClassLoader m ? m : null;
-                if (answer instanceof Class<?> cls) {
-                    RealLoads.checkParentClass(mcl, cls);
-                } else if (isStatic && LibraryPolicy.bulkClassLookup(owner, name, desc)
-                        && answer instanceof List<?> classes) {
-                    for (Object entry : classes) {
-                        if (entry instanceof Class<?> cls) RealLoads.checkParentClass(mcl, cls);
-                    }
-                }
-            }
             // P2-B: inside PluginCalls.inWindow(), a library class-lookup wrapper resolving a
             // shimmed game class counts file-inertly.
             if (!countedClassLookup && PluginCalls.inWindow() && LibraryPolicy.classLookup(owner, name, desc)) {
@@ -2861,7 +2865,7 @@ public final class Boundary {
             MethodType memberType = isStatic ? type : type.dropParameterTypes(0, 1);
             Site site = new Site(caller, internal(target), member, desc, plan, isStatic ? 1 : 0,
                     handle.asFixedArity(), type, memberType);
-            MethodHandle invocation = site.callSite.dynamicInvoker();
+            MethodHandle invocation = site.publicCallSite().dynamicInvoker();
             // Handle calls lack the formatting checks emitted around a direct invocation.
             // Apply them per call so a bound message is checked only when formatted.
             if (!isStatic && member.equals("getFormattedMessage") && desc.equals("()Ljava/lang/String;")) {

@@ -179,6 +179,7 @@ public final class FileStreams {
         if (type == ChannelOutput.class || type == ChannelInput.class) {
             return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
         }
+        RealLoads.checkParentClass(RealLoads.activeModLoader(), type);
         return type;
     }
 
