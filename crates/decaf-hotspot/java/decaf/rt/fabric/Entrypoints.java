@@ -1106,6 +1106,31 @@ public final class Entrypoints {
         return hookRows(tailHooks);
     }
 
+    /** The callbacks {@link #bootstrapCallbacks} last answered. */
+    private static java.util.List<decaf.rt.mixin.Weaving.BootstrapCallback> callbacks = java.util.List.of();
+
+    /**
+     * What becomes of each callback {@code asked} ({@code Weaving.bootstrapCallbacks}): four strings
+     * each, its mod, its place at its point, {@code "applies"} or nothing, and why Decaf leaves it,
+     * empty for one {@link #bootstrapCallback} runs.
+     */
+    private static String[] bootstrapCallbacks(String[] asked) {
+        callbacks = Driver.loader instanceof FabricClassLoader fabric ? fabric.bootstrapCallbacks(asked)
+                : java.util.List.of();
+        var out = new ArrayList<String>();
+        for (var callback : callbacks) {
+            var hook = callback.hook();
+            Collections.addAll(out, hook.mod(), Integer.toString(callback.order()), callback.applies() ? "applies" : "",
+                    hook.left() == null ? "" : hook.left());
+        }
+        return out.toArray(String[]::new);
+    }
+
+    /** {@link #launchMain} for {@link #bootstrapCallbacks}. */
+    private static String bootstrapCallback(int index) throws Throwable {
+        return runHook(callbacks.get(index).hook(), "bootstrap");
+    }
+
     private static String[] hookRows(java.util.List<decaf.rt.mixin.Weaving.LaunchHook> hooks) {
         var out = new ArrayList<String>();
         for (var hook : hooks) {

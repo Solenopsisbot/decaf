@@ -464,6 +464,10 @@ pub(crate) fn prepare_fabric_with_config(
     selection: Selection,
     config: &crate::fabric_config::FabricConfig,
 ) -> Result<Prepared, String> {
+    // This start neither runs nor counts what `loader::run` settles, so it needs the pass.
+    if config.bootstrap_in_jvm {
+        return Err("an embedded start runs the bootstrap callbacks before the JVM".into());
+    }
     let facts = facts::Facts::read(launch.facts)?;
     // A stale shim surface throws where it should count (r21 review F5): refused before any
     // of the pack is seeded, as `decaf-hotspot run` refuses it.
@@ -589,7 +593,8 @@ pub fn start_prepared(
                 // Then the end of the game's bootstrap, as in `loader::run`.
                 // Its failure does not stop the launch (`fabric::BootstrapTail`).
                 let before = marks();
-                let failure = fabric::bootstrap_tail_hooks(env, &plan.bootstrap_left)?.run(env)?;
+                let failure =
+                    fabric::bootstrap_tail_hooks(env, &plan.bootstrap_left)?.run(env, None)?;
                 if let Some(text) = failure {
                     causes.push(failure_cause(hook_exception(&text), before));
                     failures.push(text);
@@ -1538,6 +1543,28 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    /// `loader::run` alone runs or counts the callbacks a config leaves to the JVM. This start
+    /// refuses such a config, before it reads anything, so none is lost in silence.
+    #[test]
+    fn an_embedded_start_keeps_the_interpreters_bootstrap_pass() {
+        let launch = FabricLaunch {
+            jars: &[],
+            kind: "main",
+            facts: "/nonexistent/facts.txt",
+            resolver: "",
+            game_version: None,
+        };
+        let refusal = |bootstrap_in_jvm| {
+            let mut config = crate::fabric_config::FabricConfig::default();
+            config.bootstrap_in_jvm = bootstrap_in_jvm;
+            let selection = Selection(crate::loader::real::Selection::empty());
+            prepare_fabric_with_config(&launch, selection, &config).err()
+        };
+        let pass = "an embedded start runs the bootstrap callbacks before the JVM";
+        assert_eq!(refusal(true).as_deref(), Some(pass));
+        assert_ne!(refusal(false).as_deref(), Some(pass));
+    }
 
     /// The total is unknown until the start has the launch's slots, and a point names a stage
     /// and counts slots without claiming that any of them worked.

@@ -333,6 +333,9 @@ fn parse_args() -> Args {
     a.fabric_config.use_server_arguments = matches!(a.cmd.as_str(), "run" | "ticks")
         && declared_launch::server_launch(&a.kind)
         && !a.facts_json;
+    // `ticks` starts the embedder's way, and `--facts-json` compares the interpreter's own pass, so
+    // both keep it.
+    a.fabric_config.bootstrap_in_jvm = a.cmd == "run" && !a.facts_json;
     if a.fabric_config.game_effects.is_some()
         && (a.cmd != "run"
             || a.kind != "fabric"

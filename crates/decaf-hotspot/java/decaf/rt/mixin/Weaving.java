@@ -273,6 +273,31 @@ public interface Weaving {
     }
 
     /**
+     * One callback asked for. {@code applies}: false only when this selection surely does not apply
+     * its Mixin to the target. {@code order}: its place among the hooks at the same point.
+     */
+    record BootstrapCallback(boolean applies, int order, LaunchHook hook) {}
+
+    /**
+     * The callbacks {@code asked} (four strings each: target class, method, Mixin, handler) at the
+     * end of static game methods and initializers, in the order asked
+     * (docs/hotspot/mixin.md, "Callbacks inside the game's bootstrap").
+     */
+    default java.util.List<BootstrapCallback> bootstrapCallbacks(String[] asked) {
+        return leftCallbacks(asked);
+    }
+
+    /** {@link #bootstrapCallbacks} where nothing is woven. */
+    static java.util.List<BootstrapCallback> leftCallbacks(String[] asked) {
+        java.util.List<BootstrapCallback> out = new java.util.ArrayList<>();
+        for (int at = 0; at + 3 < asked.length; at += 4) {
+            out.add(new BootstrapCallback(true, 0,
+                    new LaunchHook("", asked[at + 2], asked[at + 3], "", null, "Mixin does not run")));
+        }
+        return out;
+    }
+
+    /**
      * Whether no declared or selected Mixin may target any of {@code names} (binary names), as
      * far as this selection knows ({@link #selectionUncertain}).
      */

@@ -325,7 +325,7 @@ report only. The hold below asks the JVM itself and needs no flag.
 | `first_minecraft` | The first sample that found one, and the last complete sample before it. The order inside a sample is not known |
 | `pre_launch_output_streams` | Every scanned `Files.newOutputStream` in `preLaunch`, with the state just before it |
 | `crossings` | Members Java asked the bridge for, by stage. A fast path is also in `call`; `fast_call_unnamed` is `unnamed_fast_calls` by stage, in this window |
-| `bootstrap_pass_changed` | Virtual paths the interpreter's bootstrap pass changed or marked |
+| `bootstrap_pass_changed` | Virtual paths the interpreter's bootstrap pass changed or marked. A `run` launch has no such pass and shows none (mixin.md, "Callbacks inside the game's bootstrap") |
 | `files_at_end` | Length and SHA-256 of each file in the game directory at the end of `preLaunch`, null where unknown |
 | `gaps` | What was not scanned or read, and what no sample can show |
 

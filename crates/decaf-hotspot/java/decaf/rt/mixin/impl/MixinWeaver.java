@@ -1547,6 +1547,28 @@ public final class MixinWeaver implements Weaving {
         return launchHooks(plugins -> BootstrapTail.plan(pluginDecisions(), configs, referenceMappers, plugins));
     }
 
+    @Override
+    public synchronized List<Weaving.BootstrapCallback> bootstrapCallbacks(String[] asked) {
+        Map<String, List<Weaving.LaunchHook>> points = new HashMap<>();
+        String[] rows = pluginDecisions();
+        List<Weaving.BootstrapCallback> out = new ArrayList<>();
+        for (int at = 0; at + 3 < asked.length; at += 4) {
+            String target = asked[at], method = asked[at + 1], mixin = asked[at + 2], handler = asked[at + 3];
+            List<Weaving.LaunchHook> hooks = points.computeIfAbsent(target + "#" + method, point ->
+                    launchHooks(plugins -> BootstrapTail.plan(target, method, rows, configs, referenceMappers, plugins)));
+            boolean unknown = hooks.size() == 1 && hooks.getFirst().mixin().equals("*");
+            boolean applies = unknown || rows == null || BootstrapTail.mayApply(rows, mixin, target);
+            int order = 0;
+            while (order < hooks.size() && !(hooks.get(order).mixin().equals(mixin)
+                    && hooks.get(order).handler().equals(handler))) order++;
+            Weaving.LaunchHook hook = order < hooks.size() ? hooks.get(order)
+                    : new Weaving.LaunchHook("", mixin, handler, "", null,
+                            unknown ? hooks.getFirst().left() : "it is not at the end of " + method);
+            out.add(new Weaving.BootstrapCallback(applies, order, hook));
+        }
+        return out;
+    }
+
     /**
      * {@code plan}'s hooks, or the one unknown hook when this selection is not certain. It gets
      * each config's plugin class ({@code ""}: none, null: not known).

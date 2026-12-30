@@ -58,8 +58,14 @@
 //! delays the freeze until after mod initialization, and which game it is is not modelled (the
 //! client's `RangeSelectItemModelProperties.bootstrap()` is such a point: a `put` into its id
 //! mapper is not a registry write).
+//!
+//! An embedder whose own VM runs the mods must not run a callback here as well: its classes would
+//! be initialized twice, in two sets of statics. It asks [`plan_selected_bootstrap_injectors`] for
+//! the callbacks and their turns, runs what it can there, and counts the rest
+//! ([`StdHost::count_bootstrap_callback`]).
 
 use super::*;
+use crate::io_epoch::ladder;
 
 /// The `TAIL` points the 26.3 server's bootstrap reaches, in order
 /// (`tools/trace_bootstrap_clinit_order.py`): a class's internal name where its `<clinit>`
@@ -398,10 +404,7 @@ fn unit_callbacks(index: usize, unit: &BootstrapUnit<'_>, include_nested: bool) 
                 && plan.shift.is_none()
                 && plan.callback.descriptor == TAIL_HANDLER_DESCRIPTOR
                 && handler;
-            // The server's bootstrap loads the class before mods only if Fabric's does; on the
-            // client, the list ends where Fabric runs the first entrypoint.
-            let loaded = side == MixinSide::Client
-                || crate::mixin_class_loading::server_loads_before_mods(target);
+            let loaded = loaded_before_mods(side, target);
             let hook_site = crate::hook_shapes::game_hook_site_at(&plan.target, &plan.at).is_some();
             let position = match decide(
                 side_order(side),
@@ -457,6 +460,117 @@ pub fn run_selected_bootstrap_injectors(
     run_bootstrap(units, budget, false)
 }
 
+/// One callback of the pass, for an embedder that runs it in its own VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedCallback {
+    pub plan: MixinInjectionPlan,
+    /// When the side's bootstrap reaches the end of the target method. `None` when it does so at
+    /// no one turn, or for a class the side does not load before mods: such a callback cannot run
+    /// at the game's own time.
+    pub turn: Option<usize>,
+    /// The interpreter's pass would have run it ([`run_selected_bootstrap_injectors`]).
+    pub interpreted: bool,
+}
+
+/// [`run_selected_bootstrap_injectors`] without running or counting anything: every callback the
+/// pass has an answer for, in Mixin's apply order within a mod. The hooked-answer rule is enforced
+/// from here on, as there, and the host's pass is over. The embedder counts each callback it does
+/// not run ([`StdHost::count_bootstrap_callback`]).
+pub fn plan_selected_bootstrap_injectors(unit: &mut BootstrapUnit<'_>) -> Vec<PlannedCallback> {
+    unit.host.enforce_game_mixin_hooks();
+    if std::mem::replace(&mut unit.host.bootstrap_injectors_ran, true) {
+        return Vec::new();
+    }
+    let side = unit.host.mixin_side();
+    let pending = unit_callbacks(0, unit, false);
+    let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for entry in &pending {
+        let target = entry.plan.target.owner.clone();
+        owners
+            .entry(target)
+            .or_default()
+            .insert(entry.owner.clone());
+    }
+    let planned: Vec<PlannedCallback> = pending
+        .into_iter()
+        .map(|entry| PlannedCallback {
+            turn: loaded_before_mods(side, &entry.plan.target.owner)
+                .then(|| bootstrap_turn(side_order(side), &entry.plan.target))
+                .flatten(),
+            interpreted: entry.position.is_some() && owners[&entry.plan.target.owner].len() == 1,
+            plan: entry.plan,
+        })
+        .collect();
+    unit.host.bootstrap_callbacks_left = planned.iter().map(|entry| entry.plan.clone()).collect();
+    planned
+}
+
+/// The one turn at which `order` reaches the end of `target`, a static initializer or a `()V`
+/// method, whatever its callback looks like.
+fn bootstrap_turn(order: &BTreeMap<&'static str, Point>, target: &MethodRef) -> Option<usize> {
+    if target.name == "<clinit>" {
+        return order.get(target.owner.as_str())?.turn;
+    }
+    if !matches!(target.descriptor.as_str(), "" | "()V") {
+        return None;
+    }
+    let point = order.get(format!("{}.{}()V", target.owner, target.name).as_str())?;
+    (!point.overloaded || !target.descriptor.is_empty())
+        .then_some(point.turn)
+        .flatten()
+}
+
+/// The server's bootstrap loads the class before mods only if Fabric's does; on the client, the
+/// list ends where Fabric runs the first entrypoint.
+fn loaded_before_mods(side: MixinSide, target: &str) -> bool {
+    side == MixinSide::Client || crate::mixin_class_loading::server_loads_before_mods(target)
+}
+
+/// The turn at which `Bootstrap.bootStrap()` ends on the client or the server.
+pub fn bootstrap_end(client: bool) -> Option<usize> {
+    let side = if client {
+        MixinSide::Client
+    } else {
+        MixinSide::Server
+    };
+    side_order(side)
+        .get("net/minecraft/server/Bootstrap.bootStrap()V")?
+        .turn
+}
+
+/// Whether the static initializer of the game class `owner` has ended when a callback of `turn`
+/// runs, so that using the class there initializes nothing the bootstrap would have later.
+pub fn bootstrap_initialized(client: bool, owner: &str, turn: usize) -> bool {
+    let side = if client {
+        MixinSide::Client
+    } else {
+        MixinSide::Server
+    };
+    side_order(side)
+        .get(owner)
+        .and_then(|point| point.turn)
+        .is_some_and(|ended| ended <= turn)
+}
+
+/// Whether a registration into `registry` by a callback of `turn` finds the rows the game has
+/// then, which decide its place, and a registry that takes it.
+///
+/// A mod's own registry has the mods' rows alone and is never frozen. Of the built-in ones only the
+/// data component types are known: in 26.3 `DataComponents.<clinit>` registers all of the game's
+/// (its private `register` is the only code of either jar that registers there). Every other one
+/// may still be filled later. From `BuiltInRegistries.freeze()` on none is known (see the pass).
+pub fn bootstrap_registration_exact(client: bool, registry: &str, turn: usize) -> bool {
+    let side = if client {
+        MixinSide::Client
+    } else {
+        MixinSide::Server
+    };
+    !registry.starts_with("minecraft:")
+        || registry == "minecraft:data_component_type"
+            && bootstrap_initialized(client, "net/minecraft/core/component/DataComponents", turn)
+            && freeze_turn(side).is_some_and(|freeze| turn < freeze)
+}
+
 fn run_bootstrap(
     units: &mut [BootstrapUnit<'_>],
     budget: &ExecutionBudget,
@@ -497,10 +611,8 @@ fn run_bootstrap(
     // sets the file epoch, with the callback as its cause (`game_mixin_hooks.rs`).
     for entry in counted {
         let host = &mut *units[entry.unit].host;
-        host.unknown_host_calls.count(format!(
-            "{}#{}",
-            entry.plan.target.owner, entry.plan.target.name
-        ));
+        host.unknown_host_calls
+            .count(callback_count(&entry.plan.target));
         host.set_file_epoch(&entry.plan.callback, OperandTier::Other);
         host.bootstrap_callbacks_left.push(entry.plan);
     }
@@ -579,12 +691,44 @@ fn built_in_registrations(host: &StdHost) -> usize {
         .count()
 }
 
+/// The key a callback into `target` is counted under.
+fn callback_count(target: &MethodRef) -> String {
+    format!("{}#{}", target.owner, target.name)
+}
+
 impl StdHost {
+    /// Count a callback of [`plan_selected_bootstrap_injectors`] the embedder does not run at the
+    /// game's own time, as the pass counts one, and answer the key. Its file effects are unknown
+    /// too: the embedder marks the files where the callback would have run.
+    pub fn count_bootstrap_callback(&mut self, plan: &MixinInjectionPlan) -> String {
+        let key = callback_count(&plan.target);
+        self.unknown_host_calls.count(key.clone());
+        key
+    }
+
+    /// Hold the file epoch of a callback counted before anything could run it, as
+    /// [`Self::defer_file_epoch_past_selection`] holds the pass's. The first one is the cause.
+    pub fn defer_bootstrap_epoch(&mut self, plan: &MixinInjectionPlan) {
+        self.awaiting_selection = true;
+        // The ladder lists each callback, as when the pass counts it.
+        let already = self.deferred_file_epoch.is_some() || self.io_file_unknown("/");
+        ladder::note_attempt(
+            &plan.callback,
+            OperandTier::Other,
+            already,
+            ladder::Source::Bootstrap,
+        );
+        self.deferred_file_epoch
+            .get_or_insert_with(|| (plan.callback.clone(), OperandTier::Other));
+    }
+
     /// The callbacks the bootstrap pass counted instead of running, one plan per target and
     /// point. An embedder that runs one of them later (decaf-hotspot's `BootstrapTail`) keeps the
     /// pass's count and its file epoch. A plan that is not here ran in the pass, or is none of the
     /// pass's: it must not run again. A Mixin into several classes can have one handler here for
     /// one target after it ran for another, so match the target as well as the callback.
+    ///
+    /// After [`plan_selected_bootstrap_injectors`] it is every callback planned: none ran here.
     pub fn bootstrap_callbacks_left(&self) -> &[MixinInjectionPlan] {
         &self.bootstrap_callbacks_left
     }

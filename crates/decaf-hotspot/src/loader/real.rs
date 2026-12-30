@@ -135,6 +135,24 @@ pub struct Selection {
     _folder: tempfile::TempDir,
 }
 
+#[cfg(test)]
+impl Selection {
+    /// The set of a launch with no mods.
+    pub(crate) fn empty() -> Self {
+        Self {
+            roots: Vec::new(),
+            nested: Vec::new(),
+            builtins: Vec::new(),
+            children: BTreeMap::new(),
+            containing: BTreeMap::new(),
+            empty_server_arguments: false,
+            loader_jar: None,
+            mixinextras_file: None,
+            _folder: tempfile::tempdir().unwrap(),
+        }
+    }
+}
+
 /// [`CLASS_PATH`]'s value, unchecked: for a caller that hands it to [`select_in_vm`], which
 /// checks each jar once as it makes its private copy (review round 4, NB4: no second read).
 pub fn class_path_value() -> Result<String, String> {

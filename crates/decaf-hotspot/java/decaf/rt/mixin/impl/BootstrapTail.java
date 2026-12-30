@@ -13,7 +13,14 @@ import java.lang.classfile.CodeModel;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.ConstantInstruction;
+import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.LoadInstruction;
+import java.lang.classfile.instruction.NewObjectInstruction;
+import java.lang.classfile.instruction.ReturnInstruction;
+import java.lang.classfile.instruction.StackInstruction;
+import java.lang.classfile.instruction.StoreInstruction;
 import java.lang.reflect.AccessFlag;
 import java.util.ArrayList;
 import java.util.List;
@@ -39,6 +46,11 @@ import org.spongepowered.asm.mixin.refmap.IReferenceMapper;
  * counts, and the file epoch they set, stand: a hook run here starts after them, like the
  * entrypoints. Only what decides whether the end is reached, or in which order its own hooks run,
  * keeps a hook from running.
+ *
+ * <p>{@link #plan(String, String, String[], Configs, Map, Function)} answers the same for the end of
+ * any other static {@code ()V} method or static initializer of a game class
+ * (docs/hotspot/mixin.md, "Callbacks inside the game's bootstrap"). Such a handler may do more
+ * than call one method, as long as it uses the mods' own classes alone.
  */
 final class BootstrapTail {
     private BootstrapTail() {}
@@ -46,6 +58,7 @@ final class BootstrapTail {
     private static final ClassFile CF = ClassFile.of();
     static final String TARGET = "net.minecraft.server.Bootstrap";
     private static final String METHOD = "bootStrap";
+    private static final String INITIALIZER = "<clinit>";
     private static final String DESCRIPTOR = "()V";
     private static final String HANDLER = "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V";
     private static final String EXTRAS = "Lcom/llamalad7/mixinextras/injector/";
@@ -56,8 +69,9 @@ final class BootstrapTail {
     /**
      * Plugins with a {@code postApply} that was read and leaves {@code Bootstrap} alone, by the
      * exact classes it runs. ModernFix 5.27.21's edits a class only for its own
-     * {@code BlockStateBaseMixin}, then calls its platform hook, which is empty on Fabric. The hook
-     * loader tries the NeoForge one first: {@code ""} is a class that must be absent.
+     * {@code BlockStateBaseMixin}, then calls its platform hook, which is empty on Fabric. So it
+     * leaves every target alone but that Mixin's ({@link #spares}). The hook loader tries the
+     * NeoForge one first: {@code ""} is a class that must be absent.
      */
     private static final Map<String, Map<String, String>> SPARING = Map.of(
             "org.embeddedt.modernfix.core.ModernFixMixinPlugin", Map.of(
@@ -78,18 +92,31 @@ final class BootstrapTail {
      */
     static List<Weaving.LaunchHook> plan(String[] rows, Configs configs,
             Map<String, IReferenceMapper> mappers, Function<String, String> plugins) {
+        return plan(TARGET, METHOD, rows, configs, mappers, plugins);
+    }
+
+    /**
+     * {@link #plan(String[], Configs, Map, Function)} for the end of {@code method}, a static
+     * {@code ()V} method or the static initializer of {@code target}. The compiler gives an
+     * initializer one {@code return} (JLS 8.7), and every one of 26.3's has one, so {@code RETURN}
+     * is its end too.
+     */
+    static List<Weaving.LaunchHook> plan(String target, String method, String[] rows, Configs configs,
+            Map<String, IReferenceMapper> mappers, Function<String, String> plugins) {
+        boolean initializer = method.equals(INITIALIZER);
+        boolean tail = target.equals(TARGET) && method.equals(METHOD);
         List<Member> members = new ArrayList<>();
         for (String row : rows) {
             String[] cells = row.split("\t", -1);
             if (cells[0].equals("*")) return LaunchMain.unknown("the Mixin selection is not certain");
             if (cells[0].equals("?")) {
-                if (cells[1].equals(TARGET)) {
-                    return LaunchMain.unknown("which Mixins apply to " + TARGET + " is not certain");
+                if (cells[1].equals(target)) {
+                    return LaunchMain.unknown("which Mixins apply to " + target + " is not certain");
                 }
                 continue;
             }
-            boolean early = cells[1].equals("early") && LaunchMain.names(cells[3], TARGET);
-            if (!LaunchMain.names(cells[2], TARGET) && !early) continue;
+            boolean early = cells[1].equals("early") && LaunchMain.names(cells[3], target);
+            if (!LaunchMain.names(cells[2], target) && !early) continue;
             IMixinInfo info = Decisions.info(cells[0]);
             // Without Mixin's own object its place in the order is not known.
             if (info == null) return LaunchMain.unknown("Mixin did not prepare " + cells[0]);
@@ -118,28 +145,29 @@ final class BootstrapTail {
                 String plugin = plugins.apply(path);
                 if (plugin == null || mappers.get(path) == null) {
                     all = LaunchMain.first(all, mixin + ": its config is not known");
-                } else if (!plugin.isEmpty() && !spares(plugin)) {
-                    all = LaunchMain.first(all, plugin + " may edit " + TARGET + " as it applies " + mixin);
+                } else if (!plugin.isEmpty() && !spares(plugin, target)) {
+                    all = LaunchMain.first(all, plugin + " may edit " + target + " as it applies " + mixin);
                 }
             }
             if (!LaunchMain.quietInitializer(model)) {
-                all = LaunchMain.first(all, mixin + " initializes " + TARGET);
+                all = LaunchMain.first(all, mixin + " initializes " + target);
             }
-            for (MethodModel method : model.methods()) {
-                List<Annotation> annotations = LaunchMain.annotations(method);
+            for (MethodModel handled : model.methods()) {
+                List<Annotation> annotations = LaunchMain.annotations(handled);
                 List<Annotation> injectors = annotations.stream().filter(LaunchMain::injector).toList();
                 if (injectors.isEmpty()) {
-                    if (LaunchMain.replaces(method, annotations, METHOD, DESCRIPTOR)) {
-                        all = LaunchMain.first(all, mixin + " replaces " + METHOD);
+                    // A Mixin's own initializer is added to the target's, not put in its place.
+                    if (!initializer && LaunchMain.replaces(handled, annotations, method, DESCRIPTOR)) {
+                        all = LaunchMain.first(all, mixin + " replaces " + method);
                     }
                     continue;
                 }
                 Selects selects = Selects.NO;
                 boolean end = false;
                 for (Annotation injector : injectors) {
-                    Selects one = LaunchMain.selects(injector, mixin, TARGET, METHOD, DESCRIPTOR, declaring, mappers);
+                    Selects one = LaunchMain.selects(injector, mixin, target, method, DESCRIPTOR, declaring, mappers);
                     if (one == Selects.NO) continue;
-                    all = LaunchMain.first(all, diverts(mixin, method, injector));
+                    all = LaunchMain.first(all, diverts(mixin, method, handled, injector));
                     if (!atEnd(injector)) continue;
                     end = true;
                     selects = one;
@@ -148,15 +176,15 @@ final class BootstrapTail {
                     }
                 }
                 if (!end) continue;
-                String handler = method.methodName().stringValue();
+                String handler = handled.methodName().stringValue();
                 String why = stop;
                 if (why == null && !member.known()) why = "whether it applies is not certain";
                 if (why == null && injectors.size() > 1) why = "it has several injectors";
                 if (why == null && declaring.size() != 1) why = "several configs list its Mixin";
-                if (why == null) why = problem(mixin, model, method, annotations, selects);
-                String name = TARGET + "$bootstrap$" + hooks.size();
+                if (why == null) why = problem(target, method, mixin, model, handled, annotations, selects);
+                String name = target + "$bootstrap$" + (tail ? "" : (initializer ? "clinit" : method) + "$") + hooks.size();
                 hooks.add(new Weaving.LaunchHook(owner == null ? "" : owner.getKey(), mixin, handler, name,
-                        why == null ? LaunchMain.carrier(name, model, method) : null, why));
+                        why == null ? LaunchMain.carrier(name, model, handled) : null, why));
                 if (why != null && stop == null) {
                     stop = "it runs after " + mixin + "#" + handler + ", which does not run";
                 }
@@ -169,13 +197,32 @@ final class BootstrapTail {
         return hooks;
     }
 
-    /** Whether the plugin leaves {@code Bootstrap}'s bytes alone when Mixin applies to it. */
-    private static boolean spares(String plugin) {
+    /**
+     * Whether {@code mixin} may apply to {@code target}, by the rows of {@code Weaving.pluginDecisions}.
+     * Only Mixin's own settled answer says that it does not.
+     */
+    static boolean mayApply(String[] rows, String mixin, String target) {
+        boolean settled = false;
+        for (String row : rows) {
+            String[] cells = row.split("\t", -1);
+            if (cells[0].equals("*") || cells[0].equals("?") && cells[1].equals(target)) return true;
+            if (!cells[0].equals(mixin)) continue;
+            if (cells[1].equals("0") || LaunchMain.names(cells[2], target)
+                    || cells[1].equals("early") && LaunchMain.names(cells[3], target)) return true;
+            settled = true;
+        }
+        return !settled;
+    }
+
+    /** Whether the plugin leaves {@code target}'s bytes alone when Mixin applies to it. */
+    private static boolean spares(String plugin, String target) {
         var empty = List.of(Opcode.RETURN);
         if (!PluginMethods.always(plugin, "preApply", LaunchMain.APPLY, empty)) return false;
         if (PluginMethods.always(plugin, "postApply", LaunchMain.APPLY, empty)) return true;
         Map<String, String> read = SPARING.get(plugin);
-        if (read == null) return false;
+        if (read == null || target.equals("net.minecraft.world.level.block.state.BlockBehaviour$BlockStateBase")) {
+            return false;
+        }
         for (var type : read.entrySet()) {
             try {
                 if (type.getValue().isEmpty()) {
@@ -191,17 +238,17 @@ final class BootstrapTail {
         return true;
     }
 
-    /** Why an injector into {@code bootStrap} may keep its end from being reached, or null. */
-    private static String diverts(String mixin, MethodModel method, Annotation injector) {
+    /** Why an injector into {@code into} may keep its end from being reached, or null. */
+    private static String diverts(String mixin, String into, MethodModel method, Annotation injector) {
         String type = injector.className().stringValue();
-        if (type.equals(LaunchMain.WRAP_METHOD)) return mixin + " wraps " + METHOD;
+        if (type.equals(LaunchMain.WRAP_METHOD)) return mixin + " wraps " + into;
         if (!Configs.INJECTORS.contains(type) && !type.startsWith(EXTRAS)) {
             return mixin + " uses an injector Decaf does not model";
         }
         AnnotationValue cancellable = LaunchMain.element(injector, "cancellable");
         boolean cancels = cancellable != null
                 && !(cancellable instanceof AnnotationValue.OfBoolean flag && !flag.booleanValue());
-        return cancels || cancellableParameter(method) ? mixin + " may cancel " + METHOD : null;
+        return cancels || cancellableParameter(method) ? mixin + " may cancel " + into : null;
     }
 
     private static boolean cancellableParameter(MethodModel method) {
@@ -228,8 +275,9 @@ final class BootstrapTail {
     }
 
     /** Why the hook is not one Decaf can run by itself, or null. */
-    private static String problem(String mixin, ClassModel model, MethodModel method,
+    private static String problem(String target, String into, String mixin, ClassModel model, MethodModel method,
             List<Annotation> annotations, Selects selects) {
+        boolean tail = target.equals(TARGET) && into.equals(METHOD);
         Annotation inject = annotations.getFirst();
         if (annotations.size() != 1 || !inject.className().equalsString(LaunchMain.INJECT)
                 || method.findAttribute(Attributes.runtimeVisibleParameterAnnotations()).isPresent()
@@ -242,15 +290,50 @@ final class BootstrapTail {
         List<AnnotationValue> at = LaunchMain.values(LaunchMain.element(inject, "at"));
         if (at.size() != 1 || !(at.getFirst() instanceof AnnotationValue.OfAnnotation point)
                 || !LaunchMain.only(point.annotation(), Set.of("value", "remap"))
-                || !"TAIL".equals(LaunchMain.text(LaunchMain.element(point.annotation(), "value")))) {
+                || !(LaunchMain.element(point.annotation(), "value") instanceof AnnotationValue.OfString at0)
+                || !at0.stringValue().equals("TAIL")
+                        && !(into.equals(INITIALIZER) && at0.stringValue().equals("RETURN"))) {
             return "it is not at TAIL alone";
         }
         if (model.flags().has(AccessFlag.INTERFACE) || !method.flags().has(AccessFlag.STATIC)
                 || !method.methodType().equalsString(HANDLER) || method.code().isEmpty()) {
-            return "its handler does not fit " + METHOD;
+            return "its handler does not fit " + into;
+        }
+        if (!tail) {
+            return usesModsAlone(method.code().get(), mixin) ? null
+                    : "it uses more than static members and new objects of the mods";
         }
         return handsOver(method.code().get(), mixin) ? null
                 : "it does more than call a static method of the mod";
+    }
+
+    /**
+     * Whether the code runs straight through and uses the mods' own classes alone: not the merged
+     * class, the callback, the game, or what tells the calling class. It is then the same code in
+     * a class of its own.
+     */
+    private static boolean usesModsAlone(CodeModel code, String mixin) {
+        if (!code.exceptionHandlers().isEmpty()) return false;
+        List<Instruction> body = code.elementStream().filter(Instruction.class::isInstance)
+                .map(Instruction.class::cast).toList();
+        for (int at = 0; at < body.size(); at++) {
+            boolean own = switch (body.get(at)) {
+                case InvokeInstruction call -> LaunchMain.modClass(call.owner().asInternalName(), mixin);
+                case FieldInstruction field -> LaunchMain.modClass(field.owner().asInternalName(), mixin);
+                case NewObjectInstruction made -> LaunchMain.modClass(made.className().asInternalName(), mixin);
+                // Slot 0 holds the callback until something else is stored there.
+                case LoadInstruction load -> load.slot() != 0;
+                case StoreInstruction store -> true;
+                case StackInstruction stack -> true;
+                case ConstantInstruction constant -> constant.constantValue() instanceof String
+                        || constant.constantValue() instanceof Number
+                        || constant.opcode() == Opcode.ACONST_NULL;
+                case ReturnInstruction last -> last.opcode() == Opcode.RETURN && at == body.size() - 1;
+                default -> false;
+            };
+            if (!own) return false;
+        }
+        return !body.isEmpty() && body.getLast().opcode() == Opcode.RETURN;
     }
 
     /** Whether the code is {@code X.m();} alone, over a mod's own class. */

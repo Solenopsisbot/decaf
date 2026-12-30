@@ -1259,6 +1259,14 @@ final class FabricClassLoader extends ModClassLoader {
         return weaving == null ? java.util.List.of() : settled(weaving.bootstrapTail());
     }
 
+    /** The callbacks {@code asked} ({@code Weaving.bootstrapCallbacks}). */
+    java.util.List<Weaving.BootstrapCallback> bootstrapCallbacks(String[] asked) {
+        var callbacks = weaving == null ? Weaving.leftCallbacks(asked) : weaving.bootstrapCallbacks(asked);
+        if (!reselected) return callbacks;
+        return callbacks.stream().map(callback -> new Weaving.BootstrapCallback(true, callback.order(),
+                callback.hook().left("the Mixin selection is not certain"))).toList();
+    }
+
     private java.util.List<Weaving.LaunchHook> settled(java.util.List<Weaving.LaunchHook> hooks) {
         if (!reselected) return hooks;
         return hooks.stream().map(hook -> hook.left("the Mixin selection is not certain")).toList();
