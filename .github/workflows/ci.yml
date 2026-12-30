@@ -24,34 +24,19 @@ concurrency:
 
 env:
   # Ephemeral CI runners never reuse incremental dep graphs and do not attach a debugger.
-  # Stripping DWARF shrinks target/debug (~99 GB -> ~12-15 GB) and speeds up linking while
-  # preserving debug_assertions, overflow-checks, and panic/assert source file:line output.
+  # Stripping DWARF shrinks target/debug and speeds up linking while preserving
+  # debug_assertions, overflow-checks, and panic/assert source file:line output.
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   RUSTFLAGS: -C link-arg=-fuse-ld=mold
 
 jobs:
-  gates:
+  checks:
     runs-on: ubuntu-latest
-    # The full test suite now takes up to 44 minutes on hosted runners: 45 cancelled #585 twice while its
-    # last test files were running, with no failure. 75 leaves headroom without hiding a real hang.
-    timeout-minutes: 75
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-      - name: Free runner disk
-        # `cargo test` links ~470 test binaries (one per tests/*.rs file) into target/debug: 87 GB
-        # of target/ in Dec 2026, against 87 GB free on a fresh 145 GB runner. Runs ended with 78-85
-        # MB free and failed with "No space left on device" / ld bus errors on whichever binary
-        # linked last. The image preinstalls
-        # SDKs this job never uses; deleting them changes nothing about the build or the tests.
-        # The JDK and Python come from /opt/hostedtoolcache, so only CodeQL is removed from there.
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL
-          if command -v docker > /dev/null; then sudo docker image prune --all --force > /dev/null; fi
-          df -h /
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -67,6 +52,8 @@ jobs:
           tool: mold
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: ci-workspace
+          save-if: false
           env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_INCREMENTAL
       - name: Vendored runtime
         # `mod/src/runtime/` is a copy of `crates/horizon-native-java/src` (the native mod is one
@@ -78,8 +65,126 @@ jobs:
         run: cargo +stable fmt --check
       - name: Clippy
         run: cargo +stable clippy --locked --all-targets -- -D warnings
-      - name: Rust tests
-        run: cargo +stable test --locked
+      - name: Doc tests
+        # `cargo-nextest` does not run doc-tests, so they run explicitly here.
+        run: cargo +stable test --locked --doc
+      - name: Build probe binaries for Python tests
+        # Python fixture and corpus tests look for prebuilt debug binaries in `target/debug`.
+        run: cargo +stable build --locked --workspace --bins
+      - name: Python tests
+        run: python3 -m unittest discover -s tests
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Install mold and cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold,cargo-nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-workspace
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_INCREMENTAL
+      - name: Unit tests (horizon-native-java)
+        run: cargo +stable nextest run --locked --no-fail-fast -p horizon-native-java --lib --bins
+      - name: Workspace tests (other crates)
+        # Runs lib, bin, and integration tests for horizon-jvm and any future workspace crate.
+        run: cargo +stable nextest run --locked --no-fail-fast --workspace --exclude horizon-native-java
+
+  integration-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Install mold and cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold,cargo-nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-workspace
+          save-if: false
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_INCREMENTAL
+      - name: Integration tests (shard ${{ matrix.shard }}/4)
+        # Partition `horizon-native-java`'s integration test binaries deterministically across
+        # 4 runners so each shard compiles, links, and runs only 1/4 of the binaries, while
+        # `cargo-nextest` runs every test in its own process across all vCPUs.
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t test_args < <(python3 - "${{ matrix.shard }}" 4 <<'PY'
+          import json, subprocess, sys
+
+          shard = int(sys.argv[1])
+          total = int(sys.argv[2])
+          meta = json.loads(subprocess.check_output(
+              ["cargo", "+stable", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+              text=True,
+          ))
+          pkg = next(p for p in meta["packages"] if p["name"] == "horizon-native-java")
+          targets = sorted(t["name"] for t in pkg["targets"] if "test" in t["kind"])
+          selected = [name for i, name in enumerate(targets) if i % total == shard - 1]
+          if not selected:
+              raise SystemExit(f"shard {shard}/{total} selected 0 of {len(targets)} targets")
+          print(f"Shard {shard}/{total}: {len(selected)} of {len(targets)} integration test binaries", file=sys.stderr)
+          for name in selected:
+              print("--test")
+              print(name)
+          PY
+          )
+          cargo +stable nextest run --locked --no-fail-fast -p horizon-native-java "${test_args[@]}"
+      - name: Disk report
+        # Keep tracking low-water disk usage on each shard to verify target/ stays well within limits.
+        if: always()
+        run: |
+          df -h /
+          # One du per path: given nested paths in one call, du counts each file once and drops the inner one.
+          for path in target target/debug/build "$HOME/.cargo" "$HOME/.rustup"; do
+            du -sh "$path" 2> /dev/null || true
+          done
+
+  real-library-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Install mold linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-workspace
+          save-if: false
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_INCREMENTAL
       - name: Cache real-library jars
         uses: actions/cache@v4
         with:
@@ -114,18 +219,27 @@ jobs:
             --test fixture_host_fabric_runtime --test fixture_gson_to_json_tree \
             --test fixture_fastutil_sorted_entry_set \
             -- --include-ignored
-      - name: Python tests
-        # The fixture tests look for the debug binaries the step above built.
-        run: python3 -m unittest discover -s tests
-      - name: Disk report
-        # Runs after the last build step (and on failure), while target/ holds every test binary,
-        # so the free space here is the job's low point. Keep an eye on it before it hits zero again.
-        if: always()
+
+  gates:
+    # Single rollup status check preserving the `gates` check name across the split jobs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: always()
+    needs: [checks, unit-tests, integration-tests, real-library-fixtures]
+    steps:
+      - name: Verify all gate jobs succeeded
+        shell: bash
         run: |
-          df -h /
-          # One du per path: given nested paths in one call, du counts each file once and drops the inner one.
-          for path in target target/debug/build "$HOME/.cargo" "$HOME/.rustup"; do
-            du -sh "$path" 2> /dev/null || true
+          set -euo pipefail
+          for result in \
+            "${{ needs.checks.result }}" \
+            "${{ needs.unit-tests.result }}" \
+            "${{ needs.integration-tests.result }}" \
+            "${{ needs.real-library-fixtures.result }}"; do
+            if [ "$result" != "success" ]; then
+              echo "Gate job did not succeed: $result" >&2
+              exit 1
+            fi
           done
 
   # `mod/` is excluded from the workspace (the launcher builds it against Sunrise's own lock), so
@@ -195,7 +309,7 @@ jobs:
       - name: Format (mod's own files)
         # mod/src/runtime/ is generated by tools/vendor.py (its `crate::` paths are rewritten, which
         # changes line lengths), so only the mod's own files are formatted; the vendored copy is
-        # checked by `vendor.py --check` in the gates job.
+        # checked by `vendor.py --check` in the checks job.
         run: find mod/src -maxdepth 1 -name '*.rs' -print0 | xargs -0 rustfmt +stable --edition 2024 --check --config skip_children=true
       - name: Clippy (mod)
         run: cargo +stable clippy --manifest-path mod/Cargo.toml --all-targets -- -D warnings
