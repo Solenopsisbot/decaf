@@ -1272,22 +1272,60 @@ read.
 ### Mods' code that runs as Mixins are applied
 
 Mixin runs code of mods while it applies Mixins to a class: `preApply` and `postApply` of config
-plugins, extensions, error handlers, and injectors, injection points and dynamic selectors that are
-not Mixin's own. For a class Decaf weaves it runs here too, in the sandbox, so what it writes and
-registers is seen. Decaf has no real game class, so for a game target it does not run:
+plugins (also in their form before Mixin 0.8, with `org.spongepowered.asm.lib.tree.ClassNode`), a
+config's `refmapWrapper`, extensions, error handlers, class generators, remappers, and injectors,
+injection points and dynamic selectors that are not Mixin's own. For a class Decaf weaves it runs here
+too, in the sandbox, so what it writes and registers is seen. Decaf has no real game class, so for a
+game target it does not run:
 
 - `ApplicationCode.java` lists it when selection ends (`fabric_bootstrap_hold.application_code`). A
-  plugin's hook that always returns at once is left out. What the others do is not read.
+  plugin's hook that always returns at once is left out. What the others do is not read. The list is
+  not known (`?`, which counts as code) with another Mixin than the pinned one, with a table that
+  cannot be read, and with a config that waits to be selected.
 - Each is counted once when a selected Mixin targets a game class. An extension has the count it
-  always had (`Extensions#preApply`).
-- It may change any file, so from the first load of a game class on the root is unknown
-  (`bridge/bootstrap_hold.rs`). `RealLoads.java` notes the load. JVMTI cannot tell it, since the
-  shim may have been loaded before by Decaf itself.
+  always had (`Extensions#preApply`). Code registered after selection is counted when it is found.
+- It may change any file, so from the first load of a game class that may apply a Mixin on the root is
+  unknown (`bridge/bootstrap_hold.rs`). `RealLoads.java` notes the load. JVMTI cannot tell it, since
+  the shim may have been loaded before by Decaf itself.
+- A mod that registers such code after selection, or reaches the list of extensions by reflection,
+  makes the loads until then count too: a class loaded before may be linked after. A config added
+  after selection makes the root unknown at once.
 
 Knot hands every class it defines to its transformer, and a mod can replace that one: it reads
 Knot's loader by reflection. Decaf's loader has other members, so `Class.getDeclaredField` and its
 kind are counted on it, and end the wait like a use of the game. So does a lookup of a class that
 the server's own libraries have and Decaf's class path lacks: the mod goes on another way there.
+
+### What a load stands for
+
+A mod's class that uses a shim loads the real class in the real launch. That applies the Mixins of the
+class itself, and of every class that the JVM asks Knot for because of its file. `ClassLinks.java`
+reads those from the file, and `RealLinks.java` asks whether one may have a Mixin. If none may, the
+load changes nothing and the wait goes on (`fabric_bootstrap_hold.quiet_loads`). What the JVM asks for:
+
+| When | What | Source |
+|---|---|---|
+| The class is loaded | Its superclass and interfaces, and theirs | JVMS 5.3.5 |
+| It is linked, at any time later | The types its verification compares. An assignment to another type loads the target and, if that is no interface, the source with its superclasses | JVMS 5.4.1, 4.10.1.2 |
+| An instruction runs | What that instruction names. A game class's code runs only after its initialization, which ends the wait by itself. A mod's own code asks the mod loader | JVMS 5.4.3, 5.5 |
+| Code reflects on it | The types of its members, annotations, signatures and nested classes | `Class`, `java.lang.reflect` |
+
+JVMS lets a JVM load more at linking than it must. So the second row was measured: a class loader that
+writes down what it is asked for, over 22,968 library classes on JDK 25.0.4.1, against the JDK's own
+verifier (`ClassFile.verify`) with a class resolver that writes down the same. Both lists were equal for
+every class. The verifier leaves out bridge methods, so `ClassLinks` clears that flag first.
+
+Mixin has no config while it selects, so the Mixins of a class loaded then are never applied to it.
+Its own name is not asked for in that case. What it links later is.
+
+Types that a member's descriptor names, Decaf's copy names too, and the JVM resolves them past the mod
+loader. They are looked for in the JVM instead: one that is loaded, and was not found quiet itself,
+ends the wait. What only the real file names must pass the whole test.
+
+Not known, and so an end of the wait: a class file that is not here or is in two forms, one older than
+version 50 (HotSpot infers types there), one that does not verify, an interface that a class tweaker
+adds, and any reference mapper of a mod's. Fabric API's real files are in its jars. The server's game
+classes come from a list, `data/server-26.3-links.txt`, on the pinned surface. A client's are not known.
 
 ### The end of the game's bootstrap
 

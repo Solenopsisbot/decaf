@@ -21427,6 +21427,562 @@ public class Main {
     assert_eq!(report["unknown_host_call_count"], 0, "{report}");
 }
 
+/// What the two tests below share: a Mixin on two game classes, and an entrypoint that opens a file
+/// before and after what it does. `sources` come on top.
+fn hold_fixture(rt: &Runtime, shims: &[PathBuf], facts: &str, sources: &[(&str, &str)]) {
+    let game = [
+        (
+            "net/minecraft/world/Difficulty.java",
+            "package net.minecraft.world; public enum Difficulty { EASY, HARD }",
+        ),
+        (
+            "net/minecraft/world/Base.java",
+            "package net.minecraft.world; public class Base {}",
+        ),
+        (
+            "net/minecraft/world/Sub.java",
+            "package net.minecraft.world; public class Sub extends Base {}",
+        ),
+        (
+            "PreLaunchEntrypoint.java",
+            "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+        ),
+    ];
+    let mut files: Vec<PathBuf> = game
+        .iter()
+        .map(|(path, text)| write(&rt.work.join("shims").join(path), text))
+        .collect();
+    files.extend(shims.iter().cloned());
+    javac(&[], &files, &rt.classes);
+    fs::write(
+        &rt.facts,
+        format!(
+            "C 0x4031 net/minecraft/world/Difficulty java/lang/Enum\n\
+            C 0x0021 net/minecraft/world/Base java/lang/Object\n\
+            C 0x0021 net/minecraft/world/Sub net/minecraft/world/Base\n{facts}"
+        ),
+    )
+    .unwrap();
+    let mut all = vec![(
+        "demo/mixin/Boot.java",
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = {"net.minecraft.world.Difficulty", "net.minecraft.world.Base"})
+public class Boot {
+    @Inject(method = "<clinit>", at = @At("HEAD"), remap = false)
+    private static void write(CallbackInfo ci) throws Exception {
+        java.nio.file.Files.writeString(java.nio.file.Path.of("config/first.toml"), "set");
+    }
+}"#,
+    )];
+    all.extend(sources);
+    rt.compile_with(&all, std::slice::from_ref(&rt.classes));
+}
+
+/// Launch `demo.Main::method` with `config` in the Mixin config. The hold's row, whether each write
+/// was counted, what was counted, and the whole report.
+fn hold_run(
+    rt: &Runtime,
+    (method, config): (&str, &str),
+    classes: &[&str],
+    extra: Vec<(&str, Vec<u8>)>,
+) -> (Value, Vec<bool>, String, Value) {
+    static NUMBER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut files = vec![(
+        "boot.mixins.json",
+        format!(r#"{{"required":true,"package":"demo.mixin",{config}"mixins":["Boot"]}}"#)
+            .into_bytes(),
+    )];
+    files.extend(extra);
+    let jar = rt.jar(
+        &format!("hold-{number}.jar"),
+        json!({"schemaVersion":1,"id":"status","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":[format!("demo.Main::{method}")]}}),
+        classes,
+        files,
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let report = rt
+        .run_output(
+            &rt.work,
+            &[&jar],
+            "preLaunch,main,server",
+            &parent,
+            "",
+            &["--fabric-epoch-ladder"],
+        )
+        .0;
+    let writes = report["fabric_game_initialization"]["pre_launch_output_streams"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| row["counted"].as_bool().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    (
+        report["fabric_bootstrap_hold"].clone(),
+        writes,
+        report["unknown_host_calls"].to_string(),
+        report,
+    )
+}
+
+/// Every way a mod's code gets into Mixin's application is listed, and ends the file hold at the
+/// next load of a game class (`ApplicationCode`). What runs nothing is not listed and ends nothing.
+#[test]
+fn every_code_that_mixin_calls_at_application_is_listed_and_ends_the_file_hold() {
+    let work = work("application-code");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let legacy = |class: &str, body: &str| {
+        format!(
+            r#"package demo;
+import org.spongepowered.asm.mixin.extensibility.*;
+// The form of the hooks before Mixin 0.8, which PluginHandle still looks for.
+public class {class} implements IMixinConfigPlugin {{
+    public void postApply(String t, org.spongepowered.asm.lib.tree.ClassNode n, String m, IMixinInfo i) {{ {body} }}
+}}"#
+        )
+    };
+    let (acts, idle) = (
+        legacy("Legacy", r#"Main.open("hook.toml");"#),
+        legacy("Idle", ""),
+    );
+    hold_fixture(
+        &rt,
+        &[],
+        "",
+        &[
+            ("demo/Legacy.java", &acts),
+            ("demo/Idle.java", &idle),
+            (
+                "demo/Below.java",
+                "package demo; public class Below extends Legacy {}",
+            ),
+            (
+                "demo/Late.java",
+                r#"package demo;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class Late implements IMixinErrorHandler {
+    public ErrorAction onPrepareError(IMixinConfig c, Throwable t, IMixinInfo m, ErrorAction a) { return a; }
+    public ErrorAction onApplyError(String n, Throwable t, IMixinInfo m, ErrorAction a) { return a; }
+}"#,
+            ),
+            (
+                "demo/mixin/Alone.java",
+                r#"package demo.mixin;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.refmap.IReferenceMapper;
+public class Alone implements IReferenceMapper {
+    public Alone(MixinEnvironment e, IReferenceMapper in) {}
+    public boolean isDefault() { return false; }
+    public String getResourceName() { return "alone"; }
+    public String getStatus() { return "alone"; }
+    public String getContext() { return null; }
+    public void setContext(String c) {}
+    public String remap(String c, String r) { return r; }
+    public String remapWithContext(String c, String n, String r) { return r; }
+}"#,
+            ),
+            (
+                "demo/Main.java",
+                r#"package demo;
+import java.nio.file.*;
+import org.spongepowered.asm.mixin.Mixins;
+public class Main {
+    static void open(String name) {
+        try { Files.newOutputStream(Path.of("config/" + name)); } catch (Throwable ignored) {}
+    }
+    static void load() { if (net.minecraft.world.Difficulty.class == null) throw new AssertionError(); }
+    public static void loads() { open("before.toml"); load(); open("after.toml"); }
+    public static void registers() {
+        open("before.toml"); Mixins.registerErrorHandlerClass("demo.Late"); open("after.toml");
+    }
+    // The class may be linked only after there is code to run.
+    public static void loadsFirst() {
+        load(); open("before.toml"); Mixins.registerErrorHandlerClass("demo.Late"); open("after.toml");
+    }
+    public static void reflects() throws Exception {
+        var register = Mixins.class.getMethod("registerErrorHandlerClass", String.class);
+        load(); open("before.toml"); register.invoke(null, "demo.Late"); open("after.toml");
+    }
+    public static void handles() throws Throwable {
+        var register = java.lang.invoke.MethodHandles.lookup().findStatic(Mixins.class, "registerErrorHandlerClass",
+                java.lang.invoke.MethodType.methodType(void.class, String.class));
+        load(); open("before.toml"); register.invokeExact("demo.Late"); open("after.toml");
+    }
+    public static void refers() {
+        java.util.function.Consumer<String> register = Mixins::registerErrorHandlerClass;
+        load(); open("before.toml"); register.accept("demo.Late"); open("after.toml");
+    }
+    // Whoever holds Mixin's own list can add to it unseen.
+    public static void holds() throws Exception {
+        var field = org.spongepowered.asm.mixin.transformer.ext.Extensions.class.getDeclaredField("extensions");
+        load(); open("before.toml"); field.setAccessible(true); open("after.toml");
+    }
+    public static void configures() {
+        open("before.toml"); Mixins.addConfiguration("late.mixins.json"); open("after.toml");
+    }
+}"#,
+            ),
+        ],
+    );
+    const LOAD: &str = "a load of net/minecraft/world/Difficulty";
+    const END: &str = "the end of the entrypoints";
+    const LEGACY: &str =
+        "demo/Legacy#postApply(Ljava/lang/String;Lorg/spongepowered/asm/lib/tree/ClassNode;";
+    const BELOW: &str =
+        "demo/Below#postApply(Ljava/lang/String;Lorg/spongepowered/asm/lib/tree/ClassNode;";
+    const MAPPER: &str = "demo/mixin/Alone#remap";
+    let late = "demo/Late#";
+    for (method, config, listed, released_by) in [
+        ("loads", r#""plugin":"demo.Legacy","#, Some(LEGACY), LOAD),
+        // The hook is found in a superclass too, and named by the plugin.
+        ("loads", r#""plugin":"demo.Below","#, Some(BELOW), LOAD),
+        ("loads", r#""plugin":"demo.Idle","#, None, END),
+        ("loads", r#""refmapWrapper":"Alone","#, Some(MAPPER), LOAD),
+        ("loads", "", None, END),
+        ("registers", "", None, END),
+        ("loadsFirst", "", None, LOAD),
+        ("reflects", "", None, LOAD),
+        ("handles", "", None, LOAD),
+        ("refers", "", None, LOAD),
+        ("holds", "", None, LOAD),
+        ("configures", "", None, "a Mixin config that a mod added"),
+    ] {
+        let (hold, writes, counts, report) = hold_run(
+            &rt,
+            (method, config),
+            &[
+                "demo/Main",
+                "demo/Legacy",
+                "demo/Idle",
+                "demo/Below",
+                "demo/Late",
+                "demo/mixin/Boot",
+                "demo/mixin/Alone",
+            ],
+            vec![(
+                "late.mixins.json",
+                br#"{"required":false,"package":"demo.late","mixins":[]}"#.to_vec(),
+            )],
+        );
+        let case = format!("{method} {config}: {report}");
+        assert_eq!(hold["held"], true, "{case}");
+        assert_eq!(hold["released_by"], released_by, "{case}");
+        let code: Vec<&str> = hold["application_code"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row.as_str().unwrap())
+            .collect();
+        match listed {
+            None => assert!(code.is_empty(), "{case}"),
+            Some(member) => {
+                assert!(code.iter().any(|row| row.starts_with(member)), "{case}");
+                // Decaf ran none of it for the game class.
+                assert!(counts.contains(&format!("\"{member}")), "{case}");
+            }
+        }
+        // Code that came after the selection is missing from the list, not from the counts.
+        let registered = matches!(
+            method,
+            "registers" | "loadsFirst" | "reflects" | "handles" | "refers"
+        );
+        assert_eq!(counts.contains(late), registered, "{case}");
+        assert_eq!(writes, [false, released_by != END], "{case}");
+    }
+}
+
+/// A load that Decaf answers from a shim ends the hold only when the real class file makes the JVM
+/// load a class that a Mixin may target, or when that is not known (`RealLinks`).
+#[test]
+fn a_load_whose_real_class_leads_to_no_mixin_keeps_the_file_hold() {
+    let work = work("quiet-loads");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    const API: &str = "net/fabricmc/fabric/api/demo";
+    let types = [
+        ("Above", "public interface Above {}"),
+        (
+            "Quiet",
+            "public interface Quiet extends Above { default int id() { return 1; } }",
+        ),
+        // Verifying an argument compares the two classes.
+        (
+            "Asks",
+            "import net.minecraft.world.*; public class Asks { static void take(Base b) {} static void give(Sub s) { take(s); } }",
+        ),
+        // The same in a method that only the compiler wrote.
+        ("Made", "public interface Made<T> { T made(); }"),
+        (
+            "Maker",
+            "import net.minecraft.world.*; public interface Maker<T extends Base> { T made(); }",
+        ),
+        (
+            "Bridged",
+            "import net.minecraft.world.*; public class Bridged implements Maker<Sub> { public Sub made() { return null; } }",
+        ),
+        // Its supertype asks, not itself.
+        ("Child", "public class Child extends Asks {}"),
+        // Names the class with the Mixin, and nothing loads it but reflection.
+        (
+            "Names",
+            "public class Names { public void of(net.minecraft.world.Difficulty d) {} }",
+        ),
+        ("Bare", "public class Bare {}"),
+        // Two that compare classes whose files are known. A Mixin has the first pair's target.
+        ("Mixed", "public class Mixed {}"),
+        ("MixedSub", "public class MixedSub extends Mixed {}"),
+        (
+            "AsksMixed",
+            "public class AsksMixed { static void take(Mixed m) {} static void give(MixedSub s) { take(s); } }",
+        ),
+        ("Plain", "public class Plain {}"),
+        ("PlainSub", "public class PlainSub extends Plain {}"),
+        (
+            "AsksPlain",
+            "public class AsksPlain { static void take(Plain m) {} static void give(PlainSub s) { take(s); } }",
+        ),
+    ];
+    let mut real = Vec::new();
+    let mut shims = Vec::new();
+    for (name, text) in types {
+        let source = format!("package net.fabricmc.fabric.api.demo; {text}");
+        real.push(write(
+            &work.0.join("real").join(format!("{API}/{name}.java")),
+            &source,
+        ));
+        // A shim's bodies are Decaf's own.
+        let shim = source
+            .replace("take(s);", "")
+            .replace("return 1;", "return 0;");
+        shims.push(write(
+            &work.0.join("shims").join(format!("{API}/{name}.java")),
+            &shim,
+        ));
+    }
+    let facts: String = [
+        "C 0x0601 $/Above java/lang/Object -",
+        "C 0x0601 $/Quiet java/lang/Object $/Above",
+        "C 0x0021 $/Asks java/lang/Object -",
+        "C 0x0601 $/Made java/lang/Object -",
+        "C 0x0601 $/Maker java/lang/Object -",
+        "C 0x0021 $/Bridged java/lang/Object $/Maker",
+        "C 0x0021 $/Child $/Asks -",
+        "C 0x0021 $/Names java/lang/Object -",
+        "C 0x0021 $/Bare java/lang/Object -",
+        "C 0x0021 $/Mixed java/lang/Object -",
+        "C 0x0021 $/MixedSub $/Mixed -",
+        "C 0x0021 $/AsksMixed java/lang/Object -",
+        "C 0x0021 $/Plain java/lang/Object -",
+        "C 0x0021 $/PlainSub $/Plain -",
+        "C 0x0021 $/AsksPlain java/lang/Object -",
+    ]
+    .iter()
+    .map(|row| format!("{}\n", row.replace('$', API)))
+    .collect();
+    let load = |name: &str| {
+        format!(
+            "if (net.fabricmc.fabric.api.demo.{name}.class == null) throw new AssertionError();"
+        )
+    };
+    let hook = |class: &str, on_load: &str| {
+        plugin(on_load, "return true;")
+            .replace("class Plug ", &format!("class {class} "))
+            .replace(
+                "void postApply(String t, ClassNode n, String m, IMixinInfo i) {",
+                r#"void postApply(String t, ClassNode n, String m, IMixinInfo i) { Main.open("hook.toml");"#,
+            )
+    };
+    let (plug, early, early_asks) = (
+        hook("Plug", ""),
+        hook("Early", &load("Quiet")),
+        hook("EarlyAsks", &load("Asks")),
+    );
+    let mut methods = String::new();
+    for (name, _) in types {
+        methods += &format!(
+            "public static void {name}() {{ open(\"before.toml\"); {} open(\"after.toml\"); }}\n",
+            load(name)
+        );
+    }
+    let main = format!(
+        r#"package demo;
+import java.nio.file.*;
+public class Main {{
+    static void open(String name) {{
+        try {{ Files.newOutputStream(Path.of("config/" + name)); }} catch (Throwable ignored) {{}}
+    }}
+    public static void nothing() {{ open("before.toml"); open("after.toml"); }}
+    public static void game() {{
+        open("before.toml");
+        if (net.minecraft.world.Sub.class == null) throw new AssertionError();
+        open("after.toml");
+    }}
+    public static void reflects() {{
+        {}
+        open("before.toml");
+        try {{ net.fabricmc.fabric.api.demo.Names.class.getMethods(); }} catch (Throwable ignored) {{}}
+        open("after.toml");
+    }}
+    {methods}
+}}"#,
+        load("Names")
+    );
+    hold_fixture(
+        &rt,
+        &shims,
+        &facts,
+        &[
+            ("demo/Plug.java", &plug),
+            ("demo/Early.java", &early),
+            ("demo/EarlyAsks.java", &early_asks),
+            ("demo/Main.java", &main),
+            (
+                "demo/mixin/OnMixed.java",
+                r#"package demo.mixin;
+@org.spongepowered.asm.mixin.Mixin(targets = "net.fabricmc.fabric.api.demo.Mixed")
+public class OnMixed {}"#,
+            ),
+        ],
+    );
+    // The mod's jar has the real files, but for one.
+    let out = work.0.join("real-classes");
+    fs::create_dir_all(&out).unwrap();
+    javac(&["-cp", rt.classes.to_str().unwrap()], &real, &out);
+    let entries: Vec<(String, Vec<u8>)> = types
+        .iter()
+        .filter(|(name, _)| *name != "Bare")
+        .map(|(name, _)| {
+            let entry = format!("{API}/{name}.class");
+            let bytes = fs::read(out.join(&entry)).unwrap();
+            (entry, bytes)
+        })
+        .collect();
+    let plug = r#""plugin":"demo.Plug","#;
+    let ends = |name: &str, why: &str| Some(format!("a load of {API}/{name}{why}"));
+    let unknown = |class: &str| format!(", which leads to {class}, whose class file is not known");
+    let mixed = r#""plugin":"demo.Plug","server":["OnMixed"],"#;
+    for (method, config, released_by, quiet) in [
+        ("Quiet", plug, None, &["Above", "Quiet"][..]),
+        ("Made", plug, None, &["Made"]),
+        (
+            "Asks",
+            plug,
+            ends("Asks", &unknown("net/minecraft/world/Base")),
+            &[],
+        ),
+        (
+            "Bridged",
+            plug,
+            ends("Bridged", &unknown("net/minecraft/world/Base")),
+            &[],
+        ),
+        (
+            "Child",
+            plug,
+            ends("Child", &unknown("net/minecraft/world/Base")),
+            &[],
+        ),
+        (
+            "Bare",
+            plug,
+            ends("Bare", &unknown(&format!("{API}/Bare"))),
+            &[],
+        ),
+        ("Names", plug, None, &["Names"]),
+        (
+            "reflects",
+            plug,
+            Some("a load of net/minecraft/world/Difficulty that no code asked for".to_owned()),
+            &["Names"],
+        ),
+        (
+            "game",
+            plug,
+            Some(
+                "a load of net/minecraft/world/Sub".to_owned()
+                    + &unknown("net/minecraft/world/Sub"),
+            ),
+            &[],
+        ),
+        (
+            "AsksMixed",
+            mixed,
+            ends("AsksMixed", &format!(", which leads to {API}/Mixed")),
+            &[],
+        ),
+        ("AsksMixed", plug, None, &["AsksMixed"]),
+        ("AsksPlain", mixed, None, &["AsksPlain"]),
+        // Its own Mixin.
+        ("Mixed", mixed, ends("Mixed", ""), &[]),
+        // Without code to run at an application, no load ends it.
+        ("Asks", "", None, &[]),
+        // During the selection, where the class's own Mixins would not be applied.
+        (
+            "nothing",
+            r#""plugin":"demo.Early","#,
+            None,
+            &["Above", "Quiet"],
+        ),
+    ] {
+        let extra = entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect();
+        let (hold, writes, _, report) = hold_run(
+            &rt,
+            (method, config),
+            &[
+                "demo/Main",
+                "demo/Plug",
+                "demo/Early",
+                "demo/EarlyAsks",
+                "demo/mixin/Boot",
+                "demo/mixin/OnMixed",
+            ],
+            extra,
+        );
+        let case = format!("{method} {config}: {report}");
+        assert_eq!(hold["held"], true, "{case}");
+        let end = released_by
+            .as_deref()
+            .unwrap_or("the end of the entrypoints");
+        assert_eq!(hold["released_by"], end, "{case}");
+        assert_eq!(writes, [false, released_by.is_some()], "{case}");
+        let quiet: Vec<String> = quiet.iter().map(|name| format!("{API}/{name}")).collect();
+        assert_eq!(hold["quiet_loads"], json!(quiet), "{case}");
+    }
+    let extra = entries
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+        .collect();
+    let (hold, writes, _, report) = hold_run(
+        &rt,
+        ("nothing", r#""plugin":"demo.EarlyAsks","#),
+        &[
+            "demo/Main",
+            "demo/Plug",
+            "demo/Early",
+            "demo/EarlyAsks",
+            "demo/mixin/Boot",
+            "demo/mixin/OnMixed",
+        ],
+        extra,
+    );
+    let why = ends("Asks", &unknown("net/minecraft/world/Base")).unwrap();
+    assert_eq!(hold["not_held"], why, "{report}");
+    assert_eq!(writes, [true, true], "{report}");
+}
+
 /// A game class only loaded has run nothing: the write before its initializer is answered, the one
 /// after it is counted under the bootstrap pass's mark (`bridge/bootstrap_hold.rs`). A plugin's
 /// `postApply` runs at the load in real Fabric, whatever it does, so then neither is answered.

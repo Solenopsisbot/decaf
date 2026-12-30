@@ -89,6 +89,8 @@ impl Crossing {
 #[derive(Debug, Default)]
 struct Found {
     loaded: u64,
+    /// All of them, by name.
+    names: Vec<String>,
     initialized: Vec<String>,
     /// Their initializer threw. It ran, so it counts as a trigger.
     failed: Vec<String>,
@@ -100,6 +102,7 @@ impl Found {
         const INITIALIZED: jint = 4;
         const ERROR: jint = 8;
         self.loaded += 1;
+        self.names.push(name.clone());
         match status {
             Ok(status) if status & ERROR != 0 => self.failed.push(name),
             Ok(status) if status & INITIALIZED != 0 => self.initialized.push(name),
@@ -421,8 +424,23 @@ fn bounded(text: &str) -> String {
 /// The first loaded class of the game's, or of Fabric API's shims, that is initialized or has a
 /// failed initializer. A class that cannot be asked counts as one. An initializer still running
 /// does not: what it does crosses the bridge, or initializes something itself.
-pub(crate) fn game_use(env: &mut JNIEnv, facts: &Facts) -> Option<String> {
-    first_used(&scan(env, Some(facts)))
+///
+/// After those, the first loaded class of `watched`, which holds only the game's and shims.
+pub(crate) fn game_use(
+    env: &mut JNIEnv,
+    facts: &Facts,
+    watched: &BTreeSet<String>,
+) -> Option<String> {
+    let scan = scan(env, Some(facts));
+    first_used(&scan).or_else(|| first_loaded(&scan, watched))
+}
+
+fn first_loaded(scan: &Scan, watched: &BTreeSet<String>) -> Option<String> {
+    [&scan.minecraft, &scan.other_shims]
+        .into_iter()
+        .flat_map(|found| &found.names)
+        .find(|name| watched.contains(*name))
+        .map(|name| format!("a load of {name} that no code asked for"))
 }
 
 fn first_used(scan: &Scan) -> Option<String> {
@@ -740,6 +758,15 @@ mod tests {
         let block = "net/minecraft/world/level/block/Block";
         assert_eq!(first_used(&clean()), None);
         assert_eq!(first_used(&with(block, Ok(LOADED))), None);
+        let watched = |name: &str| BTreeSet::from([name.to_owned()]);
+        assert_eq!(
+            first_loaded(&with(block, Ok(LOADED)), &watched(block)),
+            Some(format!("a load of {block} that no code asked for"))
+        );
+        assert_eq!(
+            first_loaded(&with(block, Ok(LOADED)), &watched("a/B")),
+            None
+        );
         for status in [Ok(INITIALIZED), Ok(FAILED), Err(21)] {
             assert!(first_used(&with(block, status)).is_some(), "{status:?}");
         }

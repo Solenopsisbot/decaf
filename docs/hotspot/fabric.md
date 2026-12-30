@@ -343,7 +343,8 @@ use, at a failed entrypoint, or at the end of `preLaunch`. Every report has `fab
 | `not_held` | Why they did not |
 | `released_by` | The first use found, or the end of `preLaunch` |
 | `counted_before_release` | Calls counted while the loader was open and the effects waited. Each is one whose skipped code cannot use the game, except the one that released them |
-| `application_code` | The mods' code that Mixin runs when it applies Mixins to a game class, one member for each type. While there is any, a load of a game class counts as a use. Null when it is not known, which counts as some |
+| `quiet_loads` | Classes loaded from a shim whose real class makes the JVM load none with a Mixin (`docs/hotspot/mixin.md`, "What a load stands for") |
+| `application_code` | The mods' code that Mixin runs when it applies Mixins to a game class, one member for each type. While there is any, a load of a game class counts as a use, unless it applies no Mixin. Null when it is not known, which counts as some |
 
 The embedded client path still applies both effects right after selection.
 

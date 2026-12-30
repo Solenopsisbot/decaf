@@ -223,8 +223,11 @@ public final class Rewrite {
             case "getRefMapperConfig" -> desc.equals("()Ljava/lang/String;");
             case "shouldApplyMixin" -> desc.equals("(Ljava/lang/String;Ljava/lang/String;)Z");
             case "acceptTargets" -> desc.equals("(Ljava/util/Set;Ljava/util/Set;)V");
+            // The second is the form before Mixin 0.8, which it still calls.
             case "preApply", "postApply" -> desc.equals(
                     "(Ljava/lang/String;Lorg/objectweb/asm/tree/ClassNode;Ljava/lang/String;"
+                            + "Lorg/spongepowered/asm/mixin/extensibility/IMixinInfo;)V")
+                    || desc.equals("(Ljava/lang/String;Lorg/spongepowered/asm/lib/tree/ClassNode;Ljava/lang/String;"
                             + "Lorg/spongepowered/asm/mixin/extensibility/IMixinInfo;)V");
             case "getMixins" -> desc.equals("()Ljava/util/List;");
             default -> false;

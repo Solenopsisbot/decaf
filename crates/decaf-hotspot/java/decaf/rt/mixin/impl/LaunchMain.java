@@ -109,8 +109,8 @@ final class LaunchMain {
                 String plugin = plugins.apply(path);
                 if (plugin == null || mappers.get(path) == null) {
                     all = first(all, member.mixin + ": its config is not known");
-                } else if (!plugin.isEmpty() && !(PluginMethods.always(plugin, "preApply", APPLY, List.of(Opcode.RETURN))
-                        && PluginMethods.always(plugin, "postApply", APPLY, List.of(Opcode.RETURN)))) {
+                } else if (!plugin.isEmpty() && (PluginMethods.applyHook(plugin, "preApply") != null
+                        || PluginMethods.applyHook(plugin, "postApply") != null)) {
                     all = first(all, plugin + " may edit " + target + " as it applies " + member.mixin);
                 }
             }

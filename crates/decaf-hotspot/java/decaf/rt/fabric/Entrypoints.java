@@ -253,6 +253,7 @@ public final class Entrypoints {
 
     /** {@link decaf.rt.mixin.Weaving#applicationCode}: none without a selected Mixin config. */
     public static String[] applicationCode() {
+        ((FabricClassLoader) Driver.loader).selected();
         var weaving = ((FabricClassLoader) Driver.loader).weaving;
         return weaving == null ? new String[0] : weaving.applicationCode();
     }

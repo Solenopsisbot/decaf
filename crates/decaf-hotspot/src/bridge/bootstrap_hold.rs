@@ -38,54 +38,111 @@
 //!
 //! And while mods have code that runs at a Mixin's application, a load is a use as well:
 //!
-//! - no class that Decaf answers from a shim was asked for ([`Sign::Load`]). Every load of a game
-//!   class by a mod's class goes through the mod loader: its supertypes, what its verification
-//!   compares, what its code names, and lookups by name. A game class can only load another once it
-//!   is loaded itself. Mixin applies nothing to a class loaded while it selects, but that class may
-//!   be linked later, and its verification can load more. So a load during selection counts too.
+//! - no class that Decaf answers from a shim was asked for ([`Sign::Load`]), but for one whose real
+//!   class file makes the JVM load no class with a Mixin ([`Sign::Quiet`], `RealLinks.java`). Every
+//!   load of a game class by a mod's class goes through the mod loader: its supertypes, what its
+//!   verification compares, what its code names, and lookups by name. A game class can only load
+//!   another once it is loaded itself. Mixin applies nothing to a class loaded while it selects, but
+//!   that class may be linked later, and its verification can load more. So a load during selection
+//!   counts too;
+//! - no class is loaded that only reflection on a quiet class loads ([`Sign::Watch`]). The JVM
+//!   resolves a member's types without asking the mod loader.
+//!
+//! Code that an entrypoint registers with Mixin itself is asked for at every load. A class loaded
+//! before that may be linked after it, so from the registration on ([`Sign::Late`]) the loads until
+//! then count too, even where no mod had such code.
 //!
 //! Every file decision asks again before it answers, through
 //! [`Backend::settle_registration_effects`]. The first use applies all that waits, the pass's
 //! effects first, in the order and with the causes they always had. So does an entrypoint that
 //! fails, and the end of `preLaunch`.
 //!
-//! Not proven here: that the root stays unknown once application code may run. It is marked once,
-//! at the first load, and a file a mod writes later is known again. Code that an entrypoint
-//! registers with Mixin itself is asked for at every load, but not when a class loaded before that
-//! is linked after it.
+//! The root is marked once, at the first use, though application code may run at every later load.
+//! Once is enough: nothing removes the mark. A file that a mod writes later stays unknown under it,
+//! for that code may change it at any later load. The only paths known under the mark are those that
+//! the launch declares as its own session's (`HostContext::session_path_known`). Application code
+//! that changes one of those is counted here, and the change is not seen.
 
 use super::{Backend, SessionLedger, State};
 use horizon_native_java::cow_io::FilesChange;
 use horizon_native_java::{MethodRef, OperandTier, StdHost};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 /// What Java saw that only the real launch does. Set where the bridge state may be borrowed and
 /// loader monitors are held, so it takes this lock alone.
-static SIGNS: Mutex<[Option<String>; 2]> = Mutex::new([None, None]);
+static SIGNS: Mutex<Signs> = Mutex::new(Signs::new());
 
-/// The kinds of [`SIGNS`]. `RealLoads.java` has the same numbers.
+/// The kinds of [`Signs`]. `RealLoads.java` has the same numbers.
 #[derive(Clone, Copy)]
 enum Sign {
     /// Real Fabric loads a class through Mixin that Decaf has a shim for.
     Load = 0,
     /// Other code runs in the real launch: a use of the game for all this can tell.
     Differs = 1,
+    /// Real Fabric loads this class, and that applies no Mixin.
+    Quiet = 2,
+    /// Reflection on a quiet class may load this one, and nobody looked at what follows.
+    Watch = 3,
+    /// Mixin got code to run after the selection.
+    Late = 4,
 }
 
-fn signs() -> std::sync::MutexGuard<'static, [Option<String>; 2]> {
+/// The first of a kind is kept, and every name of the two sets.
+struct Signs {
+    load: Option<String>,
+    differs: Option<String>,
+    late: Option<String>,
+    quiet: BTreeSet<String>,
+    watched: BTreeSet<String>,
+}
+
+impl Signs {
+    const fn new() -> Self {
+        Self {
+            load: None,
+            differs: None,
+            late: None,
+            quiet: BTreeSet::new(),
+            watched: BTreeSet::new(),
+        }
+    }
+
+    /// The use that these are, or the classes whose load would be one. `code`: whether mods have
+    /// code that runs at a Mixin's application. Without it a load runs nothing.
+    fn used(&self, code: bool) -> Result<BTreeSet<String>, String> {
+        let code = code || self.late.is_some();
+        let load = self.load.as_ref().filter(|_| code);
+        match self.differs.as_ref().or(load) {
+            Some(sign) => Err(sign.clone()),
+            None if code => Ok(self.watched.difference(&self.quiet).cloned().collect()),
+            None => Ok(BTreeSet::new()),
+        }
+    }
+}
+
+fn signs() -> std::sync::MutexGuard<'static, Signs> {
     SIGNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `RealLoads.sign`: the first of each kind is kept.
+/// `RealLoads.sign`. A kind that is not known here is the strongest.
 pub(crate) fn real_launch_sign(kind: i32, what: String) {
-    let kind = if kind == Sign::Load as i32 {
-        Sign::Load
-    } else {
-        Sign::Differs
+    let mut signs = signs();
+    let first = match kind {
+        k if k == Sign::Load as i32 => &mut signs.load,
+        k if k == Sign::Late as i32 => &mut signs.late,
+        k if k == Sign::Quiet as i32 => {
+            signs.quiet.insert(what);
+            return;
+        }
+        k if k == Sign::Watch as i32 => {
+            signs.watched.insert(what);
+            return;
+        }
+        _ => &mut signs.differs,
     };
-    signs()[kind as usize].get_or_insert(what);
+    first.get_or_insert(what);
 }
 
 /// What the bootstrap pass left in the host, read right after it.
@@ -194,7 +251,7 @@ fn uses_no_game_code(key: &str) -> bool {
 impl State {
     /// Before the loader opens: what is counted from here on may stand for a use of the game.
     pub(crate) fn begin_bootstrap_hold(&mut self) {
-        *signs() = [None, None];
+        *signs() = Signs::new();
         let host = self.backend.host();
         let before = host.unknown_host_calls().into_iter().collect();
         let looked_at = host.unknown_host_call_count();
@@ -259,12 +316,11 @@ impl Backend {
 
     /// The first sign that game code may have run, if any (module docs).
     fn game_use(&mut self) -> Option<String> {
-        let [load, differs] = &*signs();
-        // Without such code a load runs nothing.
-        let load = load.as_ref().filter(|_| self.hold.application_waits);
-        if let Some(sign) = differs.as_ref().or(load) {
-            return Some(sign.clone());
-        }
+        let used = signs().used(self.hold.application_waits);
+        let watched = match used {
+            Ok(watched) => watched,
+            Err(sign) => return Some(sign),
+        };
         if let Some(ledger) = &self.hold.ledger
             && ledger.lock().unwrap_or_else(|e| e.into_inner()).refused
         {
@@ -287,7 +343,7 @@ impl Backend {
         // Without a JVM no Java runs.
         let vm = vm.as_ref()?;
         match vm.get_env() {
-            Ok(mut env) => crate::game_init_trace::game_use(&mut env, &self.facts),
+            Ok(mut env) => crate::game_init_trace::game_use(&mut env, &self.facts, &watched),
             Err(why) => Some(format!("initialized classes unread: {why}")),
         }
     }
@@ -361,6 +417,7 @@ impl Backend {
             "not_held": hold.not_held,
             "released_by": hold.released_by,
             "counted_before_release": hold.counted,
+            "quiet_loads": signs().quiet,
             "application_code": hold.application.as_ref().map(|code| {
                 code.iter()
                     .map(|m| format!("{}#{}{}", m.owner, m.name, m.descriptor))
@@ -561,6 +618,48 @@ mod tests {
         assert_eq!(state.backend.hold.not_held, None);
         LOAD(&mut state);
         assert_eq!(cause(&mut state), None);
+    }
+
+    /// A quiet load ends nothing. What only reflection loads is looked for until it is quiet too,
+    /// and code that comes late makes the loads before it count.
+    #[test]
+    fn quiet_loads_end_nothing_and_late_code_makes_earlier_loads_count() {
+        let _alone = alone();
+        let sign = |kind: Sign, what: &str| real_launch_sign(kind as i32, what.into());
+        let watched = |code: bool| signs().used(code).map(Vec::from_iter);
+        let mut state = launch(|_| {}, |_| {}, &[HOOK]);
+        sign(Sign::Watch, "a/Named");
+        sign(Sign::Watch, "a/Other");
+        sign(Sign::Quiet, "a/Quiet");
+        assert_eq!(cause(&mut state), None);
+        assert_eq!(
+            watched(true),
+            Ok(vec!["a/Named".to_owned(), "a/Other".to_owned()])
+        );
+        assert_eq!(watched(false), Ok(vec![]));
+        sign(Sign::Quiet, "a/Named");
+        assert_eq!(watched(true), Ok(vec!["a/Other".to_owned()]));
+        assert_eq!(
+            state.backend.bootstrap_hold_report()["quiet_loads"],
+            json!(["a/Named", "a/Quiet"])
+        );
+
+        // No mod had code to run, so the load ran none. The class may be linked after there is.
+        let mut state = launch(|_| {}, LOAD, &[]);
+        sign(Sign::Watch, "a/Named");
+        assert_eq!(cause(&mut state), None);
+        sign(Sign::Late, "Mixins#registerErrorHandlerClass");
+        assert_eq!(watched(false), Err("a load of G".to_owned()));
+        assert_eq!(cause(&mut state).as_deref(), Some(HANDLER));
+        // Late code alone runs nothing.
+        let mut state = launch(|_| {}, |_| {}, &[]);
+        sign(Sign::Late, "Mixins#registerErrorHandlerClass");
+        assert_eq!(cause(&mut state), None);
+        sign(Sign::Watch, "a/Named");
+        assert_eq!(watched(false), Ok(vec!["a/Named".to_owned()]));
+        // A kind from a newer Java side counts as the strongest.
+        real_launch_sign(99, "what".into());
+        assert_eq!(watched(false), Err("what".to_owned()));
     }
 
     /// The hooks are unknown code of their own: a launch whose bootstrap pass left nothing to

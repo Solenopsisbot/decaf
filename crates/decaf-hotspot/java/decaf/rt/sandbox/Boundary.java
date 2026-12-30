@@ -1805,6 +1805,14 @@ public final class Boundary {
             RealLoads.described(caller, descriptor);
         }
 
+        /** After {@link LibraryPolicy#registersMixinCode}'s call. */
+        private static Object registered(Object answer, String owner, String name) {
+            if (decaf.rt.Driver.loader instanceof decaf.rt.ModClassLoader mods) {
+                RealLoads.registered(mods, owner + "#" + name);
+            }
+            return answer;
+        }
+
         private static void unread() {
             GameTouch.unread();
             RealLoads.unread();
@@ -2028,6 +2036,12 @@ public final class Boundary {
                         }
                         return (Object) originalArray.invokeExact(args);
                     }
+                    if (decision.action == Action.GUARD && name.equals("invoke")
+                            && decision.member instanceof Method selected
+                            && LibraryPolicy.registersMixinCode(internal(selected.getDeclaringClass()), selected.getName())) {
+                        return registered((Object) originalArray.invokeExact(args),
+                                internal(selected.getDeclaringClass()), selected.getName());
+                    }
                     if (!decision.passes(target)) {
                         if (name.equals("invoke") && member.getDeclaringClass() == java.util.Properties.class
                                 && member.getName().equals("loadFromXML")
@@ -2216,6 +2230,11 @@ public final class Boundary {
                                     : internal(target) + "#" + member + type);
                         }
                     } else if (internal(DecafNames.element(target)).startsWith("org/spongepowered/asm/mixin/")) {
+                        if ((name.equals("findVirtual") || name.equals("findStatic")) && !shim(target)
+                                && LibraryPolicy.registersMixinCode(internal(target), member)
+                                && action(target, member, type) == Action.GUARD) {
+                            return guardedHandle(lk, args, target, member, type, name.equals("findStatic"), Action.GUARD);
+                        }
                         boolean allowed = realMixinLookupAllowed(name, target, member, type, args)
                                 || ((name.equals("findVirtual") || name.equals("findStatic"))
                                         && action(target, member, type) == Action.PASS && !shim(target));
@@ -2438,8 +2457,11 @@ public final class Boundary {
                 Object answer = originalArray.invokeExact(args);
                 if (decaf.rt.Driver.loader instanceof decaf.rt.ModClassLoader mcl) {
                     mcl.noteLateMixinConfig();
+                    RealLoads.config();
                 }
                 return answer;
+            } else if (LibraryPolicy.registersMixinCode(owner, name)) {
+                return registered((Object) originalArray.invokeExact(args), owner, name);
             } else if (!isStatic && owner.equals("org/spongepowered/asm/mixin/extensibility/IMixinConfig")
                     && name.equals("getTargets") && desc.equals("()Ljava/util/Set;")) {
                 // P2-1: when Decaf left mixins out of the weave (configs.excluded > 0),
@@ -3222,11 +3244,7 @@ public final class Boundary {
             String cls = internal(declaring);
             String m = field.getName();
             String ft = internal(field.getType());
-            if (write) {
-                return cls.equals("org/spongepowered/asm/mixin/transformer/ext/Extensions")
-                        && m.equals("activeExtensions") && ft.equals("java/util/List");
-            }
-            return isAllowListedMixinField(cls, m, ft);
+            return (!write || m.equals("activeExtensions")) && isAllowListedMixinField(cls, m, ft);
         }
 
         /** Exact-member allow-list for reflective method access on real {@code sponge-mixin}. */
@@ -3300,9 +3318,7 @@ public final class Boundary {
                 return isAllowListedMixinField(cls, member, internal(fieldType));
             }
             if (lookupMethod.equals("findSetter") && args.length == 4 && args[3] instanceof Class<?> fieldType) {
-                return cls.equals("org/spongepowered/asm/mixin/transformer/ext/Extensions")
-                        && member.equals("activeExtensions")
-                        && internal(fieldType).equals("java/util/List");
+                return member.equals("activeExtensions") && isAllowListedMixinField(cls, member, internal(fieldType));
             }
             if (lookupMethod.equals("findVirtual")) {
                 return cls.equals("org/spongepowered/asm/mixin/transformer/MixinInfo")
@@ -3400,9 +3416,13 @@ public final class Boundary {
 
     private static boolean isAllowListedMixinField(String cls, String fieldName, String fieldTypeInternal) {
         return switch (cls) {
-            case "org/spongepowered/asm/mixin/transformer/ext/Extensions" ->
-                    (fieldName.equals("extensions") || fieldName.equals("activeExtensions"))
-                            && fieldTypeInternal.equals("java/util/List");
+            case "org/spongepowered/asm/mixin/transformer/ext/Extensions" -> {
+                boolean list = (fieldName.equals("extensions") || fieldName.equals("activeExtensions"))
+                        && fieldTypeInternal.equals("java/util/List");
+                // Whoever has the list can add to it at any time, and nothing sees that.
+                if (list) RealLoads.reached(cls + "#" + fieldName);
+                yield list;
+            }
             case "org/spongepowered/asm/mixin/transformer/TargetClassContext" ->
                     fieldName.equals("mixins") && fieldTypeInternal.equals("java/util/SortedSet");
             case "org/spongepowered/asm/mixin/transformer/MixinInfo$State" ->
@@ -3808,6 +3828,9 @@ public final class Boundary {
 
     /** {@link RealLoads}. Like {@link #initializedByName}, it takes no lock but its own. */
     static native void realLaunchSign(int kind, String what);
+
+    /** {@link ClassLinks#listed}'s line for a class of the server's game jar, or null. */
+    static native String serverLinks(String internal);
 
     /**
      * P2-3: whether {@code internal} is in a game or Fabric API package whose real classes live in

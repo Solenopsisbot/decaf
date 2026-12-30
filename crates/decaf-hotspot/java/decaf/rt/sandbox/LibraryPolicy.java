@@ -189,8 +189,9 @@ final class LibraryPolicy {
         return switch (family(owner)) {
             case MIXIN -> {
                 if (owner.startsWith("org/objectweb/asm/")) yield asm(owner, name, type);
-                if (owner.startsWith("com/llamalad7/mixinextras/")) yield mixinExtras(owner);
-                yield mixin(owner, name, type);
+                Action action = owner.startsWith("com/llamalad7/mixinextras/") ? mixinExtras(owner)
+                        : mixin(owner, name, type);
+                yield action == Action.PASS && registersMixinCode(owner, name) ? Action.GUARD : action;
             }
             case REFUSE -> Action.REFUSE;
             case PASS -> Action.PASS;
@@ -745,6 +746,22 @@ final class LibraryPolicy {
      * and Mixin's file and print helpers. (Realpack-r20 lets through the service members whose
      * answers are Knot's, the class provider among them; see "IMixinService" below.)
      */
+    /**
+     * The members that pass and give Mixin or MixinExtras code of the caller's to run when it applies
+     * Mixins ({@code ApplicationCode}). Every other one that takes such an object counts.
+     */
+    static boolean registersMixinCode(String owner, String name) {
+        return switch (owner) {
+            case "org/spongepowered/asm/mixin/Mixins" -> name.equals("registerErrorHandlerClass");
+            case "org/spongepowered/asm/mixin/injection/struct/InjectionInfo",
+                    "org/spongepowered/asm/mixin/injection/InjectionPoint",
+                    "org/spongepowered/asm/mixin/injection/selectors/TargetSelector" -> name.equals("register");
+            case "org/spongepowered/asm/mixin/transformer/ext/Extensions" -> name.equals("add");
+            case "com/llamalad7/mixinextras/expression/impl/ExpressionService" -> name.equals("offerInstance");
+            default -> false;
+        };
+    }
+
     /** The service interfaces Fabric's {@code MixinServiceKnot} (Decaf's service) implements. */
     private static boolean serviceView(String rest) {
         return switch (rest) {

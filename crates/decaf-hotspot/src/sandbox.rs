@@ -184,6 +184,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: real_launch_sign as *mut c_void,
             },
             NativeMethod {
+                name: "serverLinks".into(),
+                sig: "(Ljava/lang/String;)Ljava/lang/String;".into(),
+                fn_ptr: server_links as *mut c_void,
+            },
+            NativeMethod {
                 name: "countValueNative".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J".into(),
                 fn_ptr: count_value as *mut c_void,
@@ -1018,6 +1023,21 @@ extern "system" fn real_launch_sign<'l>(
         let what = env.get_string(&what).map(String::from);
         bridge::bootstrap_hold::real_launch_sign(kind, what.unwrap_or_else(|_| "unread".into()));
     });
+}
+
+/// `Boundary.serverLinks` (`server_links.rs`): null for a class nothing is known of. It borrows no
+/// state either.
+extern "system" fn server_links<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    internal: JString<'l>,
+) -> jobject {
+    bridge::worker_boundary(&mut env, std::ptr::null_mut(), |env| {
+        let name = env.get_string(&internal).map(String::from).ok();
+        name.and_then(|name| crate::server_links::server_links(&*bridge::active_facts()?, &name))
+            .and_then(|links| env.new_string(links).ok())
+            .map_or(std::ptr::null_mut(), |links| links.into_raw())
+    })
 }
 
 /// `Boundary.countValue`: [`count_file_inert`] for a call that then hands the mod a value of its

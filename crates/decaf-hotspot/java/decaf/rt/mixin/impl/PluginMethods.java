@@ -61,6 +61,48 @@ final class PluginMethods {
         }
     }
 
+    /** {@code preApply} and {@code postApply}, as {@code IMixinConfigPlugin} declares them. */
+    private static final String APPLY = "(Ljava/lang/String;Lorg/objectweb/asm/tree/ClassNode;Ljava/lang/String;"
+            + "Lorg/spongepowered/asm/mixin/extensibility/IMixinInfo;)";
+    /**
+     * Their form before Mixin 0.8. {@code PluginHandle.findLegacyApply} looks for it by reflection
+     * when the plugin leaves the form above to the interface, and calls it instead.
+     */
+    private static final String LEGACY_APPLY = "(Ljava/lang/String;Lorg/spongepowered/asm/lib/tree/ClassNode;"
+            + "Ljava/lang/String;Lorg/spongepowered/asm/mixin/extensibility/IMixinInfo;)";
+
+    /**
+     * The descriptor of what Mixin runs as the plugin's {@code hook} ({@code preApply} or
+     * {@code postApply}), or null when that always returns at once. Every such hook is asked for here.
+     */
+    static String applyHook(String plugin, String hook) {
+        if (!always(plugin, hook, APPLY + "V", List.of(Opcode.RETURN))) return APPLY + "V";
+        try {
+            var types = new ArrayDeque<String>(List.of(plugin));
+            var seen = new HashSet<String>();
+            while (!types.isEmpty()) {
+                String type = types.poll();
+                if (type.equals("java/lang/Object") || !seen.add(type)) continue;
+                if (seen.size() > LIMIT) return LEGACY_APPLY + "V";
+                ClassModel model = ClassFile.of().parse(Service.classBytes(type));
+                for (MethodModel method : model.methods()) {
+                    // Class#getMethod finds a static one too, and asks nothing of what it returns.
+                    if (method.methodName().equalsString(hook)
+                            && method.methodType().stringValue().startsWith(LEGACY_APPLY)
+                            && method.flags().has(java.lang.reflect.AccessFlag.PUBLIC)
+                            && !runs(method, List.of(Opcode.RETURN))) {
+                        return method.methodType().stringValue();
+                    }
+                }
+                model.superclass().ifPresent(c -> types.add(c.asInternalName()));
+                model.interfaces().forEach(i -> types.add(i.asInternalName()));
+            }
+            return null;
+        } catch (Exception | LinkageError unreadable) {
+            return LEGACY_APPLY + "V";
+        }
+    }
+
     private static MethodModel declared(ClassModel model, String name, String descriptor) {
         for (MethodModel method : model.methods()) {
             if (method.methodName().equalsString(name) && method.methodType().equalsString(descriptor)

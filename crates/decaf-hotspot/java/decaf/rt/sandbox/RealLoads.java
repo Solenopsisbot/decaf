@@ -12,6 +12,12 @@ public final class RealLoads {
     private static final int LOAD = 0;
     /** Any other code. */
     private static final int DIFFERS = 1;
+    /** A class whose load applies no Mixin ({@link RealLinks}). */
+    private static final int QUIET = 2;
+    /** A class that only reflection on a quiet one loads. */
+    private static final int WATCH = 3;
+    /** Mixin has code of a mod's to run that it did not have after its selection. */
+    private static final int LATE = 4;
 
     /**
      * Libraries of the 26.3 server that Decaf's class path lacks, whole or in part. There a lookup
@@ -32,7 +38,40 @@ public final class RealLoads {
      */
     public static void shim(decaf.rt.ModClassLoader mods, String internal) {
         if (internal.startsWith("net/fabricmc/loader/") || internal.startsWith("net/fabricmc/api/")) return;
-        sign(mods.lateApplicationCode() ? DIFFERS : LOAD, "a load of " + internal);
+        if (mods.lateApplicationCode()) sign(DIFFERS, "a load of " + internal);
+        else mods.realLoad(internal);
+    }
+
+    /** That load may apply a Mixin. {@code why} follows the name. */
+    public static void load(String internal, String why) {
+        sign(LOAD, "a load of " + internal + why);
+    }
+
+    /** Loads of {@code quiet} apply none, unless one of {@code watched} is loaded in the JVM. */
+    static void watch(java.util.Set<String> quiet, java.util.Set<String> watched) {
+        for (String internal : watched) sign(WATCH, internal);
+        for (String internal : quiet) sign(QUIET, internal);
+    }
+
+    /**
+     * A mod gave Mixin code to run from now on. A class loaded before may be linked only now, and
+     * load others then: such a load counts from here, even if there was no code to run until now.
+     */
+    static void registered(decaf.rt.ModClassLoader mods, String what) {
+        if (mods.lateApplicationCode()) sign(LATE, what);
+    }
+
+    /** A mod can put code of its own into Mixin through {@code what} without a call that tells. */
+    static void reached(String what) {
+        sign(LATE, what);
+    }
+
+    /**
+     * A mod gave Mixin a config. Mixin selects it at the next load of any class, its plugin's code
+     * runs then, and which classes have Mixins is not known.
+     */
+    static void config() {
+        sign(DIFFERS, "a Mixin config that a mod added");
     }
 
     /** A mod asked for {@code internal}, which nothing here supplies. */

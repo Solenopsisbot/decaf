@@ -878,12 +878,16 @@ final class Configs {
     static Map<String, IReferenceMapper> mappers(java.util.Collection<?> selected) throws ReflectiveOperationException {
         Map<String, IReferenceMapper> mappers = new java.util.HashMap<>();
         for (Object config : selected) {
-            var getter = config.getClass().getDeclaredMethod("getReferenceMapper");
-            getter.setAccessible(true);
             mappers.put(normalizePath(((org.spongepowered.asm.mixin.extensibility.IMixinConfig) config).getName()),
-                    (IReferenceMapper) getter.invoke(config));
+                    mapper(config));
         }
         return mappers;
+    }
+
+    static IReferenceMapper mapper(Object config) throws ReflectiveOperationException {
+        var getter = config.getClass().getDeclaredMethod("getReferenceMapper");
+        getter.setAccessible(true);
+        return (IReferenceMapper) getter.invoke(config);
     }
 
     /** Whether a config that applies on this side could not be read. */

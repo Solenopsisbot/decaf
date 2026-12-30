@@ -524,7 +524,7 @@ public final class MixinWeaver implements Weaving {
         Set<String> before = registeredCode;
         // During selection the list is still to be read. A failed one supplies no class.
         if (!started) return false;
-        if (before == null || selectedLate) return true;
+        if (before == null || selectedLate || Mixins.getUnvisitedCount() > 0) return true;
         try {
             var now = new java.util.HashSet<String>();
             List<Object> live = liveExtensions(false);
@@ -538,7 +538,11 @@ public final class MixinWeaver implements Weaving {
 
     private String[] readApplicationCode() {
         List<Object> live = liveExtensions(false);
-        if (live == null || !configs.misread.isEmpty()) return new String[]{"?"};
+        // Of another Mixin the list is not known, nor what a config brings that waits to be selected.
+        if (live == null || !configs.misread.isEmpty() || !Decisions.installed() || lateAddedDuringSelection
+                || Mixins.getUnvisitedCount() > 0) {
+            return new String[]{"?"};
+        }
         try {
             var registered = new java.util.HashSet<String>();
             ApplicationCode.registered(live, true, registered);
@@ -548,8 +552,9 @@ public final class MixinWeaver implements Weaving {
             for (var row : configs.leftOut) game.add(row.config());
             for (Object selected : selectedConfigs()) {
                 var config = (IMixinConfig) selected;
-                if (config.getPlugin() == null || !game.contains(Configs.normalizePath(config.getName()))) continue;
-                ApplicationCode.plugin(config.getPlugin().getClass(), rows);
+                if (!game.contains(Configs.normalizePath(config.getName()))) continue;
+                if (config.getPlugin() != null) ApplicationCode.plugin(config.getPlugin().getClass(), rows);
+                ApplicationCode.mapper(Configs.mapper(selected), rows);
             }
             ApplicationCode.registered(live, !game.isEmpty(), rows);
             rows.addAll(configs.applicationCode);
@@ -557,6 +562,34 @@ public final class MixinWeaver implements Weaving {
         } catch (ReflectiveOperationException | RuntimeException unknown) {
             return new String[]{"?"};
         }
+    }
+
+    /** Every class a Mixin may target, by binary name. Null until asked for. */
+    private volatile Set<String> mayTarget;
+
+    @Override
+    public boolean selecting() {
+        return !started && failure == null;
+    }
+
+    @Override
+    public boolean mayApply(java.util.Collection<String> names) {
+        if (!selectionBounded() || configs.incomplete() || referenceMappers == null) return true;
+        Set<String> targets = mayTarget;
+        if (targets == null) {
+            // A mod's mapper is not run for this.
+            if (!referenceMappers.values().stream().allMatch(mapper -> ApplicationCode.own(mapper.getClass()))) return true;
+            targets = new java.util.HashSet<>();
+            synchronized (this) {
+                for (String mixin : configs.auditMixins.keySet()) {
+                    Set<String> possible = configs.possibleTargets(mixin, referenceMappers);
+                    if (possible == null) return true;
+                    for (String target : possible) targets.add(target.replace('/', '.'));
+                }
+            }
+            mayTarget = targets;
+        }
+        return !java.util.Collections.disjoint(targets, names);
     }
 
     private boolean hasNonBuiltinExtension() {
@@ -1669,8 +1702,29 @@ public final class MixinWeaver implements Weaving {
                 }
             }
         }
+        if (applicationCounted) countLateCode();
         return counts.toArray(String[]::new);
     }
+
+    /** The code a mod registered after the selection never ran for a game class either. */
+    private void countLateCode() {
+        Set<String> before = registeredCode;
+        List<Object> live = liveExtensions(false);
+        // Without the first list, or with an unread one, the count above stands for all of it.
+        if (before == null || live == null) return;
+        try {
+            var now = new java.util.LinkedHashSet<String>();
+            ApplicationCode.registered(live, true, now);
+            now.removeAll(before);
+            for (String row : now) {
+                if (!row.endsWith(ApplicationCode.EXTENSION) && lateCounted.add(row)) counts.add(row);
+            }
+        } catch (ReflectiveOperationException | RuntimeException unknown) {
+            if (lateCounted.add("?")) counts.add(H5A_EXTENSION_COUNT);
+        }
+    }
+
+    private final Set<String> lateCounted = new java.util.HashSet<>();
 
     /** Each config plugin's jar, and whether its plugins got Fabric's calls; built once. */
     private volatile Map<String, Boolean> pluginJars;

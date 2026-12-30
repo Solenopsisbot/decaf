@@ -47,6 +47,7 @@ mod mixin;
 #[path = "bin/parity.rs"]
 mod parity;
 mod sandbox;
+mod server_links;
 /// H9: pack-scale measurements (docs/hotspot/scale.md).
 mod scale;
 

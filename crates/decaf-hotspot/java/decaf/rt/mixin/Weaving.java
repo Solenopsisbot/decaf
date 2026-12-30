@@ -110,6 +110,19 @@ public interface Weaving {
         return true;
     }
 
+    /** Whether Mixin still selects. It has no Mixin for any class until then. */
+    default boolean selecting() {
+        return false;
+    }
+
+    /**
+     * Whether Mixin may apply something to one of the classes {@code names} (binary names) when Knot
+     * loads it, whoever's Mixin it is. True also when that is not known.
+     */
+    default boolean mayApply(java.util.Collection<String> names) {
+        return true;
+    }
+
     /**
      * Every class a mixin given to Mixin targets (binary names), each with a digest of the
      * mixin classes that target it. The rewrite cache keys a rewrite that read such a class by

@@ -171,9 +171,8 @@ final class BootstrapTail {
 
     /** Whether the plugin leaves {@code Bootstrap}'s bytes alone when Mixin applies to it. */
     private static boolean spares(String plugin) {
-        var empty = List.of(Opcode.RETURN);
-        if (!PluginMethods.always(plugin, "preApply", LaunchMain.APPLY, empty)) return false;
-        if (PluginMethods.always(plugin, "postApply", LaunchMain.APPLY, empty)) return true;
+        if (PluginMethods.applyHook(plugin, "preApply") != null) return false;
+        if (PluginMethods.applyHook(plugin, "postApply") == null) return true;
         Map<String, String> read = SPARING.get(plugin);
         if (read == null) return false;
         for (var type : read.entrySet()) {

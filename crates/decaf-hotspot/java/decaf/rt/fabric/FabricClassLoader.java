@@ -165,6 +165,7 @@ final class FabricClassLoader extends ModClassLoader {
     private volatile String[] gameFileChanges = {"?"};
     private volatile boolean reselected;
     private final Tweaks.Table gameFileTweaks;
+    private final decaf.rt.sandbox.RealLinks realLinks;
     final boolean emptyServerArguments;
     private final long optionsSession;
     // Zero means the module set was not selected. A negative value refuses
@@ -383,6 +384,7 @@ final class FabricClassLoader extends ModClassLoader {
         launchClass = "SERVER".equals(side) ? "net.minecraft.server.Main" : "net.minecraft.client.main.Main";
         checkGameFiles = configKey.startsWith("game-file-effects-v2:");
         gameFileTweaks = table;
+        realLinks = new decaf.rt.sandbox.RealLinks(this, this::isShim, client, table.injected().keySet());
         boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
         clientAppAbsent = release
@@ -1138,6 +1140,16 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     public boolean lateApplicationCode() {
         return weaving != null && weaving.lateApplicationCode();
+    }
+
+    @Override
+    public void realLoad(String internal) {
+        realLinks.load(internal, weaving);
+    }
+
+    /** The selection is over, and what was loaded in it can be judged. */
+    void selected() {
+        realLinks.selected(weaving);
     }
 
     @Override

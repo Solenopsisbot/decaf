@@ -1637,6 +1637,11 @@ public class ModClassLoader extends URLClassLoader {
         return false;
     }
 
+    /** A mod asked for a shim that the real launch loads through Mixin. */
+    public void realLoad(String internal) {
+        decaf.rt.sandbox.RealLoads.load(internal, "");
+    }
+
     /** Whether this loader is known to serve a client's launch. */
     public boolean client() {
         return false;
