@@ -2401,7 +2401,8 @@ answered with the host's copy or null, as a game class was before: a window's co
 plugin's decisions unknown and selection goes on. So a plugin, unlike other mod code, can still
 see a null that Fabric would not give; its decisions are not trusted.
 
-Counted still, as before: reflective and method-handle calls of these methods, `URL#openStream`,
+Counted still: `ClassLoader#resources` (a placeholder), reflective and method-handle calls of
+these methods, `URL#openStream`,
 `openConnection` and `equals` on an answered URL, a receiver that is not a Fabric mod loader, and
 the Mixin service's `getResourceAsStream` and `getClassBytes`. NeoForge and other launches keep
 the old host answer, null for what the host was not given.

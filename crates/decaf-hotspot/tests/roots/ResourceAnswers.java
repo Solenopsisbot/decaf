@@ -125,6 +125,8 @@ public final class ResourceAnswers {
             case "gameCopies" -> loader.getResources(main).hasMoreElements();
             case "gameUrl" -> loader.getResource(main);
             case "gameFile" -> ResourceAnswers.class.getResource("/version.json");
+            // The stream of copies is not modeled, even over a mod's own file.
+            case "allCopies" -> loader.resources("dup/Dup.class").count();
             // A library's names, which Decaf keeps by directory.
             case "lateStream" -> loader.getResourceAsStream("com/google/common/base/Strings.class");
             case "lateUrl" -> loader.getResource("com/google/common/base/Strings.class");

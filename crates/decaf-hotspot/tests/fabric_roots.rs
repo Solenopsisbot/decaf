@@ -1777,6 +1777,7 @@ fn resource_requests_answer_as_knot_or_count() {
         ("gameCopies", "ClassLoader#getResources"),
         ("gameUrl", "ClassLoader#getResource"),
         ("gameFile", "Class#getResource"),
+        ("allCopies", "ClassLoader#resources"),
         ("lateStream", "ClassLoader#getResourceAsStream"),
         ("lateUrl", "ClassLoader#getResource"),
         ("shaded", "ClassLoader#getResourceAsStream"),
@@ -1902,6 +1903,7 @@ fn resource_requests_answer_as_knot_or_count() {
     for (_, member) in routes {
         let descriptor = match member.split_once('#').unwrap().1 {
             "getResources" => "(Ljava/lang/String;)Ljava/util/Enumeration;",
+            "resources" => "(Ljava/lang/String;)Ljava/util/stream/Stream;",
             "getResource" => "(Ljava/lang/String;)Ljava/net/URL;",
             _ => "(Ljava/lang/String;)Ljava/io/InputStream;",
         };

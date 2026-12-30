@@ -702,10 +702,8 @@ final class Models {
         List<URL> urls = url == null ? List.of() : List.of(url);
         return switch (name) {
             case "getResources", "getSystemResources" -> Collections.enumeration(urls);
-            case "resources" -> {
-                Boundary.count("java/lang/ClassLoader", name, "(Ljava/lang/String;)Ljava/util/stream/Stream;");
-                yield null;
-            }
+            case "resources" -> Boundary.counted("java/lang/ClassLoader", name,
+                    "(Ljava/lang/String;)Ljava/util/stream/Stream;", java.util.stream.Stream.class);
             default -> url;
         };
     }
