@@ -2995,7 +2995,10 @@ public final class Boundary {
             }
         }
 
-        /** The value of {@code getstatic}: an unknown one refuses here as it does there. */
+        /**
+         * The value of {@code getstatic}: refuses {@code null} (fail-closed), while a counted
+         * static field returns a non-null placeholder that passes through here and refuses on use.
+         */
         private static Object shimConstant(Field field, MethodHandle getter) throws Throwable {
             Object value = (Object) getter.invoke();
             if (value == null) throw Bridge.refuse("counted static field " + memberKey(field));

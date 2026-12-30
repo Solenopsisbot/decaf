@@ -301,6 +301,8 @@ fn ready_mods(env: &mut JNIEnv) -> Result<(), Fail> {
             "([Ljava/lang/Object;[Ljava/lang/Object;[Ljava/lang/Object;[Ljava/lang/String;)V",
             &columns,
         )?;
+    } else {
+        env.call_static_method("decaf/rt/WorkerAnswers", "reset", "()V", &[])?;
     }
     Ok(())
 }

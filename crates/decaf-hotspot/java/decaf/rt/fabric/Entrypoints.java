@@ -66,6 +66,7 @@ public final class Entrypoints {
         decaf.rt.sandbox.JarRoots.reset();
         decaf.rt.sandbox.SystemProperties.reset();
         decaf.rt.sandbox.Boundary.reopenConsole();
+        decaf.rt.WorkerAnswers.reset();
     }
 
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,

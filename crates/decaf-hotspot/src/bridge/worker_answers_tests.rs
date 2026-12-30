@@ -139,10 +139,17 @@ public final class WorkerAnswersProbe {
             throw new AssertionError(expected + " != " + answer);
     }
 
-    /** Without the loader's real selection `readyLoader` makes nothing. */
+    private static net.fabricmc.loader.api.ModContainer previousContainer;
+
+    /** Without the loader's real selection `readyLoader` makes nothing and clears prior session mods. */
     public static void inexact() throws Exception {
         WorkerAnswers.readyLoader();
         notReady();
+        if (previousContainer == null) throw new AssertionError("expected prior session container");
+        if (WorkerAnswers.member(0, previousContainer) != null) {
+            throw new AssertionError("stale WorkerAnswers.mods survived into inexact session");
+        }
+        refused(onWorker(previousContainer::getMetadata, "main"));
     }
 
     /** No answer without `readyLoader`, although dispatch has the object by now. */
@@ -181,6 +188,7 @@ public final class WorkerAnswersProbe {
             return new Object[] {container, container.getMetadata(), version, version.getFriendlyString()};
         }, "main");
         var container = ((net.fabricmc.loader.api.ModContainer) loader.getModContainer("fixture").get());
+        previousContainer = container;
         same(container, theirs[0]);
         same(container.getMetadata(), theirs[1]);
         same(container.getMetadata().getVersion(), theirs[2]);
@@ -471,7 +479,7 @@ fn a_mod_thread_is_answered_only_from_what_the_launch_fixed() {
                     "links" => ("links", 0),
                     "linksInherited" => ("linksInherited", 1),
                     "version" => ("version", 0),
-                    _ => ("inexact", 2),
+                    _ => ("inexact", 3),
                 };
                 env.call_static_method("decaf/rt/WorkerAnswersProbe", method, "()V", &[])
                     .map_err(|_| format!("{step}: {}", crate::java_error(env)))?;
