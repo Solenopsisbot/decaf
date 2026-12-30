@@ -119,6 +119,10 @@ const API: &[(&str, &str)] = &[
         "package net.fabricmc.api; public interface ModInitializer { void onInitialize(); }",
     ),
     (
+        "net/fabricmc/api/DedicatedServerModInitializer",
+        "package net.fabricmc.api; public interface DedicatedServerModInitializer { void onInitializeServer(); }",
+    ),
+    (
         "net/fabricmc/fabric/api/event/Event",
         "package net.fabricmc.fabric.api.event; public abstract class Event<T> { \
          public abstract void register(T listener); \
@@ -902,6 +906,95 @@ public final class ReadDirectory implements ModInitializer {
         "{report}"
     );
     assert_eq!(report["ticks"]["counted_total"], 0, "{report}");
+}
+
+/// A dedicated server writes `server.properties` after its entrypoints
+/// (docs/hotspot/sandbox.md, "What the launch makes itself"): an initializer is told it is
+/// absent, and the session it starts no longer holds it to be.
+#[test]
+fn a_started_server_session_does_not_hold_server_properties_absent() {
+    use decaf_hotspot::embed;
+    use decaf_hotspot::vm::{Vm, VmConfig};
+
+    const NAME: &str = "a_started_server_session_does_not_hold_server_properties_absent";
+    let Some(inputs) = inputs() else { return };
+    // Its JVM runs in a process of its own: one test of this file creates one in-process.
+    if std::env::var_os("DECAF_MADE_CHILD").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("DECAF_MADE_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let source = r#"package made;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import net.fabricmc.api.DedicatedServerModInitializer;
+public final class ReadProperties implements DedicatedServerModInitializer {
+    public void onInitializeServer() {
+        if (Files.exists(Path.of("server.properties")))
+            throw new AssertionError("server.properties before the server wrote it");
+    }
+}
+"#;
+    let classes = work.path().join("classes");
+    javac(
+        stubs(work.path()).to_str().unwrap(),
+        &sources(&work.path().join("src"), &[("made/ReadProperties", source)]),
+        &classes,
+    );
+    let jar = work.path().join("made.jar");
+    fs::write(
+        &jar,
+        mod_jar(
+            json!({"schemaVersion": 1, "id": "made", "version": "1.0.0",
+                   "entrypoints": {"server": ["made.ReadProperties"]}}),
+            &classes,
+            "made",
+        ),
+    )
+    .unwrap();
+
+    let vm = Vm::create(&VmConfig::from_env(&inputs.cp).unwrap()).unwrap();
+    let mut att = vm.attach().unwrap();
+    let mut env = unsafe { att.raw_env() };
+    let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap();
+    let jars = vec![jar.to_str().unwrap().to_owned()];
+    let launch = embed::FabricLaunch {
+        jars: &jars,
+        kind: "server",
+        facts: inputs.facts.to_str().unwrap(),
+        resolver: &resolver,
+        game_version: Some("26.3"),
+    };
+    let selection = embed::select_fabric(&mut env, &launch).unwrap();
+    att.detach().unwrap();
+    let prepared = embed::prepare_fabric(&launch, selection).unwrap();
+    let mut att = vm.attach().unwrap();
+    let mut env = unsafe { att.raw_env() };
+    let (start, mut session) = embed::start_prepared(&mut env, prepared, launch.facts).unwrap();
+    assert_eq!(start.ran, 1, "{:?}", start.failures);
+    assert!(start.failures.is_empty(), "{:?}", start.failures);
+    // The model session stores its file state into the host here.
+    session.collection_point().unwrap();
+    let mut unknown = |name: &str| {
+        let path = format!("/horizon/game/{name}");
+        session
+            .with_host(|host| host.io_file_unknown(&path))
+            .unwrap()
+    };
+    assert!(unknown("server.properties"));
+    assert!(unknown("world/level.dat"));
+    assert!(!unknown("made-by-nobody.txt"));
+    assert_eq!(session.close(&mut env), None);
 }
 
 /// Read a true, a false and an integer rule through the real level listener path.

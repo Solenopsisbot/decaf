@@ -135,8 +135,8 @@ mod fabric_flammable;
 mod server_views;
 pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactModList,
-    FabricExactOrigin, FabricExactRoot, FabricJarKind, FabricModRow, fabric_exact_origin_paths,
-    fabric_exact_path_origin, fabric_exact_provides, fabric_exact_root,
+    FabricExactOrigin, FabricExactRoot, FabricJarKind, FabricModRow, PresentedFolder,
+    fabric_exact_origin_paths, fabric_exact_path_origin, fabric_exact_provides, fabric_exact_root,
     fabric_version_display_class,
 };
 mod fabric_game_rules;
@@ -5141,6 +5141,8 @@ pub struct StdHost {
     session_folders: BTreeSet<String>,
     // The embedder's statement about the install, so no rollback or session store drops it.
     withheld_folders: BTreeSet<String>,
+    // The files the launch supplied: known even below a withheld folder.
+    given_files: BTreeSet<String>,
     // Follows the files across plugin rollback, separate from mod-visible paths.
     io_epoch_cause: Option<Arc<(MethodRef, OperandTier)>>,
     // One exact game member and both count baselines, never part of a snapshot.
@@ -5855,6 +5857,7 @@ impl StdHost {
             session_config_files: BTreeSet::new(),
             session_folders: BTreeSet::new(),
             withheld_folders: BTreeSet::new(),
+            given_files: BTreeSet::new(),
             game_file_proof: None,
             io_file_bytes: Default::default(),
             io_dirs: Default::default(),
@@ -20730,6 +20733,9 @@ impl Host for StdHost {
             path.strip_prefix(folder)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         };
+        if self.given_files.contains(path) {
+            return false;
+        }
         self.withheld_folders.iter().any(|folder| {
             let declared = path != folder
                 && (self.session_config_file(path)

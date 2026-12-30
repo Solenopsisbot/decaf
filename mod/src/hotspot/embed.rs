@@ -642,6 +642,12 @@ pub fn start_prepared(
         }
         bridge::try_with(|s| s.backend.host().finish_client_entrypoints())
             .map_err(|e| format!("{e:?}"))?;
+        // As `loader::run`: the ticks and events to come see what the server has made by now.
+        let client = plan.client();
+        bridge::try_with(|s| {
+            crate::hotspot::launch_folder::mark_after_entrypoints(&mut s.backend.model_context(), client);
+        })
+        .map_err(|e| format!("{e:?}"))?;
         // Every mod has registered its config by now, and the declarations are read after this.
         bridge::mining_speed::measure(env)?;
         fabric::record_refused_loads(env, plan)?;

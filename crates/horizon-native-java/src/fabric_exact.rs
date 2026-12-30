@@ -1039,6 +1039,23 @@ pub enum FabricExactModList {
     },
 }
 
+/// What a launch's game folder holds that the file model was not given. Every path is absolute
+/// and canonical. The file model otherwise holds only the files the launch supplied and what mod
+/// code wrote, and answers "absent" for everything else, so this is what keeps those answers
+/// from being wrong.
+#[derive(Clone, Debug, Default)]
+pub struct PresentedFolder {
+    /// What the launch itself makes, or may make, before mod code asks: unknown at and below.
+    pub unknown: Vec<String>,
+    /// What a supplied install view lists as present without giving it: unknown at and below,
+    /// except the `given` files.
+    pub opaque: Vec<String>,
+    /// The folders a supplied install view lists whole.
+    pub dirs: Vec<String>,
+    /// The files the launch supplied, which stay known below an `opaque` path.
+    pub given: Vec<String>,
+}
+
 impl StdHost {
     /// Turn on HotSpot's exact Fabric Loader 0.20.1 answers for these mods (keyed by mod id),
     /// and off the interpreter's 0.19.5 ones for every other container (module docs).
@@ -1100,6 +1117,27 @@ impl StdHost {
             self.io_paths
                 .insert(format!("?unknown-path:{path}"), path.to_owned());
         }
+    }
+
+    /// What the launch's game folder holds that the file model does not: see
+    /// [`PresentedFolder`]. Call it once, after the launch's own files are seeded.
+    pub fn present_folder(&mut self, folder: &PresentedFolder) -> Result<(), String> {
+        self.mark_presented_paths_unknown(folder.unknown.iter().map(String::as_str));
+        self.given_files.extend(folder.given.iter().cloned());
+        for path in &folder.opaque {
+            self.withhold_folder(path);
+        }
+        if folder.dirs.is_empty() {
+            return Ok(());
+        }
+        let (paths, files, bytes, mut dirs) = self.persistent_io_state();
+        for dir in &folder.dirs {
+            if !self.io_file_unknown(dir) && !files.contains_key(dir) && !bytes.contains_key(dir) {
+                dirs.insert(dir.clone());
+            }
+        }
+        self.store_persistent_io_state(paths, files, bytes, dirs)
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn fabric_exact_mode(&self) -> bool {

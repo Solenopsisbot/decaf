@@ -456,6 +456,7 @@ pub(crate) fn running_config_plugins() -> bool {
 pub(super) struct PluginLaunch {
     load_late: Option<String>,
     files: BTreeMap<String, String>,
+    folder: crate::runtime::PresentedFolder,
 }
 
 impl std::fmt::Debug for PluginLaunch {
@@ -471,11 +472,15 @@ impl NativeJar {
         jars: impl Iterator<Item = &'a mut NativeJar>,
         load_late: Option<&str>,
         files: &BTreeMap<String, String>,
+        folder: &crate::runtime::PresentedFolder,
     ) {
-        let launch = (load_late.is_some() || !files.is_empty()).then(|| {
+        let present =
+            !folder.unknown.is_empty() || !folder.opaque.is_empty() || !folder.dirs.is_empty();
+        let launch = (load_late.is_some() || !files.is_empty() || present).then(|| {
             Arc::new(PluginLaunch {
                 load_late: load_late.map(str::to_owned),
                 files: files.clone(),
+                folder: folder.clone(),
             })
         });
         for jar in jars {
@@ -671,6 +676,7 @@ impl NativeJar {
             }
             // Nested session files too: the launch declared and checked every name.
             seed.seed_fabric_config_files(&launch.files)?;
+            seed.present_folder(&launch.folder)?;
         }
         let mut host = self
             .try_seed_host(seed)
@@ -1025,6 +1031,27 @@ impl<H: Host + ?Sized> std::ops::DerefMut for PausedCollections<'_, H> {
 
 #[cfg(test)]
 mod tests {
+    /// A config plugin's host is told of the same unknown paths as the launch's own.
+    #[test]
+    fn a_config_plugin_host_holds_the_presented_folder() {
+        let mut jar = crate::runtime::NativeJar::default();
+        let folder = crate::runtime::PresentedFolder {
+            unknown: vec!["/horizon/game/logs".to_owned()],
+            opaque: vec!["/horizon/game/config/closed".to_owned()],
+            ..Default::default()
+        };
+        crate::runtime::NativeJar::configure_fabric_plugins(
+            std::iter::once(&mut jar),
+            None,
+            &Default::default(),
+            &folder,
+        );
+        let host = jar.config_plugin_host(crate::runtime::MixinSide::Server).unwrap();
+        assert!(host.io_file_unknown("/horizon/game/logs/latest.log"));
+        assert!(host.io_file_unknown("/horizon/game/config/closed/a.toml"));
+        assert!(!host.io_file_unknown("/horizon/game/config/other.toml"));
+    }
+
     use super::*;
 
     #[test]

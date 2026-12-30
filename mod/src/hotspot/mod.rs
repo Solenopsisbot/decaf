@@ -27,6 +27,7 @@ mod file_digest;
 mod first_touch;
 mod game_file_effects;
 mod game_init_trace;
+mod launch_folder;
 pub mod native;
 #[doc(hidden)]
 pub mod threads_test_support;

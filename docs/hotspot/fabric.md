@@ -853,6 +853,11 @@ file system that keeps case apart. The script lists the game folder, `mods`,
 `--list-config` it also lists the names in `config`, each as `opaque`, for a
 [session folder](#experimental-session-folders) there.
 
+The list also reaches the file model: a `dir` line is a known directory, and
+what an `opaque` line or a `file` line without given contents shows is not
+answered "absent" ([sandbox.md](sandbox.md#what-the-launch-makes-itself)).
+`opaque config` therefore makes a call about any other name in `config` counted.
+
 Before any mod code, `FabricInstall` checks the list against the launch. The
 launch fails if:
 

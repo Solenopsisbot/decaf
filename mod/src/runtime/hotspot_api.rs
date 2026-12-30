@@ -1344,6 +1344,21 @@ impl HostContext<'_, '_> {
         self.runtime.io_mark_file_unknown(&path);
     }
 
+    /// The launch's own files made after the entrypoints (`server.properties`, the world folder)
+    /// exist from here on: unknown at and below. Each `path` is absolute and canonical.
+    pub fn mark_made_by_game<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) {
+        for path in paths {
+            self.runtime.io_insert_unknown_path(path);
+        }
+    }
+
+    /// Whether the model holds a file at `path`, or no longer knows what is there.
+    pub fn file_held_or_unknown(&self, path: &str) -> bool {
+        self.runtime.io_files.contains_key(path)
+            || self.runtime.io_file_bytes.contains_key(path)
+            || self.runtime.io_file_unknown(path)
+    }
+
     /// Review round 3: mark `path` itself unknown (`Runtime::io_mark_path_unknown`): a call
     /// HotSpot counted named it, so what is there, and below it, is unknown. `/` marks every
     /// path: the epoch (a counted reflective call that reached a stand-in stream,

@@ -822,6 +822,41 @@ their effects (the JVM does not rerun them). Their counted calls make the root u
 game may have been used (`bridge/bootstrap_hold.rs`, `docs/hotspot/fabric.md`). The shadow run's
 counted calls stay counted.
 
+### What the launch makes itself
+
+The model holds what the launch was given and what mod code writes. It answers "absent" for
+everything else (`HostContext::file_known_absent` for `Files.readAttributes` and
+`Files.newInputStream`, the model's own `exists`, `isDirectory` and the rest). The real launcher,
+Fabric Loader, log4j and the game make files too, and Decaf does not run those or put them in
+the model. Their names are marked unknown (`launch_folder.rs`), so a call that names one, or
+anything below it, is counted. A name is the first segment under `/horizon/game`.
+
+| Names | Made | Marked |
+|---|---|---|
+| `logs`, `libraries`, `versions` | before Fabric Loader's first entrypoint (the reference trace: the bundler, then log4j) | before mod code, every side |
+| `crash-reports`, `debug`, `.mixin.out` | at any time | before mod code, every side |
+| `.fabric`, the launch's own jars in `mods` | by the loader | before mod code (`presented_unknown_paths`) |
+| `fabric-server-launcher.properties` | by the server launch jar when missing | before mod code, server |
+| `assets`, `backups`, `command_history.txt`, `debug-profile.json`, `downloads`, `hotbar.nbt`, `options.txt`, `profilekeys`, `realms_persistence.json`, `resourcepacks`, `saves`, `screenshots`, `servers.dat`, `servers.dat_old`, `usercache.json` | inside `Minecraft`'s constructor or later; no reference run places them against the client entrypoints | before mod code, client |
+| `server.properties`, `eula.txt`, `world`, `usercache.json`, `ops.json`, `whitelist.json`, `banned-ips.json`, `banned-players.json` | after the last `server` entrypoint | after the entrypoints, server |
+
+A mod that wrote `server.properties` chose `level-name` and more, so then the whole game folder
+is marked after the entrypoints. The list is of names the launch is known to make. It is not a
+proof that nothing else makes a file: a name it lacks is still answered absent.
+
+`config`, `mods` and the game folder itself are known directories whose listing is unknown, as
+before. The NeoForge loader marks the same names. It does not list the files FML makes in
+`config`.
+
+A supplied [install view](fabric.md#install-view) reaches the model too
+(`StdHost::present_folder`), for the entrypoints' session and for the config plugins' hosts.
+A `dir` line's folder is a known directory. An `opaque` line, and a `file` line whose contents
+the launch was not given (or whose digest is not that of the given contents), is unknown with
+everything below it. A view that cannot be read leaves the whole game folder unknown.
+
+`sandbox::tests::every_call_shape_counts_what_the_launch_or_the_view_holds` asks every call
+shape about both kinds of path.
+
 ### Properties.store (realpack-r18)
 
 `Properties.store(OutputStream, String)` is counted (fileio round 11b): JDK 25 writes `#` plus

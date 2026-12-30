@@ -476,7 +476,12 @@ fn isolated_plugin_planning_uses_launch_property_and_virtual_config() {
         ("demo.conf".to_owned(), "on".to_owned()),
         ("mod/a.json".to_owned(), "{}".to_owned()),
     ]);
-    NativeJar::configure_fabric_plugins(std::iter::once(&mut configured), Some("za,, z"), &files);
+    NativeJar::configure_fabric_plugins(
+        std::iter::once(&mut configured),
+        Some("za,, z"),
+        &files,
+        &Default::default(),
+    );
     check(&configured, false);
     rehome_after_resolve(&mut configured, &mut StdHost::new());
     check(&configured, false);

@@ -216,6 +216,10 @@ fn parse_transfer_digest(hex: &str) -> Option<[u8; 32]> {
 }
 
 impl Plan {
+    pub(crate) fn client(&self) -> bool {
+        self.side == "CLIENT"
+    }
+
     pub(crate) fn matches_production_client(
         &self,
         config_key: &str,
@@ -1680,7 +1684,14 @@ fn resolve(
             }
         }
     }
-    config.configure_plugins(providers.iter_mut());
+    // realpack-r9: the presented install holds these files and the file model does not, in
+    // either mode (`getModsDir` answers `/horizon/game/mods` in both). Every launch jar is in the
+    // mods folder, the ones Fabric leaves out on this side too. The launcher, Loader and game
+    // make others (`launch_folder`).
+    let launched: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let mut unknown = presented_unknown_paths(&launched);
+    unknown.extend(crate::launch_folder::made_before_mod_code(client));
+    config.configure_plugins(providers.iter_mut(), &unknown);
     let primary = &providers[0];
     let nodes = providers
         .iter()
@@ -1845,11 +1856,6 @@ fn resolve(
         host.set_exact_fabric_children(exact_children);
         host.set_exact_fabric_containing(exact_containing);
     }
-    // realpack-r9: the presented install holds these files and the file model does not, in
-    // either mode (`getModsDir` answers `/horizon/game/mods` in both). Every launch jar is in the
-    // mods folder, the ones Fabric leaves out on this side too.
-    let launched: Vec<&str> = paths.iter().map(String::as_str).collect();
-    let unknown = presented_unknown_paths(&launched);
     host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
     config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
     // The default language of the same game, unless a mod's jar may change what it was read from.
@@ -2872,6 +2878,47 @@ mod tests {
             ]
         );
         assert_eq!(presented_unknown_paths(&[]), ["/horizon/game/.fabric"]);
+    }
+
+    /// The host a launch is prepared with holds the names the launcher, Loader and game make
+    /// as unknown before any mod code, the client's own on a client, and leaves what a server
+    /// makes after its entrypoints absent until then.
+    #[test]
+    fn the_prepared_host_holds_what_the_launch_makes_as_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mod.jar");
+        std::fs::write(
+            &path,
+            archive(
+                serde_json::json!({"schemaVersion": 1, "id": "made", "version": "1",
+                    "entrypoints": {"server": ["a.Server"], "client": ["a.Client"]}}),
+                &[],
+            ),
+        )
+        .unwrap();
+        let paths = [path.to_str().unwrap().to_owned()];
+        let at = |name: &str| format!("/horizon/game/{name}");
+        for (kind, client) in [("server", false), ("client", true)] {
+            let (_, host, plan) = prepare(&paths, kind, &[]).unwrap();
+            assert_eq!(plan.client(), client);
+            for name in [
+                "logs/latest.log",
+                "libraries/a/b.jar",
+                "versions",
+                "crash-reports",
+            ] {
+                assert!(host.io_file_unknown(&at(name)), "{kind} {name}");
+            }
+            assert_eq!(host.io_file_unknown(&at("options.txt")), client, "{kind}");
+            assert_eq!(
+                host.io_file_unknown(&at("fabric-server-launcher.properties")),
+                !client,
+                "{kind}"
+            );
+            for name in ["server.properties", "world/level.dat", "a-mods-folder/x"] {
+                assert!(!host.io_file_unknown(&at(name)), "{kind} {name}");
+            }
+        }
     }
 
     #[test]

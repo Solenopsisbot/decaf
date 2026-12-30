@@ -1,5 +1,5 @@
 //! Explicit Fabric CLI inputs. Only the requested client jar is read here.
-use crate::runtime::{DefaultLanguage, NativeJar, StdHost};
+use crate::runtime::{DefaultLanguage, NativeJar, PresentedFolder, StdHost};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,6 +137,12 @@ impl ClientVersion {
 pub(crate) struct InstallView(Vec<u8>);
 
 impl InstallView {
+    /// A view of `rows`, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn of_rows(rows: &str) -> Self {
+        Self(format!("decaf-fabric-install 1\ndir .\n{rows}").into_bytes())
+    }
+
     const LIMIT: u64 = 4 << 20;
 
     pub fn read(path: &str) -> Result<Self, String> {
@@ -154,6 +160,65 @@ impl InstallView {
 
     pub fn bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// What the list says is in the game folder, for the file model. A listed path is unknown
+    /// unless it is a folder listed whole, or a config file this launch supplies (`files`, by
+    /// name below `config`) with the listed bytes. A list the reader cannot follow makes the
+    /// whole game folder unknown; `decaf.rt.FabricInstall` refuses such a launch.
+    fn presented(&self, files: &BTreeMap<String, String>) -> PresentedFolder {
+        const GAME: &str = "/horizon/game";
+        let mut given: BTreeMap<String, &str> = files
+            .iter()
+            .map(|(name, text)| (format!("config/{name}"), text.as_str()))
+            .collect();
+        let mut folder = PresentedFolder::default();
+        let rows = std::str::from_utf8(&self.0).ok().and_then(|text| {
+            text.strip_prefix("decaf-fabric-install 1\n")
+                .filter(|rows| rows.is_empty() || rows.ends_with('\n'))
+        });
+        let plain = |path: &str| !path.split('/').any(|part| matches!(part, "" | "." | ".."));
+        let mut followed = rows.is_some();
+        for row in rows.unwrap_or_default().split_terminator('\n') {
+            let (kind, sha, path) = match row.split_once(' ') {
+                Some((kind @ ("dir" | "opaque"), path)) => (kind, "", path),
+                Some(("file", rest)) => match rest.split_once(' ') {
+                    Some((sha, path)) => ("file", sha, path),
+                    None => ("", "", ""),
+                },
+                _ => ("", "", ""),
+            };
+            if kind == "dir" && path == "." {
+                continue;
+            }
+            if kind.is_empty() || !plain(path) {
+                followed = false;
+                continue;
+            }
+            let supplied = match (kind, given.get(path)) {
+                ("opaque", Some(_)) => true,
+                ("file", Some(text)) => sha == format!("{:x}", Sha256::digest(text.as_bytes())),
+                _ => false,
+            };
+            if supplied {
+                continue;
+            }
+            // Listed otherwise than the launch supplies it.
+            given.remove(path);
+            let at = format!("{GAME}/{path}");
+            if kind == "dir" {
+                folder.dirs.push(at);
+            } else {
+                folder.opaque.push(at);
+            }
+        }
+        if !followed {
+            given.clear();
+            folder = PresentedFolder::default();
+            folder.opaque.push(GAME.to_owned());
+        }
+        folder.given = given.keys().map(|path| format!("{GAME}/{path}")).collect();
+        folder
     }
 
     /// Whether the list says that nothing in the game folder has this `name`. The game folder
@@ -380,12 +445,27 @@ impl FabricConfig {
         for folder in &self.withheld_folders {
             host.withhold_folder(folder);
         }
+        // After the launch's own files: it may list one of them, or their folder.
+        if let Some(view) = &self.install_view {
+            host.present_folder(&view.presented(&self.files))?;
+        }
         Ok(())
     }
 
-    /// Include isolated Mixin planning hosts before any selected jar is linked.
-    pub fn configure_plugins<'a>(&self, jars: impl Iterator<Item = &'a mut NativeJar>) {
-        NativeJar::configure_fabric_plugins(jars, self.load_late.as_deref(), &self.files);
+    /// Include isolated Mixin planning hosts before any selected jar is linked. `unknown` are
+    /// the paths the launch itself holds or makes, as on the launch's own host.
+    pub fn configure_plugins<'a>(
+        &self,
+        jars: impl Iterator<Item = &'a mut NativeJar>,
+        unknown: &[String],
+    ) {
+        let mut folder = self
+            .install_view
+            .as_ref()
+            .map(|view| view.presented(&self.files))
+            .unwrap_or_default();
+        folder.unknown = unknown.to_vec();
+        NativeJar::configure_fabric_plugins(jars, self.load_late.as_deref(), &self.files, &folder);
     }
 
     fn tmpdir_inputs() -> Value {

@@ -78,6 +78,16 @@ pub fn run(
             .with_metadata_only_classpath()
             .with_neoforge_game_classes(true),
     )?;
+    // What the real launch makes in the game folder before any mod code, and after it: this
+    // path marks both from the start. FML's own files are not listed here.
+    host.mark_presented_paths_unknown(
+        crate::hotspot::launch_folder::made_before_mod_code(!server)
+            .iter()
+            .chain(&crate::hotspot::launch_folder::made_after_entrypoints(
+                !server, false,
+            ))
+            .map(String::as_str),
+    );
     let mut paths = ClassPath::new();
     paths.add(&jar, &path, side)?;
     for link in &args.links {

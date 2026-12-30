@@ -822,6 +822,17 @@ pub(crate) fn run<'vm>(
             .extend(bridge::try_with(|s| s.freeze_entity_types()).map_err(|e| format!("{e:?}"))?);
         bridge::try_with(|s| s.backend.host().finish_client_entrypoints())
             .map_err(|e| format!("{e:?}"))?;
+        // What the server makes after its entrypoints is there for whatever still runs.
+        if let Some(plan) = &fabric {
+            let client = plan.client();
+            bridge::try_with(|s| {
+                crate::hotspot::launch_folder::mark_after_entrypoints(
+                    &mut s.backend.model_context(),
+                    client,
+                );
+            })
+            .map_err(|e| format!("{e:?}"))?;
+        }
         let undrained = super::count_undrained_client_tasks()?;
         // As `embed::start_prepared`.
         bridge::mining_speed::measure(env)?;

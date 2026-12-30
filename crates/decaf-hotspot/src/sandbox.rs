@@ -5994,6 +5994,210 @@ mod tests {
     /// `System.setProperties(null)` and session drop (`SystemProperties.reset()`), and that a
     /// mod passing a colliding or throwing non-String key cannot mutate protected host keys or
     /// abort `reset()` before Session 3 runs cleanly.
+    /// The files the launch itself makes and the paths a supplied install view shows are not
+    /// "absent", whichever call asks (docs/hotspot/sandbox.md, "What the launch makes
+    /// itself"). A name nothing made, in a folder the view lists in full or in the mod's own,
+    /// is still answered absent with nothing counted.
+    #[test]
+    fn every_call_shape_counts_what_the_launch_or_the_view_holds() {
+        const NAME: &str =
+            "sandbox::tests::every_call_shape_counts_what_the_launch_or_the_view_holds";
+        if std::env::var_os("DECAF_LAUNCH_FILES_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("DECAF_LAUNCH_FILES_CHILD", "1")
+                .env("DECAF_SPIKE_FACTS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let rt = root.join("java/decaf/rt");
+        let workspace = root.parent().unwrap().parent().unwrap();
+        let scratch = Scratch(
+            workspace
+                .join("scratch")
+                .join(format!("launch-files-{}", std::process::id())),
+        );
+        let classes = scratch.0.join("runtime");
+        let mods = scratch.0.join("mod");
+        std::fs::create_dir_all(&classes).unwrap();
+        std::fs::create_dir_all(&mods).unwrap();
+        let mut files = Vec::new();
+        crate::threads_test_support::collect_java_sources(&rt, &mut files);
+        let mut compile = vec!["--release", "25", "-d", classes.to_str().unwrap()];
+        compile.extend(files.iter().map(|p| p.to_str().unwrap()));
+        tool("javac", &compile);
+        let probe = rt.join("sandbox/fixtures/LaunchFileProbe.java");
+        tool(
+            "javac",
+            &[
+                "--release",
+                "25",
+                "-d",
+                mods.to_str().unwrap(),
+                probe.to_str().unwrap(),
+            ],
+        );
+        let jar_path = scratch.0.join("launch-files.jar");
+        tool(
+            "jar",
+            &[
+                "--create",
+                "--file",
+                jar_path.to_str().unwrap(),
+                "-C",
+                mods.to_str().unwrap(),
+                ".",
+            ],
+        );
+        let facts_path = scratch.0.join("facts");
+        std::fs::write(&facts_path, "").unwrap();
+        let jar = NativeJar::from_path(&jar_path).unwrap();
+
+        // A dedicated server's host as the loader prepares it, with a view of a used folder.
+        // One for each question: a counted or refused call leaves its session unable to
+        // answer the next one.
+        let prepared = || {
+            let mut host = seeded(&jar);
+            let made = crate::launch_folder::made_before_mod_code(false);
+            host.mark_presented_paths_unknown(made.iter().map(String::as_str));
+            let mut config = crate::fabric_config::FabricConfig::default();
+            config.install_view = Some(crate::fabric_config::InstallView::of_rows(
+                "dir config\ndir config/listed\nopaque config/listed/kept.toml\n\
+                 opaque config/closed\nopaque options.txt\n",
+            ));
+            config.seed(&mut host).unwrap();
+            bridge::install(bridge::State::new(host, Facts::default()))
+        };
+
+        let mut owner = None;
+        let (vm, _) = crate::create_vm(&mut owner, classes.to_str().unwrap()).unwrap();
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI locals and global references are released before detaching.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::register(&mut env).unwrap();
+        let mut installation = Some(prepared());
+        let jars = crate::jstrings(&mut env, &[jar_path.to_str().unwrap().to_owned()]).unwrap();
+        let facts = env.new_string(facts_path.to_str().unwrap()).unwrap();
+        env.call_static_method(
+            "decaf/rt/Driver",
+            "open",
+            "([Ljava/lang/String;Ljava/lang/String;)V",
+            &[JValue::Object(&jars), JValue::Object(&facts)],
+        )
+        .unwrap();
+        let name = env.new_string("sandboxprobe/LaunchFileProbe").unwrap();
+        let class = env
+            .call_static_method(
+                "decaf/rt/Driver",
+                "classFor",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&name)],
+            )
+            .map_err(|_| crate::java_error(&mut env))
+            .unwrap()
+            .l()
+            .unwrap();
+        let class = JClass::from(class);
+
+        // What `shape` said about `path`, and whether anything was counted or refused.
+        let mut ask = |shape: &str, path: &str| -> (String, bool) {
+            drop(installation.take());
+            installation = Some(prepared());
+            let tally = || bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+            let before = tally();
+            let path = env.new_string(path).unwrap();
+            let answer = env
+                .call_static_method(
+                    &class,
+                    shape,
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&path)],
+                )
+                .map(|value| value.l().unwrap());
+            let said = match answer {
+                Ok(answer) if !answer.is_null() => env.get_string(&answer.into()).unwrap().into(),
+                Ok(_) => "null".to_owned(),
+                Err(_) => crate::java_error(&mut env),
+            };
+            (said, tally() != before)
+        };
+        const GONE: &str = "java.nio.file.NoSuchFileException";
+        // The calls HotSpot answers from the file model, and what a missing file says.
+        const ANSWERED: &[(&str, &str)] = &[
+            ("exists", "false"),
+            ("notExists", "true"),
+            ("isRegularFile", "false"),
+            ("isDirectory", "false"),
+            ("readAttributes", GONE),
+            ("readAttributesNoFollow", GONE),
+            ("newInputStream", GONE),
+            ("newBufferedReader", GONE),
+            ("readString", GONE),
+            ("fileExists", "false"),
+            ("fileIsFile", "false"),
+            ("fileIsDirectory", "false"),
+            ("fileLength", "0"),
+        ];
+        // The calls counted whatever the path holds.
+        const COUNTED: &[&str] = &[
+            "existsNoFollow",
+            "notExistsNoFollow",
+            "isRegularFileNoFollow",
+            "isDirectoryNoFollow",
+            "readAllBytes",
+            "getLastModifiedTime",
+            "size",
+            "newDirectoryStream",
+            "list",
+            "walk",
+            "fileLastModified",
+            "fileList",
+            "fileListFiles",
+            "fileInputStream",
+            "randomAccessFile",
+            "fileChannel",
+        ];
+        const THERE: &[&str] = &[
+            "logs",
+            "logs/latest.log",
+            "libraries/com/example/lib/1/lib-1.jar",
+            "versions/26.3/server-26.3.jar",
+            "crash-reports",
+            "debug/x",
+            "fabric-server-launcher.properties",
+            "config/listed/kept.toml",
+            "config/closed",
+            "config/closed/x.toml",
+            "options.txt",
+        ];
+        let mut wrong = Vec::new();
+        for path in ["config/listed/nothing.toml", "a-mods-folder/nothing.txt"] {
+            for (shape, gone) in ANSWERED {
+                let got = ask(shape, path);
+                if got != (gone.to_string(), false) {
+                    wrong.push(format!("absent {shape}({path}): {got:?}"));
+                }
+            }
+        }
+        for path in THERE {
+            for shape in ANSWERED.iter().map(|(shape, _)| shape).chain(COUNTED) {
+                let got = ask(shape, path);
+                if !got.1 {
+                    wrong.push(format!("uncounted {shape}({path}): {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn multi_session_system_properties_isolation_in_one_jvm() {
         if std::env::var_os("DECAF_M5_TEST_CHILD").is_none() {
