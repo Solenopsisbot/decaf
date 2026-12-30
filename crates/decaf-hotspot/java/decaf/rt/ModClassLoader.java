@@ -414,6 +414,11 @@ public class ModClassLoader extends URLClassLoader {
         return fullFields == null ? null : fullFields.shimSourceLocation();
     }
 
+    /** Already-loaded class on this loader (never triggers class loading or initialization). */
+    public final Class<?> alreadyLoaded(String binaryName) {
+        return findLoadedClass(binaryName);
+    }
+
     /** Binary names this loader was asked for and no path supplies, in lookup order. */
     private final List<String> missing = new ArrayList<>();
 

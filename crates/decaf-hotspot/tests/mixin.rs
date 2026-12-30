@@ -26371,3 +26371,165 @@ public class B2V8 {
         );
     }
 }
+
+/// B3 (review-bootstrap-jvm-7): `VarHandle$VarHandleDesc` must be refused like
+/// `DynamicConstantDesc` (blocking silent reads of `open_internal` static fields and `System.out`),
+/// and `RealLoads` must verify declaring classes for `VarHandle` (via `describeConstable()`,
+/// failing closed when absent) and `MethodHandle` (via `DirectMethodHandleDesc#owner()`, failing
+/// closed when absent) without invoking the handle, while clean mod direct handles stay exact.
+#[test]
+fn b3_v8_varhandle_desc_and_handle_declaring_classes() {
+    let work = work("bootstrap-v8-b3-varhandle");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let quiet_plug = plugin("", "return true;");
+    let extra = parent_library_jars(&rt.libs);
+    launch_main_fixture(&rt, &[], &[]);
+    rt.compile_with(
+        &[
+            ("demo/Plug.java", &quiet_plug),
+            (
+                "demo/B3V8.java",
+                r#"package demo;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.invoke.*;
+public class B3V8 {
+    public static int STATIC_INT = 42;
+    public static int sum;
+    public static void quiet() { sum += 1; }
+    public static int modStatic() { return 7; }
+
+    // Review B3 smallest input #1: VarHandleDesc.ofStaticField on open_internal Log4j Constants.
+    public static void varHandleDescLog4j() throws Exception {
+        var pub = MethodHandles.publicLookup().in(org.objectweb.asm.Opcodes.class);
+        VarHandle vh = VarHandle.VarHandleDesc.ofStaticField(
+                ClassDesc.of("org.apache.logging.log4j.util.Constants"),
+                "ENABLE_THREADLOCALS",
+                ConstantDescs.CD_boolean
+        ).resolveConstantDesc(pub);
+        boolean val = (boolean) vh.get();
+        sum += val ? 1 : 0;
+    }
+
+    // Review B3 smallest input #2: VarHandleDesc.ofStaticField on java.lang.System.out.
+    public static void varHandleDescSystemOut() throws Exception {
+        VarHandle vh = VarHandle.VarHandleDesc.ofStaticField(
+                ClassDesc.of("java.lang.System"),
+                "out",
+                ClassDesc.of("java.io.PrintStream")
+        ).resolveConstantDesc(MethodHandles.publicLookup());
+        if (vh.get() != null) sum += 1;
+    }
+
+    // Clean mod static VarHandle and direct MethodHandle stay exact (describeConstable resolves B3V8).
+    public static void cleanModDirectHandles() throws Throwable {
+        var l = MethodHandles.lookup();
+        VarHandle vh = l.findStaticVarHandle(B3V8.class, "STATIC_INT", int.class);
+        int v = (int) vh.get();
+        MethodHandle mh = l.findStatic(B3V8.class, "modStatic", MethodType.methodType(int.class));
+        int r = (int) mh.invokeExact();
+        sum += v + r;
+    }
+
+    // Adapted/opaque VarHandle (describeConstable() empty) must fail closed.
+    public static void opaqueVarHandle() throws Exception {
+        var l = MethodHandles.lookup();
+        VarHandle base = l.findStaticVarHandle(B3V8.class, "STATIC_INT", int.class);
+        VarHandle adapted = MethodHandles.filterValue(
+                base, MethodHandles.identity(int.class), MethodHandles.identity(int.class));
+        sum += (int) adapted.get();
+    }
+
+    // Opaque/non-constable MethodHandle (describeConstable() empty) must fail closed.
+    public static void opaqueMethodHandle() throws Throwable {
+        MethodHandle mh = MethodHandles.identity(String.class);
+        String s = (String) mh.invokeExact("ok");
+        sum += s.length();
+    }
+}"#,
+            ),
+        ],
+        &extra,
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let cfg =
+        json!({"required": true, "package": "demo.mixin", "plugin": "demo.Plug", "mixins": []});
+
+    // 1 & 2: VarHandleDesc.ofStaticField on Log4j Constants and System.out must be refused.
+    for (tag, entry) in [
+        ("vhdesc-log4j", "demo.B3V8::varHandleDescLog4j"),
+        ("vhdesc-sysout", "demo.B3V8::varHandleDescSystemOut"),
+    ] {
+        let j = rt.jar(
+            &format!("b3v8-{tag}.jar"),
+            json!({"schemaVersion":1,"id":format!("b3v8_{}", tag.replace('-', "_")),"version":"1",
+                   "mixins":["boot.mixins.json"],
+                   "entrypoints":{"preLaunch":["demo.B3V8::quiet", entry, "demo.B3V8::quiet"]}}),
+            &["demo/Plug", "demo/B3V8"],
+            vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+        );
+        let r = rt.launch_with(&cwd, &[&j], "preLaunch,main,server", &extra, "");
+        assert_eq!(
+            r["exact_returns"]["count"], 1,
+            "B3 {tag} must not stay exact (must refuse at ep 1): {r}"
+        );
+        let failed = r["failed"].as_array().unwrap();
+        assert!(
+            !failed.is_empty(),
+            "B3 {tag} must fail via VarHandle$VarHandleDesc refusal: {r}"
+        );
+        let refusals = r["bridge_refusals"].to_string();
+        assert!(
+            refusals.contains("VarHandle$VarHandleDesc"),
+            "B3 {tag} must record VarHandle$VarHandleDesc refusal: {r}"
+        );
+    }
+
+    // 3: Clean mod static VarHandle and direct MethodHandle stay exact.
+    let j_clean = rt.jar(
+        "b3v8-clean.jar",
+        json!({"schemaVersion":1,"id":"b3v8_clean","version":"1",
+               "mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.B3V8::quiet","demo.B3V8::cleanModDirectHandles","demo.B3V8::quiet"]}}),
+        &["demo/Plug", "demo/B3V8"],
+        vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+    );
+    let r_clean = rt.launch_with(&cwd, &[&j_clean], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        r_clean["failed"],
+        json!([]),
+        "B3 clean mod handles must not fail: {r_clean}"
+    );
+    assert_eq!(
+        r_clean["exact_returns"]["count"], 3,
+        "B3 clean mod static VarHandle + direct MethodHandle must stay exact: {r_clean}"
+    );
+    assert!(
+        r_clean["exact_returns"]["ended_by"].is_null(),
+        "B3 clean ended_by must be null: {r_clean}"
+    );
+
+    // 4 & 5: Opaque VarHandle and opaque MethodHandle (describeConstable() empty) fail closed.
+    for (tag, entry) in [
+        ("opaque-vh", "demo.B3V8::opaqueVarHandle"),
+        ("opaque-mh", "demo.B3V8::opaqueMethodHandle"),
+    ] {
+        let j = rt.jar(
+            &format!("b3v8-{tag}.jar"),
+            json!({"schemaVersion":1,"id":format!("b3v8_{}", tag.replace('-', "_")),"version":"1",
+                   "mixins":["boot.mixins.json"],
+                   "entrypoints":{"preLaunch":["demo.B3V8::quiet", entry, "demo.B3V8::quiet"]}}),
+            &["demo/Plug", "demo/B3V8"],
+            vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+        );
+        let r = rt.launch_with(&cwd, &[&j], "preLaunch,main,server", &extra, "");
+        assert_eq!(r["failed"], json!([]), "B3 {tag} must not fail: {r}");
+        assert_eq!(
+            r["exact_returns"]["count"], 1,
+            "B3 {tag} must fail closed at 1: {r}"
+        );
+    }
+}

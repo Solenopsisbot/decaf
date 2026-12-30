@@ -2,6 +2,10 @@ package decaf.rt.sandbox;
 
 import java.io.IOException;
 import java.lang.annotation.Annotation;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDesc;
+import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.MethodHandleDesc;
 import java.lang.invoke.CallSite;
 import java.lang.invoke.ConstantCallSite;
 import java.lang.invoke.MethodHandle;
@@ -697,12 +701,35 @@ public final class RealLoads {
         }
         if (cl == null && value instanceof MethodHandle mh) {
             checkMethodType(mods, mh.type());
+            Optional<MethodHandleDesc> opt = mh.describeConstable();
+            if (opt.isPresent() && opt.get() instanceof DirectMethodHandleDesc dmh) {
+                checkClassDesc(mods, dmh.owner());
+            } else {
+                sign(EXACT_OUTSIDE, "MethodHandle without DirectMethodHandleDesc " + rt.getName());
+            }
             return;
         }
         if (cl == null && value instanceof VarHandle vh) {
             checkParentClass(mods, vh.varType());
             List<Class<?>> coords = vh.coordinateTypes();
             for (int i = 0, n = coords.size(); i < n; i++) checkParentClass(mods, coords.get(i));
+            Optional<VarHandle.VarHandleDesc> opt = vh.describeConstable();
+            if (opt.isPresent()) {
+                VarHandle.VarHandleDesc vhd = opt.get();
+                checkClassDesc(mods, vhd.varType());
+                boolean checkedOwner = false;
+                for (ConstantDesc arg : vhd.bootstrapArgs()) {
+                    if (arg instanceof ClassDesc cd) {
+                        checkClassDesc(mods, cd);
+                        checkedOwner = true;
+                    }
+                }
+                if (!checkedOwner) {
+                    sign(EXACT_OUTSIDE, "VarHandleDesc without declaring ClassDesc " + rt.getName());
+                }
+            } else {
+                sign(EXACT_OUTSIDE, "VarHandle without VarHandleDesc " + rt.getName());
+            }
             return;
         }
         if (cl == null && rt.getName().equals("java.lang.invoke.InfoFromMemberName")) {
@@ -712,7 +739,12 @@ public final class RealLoads {
             return;
         }
         if (rt == ConstantCallSite.class || rt == MutableCallSite.class || rt == VolatileCallSite.class) {
-            checkMethodType(mods, ((CallSite) value).type());
+            CallSite cs = (CallSite) value;
+            checkMethodType(mods, cs.type());
+            MethodHandle target = cs.getTarget();
+            if (target != null) {
+                inspectValue(mods, target, inspectContainers, seen, depth + 1);
+            }
             return;
         }
         if (rt == Method.class) {
@@ -883,6 +915,40 @@ public final class RealLoads {
         Class<?> rt = value.getClass();
         checkParentClass(mods, rt);
         sign(EXACT_OUTSIDE, "uninspectable lazy/single-use result " + rt.getName());
+    }
+
+    private static void checkClassDesc(decaf.rt.ModClassLoader mods, ClassDesc cd) {
+        if (cd == null) {
+            sign(EXACT_OUTSIDE, "null handle declaring ClassDesc");
+            return;
+        }
+        while (cd.isArray()) cd = cd.componentType();
+        if (cd.isPrimitive()) return;
+        String desc = cd.descriptorString();
+        if (desc.length() < 3 || desc.charAt(0) != 'L' || desc.charAt(desc.length() - 1) != ';') {
+            sign(EXACT_OUTSIDE, "non-class handle declaring ClassDesc " + desc);
+            return;
+        }
+        String internal = desc.substring(1, desc.length() - 1);
+        String binary = internal.replace('/', '.');
+        try {
+            Class<?> platform = Class.forName(binary, false, ClassLoader.getPlatformClassLoader());
+            checkParentClass(mods, platform);
+            return;
+        } catch (ClassNotFoundException | LinkageError ignored) {}
+        if (mods != null) {
+            Class<?> modCls = mods.alreadyLoaded(binary);
+            if (modCls != null) {
+                checkParentClass(mods, modCls);
+                return;
+            }
+        }
+        try {
+            Class<?> sys = Class.forName(binary, false, ClassLoader.getSystemClassLoader());
+            checkParentClass(mods, sys);
+            return;
+        } catch (ClassNotFoundException | LinkageError ignored) {}
+        sign(EXACT_OUTSIDE, "unresolved handle declaring class " + internal);
     }
 
     private static void checkMethodType(decaf.rt.ModClassLoader mods, MethodType mt) {

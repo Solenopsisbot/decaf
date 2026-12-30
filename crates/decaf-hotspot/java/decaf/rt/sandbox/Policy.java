@@ -634,6 +634,7 @@ final class Policy {
                             ? Action.GUARD : Action.REFUSE;
             case "java/lang/ModuleLayer$Controller",
                     "java/lang/invoke/MethodHandleProxies", "java/lang/invoke/ConstantBootstraps",
+                    "java/lang/invoke/VarHandle$VarHandleDesc",
                     "java/lang/constant/DynamicConstantDesc", "java/lang/constant/DirectMethodHandleDesc",
                     "java/lang/constant/MethodHandleDesc" -> Action.REFUSE;
             case "java/util/Random" -> switch (name) {
