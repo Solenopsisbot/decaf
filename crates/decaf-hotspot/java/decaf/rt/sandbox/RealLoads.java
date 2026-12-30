@@ -1123,6 +1123,7 @@ public final class RealLoads {
                             if (f == null) continue;
                             String fn = f.getClass().getName();
                             if (fn.startsWith("com.google.gson.internal.bind.")
+                                    || fn.startsWith("com.google.gson.internal.sql.")
                                     || fn.startsWith("com.google.gson.Gson$")) continue;
                             if (holdsLoader(f, seen, seenClasses, depth + 1)) return true;
                         }
