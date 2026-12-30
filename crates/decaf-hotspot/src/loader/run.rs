@@ -390,9 +390,20 @@ pub(crate) fn run<'vm>(
         (selection, None)
     } else {
         let rss_before_vm = rss();
+        // The declared launch's parent-first libraries, after everything `--cp` gave.
+        let class_path = match &args.fabric_config.server_libraries {
+            Some(libraries) => std::env::join_paths(
+                std::env::split_paths(&args.cp)
+                    .chain(libraries.class_path().map(std::path::Path::to_owned)),
+            )
+            .ok()
+            .and_then(|cp| cp.into_string().ok())
+            .ok_or("the server libraries' class path cannot be written")?,
+            None => args.cp.clone(),
+        };
         let (vm, create_ms) = super::create_fabric_vm(
             owner,
-            &args.cp,
+            &class_path,
             game_overlay,
             args.fabric_config.declared_tmpdir,
         )?;

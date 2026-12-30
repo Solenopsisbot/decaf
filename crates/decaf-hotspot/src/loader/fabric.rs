@@ -85,6 +85,10 @@ pub struct Plan {
     /// (private class-path entry, presented jar path) pairs, in Loader's lookup order.
     /// An empty presentation marks an ambiguous or otherwise unprovable path.
     source_paths: Vec<String>,
+    /// (library jar, presented path) pairs the mod loader holds after `paths`, and the classes
+    /// the declared launch has that Decaf lacks. None without `--fabric-server-jar`: then any
+    /// class nothing here supplies may be one.
+    server_libraries: Option<(Vec<String>, Vec<String>)>,
     pub entries: Vec<(String, Entrypoint)>,
     pub configs: Vec<Value>,
     refused_classes: Vec<String>,
@@ -266,6 +270,7 @@ impl Plan {
             paths: self.paths.to_vec(),
             jar_owner_mods: self.jar_owner_mods.to_vec(),
             source_paths: self.source_paths.to_vec(),
+            server_libraries: self.server_libraries.clone(),
             entries: self
                 .entries
                 .iter()
@@ -437,6 +442,20 @@ impl Plan {
             ),
             None => JObject::null(),
         };
+        let (libraries, lacking) = match &self.server_libraries {
+            Some((jars, lacking)) => (
+                JObject::from(crate::jstrings(env, jars)?),
+                JObject::from(crate::jstrings(env, lacking)?),
+            ),
+            None => (JObject::null(), JObject::null()),
+        };
+        env.call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "serverLibraries",
+            "([Ljava/lang/String;[Ljava/lang/String;)V",
+            &[JValue::Object(&libraries), JValue::Object(&lacking)],
+        )
+        .map_err(|_| crate::java_error(env))?;
         let (launch, view) = match &self.install_view {
             Some((launch, view)) => (
                 JObject::from(crate::jstrings(env, launch)?),
@@ -1705,6 +1724,18 @@ fn resolve(
             ]
         })
         .collect();
+    let server_libraries = match &config.server_libraries {
+        Some(libraries) => Some((
+            libraries
+                .mod_jars()
+                .map_err(|e| Refusal::at("resolve", e))?
+                .into_iter()
+                .flat_map(|(jar, shown)| [jar, shown])
+                .collect(),
+            libraries.lacking.clone(),
+        )),
+        None => None,
+    };
     // The plan orders the load decisions (dependencies first). Fabric has already checked the
     // set's dependencies, so only an id or alias two selected mods share is an error here.
     let graph = dependencies::plan(
@@ -1851,6 +1882,11 @@ fn resolve(
     let launched: Vec<&str> = paths.iter().map(String::as_str).collect();
     let unknown = presented_unknown_paths(&launched);
     host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
+    // The bundled server unpacks its libraries and its game jar there, and the model holds
+    // neither.
+    if config.server_libraries.is_some() {
+        host.mark_presented_paths_unknown(["/horizon/game/libraries", "/horizon/game/versions"]);
+    }
     config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
     // The default language of the same game, unless a mod's jar may change what it was read from.
     if client_game_names && let Some(input) = &config.client_version {
@@ -2105,6 +2141,7 @@ fn resolve(
             paths: urls,
             jar_owner_mods,
             source_paths,
+            server_libraries,
             entries,
             configs,
             refused_classes: refused_classes.into_iter().collect(),

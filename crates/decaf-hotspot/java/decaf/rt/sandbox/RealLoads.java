@@ -14,16 +14,15 @@ public final class RealLoads {
     private static final int DIFFERS = 1;
 
     /**
-     * Libraries of the 26.3 server that Decaf's class path lacks, whole or in part. There a lookup
-     * finds the class, and the mod goes on with it.
+     * The classes the declared launch has that nothing here supplies, or null when that launch's
+     * libraries are not known. There a lookup finds the class, and the mod goes on with it.
      */
-    private static final String[] SERVER_LIBRARIES = {
-        "com/sun/jna/", "oshi/", "joptsimple/", "net/jpountz/", "com/azure/json/",
-        "com/microsoft/aad/msal4j/", "org/jspecify/", "com/mojang/authlib/", "com/mojang/util/",
-        "com/mojang/jtracy/", "io/netty/",
-        // The Loader's own classes without a shim.
-        "net/fabricmc/loader/",
-    };
+    private static java.util.Set<String> lacking;
+
+    /** From {@code --fabric-server-jar}'s lists, or null without them. */
+    public static void declare(String[] names) {
+        lacking = names == null ? null : java.util.Set.of(names);
+    }
 
     /**
      * A mod asked for {@code internal}, which Decaf's own loader answered from a shim. Knot defines
@@ -37,13 +36,15 @@ public final class RealLoads {
 
     /** A mod asked for {@code internal}, which nothing here supplies. */
     public static void absent(String internal, boolean client) {
-        // The client's list of libraries is not known.
-        if (client || serverLibrary(internal)) sign(DIFFERS, "a lookup of " + internal + ", which Decaf lacks");
+        if (mayBeThere(internal, client)) sign(DIFFERS, "a lookup of " + internal + ", which Decaf lacks");
     }
 
-    static boolean serverLibrary(String internal) {
-        for (String prefix : SERVER_LIBRARIES) if (internal.startsWith(prefix)) return true;
-        return false;
+    /** Whether the real launch may have a class this one does not. */
+    private static boolean mayBeThere(String internal, boolean client) {
+        // The client's list of libraries is not known. The Loader's own classes are not all
+        // shimmed.
+        return client || lacking == null || internal.startsWith("net/fabricmc/loader/")
+                || lacking.contains(internal);
     }
 
     /**
@@ -55,7 +56,7 @@ public final class RealLoads {
         String internal = DecafNames.element(name).replace('.', '/');
         boolean client = mods.client();
         if (mods.isShim(internal)) shim(mods, internal);
-        else if ((client || serverLibrary(internal)) && mods.getResource(internal + ".class") == null) {
+        else if (mayBeThere(internal, client) && mods.getResource(internal + ".class") == null) {
             absent(internal, client);
         }
     }

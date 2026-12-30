@@ -49,6 +49,7 @@ mod parity;
 mod sandbox;
 /// H9: pack-scale measurements (docs/hotspot/scale.md).
 mod scale;
+mod server_libraries;
 
 use decaf_hotspot::vm::{Vm, VmConfig, VmError};
 use horizon_native_java::{StdHost, Value};
@@ -117,6 +118,7 @@ struct Args {
 
 fn parse_args() -> Args {
     let mut it = std::env::args().skip(1).peekable();
+    let mut server_jar = None;
     let mut a = Args {
         cmd: it.next().unwrap_or_default(),
         report_file: None,
@@ -223,6 +225,10 @@ fn parse_args() -> Args {
                 }
                 _ => a.config_error = Some("--fabric-install-view expects one file".into()),
             },
+            "--fabric-server-jar" => match it.next_if(|v| !v.starts_with("--")) {
+                Some(path) if server_jar.is_none() => server_jar = Some(path),
+                _ => a.config_error = Some("--fabric-server-jar expects one file".into()),
+            },
             "--fabric-session-config" => {
                 if let Err(error) = a
                     .fabric_config
@@ -283,6 +289,24 @@ fn parse_args() -> Args {
             "--leave" => a.leave = it.next().and_then(|v| v.parse().ok()),
             "--join" => a.join = it.next().and_then(|v| v.parse().ok()),
             _ => a.jars.push(x),
+        }
+    }
+    if let Some(jar) = server_jar {
+        let server = a.cmd == "run"
+            && !a.kind.starts_with("neoforge")
+            && loader::fabric::side(&a.kind) == "SERVER"
+            && !a.facts_json;
+        // Read here, after `--cp` wherever it was given.
+        let read = if server {
+            server_libraries::cache_dir().and_then(|cache| {
+                server_libraries::ServerLibraries::read(std::path::Path::new(&jar), &a.cp, &cache)
+            })
+        } else {
+            Err("requires run of a Fabric server without --facts-json".into())
+        };
+        match read {
+            Ok(libraries) => a.fabric_config.server_libraries = Some(libraries),
+            Err(e) => a.config_error = Some(format!("--fabric-server-jar: {e}")),
         }
     }
     if !a.fabric_config.is_empty()

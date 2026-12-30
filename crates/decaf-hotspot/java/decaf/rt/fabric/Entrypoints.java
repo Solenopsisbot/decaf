@@ -6,6 +6,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -57,6 +58,19 @@ public final class Entrypoints {
      * systems, {@code JarRoots}), which would otherwise serve the last launch's jar bytes for a
      * jar at the same path. Calls no native, so a test can drive it in a plain JVM.
      */
+    /** (jar, presented path) pairs of the server libraries the mod loader holds after the mods. */
+    private static String[] libraryJars = {};
+
+    /**
+     * {@code --fabric-server-jar}, before each {@code open}: {@code jars} are the declared launch's
+     * libraries for the mod loader and {@code lacking} its classes that nothing here supplies.
+     * Both null without the server jar.
+     */
+    public static void serverLibraries(String[] jars, String[] lacking) {
+        libraryJars = jars == null ? new String[0] : jars.clone();
+        decaf.rt.sandbox.RealLoads.declare(lacking);
+    }
+
     public static void resetLaunchState() {
         synchronized (hostContainers) {
             hostContainers.clear();
@@ -193,6 +207,17 @@ public final class Entrypoints {
                         : playClient ? "fabric-play-client"
                         : productionClient ? "fabric-production-client" : "fabric-client", clientGameCwd);
         if (loadLate != null) decaf.rt.sandbox.SystemProperties.setFabricLoadLate(loadLate);
+        // Knot holds the server's libraries after the mods.
+        if (libraryJars.length != 0) {
+            int mods = jars.length;
+            jars = Arrays.copyOf(jars, mods + libraryJars.length / 2);
+            for (int i = 0; i < libraryJars.length; i += 2) jars[mods + i / 2] = libraryJars[i];
+            if (sources != null) {
+                int presented = sources.length;
+                sources = Arrays.copyOf(sources, presented + libraryJars.length);
+                System.arraycopy(libraryJars, 0, sources, presented, libraryJars.length);
+            }
+        }
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows, configKey, pinnedServer, emptyServerArguments, transfer, blockEntities,
                 productionClient ? clientVersion : null);

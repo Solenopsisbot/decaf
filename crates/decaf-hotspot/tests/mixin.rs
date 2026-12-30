@@ -51,6 +51,58 @@ fn jar(metadata: Value, files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+/// A bundled server jar as `--fabric-server-jar` reads it: `library`'s sources as its one library,
+/// and a game jar with a class of each name in `game`.
+fn server_bundle(work: &Path, library: &[(&str, &str)], game: &[&str]) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let zipped = |files: &[(String, Vec<u8>)]| {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in files {
+            zip.start_file(name.as_str(), SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    };
+    let (source, classes) = (work.join("library-src"), work.join("library"));
+    let sources: Vec<PathBuf> = library
+        .iter()
+        .map(|(name, text)| write(&source.join(name), text))
+        .collect();
+    javac(&[], &sources, &classes);
+    let compiled: Vec<(String, Vec<u8>)> = library
+        .iter()
+        .map(|(name, _)| {
+            let class = name.replace(".java", ".class");
+            let bytes = fs::read(classes.join(&class)).unwrap();
+            (class, bytes)
+        })
+        .collect();
+    let library = zipped(&compiled);
+    let game = zipped(
+        &game
+            .iter()
+            .map(|name| (format!("{name}.class"), Vec::new()))
+            .collect::<Vec<_>>(),
+    );
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let server = zipped(&[
+        (
+            "META-INF/libraries.list".into(),
+            format!("{}\tt:stand-in:1\tt/stand-in.jar\n", sha(&library)).into_bytes(),
+        ),
+        ("META-INF/libraries/t/stand-in.jar".into(), library),
+        (
+            "META-INF/versions.list".into(),
+            format!("{}\tg\tg/game.jar\n", sha(&game)).into_bytes(),
+        ),
+        ("META-INF/versions/g/game.jar".into(), game),
+    ]);
+    let file = work.join("server.jar");
+    fs::write(&file, server).unwrap();
+    file
+}
+
 fn write(path: &Path, text: &str) -> PathBuf {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
@@ -21432,6 +21484,96 @@ public class Main {
 /// `postApply` runs at the load in real Fabric, whatever it does, so then neither is answered.
 /// The same holds from any other point on where the real launch runs code that this one cannot.
 /// `fabric_game_initialization` places the initializer between the two and changes nothing.
+/// A server library on the mod loader is held to the sandbox as a mod's code is: it reads no
+/// host file, starts no process and runs no native code, and a mod that asks gets a count or a
+/// refusal, never an answer of this process.
+#[test]
+fn a_server_library_reaches_nothing_a_mod_cannot() {
+    let work = work("server-library");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let server = server_bundle(
+        &work.0,
+        &[
+            (
+                "oshi/SystemInfo.java",
+                r#"package oshi;
+public class SystemInfo {
+    public static String cpu() throws Exception {
+        return java.nio.file.Files.readString(java.nio.file.Path.of("/proc/cpuinfo"));
+    }
+    public static long spawn() throws Exception { return new ProcessBuilder("true").start().pid(); }
+    public static void load() { System.loadLibrary("jnidispatch"); }
+}"#,
+            ),
+            (
+                "com/sun/jna/Native.java",
+                "package com.sun.jna; public class Native { public static native int sizeof(); }",
+            ),
+        ],
+        &[],
+    );
+    rt.compile_with(
+        &[(
+            "demo/Main.java",
+            r#"package demo;
+public class Main {
+    interface Call { Object call() throws Throwable; }
+    static void say(String name, Call call) {
+        String got;
+        try { got = "answered " + String.valueOf(call.call()).length(); }
+        catch (Throwable refused) { got = "threw"; }
+        System.out.println("PROBE " + name + " " + got);
+    }
+    public static void run() {
+        say("cpu", () -> oshi.SystemInfo.cpu());
+        say("spawn", () -> oshi.SystemInfo.spawn());
+        say("load", () -> { oshi.SystemInfo.load(); return ""; });
+        say("native", () -> com.sun.jna.Native.sizeof());
+    }
+}"#,
+        )],
+        &[work.0.join("library")],
+    );
+    let jar = rt.jar(
+        "library.jar",
+        json!({"schemaVersion":1,"id":"library","version":"1",
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &["demo/Main"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let cache = work.0.join("cache").to_str().unwrap().to_owned();
+    let (report, out, _) = rt.run_output_with(
+        &rt.work,
+        &[&jar],
+        "main",
+        &parent,
+        "",
+        &["--fabric-server-jar", server.to_str().unwrap()],
+        &[("DECAF_CACHE_DIR", &cache)],
+    );
+    for name in ["cpu", "spawn", "load", "native"] {
+        assert!(
+            out.contains(&format!("PROBE {name} threw")),
+            "{out}\n{report}"
+        );
+    }
+    let refusals = report["bridge_refusals"].to_string();
+    for refused in ["com/sun/jna/Native", "loadLibrary"] {
+        assert!(refusals.contains(refused), "{report}");
+    }
+    let counts = report["unknown_host_calls"].to_string();
+    for counted in [
+        "java/nio/file/Files#readString",
+        "java/lang/ProcessBuilder#start",
+    ] {
+        assert!(counts.contains(counted), "{report}");
+    }
+}
+
 #[test]
 fn the_epoch_ladder_places_a_silent_game_initializer_between_two_writes() {
     let work = work("prelaunch-status");
@@ -21538,7 +21680,22 @@ public class Main {
                 net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class.getClassLoader());
         open("after.toml");
     }
-    public static void library() {
+    // The server's own library, on the mod loader as Knot has it.
+    public static void library() throws Exception {
+        open("before.toml");
+        if (Class.forName("oshi.SystemInfo").getClassLoader() != Main.class.getClassLoader())
+            throw new AssertionError();
+        open("after.toml");
+    }
+    // A class the game has and nothing here supplies.
+    public static void lacking() {
+        open("before.toml");
+        try { Class.forName("net.minecraft.world.Unsupplied"); throw new AssertionError(); }
+        catch (ClassNotFoundException expected) {}
+        open("after.toml");
+    }
+    // The library, in a launch that names no server jar.
+    public static void missing() {
         open("before.toml");
         try { Class.forName("oshi.SystemInfo"); throw new AssertionError(); }
         catch (ClassNotFoundException expected) {}
@@ -21603,10 +21760,29 @@ public class Main {
     );
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
-    let launch = |jar: &Path, args: &[&str]| {
-        rt.run_output(&rt.work, &[jar], "preLaunch,main,server", &parent, "", args)
-            .0
+    let server = server_bundle(
+        &work.0,
+        &[(
+            "oshi/SystemInfo.java",
+            "package oshi; public class SystemInfo {}",
+        )],
+        &["net/minecraft/world/Unsupplied"],
+    );
+    let cache = work.0.join("cache").to_str().unwrap().to_owned();
+    let declared = ["--fabric-server-jar", server.to_str().unwrap()];
+    let launch_in = |jar: &Path, args: &[&str]| {
+        rt.run_output_with(
+            &rt.work,
+            &[jar],
+            "preLaunch,main,server",
+            &parent,
+            "",
+            args,
+            &[("DECAF_CACHE_DIR", &cache)],
+        )
+        .0
     };
+    let launch = |jar: &Path, args: &[&str]| launch_in(jar, &[&declared[..], args].concat());
     let (plain, with) = (launch(&jar, &[]), launch(&jar, &["--fabric-epoch-ladder"]));
     for field in [
         "status",
@@ -21666,11 +21842,13 @@ public class Main {
         ("parent", r#""server":["Pointed"],"#, load),
         ("parent", r#""server":["Exported"],"#, load),
         ("late", "", load),
-        // A library of the real server, and a class nobody has.
+        // A library of the real server, a class of its game that Decaf lacks, and a class
+        // nobody has.
+        ("library", "", None),
         (
-            "library",
+            "lacking",
             "",
-            Some("a lookup of oshi/SystemInfo, which Decaf lacks"),
+            Some("a lookup of net/minecraft/world/Unsupplied, which Decaf lacks"),
         ),
         ("unknown", plug, None),
         ("look", "", Some("Class#getDeclaredField on the mod loader")),
@@ -21696,7 +21874,8 @@ public class Main {
             .iter()
             .map(|row| row["counted"].as_bool().unwrap())
             .collect();
-        let mut expected = vec![false; counted.len()];
+        // Every write was reached: the entrypoint did not fail part way.
+        let mut expected = vec![false; if method == "late" { 3 } else { 2 }];
         *expected.last_mut().unwrap() = released_by.is_some();
         assert_eq!(counted, expected, "{method}: {report}");
         // Knot's loader has other members, so the answer is not exact either.
@@ -21708,6 +21887,28 @@ public class Main {
             );
         }
     }
+
+    // Without the server jar the real launch's libraries are not known, so any class nothing
+    // here supplies may be one.
+    for (method, class) in [
+        ("missing", "oshi/SystemInfo"),
+        ("unknown", "some/other/Library"),
+    ] {
+        let jar = entry(&format!("undeclared-{method}.jar"), "", method);
+        let report = launch_in(&jar, &["--fabric-epoch-ladder"]);
+        assert_eq!(
+            report["fabric_bootstrap_hold"]["released_by"],
+            format!("a lookup of {class}, which Decaf lacks"),
+            "{report}"
+        );
+        assert!(report.get("fabric_server_libraries").is_none(), "{report}");
+    }
+    let libraries = &plain["fabric_server_libraries"];
+    assert_eq!(libraries["classes_lacking"], 1, "{plain}");
+    assert_eq!(
+        libraries["libraries"][0]["placement"], "mod-loader",
+        "{plain}"
+    );
 
     assert!(plain.get("fabric_first_game_touch").is_none());
     let touch = &with["fabric_first_game_touch"];

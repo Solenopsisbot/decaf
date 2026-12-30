@@ -1287,7 +1287,9 @@ registers is seen. Decaf has no real game class, so for a game target it does no
 Knot hands every class it defines to its transformer, and a mod can replace that one: it reads
 Knot's loader by reflection. Decaf's loader has other members, so `Class.getDeclaredField` and its
 kind are counted on it, and end the wait like a use of the game. So does a lookup of a class that
-the server's own libraries have and Decaf's class path lacks: the mod goes on another way there.
+the declared launch has and Decaf lacks: the mod goes on another way there. `--fabric-server-jar`
+names that launch's libraries ([fabric.md](fabric.md#the-servers-libraries)). Without it every
+class nothing here supplies may be one of them.
 
 ### The end of the game's bootstrap
 

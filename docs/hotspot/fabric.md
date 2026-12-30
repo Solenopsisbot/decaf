@@ -418,6 +418,31 @@ options above, so its report does not say which ones its queue's class rests on.
 hook stays unknown, so every hooked-answer rule still applies. A failed check stops the launch. It
 never continues undeclared.
 
+## The server's libraries
+
+A real server launch of the bundled jar unpacks every library its `META-INF/libraries.list` names
+into `<game folder>/libraries/` and adds them to Knot, the loader that defines the mods. A mod
+finds `oshi`, JNA or lz4 there. `--fabric-server-jar <server.jar>` (`run` of a Fabric server
+only) gives the launch the same classes and resources. The jar is the one on the user's machine;
+Decaf reads the lists and the libraries from it, verifies each SHA-256 and unpacks the libraries
+under `DECAF_CACHE_DIR` (or `~/.cache/decaf/hotspot`) in `server-libraries/`. No library or
+version is named in Decaf.
+
+- A jar whose classes all have parent-first names goes on the JVM's class path, after `--cp`.
+  Any other goes on the mod loader after the mods, in the list's order. Its code is rewritten and
+  sandboxed as a mod's own: `oshi` reading `/proc` or starting a process is held to the same rules,
+  and a class with native methods (JNA's `Native`) is refused. A jar of natives alone is on the mod
+  loader, where its resources are found and nothing loads them.
+- A jar already on `--cp` with the same digest is used as it is. Another version of one of its
+  classes on `--cp` refuses the launch.
+- The mod loader's copies are presented at `/horizon/game/libraries/<path>`. That folder and
+  `/horizon/game/versions` are unknown in the file model.
+- A lookup of a class the game jar or a library has and nothing here supplies ends the file hold
+  ([mixin.md](mixin.md)). Without the option, a lookup of any missing class does.
+
+The report's `fabric_server_libraries` records the jar digests, each library's place and the number
+of classes lacking. They are part of the rewrite cache key.
+
 ## Game method file effects
 
 The optional analysis uses the local 26.3 server bundle or its inner server

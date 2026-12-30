@@ -1695,6 +1695,11 @@ fastutil has file IO in `it.unimi.dsi.fastutil.io` and parallel sorts on the For
 absolute-address `*FromAddress` methods (refused). Guava's `cache` takes executors (`CacheLoader.asyncReloading`,
 `RemovalListeners.asynchronous`), and `collect` has Java-serialization members.
 
+The server's libraries with other than parent-first names (`oshi`, JNA, jopt-simple, lz4) are not
+on the parent class path. `--fabric-server-jar` puts them on the mod loader
+([fabric.md](fabric.md#the-servers-libraries)), where the rules for mod code apply to them, not the
+families above.
+
 A name is only a library while the parent defines it. A mod that bundles its own copy of a non-parent-first package
 (night-config or Jackson on Fabric) runs that copy as rewritten mod code: `ModClassLoader` registers
 `definesItself` through `Rewrite.localClasses`. Only one mod loader per JVM is supported, which is all Decaf runs.
