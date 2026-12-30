@@ -7142,3 +7142,189 @@ public class Watch {
         "{census}"
     );
 }
+
+/// B2: unadmitted constructors must mark their Java receiver via `Placeholders.markHandle` at
+/// `install_constructor` (both boxed and lane paths), so `equals`, `hashCode`, `toString`,
+/// `HashMap.put(key, val)`, `HashSet.add`, and `Placeholders.check` all refuse while storing the
+/// placeholder as a `Map` value stays allowed.
+#[test]
+fn b2_unadmitted_constructor_placeholders_are_marked_and_refuse_java_observations() {
+    let work = work("b2-ctor-placeholder");
+    let rt = runtime(&work);
+    // Register two unadmitted constructor routes: route 0 (boxed) and route 1 (scalar lane).
+    let existing = fs::read_to_string(&rt.facts).unwrap();
+    fs::write(
+        &rt.facts,
+        format!(
+            "{existing}\n\
+             C 0001 net/minecraft/world/level/block/entity/BlockEntityType java/lang/Object\n\
+             C 0011 net/minecraft/sounds/SoundEvent java/lang/Object\n\
+             M 0001 net/minecraft/world/level/block/entity/BlockEntityType <init> (Ljava/lang/Object;Ljava/util/Set;)V\n\
+             M 0001 net/minecraft/sounds/SoundEvent <init> (Ljava/lang/Object;)V\n"
+        ),
+    )
+    .unwrap();
+    let bet_shim = write(
+        &work
+            .0
+            .join("shims/net/minecraft/world/level/block/entity/BlockEntityType.java"),
+        r#"package net.minecraft.world.level.block.entity;
+import decaf.rt.Bridge;
+import decaf.rt.Placeholders;
+import java.util.Set;
+public class BlockEntityType<T> {
+    public BlockEntityType(Object factory, Set<?> blocks) {
+        Bridge.call(0, this, new Object[] {factory, blocks});
+    }
+    public static boolean isMarkedPlaceholder(Object o) {
+        return Placeholders.isPlaceholder(o);
+    }
+    public static void checkMarkedPlaceholder(Object o) {
+        Placeholders.check(o, "probe");
+    }
+}"#,
+    );
+    let sound_shim = write(
+        &work.0.join("shims/net/minecraft/sounds/SoundEvent.java"),
+        r#"package net.minecraft.sounds;
+import decaf.rt.Bridge;
+public final class SoundEvent {
+    public SoundEvent(Object id) {
+        Bridge.invoke1(1, Bridge.linkReceiver(this), Bridge.linkHandle(id));
+    }
+}"#,
+    );
+    javac(
+        &["--release", "25", "-cp", rt.classes.to_str().unwrap()],
+        &[bet_shim, sound_shim],
+        &rt.classes,
+    );
+    let probe = write(
+        &work.0.join("n/B2Probe.java"),
+        r#"package n;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.world.level.block.entity.BlockEntityType;
+public class B2Probe {
+    public static void markedAndMapValue() {
+        BlockEntityType<?> boxed = new BlockEntityType<>(null, null);
+        SoundEvent lane = new SoundEvent(null);
+        if (!BlockEntityType.isMarkedPlaceholder(boxed)) {
+            throw new AssertionError("B2: Placeholders.isPlaceholder false for boxed BlockEntityType");
+        }
+        if (!BlockEntityType.isMarkedPlaceholder(lane)) {
+            throw new AssertionError("B2: Placeholders.isPlaceholder false for lane SoundEvent");
+        }
+        Map<Object, Object> m = new HashMap<>();
+        m.put("boxed", boxed);
+        m.put("lane", lane);
+        if (m.size() != 2 || !m.containsKey("boxed") || !m.containsKey("lane")) {
+            throw new AssertionError("B2: storing placeholder as map value failed");
+        }
+    }
+    public static void boxedCheck() {
+        BlockEntityType.checkMarkedPlaceholder(new BlockEntityType<>(null, null));
+    }
+    public static void boxedEquals() {
+        BlockEntityType<?> t = new BlockEntityType<>(null, null);
+        t.equals(t);
+    }
+    public static void boxedHashCode() {
+        new BlockEntityType<>(null, null).hashCode();
+    }
+    public static void boxedToString() {
+        new BlockEntityType<>(null, null).toString();
+    }
+    public static void boxedMapPutKey() {
+        new HashMap<>().put(new BlockEntityType<>(null, null), 1);
+    }
+    public static void boxedMapGetKey() {
+        new HashMap<>().get(new BlockEntityType<>(null, null));
+    }
+    public static void boxedSetAdd() {
+        new HashSet<>().add(new BlockEntityType<>(null, null));
+    }
+    public static void laneEquals() {
+        SoundEvent s = new SoundEvent(null);
+        s.equals(s);
+    }
+    public static void laneHashCode() {
+        new SoundEvent(null).hashCode();
+    }
+    public static void laneToString() {
+        new SoundEvent(null).toString();
+    }
+    public static void laneMapPutKey() {
+        new HashMap<>().put(new SoundEvent(null), 1);
+    }
+}"#,
+    );
+    javac(
+        &["--release", "25", "-cp", rt.classes.to_str().unwrap()],
+        &[probe],
+        &rt.fixture,
+    );
+    let path = work.0.join("b2probe.jar");
+    fs::write(
+        &path,
+        jar(
+            json!({
+                "schemaVersion": 1,
+                "id": "b2probe",
+                "version": "1",
+                "entrypoints": {
+                    "main": [
+                        "n.B2Probe::markedAndMapValue",
+                        "n.B2Probe::boxedCheck",
+                        "n.B2Probe::boxedEquals",
+                        "n.B2Probe::boxedHashCode",
+                        "n.B2Probe::boxedToString",
+                        "n.B2Probe::boxedMapPutKey",
+                        "n.B2Probe::boxedMapGetKey",
+                        "n.B2Probe::boxedSetAdd",
+                        "n.B2Probe::laneEquals",
+                        "n.B2Probe::laneHashCode",
+                        "n.B2Probe::laneToString",
+                        "n.B2Probe::laneMapPutKey"
+                    ]
+                }
+            }),
+            vec![("n/B2Probe.class", class(&rt.fixture, "n/B2Probe.class"))],
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&path], "main", true);
+    let results = census["entrypoint_results"].as_array().unwrap();
+    assert_eq!(results.len(), 12, "{census}");
+    // Entrypoint 0 (isPlaceholder == true and storing as Map value) must succeed.
+    assert_eq!(results[0]["returned"], json!(true), "{census}");
+    // Entrypoints 1..12 (every observation / Map key / Set add / Placeholders.check) must refuse.
+    for (idx, row) in results.iter().enumerate().skip(1) {
+        assert_eq!(
+            row["returned"],
+            json!(false),
+            "B2: observation entrypoint #{idx} did NOT refuse: {census}"
+        );
+    }
+    let failures = phase(&census, "entrypoints")["failures"]
+        .as_array()
+        .unwrap();
+    assert_eq!(failures.len(), 11, "{census}");
+    let bet_sig = "unknown value from counted host call net/minecraft/world/level/block/entity/BlockEntityType#<init>(Ljava/lang/Object;Ljava/util/Set;)V was used";
+    let sound_sig = "unknown value from counted host call net/minecraft/sounds/SoundEvent#<init>(Ljava/lang/Object;)V was used";
+    for f in &failures[0..7] {
+        assert!(
+            f.as_str().unwrap().contains(bet_sig),
+            "B2 boxed refusal mismatch: {f}"
+        );
+    }
+    for f in &failures[7..11] {
+        assert!(
+            f.as_str().unwrap().contains(sound_sig),
+            "B2 lane refusal mismatch: {f}"
+        );
+    }
+}

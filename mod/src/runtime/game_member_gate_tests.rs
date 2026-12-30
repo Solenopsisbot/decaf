@@ -1237,3 +1237,75 @@ fn b7_exact_version_query_routes_through_single_gate_and_rejects_uncertain_and_c
     assert!(!gson_host.exact_version_query(None));
     assert!(!gson_host.exact_version_query(Some(&current)));
 }
+
+#[test]
+fn b2_intrusive_holder_table_backed_and_prelaunch_and_exception_order() {
+    const BET: &str = "net/minecraft/world/level/block/entity/BlockEntityType";
+    const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
+    const GAME_EVENT: &str = "net/minecraft/world/level/gameevent/GameEvent";
+    const BLOCK: &str = "net/minecraft/world/level/block/Block";
+    let classes = compile(&[
+        (
+            "BetInit",
+            "@Mixin(targets = \"net.minecraft.world.level.block.entity.BlockEntityType\") public abstract class BetInit { @Inject(method = \"<init>\", at = @At(\"HEAD\")) private void h(CallbackInfo ci) { demo.N.n++; } }",
+        ),
+        (
+            "ItemInit",
+            "@Mixin(targets = \"net.minecraft.world.item.Item\") public abstract class ItemInit { @Inject(method = \"<init>\", at = @At(\"HEAD\")) private void h(CallbackInfo ci) { demo.N.n++; } }",
+        ),
+    ]);
+    let bet_ctor = member((
+        BET,
+        "<init>",
+        "(Lnet/minecraft/world/level/block/entity/BlockEntityType$BlockEntitySupplier;Ljava/util/Set;)V",
+    ));
+    let block_item_ctor = member((
+        BLOCK_ITEM,
+        "<init>",
+        "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
+    ));
+    let game_event_ctor = member((GAME_EVENT, "<init>", "(I)V"));
+    let block_ctor = member((
+        BLOCK,
+        "<init>",
+        "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V",
+    ));
+
+    let clean = launch(&classes, &[], &[], &[]);
+    // Proven direct intrusive-holder constructor (BlockEntityType) and subclass (BlockItem).
+    assert!(
+        clean.proves_post_freeze_intrusive_throw(&bet_ctor),
+        "B2: BlockEntityType.<init> should be proven intrusive-first in 26.3 table"
+    );
+    assert!(
+        clean.proves_post_freeze_intrusive_throw(&block_item_ctor),
+        "B2: BlockItem.<init> (Item subclass) should be proven intrusive-first in 26.3 table"
+    );
+    // Reviewer smallest input 1: GameEvent is a plain record(int) in 26.3 with NO intrusive holder.
+    assert!(
+        !clean.proves_post_freeze_intrusive_throw(&game_event_ctor),
+        "B2: GameEvent.<init>(I)V must NOT throw IllegalStateException (no intrusive holder in 26.3)"
+    );
+    // Reviewer smallest input 2: Block.<init> calls BlockBehaviour.<init>(props) first (NPE on null before createIntrusiveHolder).
+    assert!(
+        !clean.proves_post_freeze_intrusive_throw(&block_ctor),
+        "B2: Block.<init> must COUNT (not throw guessed IllegalStateException) because NPE comes first on null"
+    );
+    // Reviewer smallest input 3: during preLaunch (before_bootstrap() == true), registries are NOT frozen yet.
+    let mut prelaunch = launch(&classes, &[], &[], &[]);
+    prelaunch.set_resource_key_pre_launch(true);
+    assert!(
+        !prelaunch.proves_post_freeze_intrusive_throw(&bet_ctor),
+        "B2: must NOT throw Registry is already frozen during preLaunch"
+    );
+    // Further input of the same class: Mixin on BlockEntityType.<init> or superclass Item.<init> counts instead of throwing.
+    let bet_hooked = launch(&classes, &[("BetInit", &[BET])], &[], &[]);
+    assert!(!bet_hooked.proves_post_freeze_intrusive_throw(&bet_ctor));
+    let item_hooked = launch(&classes, &[("ItemInit", &[ITEM])], &[], &[]);
+    assert!(
+        !item_hooked.proves_post_freeze_intrusive_throw(&block_item_ctor),
+        "B2: Mixin on superclass Item.<init> must prevent guessed post-freeze throw on BlockItem.<init>"
+    );
+    // Absent / Pending gate state must not throw a guessed exception.
+    assert!(!StdHost::new().proves_post_freeze_intrusive_throw(&bet_ctor));
+}

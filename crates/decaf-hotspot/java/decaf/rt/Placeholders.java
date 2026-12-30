@@ -596,6 +596,18 @@ public final class Placeholders {
         }
     }
 
+    /**
+     * B2: Called by Rust (`install_constructor`) to mark a constructor receiver whose constructor
+     * counted, so `isPlaceholder`, `check`, `equals`, `hashCode`, `toString`, `Map`/`Set` keys,
+     * and `refuse_placeholder_object` all refuse it. Returns 1 if marked, 0 if handle was null.
+     */
+    static long markHandle(long handle, String call) {
+        Object obj = Bridge.object(handle);
+        if (obj == null) return 0L;
+        mark(obj, call);
+        return 1L;
+    }
+
     /** {@link #make}: {@code placeholder} is a final shim class allocated as itself. */
     private static void mark(Object placeholder, String call) {
         synchronized (MARKS) {

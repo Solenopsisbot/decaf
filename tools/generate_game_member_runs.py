@@ -205,6 +205,16 @@ def no_callback_external(owner: str, name: str, desc: str) -> bool:
     return False
 
 
+# Pure stack-push opcodes allowed before `super.<init>` when proving unconditional-first
+# intrusive-holder constructors (`intrusive_first`). None can dereference a reference, branch,
+# call a method, read/write a field, or throw.
+PURE_PUSH_OPS = {
+    *range(1, 18),  # aconst_null, iconst_*, lconst_*, fconst_*, dconst_*, bipush, sipush
+    *range(21, 46),  # iload/lload/fload/dload/aload (+ _0.._3)
+    89, 90, 91, 92,  # dup, dup_x1, dup_x2, dup2
+}
+
+
 class Class:
     """What the table needs of one class file."""
 
@@ -339,6 +349,13 @@ class Class:
             handlers = struct.unpack_from(">H", d, end)[0]
             return out, branches or handlers > 0
         return None, False
+
+    def handler_count(self, attrs) -> int:
+        for name, start, _ in attrs:
+            if name == "Code":
+                size = struct.unpack_from(">I", self.data, start + 4)[0]
+                return struct.unpack_from(">H", self.data, start + 8 + size)[0]
+        return 0
 
 
 class World:
@@ -869,6 +886,95 @@ class World:
             self.lists[node] = tuple(sorted(self.next(node)))
         return self.lists[node]
 
+    def compute_intrusive_first(self) -> list[tuple[str, str]]:
+        """Sorted `(owner, desc)` of every `<init>` proven across all jar versions to reach
+        `BuiltInRegistries.<FIELD>.createIntrusiveHolder(this)` unconditionally before any
+        argument dereference, branch, field read/write, or non-Object super call."""
+        def direct_field(c: Class, attrs) -> str | None:
+            code, _ = c.code(attrs)
+            if not code or c.handler_count(attrs) > 0 or len(code) < 6:
+                return None
+            ops = [(op, arg) for _, op, arg in code[:6]]
+            if ops[0][0] != 42:  # aload_0
+                return None
+            if ops[1][0] != 183 or c.ref(ops[1][1])[:3] != ("java/lang/Object", "<init>", "()V"):
+                return None
+            if ops[2][0] != 42 or ops[3][0] != 178:  # aload_0; getstatic
+                return None
+            fref = c.ref(ops[3][1])
+            if fref[0] != "net/minecraft/core/registries/BuiltInRegistries":
+                return None
+            if ops[4][0] != 42 or ops[5][0] != 185:  # aload_0; invokeinterface
+                return None
+            mref = c.ref(ops[5][1])
+            if (
+                mref[0] in ("net/minecraft/core/Registry", "net/minecraft/core/DefaultedRegistry")
+                and mref[1] == "createIntrusiveHolder"
+            ):
+                return fref[1]
+            return None
+
+        def super_init_if_pure_prefix(c: Class, attrs) -> tuple[str, str] | None:
+            code, _ = c.code(attrs)
+            if not code or c.handler_count(attrs) > 0:
+                return None
+            for _, op, arg in code:
+                if op in (18, 19, 20):
+                    if c.cp[arg][0] in (15, 17):
+                        return None
+                    continue
+                if op in PURE_PUSH_OPS:
+                    continue
+                if op == 183:
+                    ref = c.ref(arg)
+                    if ref[1] == "<init>" and ref[0] in (c.super, c.name):
+                        return (ref[0], ref[2])
+                    return None
+                return None
+            return None
+
+        found: dict[tuple[str, str], str] = {}
+        for name, versions in self.classes.items():
+            init_descs = {k[1] for c in versions for k in c.methods if k[0] == "<init>"}
+            for mdesc in init_descs:
+                fields = set()
+                ok = True
+                for c in versions:
+                    if ("<init>", mdesc) not in c.methods:
+                        ok = False
+                        break
+                    f = direct_field(c, c.methods[("<init>", mdesc)][1])
+                    if f is None:
+                        ok = False
+                        break
+                    fields.add(f)
+                if ok and len(fields) == 1:
+                    found[(name, mdesc)] = next(iter(fields))
+
+        changed = True
+        while changed:
+            changed = False
+            for name, versions in self.classes.items():
+                init_descs = {k[1] for c in versions for k in c.methods if k[0] == "<init>"}
+                for mdesc in init_descs:
+                    if (name, mdesc) in found:
+                        continue
+                    fields = set()
+                    ok = True
+                    for c in versions:
+                        if ("<init>", mdesc) not in c.methods:
+                            ok = False
+                            break
+                        sup = super_init_if_pure_prefix(c, c.methods[("<init>", mdesc)][1])
+                        if sup not in found:
+                            ok = False
+                            break
+                        fields.add(found[sup])
+                    if ok and len(fields) == 1:
+                        found[(name, mdesc)] = next(iter(fields))
+                        changed = True
+        return sorted(found)
+
 
 def rows(w: World, sources: list[Path], version: str) -> str:
     """The table: every static field of a class the sources name, and every other member of one by a
@@ -942,13 +1048,20 @@ def rows(w: World, sources: list[Path], version: str) -> str:
     word = {t: i for i, t in enumerate(words)}
     out.append(f"words {len(words)}")
     out += words
+    intrusive_first = w.compute_intrusive_first()
+    out.append(f"intrusive_first {len(intrusive_first)}")
+    for owner, desc in intrusive_first:
+        out.append(f"{owner} {desc}")
     nodes = sorted(keep)
     index = {n: i for i, n in enumerate(nodes)}
     out.append(f"nodes {len(nodes)}")
     for n in nodes:
         edges = " ".join(str(index[e]) for e in w.edge_list(n)) if n[0] != "u" else ""
         out.append(f"{w.letter(n)}{at[n[1]]} {word[n[2]]} {word[n[3]]} {edges}".rstrip())
-    print(f"{len(nodes)} nodes, {len(order)} classes, {len(unread)} members left out", file=sys.stderr)
+    print(
+        f"{len(nodes)} nodes, {len(order)} classes, {len(unread)} members left out, intrusive_first={len(intrusive_first)}",
+        file=sys.stderr,
+    )
     return "\n".join(out) + "\n"
 
 

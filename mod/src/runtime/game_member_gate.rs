@@ -52,6 +52,7 @@ struct Runs {
     server_jar: &'static str,
     classes: Vec<Class>,
     words: Vec<&'static str>,
+    intrusive_first: Vec<(&'static str, &'static str)>,
     nodes: Vec<Node>,
     edges: Vec<u32>,
 }
@@ -149,6 +150,12 @@ fn parse(table: &'static str) -> Option<Runs> {
     }
     let words = count(&mut lines, "words")?;
     let words: Vec<&str> = lines.by_ref().take(words).collect();
+    let intrusive_count = count(&mut lines, "intrusive_first")?;
+    let mut intrusive_first = Vec::with_capacity(intrusive_count);
+    for _ in 0..intrusive_count {
+        let (owner, desc) = lines.next()?.split_once(' ')?;
+        intrusive_first.push((owner, desc));
+    }
     let total = count(&mut lines, "nodes")?;
     let (mut nodes, mut edges) = (Vec::with_capacity(total), Vec::new());
     for line in lines {
@@ -178,6 +185,7 @@ fn parse(table: &'static str) -> Option<Runs> {
         server_jar,
         classes,
         words,
+        intrusive_first,
         nodes,
         edges,
     })
@@ -297,6 +305,12 @@ impl Runs {
             }
         }
         out
+    }
+
+    fn is_intrusive_first(&self, owner: &str, descriptor: &str) -> bool {
+        self.intrusive_first
+            .binary_search(&(owner, descriptor))
+            .is_ok()
     }
 
     fn text(&self, node: &Node) -> String {
@@ -928,6 +942,110 @@ impl StdHost {
             }
             _ => Some("an unknown kind of row".into()),
         }
+    }
+
+    /// B2: whether 26.3's generated table and the launch's settled Mixin selection prove that
+    /// calling `member` post-freeze unconditionally throws `IllegalStateException("Registry is already frozen")`
+    /// via `BuiltInRegistries.*.createIntrusiveHolder(this)` before any argument dereference,
+    /// branch, or other exception. When NOT proven (e.g. `GameEvent`, `Block` where null
+    /// `Properties` throws NPE first, during `preLaunch`, unknown jar/version, or a Mixin on the
+    /// constructor chain or registry), returns `false` so the bridge counts instead of guessing.
+    pub fn proves_post_freeze_intrusive_throw(&self, member: &MethodRef) -> bool {
+        if member.name != "<init>" || self.before_bootstrap() {
+            return false;
+        }
+        let runs = runs();
+        if self.game_version.as_deref() != Some(runs.version)
+            || !jar_matches_side(
+                self.environment_type.as_str(),
+                self.game_jar_sha256.as_deref(),
+            )
+            || !runs.is_intrusive_first(&member.owner, &member.descriptor)
+        {
+            return false;
+        }
+        let GameMixins::Selected(selection) = self.game_mixins() else {
+            return false;
+        };
+        if !selection.covers(&[]) {
+            return false;
+        }
+        // Check every class in the constructor's superclass chain (from `member.owner` up through
+        // the intrusive-holder base class): no Mixin may touch `<init>` or `<clinit>` or be uncertain.
+        let ancestors = runs
+            .class(&member.owner)
+            .map(|c| runs.ancestors(c))
+            .unwrap_or_default();
+        let chain_classes = if ancestors.is_empty() {
+            vec![member.owner.as_str()]
+        } else {
+            ancestors.into_iter().map(|c| runs.name(c)).collect()
+        };
+        for class in chain_classes {
+            if self
+                .member_toucher(class, &|m| {
+                    m.summary
+                        .members
+                        .iter()
+                        .find(|mem| {
+                            runs_in(m, mem, class, "<init>", &member.descriptor)
+                                || runs_in(m, mem, class, "<clinit>", "()V")
+                                || matches!(mem.role, Role::Initializer | Role::StaticInitializer)
+                                    && !initializer_safe(&m.summary, mem)
+                        })
+                        .map(crate::runtime::game_mixin_gate::describe)
+                })
+                .is_some()
+            {
+                return false;
+            }
+        }
+        // Also ensure no Mixin hooks MappedRegistry.createIntrusiveHolder / validateWrite (other
+        // than Fabric's read-in-full registration pin) or BuiltInRegistries.<clinit>.
+        if self
+            .member_toucher("net/minecraft/core/registries/BuiltInRegistries", &|m| {
+                m.summary
+                    .members
+                    .iter()
+                    .find(|mem| {
+                        runs_in(
+                            m,
+                            mem,
+                            "net/minecraft/core/registries/BuiltInRegistries",
+                            "<clinit>",
+                            "()V",
+                        )
+                    })
+                    .map(crate::runtime::game_mixin_gate::describe)
+            })
+            .is_some()
+        {
+            return false;
+        }
+        if self
+            .member_toucher(MAPPED_REGISTRY, &|m| {
+                if read_in_full(selection, MAPPED_REGISTRY, m, Asker::Registration) {
+                    return None;
+                }
+                m.summary
+                    .members
+                    .iter()
+                    .find(|mem| {
+                        runs_in(
+                            m,
+                            mem,
+                            MAPPED_REGISTRY,
+                            "createIntrusiveHolder",
+                            "(Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+                        ) || runs_in(m, mem, MAPPED_REGISTRY, "validateWrite", "()V")
+                    })
+                    .map(crate::runtime::game_mixin_gate::describe)
+            })
+            .is_some()
+        {
+            return false;
+        }
+        true
     }
 
     /// Why a Mixin that may be on `class` touches what is asked, or why that is not known.

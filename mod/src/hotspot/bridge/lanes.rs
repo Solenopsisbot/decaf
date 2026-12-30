@@ -103,7 +103,7 @@ pub(super) fn invoke<const N: usize>(
                     "reference route through scalar result entry point".into(),
                 ));
             }
-            let answer = state.count_lane(&route, recv, args)?;
+            let answer = state.count_lane(env.as_deref_mut(), &route, recv, args)?;
             return bits(route.result_code, answer);
         }
     };
@@ -164,7 +164,7 @@ pub(super) fn invoke<const N: usize>(
         dispatch(&mut state.backend, &state.handles, &route, recv, args, &[])?
     };
     if route.is_constructor {
-        state.install_constructor(&route, recv, &answer)?;
+        state.install_constructor(env.as_deref_mut(), &route, recv, &answer)?;
     }
     if let Some(env) = env
         && route.keeps != Keeps::None
@@ -189,7 +189,7 @@ macro_rules! lane {
                 let route = match s.enter_object_lane(id, recv)? {
                     Entry::Answer(route) => route,
                     Entry::Count(route) => {
-                        let answer = s.count_lane(&route, recv, args)?;
+                        let answer = s.count_lane(Some(env), &route, recv, args)?;
                         return Ok(Produced::Value(answer, Arc::clone(&route.result)));
                     }
                 };
@@ -456,7 +456,7 @@ macro_rules! lane {
                         return Ok(Produced::StreamLeaf(answer, Arc::clone(&route.result), leaf, id));
                     }
                     if route.is_constructor {
-                        s.install_constructor(&route, recv, &answer)?;
+                        s.install_constructor(Some(env), &route, recv, &answer)?;
                     }
                     if route.keeps != Keeps::None {
                         s.keep_model_arguments(env, &route, recv, &args, &answer)?;

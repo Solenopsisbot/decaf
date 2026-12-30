@@ -306,13 +306,14 @@ fn bw5_unadmitted_constructor_returns_placeholder() {
         placeholder_call(&answer).is_some(),
         "B-W5: count_unadmitted returned {answer:?} instead of a Placeholder for constructor"
     );
-    // Also verify post-freeze intrusive-holder constructors are recognized.
-    assert!(super::is_intrusive_holder_constructor(&MethodRef {
-        owner: "net/minecraft/world/level/block/entity/BlockEntityType".into(),
-        name: "<init>".into(),
-        descriptor: "(Lnet/minecraft/world/level/block/entity/BlockEntityType$BlockEntitySupplier;Ljava/util/Set;)V".into(),
-    }));
-    assert!(!super::is_intrusive_holder_constructor(&route.member));
+    // B2: post-freeze intrusive-holder decision comes from the generated 26.3 table via
+    // StdHost::proves_post_freeze_intrusive_throw (no hand list in Rust).
+    assert!(
+        !state
+            .backend
+            .host()
+            .proves_post_freeze_intrusive_throw(&route.member)
+    );
 }
 
 #[test]

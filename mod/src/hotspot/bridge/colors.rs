@@ -296,7 +296,7 @@ impl State {
             HostKind::ColorCollection,
             format!("jvm-colors/{id}"),
         ));
-        self.install_constructor(route, id, &record)?;
+        self.install_constructor(Some(env), route, id, &record)?;
         self.backend.host_calls += 1;
         Ok(Produced::Value(Value::Void, Arc::clone(&route.result)))
     }

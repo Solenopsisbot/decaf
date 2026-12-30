@@ -1126,6 +1126,40 @@ public final class Rewrite {
                     i.name().equalsString("append") && i.type().equalsString("(Ljava/lang/Object;)Ljava/lang/StringBuilder;") ? 1 : 0;
             case "java/lang/StringBuffer" ->
                     i.name().equalsString("append") && i.type().equalsString("(Ljava/lang/Object;)Ljava/lang/StringBuffer;") ? 1 : 0;
+            // B2: Map/Set key operations call key.hashCode()/equals() inside the JDK (unrewritten
+            // by H6), so guard key operands directly while leaving Map values unguarded (-2 checks
+            // the key under the value on the stack).
+            case "java/util/Map", "java/util/HashMap", "java/util/LinkedHashMap",
+                 "java/util/AbstractMap", "java/util/TreeMap", "java/util/IdentityHashMap",
+                 "java/util/WeakHashMap", "java/util/Hashtable",
+                 "java/util/concurrent/ConcurrentMap", "java/util/concurrent/ConcurrentHashMap",
+                 "java/util/SequencedMap", "java/util/SortedMap", "java/util/NavigableMap" -> {
+                var name = i.name();
+                var type = i.type();
+                if ((name.equalsString("get") || name.equalsString("remove"))
+                        && type.equalsString("(Ljava/lang/Object;)Ljava/lang/Object;")) yield 1;
+                if (name.equalsString("containsKey") && type.equalsString("(Ljava/lang/Object;)Z")) yield 1;
+                if ((name.equalsString("put") || name.equalsString("putIfAbsent")
+                        || name.equalsString("getOrDefault") || name.equalsString("replace"))
+                        && type.equalsString("(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")) yield -2;
+                if (name.equalsString("of") && type.equalsString("(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;")) yield -2;
+                if (name.equalsString("remove") && type.equalsString("(Ljava/lang/Object;Ljava/lang/Object;)Z")) yield -2;
+                if (name.equalsString("computeIfAbsent")
+                        && type.equalsString("(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;")) yield -2;
+                if ((name.equalsString("compute") || name.equalsString("computeIfPresent"))
+                        && type.equalsString("(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;")) yield -2;
+                yield 0;
+            }
+            case "java/util/Set", "java/util/HashSet", "java/util/LinkedHashSet",
+                 "java/util/AbstractSet", "java/util/TreeSet",
+                 "java/util/SequencedSet", "java/util/SortedSet", "java/util/NavigableSet" -> {
+                var name = i.name();
+                var type = i.type();
+                if ((name.equalsString("add") || name.equalsString("contains") || name.equalsString("remove"))
+                        && type.equalsString("(Ljava/lang/Object;)Z")) yield 1;
+                if (name.equalsString("of") && type.equalsString("(Ljava/lang/Object;)Ljava/util/Set;")) yield 1;
+                yield 0;
+            }
             default -> 0;
         };
     }

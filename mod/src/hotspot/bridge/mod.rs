@@ -2889,8 +2889,11 @@ impl State {
 
     /// A constructor answered with the handle it initialized: from now on the
     /// shim's handle stands for that value, as the interpreter's object would.
+    /// B2: when `answer` is a counted placeholder, also mark the Java object in
+    /// `decaf.rt.Placeholders` at this single choke point so Java-side observations refuse.
     fn install_constructor(
         &mut self,
+        env: Option<&mut JNIEnv>,
         route: &Route,
         receiver: i64,
         answer: &Value,
@@ -2917,6 +2920,20 @@ impl State {
         self.live_lambdas.remove(&receiver);
         if let Some(previous) = self.handles.insert(receiver, answer.clone(), false) {
             self.release_handle_value(receiver, &previous);
+        }
+        if let Some(call) = placeholder_call(answer)
+            && let Some(env) = env
+        {
+            let text = env.new_string(call)?;
+            let _ = self.upcall(
+                env,
+                Upcall::MarkPlaceholder,
+                &[
+                    JValue::Long(receiver).as_jni(),
+                    JValue::Object(&text).as_jni(),
+                ],
+            )?;
+            let _ = env.delete_local_ref(text);
         }
         Ok(())
     }
@@ -9150,7 +9167,7 @@ impl State {
                 .as_ref()
                 .and_then(|v| self.handles.id(v))
                 .unwrap_or(0);
-            self.install_constructor(&route, receiver, &answer)?;
+            self.install_constructor(Some(env), &route, receiver, &answer)?;
             if route.keeps != Keeps::None {
                 let ids: Vec<i64> = args
                     .iter()
@@ -9399,6 +9416,7 @@ enum Upcall {
     FloatValueOf,
     Placeholder,
     PlaceholdersKey,
+    MarkPlaceholder,
     DriverClassFor,
     PathOf,
     OptionalEmpty,
@@ -9452,6 +9470,11 @@ impl Upcall {
                 "decaf/rt/Placeholders",
                 "key",
                 "(Ljava/lang/Object;)Ljava/lang/String;",
+            ),
+            Self::MarkPlaceholder => (
+                "decaf/rt/Placeholders",
+                "markHandle",
+                "(JLjava/lang/String;)J",
             ),
             Self::DriverClassFor => (
                 "decaf/rt/Driver",

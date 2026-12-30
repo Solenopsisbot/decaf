@@ -51,21 +51,6 @@ pub(super) fn last_admitted(id: i32) -> bool {
     admitted.as_ref().and_then(|a| a.get(&id)) == Some(&true)
 }
 
-/// Game constructors whose 26.3 bytecode calls `BuiltInRegistries.*.createIntrusiveHolder(this)`,
-/// which throws `IllegalStateException("Registry is already frozen")` after registry freeze.
-pub(super) fn is_intrusive_holder_constructor(member: &MethodRef) -> bool {
-    member.name == "<init>"
-        && matches!(
-            member.owner.as_str(),
-            "net/minecraft/world/level/block/entity/BlockEntityType"
-                | "net/minecraft/world/level/block/Block"
-                | "net/minecraft/world/item/Item"
-                | "net/minecraft/world/entity/EntityType"
-                | "net/minecraft/world/level/material/Fluid"
-                | "net/minecraft/world/level/gameevent/GameEvent"
-        )
-}
-
 impl Backend {
     /// Whether a model may answer the member of `route` for `receiver` in this launch.
     /// Fails closed when no session is open (`None`).
@@ -279,12 +264,17 @@ impl State {
         admitted
     }
 
-    /// Check if an unadmitted constructor would throw real Fabric's post-freeze exception (B-W5).
-    fn check_post_freeze_constructor(&self, route: &Route) -> Result<(), Fail> {
+    /// Check if an unadmitted constructor is proven by the generated 26.3 table and settled
+    /// Mixin selection to throw `IllegalStateException("Registry is already frozen")` post-freeze
+    /// before any argument dereference or other exception (B2). Otherwise leave it counted.
+    fn check_post_freeze_constructor(&mut self, route: &Route) -> Result<(), Fail> {
         if route.is_constructor
-            && is_intrusive_holder_constructor(&route.member)
             && !self.before_freeze
             && self.facts.pinned_fabric_surface()
+            && self.backend.session.as_mut().is_some_and(|s| {
+                s.host_mut()
+                    .proves_post_freeze_intrusive_throw(&route.member)
+            })
         {
             return Err(Fail::Throw {
                 class: "java/lang/IllegalStateException".into(),
@@ -325,7 +315,7 @@ impl State {
             .dispatch_checked(route, receiver.as_ref(), &args, &[], false)?;
         if route.is_constructor {
             let receiver_id = receiver.as_ref().and_then(|v| self.handles.id(v));
-            self.install_constructor(route, receiver_id.unwrap_or(0), &answer)?;
+            self.install_constructor(Some(env), route, receiver_id.unwrap_or(0), &answer)?;
             self.check_post_freeze_constructor(route)?;
             return Ok(Produced::Value(Value::Void, Arc::clone(&route.result)));
         }
@@ -336,13 +326,14 @@ impl State {
     #[cold]
     pub(super) fn count_lane<const N: usize>(
         &mut self,
+        env: Option<&mut JNIEnv>,
         route: &Arc<Route>,
         recv: i64,
         args: [i64; N],
     ) -> Result<Value, Fail> {
         let answer = lanes::dispatch(&mut self.backend, &self.handles, route, recv, args, &[])?;
         if route.is_constructor {
-            self.install_constructor(route, recv, &answer)?;
+            self.install_constructor(env, route, recv, &answer)?;
             self.check_post_freeze_constructor(route)?;
             return Ok(Value::Void);
         }
