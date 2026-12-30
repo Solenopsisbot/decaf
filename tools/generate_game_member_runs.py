@@ -21,7 +21,8 @@ What an edge is
 * A lambda or method reference counts as run where it is made.
 * A string concatenation, a JDK collection, `Objects`, `Optional` or a record's own methods can
   call `equals`, `hashCode`, `compareTo` and `toString`. The game classes that the method names
-  (descriptors, generic signatures, casts) and that declare one are edges.
+  (descriptors, generic signatures, casts) and that have one are edges. A call that is handed one
+  object, of a type that the instruction before it tells, has an edge for that type only.
 * A field read has an edge to whatever stores the field, and, for a field that holds a container
   or an array, to every method that reads it and calls something that may change it.
 * A static field read (`s`) stands for the calls its initializer makes for that field, or the
@@ -57,6 +58,13 @@ IDENTITY = {
     ("equals", "(Ljava/lang/Object;)Z"),
     ("hashCode", "()I"),
     ("toString", "()Ljava/lang/String;"),
+}
+# A call into the JDK that runs a method of the one object it is handed.
+ONE_OPERAND = {
+    ("valueOf", "(Ljava/lang/Object;)Ljava/lang/String;"),
+    ("append", "(Ljava/lang/Object;)Ljava/lang/StringBuilder;"),
+    ("toString", "()Ljava/lang/String;"),
+    ("hashCode", "()I"),
 }
 ORDER = "compareTo"
 EQUAL = frozenset({"equals", "hashCode"})
@@ -202,13 +210,15 @@ class Class:
         return out, at
 
     def code(self, attrs):
-        """`(offset, opcode, operand)` of a method, its branch flag, or `None`."""
+        """`(offset, opcode, operand)` of a method, its branch flag, or `None`. Leaves where its
+        branches go in `targets`, or `None` there for one with a switch."""
         for name, start, _ in attrs:
             if name != "Code":
                 continue
             size = struct.unpack_from(">I", self.data, start + 4)[0]
             base = start + 8
             d, at, out, branches = self.data, base, [], False
+            self.targets = set()
             end = base + size
             while at < end:
                 op = d[at]
@@ -220,6 +230,7 @@ class Class:
                     continue
                 if op in (170, 171):
                     branches = True
+                    self.targets = None
                     p = base + ((pc + 4) & ~3)
                     if op == 170:
                         _, low, high = struct.unpack_from(">iii", d, p)
@@ -237,6 +248,9 @@ class Class:
                     arg = struct.unpack_from(">H", d, at + 1)[0]
                 if 153 <= op <= 168 or op in (198, 199, 200, 201):
                     branches = True
+                    if self.targets is not None:
+                        wide = struct.unpack_from(">i", d, at + 1)[0] if op > 199 else 0
+                        self.targets.add(pc + (wide or arg - (arg >> 15 << 16)))
                 out.append((pc, op, arg))
                 at += 1 + n
             handlers = struct.unpack_from(">H", d, end)[0]
@@ -275,6 +289,7 @@ class World:
                     if up:
                         self.below[up].add(name)
         self.cones: dict[str, frozenset] = {}
+        self.holds: dict[str, bool] = {}
         self.edges: dict = {}
         self.sites = defaultdict(set)
         self.writers = defaultdict(set)
@@ -363,7 +378,12 @@ class World:
                 ref = c.ref(arg)
                 types |= named(ref[2])
                 if not game(ref[0]) and not (op == 183 and ref[1] != "<init>"):
-                    wide |= called_back(ref[0], ref[1])
+                    told = self.operand(c, code, at) if ref[1:3] in ONE_OPERAND else None
+                    if told is None:
+                        wide |= called_back(ref[0], ref[1])
+                    elif told and called_back(ref[0], ref[1]) & (EQUAL | TEXT):
+                        run = "hashCode" if ref[1] == "hashCode" else "toString"
+                        edges.add(("v", told, run, "()I" if run == "hashCode" else "()Ljava/lang/String;"))
                 if not game(ref[0]) and not READS_ONLY.match(ref[1]) and ref[1] != "<init>" and not FIXED.match(ref[0]):
                     changes.add(f"L{ref[0]};")
                 special = op in (183, 184)
@@ -409,6 +429,38 @@ class World:
                 self.changers[node].add(me)
         if key[0] == "<clinit>":
             self.slice(c, code, branches)
+
+    def operand(self, c: Class, code, at: int) -> str | None:
+        """The game class of what the instruction before a call hands it, `""` for a text, and
+        `None` when that is not told: a value of two origins, of an erased or a library type, or
+        of a class that holds values of a type parameter and may ask those in turn."""
+        if not at or c.targets is None or code[at][0] in c.targets:
+            return None
+        _pc, op, arg = code[at - 1]
+        if op in (178, 180):
+            desc = c.ref(arg)[2]
+        elif op in (182, 183, 184, 185):
+            desc = c.ref(arg)[2].rpartition(")")[2]
+        elif op == 192:
+            desc = f"L{c.cls(arg)};"
+        else:
+            return None
+        if desc == "Ljava/lang/String;":
+            return ""
+        name = desc[1:-1]
+        if desc[0] != "L" or not game(name):
+            return None
+        if name not in self.holds:
+            self.holds[name] = any(
+                flags & 8 == 0 and any(
+                    attr == "Signature" and re.search(r"(^|[;<*+\-\[])T[^;<]+;", v.cp[struct.unpack_from(">H", v.data, start)[0]])
+                    for attr, start, _ in attrs
+                )
+                for t in {u for low in self.cone(name) for u in self.ups(low)}
+                for v in self.classes.get(t, ())
+                for flags, attrs in v.fields.values()
+            )
+        return None if self.holds[name] else name
 
     @staticmethod
     def arguments(c: Class, key, code) -> set:
@@ -622,6 +674,10 @@ class World:
             out = set()
             for e in self.edges.get(node, ()):
                 if e[0] == "b":
+                    for k in IDENTITY:
+                        where = self.resolve(e[1], "methods", k) if k[0] in e[2:] else None
+                        if where:
+                            out.add(("m", where, *k))
                     for low in self.cone(e[1]):
                         for c in self.classes.get(low, ()):
                             out |= {
