@@ -54,6 +54,18 @@ final class TempFiles {
         if (name.equals("deleteOnExit")) return null;
         look();
         long before = Boundary.countValue("java/io/File", name, desc);
+        noteCreation(before);
+        String random = Long.toUnsignedString(java.util.concurrent.ThreadLocalRandom.current().nextLong());
+        File made = new File("/tmp", args[0] + random + (args[1] == null ? ".tmp" : args[1]));
+        if (FRESH.size() < LIMIT) FRESH.add(made.getPath());
+        return made;
+    }
+
+    /**
+     * Advance state after the atomic creation count {@code before}. Package-private so tests can
+     * exercise the {@code before > skips} worker-interleaving path deterministically.
+     */
+    static synchronized void noteCreation(long before) {
         // Another thread's call since `look` may have removed the earlier files.
         if (before < 0 || before != skips) {
             // Only a worker can count while the dispatch thread is here. Reading threadSkips
@@ -68,10 +80,6 @@ final class TempFiles {
         }
         // The count above is the creation itself.
         skips = before + 1;
-        String random = Long.toUnsignedString(java.util.concurrent.ThreadLocalRandom.current().nextLong());
-        File made = new File("/tmp", args[0] + random + (args[1] == null ? ".tmp" : args[1]));
-        if (FRESH.size() < LIMIT) FRESH.add(made.getPath());
-        return made;
     }
 
     /**

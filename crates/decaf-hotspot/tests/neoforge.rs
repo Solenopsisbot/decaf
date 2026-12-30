@@ -551,3 +551,72 @@ fn neoforge_mods_log_through_fmls_configuration() {
         );
     }
 }
+
+/// NeoForge reports emit `random_sources` (tagged with the NeoForge entrypoint via
+/// `launch_notes::entrypoint`) and `timing_dependent` (Tests B4 #7).
+#[test]
+fn neoforge_report_records_random_sources_and_timing_fields() {
+    let temp = build();
+    let work = temp.path();
+    let hotspot = Path::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+
+    // Negative twin: `example.jar` uses no random source and has no timing-dependent loss.
+    let clean = hotspot_report(hotspot, work, &[], "example.jar");
+    assert_eq!(clean["random_sources"], serde_json::json!([]), "{clean}");
+    assert_eq!(clean["timing_dependent"], serde_json::json!([]), "{clean}");
+
+    // Positive: a NeoForge mod constructor calling `UUID.randomUUID()` records that random source
+    // attributed to `"neoforge probe.RandMod"`.
+    fs::create_dir_all(work.join("rand-src")).unwrap();
+    let src = work.join("rand-src/RandMod.java");
+    fs::write(
+        &src,
+        "package probe; @net.neoforged.fml.common.Mod(\"randmod\") public class RandMod { \
+         public static final String ID = java.util.UUID.randomUUID().toString(); \
+         public RandMod() { if (ID.length() != 36) throw new AssertionError(ID); } }",
+    )
+    .unwrap();
+    fs::create_dir_all(work.join("rand/classes/META-INF")).unwrap();
+    let compiled = Command::new("javac")
+        .current_dir(work)
+        .args([
+            "--release",
+            "25",
+            "-cp",
+            "annotations",
+            "-d",
+            "rand/classes",
+        ])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    fs::write(
+        work.join("rand/classes/META-INF/neoforge.mods.toml"),
+        "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"randmod\"\nversion=\"1\"\n",
+    )
+    .unwrap();
+    let jarred = Command::new("jar")
+        .current_dir(work)
+        .args(["cf", "randmod.jar", "-C", "rand/classes", "."])
+        .status()
+        .unwrap();
+    assert!(jarred.success());
+
+    let rep = hotspot_report(hotspot, work, &[], "randmod.jar");
+    assert_eq!(rep["failed"], serde_json::json!([]), "{rep}");
+    assert_eq!(rep["timing_dependent"], serde_json::json!([]), "{rep}");
+    let sources = rep["random_sources"].as_array().unwrap();
+    assert!(
+        sources.iter().any(|row| {
+            row["source"] == "java/util/UUID#randomUUID()Ljava/util/UUID;"
+                && row["by"] == "neoforge probe.RandMod"
+                && row["uses"] == 1
+        }),
+        "expected tagged UUID.randomUUID random source: {rep}"
+    );
+}

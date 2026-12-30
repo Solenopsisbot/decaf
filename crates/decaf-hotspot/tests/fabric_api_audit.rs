@@ -8372,23 +8372,21 @@ public final class Workers {
         )),
         json!({"main":["fx.Workers::loader","fx.Workers::version","fx.Workers::object"]}),
     );
-    let failures = |jar: &Path| {
+    let check = |jar: &Path, expected_returned: &[bool], expected_failures: usize| {
         let r = server_report(&i, w.path(), &[jar]);
-        let failed: Vec<String> = r["failed"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| f.as_str().unwrap().to_owned())
-            .collect();
+        let (failed, returned) = fixture_rows(&r, "fx.Workers");
+        assert_eq!(returned, expected_returned, "{r}");
+        assert_eq!(failed.len(), expected_failures, "{failed:?}");
         assert!(
             failed
                 .iter()
                 .all(|f| f.contains("bridge call from mod thread")),
             "{failed:?}"
         );
-        failed.len()
+        assert_eq!(r["unknown_host_calls"], json!([]), "{r}");
     };
-    let exact = failures(&jar);
+    // `loader` and `version` return; `object` refuses on the mod thread.
+    check(&jar, &[true, true, false], 1);
     let mut files = vec![("version.json".to_owned(), br#"{"name":"other"}"#.to_vec())];
     let mut archive = zip::ZipArchive::new(fs::File::open(&jar).unwrap()).unwrap();
     for at in 0..archive.len() {
@@ -8399,8 +8397,57 @@ public final class Workers {
     }
     let shadowed = w.path().join("shadowed.jar");
     fs::write(&shadowed, zip(files)).unwrap();
-    // The stored object fails in both. The adjacent read fails only beside the mod's own file.
-    assert_eq!(failures(&shadowed), 2 * exact);
+    // With a mod-provided `version.json`, `loader` still returns while both `version` and `object` fail.
+    check(&shadowed, &[true, false, false], 2);
+}
+
+/// Widening `SimpleParticleType.<init>(Z)V` via an access widener exercises the second SHA-256 pin
+/// (`b32215c3...`) in `Carriers.isFabricSimpleParticleShim` (Tests B4 #1).
+#[test]
+#[ignore = "requires real Fabric API, runtime and release shims"]
+fn widened_simple_particle_type_keeps_exact_fabric_particle_carrier() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let probe = r#"package fx;
+import net.fabricmc.fabric.api.particle.v1.FabricParticleTypes;
+import net.minecraft.core.particles.SimpleParticleType;
+public final class WidenedParticle {
+    public static void run() {
+        SimpleParticleType p = FabricParticleTypes.simple();
+        if (p == null || !p.getClass().getName().equals("net.fabricmc.fabric.api.particle.v1.FabricParticleTypes$1")) {
+            throw new AssertionError(p);
+        }
+    }
+}"#;
+    let src = write(&w.path().join("src/fx/WidenedParticle.java"), probe);
+    let classes = w.path().join("classes");
+    javac(&i, &[src], &classes);
+    let jar_path = w.path().join("widened-particle.jar");
+    let aw = b"accessWidener v2 official\naccessible method net/minecraft/core/particles/SimpleParticleType <init> (Z)V\n";
+    let meta = json!({
+        "schemaVersion": 1,
+        "id": "widenedparticle",
+        "version": "1",
+        "accessWidener": "widened.accesswidener",
+        "entrypoints": {"main": ["fx.WidenedParticle::run"]}
+    });
+    fs::write(
+        &jar_path,
+        zip(vec![
+            ("fabric.mod.json".into(), meta.to_string().into_bytes()),
+            ("widened.accesswidener".into(), aw.to_vec()),
+            (
+                "fx/WidenedParticle.class".into(),
+                fs::read(classes.join("fx/WidenedParticle.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let r = server_report(&i, w.path(), &[&jar_path]);
+    let (failed, returned) = fixture_rows(&r, "fx.WidenedParticle");
+    assert_eq!(returned, [true], "{r}");
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(r["unknown_host_calls"], json!([]), "{r}");
 }
 
 const POI_STATES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes#registerBlockStates(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";

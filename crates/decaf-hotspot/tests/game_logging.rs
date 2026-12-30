@@ -135,3 +135,165 @@ fn game_logging_prints_nothing() {
         assert_eq!(stderr, "", "{config}");
     }
 }
+
+/// `GameLogging.binding()` exempts ONLY the thread running `GameLogging.install()` from
+/// `NameLookups` while binding is active, clears on both normal return and exception, and never
+/// exempts concurrent threads.
+#[test]
+fn binding_exempts_only_the_installing_thread_during_install() {
+    use decaf_hotspot::threads_test_support as rt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let classes = tmp.path().join("classes");
+    let runtime = rt::compile_runtime_with_probe(
+        tmp.path(),
+        "decaf/rt/EmptyProbe.java",
+        "package decaf.rt; final class EmptyProbe {}",
+    );
+    let write = |rel: &str, body: &str| {
+        let p = src.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, body).unwrap();
+        p
+    };
+    let mut files = vec![
+        write(
+            "decaf/rt/Refused.java",
+            "package decaf.rt; public final class Refused extends Error { public Refused(String msg) { super(msg); } }",
+        ),
+        write(
+            "decaf/rt/Bridge.java",
+            "package decaf.rt; public final class Bridge { public static Refused refuse(String msg) { return new Refused(msg); } }",
+        ),
+        write(
+            "org/slf4j/LoggerFactory.java",
+            "package org.slf4j; public class LoggerFactory {}",
+        ),
+        write(
+            "org/apache/logging/log4j/LogManager.java",
+            "package org.apache.logging.log4j; public class LogManager {}",
+        ),
+        write(
+            "org/apache/logging/log4j/core/LoggerContext.java",
+            "package org.apache.logging.log4j.core; public class LoggerContext {}",
+        ),
+        write(
+            "org/apache/logging/slf4j/SLF4JServiceProvider.java",
+            "package org.apache.logging.slf4j; public class SLF4JServiceProvider {}",
+        ),
+    ];
+    files.push(write(
+        "decaf/rt/logging/impl/Log4jBinding.java",
+        r#"package decaf.rt.logging.impl;
+import decaf.rt.Refused;
+import decaf.rt.logging.GameLogging;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+public final class Log4jBinding {
+    public static boolean shouldThrow;
+    public static void bind(String config) throws Exception {
+        if (!GameLogging.binding()) throw new AssertionError("binding() false on installing thread");
+        // On the installing thread, NameLookups permits the lookup to reach the JDK resolver
+        // (which throws UnknownHostException for an RFC 6761 .invalid name, NOT decaf.rt.Refused).
+        try {
+            InetAddress.getByName("binder.test.invalid");
+            throw new AssertionError("unexpected resolution");
+        } catch (UnknownHostException expected) {
+            // Allowed through NameLookups.
+        }
+        // Negative twin: a concurrent thread is NOT exempt during install().
+        Throwable[] otherErr = new Throwable[1];
+        Thread other = new Thread(() -> {
+            try {
+                if (GameLogging.binding()) throw new AssertionError("binding() true on other thread");
+                try {
+                    InetAddress.getByName("other.test.invalid");
+                    throw new AssertionError("other thread lookup not refused");
+                } catch (Refused expected) {
+                    // Expected refusal.
+                }
+            } catch (Throwable t) {
+                otherErr[0] = t;
+            }
+        });
+        other.start();
+        other.join();
+        if (otherErr[0] != null) throw new AssertionError("other thread", otherErr[0]);
+        if (shouldThrow) throw new RuntimeException("simulated bind failure");
+    }
+}"#,
+    ));
+    files.push(write(
+        "decaf/rt/sandbox/BindingProbe.java",
+        r#"package decaf.rt.sandbox;
+import decaf.rt.Refused;
+import decaf.rt.logging.GameLogging;
+import decaf.rt.logging.impl.Log4jBinding;
+import java.net.InetAddress;
+public final class BindingProbe {
+    private static void assertRefused(String phase) throws Exception {
+        if (GameLogging.binding()) throw new AssertionError(phase + ": binding() true");
+        try {
+            InetAddress.getByName(phase + ".test.invalid");
+            throw new AssertionError(phase + ": lookup did not refuse");
+        } catch (Refused expected) {
+            // Expected.
+        }
+    }
+    public static void main(String[] args) throws Exception {
+        boolean throwMode = args.length > 0 && args[0].equals("throw");
+        Log4jBinding.shouldThrow = throwMode;
+        NameLookups.install();
+        if (!NameLookups.installed()) throw new AssertionError("NameLookups not installed");
+        if (Offline.names()) throw new AssertionError("expected network-present test process");
+        assertRefused("before");
+        if (throwMode) {
+            boolean threw = false;
+            try {
+                GameLogging.install("SERVER");
+            } catch (IllegalStateException expected) {
+                threw = expected.getCause() != null
+                        && "simulated bind failure".equals(expected.getCause().getMessage());
+            }
+            if (!threw) throw new AssertionError("expected IllegalStateException wrapping bind failure");
+        } else {
+            GameLogging.install("SERVER");
+        }
+        assertRefused("after");
+        System.out.println("binding checked " + (throwMode ? "throw" : "normal"));
+    }
+}"#,
+    ));
+    fs::create_dir_all(&classes).unwrap();
+    let compiled = Command::new("javac")
+        .args(["--release", "25", "-cp"])
+        .arg(&runtime)
+        .arg("-d")
+        .arg(&classes)
+        .args(&files)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let cp = format!("{}:{}", classes.display(), runtime.display());
+    for mode in ["normal", "throw"] {
+        let out = Command::new("java")
+            .args(["-cp", &cp, "decaf.rt.sandbox.BindingProbe", mode])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mode={mode}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("binding checked {mode}")
+        );
+    }
+}
