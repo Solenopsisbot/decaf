@@ -30,6 +30,93 @@ public final class ResourceAnswers {
         return out;
     }
 
+    private static String text(InputStream in) throws IOException {
+        return new String(read(in), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private interface Read {
+        void run() throws Exception;
+    }
+
+    private static String thrown(Class<? extends Exception> type, Read read) throws Exception {
+        try {
+            read.run();
+        } catch (Exception e) {
+            check(e.getClass() == type, "threw " + e);
+            return String.valueOf(e.getMessage());
+        }
+        throw new AssertionError("no " + type.getSimpleName());
+    }
+
+    /**
+     * A JDK resource outside every module's packages: the application class loader asks each
+     * module for it.
+     */
+    private static void jdkOutsidePackages(String name, String url) throws Exception {
+        ClassLoader loader = ResourceAnswers.class.getClassLoader();
+        check(url.equals(String.valueOf(loader.getResource(name))), name + " " + loader.getResource(name));
+        check(list(loader.getResources(name)).equals(List.of(url)), name + " copies " + list(loader.getResources(name)));
+        check(url.equals(String.valueOf(ClassLoader.getSystemResource(name))), "system " + name);
+        check(list(ClassLoader.getSystemResources(name)).equals(List.of(url)), "system copies " + name);
+        check(url.equals(String.valueOf(ResourceAnswers.class.getResource("/" + name))), "class " + name);
+        check(read(loader.getResourceAsStream(name)).length > 0, "stream " + name);
+        check(read(ClassLoader.getSystemResourceAsStream(name)).length > 0, "system stream " + name);
+    }
+
+    /** A mod's file that is not a class: Knot's own jar stream, member for member. */
+    private static void plainStream() throws Exception {
+        InputStream in = ResourceAnswers.class.getClassLoader().getResourceAsStream("probe/data.txt");
+        check(in.getClass().getName().equals(JAR_STREAM) && !in.markSupported(), "plain stream " + in.getClass());
+        in.mark(16);
+        check(in.available() == 6 && in.read() == 'p' && in.available() == 5, "available");
+        check("mark/reset not supported".equals(thrown(IOException.class, in::reset)), "reset");
+        check(text(in).equals("robed"), "rest");
+        check("Stream closed".equals(thrown(IOException.class, in::read)), "read after close");
+        check(in.available() == 0, "available at the end");
+    }
+
+    /** A root file's stream, part read, copied to a missing file: what is left is copied. */
+    private static void copy() throws Exception {
+        var path = java.nio.file.Path.of("config", "copied.json");
+        InputStream in = ResourceAnswers.class.getResourceAsStream("/copy.json");
+        check(in.getClass().getName().equals(JAR_STREAM), "copy stream " + in.getClass());
+        check(in.read() == '{', "first byte");
+        long copied = java.nio.file.Files.copy(in, path);
+        check(copied == 7 && in.available() == 0 && in.read() == -1, "copied " + copied);
+        check("\"a\": 1}".equals(java.nio.file.Files.readString(path)), "file " + java.nio.file.Files.readString(path));
+    }
+
+    /** {@code Class.resolveName}'s own exception, and the loader's check of its argument. */
+    private static void nullNames() throws Exception {
+        String message = "Cannot invoke \"String.startsWith(String)\" because \"name\" is null";
+        for (Class<?> type : new Class<?>[] {ResourceAnswers.class, String.class, int[].class}) {
+            check(message.equals(thrown(NullPointerException.class, () -> type.getResource(null))), "" + type);
+            check(message.equals(thrown(NullPointerException.class, () -> type.getResourceAsStream(null))), "" + type);
+        }
+        ClassLoader loader = ResourceAnswers.class.getClassLoader();
+        check("null".equals(thrown(NullPointerException.class, () -> loader.getResource(null))), "loader");
+        check("null".equals(thrown(NullPointerException.class, () -> loader.getResourceAsStream(null))), "loader stream");
+        check("null".equals(thrown(NullPointerException.class, () -> ClassLoader.getSystemResource(null))), "system");
+    }
+
+    /**
+     * The mods, nested ones too, in the order of their ids, with Loader's nested MixinExtras at
+     * the place of its own: seen in runs of Fabric Loader 0.20.1.
+     */
+    private static void order() throws Exception {
+        ClassLoader loader = ResourceAnswers.class.getClassLoader();
+        // `a_nested` is nested in the last mod and sorts before every other.
+        check(text(loader.getResourceAsStream("order.txt")).equals("a_nested"), "nested first");
+        var copies = list(loader.getResources("order.txt"));
+        check(copies.size() == 2 && copies.get(0).contains("processedMods/a_nested-")
+                && copies.get(1).contains("aaa_other"), "" + copies);
+        // `resources_nested` sorts before its parent `zzz_probe`, after `mixinextras`.
+        check(text(loader.getResourceAsStream("sibling.txt")).equals("resources_nested"), "nested before parent");
+        // Both sort before `mixinextras`, so theirs is the copy Knot opens.
+        check(text(loader.getResourceAsStream("fabric.mod.json")).contains("\"a_nested\""), "first fabric.mod.json");
+        check(loader.getResource("fabric.mod.json").toString().contains("processedMods/a_nested-"), "its URL");
+    }
+
     /** A class file in a mod's jar, by every route: the JDK's own jar stream over that entry. */
     private static void mod(String name, String jar) throws Exception {
         ClassLoader loader = ResourceAnswers.class.getClassLoader();
@@ -110,6 +197,40 @@ public final class ResourceAnswers {
 
         // A relative name of a class is resolved against its package.
         check(read(ResourceAnswers.class.getResourceAsStream("data.txt")).length == 6, "relative resource");
+
+        jdkOutsidePackages("META-INF/services/java.nio.file.spi.FileSystemProvider",
+                "jrt:/java.base/META-INF/services/java.nio.file.spi.FileSystemProvider");
+        jdkOutsidePackages("java/awt/doc-files/Button-1.gif", "jrt:/java.desktop/java/awt/doc-files/Button-1.gif");
+        // A class of a named module asks its own module only, and keeps its packages to itself.
+        check(String.class.getResource("/java/awt/doc-files/Button-1.gif") == null, "another module");
+        check(String.class.getResource("uniName.dat") == null, "encapsulated");
+        plainStream();
+        nullNames();
+        order();
+        copy();
+    }
+
+    /** A client's answers: the JDK's and its own, and null for a name no jar has. */
+    public static void client() throws Throwable {
+        ClassLoader loader = ResourceAnswers.class.getClassLoader();
+        check(text(loader.getResourceAsStream("fabric.mod.json")).contains("\"aaa_client\""), "own metadata");
+        check("jrt:/java.desktop/java/awt/doc-files/Button-1.gif"
+                .equals(String.valueOf(loader.getResource("java/awt/doc-files/Button-1.gif"))), "jdk");
+        check(loader.getResource("no/such/Missing.class") == null, "absent");
+    }
+
+    /** A launch with no mod before {@code mixinextras}: its own copy of a name it shares is not first. */
+    public static void late() throws Throwable {
+        ClassLoader loader = ResourceAnswers.class.getClassLoader();
+        check(text(loader.getResourceAsStream("late.txt")).equals("late"), "own file");
+        check(loader.getResource("com/llamalad7/mixinextras/Missing.class") == null, "absent from MixinExtras");
+    }
+
+    /** A closed stream's copy throws in Java, so it is not made: counted. */
+    public static void closedCopy() throws Exception {
+        InputStream in = ResourceAnswers.class.getResourceAsStream("/copy.json");
+        in.close();
+        java.nio.file.Files.copy(in, java.nio.file.Path.of("config", "closed.json"));
     }
 
     /**
@@ -138,6 +259,22 @@ public final class ResourceAnswers {
             case "asm" -> ClassLoader.getSystemResourceAsStream("org/objectweb/asm/ClassReader.class");
             case "loaderReceiver" ->
                     net.fabricmc.loader.api.FabricLoader.class.getResource("/probe/data.txt");
+            // MixinExtras alone has it: a mod of the launch, never null.
+            case "extrasOwn" -> loader.getResourceAsStream("LICENSE_MixinExtras").read();
+            // With no mod before it, MixinExtras's copy is the one Knot opens, not the mod's own.
+            case "lateJson" -> loader.getResourceAsStream("fabric.mod.json").read();
+            case "lateClassJson" -> ResourceAnswers.class.getResourceAsStream("/fabric.mod.json").read();
+            case "lateDir" -> loader.getResource("com/llamalad7/mixinextras/");
+            case "lateCopies" -> loader.getResources("fabric.mod.json").hasMoreElements();
+            // Another game's class path: what comes before the mods is not known.
+            case "otherGame" -> loader.getResource("probe/data.txt");
+            // A client's game jar may have it.
+            // `zzz_a` links `zzz_b`: which copy `URLClassPath` reaches first is not kept.
+            case "linkedCopy" -> loader.getResourceAsStream("shared.txt").read();
+            case "linkedCopies" -> loader.getResources("shared.txt").hasMoreElements();
+            case "clientService" ->
+                    loader.getResourceAsStream("META-INF/services/java.nio.file.spi.FileSystemProvider").read();
+            case "clientCopies" -> loader.getResources("fabric.mod.json").hasMoreElements();
             default -> route;
         };
         throw new AssertionError(route + " went on with " + answered);
