@@ -2391,6 +2391,10 @@ wrongly. The client's part lists Linux libraries, so on another system a client'
 "maybe". The JDK is asked for every name the other jars do not decide, also outside the packages
 of its modules.
 
+The index is of the pinned Fabric surface's server and client. A launch of neither (another shim
+surface) is served only a mod's own entry, where no jar of the two indexed launches may be before
+it; everything else is counted.
+
 | The name is | Answer |
 |---|---|
 | maybe in a library that is before the mods | counted |

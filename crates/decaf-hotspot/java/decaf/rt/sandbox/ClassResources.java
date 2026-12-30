@@ -114,8 +114,8 @@ final class ClassResources {
         var side = mod.referenceSide();
         boolean server = side == ModClassLoader.ReferenceSide.SERVER;
         boolean client = side == ModClassLoader.ReferenceSide.CLIENT;
-        // Another game, or another loader: what its class path holds before the mods is not known.
-        if (!server && !client) return Found.of(Where.UNKNOWN);
+        // On a launch of neither side a mod's own entry is still served, unless a jar of the
+        // indexed launches may be before it.
         int bits = Boundary.launchSources(name);
         if ((bits & EARLY) != 0) return Found.of(Where.UNKNOWN);
         boolean nested = (bits & LOADER_MOD) != 0;
@@ -127,7 +127,10 @@ final class ClassResources {
                 return Found.of(Where.THERE);
             return new Found(Where.MODS, mods, List.of());
         }
-        if (nested || server && (bits & GAME) != 0) return Found.of(Where.THERE);
+        if (nested) return Found.of(Where.THERE);
+        // Another game, or another loader: what else its class path holds is not known.
+        if (!server && !client) return Found.of(Where.UNKNOWN);
+        if (server && (bits & GAME) != 0) return Found.of(Where.THERE);
         if (server && (bits & LATE) != 0 || client && (bits & (LATE | CLIENT | GAME_AREA)) != 0)
             return Found.of(Where.UNKNOWN);
         var jdk = jdk(name);
@@ -142,17 +145,17 @@ final class ClassResources {
         var side = mod.referenceSide();
         boolean server = side == ModClassLoader.ReferenceSide.SERVER;
         boolean client = side == ModClassLoader.ReferenceSide.CLIENT;
-        if (!server && !client) return Found.of(Where.UNKNOWN);
         int bits = Boundary.launchSources(name);
-        if (server && (bits & (EARLY | GAME | LATE | LOADER_MOD)) != 0
-                || client && (bits & (EARLY | LATE | CLIENT | GAME_AREA | LOADER_MOD)) != 0)
-            return Found.of(Where.UNKNOWN);
+        // The jars Knot lists from that Decaf lacks. Of neither side, those of both.
+        int lacked = EARLY | LATE | LOADER_MOD
+                | (server ? GAME : client ? CLIENT | GAME_AREA : GAME | CLIENT | GAME_AREA);
+        if ((bits & lacked) != 0) return Found.of(Where.UNKNOWN);
         var mods = mods(mod, name);
         if (!mods.isEmpty()) {
             if (mods.size() > 1 && mod.fabricSources().linked()) return Found.of(Where.UNKNOWN);
             return new Found(Where.MODS, mods, List.of());
         }
-        if ((bits & APP) != 0) return Found.of(Where.UNKNOWN);
+        if (!server && !client || (bits & APP) != 0) return Found.of(Where.UNKNOWN);
         var jdk = jdk(name);
         if (jdk == null) return Found.of(Where.UNKNOWN);
         return jdk.isEmpty() ? Found.of(Where.NOWHERE) : new Found(Where.JDK, List.of(), jdk);

@@ -80,10 +80,11 @@ public final class SourceRoutes {
     public static String render() throws Throwable {
         check(Sibling.class.getProtectionDomain() == SourceRoutes.class.getProtectionDomain());
         check(Nested.class.getProtectionDomain() != SourceRoutes.class.getProtectionDomain());
-        // The nested provider sorts before the root. Both archives contain this name.
-        URL metadata = SourceRoutes.class.getResource("/fabric.mod.json");
-        check(metadata.toString().equals("jar:" + Nested.class.getProtectionDomain()
-                .getCodeSource().getLocation() + "!/fabric.mod.json"));
+        // The nested provider sorts before the root. Both archives contain this name, and no jar
+        // of the loader's does: Knot serves MixinExtras' fabric.mod.json before either mod's.
+        URL shared = SourceRoutes.class.getResource("/roots-order.txt");
+        check(shared.toString().equals("jar:" + Nested.class.getProtectionDomain()
+                .getCodeSource().getLocation() + "!/roots-order.txt"));
         return describe(SourceRoutes.class) + "|" + describe(Nested.class);
     }
 }

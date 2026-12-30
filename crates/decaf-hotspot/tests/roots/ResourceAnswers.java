@@ -267,7 +267,11 @@ public final class ResourceAnswers {
             case "lateDir" -> loader.getResource("com/llamalad7/mixinextras/");
             case "lateCopies" -> loader.getResources("fabric.mod.json").hasMoreElements();
             // Another game's class path: what comes before the mods is not known.
-            case "otherGame" -> loader.getResource("probe/data.txt");
+            // The mod's own entry is served; what else the launch holds is not known.
+            case "otherGame" -> {
+                if (loader.getResource("probe/data.txt") == null) throw new AssertionError("own entry");
+                yield loader.getResource("probe/absent.txt");
+            }
             // A client's game jar may have it.
             // `zzz_a` links `zzz_b`: which copy `URLClassPath` reaches first is not kept.
             case "linkedCopy" -> loader.getResourceAsStream("shared.txt").read();

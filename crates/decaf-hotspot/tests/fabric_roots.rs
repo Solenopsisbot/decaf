@@ -294,6 +294,7 @@ fn source_urls_match_knot_for_root_and_extracted_jar() {
     let nested = jar(&[
         ("fabric.mod.json", LIB_JSON.as_bytes().to_vec()),
         ("probe/Nested.class", bytes("probe/Nested.class")),
+        ("roots-order.txt", b"nested".to_vec()),
         (
             "META-INF/MANIFEST.MF",
             b"Manifest-Version: 1.0\r\nImplementation-Title: Nested\r\n\r\n".to_vec(),
@@ -307,6 +308,7 @@ fn source_urls_match_knot_for_root_and_extracted_jar() {
             bytes("probe/SourceRoutes.class"),
         ),
         ("probe/Sibling.class", bytes("probe/Sibling.class")),
+        ("roots-order.txt", b"root".to_vec()),
         (
             "META-INF/MANIFEST.MF",
             b"Manifest-Version: 1.0\r\nImplementation-Title: SourceRoutes\r\n\r\n".to_vec(),
@@ -791,8 +793,8 @@ public class Probe implements ModInitializer {{
         if (!container.getOrigin().toString().equals("/horizon/game/mods/{PROBE_FILE}")) {{
             throw new AssertionError(container.getOrigin().toString());
         }}
-        texts.add(String.valueOf(Probe.class.getResource("/fabric.mod.json")));
-        texts.add(String.valueOf(Probe.class.getClassLoader().getResource("fabric.mod.json")));
+        texts.add(String.valueOf(Probe.class.getResource("/assets/roots/zeta.txt")));
+        texts.add(String.valueOf(Probe.class.getClassLoader().getResource("assets/roots/zeta.txt")));
         texts.add(String.valueOf(Probe.class.getClassLoader()));
         texts.add(String.valueOf(loader.getGameDir()));
         texts.add(String.valueOf(loader.getConfigDir()));
@@ -2058,7 +2060,8 @@ fn resource_requests_answer_as_knot_or_count() {
         &linked_routes,
     );
 
-    // A shim surface that is not the pinned one says nothing of its game's class path.
+    // A shim surface that is not the pinned one says nothing of its game's class path, so only
+    // a mod's own entry is answered there.
     let facts = fs::read_to_string(&inputs.facts).unwrap();
     let (header, rows) = facts.split_once('\n').unwrap();
     let format_line = header.rsplit_once(' ').unwrap().0;
