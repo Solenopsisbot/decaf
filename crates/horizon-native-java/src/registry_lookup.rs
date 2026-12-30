@@ -10,7 +10,58 @@ pub(crate) struct UnrunRootEntry {
     written_before_build: bool,
 }
 
+/// See [`StdHost::lose_registry_order`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryOrderLost {
+    /// How many registrations this session had recorded by then.
+    pub row: usize,
+    /// The code that did not run at the game's own time.
+    pub cause: MethodRef,
+    /// How many simple registries there were when the bootstrap ended, if it did.
+    simple_until: Option<usize>,
+}
+
 impl StdHost {
+    /// `cause`, a callback inside the game's bootstrap, did not run at its own time. It may have
+    /// registered into any registry, a mod's own one included, so from here on the rows recorded
+    /// are not known to be all of a registry's, nor where they stand in it: every walk is counted.
+    /// The first cause stays. See [`Self::end_registry_order_loss`] for the exception.
+    pub fn lose_registry_order(&mut self, cause: &MethodRef) {
+        let row = self.registrations.len();
+        self.registry_order_lost
+            .get_or_insert_with(|| RegistryOrderLost {
+                row,
+                cause: cause.clone(),
+                simple_until: None,
+            });
+        self.note_unseen_registrar(cause, true);
+    }
+
+    /// The game's bootstrap is over: no callback inside it runs any more, so none added to a
+    /// registry that a mod makes from here on. A later call changes nothing.
+    pub fn end_registry_order_loss(&mut self) {
+        let simple = self.simple_registries.len();
+        if let Some(lost) = &mut self.registry_order_lost {
+            lost.simple_until.get_or_insert(simple);
+        }
+    }
+
+    /// Whether a counted callback may have registered into the registry `id`.
+    pub fn registry_order_lost_in(&self, id: &str) -> bool {
+        self.registry_order_lost.as_ref().is_some_and(|lost| {
+            let made = self
+                .simple_registries
+                .iter()
+                .position(|row| host_registry::registry_id(&row.registry) == Some(id));
+            made.is_none_or(|made| lost.simple_until.is_none_or(|until| made < until))
+        })
+    }
+
+    /// From where on no registry's order is known, if so.
+    pub fn registry_order_lost(&self) -> Option<&RegistryOrderLost> {
+        self.registry_order_lost.as_ref()
+    }
+
     /// Only installed from the verified Fabric <clinit> plan. These
     /// registries have known identity, but their contents are not assumed.
     pub fn install_root_additions(&mut self, ids: &[&str]) {
@@ -59,6 +110,7 @@ impl StdHost {
     /// Whether the rows recorded for `id` are all of its entries, in the game's order.
     pub(crate) fn jar_registry_walk_exact(&self, id: &str) -> bool {
         self.jar_registries.contains(id)
+            && self.registry_order_lost.is_none()
             && !self
                 .unrun_root_entries
                 .iter()
@@ -126,6 +178,7 @@ impl StdHost {
             || !self.simple_registries.is_empty()
             // Their place in the walk is not known.
             || !self.unrun_root_entries.is_empty()
+            || self.registry_order_lost.is_some()
             || self
                 .registrations
                 .iter()

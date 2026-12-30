@@ -528,12 +528,7 @@ fn loaded_before_mods(side: MixinSide, target: &str) -> bool {
 
 /// The turn at which `Bootstrap.bootStrap()` ends on the client or the server.
 pub fn bootstrap_end(client: bool) -> Option<usize> {
-    let side = if client {
-        MixinSide::Client
-    } else {
-        MixinSide::Server
-    };
-    side_order(side)
+    side_order(side_of(client))
         .get("net/minecraft/server/Bootstrap.bootStrap()V")?
         .turn
 }
@@ -541,15 +536,59 @@ pub fn bootstrap_end(client: bool) -> Option<usize> {
 /// Whether the static initializer of the game class `owner` has ended when a callback of `turn`
 /// runs, so that using the class there initializes nothing the bootstrap would have later.
 pub fn bootstrap_initialized(client: bool, owner: &str, turn: usize) -> bool {
-    let side = if client {
-        MixinSide::Client
-    } else {
-        MixinSide::Server
-    };
-    side_order(side)
+    side_order(side_of(client))
         .get(owner)
         .and_then(|point| point.turn)
         .is_some_and(|ended| ended <= turn)
+}
+
+/// Whether the side's bootstrap ends the static initializer of the game class `owner` at all, at one
+/// time or at several.
+pub fn bootstrap_reaches(client: bool, owner: &str) -> bool {
+    side_order(side_of(client)).contains_key(owner)
+}
+
+/// Every static `()V` method the side's bootstrap ends, as `<class>.<name>`.
+pub fn bootstrap_methods(client: bool) -> Vec<String> {
+    side_order(side_of(client))
+        .keys()
+        .filter_map(|point| Some(point.strip_suffix("()V")?.to_owned()))
+        .collect()
+}
+
+/// Whether a callback that Mixin itself selected, into `target` at `at`, is one the pass has to
+/// answer for: it runs in the bootstrap, or the pass counts it because it may ([`decide`]). An
+/// embedder asks this of a callback [`plan_selected_bootstrap_injectors`] did not name: the plan
+/// reads the annotations alone, and a refmap can give them other names.
+///
+/// `target.name` is `*` for a selector that may name any method. A static method, which each of
+/// these points is, takes a static handler alone.
+pub fn bootstrap_callback(
+    client: bool,
+    target: &MethodRef,
+    at: &str,
+    static_handler: bool,
+) -> bool {
+    let order = side_order(side_of(client));
+    if target.name == "*" {
+        let inside = |point: &&str| {
+            let class = point.split_once('.').map_or(*point, |(class, _)| class);
+            class == target.owner
+        };
+        return static_handler && (at == "TAIL" || order.keys().any(|point| inside(&point)));
+    }
+    let mut plan = MixinInjectionPlan::inject_at_return(target.clone(), target.clone());
+    plan.at = at.to_owned();
+    let hook_site = crate::hook_shapes::game_hook_site_at(target, at).is_some();
+    decide(order, &plan, false, static_handler, hook_site) != Decision::NotOurs
+}
+
+fn side_of(client: bool) -> MixinSide {
+    if client {
+        MixinSide::Client
+    } else {
+        MixinSide::Server
+    }
 }
 
 /// Whether a registration into `registry` by a callback of `turn` finds the rows the game has
@@ -560,15 +599,10 @@ pub fn bootstrap_initialized(client: bool, owner: &str, turn: usize) -> bool {
 /// (its private `register` is the only code of either jar that registers there). Every other one
 /// may still be filled later. From `BuiltInRegistries.freeze()` on none is known (see the pass).
 pub fn bootstrap_registration_exact(client: bool, registry: &str, turn: usize) -> bool {
-    let side = if client {
-        MixinSide::Client
-    } else {
-        MixinSide::Server
-    };
     !registry.starts_with("minecraft:")
         || registry == "minecraft:data_component_type"
             && bootstrap_initialized(client, "net/minecraft/core/component/DataComponents", turn)
-            && freeze_turn(side).is_some_and(|freeze| turn < freeze)
+            && freeze_turn(side_of(client)).is_some_and(|freeze| turn < freeze)
 }
 
 fn run_bootstrap(
@@ -614,6 +648,7 @@ fn run_bootstrap(
         host.unknown_host_calls
             .count(callback_count(&entry.plan.target));
         host.set_file_epoch(&entry.plan.callback, OperandTier::Other);
+        host.lose_registry_order(&entry.plan.callback);
         host.bootstrap_callbacks_left.push(entry.plan);
     }
     // The global finish order; stable, so one class's callbacks keep Mixin's apply order and one
@@ -664,6 +699,7 @@ fn run_bootstrap(
                 // w1220 P5 review (P1-1): the rest of the callback did not run.
                 unit.host
                     .set_file_epoch(&entry.plan.callback, OperandTier::Other);
+                unit.host.lose_registry_order(&entry.plan.callback);
             } else {
                 return vec![format!("{site}: {error}")];
             }
@@ -676,6 +712,7 @@ fn run_bootstrap(
             // w1220 P5 review (P1-1): which game it is decides what ran; not modelled.
             unit.host
                 .set_file_epoch(&entry.plan.callback, OperandTier::Other);
+            unit.host.lose_registry_order(&entry.plan.callback);
         }
     }
     Vec::new()
@@ -699,10 +736,12 @@ fn callback_count(target: &MethodRef) -> String {
 impl StdHost {
     /// Count a callback of [`plan_selected_bootstrap_injectors`] the embedder does not run at the
     /// game's own time, as the pass counts one, and answer the key. Its file effects are unknown
-    /// too: the embedder marks the files where the callback would have run.
+    /// too: the embedder marks the files where the callback would have run. The order and the
+    /// contents of every registry are unknown from here on ([`Self::lose_registry_order`]).
     pub fn count_bootstrap_callback(&mut self, plan: &MixinInjectionPlan) -> String {
         let key = callback_count(&plan.target);
         self.unknown_host_calls.count(key.clone());
+        self.lose_registry_order(&plan.callback);
         key
     }
 
@@ -859,6 +898,81 @@ mod tests {
         assert_eq!(decided("once", "()V"), Decision::Run(1));
         assert_eq!(decided("twice", "()V"), Decision::Count);
         assert_eq!(decided("elsewhere", "()V"), Decision::Count);
+    }
+
+    /// A callback the plan did not name is the pass's exactly when `decide` would answer for it.
+    #[test]
+    fn a_selected_callback_the_plan_lacks_is_asked_by_its_own_target() {
+        let ours = |owner: &str, name: &str, descriptor: &str, at: &str, handler| {
+            let target = MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            };
+            bootstrap_callback(false, &target, at, handler)
+        };
+        let items = "net/minecraft/world/item/Items";
+        let boot = "net/minecraft/server/Bootstrap";
+        assert!(ours(items, "<clinit>", "", "HEAD", true));
+        assert!(ours(boot, "bootStrap", "", "INVOKE", true));
+        assert!(ours(boot, "bootStrap", "()V", "?", true));
+        assert!(ours(items, "*", "", "HEAD", true));
+        assert!(ours(items, "elsewhere", "", "TAIL", true));
+        // Another overload, another method, and a handler no static method takes.
+        assert!(!ours(boot, "bootStrap", "(I)V", "HEAD", true));
+        assert!(!ours(items, "elsewhere", "", "HEAD", true));
+        assert!(!ours(items, "*", "", "HEAD", false));
+        assert!(!ours("demo/NotReached", "*", "", "HEAD", true));
+        assert!(bootstrap_methods(false).contains(&format!("{boot}.bootStrap")));
+        assert!(bootstrap_reaches(false, items) && !bootstrap_reaches(false, "demo/NotReached"));
+    }
+
+    /// A counted callback may have registered anything: no walk is exact after it, and an entry
+    /// this session saw is still found.
+    #[test]
+    fn no_registry_order_is_known_after_a_counted_callback() {
+        let root = host_registry::root_registry();
+        let mut host = StdHost::new();
+        host.jar_registries.insert("demo:own".into());
+        assert!(host.jar_registry_walk_exact("demo:own"));
+        assert!(host.registry_order_lost().is_none());
+        assert!(StdHost::new().initial_registry_values(&root).is_some());
+
+        let left = plan("<clinit>", "", "TAIL");
+        host.count_bootstrap_callback(&left);
+        assert!(!host.jar_registry_walk_exact("demo:own"));
+        let lost = host.registry_order_lost().unwrap();
+        assert_eq!((lost.row, &lost.cause), (0, &left.callback));
+        let mut host = StdHost::new();
+        host.count_bootstrap_callback(&left);
+        assert!(host.initial_registry_values(&root).is_none());
+    }
+
+    /// It may have added to a registry a mod made before the bootstrap ended, and to none a mod
+    /// makes after it.
+    #[test]
+    fn a_registry_made_after_the_bootstrap_has_no_row_of_a_counted_callback() {
+        let mut host = StdHost::new()
+            .with_real_fabric_selection()
+            .with_strict_unknown_host_calls();
+        let marker = crate::callback_marker::test_token("bootstrap");
+        let mut made = |host: &mut StdHost, id: &str| {
+            let key = crate::host_ids::registry_key_of(id);
+            host.register_simple_registry(&key, &marker).unwrap()
+        };
+        host.count_bootstrap_callback(&plan("<clinit>", "", "TAIL"));
+        // Made by a callback that ran after the count, for one: the counted one can come later.
+        let inside = made(&mut host, "demo:inside");
+        assert!(!host.simple_registry_complete(&inside));
+        host.end_registry_order_loss();
+        let after = made(&mut host, "demo:after");
+        host.end_registry_order_loss();
+        assert!(host.simple_registry_complete(&after));
+        assert!(!host.simple_registry_complete(&inside));
+        assert!(!host.registry_order_lost_in("demo:after"));
+        for id in ["demo:inside", "demo:unknown", "minecraft:item"] {
+            assert!(host.registry_order_lost_in(id), "{id}");
+        }
     }
 
     /// Mixin's name-only selector selects every overload; `()V` selects the one.

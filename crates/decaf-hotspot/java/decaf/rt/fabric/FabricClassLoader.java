@@ -743,11 +743,17 @@ final class FabricClassLoader extends ModClassLoader {
         return weaving != null && weaving.hasExcludedMixins();
     }
 
+    /** A config was added where no weaver reads one. */
+    private volatile boolean lateWithoutWeaver;
+
     @Override
     public void noteLateMixinConfig() {
         if (weaving != null) {
             weaving.noteLateConfig();
-        } else if (decaf.rt.mixin.Counted.isBound()) {
+            return;
+        }
+        lateWithoutWeaver = true;
+        if (decaf.rt.mixin.Counted.isBound()) {
             // Launch started with zero Mixin configs, then code called Mixins.addConfiguration.
             decaf.rt.mixin.Counted.decided(new String[] {"*\tglobal"});
         }
@@ -1263,8 +1269,31 @@ final class FabricClassLoader extends ModClassLoader {
     java.util.List<Weaving.BootstrapCallback> bootstrapCallbacks(String[] asked) {
         var callbacks = weaving == null ? Weaving.leftCallbacks(asked) : weaving.bootstrapCallbacks(asked);
         if (!reselected) return callbacks;
-        return callbacks.stream().map(callback -> new Weaving.BootstrapCallback(true, callback.order(),
+        return callbacks.stream().map(callback -> new Weaving.BootstrapCallback(Weaving.Applies.MAY, callback.order(),
                 callback.hook().left("the Mixin selection is not certain"))).toList();
+    }
+
+    /**
+     * Every callback of the selection that may be in the game's bootstrap
+     * ({@code Weaving.selectedCallbacks}): eight strings each. A last row of blanks but for its
+     * Mixin's place, which has the reason, stands for what cannot be listed.
+     */
+    String[] selectedCallbacks(String[] methods) {
+        var out = new java.util.ArrayList<String>();
+        if (weaving == null) {
+            // Without a config there is no Mixin.
+            return !lateWithoutWeaver ? new String[0]
+                    : new String[]{"", "", "", "", "a Mixin config was added after the selection", "", "", ""};
+        }
+        for (var callback : weaving.selectedCallbacks(java.util.Set.of(methods))) {
+            java.util.Collections.addAll(out, callback.target(), callback.name(), callback.descriptor(), callback.mod(),
+                    callback.mixin(), callback.handler(), callback.handlerDescriptor(),
+                    (callback.tail() ? "tail" : "") + (callback.isStatic() ? " static" : ""));
+        }
+        String unknown = weaving.selectedCallbacksUnknown();
+        if (unknown == null && reselected) unknown = "the Mixin selection is not certain";
+        if (unknown != null) java.util.Collections.addAll(out, "", "", "", "", unknown, "", "", "");
+        return out.toArray(String[]::new);
     }
 
     private java.util.List<Weaving.LaunchHook> settled(java.util.List<Weaving.LaunchHook> hooks) {

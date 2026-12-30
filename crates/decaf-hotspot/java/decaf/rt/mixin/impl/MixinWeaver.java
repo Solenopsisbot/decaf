@@ -1552,21 +1552,65 @@ public final class MixinWeaver implements Weaving {
         Map<String, List<Weaving.LaunchHook>> points = new HashMap<>();
         String[] rows = pluginDecisions();
         List<Weaving.BootstrapCallback> out = new ArrayList<>();
-        for (int at = 0; at + 3 < asked.length; at += 4) {
+        for (int at = 0; at + 4 < asked.length; at += 5) {
             String target = asked[at], method = asked[at + 1], mixin = asked[at + 2], handler = asked[at + 3];
+            String descriptor = asked[at + 4];
             List<Weaving.LaunchHook> hooks = points.computeIfAbsent(target + "#" + method, point ->
                     launchHooks(plugins -> BootstrapTail.plan(target, method, rows, configs, referenceMappers, plugins)));
             boolean unknown = hooks.size() == 1 && hooks.getFirst().mixin().equals("*");
-            boolean applies = unknown || rows == null || BootstrapTail.mayApply(rows, mixin, target);
+            Weaving.Applies applies = Weaving.Applies.MAY;
+            if (!unknown && rows != null) {
+                Set<String> considered = new java.util.HashSet<>(Decisions.asked(mixin));
+                List<String> kept = Decisions.decided(mixin);
+                if (kept != null) for (String name : kept) considered.add(name.replace('/', '.'));
+                applies = BootstrapTail.applies(rows, mixin, target, considered);
+            }
             int order = 0;
             while (order < hooks.size() && !(hooks.get(order).mixin().equals(mixin)
-                    && hooks.get(order).handler().equals(handler))) order++;
+                    && hooks.get(order).handler().equals(handler)
+                    && hooks.get(order).descriptor().equals(descriptor))) order++;
             Weaving.LaunchHook hook = order < hooks.size() ? hooks.get(order)
-                    : new Weaving.LaunchHook("", mixin, handler, "", null,
-                            unknown ? hooks.getFirst().left() : "it is not at the end of " + method);
+                    : new Weaving.LaunchHook("", mixin, handler, descriptor, "", null,
+                            unknown ? hooks.getFirst().left()
+                                    : applies == Weaving.Applies.MISREAD ? "Mixin reads another target than " + target
+                                    : "it is not at the end of " + method);
             out.add(new Weaving.BootstrapCallback(applies, order, hook));
         }
         return out;
+    }
+
+    /** {@link #selectedCallbacks} for {@link #listedRows}. */
+    private List<Weaving.SelectedCallback> listedCallbacks;
+    private String[] listedRows;
+    private String listedUnread;
+
+    @Override
+    public synchronized List<Weaving.SelectedCallback> selectedCallbacks(Set<String> methods) {
+        String[] rows = pluginDecisions();
+        if (rows == null || referenceMappers == null) return List.of();
+        if (listedCallbacks == null || !java.util.Arrays.equals(rows, listedRows)) {
+            List<String> unread = new ArrayList<>();
+            listedCallbacks = BootstrapTail.selected(rows, configs, referenceMappers, methods, unread);
+            listedRows = rows;
+            listedUnread = unread.isEmpty() ? null : unread.getFirst();
+        }
+        return listedCallbacks;
+    }
+
+    @Override
+    public synchronized String selectedCallbacksUnknown() {
+        if (!started || failure != null || referenceMappers == null || !Decisions.installed()) {
+            return "the Mixin selection is not certain";
+        }
+        if (configs.incomplete()) return "a Mixin config cannot be read";
+        try {
+            if (selectedLate || Mixins.getUnvisitedCount() > 0 || selectedConfigCount() != selectedRead) {
+                return "a Mixin config was added after the selection";
+            }
+        } catch (ReflectiveOperationException e) {
+            return "Mixin's configs cannot be read";
+        }
+        return listedUnread;
     }
 
     /**
@@ -1593,7 +1637,7 @@ public final class MixinWeaver implements Weaving {
             unknown = "Mixin's configs cannot be read";
         }
         if (unknown != null) {
-            return List.of(new Weaving.LaunchHook("", "*", "*", "", null, unknown));
+            return List.of(new Weaving.LaunchHook("", "*", "*", "", "", null, unknown));
         }
         return plan.apply(path -> {
             Object config = selected.get(path);

@@ -1328,8 +1328,10 @@ embedded start.
   left. The entrypoints still run, as they did when the callback was only counted, and every count
   stays. This holds even if nothing was refused or counted while the hook ran. A hook runs only on a
   launch the pass already counted, so its failure may come from what Decaf did not do before it: an
-  earlier callback it skipped, a failed `preLaunch` entrypoint, a class the shims lack. It does not
-  show that the game would stop there. A failed `main` hook (above) still stops the launch.
+  earlier callback it skipped, a failed `preLaunch` entrypoint, a class the shims lack. But if the
+  failure is the game's own, no later entrypoint runs there. So the entrypoints' rows are marked
+  hypothetical (fabric.md, `after_failed_bootstrap`), and the failure has its place in launch order.
+  A failed `main` hook (above) still stops the launch.
 
 The report's `bootstrap_tail` lists the hooks at the end, with `ran`, or `left` and why.
 
@@ -1345,12 +1347,21 @@ A `decaf-hotspot run` launch (`FabricConfig::bootstrap_in_jvm`) has no such pass
 the callbacks with their turn in the bootstrap (`plan_selected_bootstrap_injectors`) and initializes
 nothing. Once Mixin has selected, each callback is one of three (`BootstrapCallbacks`):
 
-- **Not applied**: Mixin's settled selection does not apply its Mixin to the target. The game has no
-  such callback, so nothing is counted. The pass could not know this.
+- **Not applied**: Mixin considered this Mixin for this target, by the name the refmap gives it, and
+  does not apply it. The game has no such callback, so nothing is counted. The pass could not know
+  this. The report names each one (`not_applied_callbacks`).
 - **Counted**: as the pass counts one, with the same key. The game folder becomes unknown when the
   pass's effects do.
 - **Due**: it runs in the JVM after the launch class's `main` hooks, in the order of the
   bootstrap's turns, then Mixin's apply order. It is not counted if it is exact.
+
+The list is read from annotations, and Mixin has the last word on what is into what. A target Mixin
+never considered for that Mixin says that the annotations were misread, not that the callback is
+absent: it is counted. The other way round, every injector of every selected Mixin into a game class
+is read with its refmaps (`BootstrapTail.selected`), whatever its kind. One that the bootstrap would
+run and that the list lacks is counted too. So is, once, a config that cannot be listed because it
+was added after the selection. Both are asked again when the bootstrap starts. What a Mixin merges
+into the target without an injector (an `@Overwrite`, its own static initializer) is not counted here.
 
 A callback is due when it is a plain static `@Inject` at `TAIL` (or `RETURN` of a static initializer,
 which has one), takes only the `CallbackInfo` and does not use it, and runs straight through using
@@ -1362,14 +1373,26 @@ counted.
 A due callback is counted after all, with the folder unknown from there on, when:
 
 - a mod uses the game before the bootstrap starts. The target's class may have been initialized
-  there. The count comes before that first use is answered. The callback still runs.
+  there. The count comes before that first use is answered. The callback still runs, for what it does
+  to the mods' own state, and every game answer inside it is counted, but for the list below.
+- an earlier callback, or it itself, uses the game out of the bootstrap's order. That need not cross
+  the bridge: an enum constant, `Class.forName` or a mod's subclass initializes a class silently. So
+  after each callback JVMTI says which game classes are initialized. One whose turn is later, or not
+  known, counts that callback and every one after it.
 - it uses a member that answers otherwise in the half built game (`bridge/bootstrap_window.rs`). The
   models know only the finished game, so inside the bootstrap a short list of members is
   answered: identifiers, keys, data component builders, the registries themselves,
   `Registry.register`, Fabric's registry builder and codecs. A call of any other is counted.
 - it registers into a registry whose earlier rows are not known at its turn. Known are a mod's own
   registries, and the data component types from the end of `DataComponents.<clinit>` to the freeze.
-- it fails. The failure is reported and the entrypoints run, as at the end of the bootstrap.
+- it fails, or one before it did. The game's bootstrap ends there, so nothing of it runs after a
+  failure. The entrypoints run, marked hypothetical, as at the end of the bootstrap.
+
+A counted callback may have registered into any registry. From the first one on no walk of a
+registry is exact, the mods' own registries included, and each is counted
+(`StdHost::lose_registry_order`). A registry that a mod makes after the bootstrap is the exception:
+no callback can have added to it. Positive lookups of an entry that was seen stay answered. The
+report's `registration_order_unknown_from` has the number of rows before that point and the callback.
 
 A callback at the end of `Bootstrap.bootStrap()` that the pass would have run is due as well, and
 `BootstrapTail` runs it. With a second mod in `Bootstrap` it stays counted and runs, as above.

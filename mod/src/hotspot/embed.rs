@@ -593,12 +593,18 @@ pub fn start_prepared(
                 // Then the end of the game's bootstrap, as in `loader::run`.
                 // Its failure does not stop the launch (`fabric::BootstrapTail`).
                 let before = marks();
-                let failure =
-                    fabric::bootstrap_tail_hooks(env, &plan.bootstrap_left)?.run(env, None)?;
-                if let Some(text) = failure {
+                let mut results = Vec::new();
+                fabric::bootstrap_tail_hooks(env, &plan.bootstrap_left)?.run(
+                    env,
+                    None,
+                    &mut results,
+                )?;
+                if let Some(text) = results.iter().find_map(|result| result.failure_text()) {
                     causes.push(failure_cause(hook_exception(&text), before));
                     failures.push(text);
                 }
+                bridge::try_with(|s| s.end_bootstrap_callbacks("the bootstrap ended before it"))
+                    .map_err(|e| format!("{e:?}"))?;
             }
             bridge::try_with(|s| s.note_launch_failures(&failures))
                 .map_err(|e| format!("{e:?}"))?;

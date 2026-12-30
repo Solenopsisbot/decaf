@@ -246,11 +246,13 @@ public interface Weaving {
      * A hook a selected Mixin puts into a launch method Decaf never runs: at the {@code HEAD} of the
      * game's {@code main(String[])}, or at the end of {@code Bootstrap.bootStrap()}. {@code carrier} is a class named {@code name} whose only method is the
      * handler {@code handler} of {@code mod}'s {@code mixin}, unchanged, or null when Decaf
-     * leaves the hook, for the reason {@code left}.
+     * leaves the hook, for the reason {@code left}. {@code descriptor} is the handler's: a Mixin can
+     * have several handlers of one name.
      */
-    record LaunchHook(String mod, String mixin, String handler, String name, byte[] carrier, String left) {
+    record LaunchHook(String mod, String mixin, String handler, String descriptor, String name, byte[] carrier,
+            String left) {
         public LaunchHook left(String why) {
-            return new LaunchHook(mod, mixin, handler, name, null, why);
+            return new LaunchHook(mod, mixin, handler, descriptor, name, null, why);
         }
     }
 
@@ -272,15 +274,22 @@ public interface Weaving {
         return java.util.List.of();
     }
 
-    /**
-     * One callback asked for. {@code applies}: false only when this selection surely does not apply
-     * its Mixin to the target. {@code order}: its place among the hooks at the same point.
-     */
-    record BootstrapCallback(boolean applies, int order, LaunchHook hook) {}
+    /** What the selection says of a callback whose target somebody read from the annotations. */
+    enum Applies {
+        /** Mixin considered this Mixin for this target and does not apply it. */
+        NO,
+        /** It applies, or may. */
+        MAY,
+        /** Mixin never considered this target for this Mixin: the annotations were misread. */
+        MISREAD
+    }
+
+    /** One callback asked for. {@code order}: its place among the hooks at the same point. */
+    record BootstrapCallback(Applies applies, int order, LaunchHook hook) {}
 
     /**
-     * The callbacks {@code asked} (four strings each: target class, method, Mixin, handler) at the
-     * end of static game methods and initializers, in the order asked
+     * The callbacks {@code asked} (five strings each: target class, method, Mixin, handler and its
+     * descriptor) at the end of static game methods and initializers, in the order asked
      * (docs/hotspot/mixin.md, "Callbacks inside the game's bootstrap").
      */
     default java.util.List<BootstrapCallback> bootstrapCallbacks(String[] asked) {
@@ -290,11 +299,35 @@ public interface Weaving {
     /** {@link #bootstrapCallbacks} where nothing is woven. */
     static java.util.List<BootstrapCallback> leftCallbacks(String[] asked) {
         java.util.List<BootstrapCallback> out = new java.util.ArrayList<>();
-        for (int at = 0; at + 3 < asked.length; at += 4) {
-            out.add(new BootstrapCallback(true, 0,
-                    new LaunchHook("", asked[at + 2], asked[at + 3], "", null, "Mixin does not run")));
+        for (int at = 0; at + 4 < asked.length; at += 5) {
+            out.add(new BootstrapCallback(Applies.MAY, 0, new LaunchHook("", asked[at + 2], asked[at + 3],
+                    asked[at + 4], "", null, "Mixin does not run")));
         }
         return out;
+    }
+
+    /**
+     * A callback of the selection itself, whatever its kind: {@code mixin}'s handler goes, or may go,
+     * into the method {@code name} ({@code *}: any) of the game class {@code target}, by every name
+     * its selector has before and after the refmaps. {@code tail}: at a {@code TAIL}.
+     * {@code isStatic}: the handler is static, as a static target needs.
+     */
+    record SelectedCallback(String target, String name, String descriptor, String mod, String mixin, String handler,
+            String handlerDescriptor, boolean tail, boolean isStatic) {}
+
+    /**
+     * Every callback of the selection into a game class that no mod provides, as far as it can be in
+     * the bootstrap: into an initializer, into one of {@code methods} ({@code owner.name}), at the
+     * {@code TAIL} of a static method, or into a method nobody can name. {@link
+     * #selectedCallbacksUnknown} says whether some are missing.
+     */
+    default java.util.List<SelectedCallback> selectedCallbacks(java.util.Set<String> methods) {
+        return java.util.List.of();
+    }
+
+    /** Why {@link #selectedCallbacks} may lack one, or null: a config that Mixin has not read yet. */
+    default String selectedCallbacksUnknown() {
+        return null;
     }
 
     /**

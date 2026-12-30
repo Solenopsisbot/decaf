@@ -163,7 +163,11 @@ impl StdHost {
     }
 
     #[cfg(test)]
-    fn register_simple_registry(&mut self, key: &Value, bootstrap: &Value) -> Option<Value> {
+    pub(crate) fn register_simple_registry(
+        &mut self,
+        key: &Value,
+        bootstrap: &Value,
+    ) -> Option<Value> {
         self.install_simple_registry(
             key,
             bootstrap,
@@ -249,6 +253,7 @@ impl StdHost {
     /// added an entry. After a count only positive observations remain.
     pub(crate) fn simple_registry_complete(&self, value: &Value) -> bool {
         host_registry::registry_id(value)
+            .filter(|id| !self.registry_order_lost_in(id))
             .and_then(|id| self.simple_registry(id))
             .is_some_and(|row| {
                 row.registry == *value

@@ -421,11 +421,18 @@ fn bounded(text: &str) -> String {
 /// The first loaded class of the game's, or of Fabric API's shims, that is initialized or has a
 /// failed initializer. A class that cannot be asked counts as one. An initializer still running
 /// does not: what it does crosses the bridge, or initializes something itself.
-pub(crate) fn game_use(env: &mut JNIEnv, facts: &Facts) -> Option<String> {
-    first_used(&scan(env, Some(facts)))
+///
+/// `placed` says of an initialized class that the game has initialized it by now as well. It is not
+/// asked of one whose initializer failed.
+pub(crate) fn game_use(
+    env: &mut JNIEnv,
+    facts: &Facts,
+    placed: &mut dyn FnMut(&str) -> bool,
+) -> Option<String> {
+    first_used(&scan(env, Some(facts)), placed)
 }
 
-fn first_used(scan: &Scan) -> Option<String> {
+fn first_used(scan: &Scan, placed: &mut dyn FnMut(&str) -> bool) -> Option<String> {
     if !scan.listed() {
         let why = scan.error.as_deref().unwrap_or("a class without a name");
         return Some(format!("initialized classes unread: {why}"));
@@ -434,9 +441,8 @@ fn first_used(scan: &Scan) -> Option<String> {
         if found.status_unread > 0 {
             return Some("a class whose state is unread".into());
         }
-        if let Some(name) = found
-            .initialized
-            .iter()
+        let used = found.initialized.iter().filter(|name| !placed(name));
+        if let Some(name) = used
             .chain(&found.failed)
             .find(|name| crate::bridge::bootstrap_hold::game_owner(name))
         {
@@ -738,22 +744,33 @@ mod tests {
         const INITIALIZED: jint = 7;
         const FAILED: jint = 11;
         let block = "net/minecraft/world/level/block/Block";
-        assert_eq!(first_used(&clean()), None);
-        assert_eq!(first_used(&with(block, Ok(LOADED))), None);
+        let used = |scan: &Scan| first_used(scan, &mut |_| false);
+        assert_eq!(used(&clean()), None);
+        assert_eq!(used(&with(block, Ok(LOADED))), None);
         for status in [Ok(INITIALIZED), Ok(FAILED), Err(21)] {
-            assert!(first_used(&with(block, status)).is_some(), "{status:?}");
+            assert!(used(&with(block, status)).is_some(), "{status:?}");
         }
         let mut shims = clean();
         let mut add = |name: &str| {
             shims.other_shims.add(name.to_owned(), Ok(INITIALIZED));
-            first_used(&shims)
+            used(&shims)
         };
         assert_eq!(add("net/fabricmc/loader/api/FabricLoader"), None);
         assert!(add("net/fabricmc/fabric/api/event/Event").is_some());
         let mut unnamed = clean();
         unnamed.names_unread = 1;
-        assert!(first_used(&unnamed).is_some());
-        assert!(first_used(&Scan::unavailable("no JVMTI".into())).is_some());
+        assert!(used(&unnamed).is_some());
+        assert!(used(&Scan::unavailable("no JVMTI".into())).is_some());
+        // A class the game has initialized by now is no use of its own; a failed one always is.
+        let mut asked = Vec::new();
+        let mut placed = |name: &str| {
+            asked.push(name.to_owned());
+            name == block
+        };
+        assert_eq!(first_used(&with(block, Ok(INITIALIZED)), &mut placed), None);
+        assert!(first_used(&with("net/minecraft/A", Ok(INITIALIZED)), &mut placed).is_some());
+        assert!(first_used(&with(block, Ok(FAILED)), &mut placed).is_some());
+        assert_eq!(asked, [block, "net/minecraft/A"]);
     }
 
     #[test]

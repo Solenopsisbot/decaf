@@ -141,8 +141,8 @@ final class LaunchMain {
                 if (why == null && declaring.size() != 1) why = "several configs list its Mixin";
                 if (why == null) why = problem(target, member.mixin, model, method, annotations, selects);
                 String name = target + "$launch$" + hooks.size();
-                hooks.add(new Weaving.LaunchHook(owner == null ? "" : owner.getKey(), member.mixin, handler, name,
-                        why == null ? carrier(name, model, method) : null, why));
+                hooks.add(new Weaving.LaunchHook(owner == null ? "" : owner.getKey(), member.mixin, handler,
+                        method.methodType().stringValue(), name, why == null ? carrier(name, model, method) : null, why));
                 if (why != null && stop == null) stop = "it runs after " + member.mixin + "#" + handler + ", which does not run";
             }
         }
@@ -154,7 +154,7 @@ final class LaunchMain {
     }
 
     static List<Weaving.LaunchHook> unknown(String why) {
-        return List.of(new Weaving.LaunchHook("", "*", "*", "", null, why));
+        return List.of(new Weaving.LaunchHook("", "*", "*", "", "", null, why));
     }
 
     static String first(String a, String b) {

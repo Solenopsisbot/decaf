@@ -1111,8 +1111,8 @@ public final class Entrypoints {
 
     /**
      * What becomes of each callback {@code asked} ({@code Weaving.bootstrapCallbacks}): four strings
-     * each, its mod, its place at its point, {@code "applies"} or nothing, and why Decaf leaves it,
-     * empty for one {@link #bootstrapCallback} runs.
+     * each, its mod, its place at its point, {@code Weaving.Applies}, and why Decaf leaves it, empty
+     * for one {@link #bootstrapCallback} runs.
      */
     private static String[] bootstrapCallbacks(String[] asked) {
         callbacks = Driver.loader instanceof FabricClassLoader fabric ? fabric.bootstrapCallbacks(asked)
@@ -1120,10 +1120,15 @@ public final class Entrypoints {
         var out = new ArrayList<String>();
         for (var callback : callbacks) {
             var hook = callback.hook();
-            Collections.addAll(out, hook.mod(), Integer.toString(callback.order()), callback.applies() ? "applies" : "",
+            Collections.addAll(out, hook.mod(), Integer.toString(callback.order()), callback.applies().name(),
                     hook.left() == null ? "" : hook.left());
         }
         return out.toArray(String[]::new);
+    }
+
+    /** {@code FabricClassLoader.selectedCallbacks}. */
+    private static String[] selectedCallbacks(String[] methods) {
+        return Driver.loader instanceof FabricClassLoader fabric ? fabric.selectedCallbacks(methods) : new String[0];
     }
 
     /** {@link #launchMain} for {@link #bootstrapCallbacks}. */

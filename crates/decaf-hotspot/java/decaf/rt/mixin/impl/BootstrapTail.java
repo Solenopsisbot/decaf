@@ -183,8 +183,8 @@ final class BootstrapTail {
                 if (why == null && declaring.size() != 1) why = "several configs list its Mixin";
                 if (why == null) why = problem(target, method, mixin, model, handled, annotations, selects);
                 String name = target + "$bootstrap$" + (tail ? "" : (initializer ? "clinit" : method) + "$") + hooks.size();
-                hooks.add(new Weaving.LaunchHook(owner == null ? "" : owner.getKey(), mixin, handler, name,
-                        why == null ? LaunchMain.carrier(name, model, handled) : null, why));
+                hooks.add(new Weaving.LaunchHook(owner == null ? "" : owner.getKey(), mixin, handler,
+                        handled.methodType().stringValue(), name, why == null ? LaunchMain.carrier(name, model, handled) : null, why));
                 if (why != null && stop == null) {
                     stop = "it runs after " + mixin + "#" + handler + ", which does not run";
                 }
@@ -198,20 +198,128 @@ final class BootstrapTail {
     }
 
     /**
-     * Whether {@code mixin} may apply to {@code target}, by the rows of {@code Weaving.pluginDecisions}.
-     * Only Mixin's own settled answer says that it does not.
+     * Whether {@code mixin} may apply to {@code target}, a name read from its annotations, by the rows
+     * of {@code Weaving.pluginDecisions}. {@code considered} are the targets Mixin itself read for the
+     * Mixin, after its refmap: those it asked the config's plugin about and those it kept.
+     *
+     * <p>Only Mixin's own decision about this Mixin and this target says that it does not apply. A
+     * target Mixin never considered was misread here (a refmap gives it another name), and its
+     * absence from the settled targets says nothing.
      */
-    static boolean mayApply(String[] rows, String mixin, String target) {
+    static Weaving.Applies applies(String[] rows, String mixin, String target, Set<String> considered) {
         boolean settled = false;
         for (String row : rows) {
             String[] cells = row.split("\t", -1);
-            if (cells[0].equals("*") || cells[0].equals("?") && cells[1].equals(target)) return true;
+            if (cells[0].equals("*") || cells[0].equals("?") && cells[1].equals(target)) return Weaving.Applies.MAY;
             if (!cells[0].equals(mixin)) continue;
             if (cells[1].equals("0") || LaunchMain.names(cells[2], target)
-                    || cells[1].equals("early") && LaunchMain.names(cells[3], target)) return true;
+                    || cells[1].equals("early") && LaunchMain.names(cells[3], target)) return Weaving.Applies.MAY;
             settled = true;
         }
-        return !settled;
+        if (!settled) return Weaving.Applies.MAY;
+        return considered.contains(target) ? Weaving.Applies.NO : Weaving.Applies.MISREAD;
+    }
+
+    /**
+     * The callbacks of every Mixin that applies, or may, to a game class no mod provides
+     * ({@code Weaving.selectedCallbacks}). The targets are those of {@code rows}, so they are Mixin's
+     * own. An injector's methods are read as written and as every refmap of its configs maps them;
+     * one nobody can read is {@code *}. {@code unread} gets why a Mixin could not be listed.
+     */
+    static List<Weaving.SelectedCallback> selected(String[] rows, Configs configs,
+            Map<String, IReferenceMapper> mappers, Set<String> methods, List<String> unread) {
+        List<Weaving.SelectedCallback> out = new ArrayList<>();
+        Map<String, Boolean> game = new java.util.HashMap<>();
+        for (String row : rows) {
+            String[] cells = row.split("\t", -1);
+            if (cells[0].equals("*") || cells[0].equals("?")) continue;
+            String mixin = cells[0];
+            Set<String> targets = new java.util.LinkedHashSet<>();
+            for (int at = 2; at < cells.length; at++) {
+                for (String target : cells[at].split(",")) {
+                    String name = target.replace('/', '.');
+                    if (name.startsWith("net.minecraft.") && game.computeIfAbsent(name,
+                            type -> Service.owners.owner(type) != Weaving.MOD)) targets.add(name);
+                }
+            }
+            if (targets.isEmpty()) {
+                // Mixin applies it nowhere, or to other classes. Without any target it may be anywhere.
+                if (cells[1].equals("0") && cells[2].equals("-")) unread.add(mixin + " has no readable target");
+                continue;
+            }
+            ClassModel model;
+            try {
+                model = CF.parse(Service.classBytes(mixin));
+            } catch (Exception | LinkageError unreadable) {
+                unread.add(mixin + " cannot be read");
+                continue;
+            }
+            Set<String> declaring = configs.declaring(mixin);
+            var owner = configs.auditMixins.get(mixin);
+            String mod = owner == null ? "" : owner.getKey();
+            for (MethodModel handled : model.methods()) {
+                for (Annotation injector : LaunchMain.annotations(handled)) {
+                    if (!LaunchMain.injector(injector)) continue;
+                    Set<String> selectors = selectors(injector, mixin, declaring, mappers);
+                    boolean tail = atTail(injector);
+                    boolean isStatic = handled.flags().has(AccessFlag.STATIC);
+                    for (String target : targets) {
+                        for (String selector : selectors) {
+                            int at = selector.indexOf('(');
+                            String name = at < 0 ? selector : selector.substring(0, at);
+                            if (!name.equals(INITIALIZER) && !name.equals("*") && !(tail && isStatic)
+                                    && !methods.contains(target + "." + name)) continue;
+                            out.add(new Weaving.SelectedCallback(target, name, at < 0 ? "" : selector.substring(at),
+                                    mod, mixin, handled.methodName().stringValue(),
+                                    handled.methodType().stringValue(), tail, isStatic));
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /** The methods an injector selects, each a name and maybe a descriptor, or {@code *}. */
+    private static Set<String> selectors(Annotation injector, String mixin, Set<String> declaring,
+            Map<String, IReferenceMapper> mappers) {
+        Set<String> out = new java.util.LinkedHashSet<>();
+        List<AnnotationValue> methods = LaunchMain.values(LaunchMain.element(injector, "method"));
+        if (methods.isEmpty() || LaunchMain.element(injector, "target") != null) out.add("*");
+        for (AnnotationValue value : methods) {
+            String raw = LaunchMain.text(value);
+            out.add(selector(raw));
+            for (String path : declaring) {
+                IReferenceMapper mapper = mappers.get(path);
+                out.add(selector(raw == null || mapper == null ? null : mapper.remap(mixin.replace('.', '/'), raw)));
+            }
+            if (declaring.isEmpty()) out.add("*");
+        }
+        return out;
+    }
+
+    /** One selector as a method name with the descriptor it names, if any; {@code *} for one that is no plain name. */
+    private static String selector(String text) {
+        if (text == null) return "*";
+        String plain = text.startsWith("L") && text.indexOf(';') > 0 ? text.substring(text.indexOf(';') + 1) : text;
+        int at = plain.indexOf('(');
+        String name = at < 0 ? plain : plain.substring(0, at);
+        String descriptor = at < 0 ? "" : plain.substring(at);
+        // How often it must match does not change what it names.
+        if (name.endsWith("*") || name.endsWith("+")) name = name.substring(0, name.length() - 1);
+        else if (name.endsWith("}") && name.indexOf('{') > 0) name = name.substring(0, name.indexOf('{'));
+        String known = Configs.selectorName(name);
+        return known.equals("*") ? "*" : known + descriptor;
+    }
+
+    /** Whether an injection point of the injector is a {@code TAIL}, or may be one. */
+    private static boolean atTail(Annotation injector) {
+        for (AnnotationValue point : LaunchMain.values(LaunchMain.element(injector, "at"))) {
+            if (!(point instanceof AnnotationValue.OfAnnotation at)) return true;
+            String value = LaunchMain.text(LaunchMain.element(at.annotation(), "value"));
+            if (value == null || value.equals("TAIL")) return true;
+        }
+        return false;
     }
 
     /** Whether the plugin leaves {@code target}'s bytes alone when Mixin applies to it. */

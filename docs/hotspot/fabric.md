@@ -624,6 +624,17 @@ whether any such row exists. Rows after either failed stage carry
 `hypothetical: true`. Their `returned` flag still records the diagnostic
 call's outcome. Exclude those rows when measuring progress through startup.
 
+A failed callback of the game's bootstrap (mixin.md, "Callbacks inside the game's bootstrap") ends
+the launch between the two. Every row of a later stage then has `after_failed_bootstrap: true` and
+`hypothetical: true`. The top level has `after_failed_bootstrap` as well. The callbacks that ran have rows of
+their own in `bootstrap_results`, in launch order, with `stage: "bootstrap"`, `class` (the Mixin),
+`handler`, `returned` and `counted`. They stand after the last `preLaunch` row and before the first
+later one. `entrypoint_results` has no row for them, so its indexes stay the entrypoints'.
+
+`first_failure` is the first thing in launch order that failed, or null: `stage` (`open`,
+`launch main`, `bootstrap` or an entrypoint's stage), `class`, `reason`, and `returned_before`, how
+many entrypoints returned before it. That number is how far the launch got.
+
 A row also has `jar_left_unfinished_by` when an earlier entrypoint threw while code of this
 entrypoint's jar was on the stack: the indexes of those entrypoints in the same list. That code did
 not run to its end. It may have set a flag before the work that failed, or be a static initializer

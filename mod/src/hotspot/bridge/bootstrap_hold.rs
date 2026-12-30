@@ -267,6 +267,12 @@ impl Backend {
 
     /// The first sign that game code may have run, if any (module docs).
     pub(super) fn game_use(&mut self) -> Option<String> {
+        self.game_use_but(&mut |_| false)
+    }
+
+    /// [`Self::game_use`], but for the initialized classes that `placed` names: the game has
+    /// initialized them by now as well (`bootstrap_window.rs`).
+    pub(super) fn game_use_but(&mut self, placed: &mut dyn FnMut(&str) -> bool) -> Option<String> {
         let [load, differs] = &*signs();
         // Without such code a load runs nothing.
         let load = load.as_ref().filter(|_| self.hold.application_waits);
@@ -295,7 +301,7 @@ impl Backend {
         // Without a JVM no Java runs.
         let vm = vm.as_ref()?;
         match vm.get_env() {
-            Ok(mut env) => crate::hotspot::game_init_trace::game_use(&mut env, &self.facts),
+            Ok(mut env) => crate::hotspot::game_init_trace::game_use(&mut env, &self.facts, placed),
             Err(why) => Some(format!("initialized classes unread: {why}")),
         }
     }

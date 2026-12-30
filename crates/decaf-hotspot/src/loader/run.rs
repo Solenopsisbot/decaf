@@ -709,6 +709,9 @@ pub(crate) fn run<'vm>(
         let mut launch_main = None;
         // Then the end of the game's bootstrap, before the first `main` entrypoint.
         let mut bootstrap_tail = None;
+        // What ran of it, in order, and why the launch class's `main` failed, if it did.
+        let mut bootstrap_results = Vec::new();
+        let mut main_failure = None;
         let callbacks = &mut bootstrap_callbacks;
         // What a mod adds to the loader's own storage runs in its stage, after the declared entries.
         if fabric.is_some() {
@@ -725,6 +728,7 @@ pub(crate) fn run<'vm>(
             if fabric.is_some() && kind != "preLaunch" && launch_main.is_none() {
                 let failure = run_launch_main(env, &mut pre_launch, &mut launch_main)?;
                 if let Some(failure) = failure {
+                    main_failure = Some(failure.clone());
                     failures.push(failure);
                     break;
                 }
@@ -733,11 +737,12 @@ pub(crate) fn run<'vm>(
                     bridge::try_with(|s| s.keep_registry_sync_after_pre_launch())
                         .map_err(|e| format!("{e:?}"))?;
                 }
-                // Its failure does not stop the launch (`fabric::BootstrapTail`).
+                // The game would stop at its failure. The entrypoints run on, and the report says
+                // what they are worth (`first_failure`).
                 let plan = fabric.as_ref();
-                let failed =
+                bootstrap_results =
                     run_bootstrap(env, plan, &mut pre_launch, callbacks, &mut bootstrap_tail)?;
-                failures.extend(failed);
+                failures.extend(bootstrap_results.iter().filter_map(|r| r.failure_text()));
             }
             if let Some(plan) = fabric.as_mut()
                 && stage.replace(kind.clone()).as_ref() != Some(kind)
@@ -827,12 +832,16 @@ pub(crate) fn run<'vm>(
             let failure = run_launch_main(env, &mut pre_launch, &mut launch_main)?;
             if failure.is_none() {
                 let plan = fabric.as_ref();
-                let failed =
+                bootstrap_results =
                     run_bootstrap(env, plan, &mut pre_launch, callbacks, &mut bootstrap_tail)?;
-                failures.extend(failed);
+                failures.extend(bootstrap_results.iter().filter_map(|r| r.failure_text()));
             }
+            main_failure = failure.clone();
             failures.extend(failure);
         }
+        // Each is run or counted by now, unless the launch stopped before the bootstrap.
+        bridge::try_with(|s| s.end_bootstrap_callbacks("the launch did not reach the bootstrap"))
+            .map_err(|e| format!("{e:?}"))?;
         // The game freezes its registries here (`bridge/entity_freeze.rs`).
         failures
             .extend(bridge::try_with(|s| s.freeze_entity_types()).map_err(|e| format!("{e:?}"))?);
@@ -872,6 +881,20 @@ pub(crate) fn run<'vm>(
         // declaration in the same early stage succeeds.
         let mut failed_prelaunch = false;
         let mut after_failed_prelaunch = false;
+        // An exception out of the game's bootstrap ends the launch before any later stage.
+        let failed_bootstrap = bootstrap_results.iter().any(|r| r.failure.is_some());
+        let first_failure = first_failure(
+            booted,
+            &failures,
+            main_failure.as_deref(),
+            &bootstrap_results,
+            entrypoints
+                .iter()
+                .zip(&returned)
+                .map(|((stage, entry), returned)| {
+                    (stage.as_str(), entry.class.as_str(), *returned)
+                }),
+        );
         // Hooks.startClient/startServer invoke main before the side-specific
         // stage. Fabric collects failures across the whole stage, then throws.
         let mut failed_main = false;
@@ -895,7 +918,11 @@ pub(crate) fn run<'vm>(
                 after_failed_main = true;
                 result["after_failed_main"] = true.into();
             }
-            if after_failed_prelaunch || behind_main {
+            let behind_bootstrap = failed_bootstrap && stage != "preLaunch";
+            if behind_bootstrap {
+                result["after_failed_bootstrap"] = true.into();
+            }
+            if after_failed_prelaunch || behind_bootstrap || behind_main {
                 result["hypothetical"] = true.into();
             }
             // Earlier entrypoints that failed inside code of this one's jar. What that code left half
@@ -919,6 +946,8 @@ pub(crate) fn run<'vm>(
         let add_results = |report: &mut serde_json::Value| {
             report["after_failed_prelaunch"] = after_failed_prelaunch.into();
             report["after_failed_main"] = after_failed_main.into();
+            report["after_failed_bootstrap"] = failed_bootstrap.into();
+            report["first_failure"] = first_failure;
             report["entrypoint_results"] = results.into();
             super::report_undrained_client_tasks(report, undrained);
         };
@@ -1089,6 +1118,11 @@ pub(crate) fn run<'vm>(
                 bridge::try_with(|s| bridge::registration_order::walks(s))
                     .map_err(|e| format!("{e:?}"))?
                     .into();
+            // No registry's order or contents is known after this many rows, if so.
+            report["registration_order_unknown_from"] =
+                bridge::try_with(bridge::registration_order::lost)
+                    .map_err(|e| format!("{e:?}"))?
+                    .into();
             report["fabric_boot"] = fabric_boot.into();
             report["nested_entrypoints"] = json!(plan.nested_entrypoints);
             report["mixin_configs"] = json!(plan.configs);
@@ -1098,6 +1132,8 @@ pub(crate) fn run<'vm>(
                 Some(callbacks) => callbacks.report()?,
                 None => serde_json::Value::Null,
             };
+            report["bootstrap_results"] =
+                bootstrap_rows(&bootstrap_results, bootstrap_callbacks.as_ref())?;
             report["bootstrap_tail"] = bootstrap_tail
                 .as_ref()
                 .map(fabric::BootstrapTail::report)
@@ -1207,31 +1243,109 @@ fn run_launch_main(
     Ok(failure)
 }
 
+/// The report's `first_failure`: the first thing in launch order that did not return, and how many
+/// entrypoints returned before it. The order is the game's: Loader's own start with Mixin's
+/// selection, every `preLaunch` entrypoint, the hooks of the launch class's `main`, the callbacks of
+/// the game's bootstrap, then the entrypoints of the later stages. The null value: nothing failed.
+fn first_failure<'a>(
+    booted: bool,
+    failures: &[String],
+    main: Option<&str>,
+    bootstrap: &[fabric::BootstrapResult],
+    entrypoints: impl Iterator<Item = (&'a str, &'a str, bool)>,
+) -> serde_json::Value {
+    let row = |stage: &str, class: &str, returned: usize, why: Option<&str>| {
+        let why = why.map(|text| text.lines().next().unwrap_or_default());
+        json!({"stage": stage, "class": class, "returned_before": returned, "reason": why})
+    };
+    if !booted {
+        return row("open", "", 0, failures.first().map(String::as_str));
+    }
+    let between = || {
+        if let Some(why) = main {
+            return Some(("launch main", String::new(), Some(why.to_owned())));
+        }
+        let failed = bootstrap.iter().find(|result| result.failure.is_some())?;
+        Some(("bootstrap", failed.mixin.clone(), failed.failure_text()))
+    };
+    let mut before = 0;
+    let mut early = true;
+    for (stage, class, returned) in entrypoints {
+        if stage != "preLaunch"
+            && std::mem::take(&mut early)
+            && let Some((stage, class, why)) = between()
+        {
+            return row(stage, &class, before, why.as_deref());
+        }
+        if !returned {
+            let mark = format!("{class}: ");
+            let why = failures.iter().find(|text| text.contains(&mark));
+            return row(stage, class, before, why.map(String::as_str));
+        }
+        before += 1;
+    }
+    match between().filter(|_| early) {
+        Some((stage, class, why)) => row(stage, &class, before, why.as_deref()),
+        None => serde_json::Value::Null,
+    }
+}
+
+/// The report's `bootstrap_results`: a row for each callback of the bootstrap that ran, in launch
+/// order, between the `preLaunch` rows of `entrypoint_results` and the later ones.
+fn bootstrap_rows(
+    results: &[fabric::BootstrapResult],
+    callbacks: Option<&fabric::BootstrapCallbacks>,
+) -> Result<serde_json::Value, String> {
+    let known = callbacks.map(|callbacks| callbacks.report()).transpose()?;
+    let known = known
+        .as_ref()
+        .and_then(|report| report["callbacks"].as_array());
+    let rows = results.iter().map(|result| {
+        let row = known.into_iter().flatten().find(|row| {
+            row["ran"] == true
+                && row["mixin"] == result.mixin.as_str()
+                && row["handler"] == result.handler.as_str()
+        });
+        json!({
+            "stage": "bootstrap",
+            "class": result.mixin,
+            "handler": result.handler,
+            "returned": result.failure.is_none(),
+            // Without a row the interpreter's pass counted it.
+            "counted": row.is_none_or(|row| !row["counted"].is_null()),
+        })
+    });
+    Ok(rows.collect())
+}
+
 /// The game's bootstrap, of which Decaf runs the mods' callbacks: those inside it, then
-/// [`fabric::BootstrapTail`] in the state it leaves, then those the client reaches later. Answers
-/// what failed.
+/// [`fabric::BootstrapTail`] in the state it leaves, then those the client reaches later, up to the
+/// first failure. Answers what ran.
 fn run_bootstrap(
     env: &mut jni::JNIEnv,
     plan: Option<&fabric::Plan>,
     pre_launch: &mut bool,
     callbacks: &mut Option<fabric::BootstrapCallbacks>,
     report: &mut Option<fabric::BootstrapTail>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<fabric::BootstrapResult>, String> {
     enter_pre_launch(env, pre_launch, false)?;
     bridge::try_with(|s| s.begin_bootstrap_callbacks()).map_err(|e| format!("{e:?}"))?;
     horizon_native_java::epoch_ladder::stage("callbacks inside the bootstrap");
-    let mut failures = Vec::new();
+    let mut results = Vec::new();
     if let Some(callbacks) = callbacks {
-        failures.extend(callbacks.run(env, true)?);
+        callbacks.select_again(env)?;
+        callbacks.run(env, true, &mut results)?;
     }
     horizon_native_java::epoch_ladder::stage("the end of the bootstrap");
     let left = plan.map_or(&[][..], |plan| plan.bootstrap_left.as_slice());
     let hooks = report.insert(fabric::bootstrap_tail_hooks(env, left)?);
-    failures.extend(hooks.run(env, callbacks.as_mut())?);
+    hooks.run(env, callbacks.as_mut(), &mut results)?;
     if let Some(callbacks) = callbacks {
-        failures.extend(callbacks.run(env, false)?);
+        callbacks.run(env, false, &mut results)?;
     }
-    Ok(failures)
+    bridge::try_with(|s| s.end_bootstrap_callbacks("the bootstrap ended before it"))
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(results)
 }
 
 /// The CLI has already serialized the host by teardown. Apply the same delta
@@ -1303,6 +1417,61 @@ fn fold_late_events(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod first_failure_tests {
+    use super::*;
+
+    fn callback(mixin: &str, failure: Option<&str>) -> fabric::BootstrapResult {
+        fabric::BootstrapResult {
+            mixin: mixin.into(),
+            handler: "at".into(),
+            failure: failure.map(str::to_owned),
+        }
+    }
+
+    fn first(
+        main: Option<&str>,
+        bootstrap: &[fabric::BootstrapResult],
+        entries: &[(&str, &str, bool)],
+    ) -> (String, String, u64) {
+        let failures = ["main demo.B: broken".to_owned()];
+        let found = first_failure(true, &failures, main, bootstrap, entries.iter().copied());
+        let text = |key: &str| found[key].as_str().unwrap_or("none").to_owned();
+        let before = found["returned_before"].as_u64().unwrap_or(u64::MAX);
+        (text("stage"), text("class"), before)
+    }
+
+    /// The bootstrap's callbacks stand between `preLaunch` and `main`, whatever returned later.
+    #[test]
+    fn a_failed_bootstrap_callback_is_a_failure_in_launch_order() {
+        let ends = [callback("demo.M", None), callback("demo.N", Some("broken"))];
+        let good = [callback("demo.M", None)];
+        let entries = [
+            ("preLaunch", "demo.P", true),
+            ("main", "demo.A", true),
+            ("main", "demo.B", false),
+        ];
+        let row = |stage: &str, class: &str, before| (stage.to_owned(), class.to_owned(), before);
+        assert_eq!(first(None, &ends, &entries), row("bootstrap", "demo.N", 1));
+        assert_eq!(first(None, &good, &entries), row("main", "demo.B", 2));
+        let hook = Some("launch main demo.L#at: broken");
+        assert_eq!(first(hook, &[], &entries), row("launch main", "", 1));
+        // A `preLaunch` failure is earlier than both.
+        let early = [("preLaunch", "demo.P", false), ("main", "demo.A", true)];
+        assert_eq!(first(None, &ends, &early), row("preLaunch", "demo.P", 0));
+        // No later stage: the callback is still one.
+        assert_eq!(
+            first(None, &ends, &entries[..1]),
+            row("bootstrap", "demo.N", 1)
+        );
+        assert_eq!(first(None, &ends, &[]), row("bootstrap", "demo.N", 0));
+        assert_eq!(
+            first(None, &good, &entries[..2]),
+            row("none", "none", u64::MAX)
+        );
+    }
 }
 
 #[cfg(test)]

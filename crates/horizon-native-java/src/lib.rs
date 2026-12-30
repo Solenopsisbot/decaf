@@ -73,7 +73,8 @@ pub use block_use::{
 };
 mod bootstrap_mixins;
 pub use bootstrap_mixins::{
-    BootstrapUnit, PlannedCallback, bootstrap_end, bootstrap_initialized, bootstrap_registration_exact,
+    BootstrapUnit, PlannedCallback, bootstrap_callback, bootstrap_end, bootstrap_initialized,
+    bootstrap_methods, bootstrap_reaches, bootstrap_registration_exact,
     plan_selected_bootstrap_injectors, run_bootstrap_injectors, run_selected_bootstrap_injectors,
 };
 mod boxed;
@@ -442,6 +443,7 @@ mod regex_matcher;
 pub mod registry_attempts;
 mod registry_contents;
 mod registry_lookup;
+pub use registry_lookup::RegistryOrderLost;
 mod registry_paths;
 mod render_math;
 mod schema_flag;
@@ -5317,6 +5319,8 @@ pub struct StdHost {
     root_additions: Vec<String>,
     /// Root entries of a reviewed selection whose class initialization callback did not run here.
     unrun_root_entries: Vec<registry_lookup::UnrunRootEntry>,
+    /// From where on no registry's order, nor that it lacks an entry, is known.
+    registry_order_lost: Option<registry_lookup::RegistryOrderLost>,
     /// Root entries and deferred loaders installed by registerSimple, in
     /// insertion order. Never mix these with a jar registry named minecraft:root.
     simple_registries: Vec<fabric_registry::SimpleRegistry>,
@@ -5905,6 +5909,7 @@ impl StdHost {
             jar_registries: BTreeSet::new(),
             root_additions: Vec::new(),
             unrun_root_entries: Vec::new(),
+            registry_order_lost: None,
             simple_registries: Vec::new(),
             block_entity_holders: Vec::new(),
             root_add_hooks_exposed: false,

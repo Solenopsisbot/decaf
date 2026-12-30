@@ -11,6 +11,10 @@
 //! which has the identity hash. A mod can copy it into a list and register from that, where no
 //! frame shows the loop any more. So every row that the same entrypoint adds after it began a walk
 //! is taken as unordered, and no order is known from then on.
+//!
+//! Neither is any after a counted callback inside the game's bootstrap (`bootstrap_window.rs`): it
+//! may have registered into any registry (`StdHost::lose_registry_order`), but not into one that a
+//! mod makes after the bootstrap. The report has the row from which on that holds.
 use super::*;
 use horizon_native_java::RegistryEntry;
 use std::cell::Cell;
@@ -190,6 +194,7 @@ impl State {
     pub fn registry_order_known(&mut self, registry: &str) -> bool {
         let runs = self.registration_order.runs();
         self.registration_order.walks.is_empty()
+            && !self.backend.host().registry_order_lost_in(registry)
             && order_known(&runs, self.backend.host().registrations(), registry)
     }
 
@@ -197,9 +202,12 @@ impl State {
     /// [`Self::registry_order_known`]: inside an unordered loop the first row alone has a known
     /// place, and which row it is still is not known.
     pub(super) fn registry_walk_known(&mut self, registry: &str) -> bool {
-        let rows = self.backend.host().registrations();
+        let host = self.backend.host();
+        let lost = host.registry_order_lost_in(registry);
+        let rows = host.registrations();
         let order = &self.registration_order;
-        order.walks.is_empty()
+        !lost
+            && order.walks.is_empty()
             && order
                 .rows
                 .keys()
@@ -234,6 +242,16 @@ pub(crate) fn report(state: &mut State) -> (Vec<serde_json::Value>, Vec<serde_js
         })
         .collect();
     (rows, notes)
+}
+
+/// The report's `registration_order_unknown_from`: how many registrations came before no registry's
+/// order was known any more, and the callback that did it.
+pub(crate) fn lost(state: &mut State) -> Option<serde_json::Value> {
+    let lost = state.backend.host().registry_order_lost()?;
+    Some(serde_json::json!({
+        "row": lost.row,
+        "callback": format!("{}#{}{}", lost.cause.owner, lost.cause.name, lost.cause.descriptor),
+    }))
 }
 
 /// The report's walks of the game's maps with no one order. What a mod did with the order it saw,
