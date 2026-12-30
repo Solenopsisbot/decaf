@@ -25724,7 +25724,7 @@ public class LoaderClosed {
     }
     public static void loaderUtilIsClassAvailable() throws Exception {
         Thread t = new Thread(() -> {
-            Thread.currentThread().setContextClassLoader(ClassLoader.getPlatformClassLoader());
+            Thread.currentThread().setContextClassLoader(new ClassLoader() {});
             boolean unused = LoaderUtil.isClassAvailable("oshi.SystemInfo");
         });
         t.start();
@@ -25738,7 +25738,7 @@ public class LoaderClosed {
     }
     public static void serviceLoaderNonModTccl() throws Exception {
         Thread t = new Thread(() -> {
-            Thread.currentThread().setContextClassLoader(ClassLoader.getPlatformClassLoader());
+            Thread.currentThread().setContextClassLoader(new ClassLoader() {});
             ServiceLoader.load(OwnSvc.class).iterator().hasNext();
         });
         t.start();

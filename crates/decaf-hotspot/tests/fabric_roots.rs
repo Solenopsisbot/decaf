@@ -2006,7 +2006,7 @@ fn resource_requests_answer_as_knot_or_count() {
         "src/OwnServiceNonModTccl.java",
         "package probe;\npublic class OwnServiceNonModTccl implements net.fabricmc.api.ModInitializer {\n    \
          public void onInitialize() {\n        Thread t = new Thread(() -> {\n            \
-         Thread.currentThread().setContextClassLoader(ClassLoader.getPlatformClassLoader());\n            \
+         Thread.currentThread().setContextClassLoader(new ClassLoader() {});\n            \
          if (java.util.ServiceLoader.load(OwnSvc.class).iterator().hasNext()) throw new AssertionError(\"returned mod provider\");\n        \
          });\n        t.start();\n        try { t.join(); } catch (InterruptedException e) { throw new AssertionError(e); }\n    }\n}\n",
     ));
@@ -2558,7 +2558,7 @@ fn resource_requests_answer_as_knot_or_count() {
     // B-LN3: 1-arg ServiceLoader.load with a non-mod, null, or child TCCL must count and never
     // return mod providers uncounted.
     for (id, class, has_anon) in [
-        ("zzz_own_svc_nonmod_tccl", "OwnServiceNonModTccl", false),
+        ("zzz_own_svc_nonmod_tccl", "OwnServiceNonModTccl", true),
         ("zzz_own_svc_null_tccl", "OwnServiceNullTccl", false),
         ("zzz_own_svc_child_tccl", "OwnServiceChildTccl", true),
     ] {
