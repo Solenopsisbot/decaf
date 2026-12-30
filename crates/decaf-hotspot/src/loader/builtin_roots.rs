@@ -11,7 +11,7 @@
 //! |---|---|---|
 //! | `fabricloader` | the loader jar on the class path | [`FabricJarKind::Unplaced`] over the pinned jar's own bytes |
 //! | `mixinextras` | `<gameDir>/.fabric/processedMods/mixinextras-0.5.5-<hash>.jar`, `copyToDir`'s copy | [`FabricJarKind::Placed`] over Fabric's own copy, under that name |
-//! | `minecraft` (server) | `versions/26.3/server-26.3.jar`, the bundler's extracted game jar | [`FabricJarKind::NamesOnly`] over a zip of its entry names |
+//! | `minecraft` (server) | `versions/26.3/server-26.3.jar`, the bundler's extracted game jar | [`FabricJarKind::NamesOnly`] over a zip of its entry names, or [`FabricJarKind::GameJar`] over a copy of that jar (`--fabric-server-game-jar`) |
 //! | `minecraft` (client) | the client jar | [`FabricJarKind::NamesOnly`], only with `--fabric-client-version-jar` |
 //! | `java` | `Paths.get(java.home)`, a folder | [`FabricJarKind::JavaHome`]: `findPath` of an absent name |
 //!
@@ -40,6 +40,14 @@
 //! pinned server (route table and shim bytes, `pinnedServerShims`) also holds. Neither step
 //! guesses: a launch on any other game jar is never told 26.3's names.
 //!
+//! **The game jar's bytes.** A server launch may name its game jar, or the `server.jar` that
+//! bundles it (`--fabric-server-game-jar`): the real launch has that jar, and its bytes are what
+//! Fabric answers from. [`copy_game_jar`] takes it only when the game jar in it is the pinned one
+//! by SHA-256, and only where the names root would be attached; the root is then a private copy
+//! of exactly that jar, and `JarRoots` hands out the contents of its data files alone (class
+//! bytes stay counted). Any other jar, and no option at all, leave the names root as it is. The
+//! option changes no answer but this root's.
+//!
 //! **A client launch** has another game jar, and the committed index never answers for it. The
 //! launcher can name that jar (`--fabric-client-version-jar`), which `ClientVersion::read` accepts
 //! only when its bytes are the pinned 26.3 client's (the `client.jar` row of the same facts). Its
@@ -60,8 +68,10 @@
 
 use super::fabric::Refusal;
 use horizon_native_java::{FabricExactJar, FabricExactMod, FabricJarKind};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Seek};
 use std::path::Path;
 
 /// The 26.3 server game jar's entry names (the file's header says how they were taken).
@@ -116,6 +126,66 @@ pub(crate) fn server_game_jar(facts: &crate::facts::Facts) -> Option<&'static st
 const REAL_JAR_WALK: &str =
     "entries 18558 sha256 c7a35aa6a05c49adbfe75da6837d071b43ed293fa78c3b802053776c20fff2ac";
 
+/// Where a bundled `server.jar` holds the 26.3 game jar it extracts and runs.
+const BUNDLED_GAME_JAR: &str = "META-INF/versions/26.3/server-26.3.jar";
+
+/// A bound on what is read of a game jar given by the launcher (the pinned one has 26,652,008
+/// bytes).
+const GAME_JAR_LIMIT: u64 = 64 << 20;
+
+/// Copy to `out` the game jar `input` names, which is that jar itself or the `server.jar` that
+/// bundles it, if its SHA-256 is `expected`. Nothing of it is kept otherwise.
+fn copy_game_jar(input: &Path, out: &Path, expected: &str) -> Result<(), String> {
+    let mut file = fs::File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let copy = |from: &mut dyn Read| -> Result<String, String> {
+        let mut to = fs::File::create_new(out).map_err(|e| format!("{}: {e}", out.display()))?;
+        let mut hash = Sha256::new();
+        let mut from = from.take(GAME_JAR_LIMIT + 1);
+        let mut buffer = vec![0; 1 << 16];
+        let mut length = 0;
+        loop {
+            let n = from
+                .read(&mut buffer)
+                .map_err(|e| format!("{}: {e}", input.display()))?;
+            if n == 0 {
+                break;
+            }
+            length += n as u64;
+            hash.update(&buffer[..n]);
+            std::io::Write::write_all(&mut to, &buffer[..n])
+                .map_err(|e| format!("{}: {e}", out.display()))?;
+        }
+        if length > GAME_JAR_LIMIT {
+            return Err(format!("{}: too large for a game jar", input.display()));
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    };
+    let mut bundled = None;
+    if let Ok(mut jar) = zip::ZipArchive::new(&mut file)
+        && let Ok(mut entry) = jar.by_name(BUNDLED_GAME_JAR)
+    {
+        bundled = Some(copy(&mut entry));
+    }
+    let copied = match bundled {
+        Some(copied) => copied,
+        None => {
+            file.seek(std::io::SeekFrom::Start(0))
+                .map_err(|e| format!("{}: {e}", input.display()))?;
+            copy(&mut file)
+        }
+    };
+    let refused = match copied {
+        Ok(sha256) if sha256 == expected => return Ok(()),
+        Ok(sha256) => format!(
+            "{}: its game jar has SHA-256 {sha256}, not the pinned {expected}",
+            input.display()
+        ),
+        Err(why) => why,
+    };
+    let _ = fs::remove_file(out);
+    Err(refused)
+}
+
 /// The placeholder archive paths of the two roots the presented install does not place. No
 /// uncounted answer prints them (`JarRoots.permits`); they only give the zip file system a path.
 const UNPLACED_LOADER: &str = "/horizon/unplaced/fabric-loader-0.20.1.jar";
@@ -137,6 +207,9 @@ pub(super) struct BuiltinRoots {
     /// `java`'s and, where the game jar is proven, `minecraft`'s
     /// (`StdHost::set_fabric_builtin_roots`).
     pub(super) others: BTreeMap<String, FabricExactJar>,
+    /// What became of the launcher's game jar: `None` without one, `Ok` when `minecraft`'s root
+    /// is its copy, else why it is not.
+    pub(super) server_jar: Option<Result<(), String>>,
 }
 
 impl BuiltinRoots {
@@ -167,7 +240,9 @@ impl BuiltinRoots {
 /// (`ClientVersion::names` and `data`). A server
 /// launch gets the names root only when `game_jar` ([`server_game_jar`] of its facts) is the jar
 /// the index was taken from ([`INDEX_GAME_JAR_SHA256`]); for any other game jar, or an unknown
-/// one, `minecraft` has no root and every root member on it is counted.
+/// one, `minecraft` has no root and every root member on it is counted. `server_jar`
+/// (`--fabric-server-game-jar`) replaces that names root with a copy of the pinned game jar's own
+/// bytes ([`copy_game_jar`]).
 pub(super) fn builtin_roots(
     loader_jar: Option<&Path>,
     mixinextras: Option<&Path>,
@@ -175,6 +250,7 @@ pub(super) fn builtin_roots(
     client: bool,
     game_jar: Option<&str>,
     client_game: Option<(&str, &EntryData)>,
+    server_jar: Option<&Path>,
 ) -> Result<BuiltinRoots, Refusal> {
     let refuse = |e: String| Refusal::at("resolve", format!("built-in container roots: {e}"));
     let mut roots = BuiltinRoots::default();
@@ -214,10 +290,30 @@ pub(super) fn builtin_roots(
             kind: FabricJarKind::JavaHome,
         },
     );
+    let proven = !client && game_jar == Some(INDEX_GAME_JAR_SHA256);
+    if let Some(input) = server_jar {
+        let file = dir.join("builtin-minecraft-26.3-server.jar");
+        let used = if proven {
+            copy_game_jar(input, &file, INDEX_GAME_JAR_SHA256)
+        } else {
+            Err("this launch is not the pinned 26.3 server".to_owned())
+        };
+        if used.is_ok() {
+            roots.others.insert(
+                "minecraft".to_owned(),
+                FabricExactJar {
+                    file: text(&file).map_err(refuse)?,
+                    shown: UNPLACED_GAME.to_owned(),
+                    kind: FabricJarKind::GameJar,
+                },
+            );
+        }
+        roots.server_jar = Some(used);
+    }
     let game = if client {
         client_game.map(|(names, data)| (names, data, UNPLACED_CLIENT_GAME))
     } else {
-        (game_jar == Some(INDEX_GAME_JAR_SHA256)).then_some((
+        (proven && !roots.others.contains_key("minecraft")).then_some((
             SERVER_26_3_ENTRIES,
             &[] as &EntryData,
             UNPLACED_GAME,
@@ -379,6 +475,7 @@ mod tests {
                 client,
                 Some(INDEX_GAME_JAR_SHA256),
                 None,
+                None,
             )
             .unwrap();
             let fabric_loader = &roots.on_exact[0];
@@ -459,7 +556,7 @@ mod tests {
         {
             let out = archives.path().join(i.to_string());
             fs::create_dir(&out).unwrap();
-            let roots = builtin_roots(None, None, &out, false, game_jar, None).unwrap();
+            let roots = builtin_roots(None, None, &out, false, game_jar, None, None).unwrap();
             assert_eq!(
                 roots.others.contains_key("minecraft"),
                 attached,
@@ -476,7 +573,7 @@ mod tests {
         let out = archives.path().join("client");
         fs::create_dir(&out).unwrap();
         let game_jar = Some(INDEX_GAME_JAR_SHA256);
-        let roots = builtin_roots(None, None, &out, true, game_jar, None).unwrap();
+        let roots = builtin_roots(None, None, &out, true, game_jar, None, None).unwrap();
         assert!(!roots.others.contains_key("minecraft"));
     }
 
@@ -491,7 +588,7 @@ mod tests {
             let out = archives.path().join(client.to_string());
             fs::create_dir(&out).unwrap();
             let game = Some((names, &data[..]));
-            let roots = builtin_roots(None, None, &out, client, None, game).unwrap();
+            let roots = builtin_roots(None, None, &out, client, None, game, None).unwrap();
             let Some(jar) = roots.others.get("minecraft") else {
                 assert!(!client);
                 continue;
@@ -524,5 +621,84 @@ mod tests {
         }
         let file = archives.path().join("unlisted.zip");
         assert!(write_names_zip(&file, entries("version.json\n"), &data).is_err());
+    }
+
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zip, bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// The launcher's jar is taken only by the game jar's SHA-256: the jar itself, or the one a
+    /// `server.jar` bundles. Anything else leaves no copy behind.
+    #[test]
+    fn a_game_jar_is_copied_only_by_its_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = zip_of(&[("data/a.json", b"{}"), ("net/A.class", b"class")]);
+        let expected = format!("{:x}", Sha256::digest(&game));
+        let bundle = zip_of(&[("META-INF/x", b"x"), (BUNDLED_GAME_JAR, &game)]);
+        let other = zip_of(&[("data/a.json", b"{ }")]);
+        for (i, (input, taken)) in [
+            (game.clone(), true),
+            (bundle, true),
+            (other.clone(), false),
+            (zip_of(&[(BUNDLED_GAME_JAR, &other)]), false),
+            (b"not a zip".to_vec(), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("in{i}.jar"));
+            let out = dir.path().join(format!("out{i}.jar"));
+            fs::write(&path, input).unwrap();
+            let copied = copy_game_jar(&path, &out, &expected);
+            assert_eq!(copied.is_ok(), taken, "{i}: {copied:?}");
+            assert_eq!(out.exists(), taken, "{i}");
+            if taken {
+                assert_eq!(fs::read(&out).unwrap(), game, "{i}");
+            }
+        }
+        let missing = dir.path().join("missing.jar");
+        assert!(copy_game_jar(&missing, &dir.path().join("none"), &expected).is_err());
+    }
+
+    /// A jar that is not the pinned game jar changes nothing: the names root stays, and the
+    /// launch says why. Off the pinned server the jar is not even read, and there is no root.
+    #[test]
+    fn another_game_jar_leaves_the_names_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("server.jar");
+        fs::write(&input, zip_of(&[("data/a.json", b"{}")])).unwrap();
+        for (i, (client, game_jar, root)) in [
+            (
+                false,
+                Some(INDEX_GAME_JAR_SHA256),
+                Some(FabricJarKind::NamesOnly),
+            ),
+            (false, None, None),
+            (true, Some(INDEX_GAME_JAR_SHA256), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = dir.path().join(i.to_string());
+            fs::create_dir(&out).unwrap();
+            let roots =
+                builtin_roots(None, None, &out, client, game_jar, None, Some(&input)).unwrap();
+            assert_eq!(
+                roots.others.get("minecraft").map(|jar| jar.kind),
+                root,
+                "{i}"
+            );
+            assert!(matches!(roots.server_jar, Some(Err(_))), "{i}");
+            assert!(
+                !out.join("builtin-minecraft-26.3-server.jar").exists(),
+                "{i}"
+            );
+        }
     }
 }

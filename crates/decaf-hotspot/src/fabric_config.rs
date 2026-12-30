@@ -244,6 +244,13 @@ pub(crate) struct FabricConfig {
     pub client_game_cwd: bool,
     pub client_version: Option<ClientVersion>,
     pub install_view: Option<InstallView>,
+    /// `--fabric-server-game-jar`: the game jar of a server launch, or the `server.jar` that
+    /// bundles it, for the contents of its data files through the builtin `minecraft`
+    /// container's root (`loader/builtin_roots.rs`). It changes no rewritten class and no other
+    /// answer, so it is neither part of [`Self::is_empty`] nor of the cache key.
+    pub server_game_jar: Option<std::path::PathBuf>,
+    /// What resolve made of it: `Ok` when the root is its copy, else why not.
+    pub server_game_jar_used: std::sync::OnceLock<Result<(), String>>,
 }
 
 impl FabricConfig {
@@ -418,6 +425,16 @@ impl FabricConfig {
             report["fabric_client_version_input"] = json!({
                 "client_sha256": ClientVersion::JAR, "entry_sha256": ClientVersion::ENTRY
             });
+        }
+        if self.server_game_jar.is_some() {
+            report["fabric_server_game_jar"] = match self.server_game_jar_used.get() {
+                Some(Ok(())) => json!({
+                    "used": true,
+                    "game_jar_sha256": crate::loader::builtin_roots::INDEX_GAME_JAR_SHA256
+                }),
+                Some(Err(why)) => json!({"used": false, "reason": why}),
+                None => json!({"used": false}),
+            };
         }
         if let Some(view) = &self.install_view {
             report["fabric_install_view"] =

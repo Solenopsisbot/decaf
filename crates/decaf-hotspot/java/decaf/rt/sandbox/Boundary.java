@@ -2374,6 +2374,14 @@ public final class Boundary {
             } else if (owner.equals(FileChannels.OWNER)) {
                 // realpack-r19: only the channel the modelled `open` answered (`FileChannels`).
                 return FileChannels.guarded(receiver, name, desc, args, result);
+            } else if (owner.equals("java/nio/channels/SeekableByteChannel")
+                    || owner.equals("java/nio/channels/ReadableByteChannel")
+                    || owner.equals("java/nio/channels/Channel")) {
+                // Only a channel the JDK opened over a jar root (`JarRoots`); any other is counted,
+                // as before. A mod's own channel never gets here (its own method is selected).
+                if (!JarRoots.ownsChannel(receiver)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
             } else if (owner.equals("java/nio/channels/Channels")) {
                 return FileChannels.channels(name, desc, args, result);
             } else if (owner.equals(AsyncFiles.OWNER)) {

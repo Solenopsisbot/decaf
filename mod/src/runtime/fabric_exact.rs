@@ -276,6 +276,12 @@ pub enum FabricJarKind {
     /// `Files.newInputStream` of the client jar's structure sets, whose bytes the launcher copies
     /// from that jar.
     NamesOnly,
+    /// `minecraft` on a server launch given the pinned server game jar's own bytes
+    /// (`--fabric-server-game-jar`): a zip over a private copy of exactly that jar. As
+    /// [`Self::Unplaced`], but `JarRoots` also counts a read of the contents of anything but a data
+    /// file (`data/`, `assets/`, `version.json`, `pack.mcmeta`, the manifest): class bytes stay
+    /// out, Decaf's game being shims.
+    GameJar,
     /// `java`: its one root is the `java.home` folder (`ModDiscoverer.createJavaMod`), a
     /// default-file-system path. Only `findPath` of a plain relative name is answered:
     /// `Optional.empty()` where the JDK install has no such file (refused where it has).
@@ -289,6 +295,7 @@ impl FabricJarKind {
             Self::Placed => "placed",
             Self::Unplaced => "unplaced",
             Self::NamesOnly => "names-only",
+            Self::GameJar => "game-jar",
             Self::JavaHome => "java-home",
         }
     }
@@ -298,6 +305,7 @@ impl FabricJarKind {
             Self::Placed,
             Self::Unplaced,
             Self::NamesOnly,
+            Self::GameJar,
             Self::JavaHome,
         ]
         .into_iter()
@@ -3462,6 +3470,7 @@ mod tests {
             FabricJarKind::Placed,
             FabricJarKind::Unplaced,
             FabricJarKind::NamesOnly,
+            FabricJarKind::GameJar,
             FabricJarKind::JavaHome,
         ] {
             assert_eq!(FabricJarKind::parse(kind.as_str()), Some(kind));

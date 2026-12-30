@@ -203,6 +203,15 @@ fn parse_args() -> Args {
                 }
                 a.fabric_config.client_game_cwd = true;
             }
+            "--fabric-server-game-jar" => match it.next_if(|v| !v.starts_with("--")) {
+                Some(path) if a.fabric_config.server_game_jar.is_none() => {
+                    if let Err(e) = std::fs::File::open(&path) {
+                        a.config_error = Some(format!("--fabric-server-game-jar: {path}: {e}"));
+                    }
+                    a.fabric_config.server_game_jar = Some(path.into());
+                }
+                _ => a.config_error = Some("--fabric-server-game-jar expects one file".into()),
+            },
             "--fabric-client-version-jar" => match it.next_if(|v| !v.starts_with("--")) {
                 Some(path) if a.fabric_config.client_version.is_none() => {
                     match fabric_config::ClientVersion::read(&path) {
@@ -292,6 +301,17 @@ fn parse_args() -> Args {
     {
         a.config_error =
             Some("--fabric-config and --fabric-load-late require Fabric run or ticks without --facts-json".into());
+    }
+    if a.fabric_config.server_game_jar.is_some()
+        && (!matches!(a.cmd.as_str(), "run" | "ticks")
+            || a.kind.starts_with("neoforge")
+            || a.kind == "fabric-client"
+            || a.facts_json)
+    {
+        a.config_error = Some(
+            "--fabric-server-game-jar requires a Fabric server run or ticks without --facts-json"
+                .into(),
+        );
     }
     if a.fabric_config.install_view.is_some() && a.fabric_config.client_version.is_none() {
         // A bad client jar has its own error.

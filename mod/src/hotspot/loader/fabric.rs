@@ -1621,10 +1621,21 @@ fn resolve(
             client,
             game_jar,
             client_game,
+            config.server_game_jar.as_deref(),
         )?
     } else {
         Default::default()
     };
+    if config.server_game_jar.is_some() {
+        let used = builtin_roots
+            .server_jar
+            .clone()
+            .unwrap_or_else(|| Err("the launch hands out no built-in container roots".to_owned()));
+        if let Err(why) = &used {
+            eprintln!("decaf: the game jar's contents stay counted: {why}");
+        }
+        let _ = config.server_game_jar_used.set(used);
+    }
     let install_view = config.install_view.clone().map(|view| {
         let launch: Vec<String> = paths
             .iter()

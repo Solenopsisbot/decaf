@@ -38,7 +38,7 @@ final class Models {
     static final Set<String> JAR_FILES = Set.of(
             "readAllBytes", "readString", "readAllLines", "lines", "newInputStream", "newBufferedReader",
             "exists", "notExists", "isDirectory", "isRegularFile", "isSymbolicLink", "isReadable", "size",
-            "list", "walk", "newDirectoryStream",
+            "list", "walk", "newDirectoryStream", "newByteChannel",
             "write", "writeString", "newOutputStream", "newBufferedWriter", "createFile", "createDirectory",
             "createDirectories", "delete", "deleteIfExists", "copy", "move");
     /**
@@ -286,6 +286,22 @@ final class Models {
             // not hold, stay counted (`JarRoots.permits`).
             if (allowed.contains(name) && JarRoots.onlyOurs(args) && JarRoots.permits(owner, name, args)) {
                 return JarRoots.call(owner, name, desc, args);
+            }
+            // A copy out of a jar root to a missing default path, as the copy of a resource
+            // stream to one (below), under the same conditions (`JarRoots.copySource`).
+            if (name.equals("copy")
+                    && desc.equals("(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;")
+                    && ModThreads.onDispatchOutsideTask()
+                    && args[1] instanceof Path target && target.getClass() == DEFAULT_PATH
+                    && args[2] instanceof CopyOption[] options && options.length == 0) {
+                byte[] bytes = JarRoots.copySource(args[0]);
+                String text = pathText(target);
+                if (bytes != null && plainText(text)
+                        && Boundary.model(owner, name,
+                                "(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J",
+                                new String[] {text, Base64.getEncoder().encodeToString(bytes)}) != null) {
+                    return target;
+                }
             }
             if (JarRoots.anyOurs(args)) {
                 return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));

@@ -381,6 +381,13 @@ final class Policy {
                         "position()J" -> Action.GUARD;
                 default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
             };
+            // A channel `Files.newByteChannel` opened over a jar root (`JarRoots.ownsChannel`) is
+            // the JDK's own; any other's members are counted.
+            case "java/nio/channels/SeekableByteChannel", "java/nio/channels/ReadableByteChannel",
+                    "java/nio/channels/Channel" -> switch (name) {
+                case "read", "write", "position", "size", "truncate", "isOpen", "close" -> Action.GUARD;
+                default -> Action.COUNT;
+            };
             case "java/nio/channels/Channels" -> switch (name + type) {
                 case "newReader(Ljava/nio/channels/ReadableByteChannel;Ljava/nio/charset/CharsetDecoder;I)Ljava/io/Reader;",
                         "newWriter(Ljava/nio/channels/WritableByteChannel;Ljava/nio/charset/CharsetEncoder;I)Ljava/io/Writer;",

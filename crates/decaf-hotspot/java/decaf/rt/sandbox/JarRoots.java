@@ -6,10 +6,12 @@ import java.io.InputStream;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Collections;
@@ -73,6 +75,14 @@ import java.util.concurrent.ConcurrentHashMap;
  *     on JDK 25.0.5). Content and size are not the game's: those members are counted too. The one
  *     exception is {@code Files.readString} and {@code Files.newInputStream} of an entry the
  *     launcher filled with the verified client jar's own bytes ({@link #filled}).
+ * <li>{@code game-jar}: {@code minecraft} on a server launch given the pinned game jar's own bytes
+ *     ({@code --fabric-server-game-jar}), a zip file system over a private copy of exactly that
+ *     jar. As {@code unplaced}: the launcher's layout decides where the jar lies. Every name,
+ *     kind, size and byte is the real jar's, but the contents handed out are only those of data
+ *     files ({@link #gameData}): {@code data/}, {@code assets/}, {@code version.json}, {@code
+ *     pack.mcmeta} and the manifest. A class file's bytes, and every other entry's, are counted:
+ *     Decaf runs shims in the game's place, so what a mod reads of the game's own code would not
+ *     describe what it runs against. Times and attributes are counted as over every jar root.
  * <li>{@code java-home}: {@code java}, whose one root is {@code Paths.get(System.getProperty("java.home"))}
  *     ({@code ModDiscoverer.createJavaMod}), a default-file-system directory. Only {@code findPath}
  *     comes here: an absent name answers {@code Optional.empty()}, as Fabric's does; a name the
@@ -104,6 +114,8 @@ public final class JarRoots {
      * for a {@link #WHOLE} read of a {@link #filled} entry.
      */
     private static final Set<FileSystem> NAMES_ONLY = Collections.newSetFromMap(new IdentityHashMap<>());
+    /** Those whose archive is the pinned server game jar's own bytes ({@code game-jar}). */
+    private static final Set<FileSystem> GAME = Collections.newSetFromMap(new IdentityHashMap<>());
     /** The {@code Path} members that print or hand out the archive's own path. */
     private static final Set<String> PLACING = Set.of("toUri", "getFileSystem");
     /**
@@ -112,7 +124,7 @@ public final class JarRoots {
      */
     private static final Set<String> CONTENT = Set.of(
             "readAllBytes", "readString", "readAllLines", "lines", "newInputStream", "newBufferedReader",
-            "size", "copy", "move");
+            "newByteChannel", "size", "copy", "move");
     /**
      * Those of {@link #CONTENT} that a {@link #filled} entry answers: Moog's Structure Lib reads the
      * game's structure sets with the first, Cristel Lib with the second. Both hand out the entry's
@@ -130,6 +142,12 @@ public final class JarRoots {
     private static final Map<InputStream, Boolean> INPUT_STREAMS = Collections.synchronizedMap(new WeakHashMap<>());
     /** Exact JDK zipfs InputStream runtime classes seen from {@link #call}. */
     private static final Set<Class<?>> INPUT_STREAM_CLASSES = ConcurrentHashMap.newKeySet();
+    /** Channels the JDK opened via {@code Files.newByteChannel} over {@link #FILE_SYSTEMS}. */
+    private static final Map<SeekableByteChannel, Boolean> CHANNELS = Collections.synchronizedMap(new WeakHashMap<>());
+    /** Exact JDK zipfs channel runtime classes seen from {@link #call}. */
+    private static final Set<Class<?>> CHANNEL_CLASSES = ConcurrentHashMap.newKeySet();
+    /** The largest game data file {@link #copySource} hands to a copy out of the jar. */
+    private static final int COPY_LIMIT = 65536;
     /** {@code jdk.nio.zipfs.ZipPath}, once a file system is open. */
     private static volatile Class<?> zipPath;
     /** {@code jdk.nio.zipfs.ZipDirectoryStream}, once one is open. */
@@ -153,10 +171,12 @@ public final class JarRoots {
         FILE_SYSTEMS.clear();
         UNPLACED.clear();
         NAMES_ONLY.clear();
+        GAME.clear();
         ROOTS.clear();
         OriginPaths.reset();
         STREAMS.clear();
         INPUT_STREAMS.clear();
+        CHANNELS.clear();
     }
 
     /**
@@ -170,11 +190,13 @@ public final class JarRoots {
     /**
      * As {@link #answer(String, String, String, String, String)} for a root of the given
      * {@code kind}, the host's {@code FabricJarKind}: {@code placed}, {@code unplaced},
-     * {@code names-only} or {@code java-home} (class comment). The bridge calls this one.
+     * {@code names-only}, {@code game-jar} or {@code java-home} (class comment). The bridge calls
+     * this one.
      */
     public static Object answer(String member, String id, String jar, String shown, String name, String kind) {
         if (kind.equals("java-home")) return javaHome(member, name);
-        if (!kind.equals("placed") && !kind.equals("unplaced") && !kind.equals("names-only")) {
+        if (!kind.equals("placed") && !kind.equals("unplaced") && !kind.equals("names-only")
+                && !kind.equals("game-jar")) {
             throw Bridge.refuse("JarRoots: root kind " + kind);
         }
         List<Path> roots = roots(id, jar, shown, kind);
@@ -236,6 +258,7 @@ public final class JarRoots {
         FILE_SYSTEMS.add(fs);
         if (!kind.equals("placed")) UNPLACED.add(fs);
         if (kind.equals("names-only")) NAMES_ONLY.add(fs);
+        if (kind.equals("game-jar")) GAME.add(fs);
         Path root = fs.getRootDirectories().iterator().next();
         zipPath = root.getClass();
         roots = Collections.singletonList(root);
@@ -292,6 +315,13 @@ public final class JarRoots {
         return type != null && value != null && value.getClass() == type && STREAMS.containsKey(value);
     }
 
+    /** Whether {@code value} is a channel {@link #call} opened over one of our read-only jar roots. */
+    public static boolean ownsChannel(Object value) {
+        return value instanceof SeekableByteChannel channel
+                && CHANNEL_CLASSES.contains(value.getClass())
+                && CHANNELS.containsKey(channel);
+    }
+
     /** Whether {@code value} is an input stream {@link #call} opened over one of our read-only jar roots. */
     public static boolean ownsInputStream(Object value) {
         return value instanceof InputStream
@@ -321,7 +351,8 @@ public final class JarRoots {
      * {@link #ours} ({@link #onlyOurs}), may run as the JDK's own here: not when it prints or hands
      * out the archive's path and an operand lies on an {@code unplaced} or {@code names-only} file
      * system, nor when it reads bytes or a size and an operand lies on a {@code names-only} one
-     * (except a {@link #WHOLE} read of a {@link #filled} entry, whose bytes are the game jar's).
+     * (except a {@link #WHOLE} read of a {@link #filled} entry, whose bytes are the game jar's),
+     * nor when it reads bytes of anything but a data file over the game jar ({@link #gameData}).
      * {@code Models} counts the call then.
      */
     public static boolean permits(String owner, String name, Object[] args) {
@@ -335,6 +366,7 @@ public final class JarRoots {
                 if (placing && UNPLACED.contains(fs)) return false;
                 if (content && NAMES_ONLY.contains(fs)
                         && !(WHOLE.contains(name) && filled((Path) arg))) return false;
+                if (content && GAME.contains(fs) && !name.equals("size") && !gameData((Path) arg)) return false;
             }
         }
         return true;
@@ -351,6 +383,48 @@ public final class JarRoots {
             return Files.size(path) > 0;
         } catch (IOException | RuntimeException absent) {
             return false;
+        }
+    }
+
+    /**
+     * Whether a read of {@code path}, over the game jar, hands out nothing but a data file: the
+     * entry the JDK would open ({@code toRealPath}, the resolution its own reads use, so {@code
+     * ..} and {@code //} cannot name one entry to this check and another to the read) lies under
+     * {@code data/} or {@code assets/}, or is {@code version.json}, {@code pack.mcmeta} or the
+     * manifest, and is no class file. A missing entry passes: the JDK throws its own exception and
+     * hands out no byte. Anything else stays counted.
+     */
+    private static boolean gameData(Path path) {
+        String entry;
+        try {
+            entry = path.toRealPath().toString();
+        } catch (NoSuchFileException absent) {
+            return true;
+        } catch (IOException | RuntimeException unknown) {
+            return false;
+        }
+        if (entry.endsWith(".class")) return false;
+        return entry.startsWith("/data/") || entry.startsWith("/assets/") || entry.equals("/version.json")
+                || entry.equals("/pack.mcmeta") || entry.equals("/META-INF/MANIFEST.MF");
+    }
+
+    /**
+     * The bytes {@code Files.copy(source, target)} writes to a default file-system target, or null
+     * to leave the copy counted: {@code source} must be a regular file of a jar root whose
+     * contents {@link #permits} hands out, no larger than {@link #COPY_LIMIT}. JDK 25's copy
+     * between providers ({@code CopyMoveHelper.copyToForeignTarget}) refuses an existing target
+     * and then streams those bytes into it, so the caller's write of them to a missing target is
+     * the same effect.
+     */
+    public static byte[] copySource(Object source) {
+        if (!ours(source)) return null;
+        Path path = (Path) source;
+        if (!permits("java/nio/file/Files", "copy", new Object[] {path})) return null;
+        try {
+            if (!Files.isRegularFile(path) || Files.size(path) > COPY_LIMIT) return null;
+            return Files.readAllBytes(path);
+        } catch (IOException | RuntimeException unreadable) {
+            return null;
         }
     }
 
@@ -381,6 +455,9 @@ public final class JarRoots {
         } else if (result instanceof InputStream in) {
             INPUT_STREAM_CLASSES.add(in.getClass());
             INPUT_STREAMS.put(in, Boolean.TRUE);
+        } else if (result instanceof SeekableByteChannel channel) {
+            CHANNEL_CLASSES.add(channel.getClass());
+            CHANNELS.put(channel, Boolean.TRUE);
         }
         return result;
     }
