@@ -4001,6 +4001,7 @@ mod tests {
             // M1: the launch's plugin decisions (mixin and target names) and their generation.
             "launch_mixin_decisions",
             "launch_mixin_generation",
+            "play_started",
         ];
         let debug = format!("{:#?}", StdHost::new());
         let fields: BTreeSet<&str> = debug

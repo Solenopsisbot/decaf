@@ -19,7 +19,7 @@ use super::*;
 const BLOCK: &str = "Lnet/minecraft/world/level/block/Block;";
 const AS_ITEM: &str = "()Lnet/minecraft/world/item/Item;";
 /// `BlockItem` and every class of 26.3 that extends it.
-const BLOCK_ITEMS: [&str; 10] = [
+pub(crate) const BLOCK_ITEMS: [&str; 10] = [
     "net/minecraft/world/item/BannerItem",
     "net/minecraft/world/item/BlockItem",
     "net/minecraft/world/item/DoubleHighBlockItem",

@@ -5563,6 +5563,9 @@ pub struct StdHost {
     /// callback receives (server, level, player, NeoForge event object) can
     /// answer from it. `None` outside [`NativeJar::run_game_listener`].
     game_event: Option<Box<events::EventFiring>>,
+    /// Latched `true` once any play/server event firing has been installed, so startup-only
+    /// `Level`/`ServerLevel` Mixin exemptions never re-open after a firing ends.
+    pub(crate) play_started: bool,
     /// Block positions answered and not counted yet (`facade_block_position.rs`).
     block_position_reads: usize,
     /// Identity of the last play login seen by this host. Clones of one JOIN share a token.
@@ -5987,6 +5990,7 @@ impl StdHost {
             next_shape_extraction: 0,
             retained_shape_probes: false,
             game_event: None,
+            play_started: false,
             block_position_reads: 0,
             last_client_join: None,
             client: client_surface::ClientState::default(),
