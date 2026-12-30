@@ -124,6 +124,7 @@ mod enum_value_of;
 mod equipment_assets;
 pub mod events;
 mod executors;
+mod fabric_api_0_168_0_26_3;
 mod fabric_api_slice2;
 mod fabric_biome_modifications;
 mod fabric_block_api;
@@ -5201,9 +5202,6 @@ pub struct StdHost {
     /// Whether a counted call has handed the mod a real value whose content is not the reference
     /// launch's ([`Self::note_counted_value`]). Its name alone does not say so.
     counted_value_answered: bool,
-    /// The mod's item whose constructor runs next, and what of its class a known Mixin on
-    /// `Item.<init>` treats apart ([`Self::offer_item_classes`]).
-    item_under_construction: Option<item_constructors::UnderConstruction>,
     /// Whether a counted member has handed out a `BlockBehaviour$Properties` that is not a
     /// builder's own chain (`BlockBehaviour.properties()`, a Mixin's accessor, a field read), or
     /// a builder's own field was accessed directly. It may be a block's live builder, which a jar
@@ -5568,6 +5566,9 @@ pub struct StdHost {
     /// callback receives (server, level, player, NeoForge event object) can
     /// answer from it. `None` outside [`NativeJar::run_game_listener`].
     game_event: Option<Box<events::EventFiring>>,
+    /// Latched `true` once any play/server event firing has been installed, so startup-only
+    /// `Level`/`ServerLevel` Mixin exemptions never re-open after a firing ends.
+    pub(crate) play_started: bool,
     /// Block positions answered and not counted yet (`facade_block_position.rs`).
     block_position_reads: usize,
     /// Identity of the last play login seen by this host. Clones of one JOIN share a token.
@@ -5847,7 +5848,6 @@ impl StdHost {
             food_inputs: Default::default(),
             counted_numeric_answered: false,
             counted_value_answered: false,
-            item_under_construction: None,
             block_properties_exposed: false,
             block_properties_exposed_at: 0,
             derived_ended: Default::default(),
@@ -5993,6 +5993,7 @@ impl StdHost {
             next_shape_extraction: 0,
             retained_shape_probes: false,
             game_event: None,
+            play_started: false,
             block_position_reads: 0,
             last_client_join: None,
             client: client_surface::ClientState::default(),
@@ -37137,30 +37138,21 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         }
         self.calls += 1;
         self.host.unknown_operand_call(r)?;
-        // 26.3's two setters are one field store and `return this` (javap), whatever the codec is.
-        // So the codec is counted and forgotten, and the call answers its receiver, unless a Mixin
-        // may be in it. Only a bridge site's receiver is known to be the real builder.
-        // The old codec can no longer answer a later build.
-        let mut fluent = false;
+        // A counted codec placeholder may have been `null` in the real game (or come from a
+        // method invoked on a `null` receiver that would throw NPE), so never assume non-null
+        // presence and never return the live builder as a fluent result.
+        let _ = prepared_site;
         if ContentBuilderEvent::is_codec_setter(r)
             && let Some(Value::Host(handle)) = receiver
             && handle.kind() == HostKind::JarObject
             && handle.class() == Some(r.owner.as_str())
         {
-            let present = args
-                .first()
-                .and_then(unknown_value_call)
-                .is_some_and(|source| ContentBuilderEvent::present_codec(&source));
             self.host
                 .note_content_builder(ContentBuilderEvent::CountedCodec {
                     builder: handle.key().to_owned(),
                     network: r.name == "networkSynchronized",
-                    present,
+                    present: false,
                 });
-            fluent = prepared_site
-                && !self.classes.contains_key(&r.owner)
-                && !self.linked.contains_key(&r.owner)
-                && !self.mixed_for_proof(&r.owner);
         }
         if matches!(
             r.owner.as_str(),
@@ -37181,9 +37173,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         if self.io_refuses_counted_primitive(r, receiver) {
             return Err(NativeError::UnknownValueUsed { call: r.clone() });
         }
-        if fluent && let Some(receiver) = receiver {
-            stack.push(receiver.clone());
-        } else if return_desc(&r.descriptor) != "V" {
+        if return_desc(&r.descriptor) != "V" {
             stack.push(if return_desc(&r.descriptor).starts_with(['L', '[']) {
                 reachable_taint::with_builder_alias(unknown_value(r), alias)
             } else {

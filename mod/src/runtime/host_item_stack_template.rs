@@ -227,6 +227,10 @@ pub(crate) fn instance_call(
                     host.recipes.templates.remove(&key);
                     return None;
                 };
+                if fabric && !host.item_holder_kept() {
+                    host.recipes.templates.remove(&key);
+                    return None;
+                }
                 (item_id, count, patch, patch_arg.clone())
             }
             "(Lnet/minecraft/world/item/Item;)V"
@@ -274,7 +278,7 @@ pub(crate) fn instance_call(
                     host.recipes.templates.remove(&key);
                     return None;
                 };
-                if item_only && fabric && !host.item_holder_known(item_arg, &item_id) {
+                if fabric && !host.item_holder_known(item_arg, &item_id) {
                     host.recipes.templates.remove(&key);
                     return None;
                 }
@@ -462,7 +466,6 @@ mod tests {
     use super::*;
     use crate::runtime::{ClassFile, GameMixins, Selection};
     use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Arc;
 
     const ITEM_ONLY: &str = "(Lnet/minecraft/world/item/Item;)V";
     const REGISTRY: &str = "net/minecraft/core/MappedRegistry";
@@ -799,13 +802,124 @@ mod tests {
         for (name, target, _, kept) in &cases {
             assert_eq!(answers(select(name, target)), *kept, "{name}");
         }
-        // The same constructor handler, once its file is one that was read.
-        let mut read = select("Constructor", item);
-        read.replace_mixins(|_, mixin| {
-            let mut mixin = (**mixin).clone();
-            mixin.item_constructor_pinned = true;
-            Some(Arc::new(mixin))
-        });
-        assert!(answers(read));
+    }
+
+    #[test]
+    fn b6_item_stack_template_checks_holder_on_all_overloads_and_refuses_mod_subclasses() {
+        let item = crate::runtime::ITEM_CLASS;
+        let air_item = "net/minecraft/world/item/AirItem";
+        let potion_item = "net/minecraft/world/item/PotionItem";
+        let sources = [
+            (
+                "demo/ItemInit.java",
+                "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; \
+                 import org.spongepowered.asm.mixin.injection.callback.*; \
+                 @Mixin(targets = \"net.minecraft.world.item.Item\") public class ItemInit { \
+                   @Inject(method = \"<init>\", at = @At(\"HEAD\")) private void h(CallbackInfo ci) {} }",
+            ),
+            (
+                "demo/AirHolder.java",
+                "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; \
+                 import org.spongepowered.asm.mixin.injection.callback.*; \
+                 @Mixin(targets = \"net.minecraft.world.item.AirItem\") public class AirHolder { \
+                   @Inject(method = \"builtInRegistryHolder\", at = @At(\"HEAD\"), cancellable = true) private void h(CallbackInfo ci) { ci.cancel(); } }",
+            ),
+            (
+                "demo/PotionHolder.java",
+                "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; \
+                 import org.spongepowered.asm.mixin.injection.callback.*; \
+                 @Mixin(targets = \"net.minecraft.world.item.PotionItem\") public class PotionHolder { \
+                   @Inject(method = \"builtInRegistryHolder\", at = @At(\"HEAD\"), cancellable = true) private void h(CallbackInfo ci) { ci.cancel(); } }",
+            ),
+        ];
+        let Some(classes) = crate::runtime::mixin_handlers::testing::javac("item-template-b6", &sources)
+        else {
+            return;
+        };
+        let classes: BTreeMap<String, ClassFile> = classes
+            .into_iter()
+            .map(|(name, bytes)| (name, ClassFile::parse(&bytes).unwrap()))
+            .collect();
+        let select = |mixins: &[(&str, &str)]| {
+            let rows: BTreeMap<String, BTreeSet<String>> = mixins
+                .iter()
+                .map(|(n, t)| ((*n).to_owned(), [(*t).to_owned()].into()))
+                .collect();
+            Selection::build(&rows, vec![], &|c| classes.get(c))
+        };
+
+        let overloads = |host: &mut StdHost| {
+            let bottle = item_value("GLASS_BOTTLE", host);
+            let holder = item_holder_for_id(host, "minecraft:glass_bottle");
+            [
+                (ITEM_ONLY, vec![bottle.clone()]),
+                (
+                    "(Lnet/minecraft/world/item/Item;I)V",
+                    vec![bottle.clone(), Value::Int(2)],
+                ),
+                (
+                    "(Lnet/minecraft/world/item/Item;Lnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![bottle, empty_patch()],
+                ),
+                (
+                    "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![holder, Value::Int(1), empty_patch()],
+                ),
+            ]
+        };
+
+        // Negative twin: clean selection answers all 4 overloads for vanilla glass_bottle.
+        let mut clean = StdHost::with_counted_history();
+        clean.install_game_mixins(GameMixins::Selected(select(&[]).into()));
+        for (desc, args) in overloads(&mut clean) {
+            let (_, ans, counted) = construct(&mut clean, desc, &args);
+            assert_eq!((ans.unwrap(), counted), (Value::Void, 0), "clean {desc}");
+        }
+
+        // Offending 1: Mixin on Item.<init> must count ALL 4 overloads, not just (Item)V.
+        let mut mixed_init = StdHost::with_counted_history();
+        mixed_init.install_game_mixins(GameMixins::Selected(
+            select(&[("demo/ItemInit", item)]).into(),
+        ));
+        for (desc, args) in overloads(&mut mixed_init) {
+            let (_, _, counted) = construct(&mut mixed_init, desc, &args);
+            assert_eq!(counted, 1, "Item.<init> Mixin must count {desc}");
+        }
+
+        // Offending 2: Mixin on AirItem.builtInRegistryHolder() must count (Holder,int,Patch)V
+        // (and Item overloads since canonical ctor calls Items.AIR.builtInRegistryHolder()).
+        let mut mixed_air = StdHost::with_counted_history();
+        mixed_air.install_game_mixins(GameMixins::Selected(
+            select(&[("demo/AirHolder", air_item)]).into(),
+        ));
+        for (desc, args) in overloads(&mut mixed_air) {
+            let (_, _, counted) = construct(&mut mixed_air, desc, &args);
+            assert_eq!(counted, 1, "AirItem Mixin must count {desc}");
+        }
+
+        // Offending 3: Mixin on PotionItem.builtInRegistryHolder() must count new ItemStackTemplate(potion).
+        let mut mixed_potion = StdHost::with_counted_history();
+        mixed_potion.install_game_mixins(GameMixins::Selected(
+            select(&[("demo/PotionHolder", potion_item)]).into(),
+        ));
+        let potion = item_value("POTION", &mut mixed_potion);
+        let (_, _, counted) = construct(&mut mixed_potion, ITEM_ONLY, &[potion]);
+        assert_eq!(
+            counted, 1,
+            "PotionItem builtInRegistryHolder Mixin must count"
+        );
+
+        // Offending 4: mod Item subclass registered under demo:custom may override
+        // builtInRegistryHolder() and must be counted when passed to ItemStackTemplate(Item).
+        let mut mod_sub = StdHost::with_counted_history();
+        mod_sub.install_game_mixins(GameMixins::Selected(select(&[]).into()));
+        let custom = Value::Host(HostRef::new(HostKind::JarObject, "demo/CustomItem#1"));
+        mod_sub.record_observed_registry("minecraft:item", "demo:custom".into(), custom.clone());
+        let (_, _, counted) = construct(&mut mod_sub, ITEM_ONLY, &[custom]);
+        assert_eq!(counted, 1, "mod Item subclass must count");
+    }
+
+    fn item_value(field: &str, host: &mut StdHost) -> Value {
+        item(field, host)
     }
 }

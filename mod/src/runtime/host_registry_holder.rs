@@ -863,14 +863,35 @@ impl StdHost {
 
     /// [`Self::block_holder_kept`] for `Item`. 26.3's `Item.<init>` stores
     /// `BuiltInRegistries.ITEM.createIntrusiveHolder(this)` in the final field of the same name,
-    /// and `builtInRegistryHolder()` returns it. The constructor handlers `item_constructors.rs`
-    /// pins, each with every class it runs, leave that field alone.
+    /// and `builtInRegistryHolder()` returns it (non-final, so Mixins on `AirItem` or any other
+    /// vanilla `Item` subclass can override it).
     pub(crate) fn item_holder_kept(&self) -> bool {
+        const AIR_ITEM: &str = "net/minecraft/world/item/AirItem";
+        const ITEM_PKG: &str = "net/minecraft/world/item/";
+        const HOLDER_METHOD: &str = "()Lnet/minecraft/core/Holder$Reference;";
+        let none = |_: &str| false;
+        let subclasses_untouched = match self.game_mixins() {
+            crate::runtime::GameMixins::Absent => true,
+            crate::runtime::GameMixins::Pending => false,
+            crate::runtime::GameMixins::Selected(selection) => selection
+                .by_target
+                .keys()
+                .filter(|target| target.starts_with(ITEM_PKG))
+                .all(|target| {
+                    self.game_method_untouched(
+                        target,
+                        "builtInRegistryHolder",
+                        HOLDER_METHOD,
+                        &none,
+                    )
+                }),
+        };
         self.intrusive_holder_kept(
             crate::runtime::ITEM_CLASS,
             "(Lnet/minecraft/world/item/Item$Properties;)V",
-            &|mixin| self.item_constructor_pinned(crate::runtime::ITEM_CLASS, mixin),
-        )
+            &none,
+        ) && self.game_method_untouched(AIR_ITEM, "builtInRegistryHolder", HOLDER_METHOD, &none)
+            && subclasses_untouched
     }
 
     /// Whether `id` is one of the game's own items and this run saw nothing registered as it.
@@ -880,16 +901,21 @@ impl StdHost {
 
     /// Whether [`item_holder_for_id`] of `id`, the id `item` was resolved to, is the reference
     /// `item.builtInRegistryHolder()` answers on Fabric: `item` is one of the game's own items, or
-    /// the very object this run registered last under `id`, and no Mixin changes the field.
+    /// a vanilla `net/minecraft/world/item/*` instance this run registered last under `id` (mod
+    /// `Item` subclasses may override non-final `builtInRegistryHolder()`), and no Mixin changes
+    /// the field or overrides `builtInRegistryHolder()`.
     pub(crate) fn item_holder_known(&self, item: &Value, id: &str) -> bool {
-        let registered = || {
+        let registered_vanilla_class = || {
             let key = crate::runtime::jar_object::object_key(item);
+            let vanilla_item_class = crate::runtime::jar_object::object_class(item)
+                .is_some_and(|class| class.starts_with("net/minecraft/world/item/"));
             key.is_some()
+                && vanilla_item_class
                 && self
                     .observed_registry_entry(ITEM, id)
                     .is_some_and(|entry| crate::runtime::jar_object::object_key(&entry.value) == key)
         };
-        (self.vanilla_item_unreplaced(id) || registered()) && self.item_holder_kept()
+        (self.vanilla_item_unreplaced(id) || registered_vanilla_class()) && self.item_holder_kept()
     }
 
     /// `constructor` is `owner`'s only constructor. `read` names the Mixins whose code there was

@@ -2412,6 +2412,7 @@ impl StdHost {
     pub fn set_game_event_firing(&mut self, firing: Option<EventFiring>) {
         self.count_block_position_reads();
         if let Some(ref firing) = firing {
+            self.play_started = true;
             firing.notify_client_join(self);
             self.note_firing_levels(firing);
         }

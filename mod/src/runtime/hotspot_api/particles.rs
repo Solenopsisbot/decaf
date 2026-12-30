@@ -50,21 +50,63 @@ impl HostContext<'_, '_> {
 /// `unmixed` is the runtime's own index, which is all there is when no launch handed a selection
 /// over.
 fn open(host: &StdHost, unmixed: &dyn Fn(&str) -> bool) -> bool {
-    let made = [FACTORY, FABRIC_SIMPLE_PARTICLE];
+    const STREAM_CODEC: &str = "net/minecraft/network/codec/StreamCodec";
+    const MAP_CODEC: &str = "com/mojang/serialization/MapCodec";
+    let untouched = [FACTORY, FABRIC_SIMPLE_PARTICLE, STREAM_CODEC, MAP_CODEC];
     let built = [PARTICLE_TYPE, SIMPLE_PARTICLE_TYPE];
     // `None` while the selection is pending, incomplete for the class, or no longer the one read.
-    if !made
+    if !untouched
         .iter()
         .all(|class| host.possible_mixins(class).is_some_and(<[_]>::is_empty))
     {
         return false;
     }
     if !matches!(host.game_mixins(), GameMixins::Selected(_)) {
-        return made.iter().chain(&built).all(|class| unmixed(class));
+        return untouched.iter().chain(&built).all(|class| unmixed(class));
     }
+    let none = |_: &str| false;
     built.iter().all(|class| {
         host.target_unedited(class)
-            && host.game_method_untouched(class, "<init>", "(Z)V", &|_| false)
+            && host.game_method_untouched(class, "<init>", "(Z)V", &none)
+            && host.game_method_untouched(class, "overrideLimiter", "()Z", &none)
+            && host.game_method_untouched(
+                class,
+                "codec",
+                "()Lcom/mojang/serialization/MapCodec;",
+                &none,
+            )
+            && host.game_method_untouched(
+                class,
+                "streamCodec",
+                "()Lnet/minecraft/network/codec/StreamCodec;",
+                &none,
+            )
+            && host.game_method_untouched(
+                class,
+                "getType",
+                "()Lnet/minecraft/core/particles/SimpleParticleType;",
+                &none,
+            )
+            && host.game_method_untouched(
+                class,
+                "getType",
+                "()Lnet/minecraft/core/particles/ParticleType;",
+                &none,
+            )
+            && host.possible_mixins(class).is_some_and(|mixins| {
+                mixins.iter().all(|m| {
+                    m.summary.opaque.is_none()
+                        && m.summary.interfaces.is_empty()
+                        && m.initializers
+                            .instance
+                            .as_ref()
+                            .is_some_and(|stores| stores.is_empty())
+                        && m.initializers
+                            .class
+                            .as_ref()
+                            .is_some_and(|stores| stores.is_empty())
+                })
+            })
     })
 }
 
@@ -237,6 +279,56 @@ mod tests {
             SIMPLE_PARTICLE_TYPE,
         ] {
             assert!(!open(&host, &|asked| asked != class), "{class}");
+        }
+    }
+
+    #[test]
+    fn b7_fabric_simple_particle_refuses_mixin_initializers_and_codec_overrides() {
+        const STREAM_CODEC: &str = "net/minecraft/network/codec/StreamCodec";
+        const MAP_CODEC: &str = "com/mojang/serialization/MapCodec";
+        let extra = [(
+            "demo/B7Mixins.java",
+            r#"package demo;
+                import net.minecraft.core.particles.*;
+                import org.spongepowered.asm.mixin.Mixin;
+                import org.spongepowered.asm.mixin.injection.*;
+                import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+                class SideEffect { static Object ping() { return null; } }
+                @Mixin(ParticleType.class) class FieldInit {
+                    private final Object demo$x = SideEffect.ping();
+                }
+                @Mixin(SimpleParticleType.class) class StaticInit {
+                    private static final Object demo$s = SideEffect.ping();
+                }
+                @Mixin(ParticleType.class) class OverrideLimiter {
+                    public boolean overrideLimiter() { return true; }
+                }
+                @Mixin(targets = "net.minecraft.network.codec.StreamCodec") class StreamEdit {
+                    @Inject(method = "unit", at = @At("HEAD")) private static void h(CallbackInfo ci) {}
+                }
+                @Mixin(targets = "com.mojang.serialization.MapCodec") class MapEdit {
+                    @Inject(method = "unit", at = @At("HEAD")) private static void h(CallbackInfo ci) {}
+                }"#,
+        )];
+        let mut all = SOURCES.to_vec();
+        all.extend(extra);
+        let Some(files) = javac("fabric-particles-b7", &all) else {
+            return;
+        };
+        let asked = |_: &str| -> bool { panic!("selection handed over") };
+        let opens = ("demo/Opens", SIMPLE_PARTICLE_TYPE);
+        // Negative twin: pure @Invoker on SimpleParticleType keeps open() == true.
+        assert!(open(&launch(&files, &[opens]), &asked));
+        // Offending cases: non-inert field initializer, non-inert static initializer,
+        // overrideLimiter override, and StreamCodec/MapCodec Mixins must close open().
+        for bad in [
+            ("demo/FieldInit", PARTICLE_TYPE),
+            ("demo/StaticInit", SIMPLE_PARTICLE_TYPE),
+            ("demo/OverrideLimiter", PARTICLE_TYPE),
+            ("demo/StreamEdit", STREAM_CODEC),
+            ("demo/MapEdit", MAP_CODEC),
+        ] {
+            assert!(!open(&launch(&files, &[opens, bad]), &asked), "{bad:?}");
         }
     }
 }
