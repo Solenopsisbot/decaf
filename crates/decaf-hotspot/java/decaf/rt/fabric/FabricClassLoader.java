@@ -501,9 +501,12 @@ final class FabricClassLoader extends ModClassLoader {
 
     /** Whether every selected Mixin on {@code target} is a routed {@link BeaconAccessor}. */
     boolean beaconAccessorsRouted(String target) {
-        if (!BeaconAccessor.TARGET.equals(target)) return false;
-        List<String> onTarget = knownMixins(target);
-        return onTarget != null && beaconAccessorClasses.containsAll(onTarget);
+        if (!BeaconAccessor.TARGET.equals(target) || reselected
+                || gameFileTweaks.enums().containsKey(target)
+                || gameFileTweaks.injected().containsKey(target)
+                || weaving == null || weaving.auditRows() == null
+                || weaving.selectionUncertain(target)) return false;
+        return beaconAccessorClasses.containsAll(mixinsOn(target));
     }
 
     boolean entityOwnerKnown(String owner) {
