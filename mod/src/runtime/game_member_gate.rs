@@ -54,7 +54,7 @@ struct Runs {
     external: Vec<&'static str>,
     classes: Vec<Class>,
     words: Vec<&'static str>,
-    intrusive_first: Vec<(&'static str, &'static str)>,
+    intrusive_first: Vec<(u32, u32)>,
     nodes: Vec<Node>,
     edges: Vec<u32>,
 }
@@ -169,8 +169,17 @@ fn parse(table: &'static str) -> Option<Runs> {
     let intrusive_count = count(&mut lines, "intrusive_first")?;
     let mut intrusive_first = Vec::with_capacity(intrusive_count);
     for _ in 0..intrusive_count {
-        let (owner, desc) = lines.next()?.split_once(' ')?;
-        intrusive_first.push((owner, desc));
+        let mut parts = lines.next()?.split(' ');
+        let class: u32 = parts.next()?.parse().ok()?;
+        let desc: u32 = parts.next()?.parse().ok()?;
+        let field: u32 = parts.next()?.parse().ok()?;
+        if (class as usize) >= classes.len()
+            || (desc as usize) >= words.len()
+            || (field as usize) >= words.len()
+        {
+            return None;
+        }
+        intrusive_first.push((class, desc));
     }
     let total = count(&mut lines, "nodes")?;
     let (mut nodes, mut edges) = (Vec::with_capacity(total), Vec::new());
@@ -325,9 +334,13 @@ impl Runs {
     }
 
     fn is_intrusive_first(&self, owner: &str, descriptor: &str) -> bool {
-        self.intrusive_first
-            .binary_search(&(owner, descriptor))
-            .is_ok()
+        let Some(class) = self.class(owner) else {
+            return false;
+        };
+        let Some(desc) = self.word(descriptor) else {
+            return false;
+        };
+        self.intrusive_first.binary_search(&(class, desc)).is_ok()
     }
 
     fn text(&self, node: &Node) -> String {

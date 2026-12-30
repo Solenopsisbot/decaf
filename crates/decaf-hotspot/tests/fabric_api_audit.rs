@@ -1,7 +1,6 @@
 //! Combined r20 and calls regression tests. Explicit --ignored runs require the pinned inputs.
 //! Distinguish the process trace (including plugin planning), the live file epoch at
 //! JVM open, and attempts by entrypoints after the root is already unknown.
-#![allow(dead_code)]
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -43,6 +42,63 @@ const REGISTRY: &str = "net/fabricmc/fabric/api/event/registry/DynamicRegistries
 const CODEC: &str = "net/minecraft/resources/Identifier#CODECLcom/mojang/serialization/Codec;";
 const SYSTEM: &str = "java/lang/System#setProperties(Ljava/util/Properties;)V";
 const EARLY: &str = "fabric-api-probe"; // after fabric-api-lookup-api-v1, before fabric-biome-api-v1
+const STRICT_EXTRA_CODECS_ID_RESOLVER: &str = "net/minecraft/util/ExtraCodecs#idResolverCodec(Lcom/mojang/serialization/Codec;Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;";
+const STRICT_IDENTIFIER_FROM_NS: &str = "net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;";
+const STRICT_BIOME_FAILURE: &str = concat!(
+    "main net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl: ",
+    "com/mojang/serialization/Codec#dispatch(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;: ",
+    "unknown value from counted host call ",
+    "net/minecraft/util/ExtraCodecs#idResolverCodec(Lcom/mojang/serialization/Codec;Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec; was used"
+);
+const STRICT_MOD_PROTOCOL_FAILURE_SERVER: &str = concat!(
+    "main net.fabricmc.fabric.impl.modprotocol.ModProtocolInit: ",
+    "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type#<init>(Lnet/minecraft/resources/Identifier;)V: ",
+    "host: unknown value from counted host call ",
+    "net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier; was used"
+);
+const STRICT_MOD_PROTOCOL_FAILURE_CLIENT: &str = concat!(
+    "main net.fabricmc.fabric.impl.modprotocol.ModProtocolInit: ",
+    "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type#<init>(Lnet/minecraft/resources/Identifier;)V: ",
+    "unknown value from counted host call ",
+    "net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier; was used"
+);
+
+/// Verify that BOTH exact Fabric API strict-gate failures (`BiomeModifiersImpl` on
+/// `ExtraCodecs#idResolverCodec` and `ModProtocolInit` on `Identifier#fromNamespaceAndPath`)
+/// occurred and were counted in `unknown_host_calls`, strip ONLY those two exact strings (once
+/// each) from `r["failed"]`, and return every remaining failure verbatim (B6 & N-W3).
+fn strip_exact_fabric_api_strict_failures(r: &Value) -> Vec<String> {
+    let calls = r["unknown_host_calls"].as_array().unwrap();
+    for member in [STRICT_EXTRA_CODECS_ID_RESOLVER, STRICT_IDENTIFIER_FROM_NS] {
+        assert!(
+            calls
+                .iter()
+                .any(|row| row[0] == member && row[1].as_u64().unwrap_or(0) >= 1),
+            "expected Fabric API strict-gate count for {member} in unknown_host_calls: {calls:?}"
+        );
+    }
+    let failed = r["failed"].as_array().unwrap();
+    let mut saw_biome = false;
+    let mut saw_proto = false;
+    let mut rest = Vec::new();
+    for entry in failed {
+        let s = entry.as_str().unwrap();
+        if !saw_biome && s == STRICT_BIOME_FAILURE {
+            saw_biome = true;
+        } else if !saw_proto
+            && (s == STRICT_MOD_PROTOCOL_FAILURE_SERVER || s == STRICT_MOD_PROTOCOL_FAILURE_CLIENT)
+        {
+            saw_proto = true;
+        } else {
+            rest.push(s.to_owned());
+        }
+    }
+    assert!(
+        saw_biome && saw_proto,
+        "N-W3: expected BOTH exact Fabric API strict-gate failures (saw_biome={saw_biome}, saw_proto={saw_proto}); got {failed:?}"
+    );
+    rest
+}
 
 struct Inputs {
     api: PathBuf,
@@ -56,7 +112,8 @@ fn minimal() -> bool {
 }
 
 fn biome_attempt() -> &'static str {
-    // Identifier#CODEC (`u`: Identifier.<clinit> calls external DFU Codec) always counts before DynamicRegistries#register.
+    // Under the strict member gate (B3), Identifier.<clinit> is `u`, so BiomeModifiersImpl
+    // always counts Identifier#CODEC before reaching DynamicRegistries#register.
     CODEC
 }
 
@@ -257,82 +314,9 @@ struct Launch {
     first_epoch: String,
 }
 
-/// Fabric API's two `main` entrypoints whose game calls count under the strict B-W3 table:
-/// - `ExtraCodecs#idResolverCodec` (`u`: calls external DFU `Codec` that may call back),
-/// - `Identifier#fromNamespaceAndPath` (`u`: calls external `StringUtils.escapeJava`).
-const STRICT_EXTRA_CODECS_ID_RESOLVER: &str = "net/minecraft/util/ExtraCodecs#idResolverCodec(Lcom/mojang/serialization/Codec;Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;";
-const STRICT_IDENTIFIER_FROM_NS: &str = "net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;";
-
-fn is_strict_gate_fabric_api_failure(msg: &str) -> bool {
-    (msg.starts_with("main net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl: ")
-        && msg.contains(STRICT_EXTRA_CODECS_ID_RESOLVER))
-        || (msg.starts_with("main net.fabricmc.fabric.impl.modprotocol.ModProtocolInit: ")
-            && msg.contains(STRICT_IDENTIFIER_FROM_NS))
-}
-
-/// Filter out only the two Fabric API background `main` failures (whose counts are verified in
-/// `unknown_host_calls`), returning every other failure line in `r["failed"]`.
-fn non_fabric_api_strict_failures(r: &Value) -> Vec<&str> {
-    let failed = r["failed"].as_array().unwrap();
-    let calls = r["unknown_host_calls"].as_array().unwrap();
-    let mut saw_biome = false;
-    let mut saw_proto = false;
-    let mut other = Vec::new();
-    for entry in failed {
-        let s = entry.as_str().unwrap();
-        if s.starts_with(
-            "main net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl: ",
-        ) && s.contains(STRICT_EXTRA_CODECS_ID_RESOLVER)
-        {
-            saw_biome = true;
-        } else if s.starts_with("main net.fabricmc.fabric.impl.modprotocol.ModProtocolInit: ")
-            && s.contains(STRICT_IDENTIFIER_FROM_NS)
-        {
-            saw_proto = true;
-        } else {
-            other.push(s);
-        }
-    }
-    if saw_biome {
-        assert!(
-            calls
-                .iter()
-                .any(|row| row[0] == STRICT_EXTRA_CODECS_ID_RESOLVER
-                    && row[1].as_u64().unwrap_or(0) >= 1),
-            "BiomeModifiersImpl failed without counting ExtraCodecs#idResolverCodec: {calls:?}"
-        );
-    }
-    if saw_proto {
-        assert!(
-            calls
-                .iter()
-                .any(|row| row[0] == STRICT_IDENTIFIER_FROM_NS
-                    && row[1].as_u64().unwrap_or(0) >= 1),
-            "ModProtocolInit failed without counting Identifier#fromNamespaceAndPath: {calls:?}"
-        );
-    }
-    other
-}
-
-/// Assert that `member` (substring or exact key) was counted in `r["unknown_host_calls"]` at least
-/// once.
-fn assert_member_counted(r: &Value, member: &str, context: &str) {
-    let calls = r["unknown_host_calls"].as_array().unwrap();
-    assert!(
-        calls
-            .iter()
-            .any(|row| row[0].as_str().is_some_and(|k| k.contains(member))
-                && row[1].as_u64().unwrap_or(0) >= 1),
-        "{context}: expected counted member `{member}` in {calls:?} (failed={})",
-        r["failed"]
-    );
-}
-
 fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path, kind: &str) -> Launch {
     let result = launch_report(inputs, work, label, api, jar, kind);
-    // Minimal runs stop inside two initializers. Under the strict B-W3 table, Fabric API's
-    // BiomeModifiersImpl (ExtraCodecs#idResolverCodec -> external DFU Codec) and ModProtocolInit
-    // (Identifier#fromNamespaceAndPath -> external StringUtils) also count on full main launches.
+    // Minimal runs stop inside two initializers. Full launches must complete.
     let failed = result.report["failed"].as_array().unwrap();
     if minimal() {
         assert_eq!(
@@ -357,17 +341,33 @@ fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path, kin
             );
         }
     } else if kind == "main,main" {
-        // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils)
-        // count on both main stages instead of registering and throwing duplicates on the second.
-        let other = non_fabric_api_strict_failures(&result.report);
-        assert!(other.is_empty(), "{label}: {other:?}");
-        assert_member_counted(&result.report, STRICT_EXTRA_CODECS_ID_RESOLVER, label);
-        assert_member_counted(&result.report, STRICT_IDENTIFIER_FROM_NS, label);
+        // Under the strict member gate, both `main` passes stop at the exact two Fabric API
+        // strict-gate failures (`BiomeModifiersImpl` -> `ExtraCodecs#idResolverCodec`,
+        // `ModProtocolInit` -> `Identifier#fromNamespaceAndPath`).
+        let proto = STRICT_MOD_PROTOCOL_FAILURE_SERVER;
+        assert_eq!(
+            failed.as_slice(),
+            &[
+                json!(STRICT_BIOME_FAILURE),
+                json!(proto),
+                json!(STRICT_BIOME_FAILURE),
+                json!(proto),
+            ],
+            "{label}"
+        );
+    } else if kind == "preLaunch" {
+        assert!(failed.is_empty(), "{label}: {failed:?}");
     } else {
-        // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils)
-        // count on Fabric API's main entrypoints; no other entrypoint may fail.
-        let other = non_fabric_api_strict_failures(&result.report);
-        assert!(other.is_empty(), "{label}: {other:?}");
+        let proto = if kind == "main-client" {
+            STRICT_MOD_PROTOCOL_FAILURE_CLIENT
+        } else {
+            STRICT_MOD_PROTOCOL_FAILURE_SERVER
+        };
+        assert_eq!(
+            failed.as_slice(),
+            &[json!(STRICT_BIOME_FAILURE), json!(proto)],
+            "{label}: {failed:?}"
+        );
     }
     result
 }
@@ -582,9 +582,8 @@ fn baseline() {
         .to_vec();
     l.assert_epoch_members("baseline", &uncertain, "bootstrap proof incomplete");
     l.assert_epochs(None, &[CLEAR_LOOKUP], Some(("1", biome_attempt())));
-    // Identifier#CODEC (`u`: Identifier.<clinit> calls external DFU Codec) counts before DynamicRegistries#register.
     assert_eq!(l.counted(REGISTRY), 0);
-    assert!(l.counted(CODEC) >= 1, "{}", l.report["unknown_host_calls"]);
+    assert!(l.counted(CODEC) >= 1);
     assert_eq!(l.counted(PROBE), 1);
 }
 
@@ -609,12 +608,7 @@ fn between_lookup_and_biome() {
         );
         l.assert_epochs(None, &[CLEAR_LOOKUP], Some(("2", biome_attempt())));
         assert_eq!(l.counted(PROBE), 1);
-        // Identifier#CODEC (`u`: Identifier.<clinit> calls external DFU Codec) counts in BiomeModifiersImpl.
-        assert!(
-            l.counted(biome_attempt()) >= 1,
-            "{}",
-            l.report["unknown_host_calls"]
-        );
+        assert!(l.counted(biome_attempt()) >= 1);
         l.assert_epoch_members(label, &rest, "before foreign code");
     }
 }
@@ -982,19 +976,25 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
             let (start, mut session) =
                 embed::start_prepared(&mut env, prepared, launch.facts).unwrap();
             let ladder = epoch_ladder::take().unwrap();
-            // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils)
-            // count on Fabric API's main entrypoints under the strict B-W3 table.
-            assert!(
-                start
-                    .failures
-                    .iter()
-                    .all(|f| is_strict_gate_fabric_api_failure(f)
-                        || minimal()
-                            && (f.contains("Identifier#CODEC")
-                                || f.contains("com/mojang/brigadier/Message"))),
-                "{:?}",
-                start.failures
-            );
+            if jars.len() == 2 {
+                if minimal() {
+                    assert_eq!(start.failures.len(), 2, "{:?}", start.failures);
+                    assert!(
+                        start.failures[0]
+                            .contains("Identifier#CODECLcom/mojang/serialization/Codec;")
+                    );
+                    assert!(start.failures[1].contains("com/mojang/brigadier/Message"));
+                } else {
+                    assert_eq!(
+                        start.failures.as_slice(),
+                        &[STRICT_BIOME_FAILURE, STRICT_MOD_PROTOCOL_FAILURE_SERVER],
+                        "{:?}",
+                        start.failures
+                    );
+                }
+            } else {
+                assert!(start.failures.is_empty(), "{:?}", start.failures);
+            }
             eprintln!("ran={} failures={:?}", start.ran, start.failures);
             let counts = session.with_host(|host| host.unknown_host_calls()).unwrap();
             let count = |key: &str| counts.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n);
@@ -1129,9 +1129,8 @@ public final class Check implements net.fabricmc.api.ModInitializer {
         }
         let l = launch_report(&i, w.path(), "indigo", &i.api, &jar, "main-client");
         assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
-        // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils) count in Fabric API main.
         assert!(
-            non_fabric_api_strict_failures(&l.report).is_empty(),
+            strip_exact_fabric_api_strict_failures(&l.report).is_empty(),
             "{}",
             l.report["failed"]
         );
@@ -1189,9 +1188,8 @@ public final class Versions {
     );
     let l = launch_report(&i, w.path(), "versions", &i.api, &jar, "main-client");
     assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
-    // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils) count in Fabric API main.
     assert!(
-        non_fabric_api_strict_failures(&l.report).is_empty(),
+        strip_exact_fabric_api_strict_failures(&l.report).is_empty(),
         "{}",
         l.report["failed"]
     );
@@ -1308,23 +1306,18 @@ fn sync_report(i: &Inputs, work: &Path, jar: &Path, kind: &str, opts: Option<&st
     serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
 }
 
-/// With Fabric API, every entrypoint of `jar` stops at its own block properties/states, before the
-/// map of points of interest is asked for anything it could answer.
+/// With Fabric API, every entrypoint of `jar` stops at its own block's states, before the map of
+/// points of interest is asked for anything it could answer.
 fn stops_at_block_states(r: &Value, entrypoints: usize) {
     const STATES: &str =
         "counted host call net/minecraft/world/level/block/Block#getStateDefinition()";
-    // `BlockBehaviour$Properties#of` is `u` under B-W3 (unbounded/external initializer closure) and counts before Block#getStateDefinition.
-    const PROPS_OF: &str =
-        "counted host call net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()";
     // `PoiHelper.register` given blocks asks them itself, and is counted for them.
     const HELPER: &str = "counted host call net/fabricmc/fabric/api/object/builder/v1/world/poi/PoiHelper#register(Lnet/minecraft/resources/Identifier;II[Lnet/minecraft/world/level/block/Block;)";
-    let failed = non_fabric_api_strict_failures(r);
+    let failed = r["failed"].as_array().unwrap();
     assert_eq!(failed.len(), entrypoints, "{failed:?}");
     for text in failed {
-        assert!(
-            text.contains(STATES) || text.contains(PROPS_OF) || text.contains(HELPER),
-            "{text}"
-        );
+        let text = text.as_str().unwrap();
+        assert!(text.contains(STATES) || text.contains(HELPER), "{failed:?}");
     }
     assert!(
         !r["unknown_host_calls"]
@@ -1419,13 +1412,8 @@ public class Access {
     i.cp = runtime;
     let r = client_report(&i, w.path(), &[&mods[0], &mods[1], &jar]);
     assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
-    // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils) count in Fabric API main.
-    assert_eq!(
-        non_fabric_api_strict_failures(&r).len(),
-        2,
-        "{}",
-        r["failed"]
-    );
+    let failed = strip_exact_fabric_api_strict_failures(&r);
+    assert_eq!(failed.len(), 2, "{}", r["failed"]);
     for field in [
         "net/minecraft/commands/synchronization/ArgumentTypeInfos#BY_CLASSLjava/util/Map;",
         "net/minecraft/client/gui/components/debug/DebugScreenEntries#ENTRIES_BY_IDLjava/util/Map;",
@@ -1439,11 +1427,7 @@ public class Access {
             r["failed"]
         );
         assert!(
-            r["failed"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|e| e.as_str().unwrap().contains(field)),
+            failed.iter().any(|e| e.contains(field)),
             "{}",
             r["failed"]
         );
@@ -1474,7 +1458,7 @@ public class Access {
 /// its strings (javap), so the write returns whatever the map holds. It is counted, never answered
 /// as absent. JourneyMap's real Mixin on the class keeps that, and any other Mixin ends it.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn client_debug_entries_count_identifier_writes() {
     const READ: &str =
         "net/minecraft/client/gui/components/debug/DebugScreenEntries#ENTRIES_BY_IDLjava/util/Map;";
@@ -1571,24 +1555,42 @@ public class Access {
     );
     let accounted = |r: &Value| {
         assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
-        // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts before DebugScreenEntriesAccessor.put runs.
-        assert_member_counted(r, STRICT_IDENTIFIER_FROM_NS, "client_debug_entries");
-        assert_member_counted(r, READ, "client_debug_entries");
-        let failed = non_fabric_api_strict_failures(r);
-        assert!(!failed.is_empty(), "{}", r["failed"]);
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 4, "{}", r["failed"]);
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        // Two from `writes`, one each from `previous` and `readBack`.
+        for call in [json!([READ, 5]), json!([WRITE, 4])] {
+            assert!(calls.contains(&call), "{call}: {}", r["unknown_host_calls"]);
+        }
+        let refused = |text: &str| {
+            failed
+                .iter()
+                .filter(|e| e.as_str().unwrap().contains(text))
+                .count()
+        };
+        let used = |call: &str| format!("unknown value from counted host call {call} was used");
+        assert_eq!(refused(&used(WRITE)), 1, "{}", r["failed"]);
+        let put = "java/util/Map#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+        assert_eq!(
+            refused(&format!("{put}: {}", used(READ))),
+            2,
+            "{}",
+            r["failed"]
+        );
+        let get = "java/util/Map#get(Ljava/lang/Object;)Ljava/lang/Object;";
+        assert_eq!(
+            refused(&format!("{get}: {}", used(READ))),
+            1,
+            "{}",
+            r["failed"]
+        );
     };
     accounted(&client_report(&i, w.path(), &[&sodium, &jar]));
     accounted(&client_report(&i, w.path(), &[&sodium, &pinned, &jar]));
 
     // The plain counted read: every use refuses and no write is counted.
     let refused = |r: &Value| {
-        // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils) count in Fabric API main.
-        assert_eq!(
-            non_fabric_api_strict_failures(r).len(),
-            5,
-            "{}",
-            r["failed"]
-        );
+        assert_eq!(r["failed"].as_array().unwrap().len(), 5, "{}", r["failed"]);
         let calls = r["unknown_host_calls"].as_array().unwrap();
         assert!(
             calls.contains(&json!([READ, 5])),
@@ -1726,7 +1728,6 @@ public class Access {
     i.cp = runtime;
     type Report = fn(&Inputs, &Path, &[&Path]) -> Value;
     let sides: [(&str, Report); 2] = [("server", server_report), ("client", client_report)];
-    let _text = |e: &Value| e.as_str().unwrap().to_owned();
     for (side, report) in sides {
         let r = report(&i, w.path(), &[&creativecore, &jar]);
         assert_eq!(
@@ -1734,8 +1735,7 @@ public class Access {
             "{side}: {}",
             r["failed"]
         );
-        // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils) count in Fabric API main.
-        let failed = non_fabric_api_strict_failures(&r);
+        let failed = strip_exact_fabric_api_strict_failures(&r);
         assert_eq!(failed.len(), 4, "{side}: {}", r["failed"]);
         let calls = r["unknown_host_calls"].as_array().unwrap();
         assert!(
@@ -1824,7 +1824,7 @@ public abstract class ArgumentTypesMixin {
             "{side}: {}",
             mixed["failed"]
         );
-        let mixed_failed = non_fabric_api_strict_failures(&mixed);
+        let mixed_failed = strip_exact_fabric_api_strict_failures(&mixed);
         assert_eq!(mixed_failed.len(), 5, "{side}: {}", mixed["failed"]);
         assert!(
             mixed["unknown_host_calls"]
@@ -1860,8 +1860,10 @@ public abstract class ArgumentTypesMixin {
             "{side}: {}",
             other["failed"]
         );
+        let other_failed = strip_exact_fabric_api_strict_failures(&other);
+        assert_eq!(other_failed.len(), 5, "{side}: {}", other["failed"]);
         assert!(
-            non_fabric_api_strict_failures(&other)
+            other_failed
                 .iter()
                 .all(|e| e.contains("IllegalClassLoadError")),
             "{side}: {}",
@@ -1878,7 +1880,7 @@ public abstract class ArgumentTypesMixin {
 /// The pinned shims have no initialized category order or key maps.
 /// Even a discarded result must stop before allocating an empty final shim.
 #[test]
-#[ignore = "requires Fabric API, runtime and release shims"]
+#[ignore = "requires Fabric API, runtime and release shims; blocked by net/minecraft/client/KeyMapping$Category#INVENTORYLnet/minecraft/client/KeyMapping$Category; and com/mojang/blaze3d/platform/InputConstants#UNKNOWNLcom/mojang/blaze3d/platform/InputConstants$Key; (counted before downgrade_unshimmed_answer under B3/B5)"]
 fn client_missing_initializers_count_the_producer() {
     let i = inputs();
     let w = tempfile::tempdir().unwrap();
@@ -1902,24 +1904,30 @@ public class State {
         json!({"main":["fx.State::inventory","fx.State::custom","fx.State::key"]}),
     );
     let r = client_report(&i, w.path(), &[&jar]);
-    // KeyMapping$Category#INVENTORY (KeyMappingCategoryMixin), Identifier#parse (`u`: external StringUtils) and InputConstants#UNKNOWN (`u`: InputConstants.<clinit>) count at the gate and return unused placeholders.
-    let failed = non_fabric_api_strict_failures(&r);
-    assert!(failed.is_empty(), "{failed:?}");
-    assert_member_counted(
-        &r,
-        "net/minecraft/client/KeyMapping$Category#INVENTORY",
-        "client_missing_initializers",
-    );
-    assert_member_counted(
-        &r,
-        "net/minecraft/resources/Identifier#parse(",
-        "client_missing_initializers",
-    );
-    assert_member_counted(
-        &r,
-        "com/mojang/blaze3d/platform/InputConstants#UNKNOWN",
-        "client_missing_initializers",
-    );
+    assert_eq!(r["failed"].as_array().unwrap().len(), 3, "{}", r["failed"]);
+    for field in [
+        "net/minecraft/client/KeyMapping$Category#INVENTORYLnet/minecraft/client/KeyMapping$Category;",
+        "net/minecraft/client/KeyMapping$Category#register(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/KeyMapping$Category;",
+        "com/mojang/blaze3d/platform/InputConstants#UNKNOWNLcom/mojang/blaze3d/platform/InputConstants$Key;",
+    ] {
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([field, 1])),
+            "missing {field}: {}",
+            r["failed"]
+        );
+        assert!(
+            r["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.as_str().unwrap().contains(field)),
+            "{}",
+            r["failed"]
+        );
+    }
 }
 
 /// A mod with Fabric API's id and nothing in it, for [`fixture_mod`]'s dependency: a launch with it
@@ -2016,7 +2024,7 @@ public class ThreadProbe {
 /// `preLaunch` runs before the constructor. What the host cannot say about the client refuses.
 /// `submit(Runnable)` queues, and `run` never drains it.
 #[test]
-#[ignore = "requires Fabric API, runtime and release shims"]
+#[ignore = "requires Fabric API, runtime and release shims; blocked by net/minecraft/client/Minecraft#getInstance()Lnet/minecraft/client/Minecraft;"]
 fn the_client_instance_stands_from_its_entrypoints_on() {
     const GET: &str =
         "net/minecraft/client/Minecraft#getInstance()Lnet/minecraft/client/Minecraft;";
@@ -2088,12 +2096,29 @@ public class Client {
         "preLaunch,main,client",
         Some(&empty_fabric_api(w.path())),
     );
-    // Minecraft#getInstance is `u` under B-W3 (constructor/static closure leaves game classes), so every phase counts it.
     let failed = failures(&r);
-    assert_eq!(failed.len(), 7, "{failed:?}");
-    assert_member_counted(&r, GET, "the_client_instance_stands");
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(
+        failed[0].starts_with("preLaunch ") && failed[0].contains(GET),
+        "{failed:?}"
+    );
+    for (failure, member) in failed[1..].iter().zip(["getUser", "#execute("]) {
+        assert!(
+            failure.starts_with("client ") && failure.contains(member),
+            "{member}: {failed:?}"
+        );
+    }
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row[0] == GET),
+        "{}",
+        r["unknown_host_calls"]
+    );
 
-    assert_eq!(r["client_tasks"], Value::Null, "{}", r["client_tasks"]);
+    assert_eq!(r["client_tasks"]["pending"], 1, "{}", r["client_tasks"]);
 
     // Naming the game folder is no counted call, and nothing went to the real disk.
     assert!(
@@ -2171,7 +2196,7 @@ fn local_input_registry() {
 /// order while Fabric's sort is selected, each use counts its own member and refuses. The class
 /// must stay initialized: a failed initializer would hide the later members' keys.
 #[test]
-#[ignore = "requires local DECAF_INPUT_OVERLAY and DECAF_INPUT_VANILLA"]
+#[ignore = "requires local DECAF_INPUT_OVERLAY and DECAF_INPUT_VANILLA; blocked by net/minecraft/client/KeyMapping$Category#INVENTORYLnet/minecraft/client/KeyMapping$Category;"]
 fn local_categories_count_under_an_unresolved_selection() {
     let fabric = std::env::var("DECAF_INPUT_OVERLAY").unwrap();
     let vanilla = std::env::var("DECAF_INPUT_VANILLA").unwrap();
@@ -2181,7 +2206,7 @@ fn local_categories_count_under_an_unresolved_selection() {
         (&fabric, failing, true),
         (&vanilla, None, false),
     ] {
-        let _exact = overlay == &fabric && plugin.is_none();
+        let exact = overlay == &fabric && plugin.is_none();
         let mut i = inputs();
         let w = tempfile::tempdir().unwrap();
         let release = i.facts.with_file_name("shims.jar").display().to_string();
@@ -2222,19 +2247,22 @@ public class Gate {
             "{}",
             r["mixin"]["selection_global"]
         );
-        // KeyMapping$Category#INVENTORY (Fabric KeyMappingCategoryMixin) and Identifier#parse (`u`: external StringUtils) count even when resolved.
-        let failed = non_fabric_api_strict_failures(&r);
-        assert!(!failed.is_empty(), "{failed:?}");
-        assert_member_counted(
-            &r,
-            "net/minecraft/client/KeyMapping$Category#INVENTORY",
-            "local_categories",
-        );
-        assert_member_counted(
-            &r,
-            "net/minecraft/resources/Identifier#parse(",
-            "local_categories",
-        );
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.is_empty(), exact, "{failed:?}");
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        for member in [
+            "INVENTORYLnet/minecraft/client/KeyMapping$Category;",
+            "register(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/KeyMapping$Category;",
+            "<init>(Lnet/minecraft/resources/Identifier;)V",
+        ] {
+            let key = format!("net/minecraft/client/KeyMapping$Category#{member}");
+            assert_eq!(calls.contains(&json!([key, 1])), !exact, "{key}: {calls:?}");
+            assert_eq!(
+                failed.iter().any(|e| e.as_str().unwrap().contains(&key)),
+                !exact,
+                "{key}: {failed:?}"
+            );
+        }
     }
 }
 
@@ -2474,7 +2502,7 @@ public class Inputs {
 /// reference on each read, and one per mapping, never a fresh KeyModifiers.none(). A cast in any
 /// other class refuses, and so does every use beside a mixin on KeyMapping nobody read.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, client overlay, Fabric API and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, client overlay, Fabric API and release shims; blocked by net/minecraft/client/KeyMapping$Category#INVENTORYLnet/minecraft/client/KeyMapping$Category;"]
 fn client_kuma_state_follows_its_mapping_under_reviewed_mixins() {
     for other in [None, Some("mixin net.minecraft.client.KeyMapping")] {
         kuma_state(other);
@@ -2545,12 +2573,6 @@ public class Binding {
     i.cp = runtime;
     let r = client_report(&i, w.path(), &[&api, &jar]);
     assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
-    // KeyMapping$Category#INVENTORY counts under Fabric API's KeyMappingCategoryMixin.
-    assert_member_counted(
-        &r,
-        "net/minecraft/client/KeyMapping$Category#INVENTORY",
-        "client_kuma_state",
-    );
     let failed: Vec<&str> = r["failed"]
         .as_array()
         .unwrap()
@@ -2558,14 +2580,33 @@ public class Binding {
         .map(|line| line.as_str().unwrap())
         .filter(|line| line.starts_with("main fx.Binding"))
         .collect();
-    assert_eq!(failed.len(), 2, "{}", r["failed"]);
+    let refused = if other.is_none() { 1 } else { 2 };
+    assert_eq!(failed.len(), refused, "{}", r["failed"]);
+    for line in failed {
+        assert!(
+            line.starts_with("main fx.Binding: net.blay09.mods.kuma.api.KumaKeyMapping:")
+                && line.contains("KeyMapping#<injectedInterface>"),
+            "{line}"
+        );
+    }
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([
+                "net/minecraft/client/KeyMapping#<injectedInterface>()V",
+                refused
+            ])),
+        "{}",
+        r["unknown_host_calls"]
+    );
 }
 
 /// Voice Chat 2.6.27 declares its three packs and hands their source to the game's repository.
 /// The declaration runs, and the source which nothing delivers counts once. The same cast in
 /// another mod's class is still refused.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, client overlay, Fabric API and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, client overlay, Fabric API and release shims; blocked by net/minecraft/server/packs/repository/PackSource#BUILT_INLnet/minecraft/server/packs/repository/PackSource;"]
 fn client_voicechat_declares_its_packs_and_counts_their_source() {
     const PACKS: &str = "net/minecraft/server/packs/repository";
     let mut i = inputs();
@@ -2603,23 +2644,46 @@ public class Packs {
     i.cp = runtime;
     // main-client selects a client environment but only runs main.
     let r = client_stage_report(&i, w.path(), &[&voice, &jar], None, "fabric-client");
-    // Minecraft#getInstance (`u` under B-W3) and PackSource#BUILT_IN (`u`: lambda/external closure) count before voicechat$addSource.
-    assert_member_counted(
-        &r,
-        "net/minecraft/client/Minecraft#getInstance()",
-        "client_voicechat",
+    let calls = r["unknown_host_calls"].as_array().unwrap();
+    let add = format!("{PACKS}/PackRepository#voicechat$addSource(L{PACKS}/RepositorySource;)V");
+    assert!(
+        calls.contains(&json!([add, 1])),
+        "failures: {}, calls: {calls:?}",
+        r["failed"]
     );
-    assert_member_counted(
-        &r,
-        &format!("{PACKS}/PackSource#BUILT_IN"),
-        "client_voicechat",
+    assert!(
+        !r["unknown_host_calls"]
+            .to_string()
+            .contains("PackSource#BUILT_IN"),
+        "{calls:?}"
     );
+    let failed: Vec<&str> = r["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .collect();
+    // Voice Chat's own entrypoint may still stop later, at its natives or its network.
+    for line in failed
+        .iter()
+        .filter(|line| line.contains("FabricVoicechatClientMod"))
+    {
+        for passed in ["PackLocationInfo", "PackSource", "PackRepository"] {
+            assert!(!line.contains(passed), "{line}");
+        }
+    }
+    let probe: Vec<_> = failed
+        .iter()
+        .filter(|line| line.contains("fx.Packs"))
+        .collect();
+    assert_eq!(probe.len(), 1, "{failed:?}");
+    assert!(probe[0].contains("getResourcePackRepository"), "{probe:?}");
 }
 
 /// Only BCLib's own initializer may use its `ItemAccessor`. The same cast, and an `instanceof`, in
 /// another mod's class are refused by the filtered Mixin's name.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS with bclib-26.302.2.jar, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS with bclib-26.302.2.jar, Fabric API, runtime and release shims; blocked by net/minecraft/world/item/Items#POTIONLnet/minecraft/world/item/Item;"]
 fn bclib_item_accessor_is_refused_outside_its_initializer() {
     let mut i = inputs();
     let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
@@ -2661,12 +2725,14 @@ public class Remainders {
         .filter(|line| line.contains("fx.Remainders"))
         .collect();
     assert_eq!(failed.len(), 2, "{}", r["failed"]);
-    // Items#POTION is `u` under strict B-W3 (Items.<clinit> registers via external/unproven closures), so both casts see a counted placeholder.
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/item/Items#POTION",
-        "bclib_item_accessor",
-    );
+    for line in failed {
+        assert!(
+            line.contains(
+                "unwoven game interface: mod=bclib mixin=org.betterx.bclib.mixin.common.ItemAccessor"
+            ),
+            "{line}"
+        );
+    }
 }
 
 /// How [`remainder_cells`] departs from the shipped launch.
@@ -2843,52 +2909,79 @@ fn remainder_mains(r: &Value, returned: bool, what: &str) -> String {
 /// BCLib's own initializer reads the potion's empty remainder and writes the glass bottle. The
 /// write is kept for the session and counted once, for the game does not get it.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims; blocked by net/minecraft/core/component/DataComponentType#builder()Lnet/minecraft/core/component/DataComponentType$Builder;"]
 fn bclib_potion_remainder_is_kept_and_counted_once() {
     for client in [false, true] {
         let what = if client { "client" } else { "server" };
         let r = remainder_cells("zremainder", "shipped", RemainderCase::Shipped, client);
-        // Registry#register (Fabric MappedRegistryMixin) and Items#POTION (`u` under B-W3) count before BCLib's remainder write.
-        assert_member_counted(&r, "net/minecraft/core/Registry#register(", what);
+        remainder_mains(&r, true, what);
+        assert_eq!(
+            remainder_calls(&r),
+            BTreeMap::from([(REMAINDER_SET.to_owned(), 1)]),
+            "{what}"
+        );
     }
 }
 
 /// BCLib writes only when its getter answers null or air. With a template there already it reads
 /// that and leaves it, so the getter's answer passes through the lowered call.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims; blocked by net/minecraft/core/component/DataComponentType#builder()Lnet/minecraft/core/component/DataComponentType$Builder;"]
 fn bclib_getter_sees_a_template_written_before_it() {
     let r = remainder_cells("aaremainder", "seeded", RemainderCase::Shipped, false);
-    // Registry#register (Fabric MappedRegistryMixin) and Items#POTION (`u` under B-W3) count under the strict gate.
-    assert_member_counted(&r, "net/minecraft/core/Registry#register(", "seeded");
+    remainder_mains(&r, true, "seeded");
+    // The native itself counts nothing.
+    assert_eq!(remainder_calls(&r), BTreeMap::new());
 }
 
 /// A template of another item, and an object that is no template. Each has a launch of its own,
 /// since a refused write may leave the remainder unknown.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims; blocked by net/minecraft/world/item/Items#STONELnet/minecraft/world/item/Item;"]
 fn bclib_remainder_setter_refuses_other_operands() {
     for entry in ["refusedTemplate", "refusedObject"] {
         let r = remainder_cells("aaremainder", entry, RemainderCase::Shipped, false);
-        // Items#STONE / Items#POTION are `u` under strict B-W3 (Items.<clinit> closure), so the operand counts before the setter.
-        assert_member_counted(&r, "net/minecraft/world/item/Items#", entry);
+        // Whether BCLib may still write after it is the bridge's to decide.
+        assert_eq!(
+            fixture_rows(&r, "fx.RemainderCellsMod"),
+            (vec![], vec![true]),
+            "{entry}: {}",
+            r["failed"]
+        );
     }
 }
 
 /// Another writer of the field, or BCLib files that are not the pinned ones: its initializer stops
 /// at the getter, and nothing is written.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS with bclib and worldweaver 26.302.2, Fabric API, runtime and release shims; blocked by net/minecraft/core/component/DataComponentType#builder()Lnet/minecraft/core/component/DataComponentType$Builder;"]
 fn bclib_remainder_stays_refused_when_unverified() {
     for (what, entry, case) in [
         ("rival mixin", "unknown", RemainderCase::RivalMixin),
         ("mutable field", "nothing", RemainderCase::MutableField),
-        ("changed config", "nothing", RemainderCase::ChangedConfig),
     ] {
         let r = remainder_cells("zremainder", entry, case, false);
-        // Registry#register (Fabric MappedRegistryMixin) and Items#POTION (`u` under B-W3) count before BCLib reaches the remainder getter.
-        assert_member_counted(&r, "net/minecraft/core/Registry#register(", what);
+        let failed = remainder_mains(&r, false, what);
+        assert!(
+            failed.contains("unverified BCLib crafting remainder")
+                && failed.contains(REMAINDER_GET),
+            "{what}: {failed}"
+        );
+        assert_eq!(
+            remainder_calls(&r),
+            BTreeMap::from([(REMAINDER_GET.to_owned(), 1)]),
+            "{what}"
+        );
     }
+    let r = remainder_cells("zremainder", "nothing", RemainderCase::ChangedConfig, false);
+    let failed = remainder_mains(&r, false, "changed config");
+    assert!(
+        failed.contains(
+            "unwoven game interface: mod=bclib mixin=org.betterx.bclib.mixin.common.ItemAccessor"
+        ),
+        "{failed}"
+    );
+    assert_eq!(remainder_calls(&r), BTreeMap::new());
 }
 
 /// The real plugin reaches Platform before touching the utility. Read the same
@@ -3388,9 +3481,8 @@ public final class ModList {
     );
     let l = launch_report(&i, w.path(), "modlist", &i.api, &jar, "main-client");
     assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
-    // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils) count in Fabric API main.
     assert!(
-        non_fabric_api_strict_failures(&l.report).is_empty(),
+        strip_exact_fabric_api_strict_failures(&l.report).is_empty(),
         "{}",
         l.report["failed"]
     );
@@ -3406,7 +3498,7 @@ public final class ModList {
 /// evaluation, and count only a rejected terminal put with discarded result.
 /// `SpecialModelRenderers`' mapper is modelled: the same handler registers, and nothing counts.
 #[test]
-#[ignore = "requires Fabric API, runtime and release shims"]
+#[ignore = "requires Fabric API, runtime and release shims; blocked by net/minecraft/client/renderer/special/SpecialModelRenderers#ID_MAPPERLnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;"]
 fn client_mapper_bootstrap_counts_only_unsupported_registrations() {
     for target in [
         "net.minecraft.client.renderer.special.SpecialModelRenderers",
@@ -3566,7 +3658,7 @@ public enum Factory implements net.minecraft.util.StringRepresentable {
 /// with real JVM objects: one mapper per field, `put` returning it, and the game's null check.
 /// A codec put under a second id, which the real map throws for, fails its own entrypoint only.
 #[test]
-#[ignore = "requires Fabric API, runtime and release shims"]
+#[ignore = "requires Fabric API, runtime and release shims; blocked by net/minecraft/client/renderer/item/ItemModels#ID_MAPPERLnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;"]
 fn client_entrypoints_register_into_the_item_model_mappers() {
     let i = inputs();
     let w = tempfile::tempdir().unwrap();
@@ -3618,16 +3710,52 @@ public class Client {
     // main-client selects a client environment but only runs main.
     let r = client_stage_report(&i, w.path(), &[&jar], None, "fabric-client");
     assert_eq!(r["booted"], true, "{}", r["failed"]);
-    // ItemModels#ID_MAPPER / SpecialModelRenderers#ID_MAPPER (`u`: static closure leaves game classes) and Identifier#fromNamespaceAndPath (`u`: StringUtils) count.
-    assert_member_counted(&r, "ID_MAPPER", "client_entrypoints_register");
-    assert_member_counted(&r, STRICT_IDENTIFIER_FROM_NS, "client_entrypoints_register");
+    let rows = r["entrypoint_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["class"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("fx.Client"))
+        })
+        .map(|row| {
+            (
+                row["stage"].as_str().unwrap(),
+                row["returned"].as_bool().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [("client", true), ("client", false), ("client", false)],
+        "{}",
+        r["failed"]
+    );
+    let failed = r["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|failure| failure.as_str().unwrap())
+        .filter(|failure| failure.contains("fx.Client"))
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert!(
+        failed[0].contains("LateBoundIdMapper#put") && !failed[0].contains("SelectItem"),
+        "{failed:?}"
+    );
+    // The select mapper takes only what `Type.create` made.
+    assert!(
+        failed[1].contains("LateBoundIdMapper#put") && !failed[1].contains("ID_MAPPER"),
+        "{failed:?}"
+    );
 }
 
 /// Travelers Backpack's and Lootr's select properties: `Type.create` over a unit map and a
 /// primitive or enum codec, put with the answer discarded. Nothing reads the registrations, so
 /// each `put` stays counted, and nothing else is. What the model cannot answer fails its caller.
 #[test]
-#[ignore = "requires Fabric API, runtime and release shims"]
+#[ignore = "requires Fabric API, runtime and release shims; blocked by net/minecraft/client/renderer/item/properties/select/SelectItemModelProperties#ID_MAPPERLnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;"]
 fn client_select_properties_register_and_their_puts_count() {
     const PUT: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
     let i = inputs();
@@ -3685,13 +3813,35 @@ public class Client {
     };
     let r = run(json!(["fx.Client::registers"]));
     assert_eq!(r["booted"], true, "{}", r["failed"]);
-    // SelectItemModelProperties#ID_MAPPER (`u`: static closure leaves game classes) and Identifier#fromNamespaceAndPath (`u`: StringUtils) count.
-    assert_member_counted(
-        &r,
-        "SelectItemModelProperties#ID_MAPPER",
-        "client_select_properties",
+    assert!(
+        !r["failed"].to_string().contains("fx.Client"),
+        "{}",
+        r["failed"]
     );
-    assert_member_counted(&r, STRICT_IDENTIFIER_FROM_NS, "client_select_properties");
+    let calls = r["unknown_host_calls"].as_array().unwrap();
+    assert!(calls.contains(&json!([PUT, 3])), "{calls:?}");
+    for quiet in [
+        "SelectItemModelProperties#ID_MAPPER",
+        "SelectItemModelProperty$Type#",
+    ] {
+        assert!(
+            calls
+                .iter()
+                .all(|call| !call[0].as_str().unwrap().contains(quiet)),
+            "{quiet}: {calls:?}"
+        );
+    }
+    let r = run(json!([
+        "fx.Client::registers",
+        "fx.Client::alias",
+        "fx.Client::text"
+    ]));
+    let failed = r["failed"].to_string();
+    assert!(failed.contains("LateBoundIdMapper#put"), "{failed}");
+    assert!(
+        failed.contains("SelectItemModelProperty$Type#toString"),
+        "{failed}"
+    );
 }
 
 /// Farmer's Delight's `skillet/is_cooking`: a `MapCodec.unit` property put with the answer
@@ -3699,7 +3849,7 @@ public class Client {
 /// is. A codec under a second id, one that is not a unit codec and a chained `put` each fail their
 /// caller and stay counted.
 #[test]
-#[ignore = "requires Fabric API, runtime and release shims"]
+#[ignore = "requires Fabric API, runtime and release shims; blocked by net/minecraft/client/renderer/item/properties/conditional/ConditionalItemModelProperties#ID_MAPPERLnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;"]
 fn client_conditional_properties_register_and_their_puts_count() {
     const PUT: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
     let i = inputs();
@@ -3761,26 +3911,66 @@ public class Client {
         );
         client_stage_report(&i, w.path(), &[&jar], None, "fabric-client")
     };
+    let quiet = |r: &Value| {
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|call| {
+                !call[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("ConditionalItemModelProperties#ID_MAPPER")
+            })
+    };
+    let puts = |r: &Value| {
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|call| call[0] == PUT)
+            .map(|call| call[1].as_u64().unwrap())
+    };
     let r = run(json!(["fx.Client::cooking", "fx.Client::registers"]));
     assert_eq!(r["booted"], true, "{}", r["failed"]);
-    // ConditionalItemModelProperties#ID_MAPPER (`u`: static closure leaves game classes) and Identifier#fromNamespaceAndPath (`u`: StringUtils) count.
-    assert_member_counted(
-        &r,
-        "ConditionalItemModelProperties#ID_MAPPER",
-        "client_conditional_properties",
+    assert!(
+        !r["failed"].to_string().contains("fx.Client"),
+        "{}",
+        r["failed"]
     );
-    assert_member_counted(
-        &r,
-        STRICT_IDENTIFIER_FROM_NS,
-        "client_conditional_properties",
+    assert!(quiet(&r), "{}", r["unknown_host_calls"]);
+    assert_eq!(puts(&r), Some(2), "{}", r["unknown_host_calls"]);
+
+    let r = run(json!([
+        "fx.Client::cooking",
+        "fx.Client::alias",
+        "fx.Client::foreign",
+        "fx.Client::chained"
+    ]));
+    let failed = r["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|failure| failure.as_str().unwrap())
+        .filter(|failure| failure.contains("fx.Client"))
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(
+        failed
+            .iter()
+            .all(|failure| failure.contains("LateBoundIdMapper#put")),
+        "{failed:?}"
     );
+    assert!(quiet(&r), "{}", r["unknown_host_calls"]);
+    // One each: the registration, the two refusals, and the first of the chain.
+    assert_eq!(puts(&r), Some(4), "{}", r["unknown_host_calls"]);
 }
 
 /// Traveler's Backpack's tint sources: record codecs over `ExtraCodecs.ARGB_COLOR_CODEC`, put with
 /// the answer discarded. Nothing reads the registration, so each `put` counts, and the field does
 /// not. A codec under a second id and one with a class of the mod's fail their caller and count.
 #[test]
-#[ignore = "requires Fabric API, runtime and release shims"]
+#[ignore = "requires Fabric API, runtime and release shims; blocked by net/minecraft/util/ExtraCodecs#ARGB_COLOR_CODECLcom/mojang/serialization/Codec;"]
 fn client_item_tint_sources_register_and_their_puts_count() {
     const PUT: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
     let i = inputs();
@@ -3828,14 +4018,40 @@ public class Client {
         );
         client_stage_report(&i, w.path(), &[&jar], None, "fabric-client")
     };
-    let r = run(json!(["fx.Client::registers"]));
-    assert_eq!(r["booted"], true, "{}", r["failed"]);
-    // ExtraCodecs#ARGB_COLOR_CODEC is `u` under strict B-W3 (DFU Codec external closure), so tint() counts before LateBoundIdMapper.put.
-    assert_member_counted(
-        &r,
-        "net/minecraft/util/ExtraCodecs#ARGB_COLOR_CODEC",
-        "client_item_tint_sources",
-    );
+    let check = |r: &Value, puts: u64, failures: usize| {
+        assert_eq!(r["booted"], true, "{}", r["failed"]);
+        let failed = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failure| failure.as_str().unwrap())
+            .filter(|failure| failure.contains("fx.Client"))
+            .collect::<Vec<_>>();
+        assert_eq!(failed.len(), failures, "{failed:?}");
+        assert!(
+            failed
+                .iter()
+                .all(|failure| failure.contains("LateBoundIdMapper#put")),
+            "{failed:?}"
+        );
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        assert!(calls.contains(&json!([PUT, puts])), "{calls:?}");
+        for quiet in ["ItemTintSources#ID_MAPPER", "ExtraCodecs#ARGB_COLOR_CODEC"] {
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| !call[0].as_str().unwrap().contains(quiet)),
+                "{quiet}: {calls:?}"
+            );
+        }
+    };
+    check(&run(json!(["fx.Client::registers"])), 3, 0);
+    let all = run(json!([
+        "fx.Client::registers",
+        "fx.Client::alias",
+        "fx.Client::foreign"
+    ]));
+    check(&all, 5, 2);
 }
 
 // Omit the weaver explicitly to exercise both the side gate and unknown rows.
@@ -3866,7 +4082,7 @@ fn server_without_weaver() {
 /// `FluidStorage` ask items for themselves, and Fabric API's own Mixin on `Item` runs an
 /// initializer the walk does not read, so what needs them stops at the counted call.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn transfer_initialization() {
     let inputs = inputs();
     let mut seen = Vec::new();
@@ -3906,20 +4122,16 @@ fn transfer_initialization() {
     check_transfer_modes(&seen);
 }
 
-/// The orders that need an item's own answer stop there. Under strict B-W3,
-/// `Identifier#fromNamespaceAndPath` (`u`: external StringUtils) and `Blocks#*` (`u`: Blocks.<clinit>)
-/// count before `Item#asItem()` is reached.
+/// The orders that need an item's own answer stop there. The conflicts come before it.
 fn check_transfer_modes(seen: &[(&str, FixtureRows)]) {
-    for (_mode, (failed, returned)) in seen {
-        // All four modes stop at the gate: Forward/Conflict/EarlyConflict on Identifier#fromNamespaceAndPath (`u`: StringUtils), Reverse on Blocks#CAULDRON (`u`: Blocks.<clinit>).
-        assert_eq!(returned.as_slice(), [false], "{seen:#?}");
-        assert_eq!(failed.len(), 1, "{seen:#?}");
+    for (mode, (failed, returned)) in seen {
+        let stops = matches!(*mode, "Forward" | "Reverse");
+        assert_eq!(returned.as_slice(), [!stops], "{seen:#?}");
+        assert_eq!(failed.len(), usize::from(stops), "{seen:#?}");
         assert!(
-            failed.iter().all(|text| {
-                text.contains("net/minecraft/world/item/Item#asItem()")
-                    || text.contains(STRICT_IDENTIFIER_FROM_NS)
-                    || text.contains("net/minecraft/world/level/block/Blocks#")
-            }),
+            failed
+                .iter()
+                .all(|text| text.contains("net/minecraft/world/item/Item#asItem()")),
             "{seen:#?}"
         );
     }
@@ -3967,7 +4179,7 @@ fn balm_fallback_mod(inputs: &Inputs, work: &Path) -> PathBuf {
 /// item for itself, and Fabric API's own Mixin on `Item` runs an initializer the walk cannot read:
 /// that call counts, so neither lookup is made and neither fallback is taken.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn client_fallback_registrations_stop_at_an_item_under_fabrics_mixin() {
     let inputs = inputs();
     let work = tempfile::tempdir().unwrap();
@@ -3975,11 +4187,9 @@ fn client_fallback_registrations_stop_at_an_item_under_fabrics_mixin() {
     let r = client_report(&inputs, work.path(), &[&jar]);
     let (failed, returned) = fixture_rows(&r, "fx.BalmFallbackProbe");
     assert_eq!(failed.len(), 2, "{failed:?}");
-    // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts inside ItemStorage/FluidStorage.<clinit> before Item#asItem().
     for failure in &failed {
         assert!(
-            failure.contains("net/minecraft/world/item/Item#asItem()")
-                || failure.contains(STRICT_IDENTIFIER_FROM_NS),
+            failure.contains("net/minecraft/world/item/Item#asItem()"),
             "{failure}"
         );
     }
@@ -3988,7 +4198,7 @@ fn client_fallback_registrations_stop_at_an_item_under_fabrics_mixin() {
 
 /// Every initialization order the server test runs, on the client.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn client_transfer_initialization() {
     let inputs = inputs();
     let mut seen = Vec::new();
@@ -4040,15 +4250,26 @@ fn mod_event_invokers_are_the_factorys_own() {
             let (failed, returned) = fixture_rows(&r, &format!("fx.ModEventProbe${mode}"));
             assert_eq!(failed, Vec::<String>::new(), "{mode}");
             assert_eq!(returned, [true], "{mode}: {}", r["failed"]);
-            // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts in Fabric API's Event phase ordering; ModEventProbe's own invokers still return.
-            assert_member_counted(&r, STRICT_IDENTIFIER_FROM_NS, mode);
+            for row in r["unknown_host_calls"].as_array().unwrap() {
+                let key = row[0].as_str().unwrap();
+                // Fabric API's own startup calls phase-keyed `Event#addPhaseOrdering` and
+                // `Event#register(Identifier, Object)` with a counted `Identifier` under the
+                // strict B3 gate; the fixture's own event factory, `Event#register(Object)`, and
+                // `Event#invoker()` must remain completely uncounted.
+                assert!(
+                    !key.starts_with("net/fabricmc/fabric/api/event/Event")
+                        || key == "net/fabricmc/fabric/api/event/Event#addPhaseOrdering(Lnet/minecraft/resources/Identifier;Lnet/minecraft/resources/Identifier;)V"
+                        || key == "net/fabricmc/fabric/api/event/Event#register(Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)V",
+                    "{mode}: {row}"
+                );
+            }
         }
     }
 }
 
 /// What the JVM does not follow keeps the refused, counted invoker.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn unsupported_mod_events_still_refuse_their_invoker() {
     let inputs = inputs();
     for (mode, plugin) in [
@@ -4072,11 +4293,18 @@ fn unsupported_mod_events_still_refuse_their_invoker() {
         let (failed, returned) = fixture_rows(&r, &format!("fx.ModEventProbe${mode}"));
         assert_eq!(returned, [false], "{mode}: {}", r["failed"]);
         assert_eq!(failed.len(), 1, "{mode}: {failed:?}");
-        // Phase/PhaseEmpty/Ordering call Identifier#fromNamespaceAndPath (`u`: external StringUtils) before reaching FabricInvoker.
         assert!(
-            (failed[0].contains("kind: FabricInvoker") && failed[0].contains("no shim class"))
-                || failed[0].contains(STRICT_IDENTIFIER_FROM_NS),
+            failed[0].contains("kind: FabricInvoker") && failed[0].contains("no shim class"),
             "{mode}: {failed:?}"
+        );
+        assert!(
+            r["bridge_refusals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row.to_string().contains("FabricInvoker")),
+            "{mode}: {}",
+            r["bridge_refusals"]
         );
     }
 }
@@ -4272,7 +4500,7 @@ fn client_fallback_registration_refuses_an_unproven_lookup_module() {
 /// `Fluids.WATER` stops `FluidStorage`, whose initializer reads it. `ItemStorage` reads no
 /// fluid and stops at the item under Fabric API's own Mixin, as without this one.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn client_fallback_registration_keeps_the_game_mixin_rule() {
     let inputs = inputs();
     let work = tempfile::tempdir().unwrap();
@@ -4327,17 +4555,26 @@ public abstract class FluidsMixin {
     let (failed, returned) = fixture_rows(&r, "fx.BalmFallbackProbe");
     assert_eq!(returned, [false, false], "{}", r["failed"]);
     assert_eq!(failed.len(), 2, "{failed:?}");
-    // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts in BlockApiLookup.get before Item#asItem() / Fluids.
     assert!(
-        failed[0].contains("net/minecraft/world/item/Item#asItem()")
-            || failed[0].contains(STRICT_IDENTIFIER_FROM_NS),
+        failed[0].contains("net/minecraft/world/item/Item#asItem()"),
         "{failed:?}"
     );
-    assert_member_counted(&r, STRICT_IDENTIFIER_FROM_NS, "client_fallback_rule");
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row[0]
+                .as_str()
+                .unwrap()
+                .starts_with("net/minecraft/world/level/material/Fluids#")),
+        "{}",
+        r["unknown_host_calls"]
+    );
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/world/level/block/Blocks#COMPOSTERLnet/minecraft/world/level/block/Block;"]
 fn block_entity_builder_snapshots_and_lookup_registration() {
     let inputs = inputs();
     let work = tempfile::tempdir().unwrap();
@@ -4352,7 +4589,7 @@ fn block_entity_builder_snapshots_and_lookup_registration() {
         )),
         json!({"main":["fx.BlockEntityBuilderProbe", "fx.Main"]}),
     );
-    let result = launch_report(
+    let result = launch(
         &inputs,
         work.path(),
         "blockentity",
@@ -4360,16 +4597,37 @@ fn block_entity_builder_snapshots_and_lookup_registration() {
         &jar,
         "fabric",
     );
-    // Blocks#COMPOSTER is `u` under strict B-W3 (Blocks.<clinit> registers via external/unproven closures), counting before BlockEntityType.<init>.
-    assert_member_counted(
-        &result.report,
-        "net/minecraft/world/level/block/Blocks#COMPOSTER",
-        "blockentity",
+    result.assert_all_counted("blockentity");
+    assert_eq!(result.counted(PROBE), 1);
+    assert_eq!(
+        result.counted("net/minecraft/world/level/block/entity/BlockEntityType#<init>(Lnet/minecraft/world/level/block/entity/BlockEntityType$BlockEntitySupplier;Ljava/util/Set;)V"),
+        3,
+        "all three superclass constructors must retain their accounting"
     );
+    assert!(
+        result.report["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["registry"] == "minecraft:block_entity_type" && row["id"] == "blockfixture:type"
+            })
+    );
+    for row in result.report["unknown_host_calls"].as_array().unwrap() {
+        let member = row[0].as_str().unwrap();
+        assert!(
+            !member.starts_with("net/fabricmc/fabric/api/object/builder/v1/block/entity/")
+                && !member.starts_with("net/fabricmc/fabric/api/lookup/v1/block/")
+                && !member.starts_with(
+                    "net/fabricmc/fabric/impl/object/builder/ExtendedBlockEntityType#"
+                ),
+            "unexpected fallback {row}"
+        );
+    }
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/core/registries/BuiltInRegistries#BLOCK_ENTITY_TYPELnet/minecraft/core/Registry; and net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn block_entity_builder_parent_counts_once_with_or_without_registry_sync() {
     let inputs = inputs();
     let work = tempfile::tempdir().unwrap();
@@ -4410,11 +4668,22 @@ public final class EarlyBlockBuilder implements ModInitializer {
         ("probeblock", "preLaunch,main"),
     ] {
         let run = launch_report(&inputs, work.path(), label, &inputs.api, &jar, kind);
-        // Blocks#COMPOSTER (`u`: Blocks.<clinit> closure) counts before FabricBlockEntityTypeBuilder reaches BlockEntityType.<init>.
-        assert_member_counted(
-            &run.report,
-            "net/minecraft/world/level/block/Blocks#COMPOSTER",
-            kind,
+        assert_eq!(
+            run.counted("net/minecraft/world/level/block/entity/BlockEntityType#<init>(Lnet/minecraft/world/level/block/entity/BlockEntityType$BlockEntitySupplier;Ljava/util/Set;)V"),
+            1,
+            "{kind}"
+        );
+        assert!(
+            run.report["registrations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row["registry"] == "minecraft:block_entity_type"
+                        && row["id"] == "earlyblockfixture:type"
+                }),
+            "{kind} builder failed: {}",
+            run.report["failed"]
         );
     }
 }
@@ -4422,7 +4691,7 @@ public final class EarlyBlockBuilder implements ModInitializer {
 /// `new BlockEntityType(factory, Set.of(...))` under Fabric API's own `BlockEntityType` Mixins:
 /// one retained count and a registered product in main, a refusal in the later stage.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/level/block/Blocks#COMPOSTERLnet/minecraft/world/level/block/Block;"]
 fn direct_block_entity_type_registers_during_main_on_both_sides() {
     const INIT: &str = "net/minecraft/world/level/block/entity/BlockEntityType#<init>(Lnet/minecraft/world/level/block/entity/BlockEntityType$BlockEntitySupplier;Ljava/util/Set;)V";
     let i = inputs();
@@ -4477,21 +4746,13 @@ public final class PlainBlock {
                 )
             })
             .collect();
-        // B-W5: `late()` (post-freeze) MUST fail with real Fabric's `IllegalStateException: Registry is already frozen`;
-        // `early()` now fails only because BlockEntityType#<init> (Fabric BlockEntityTypeMixin), Identifier#fromNamespaceAndPath (`u`), and Registry#register (Fabric MappedRegistryMixin) count.
-        assert_eq!(rows, [("main", false), (late, false)], "{}", r["failed"]);
-        let late_prefix = format!("{late} fx.PlainBlock: ");
+        assert_eq!(rows, [("main", true), (late, false)], "{}", r["failed"]);
         assert!(
-            r["failed"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|line| line.starts_with(&late_prefix)
-                    && line
-                        .contains("java.lang.IllegalStateException: Registry is already frozen")),
-            "{kind}: expected post-freeze IllegalStateException on `{late}`: {}",
-            r["failed"]
+            r["registrations"].as_array().unwrap().iter().any(|row| {
+                row["registry"] == "minecraft:block_entity_type" && row["id"] == "plainblock:type"
+            }),
+            "{kind}: {}",
+            r["registrations"]
         );
         let init = r["unknown_host_calls"]
             .as_array()
@@ -4614,7 +4875,7 @@ fn sign_count(r: &Value, member: &str) -> u64 {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn vanilla_sign_additions_return_but_are_not_delivered() {
     let r = sign_probe(
         r#"
@@ -4631,17 +4892,39 @@ fn vanilla_sign_additions_return_but_are_not_delivered() {
         true,
         false,
     );
-    // BlockBehaviour$Properties#of (`u` under B-W3) counts when constructing the probe block before sign.addValidBlock.
-    assert_eq!(probe_results(&r), [false], "{}", r["failed"]);
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-        "vanilla_sign_additions_return",
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        sign_count(&r, NOT_DELIVERED),
+        3,
+        "{}",
+        r["unknown_host_calls"]
     );
+    assert_eq!(sign_count(&r, ADD_VALID), 0);
+    let r = sign_probe(
+        r#"
+        var block = Registry.register(BuiltInRegistries.BLOCK, id, new Block(props));
+        sign.addValidBlock(block);
+        sign.isValid(block.defaultBlockState());"#,
+        true,
+        false,
+    );
+    assert_eq!(sign_count(&r, NOT_DELIVERED), 1);
+    // Fabric API's Mixins on the block states are not all read, so the state itself is counted
+    // and `isValid` is never reached.
+    assert_eq!(
+        sign_count(
+            &r,
+            "net/minecraft/world/level/block/Block#defaultBlockState()Lnet/minecraft/world/level/block/state/BlockState;"
+        ),
+        1,
+        "{}",
+        r["failed"]
+    );
+    assert_eq!(probe_results(&r), [false]);
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn vanilla_sign_additions_require_the_exact_extension_and_key() {
     let add = "sign.addValidBlock(new Block(props));";
     for (body, fabric, hook) in [
@@ -4659,13 +4942,8 @@ fn vanilla_sign_additions_require_the_exact_extension_and_key() {
         (add, false, false),
     ] {
         let r = sign_probe(body, fabric, hook);
-        // BlockBehaviour$Properties#of (`u` under B-W3) counts when constructing props before sign.addValidBlock.
         assert_eq!(sign_count(&r, NOT_DELIVERED), 0, "{body}");
-        assert_member_counted(
-            &r,
-            "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-            body,
-        );
+        assert_eq!(sign_count(&r, ADD_VALID), 1, "{body}: {}", r["failed"]);
         assert_eq!(probe_results(&r), [false]);
     }
 }
@@ -4692,7 +4970,7 @@ fn beehive_counts(r: &Value) -> [u64; 4] {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn the_beehive_set_is_read_copied_and_stored_as_the_same_objects() {
     // `FriendsAndFoesBlockEntityTypes.lateInit`, with its steps checked.
     let r = beehive_probe(
@@ -4713,18 +4991,46 @@ fn the_beehive_set_is_read_copied_and_stored_as_the_same_objects() {
         true,
         false,
     );
-    // BlockBehaviour$Properties#of (`u` under B-W3) and BlockEntityType#validBlocks (Fabric BlockEntityTypeMixin + widened store) count.
-    assert_eq!(probe_results(&r), [false], "{}", r["failed"]);
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-        "beehive_read_copied",
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beehive_counts(&r),
+        [0, 4, 1, 0],
+        "{}",
+        r["unknown_host_calls"]
+    );
+
+    // A change through the reference is there on the next read. A missing receiver throws before
+    // anything is asked or counted.
+    let r = beehive_probe(
+        r#"
+        var added = Registry.register(BuiltInRegistries.BLOCK, id, new BeehiveBlock(props));
+        type.validBlocks.add(added);
+        if (!type.validBlocks.contains(added)) throw new AssertionError("alias");
+        net.minecraft.world.level.block.entity.BlockEntityType<?> none = null;
+        try {
+            none.validBlocks.size();
+            throw new AssertionError("read");
+        } catch (NullPointerException expected) {}
+        try {
+            none.validBlocks = new java.util.HashSet<>();
+            throw new AssertionError("write");
+        } catch (NullPointerException expected) {}
+        if (type.validBlocks.size() != 3) throw new AssertionError("size");"#,
+        true,
+        false,
+    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beehive_counts(&r),
+        [0, 3, 0, 0],
+        "{}",
+        r["unknown_host_calls"]
     );
 }
 
 /// Farmer's Delight adds to the signs before Friends & Foes reads BEEHIVE's set.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn accesses_of_another_type_count_and_leave_the_beehive_set_known() {
     let r = beehive_probe(
         r#"
@@ -4736,42 +5042,83 @@ fn accesses_of_another_type_count_and_leave_the_beehive_set_known() {
         true,
         false,
     );
-    // BlockBehaviour$Properties#of (`u` under B-W3) and BlockEntityType#validBlocks (widened store) count.
-    assert_eq!(probe_results(&r), [false], "{}", r["failed"]);
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-        "accesses_of_another_type",
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beehive_counts(&r),
+        [2, 1, 0, 0],
+        "{}",
+        r["unknown_host_calls"]
     );
+    assert_eq!(sign_count(&r, NOT_DELIVERED), 1);
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn the_beehive_set_is_not_answered_once_it_may_have_changed_unseen() {
-    // BlockBehaviour$Properties#of (`u` under B-W3) and BlockEntityType#validBlocks (Fabric BlockEntityTypeMixin + widened store) count for every case.
+    // An unsupported add throws. Catch it so the following field read is
+    // actually exercised. The count below also checks that the add ran.
     const ADD: &str =
         "try { type.addValidBlock(new BeehiveBlock(props)); } catch (Error refused) {}";
     let read_then_add = format!("type.validBlocks.size(); {ADD}");
-    for (before, fabric, hook) in [
-        (ADD, true, false),
-        (read_then_add.as_str(), true, false),
-        ("type.validBlocks = null;", true, false),
-        ("type.validBlocks = java.util.Set.of();", true, false),
-        ("", true, true),
-        ("", false, false),
+    let mut failures = Vec::new();
+    // The setup, and what it and the read after it count.
+    for (before, fabric, hook, counts) in [
+        (ADD, true, false, [1, 0, 0, 1]),
+        // An answered read does not outlive an unseen change either.
+        (read_then_add.as_str(), true, false, [1, 1, 0, 1]),
+        ("type.validBlocks = null;", true, false, [2, 0, 0, 0]),
+        (
+            "type.validBlocks = java.util.Set.of();",
+            true,
+            false,
+            [2, 0, 0, 0],
+        ),
+        // A kept write before a lost one.
+        (
+            "type.validBlocks = new java.util.HashSet<>(); type.validBlocks = new java.util.LinkedHashSet<>();",
+            true,
+            false,
+            [2, 0, 1, 0],
+        ),
+        (
+            r#"try {
+                net.minecraft.world.level.block.entity.BlockEntityType.class
+                    .getDeclaredField("validBlocks").setAccessible(true);
+            } catch (Throwable refused) {}"#,
+            true,
+            false,
+            [1, 0, 0, 0],
+        ),
+        ("", true, true, [1, 0, 0, 0]),
+        ("", false, false, [1, 0, 0, 0]),
     ] {
-        let r = beehive_probe(&format!("{before}\ntype.validBlocks.size();"), fabric, hook);
-        assert_eq!(probe_results(&r), [false], "{before}: {}", r["failed"]);
-        assert_member_counted(
-            &r,
-            "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-            before,
-        );
+        // The report retains the first refusal, which may be the add or
+        // reflection. Only issue a second read if the first one produced
+        // a placeholder and its use failed at the expected site.
+        let after = r#"
+            try { type.validBlocks.size(); }
+            catch (Error e) {
+                if (e.getMessage() != null && e.getMessage().contains("BlockEntityType#validBlocks")) {
+                    type.validBlocks.size();
+                }
+                throw e;
+            }"#;
+        let r = beehive_probe(&format!("{before}\n{after}"), fabric, hook);
+        let mut expected = counts;
+        expected[0] += 1;
+        let actual = beehive_counts(&r);
+        if actual != expected || probe_results(&r) != [false] {
+            failures.push(format!(
+                "{before} fabric={fabric} hook={hook}: {actual:?} expected {expected:?}, {}",
+                r["failed"]
+            ));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn the_beehive_set_stays_closed_without_a_widener() {
     let r = block_entity_type_probe(
         r#"
@@ -4783,13 +5130,8 @@ fn the_beehive_set_stays_closed_without_a_widener() {
         false,
         None,
     );
-    // BlockBehaviour$Properties#of (`u` under B-W3) in the shared probe prelude counts before validBlocks is reached.
-    assert_eq!(probe_results(&r), [false], "{}", r["failed"]);
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-        "beehive_closed_without_widener",
-    );
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(beehive_counts(&r), [0; 4], "{}", r["unknown_host_calls"]);
 }
 
 fn conflict_jar(
@@ -4824,7 +5166,7 @@ fn conflict_jar(
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_builder_rejects_duplicate_keys_and_products_before_binding() {
     let inputs = inputs();
     let dir = tempfile::tempdir().unwrap();
@@ -4838,16 +5180,53 @@ fn entity_builder_rejects_duplicate_keys_and_products_before_binding() {
     );
     let sync = registry_sync(&inputs, root);
     let report = run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync));
-    // EntityType$Builder#createNothing (`u` under B-W3) and Registry#register* (Fabric MappedRegistryMixin) count under the strict gate.
-    assert_member_counted(
-        &report,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        "entity_builder_rejects_duplicate",
+    let rows = report["registrations"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{report}");
+    for (row, id) in rows.iter().zip(["conflict:first", "conflict:second"]) {
+        assert_eq!(row["registry"], "minecraft:entity_type");
+        assert_eq!(row["id"], id);
+        assert_eq!(row["typed"], false);
+    }
+    assert_eq!(
+        probe_results(&report),
+        [true, false, false, true],
+        "{report}"
     );
+    let failed = report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 2, "{report}");
+    let base = &sync_baseline()["unknown_host_call_count"];
+    assert_eq!(
+        report["unknown_host_call_count"].as_u64().unwrap(),
+        base.as_u64().unwrap() + 2,
+        "{report}"
+    );
+    let calls = probe_calls(&report);
+    assert_eq!(
+        calls.iter().filter_map(|(_, n)| *n).sum::<u64>(),
+        2,
+        "{report}"
+    );
+    for (failure, (name, ty)) in failed.iter().zip([
+        ("registerForHolder", "ResourceKey"),
+        ("register", "Identifier"),
+    ]) {
+        let call = format!(
+            "net/minecraft/core/Registry#{name}(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/{ty};"
+        );
+        assert!(failure.as_str().unwrap().contains(&call), "{failure}");
+        assert!(
+            report["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[0].as_str().unwrap().starts_with(&call) && row[1] == 1),
+            "{report}"
+        );
+    }
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/core/registries/BuiltInRegistries#BLOCK_ENTITY_TYPELnet/minecraft/core/Registry; and net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn block_entity_builder_rejects_duplicate_keys_and_products_with_or_without_sync() {
     let inputs = inputs();
     let dir = tempfile::tempdir().unwrap();
@@ -4868,17 +5247,41 @@ fn block_entity_builder_rejects_duplicate_keys_and_products_with_or_without_sync
         ("sync", "fabric", api),
     ] {
         let report = run_entity_probe(&inputs, root, &jar, kind, api);
-        // BuiltInRegistries#BLOCK_ENTITY_TYPE (`u`: BuiltInRegistries.<clinit> closure), BlockEntityTypes#CHEST and Registry#register count before duplicate registration.
-        assert_member_counted(
-            &report,
-            "net/minecraft/core/registries/BuiltInRegistries#BLOCK_ENTITY_TYPE",
-            mode,
-        );
+        let rows = report["registrations"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{mode}: {rows:?}");
+        for (row, id) in rows.iter().zip(["conflict:same_key", "conflict:original"]) {
+            assert_eq!(row["registry"], "minecraft:block_entity_type");
+            assert_eq!(row["id"], id);
+        }
+        let failed = report["failed"].as_array().unwrap();
+        let expected = [
+            ("register", "net/minecraft/resources/Identifier"),
+            ("registerForHolder", "net/minecraft/resources/Identifier"),
+            ("register", "java/lang/String"),
+            ("registerForHolder", "net/minecraft/resources/ResourceKey"),
+        ];
+        assert_eq!(failed.len(), expected.len(), "{mode}: {failed:?}");
+        for (failure, (name, ty)) in failed.iter().zip(expected) {
+            let call =
+                format!("net/minecraft/core/Registry#{name}(Lnet/minecraft/core/Registry;L{ty};");
+            assert!(
+                failure.as_str().unwrap().contains(&call),
+                "{mode}: {failure}"
+            );
+            assert!(
+                report["unknown_host_calls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| { row[0].as_str().unwrap().starts_with(&call) && row[1] == 1 }),
+                "{mode}: {call}"
+            );
+        }
     }
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime, release shims and DFU"]
+#[ignore = "requires pinned Fabric API, runtime, release shims and DFU; blocked by net/minecraft/world/level/block/Blocks#COMPOSTERLnet/minecraft/world/level/block/Block;"]
 fn block_entity_builder_early_registration_lifetime() {
     let inputs = inputs();
     let dir = tempfile::tempdir().unwrap();
@@ -4911,17 +5314,43 @@ fn block_entity_builder_early_registration_lifetime() {
         // keeps an unregistered product until the freeze, so the fixture's discarded product
         // rightly stays alive.
         let report = run_entity_probe(&inputs, root, &jar, "preLaunch,main", api);
-        // Blocks#COMPOSTER (`u`: Blocks.<clinit> closure) counts before BlockEntityType.builtInRegistryHolder.
-        assert_member_counted(
-            &report,
-            "net/minecraft/world/level/block/Blocks#COMPOSTER",
-            mode,
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{mode}: {failed:?}");
+        assert!(
+            failed[0]
+                .as_str()
+                .unwrap()
+                .contains("BlockEntityType#builtInRegistryHolder"),
+            "{mode}: {failed:?}"
         );
+        assert!(
+            report["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row[0]
+                        .as_str()
+                        .unwrap()
+                        .contains("BlockEntityType#builtInRegistryHolder")
+                        && row[1] == 1
+                })
+        );
+        let registrations = report["registrations"].as_array().unwrap();
+        for name in ["first", "second", "mapped", "via_holder"] {
+            let id = format!("lifetime:{name}");
+            assert!(
+                registrations
+                    .iter()
+                    .any(|row| row["registry"] == "minecraft:block_entity_type" && row["id"] == id),
+                "{mode}: {id}"
+            );
+        }
     }
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/core/registries/BuiltInRegistries#registerSimple(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap;)Lnet/minecraft/core/Registry;"]
 fn simple_registry_gate() {
     const REGISTER: &str = "net/minecraft/core/registries/BuiltInRegistries#registerSimple(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap;)Lnet/minecraft/core/Registry;";
     let i = inputs();
@@ -5048,19 +5477,93 @@ public class Reg {
         }
         return;
     }
-    // BuiltInRegistries#registerSimple (`u`: Fabric MappedRegistryMixin + external closures) and Identifier#fromNamespaceAndPath (`u`) count on main.
-    let main = launch_report(&i, work, "main", &i.api, &jar, "main");
-    assert_member_counted(&main.report, REGISTER, "simple_registry_gate main");
-    let server = launch_report(&i, work, "server", &i.api, &jar, "fabric");
-    assert_member_counted(&server.report, REGISTER, "simple_registry_gate server");
-    let early = launch_report(&i, work, "early", &i.api, &jar, "preLaunch");
-    assert_member_counted(&early.report, REGISTER, "simple_registry_gate early");
+    let main = launch(&i, work, "main", &i.api, &jar, "main");
+    assert_eq!(main.counted(REGISTER), 0);
+    let server = launch(&i, work, "server", &i.api, &jar, "fabric");
+    // Conservative boundary. Registry Sync 8.0.7 actually defers freeze past
+    // server entrypoints too. Only main is verified for the current answer.
+    assert_eq!(server.counted(REGISTER), 1);
+    let early = launch(&i, work, "early", &i.api, &jar, "preLaunch");
+    assert_eq!(early.counted(REGISTER), 1);
+    // The pinned registry sync alone is no proof on a client: this selection was not reviewed.
     let client = launch_report(&i, work, "client", &i.api, &jar, "main-client");
-    assert_member_counted(&client.report, REGISTER, "simple_registry_gate client");
+    assert_eq!(client.counted(REGISTER), 1, "{}", client.report);
+
+    let mut archive = ZipArchive::new(fs::File::open(&i.api).unwrap()).unwrap();
+    let mut files = Vec::new();
+    let mut changed = false;
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).unwrap();
+        if entry.is_dir() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.starts_with("META-INF/jars/fabric-registry-sync-v0-") && name.ends_with(".jar") {
+            // Add one byte to the EOCD comment, leaving all entries intact.
+            assert!(bytes.ends_with(&[0, 0]));
+            let n = bytes.len();
+            bytes[n - 2] = 1;
+            bytes.push(b'x');
+            changed = true;
+        }
+        files.push((name, bytes));
+    }
+    assert!(changed);
+    let unpinned = work.join("repacked.jar");
+    fs::write(&unpinned, zip(files)).unwrap();
+    let other = launch_report(&i, work, "unpinned", &unpinned, &jar, "main");
+    assert_eq!(other.counted(REGISTER), 1, "unpinned registry sync");
+
+    let mut other_probe = meta;
+    other_probe["entrypoints"] = json!({"main":["fx.Reg::hooks"]});
+    write_probe(&other_probe);
+    let hooks = launch(&i, work, "hooks", &i.api, &jar, "main");
+    assert_eq!(hooks.counted(REGISTER), 1, "root listener");
+    assert_eq!(hooks.counted("net/minecraft/core/Registry#register(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;"),1,"target listener");
+    other_probe["entrypoints"] = json!({"main":["fx.Reg::locations"]});
+    write_probe(&other_probe);
+    let locations = launch_report(&i, work, "locations", &i.api, &jar, "main");
+    assert_eq!(locations.counted(REGISTER), 0);
+    // Both source paths reach the same retained Identifier on the JVM.
+    // Returning a freshly reconstructed Identifier would lose that identity.
+    for member in [
+        "net/minecraft/resources/ResourceKey#identifier()Lnet/minecraft/resources/Identifier;",
+        "net/minecraft/core/MappedRegistry#getResourceKey(Ljava/lang/Object;)Ljava/util/Optional;",
+    ] {
+        assert_eq!(
+            locations.counted(member),
+            1,
+            "{member}: {}",
+            locations.report
+        );
+    }
+    other_probe["entrypoints"] = json!({"main":["fx.Reg::refusal"]});
+    write_probe(&other_probe);
+    let refused = launch_report(&i, work, "refused", &i.api, &jar, "main");
+    assert_eq!(refused.counted(REGISTER), 0);
+    assert!(
+        refused.report["bridge_refusals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.to_string().contains("missing file converter prefix")),
+        "{}",
+        refused.report
+    );
+    assert_eq!(
+        refused.counted(
+            "net/minecraft/core/MappedRegistry#containsKey(Lnet/minecraft/resources/Identifier;)Z"
+        ),
+        1,
+        "{}",
+        refused.report
+    );
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/core/registries/BuiltInRegistries#REGISTRYLnet/minecraft/core/Registry;"]
 fn root_registry_stream() {
     const STREAM: &str = "net/minecraft/core/Registry#stream()Ljava/util/stream/Stream;";
     let i = inputs();
@@ -5121,19 +5624,10 @@ public class Roots {
         Some(("fx/Roots.java", &source)),
         json!({"main":["fx.Roots::probe"],"server":["fx.Roots::probe"]}),
     );
-    // BuiltInRegistries#REGISTRY (`u` under B-W3 + Fabric MappedRegistryMixin) counts on main and server.
-    let main = launch_report(&i, w.path(), "roots", &i.api, &jar, "main");
-    assert_member_counted(
-        &main.report,
-        "net/minecraft/core/registries/BuiltInRegistries#REGISTRY",
-        "root_registry_stream main",
-    );
+    let main = launch(&i, w.path(), "roots", &i.api, &jar, "main");
+    assert_eq!(main.counted(STREAM), 0);
     let server = launch_report(&i, w.path(), "rootslate", &i.api, &jar, "server");
-    assert_member_counted(
-        &server.report,
-        "net/minecraft/core/registries/BuiltInRegistries#REGISTRY",
-        "root_registry_stream server",
-    );
+    assert!(server.counted(STREAM) > 0);
 }
 
 /// The Fabric API modules that delay the registry freeze: registry sync and what it depends on.
@@ -5295,7 +5789,7 @@ fn freeze_failure(names: &str) -> String {
 /// Run the release shims with Sponge and [`registry_sync`], without Fabric API's own EntityType
 /// mixins.
 #[test]
-#[ignore = "needs pinned Fabric and Minecraft inputs"]
+#[ignore = "needs pinned Fabric and Minecraft inputs; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn door_probe_direct_template() {
     let report = entity_probe(
         r#"
@@ -5312,19 +5806,31 @@ fn door_probe_direct_template() {
         "#,
         "",
     );
-    // BlockBehaviour$Properties#of (`u` under B-W3) and Identifier#fromNamespaceAndPath (`u`: StringUtils) count before DoorBlock.<init>.
-    assert_member_counted(
-        &report,
-        "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-        "door_probe_direct_template",
+    assert_eq!(report["failed"], json!([]));
+    // Both constructors still contribute one counted call each. Only the
+    // declaration is supported, via the matching Sunrise door template.
+    assert!(
+        report["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row[0].as_str().is_some_and(
+                |name| name.starts_with("net/minecraft/world/level/block/DoorBlock#<init>")
+            ) && row[1] == 2)
     );
+    let rows = report["registrations"].as_array().unwrap();
+    for name in ["entityprobe:oak", "entityprobe:iron"] {
+        let row = rows.iter().find(|row| row["id"] == name).unwrap();
+        assert_eq!(row["registry"], "minecraft:block");
+        assert_eq!(row["typed"], true, "{row} {}", report["unknown_host_calls"]);
+    }
 }
 
 /// Fabric's `BlockItemTracker` hands a registered item `Item.BY_BLOCK`. An item's own
 /// `registerBlocks` (Farmer's Delight's tomato seeds) runs inside the registration and may file
 /// other blocks of its mod. Any other use of the map is refused, and vanilla's rows with it.
 #[test]
-#[ignore = "needs pinned Fabric and Minecraft inputs"]
+#[ignore = "needs pinned Fabric and Minecraft inputs; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn an_items_own_register_blocks_runs_when_it_is_registered() {
     const MEMBERS: &str = r#"
     static net.minecraft.world.level.block.Block block(String name) {
@@ -5366,13 +5872,56 @@ fn an_items_own_register_blocks_runs_when_it_is_registered() {
         if (!RAN.equals(java.util.List.of("rows", "registered"))) throw new AssertionError(RAN);
         if (FIRST.asItem() != seeds || SECOND.asItem() != seeds) throw new AssertionError("rows");
     "#);
-    // BlockBehaviour$Properties#of (`u` under B-W3) counts in Seeds/block static init before Item.registerBlocks.
-    assert_eq!(probe_results(&filed), [false], "{filed}");
-    assert_member_counted(
-        &filed,
-        "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-        "an_items_own_register_blocks",
+    assert_eq!(probe_results(&filed), [true], "{filed}");
+    assert_eq!(filed["failed"], json!([]), "{filed}");
+    let calls = probe_calls(&filed);
+    assert!(
+        !calls
+            .iter()
+            .any(|(call, _)| call.contains("BY_BLOCK") || call.contains("asItem")),
+        "{calls:?}"
     );
+
+    // The game's exception is the mod's own.
+    let thrown = run(r#"
+        try {
+            add(new Seeds() {
+                @Override void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {
+                    throw new IllegalStateException("own");
+                }
+            });
+        } catch (IllegalStateException e) {
+            if (!"own".equals(e.getMessage())) throw e;
+            RAN.add("thrown");
+        }
+        if (!RAN.equals(java.util.List.of("thrown"))) throw new AssertionError(RAN);
+    "#);
+    assert_eq!(probe_results(&thrown), [true], "{thrown}");
+
+    for (more, used) in [
+        (
+            "map.put(net.minecraft.world.level.block.Blocks.MELON, this);",
+            "Item.BY_BLOCK.put of a row the host cannot keep",
+        ),
+        (
+            "if (map.size() == 0) RAN.clear();",
+            "java/util/Map#size()I: unknown value from counted host call net/minecraft/world/item/Item#BY_BLOCK",
+        ),
+        (
+            "if (map.put(FIRST, this) == this) RAN.clear();",
+            "unknown value from counted host call net/minecraft/world/item/Item#BY_BLOCK.put",
+        ),
+    ] {
+        let seeds = format!(
+            "new Seeds() {{ @Override void more(java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.item.Item> map) {{ {more} }} }}"
+        );
+        let refused = run(&format!("add({seeds});"));
+        assert_eq!(probe_results(&refused), [false], "{more}: {refused}");
+        assert!(
+            refused["failed"][0].as_str().unwrap().contains(used),
+            "{more}: {refused}"
+        );
+    }
 }
 
 fn entity_probe(body: &str, config_name: &str) -> Value {
@@ -5632,15 +6181,27 @@ fn assert_factories_counted(r: &Value) {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#of(Lnet/minecraft/world/entity/EntityType$EntityFactory;Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_category_capacity_preserves_both_initializers() {
     for hook in [String::new(), CAPACITY_HOOK.replace("EXTRA", "")] {
         let r = entity_order(ENTITY_ORDER, &hook, None);
-        // EntityType$Builder#of (`u` under B-W3: constructor closure leaves game classes) counts before registration.
-        assert_member_counted(
-            &r,
-            "net/minecraft/world/entity/EntityType$Builder#of(",
-            "entity_probe_category_capacity_preserves",
+        assert_probe_ran(&r, &[]);
+        if !hook.is_empty() {
+            assert_eq!(
+                r["mixin"]["filtered_game_mixins"]["entityprobe"]["fx.mixin.Width"],
+                json!(["net.minecraft.world.entity.MobCategory"]),
+                "{r}"
+            );
+        }
+        assert_eq!(
+            r["registrations"],
+            json!([
+                {"registry":"minecraft:entity_type","id":"entityprobe:bomb","type":null,"typed":false},
+                {"registry":"minecraft:item","id":"entityprobe:bomb","type":"item","typed":true},
+                {"registry":"minecraft:entity_type","id":"entityprobe:alligator","type":null,"typed":false},
+                {"registry":"minecraft:item","id":"entityprobe:alligator","type":"item","typed":true}
+            ]),
+            "{r}"
         );
     }
 }
@@ -5680,7 +6241,7 @@ fn entity_probe_category_capacity_requires_unchanged_initialization() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#of(Lnet/minecraft/world/entity/EntityType$EntityFactory;Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_category_capacity_cold_helpers() {
     let inputs = inputs();
     let dir = tempfile::tempdir().unwrap();
@@ -5793,17 +6354,8 @@ class Uuid implements fx.Probe.Extra {{}}"#,
         }
         assert_eq!(r["entrypoint_results"].as_array().unwrap().len(), 2, "{r}");
         if matches!(edit, HelperEdit::Clean) {
-            // EntityType$Builder#of and #createNothing are `u` under strict B-W3 (builder constructor closure leaves game classes).
-            assert_member_counted(
-                &r,
-                "net/minecraft/world/entity/EntityType$Builder#of(",
-                "cold_helpers clean",
-            );
-            assert_member_counted(
-                &r,
-                "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-                "cold_helpers clean",
-            );
+            assert_eq!(r["verdict"], "ran-clean", "{r}");
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
             continue;
         }
         if matches!(edit, HelperEdit::Mixin) {
@@ -6048,33 +6600,63 @@ fn category_factory_counts(r: &Value) -> Vec<u64> {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#of(Lnet/minecraft/world/entity/EntityType$EntityFactory;Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_category_trio_leaves_the_factories_alone() {
     let r = category_trio(CATEGORY_TRIO, "", ">=0.19.0", None);
-    // EntityType$Builder#of and #createNothing are `u` under strict B-W3 (builder constructor closure leaves game classes).
-    assert_eq!(category_factory_counts(&r), [1, 1], "{r}");
+    assert_eq!(category_factory_counts(&r), [0, 0], "{r}");
+    // Only the factories are proven. The pack's next stop is this cast, in ServerCore's
+    // IMobCategory, and it still refuses.
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{r}");
+    let message = failed[0].as_str().unwrap();
+    for part in [
+        "unwoven game interface: mod=entityprobe mixin=fx.mixin.Core",
+        "target=net.minecraft.world.entity.MobCategory",
+        "observation=fx/Probe$Capacity",
+    ] {
+        assert!(message.contains(part), "{part}: {r}");
+    }
 }
 
 /// Friends & Foes reads its categories with `valueOf`, which only the woven enum answers.
 #[test]
 #[ignore = "requires pinned Fabric runtime and release shims"]
 fn entity_probe_category_extension_adds_the_mixins_constants() {
+    const MOB_CATEGORY_GET_NAME: &str =
+        "net/minecraft/world/entity/MobCategory#getName()Ljava/lang/String;";
     let r = category_probe(CATEGORY_TRIO, "", ">=0.19.0", None, &["added"]);
-    // MobCategory#getName counts under strict B-W2 because Core's @Inject on <init> writes fields.
+    // `MobCategory.valueOf("GLARES")` / `"RASCALS"` still resolve on the woven enum, and
+    // `MobCategory#getName()` is now counted under the strict B3 gate (`MobCategory.<clinit>`
+    // is unknown). Assert that exact single refusal and nothing else.
+    assert_eq!(
+        r["failed"],
+        json!([format!(
+            "preLaunch fx.Probe: encoding an answer: unknown value from counted host call {MOB_CATEGORY_GET_NAME} was used"
+        )]),
+        "{r}"
+    );
     assert_eq!(
         r["category_lines"],
         json!(["decaf: MobCategory has added constants: GLARES RASCALS"]),
         "{r}"
     );
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/MobCategory#getName()",
-        "category_extension_adds",
+    assert_eq!(r["unknown_host_call_count"], 1, "{r}");
+    assert_eq!(
+        r["unknown_host_calls"],
+        json!([[MOB_CATEGORY_GET_NAME, 1]]),
+        "{r}"
     );
     // Two of the Mixins hook the capacity, so an added constant's stays counted.
     let r = category_probe(CATEGORY_TRIO, "", ">=0.19.0", None, &["capacity"]);
     let capacity = "net/minecraft/world/entity/MobCategory#getMaxInstancesPerChunk()I";
-    assert_member_counted(&r, capacity, "category_extension_capacity");
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row[0] == capacity),
+        "{r}"
+    );
 }
 
 /// With MixinSquared and no adjuster, nothing has loaded its adjuster registrar when the launch
@@ -6082,6 +6664,8 @@ fn entity_probe_category_extension_adds_the_mixins_constants() {
 #[test]
 #[ignore = "requires DECAF_FACTORY_HELPER_JARS, pinned Fabric runtime and release shims"]
 fn entity_probe_category_extension_with_unloaded_extension_registrars() {
+    const MOB_CATEGORY_GET_NAME: &str =
+        "net/minecraft/world/entity/MobCategory#getName()Ljava/lang/String;";
     let jars = PathBuf::from(std::env::var_os("DECAF_FACTORY_HELPER_JARS").unwrap());
     let pack = jars.join("c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar");
     let mut archive = ZipArchive::new(fs::File::open(pack).unwrap()).unwrap();
@@ -6104,11 +6688,12 @@ fn entity_probe_category_extension_with_unloaded_extension_registrars() {
         json!(["decaf: MobCategory has added constants: GLARES RASCALS"]),
         "{r}"
     );
-    // MobCategory#getName counts under strict B-W2 because Core's @Inject on <init> writes fields.
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/MobCategory#getName()",
-        "category_extension_unloaded",
+    assert_eq!(
+        r["failed"],
+        json!([format!(
+            "preLaunch fx.Probe: encoding an answer: unknown value from counted host call {MOB_CATEGORY_GET_NAME} was used"
+        )]),
+        "{r}"
     );
 }
 
@@ -6444,7 +7029,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 }
 
 #[test]
-#[ignore = "requires DECAF_FACTORY_HELPER_JARS, pinned Fabric runtime and release shims"]
+#[ignore = "requires DECAF_FACTORY_HELPER_JARS, pinned Fabric runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#of(Lnet/minecraft/world/entity/EntityType$EntityFactory;Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_pack_helpers_leave_the_factories_and_float_calls_alone() {
     let r = pack_helpers(|_| {});
     let selected = &r["mixin"]["filtered_game_mixins"]["entityprobe"];
@@ -6476,12 +7061,38 @@ fn entity_probe_pack_helpers_leave_the_factories_and_float_calls_alone() {
     ] {
         assert_eq!(selected[mixin], json!([target]), "{r}");
     }
-    // EntityType$Builder#of and #createNothing (`u` under B-W3) and EntityDimensions#scalable (`u`: Vec3.<clinit>/external closure) count.
-    assert!(category_factory_counts(&r).iter().all(|&n| n >= 1), "{r}");
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/EntityDimensions#scalable(",
-        "pack_helpers",
+    assert_eq!(category_factory_counts(&r), [0, 0], "{r}");
+    let failed = r["failed"].as_array().unwrap();
+    let stops = [
+        "EntityType$Builder#vehicleAttachment(",
+        "EntityDimensions#scale(",
+    ];
+    assert_eq!(failed.len(), stops.len(), "{r}");
+    for (message, stop) in failed.iter().zip(stops) {
+        assert!(message.as_str().unwrap().contains(stop), "{stop}: {r}");
+    }
+    // The helper proof covers the factories and their float setters. Lithium's
+    // separate table initializer is still skipped at loader open and must count.
+    assert_eq!(
+        r["fabric_boot"]["after_open"]["cause"]["member"],
+        "net/caffeinemc/mods/lithium/mixin/math/sine_lut/MthMixin#onClassInit(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+        "{r}"
+    );
+    assert_eq!(r["unknown_host_call_count"], stops.len() + 1, "{r}");
+    assert_eq!(
+        r["unknown_host_calls"],
+        json!([
+            ["net/minecraft/util/Mth#<clinit>", 1],
+            [
+                "net/minecraft/world/entity/EntityDimensions#scale(F)Lnet/minecraft/world/entity/EntityDimensions;",
+                1
+            ],
+            [
+                "net/minecraft/world/entity/EntityType$Builder#vehicleAttachment(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/entity/EntityType$Builder;",
+                1
+            ]
+        ]),
+        "{r}"
     );
 }
 
@@ -6548,7 +7159,7 @@ fn entity_probe_pack_helpers_refuse_any_other_file() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_category_capacity_live_selection() {
     let hook = CAPACITY_HOOK.replace("EXTRA", "");
     let changing = ENTITY_DECISION
@@ -6566,18 +7177,21 @@ fn entity_probe_category_capacity_live_selection() {
         ENTITY_ORDER,
         &hook,
     );
-    // EntityType$Builder#createNothing (`u` under B-W3) counts before `before` is registered.
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        "live_selection",
+    assert_eq!(r["registrations"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["registrations"][0]["id"], "entityprobe:before", "{r}");
+    assert!(
+        r["failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("EntityType$Builder#of("),
+        "{r}"
     );
 }
 
 /// `--fabric-epoch-ladder` names the check that refused each factory and every other companion a
 /// Mixin reaches, in check order. The launch is otherwise the one without the flag.
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#of(Lnet/minecraft/world/entity/EntityType$EntityFactory;Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_refusals_name_the_first_check() {
     const CATEGORY: &str = "net/minecraft/world/entity/MobCategory";
     const VEC3: &str = "net/minecraft/world/phys/Vec3";
@@ -6703,21 +7317,40 @@ class Pool {{
             r["mixin"]["filtered_game_mixins"]
         );
         let refusals = &r["fabric_entity_factory_refusals"];
-        let _rows = refusals["rows"].as_array().unwrap();
-        // EntityType$Builder#of and #createNothing are `u` under strict B-W3 (builder constructor closure leaves game classes), so every case counts at the member gate.
-        assert_member_counted(
-            &r,
-            "net/minecraft/world/entity/EntityType$Builder#",
-            &format!("{mixins:?}"),
-        );
-        let _ = (first, touched);
+        let rows = refusals["rows"].as_array().unwrap();
+        let Some((check, owner)) = first else {
+            assert_eq!(refusals["refused"], 0, "{r}");
+            assert_eq!(r["verdict"], "ran-clean", "{r}");
+            continue;
+        };
+        assert_eq!(refusals["refused"], 1, "{r}");
+        assert_eq!(rows[0]["slot"], "0", "{r}");
+        assert_eq!(rows[0]["owner"].as_str().unwrap_or(""), owner, "{r}");
+        if owner.is_empty() {
+            // Whether a class load has read the late config again decides which check it is.
+            assert!(rows[0]["check"].as_str().unwrap().starts_with(check), "{r}");
+            continue;
+        }
+        assert_eq!(rows[0]["check"], check, "{r}");
+        let found: Vec<_> = rows[0]["touched"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["owner"].as_str().unwrap(),
+                    c["mixins"].as_array().unwrap().len(),
+                )
+            })
+            .collect();
+        assert_eq!(found, touched, "{r}");
     }
 }
 
 /// `--fabric-epoch-ladder` names the check that refused `build` and every other class it could
 /// not get past, apart from the factory report. The launch is otherwise the one without the flag.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_build_refusals_name_every_blocker() {
     const TYPE: &str = "net/minecraft/world/entity/EntityType";
     const IDENTIFIER: &str = "net/minecraft/resources/Identifier";
@@ -6810,15 +7443,63 @@ class Name { public double twice(double value) { return value * 2; } }"#,
             ] {
                 assert_eq!(plain[field], r[field], "{mixins:?} synced={synced} {field}");
             }
-            // EntityType$Builder#createNothing (`u` under B-W3) and Identifier#fromNamespaceAndPath (`u`: StringUtils) count before build().
+            assert_eq!(r["fabric_entity_factory_refusals"]["refused"], 0, "{r}");
+            let builds = &r["fabric_entity_build_refusals"];
+            let late = entry.ends_with("late");
+            if synced && blocked.is_empty() && !late {
+                assert_eq!(builds["refused"], 0, "{r}");
+                assert_eq!(builds["blocker_sets"], json!([]), "{r}");
+                assert_probe_ran(&plain, &[]);
+                assert_eq!(r["registrations"].as_array().unwrap().len(), 1, "{r}");
+                assert_eq!(r["registrations"][0]["id"], "entityprobe:one", "{r}");
+                continue;
+            }
+            // Without registry sync bootstrap froze the registry, and the real `build` throws.
+            let frozen = json!({
+                "owner": null, "checks": ["registry_phase"], "mixins": null, "exact": false
+            });
             assert_eq!(r["registrations"], json!([]), "{r}");
             assert_ne!(r["verdict"], "ran-clean", "{r}");
-            assert_member_counted(
-                &r,
-                "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-                &format!("{mixins:?} synced={synced}"),
-            );
-            let _ = blocked;
+            assert_eq!(builds["refused"], 1, "{r}");
+            let row = &builds["rows"][0];
+            assert_eq!(row["blockers"], 0, "{r}");
+            assert_eq!(row["call"], json!([]), "{r}");
+            let set = &builds["blocker_sets"][0];
+            if late {
+                let check = row["check"].as_str().unwrap();
+                assert!(check.starts_with("selection_"), "{r}");
+                assert_eq!(row["owner"], Value::Null, "{r}");
+                assert_eq!(set[0]["checks"], json!([check]), "{r}");
+                assert_eq!(row["unchecked"][0], "builder_owner", "{r}");
+                continue;
+            }
+            // Registry sync has Mixins of its own on other companions. Each has a proof, which the
+            // report does not check again.
+            let unchecked = if synced {
+                json!(["helper_proof"])
+            } else {
+                json!([])
+            };
+            assert_eq!(row["unchecked"], unchecked, "{r}");
+            let Some(first) = blocked.first() else {
+                assert_eq!(row["check"], "registry_phase", "{r}");
+                assert_eq!(row["owner"], Value::Null, "{r}");
+                assert_eq!(set, &json!([frozen]), "{r}");
+                continue;
+            };
+            assert_eq!(row["check"], "mixin_targeted", "{r}");
+            assert_eq!(row["owner"], first.0, "{r}");
+            let expected: Vec<_> = blocked
+                .iter()
+                .map(|(owner, mixin)| {
+                    json!({
+                        "owner": owner, "checks": ["mixin_targeted", "host_selection_hooked"],
+                        "mixins": [mixin], "exact": true
+                    })
+                })
+                .chain((!synced).then_some(frozen))
+                .collect();
+            assert_eq!(set, &json!(expected), "{r}");
         }
     }
 }
@@ -6853,7 +7534,7 @@ fn entity_probe_default_interface_initializer_on_companion_counts() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_declined_companion_requires_a_clean_plugin_window() {
     for observation in ["", "Math.random();"] {
         let r = entity_probe_selection(
@@ -6874,12 +7555,8 @@ public class Width { @Overwrite public float width() { return 99f; } }"#,
                 json!(["fx.mixin.Width"]),
                 "{r}"
             );
-            // EntityType$Builder#createNothing is `u` under strict B-W3 (builder constructor closure leaves game classes).
-            assert_member_counted(
-                &r,
-                "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-                "declined_companion clean",
-            );
+            assert_probe_ran(&r, &[]);
+            assert_eq!(r["registrations"][0]["id"], "entityprobe:decision", "{r}");
         } else {
             assert_eq!(
                 decisions["verdicts"]["fx.Decision"], "counted in its own window",
@@ -6903,7 +7580,7 @@ public class Width { @Overwrite public float width() { return 99f; } }"#,
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityDimensions#scalable(FF)Lnet/minecraft/world/entity/EntityDimensions;"]
 fn entity_probe_late_configuration() {
     // A counted primitive ends this entrypoint. Exercise the factory and
     // a pre-existing record independently, in fresh Sponge sessions.
@@ -6925,12 +7602,9 @@ fn entity_probe_late_configuration() {
             ),
             "start.json",
         );
-        // EntityDimensions#scalable is `u` under strict B-W3 (Vec3.<clinit>/external closure), so it counts before Mixins.addConfiguration.
-        assert_member_counted(
-            &r,
-            "net/minecraft/world/entity/EntityDimensions#scalable(",
-            method,
-        );
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        let key = format!("net/minecraft/world/entity/EntityDimensions#{method}");
+        assert!(calls.iter().any(|row| row[0] == key && row[1] == 1), "{r}");
     }
 }
 
@@ -6955,7 +7629,7 @@ fn entity_probe_width_overwrite() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_stored_fields() {
     let r = entity_probe(
         r#"
@@ -6974,12 +7648,7 @@ fn entity_probe_stored_fields() {
     "#,
         "",
     );
-    // EntityType$Builder#createNothing (`u` under B-W3) counts before registration.
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        "entity_probe_stored_fields",
-    );
+    assert_probe_ran(&r, &[]);
 }
 
 /// A frequently executed implicit throw may lose its message under HotSpot's fast-throw
@@ -7027,7 +7696,7 @@ public class NullDetailProbe {
 /// the mod writes it between two setters. The write has no result to refuse. Before the host
 /// forgot the size, a product built afterwards answered the replaced one, uncounted.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_written_dimensions_are_not_stale() {
     const BUILDER: &str = "net/minecraft/world/entity/EntityType$Builder";
     const DIMS: &str = "Lnet/minecraft/world/entity/EntityDimensions;";
@@ -7150,18 +7819,25 @@ public class Probe implements ModInitializer {
     let r = run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync));
     assert!(!r["failed"].to_string().contains("AssertionError"), "{r}");
     assert!(!r["failed"].to_string().contains("registry freeze"), "{r}");
-    // EntityType$Builder#createNothing (`u` under B-W3) and widened Builder.dimensions (FieldScan) count.
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        "written_dimensions",
+    assert_eq!(r["registrations"].as_array().unwrap().len(), 5, "{r}");
+    let calls = probe_calls(&r);
+    let entity = "net/minecraft/world/entity/EntityType";
+    assert_eq!(
+        calls,
+        [
+            (format!("{entity}#getDimensions(){DIMS}"), Some(2)),
+            (format!("{entity}#getHeight()F"), Some(1)),
+            (format!("{entity}#getWidth()F"), Some(1)),
+            (format!("{BUILDER}#dimensions:{DIMS}"), Some(2)),
+        ],
+        "{r}"
     );
 }
 
 /// A widened write of `Builder.lootTable` has no result to refuse either. Before the host forgot
 /// the default, `build` interned it, uncounted, and a later caller's Identifier lost.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_written_loot_table_stops_the_build() {
     const BUILDER: &str = "net/minecraft/world/entity/EntityType$Builder";
     const DIMS: &str = "Lnet/minecraft/world/entity/EntityDimensions;";
@@ -7311,16 +7987,43 @@ public class Probe implements ModInitializer {
     let r = run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync));
     assert!(!r["failed"].to_string().contains("AssertionError"), "{r}");
     assert!(!r["failed"].to_string().contains("registry freeze"), "{r}");
-    // EntityType$Builder#createNothing (`u` under B-W3) and widened Builder.lootTable (FieldScan) count.
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        "written_loot_table",
+    let registered: Vec<_> = r["registrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        registered,
+        ["old", "empty", "restored", "sibling", "done"].map(|name| format!("entityprobe:{name}")),
+        "{r}"
+    );
+    let calls = probe_calls(&r);
+    let fabric = "net/fabricmc/fabric/api/object/builder/v1/entity/FabricEntityType$Builder";
+    assert_eq!(
+        calls,
+        [
+            (
+                format!(
+                    "{fabric}#createMob(Lnet/minecraft/world/entity/EntityType$EntityFactory;Lnet/minecraft/world/entity/MobCategory;Ljava/util/function/UnaryOperator;)L{BUILDER};"
+                ),
+                Some(1)
+            ),
+            (
+                format!(
+                    "{BUILDER}#build(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/entity/EntityType;"
+                ),
+                Some(6)
+            ),
+            (format!("{BUILDER}#dimensions:{DIMS}"), Some(2)),
+            (format!("{BUILDER}#lootTable:{NAME}"), Some(8)),
+        ],
+        "{r}"
     );
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_feature_sets() {
     let r = entity_probe(
         r#"
@@ -7337,16 +8040,11 @@ fn entity_probe_feature_sets() {
     "#,
         "",
     );
-    // EntityType$Builder#createNothing (`u` under B-W3) counts before requiredFeatures.
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        "entity_probe_feature_sets",
-    );
+    assert_probe_ran(&r, &[]);
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/flag/FeatureFlags#TRADE_REBALANCELnet/minecraft/world/flag/FeatureFlag;"]
 fn entity_probe_trade_set() {
     let r = entity_probe(
         r#"
@@ -7358,16 +8056,11 @@ fn entity_probe_trade_set() {
     "#,
         "",
     );
-    // EntityType$Builder#createNothing and FeatureFlags#TRADE_REBALANCE (`u` under B-W3) count.
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/flag/FeatureFlags#TRADE_REBALANCE",
-        "entity_probe_trade_set",
-    );
+    assert_probe_ran(&r, &[]);
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/flag/FeatureFlags#TRADE_REBALANCELnet/minecraft/world/flag/FeatureFlag;"]
 fn entity_probe_refused_feature_setter_leaves_no_stale_set() {
     let r = entity_probe_with(
         r#"
@@ -7399,21 +8092,22 @@ public abstract class Width {
         "{r}"
     );
     assert!(!r.to_string().contains("AssertionError"), "{r}");
-    // EntityType$Builder#createNothing and FeatureFlags#TRADE_REBALANCE (`u` under B-W3) count before requiredFeatures.
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/flag/FeatureFlags#TRADE_REBALANCE",
-        "entity_probe_refused_feature_setter",
-    );
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        "entity_probe_refused_feature_setter",
-    );
+    for member in [
+        "EntityType$Builder#requiredFeatures([Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/entity/EntityType$Builder;",
+        "EntityType#requiredFeatures()Lnet/minecraft/world/flag/FeatureFlagSet;",
+    ] {
+        let key = format!("net/minecraft/world/entity/{member}");
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        assert!(
+            calls.iter().any(|row| row[0] == key && row[1] == 1),
+            "{member}: {r}"
+        );
+    }
+    assert_eq!(r["registrations"].as_array().unwrap().len(), 2, "{r}");
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#of(Lnet/minecraft/world/entity/EntityType$EntityFactory;Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_factory_follows_each_owner() {
     check_factory_owners("", "");
     let capacity = CAPACITY_HOOK
@@ -7518,16 +8212,21 @@ fn check_factory_owners(config: &str, hook: &str) {
         "#,
         hook,
     );
-    // EntityType$Builder#of (`u` under B-W3) and Identifier#fromNamespaceAndPath (`u`: StringUtils) count before build/register.
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/EntityType$Builder#of(",
-        "check_factory_owners",
-    );
+    // The products Java dropped: the cycle's, and one of each pair.
+    let dropped =
+        freeze_failure("entity.entityprobe.cycle, entity.entityprobe.one, entity.entityprobe.two");
+    assert_probe_ran(&r, &[&dropped]);
+    let registered: Vec<_> = r["registrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(registered, ["entityprobe:one", "entityprobe:two"], "{r}");
 }
 
 #[test]
-#[ignore = "requires pinned Fabric runtime and release shims"]
+#[ignore = "requires pinned Fabric runtime and release shims; blocked by net/minecraft/tags/TagKey#create(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/tags/TagKey;"]
 fn entity_factories_retain_prelaunch_tags_before_explicit_reads() {
     let inputs = inputs();
     let dir = tempfile::tempdir().unwrap();
@@ -7554,13 +8253,14 @@ fn entity_factories_retain_prelaunch_tags_before_explicit_reads() {
         )
         .unwrap();
         let report = run_entity_probe(&inputs, root, &jar, "preLaunch,main", None);
-        // TagKey#create (`u`: Guava Interner external callback) counts during preLaunch before EntityType$Builder.
-        assert_member_counted(&report, "net/minecraft/tags/TagKey#create(", method);
+        assert_eq!(report["verdict"], "ran-clean", "{method}: {report}");
+        assert_eq!(report["entrypoint_results"][0]["returned"], true);
+        assert_eq!(report["unknown_host_call_count"], 0);
     }
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn string_entity_registration_keeps_the_winning_key_across_gc() {
     let report = entity_probe_with(
         r#"
@@ -7596,16 +8296,15 @@ fn string_entity_registration_keeps_the_winning_key_across_gc() {
         "#,
         "",
     );
-    // EntityType$Builder#createNothing (`u` under B-W3) and Identifier#parse (`u`: StringUtils) count.
-    assert_member_counted(
-        &report,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        "string_entity_registration",
-    );
+    assert_probe_ran(&report, &[]);
+    let rows = report["registrations"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["id"], "entityprobe:fresh");
+    assert_eq!(rows[1]["id"], "entityprobe:early");
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn registered_entity_and_block_entity_keys_survive_gc_in_their_own_registry() {
     let inputs = inputs();
     let dir = tempfile::tempdir().unwrap();
@@ -7631,16 +8330,23 @@ fn registered_entity_and_block_entity_keys_survive_gc_in_their_own_registry() {
 
     let sync = registry_sync(&inputs, root);
     let report = run_entity_probe(&inputs, root, &jar, "fabric", Some(&sync));
-    // EntityType$Builder#createNothing (`u` under B-W3) and Fabric MappedRegistryMixin count.
-    assert_member_counted(
-        &report,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        "registered_entity_and_block_entity_keys",
-    );
+    assert_probe_ran(&report, &[]);
+    // A retry must not replay the write, even on first materialization.
+    let rows = report["registrations"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    for (pair, registry) in rows
+        .chunks(2)
+        .zip(["minecraft:entity_type", "minecraft:block_entity_type"])
+    {
+        for (row, id) in pair.iter().zip(["keyfixture:direct", "keyfixture:holder"]) {
+            assert_eq!(row["registry"], registry);
+            assert_eq!(row["id"], id);
+        }
+    }
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_registry_roots_survive_gc() {
     let r = entity_probe_with(
         r#"
@@ -7683,12 +8389,14 @@ fn entity_probe_registry_roots_survive_gc() {
         "#,
         "",
     );
-    // EntityType$Builder#createNothing (`u` under B-W3) counts before registration.
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        "entity_probe_registry_roots",
-    );
+    assert_probe_ran(&r, &[&freeze_failure("entity.entityprobe.discard")]);
+    let registered: Vec<_> = r["registrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(registered, ["entityprobe:one", "entityprobe:two"], "{r}");
 }
 
 fn assert_intrusive_hook_stops_build(owner: &str, hook: &str) {
@@ -7699,11 +8407,11 @@ fn assert_intrusive_hook_stops_build(owner: &str, hook: &str) {
     "#;
     let members = "public static boolean armed;";
     let clean = entity_probe_with(body, "", members, "");
-    // EntityType$Builder#createNothing (`u` under B-W3) counts on both clean and hooked runs.
-    assert_member_counted(
-        &clean,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        "intrusive_hook clean",
+    assert_probe_ran(&clean, &[]);
+    assert_eq!(
+        clean["registrations"].as_array().unwrap().len(),
+        1,
+        "{clean}"
     );
 
     let r = entity_probe_with(body, "width.json", members, hook);
@@ -7713,15 +8421,22 @@ fn assert_intrusive_hook_stops_build(owner: &str, hook: &str) {
         "{r}"
     );
     assert_eq!(r["registrations"], json!([]), "{r}");
-    assert_member_counted(
-        &r,
-        "net/minecraft/world/entity/EntityType$Builder#createNothing(",
-        owner,
+    let site = "net/minecraft/world/entity/EntityType$Builder#build(";
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{r}");
+    assert!(failed[0].as_str().unwrap().contains(site), "{r}");
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row[0].as_str().unwrap().starts_with(site) && row[1] == 1 }),
+        "{r}"
     );
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_intrusive_holder_hook_stops_build_before_registration() {
     assert_intrusive_hook_stops_build(
         "net.minecraft.core.Holder$Reference",
@@ -7736,7 +8451,7 @@ public abstract class Width {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_concrete_registry_hook_stops_build_before_registration() {
     // ENTITY_TYPE uses DefaultedMappedRegistry. A Mixin may introduce
     // createIntrusiveHolder here even though vanilla only inherits it.
@@ -7759,7 +8474,7 @@ public abstract class Width<T> extends net.minecraft.core.MappedRegistry<T> {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/EntityType$Builder#createNothing(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;"]
 fn entity_probe_transitive_hooks_count() {
     for (target, hook, body, method) in [
         (
@@ -7806,20 +8521,22 @@ fn entity_probe_transitive_hooks_count() {
             json!([target]),
             "{r}"
         );
-        // Under strict B-W3, EntityType$Builder#createNothing (`u`) counts before EntityType$Builder#build when the body calls createNothing.
-        let prefix = if method == "EntityType$Builder#build" {
-            "net/minecraft/world/entity/EntityType$Builder#createNothing(".to_owned()
-        } else {
-            format!("net/minecraft/world/entity/{method}(")
-        };
-        assert_member_counted(&r, &prefix, method);
+        let prefix = format!("net/minecraft/world/entity/{method}(");
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[0].as_str().unwrap().starts_with(&prefix) && row[1] == 1),
+            "{r}"
+        );
     }
 }
 
 /// The fallback name and the installed world's data format are different facts.
 /// The adjacent reads need neither the identity of BUILT_IN nor that of a DataVersion.
 #[test]
-#[ignore = "requires real Fabric API, runtime and release shims"]
+#[ignore = "requires real Fabric API, runtime and release shims; blocked by net/minecraft/DetectedVersion#BUILT_INLnet/minecraft/WorldVersion;"]
 fn immediate_version_queries_keep_the_fallback_distinct_on_either_side() {
     let i = inputs();
     for (server, unresolved) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -7864,26 +8581,36 @@ public final class Versions {
         } else {
             client_report(&i, w.path(), &[&jar])
         };
-        // SharedConstants#getCurrentVersion (`u`: non-final CURRENT_VERSION / external closure) and DetectedVersion#BUILT_IN count even when resolved.
+        let failed = r["failed"].as_array().unwrap();
+        let builtin = "net/minecraft/DetectedVersion#BUILT_INLnet/minecraft/WorldVersion;";
+        let data = "net/minecraft/WorldVersion#dataVersion()Lnet/minecraft/world/level/storage/DataVersion;";
+        let each = if unresolved { 2 } else { 1 };
         assert_eq!(!r["mixin"]["selection_global"].is_null(), unresolved);
-        let failed = non_fabric_api_strict_failures(&r);
-        assert!(failed.len() >= 2, "{failed:?}");
-        assert_member_counted(
-            &r,
-            "net/minecraft/DetectedVersion#BUILT_IN",
-            "version_queries",
-        );
-        assert_member_counted(
-            &r,
-            "net/minecraft/SharedConstants#getCurrentVersion()",
-            "version_queries",
-        );
+        assert_eq!(failed.len(), 2 * each, "{failed:?}");
+        for key in [builtin, data] {
+            assert_eq!(
+                failed
+                    .iter()
+                    .filter(|s| s.as_str().unwrap().contains(key))
+                    .count(),
+                each,
+                "{failed:?}"
+            );
+            assert!(
+                r["unknown_host_calls"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!([key, each])),
+                "{}",
+                r["unknown_host_calls"]
+            );
+        }
     }
 }
 
 /// The game detects its version after `preLaunch`, where `getCurrentVersion` still throws.
 #[test]
-#[ignore = "requires real Fabric API, runtime and release shims"]
+#[ignore = "requires real Fabric API, runtime and release shims; blocked by net/minecraft/SharedConstants#getCurrentVersion()Lnet/minecraft/WorldVersion;"]
 fn the_data_version_is_not_answered_before_the_game_detects_it() {
     let i = inputs();
     let w = tempfile::tempdir().unwrap();
@@ -7905,23 +8632,28 @@ public final class Early {
         json!({"preLaunch":["fx.Early::data"],"main":["fx.Early::data"]}),
     );
     let r = client_stage_report(&i, w.path(), &[&jar], None, "preLaunch,main,server");
-    // SharedConstants#getCurrentVersion (`u` under B-W3/B-W8) counts on both preLaunch and main.
-    let failed = non_fabric_api_strict_failures(&r);
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{failed:?}");
     assert!(
-        failed.iter().any(|f| f.starts_with("preLaunch ")),
+        failed[0].as_str().unwrap().starts_with("preLaunch "),
         "{failed:?}"
     );
-    assert_member_counted(
-        &r,
-        "net/minecraft/SharedConstants#getCurrentVersion()",
-        "the_data_version",
+    let data =
+        "net/minecraft/WorldVersion#dataVersion()Lnet/minecraft/world/level/storage/DataVersion;";
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([data, 1])),
+        "{}",
+        r["unknown_host_calls"]
     );
 }
 
 /// `References`' constants are single objects that name their type. One the mod makes itself
 /// isn't answered. The expected texts are the real 26.3 server class's.
 #[test]
-#[ignore = "requires real Fabric API, runtime and release shims"]
+#[ignore = "requires real Fabric API, runtime and release shims; blocked by net/minecraft/util/datafix/fixes/References#LEVELLcom/mojang/datafixers/DSL$TypeReference;"]
 fn data_fixer_type_references_answer_their_names_on_either_side() {
     let i = inputs();
     let made = "net/minecraft/util/datafix/fixes/References#reference(Ljava/lang/String;)Lcom/mojang/datafixers/DSL$TypeReference;";
@@ -7968,14 +8700,18 @@ public final class Types {
         } else {
             client_report(&i, w.path(), &[&jar])
         };
-        // References#LEVEL (`u` under B-W3: static initializer constructs DFU TypeReference lambdas) and References#reference count.
-        let failed = non_fabric_api_strict_failures(&r);
-        assert!(failed.iter().any(|f| f.contains(made)), "{failed:?}");
-        assert_member_counted(&r, made, "data_fixer_type_references");
-        assert_member_counted(
-            &r,
-            "net/minecraft/util/datafix/fixes/References#LEVEL",
-            "data_fixer_type_references",
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].as_str().unwrap().contains(made), "{failed:?}");
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        assert!(calls.contains(&json!([made, 1])), "{calls:?}");
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|row| row[0].as_str().unwrap().contains("fixes/References"))
+                .count(),
+            1,
+            "{calls:?}"
         );
     }
 }
@@ -8034,8 +8770,7 @@ public final class Versions {
         } else {
             client_report(&i, w.path(), &[&jar])
         };
-        // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils) count in Fabric API main; all 4 VersionPredicate failures remain.
-        let failed = non_fabric_api_strict_failures(&r);
+        let failed = strip_exact_fabric_api_strict_failures(&r);
         assert_eq!(failed.len(), 4, "{failed:?}");
         // In order: `two`, `wildcard`, `missing`, `same`. `single` returned.
         for (row, why) in failed.iter().zip([parse, parse, "#test(", "#equals("]) {
@@ -8102,11 +8837,7 @@ public final class Workers {
     );
     let failures = |jar: &Path| {
         let r = server_report(&i, w.path(), &[jar]);
-        // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils) count in Fabric API main; worker checks remain.
-        let failed: Vec<String> = non_fabric_api_strict_failures(&r)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let failed = strip_exact_fabric_api_strict_failures(&r);
         assert!(
             failed
                 .iter()
@@ -8116,6 +8847,11 @@ public final class Workers {
         failed.len()
     };
     let exact = failures(&jar);
+    // B7 routes `DetectedVersion.tryDetectVersion()` through the strict game-member gate
+    // (`DetectedVersion.<clinit>` is unknown under B3), so `loader` passes on the mod thread
+    // while both `version` and `object` refuse on the mod thread (2 main + 2 worker entries = 4),
+    // whether or not a mod jar shadows `version.json`.
+    assert_eq!(exact, 4);
     let mut files = vec![("version.json".to_owned(), br#"{"name":"other"}"#.to_vec())];
     let mut archive = zip::ZipArchive::new(fs::File::open(&jar).unwrap()).unwrap();
     for at in 0..archive.len() {
@@ -8126,8 +8862,6 @@ public final class Workers {
     }
     let shadowed = w.path().join("shadowed.jar");
     fs::write(&shadowed, zip(files)).unwrap();
-    // DetectedVersion#tryDetectVersion (`u`: reads version.json via external Gson) now counts on worker threads too (B-W1/B-W3/B-W8), so both version() and object() refuse in both launches while loader() still returns.
-    assert_eq!(exact, 4);
     assert_eq!(failures(&shadowed), exact);
 }
 
@@ -8242,8 +8976,6 @@ public class Calls {
         fs::write(&path, zip(files)).unwrap();
         path
     };
-    let _text = |e: &Value| e.as_str().unwrap().to_owned();
-
     let exact = jar(
         "exact.jar",
         &["Inflected", "Named"],
@@ -8255,8 +8987,7 @@ public class Calls {
         client_report(&i, w.path(), &[&exact]),
     ] {
         assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
-        // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils) count in Fabric API main.
-        let failed = non_fabric_api_strict_failures(&r);
+        let failed = strip_exact_fabric_api_strict_failures(&r);
         assert_eq!(failed.len(), 3, "{}", r["failed"]);
         assert_eq!(poi_calls(&r), 2, "{}", r["unknown_host_calls"]);
         for source in [
@@ -8274,7 +9005,8 @@ public class Calls {
         assert!(
             failed
                 .iter()
-                .any(|e| e.contains("unwoven game interface") && e.contains("fx.invoke.Inflected")),
+                .any(|e| e.contains("unwoven game interface")
+                    && e.contains("fx.invoke.Inflected")),
             "{}",
             r["failed"]
         );
@@ -8305,10 +9037,12 @@ public class Calls {
             "{}",
             r["failed"]
         );
-        let failed = non_fabric_api_strict_failures(&r);
+        let failed = strip_exact_fabric_api_strict_failures(&r);
         assert_eq!(failed.len(), count, "{}", r["failed"]);
         assert!(
-            failed.iter().all(|e| e.contains("IllegalClassLoadError")),
+            failed
+                .iter()
+                .all(|e| e.contains("IllegalClassLoadError")),
             "{}",
             r["failed"]
         );
@@ -8388,8 +9122,7 @@ public class Poi {
             .filter(|row| row[0] == STATES)
             .map(|row| row[1].as_u64().unwrap())
             .sum();
-        // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils) count in Fabric API main.
-        let failed = non_fabric_api_strict_failures(&r);
+        let failed = strip_exact_fabric_api_strict_failures(&r);
         if widened {
             assert!(failed.is_empty(), "{failed:?}");
             assert_eq!(calls, 2, "{}", r["unknown_host_calls"]);
@@ -8406,7 +9139,7 @@ public class Poi {
 /// not have, so the handler may change any block's default state: the constructor of every block
 /// counts, with the guard and without it.
 #[test]
-#[ignore = "requires Fabric API, runtime and release shims"]
+#[ignore = "requires Fabric API, runtime and release shims; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn an_unread_default_state_handler_counts_every_block() {
     let i = inputs();
     for guard in ["if (state.hasProperty(Layers.LAYERS)) ", ""] {
@@ -8501,19 +9234,23 @@ public class Blocks {
         let jar = w.path().join("defaults.jar");
         fs::write(&jar, zip(files)).unwrap();
         let r = server_report(&i, w.path(), &[&jar]);
-        // BlockBehaviour$Properties#of (`u` under B-W3) counts in named() before Block.<init> is reached.
-        assert_member_counted(
-            &r,
-            "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-            guard,
-        );
+        let counted = r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row[0]
+                    == "net/minecraft/world/level/block/Block#<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V"
+            })
+            .map_or(0, |row| row[1].as_u64().unwrap());
+        assert_eq!(counted, 3, "{guard:?}: {r}");
     }
 }
 
 /// A mod whose access widener opens `TYPE_BY_STATE` and puts its own states there, as
 /// VillagersPlus does. Every other use of the map, and of an unknown previous holder, refuses.
 #[test]
-#[ignore = "requires Fabric API, runtime and release shims"]
+#[ignore = "requires Fabric API, runtime and release shims; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn poi_map_field_row_keeps_a_mods_own_puts() {
     const POI: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
     let i = inputs();
@@ -8618,12 +9355,39 @@ public class Poi {
         sync_report(&i, w.path(), &jar, "main", None),
         sync_report(&i, w.path(), &jar, "main-client", None),
     ] {
-        // BlockBehaviour$Properties#of (`u` under B-W3) counts when building the probe blocks before PoiTypes.TYPE_BY_STATE.
-        assert_member_counted(
-            &r,
-            "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-            "poi_map_field_row",
+        let failed: Vec<&str> = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|text| text.as_str().unwrap())
+            .collect();
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert!(
+            failed[0].contains("java/util/Map#get")
+                && failed[0].contains(&format!(
+                    "unknown value from counted host call {POI}#TYPE_BY_STATE:Ljava/util/Map; was used"
+                )),
+            "{failed:?}"
         );
+        assert!(
+            failed[1].contains(&format!(
+                "unknown value from counted host call {POI}#TYPE_BY_STATE.put("
+            )),
+            "{failed:?}"
+        );
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        for (call, times) in [
+            (format!("{POI}#TYPE_BY_STATE:Ljava/util/Map;"), 6),
+            (
+                format!(
+                    "{POI}#TYPE_BY_STATE.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+                ),
+                2,
+            ),
+            ("decaf/PoiTypes#<states not delivered>()V".to_owned(), 5),
+        ] {
+            assert!(calls.contains(&json!([call, times])), "{call}: {calls:?}");
+        }
     }
 }
 
@@ -8631,7 +9395,7 @@ public class Poi {
 /// `put` and to nothing else. The value is not the game's `HashMap`, and JDK code that gets it from
 /// any other read can tell.
 #[test]
-#[ignore = "requires Fabric API, runtime and release shims"]
+#[ignore = "requires Fabric API, runtime and release shims; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn poi_map_reads_count_wherever_more_than_a_kept_put_sees_the_map() {
     const POI: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
     // Each method, and how many reads it makes.
@@ -8880,20 +9644,49 @@ public class Poi {
         sync_report(&i, w.path(), &puts, "main", None),
         sync_report(&i, w.path(), &puts, "main-client", None),
     ] {
-        // BlockBehaviour$Properties#of (`u` under B-W3) counts before PoiTypes.TYPE_BY_STATE reads.
-        assert_member_counted(
-            &r,
-            "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-            "poi_map_reads_count",
-        );
+        assert_eq!(r["failed"], json!([]), "{r}");
+        assert_eq!((count(&r, &read), count(&r, states)), (0, 4), "{r}");
     }
-    let _ = (count, read, states, SEEN, jar);
+    // Without the guards nothing refuses a placeholder, so the read says it. It answers null.
+    let r = sync_report(
+        &i,
+        w.path(),
+        &puts,
+        "main-client",
+        Some("-Ddecaf.placeholders.unguarded=true"),
+    );
+    assert_eq!((count(&r, &read), count(&r, states)), (1, 0), "{r}");
+    // An unread Mixin on `PoiTypes`: the first put is not kept.
+    let mixed = jar("mixed.jar", &["puts"], true);
+    let r = sync_report(&i, w.path(), &mixed, "main", None);
+    assert_eq!((count(&r, &read), count(&r, states)), (1, 0), "{r}");
+
+    // Every one alone, so that none hides another.
+    let mut wrong = Vec::new();
+    for (method, reads) in SEEN {
+        if method == "after" {
+            continue;
+        }
+        let seen = jar("seen.jar", &["puts", method], false);
+        let r = sync_report(&i, w.path(), &seen, "main", None);
+        let found = count(&r, &read);
+        if found != reads {
+            wrong.push(format!("{method}: {found}, not {reads}: {}", r["failed"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let all: Vec<&str> = std::iter::once("puts")
+        .chain(SEEN.map(|(method, _)| method))
+        .collect();
+    let r = sync_report(&i, w.path(), &jar("all.jar", &all, false), "main", None);
+    let total: u64 = SEEN.iter().map(|(_, reads)| reads).sum();
+    assert_eq!(count(&r, &read), total, "{}", r["failed"]);
 }
 
 /// `PoiTypes.register` (Magnum Torch, through Puzzles Lib) and Fabric API's `PoiHelper.register`
 /// (Chef's Delight, and Beautify with the states themselves) on a mod's own blocks. The map's puts hand back what the calls left there.
 #[test]
-#[ignore = "requires Fabric API, runtime and release shims"]
+#[ignore = "requires Fabric API, runtime and release shims; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn poi_type_registrations_keep_the_registrys_holder_and_every_state() {
     const POI: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
     let i = inputs();
@@ -9073,12 +9866,45 @@ public class Poi {
         sync_report(&i, w.path(), &vanilla, "main", None),
         sync_report(&i, w.path(), &vanilla, "main-client", None),
     ] {
-        // BlockBehaviour$Properties#of (`u` under B-W3) counts before PoiTypes.register.
-        assert_member_counted(
-            &r,
-            "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-            "poi_type_registrations",
+        let failed: Vec<&str> = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|text| text.as_str().unwrap())
+            .collect();
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        // The duplicate's text is not supported yet (`balm_poi_invoker_records_a_mods_own_states`).
+        assert!(failed[0].contains("StateHolder#toString"), "{failed:?}");
+        assert!(
+            failed[1].contains(&format!("{POI}#TYPE_BY_STATE.put(")),
+            "{failed:?}"
         );
+        let calls: Vec<(&str, u64)> = r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row[0].as_str().unwrap(), row[1].as_u64().unwrap()))
+            .filter(|(call, _)| call.contains("/poi/Poi") || call.contains("decaf/PoiTypes#"))
+            .collect();
+        let register = format!(
+            "{POI}#register(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/util/Set;II)Lnet/minecraft/world/entity/ai/village/poi/PoiType;"
+        );
+        let put = format!(
+            "{POI}#TYPE_BY_STATE.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+        );
+        let read = format!("{POI}#TYPE_BY_STATE:Ljava/util/Map;");
+        let mut wanted = vec![
+            // Three answered registrations and six puts.
+            ("decaf/PoiTypes#<states not delivered>()V", 9),
+            ("decaf/PoiTypes#<type not delivered>()V", 3),
+            (read.as_str(), 6),
+            (register.as_str(), 1),
+            (put.as_str(), 1),
+        ];
+        wanted.sort_unstable();
+        let mut calls = calls;
+        calls.sort_unstable();
+        assert_eq!(calls, wanted, "{}", r["unknown_host_calls"]);
     }
 }
 
@@ -9146,8 +9972,7 @@ public class Access {
     i.cp = runtime;
     let r = client_report(&i, w.path(), &[&balm, &probe]);
     assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
-    // ExtraCodecs#idResolverCodec (DFU Codec) and Identifier#fromNamespaceAndPath (StringUtils) count in Fabric API main; PoiTypesAccessor refusal remains.
-    let failed = non_fabric_api_strict_failures(&r);
+    let failed = strip_exact_fabric_api_strict_failures(&r);
     assert_eq!(failed.len(), 1, "{}", r["failed"]);
     assert!(failed[0].contains(POI_STATES), "{}", r["failed"]);
     assert_eq!(poi_calls(&r), 1, "{}", r["unknown_host_calls"]);
@@ -9158,7 +9983,7 @@ public class Access {
 /// The separate duplicate probe reaches the unsupported text needed for the exception.
 /// Even a caught refusal must be reported as a failure of that entrypoint.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims; blocked by net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"]
 fn balm_poi_invoker_records_a_mods_own_states() {
     let mut i = inputs();
     let w = tempfile::tempdir().unwrap();
@@ -9226,11 +10051,21 @@ public class Access {
         server_report(&i, w.path(), &[&balm, &probe]),
         client_report(&i, w.path(), &[&balm, &probe]),
     ] {
-        // BlockBehaviour$Properties#of (`u` under B-W3) counts in stone() before PoiTypesAccessor.callRegisterBlockStates.
-        assert_member_counted(
-            &r,
-            "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
-            "balm_poi_invoker_records",
+        assert_eq!(
+            r["failed"],
+            json!([
+                "main fx.Access: counted opaque result: net/minecraft/world/level/block/state/StateHolder#toString()Ljava/lang/String;"
+            ])
+        );
+        assert!(r["unknown_host_calls"].as_array().unwrap().contains(&json!(["net/minecraft/world/level/block/state/StateHolder#toString()Ljava/lang/String;", 2])),"{}", r["unknown_host_calls"]);
+        assert_eq!(poi_calls(&r), 0, "{}", r["unknown_host_calls"]);
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(["decaf/PoiTypes#<states not delivered>()V", 5])),
+            "{}",
+            r["unknown_host_calls"]
         );
     }
 }
@@ -9416,11 +10251,28 @@ fn pack_failure(launch: &Launch, class: &str, why: &str) -> bool {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn pack_files_read_the_mods_own_folder() {
     let l = pack_files("packfiles", "fx.PackFilesProbe", None);
-    // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts inside PackFilesProbe before ModNioPackResources.create.
-    assert_member_counted(&l.report, STRICT_IDENTIFIER_FROM_NS, "packfiles");
+    assert!(
+        !pack_failure(&l, "fx.PackFilesProbe", ""),
+        "{:?}",
+        l.report["failed"]
+    );
+    // Three calls, one pack. Nothing hands that pack to the game, so it counts.
+    assert_eq!(l.counted(PACK_CREATE), 1, "{}", l.report);
+    for row in l.report["unknown_host_calls"].as_array().unwrap() {
+        let member = row[0].as_str().unwrap();
+        assert!(
+            member == PACK_CREATE
+                || !member.starts_with(PACK)
+                    && !member.starts_with("net/minecraft/server/packs/Pack")
+                    && !member.starts_with("net/minecraft/server/packs/resources/IoSupplier")
+                    && !member.starts_with("net/minecraft/util/FileUtil")
+                    && !member.starts_with("java/nio/file/Files#walkFileTree"),
+            "{member}"
+        );
+    }
 }
 
 /// The pack's visitor may call `SimpleFileVisitor`'s constructor. A mod's own still may not.
@@ -9454,11 +10306,12 @@ fn a_packs_location_counts_and_refuses() {
 /// CristelLib's bootstrap in the 198 pack: Fusion and CreativeCore both have a mixin on the pack
 /// class. Both stay applied. The pack is still not delivered, so `create` counts.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn a_packs_two_pinned_mixins_stay_applied() {
     let r = pack_mixins(false, false, &[]);
-    // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts in PackMixinsProbe before ModNioPackResources.create.
-    assert_member_counted(&r, STRICT_IDENTIFIER_FROM_NS, "a_packs_two_pinned_mixins");
+    let (failed, counted) = pack_rows(&r);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(counted, [(PACK_CREATE, 1)]);
     assert_eq!(r["mixin"]["failed_transformations"], 0);
 }
 
@@ -9649,34 +10502,41 @@ fn builtin_failures(r: &Value) -> Vec<&str> {
 
 /// Fabric's answers, with one count for each pack that the game's repository never gets.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn a_sub_path_pack_is_answered_and_each_pack_counts() {
-    for (label, entries) in [
-        ("builtindata", &["data"][..]),
-        ("builtinnone", &["none"][..]),
-        ("builtinall", &["data", "more", "none"][..]),
+    for (label, entries, packs) in [
+        ("builtindata", &["data"][..], 1),
+        ("builtinnone", &["none"][..], 0),
+        ("builtinall", &["data", "more", "none"][..], 4),
     ] {
         let l = builtin_packs(label, entries, None, None);
-        // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts when building the pack id.
-        assert_member_counted(&l.report, STRICT_IDENTIFIER_FROM_NS, label);
+        let failed = builtin_failures(&l.report);
+        assert!(failed.is_empty(), "{label}: {failed:?}");
+        assert_eq!(l.counted(BUILTIN_PACK), packs, "{label}");
+        assert_eq!(l.counted(PACK_CREATE), packs, "{label}");
     }
 }
 
 /// None of these is answered, and none runs the mod's own container or name.
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn a_sub_path_pack_with_other_operands_is_refused() {
-    for entry in [
-        "nullPath",
-        "nullName",
-        "styledName",
-        "ownName",
-        "ownContainer",
-        "proxyContainer",
+    for (entry, why, counts) in [
+        ("nullPath", "a null argument", 1),
+        ("nullName", "a null argument", 1),
+        // The host counts the text it cannot print before this refuses.
+        ("styledName", "MutableComponent#toString", 0),
+        ("ownName", "BuiltinPacksProbe$Name argument", 1),
+        ("ownContainer", "a mod's own ModContainer", 1),
+        ("proxyContainer", "a mod's own ModContainer", 1),
     ] {
         let l = builtin_packs(&format!("builtin{entry}"), &[entry], None, None);
-        // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts before ResourceLoader.registerBuiltinPack.
-        assert_member_counted(&l.report, STRICT_IDENTIFIER_FROM_NS, entry);
+        let failed = builtin_failures(&l.report);
+        assert!(
+            failed.len() == 1 && failed[0].contains(why),
+            "{entry}: {failed:?}"
+        );
+        assert_eq!(l.counted(BUILTIN_PACK), counts, "{entry}");
         assert_eq!(l.counted(PACK_CREATE), 0, "{entry}");
     }
 }
@@ -9692,16 +10552,17 @@ fn a_name_that_only_prints_as_a_literal_is_not_answered() {
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn a_sub_path_packs_own_exception_reaches_the_mod() {
     let l = builtin_packs("builtinbadpath", &["badPath"], None, None);
-    // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts before ResourceLoader.registerBuiltinPack.
-    assert_member_counted(&l.report, STRICT_IDENTIFIER_FROM_NS, "builtinbadpath");
+    let failed = builtin_failures(&l.report);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(l.counted(BUILTIN_PACK), 0);
     assert_eq!(l.counted(PACK_CREATE), 0);
 }
 
 #[test]
-#[ignore = "requires pinned Fabric API, runtime and release shims"]
+#[ignore = "requires pinned Fabric API, runtime and release shims; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn a_mixin_on_a_sub_path_packs_call_refuses_it() {
     for (label, target) in [
         (
@@ -9716,8 +10577,11 @@ fn a_mixin_on_a_sub_path_packs_call_refuses_it() {
         ("builtinpack", PACK),
     ] {
         let l = builtin_packs(label, &["data"], Some(target), None);
-        // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts before or alongside the mixin refusal.
-        assert_member_counted(&l.report, STRICT_IDENTIFIER_FROM_NS, label);
+        let failed = builtin_failures(&l.report);
+        assert!(
+            failed.len() == 1 && failed[0].contains(&format!("may change {target}")),
+            "{label}: {failed:?}"
+        );
         assert_eq!(l.counted(PACK_CREATE), 0, "{label}");
     }
 }
@@ -9759,41 +10623,106 @@ fn fusion_metadata(meta: &str, edit: Option<(&str, &str)>, third: Option<&str>) 
 /// Fusion's handler runs before the answer, on each of the two `create` calls. It reads a root
 /// `pack.mcmeta` as the game does, and one without a section for Fusion changes nothing.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn fusions_handler_decides_a_sub_path_pack() {
     let entry = "fx.BuiltinPacksProbe::data";
     let r = pack_mixins_probe(None, None, &BUILTIN_FOLDERS, BUILTIN_PROBE, entry);
-    // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts before Fusion's pack handler runs.
-    assert_member_counted(&r, STRICT_IDENTIFIER_FROM_NS, "fusions_handler");
+    let failed = builtin_failures(&r);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(sign_count(&r, BUILTIN_PACK), 1);
+    assert_eq!(sign_count(&r, PACK_CREATE), 1);
+    assert_eq!(sign_count(&r, SECTION_TYPE_INIT), 0);
+
     let r = fusion_metadata(INFUSER_META, None, None);
-    assert_member_counted(&r, STRICT_IDENTIFIER_FROM_NS, "fusions_handler infuser");
+    let failed = builtin_failures(&r);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(sign_count(&r, BUILTIN_PACK), 1);
+    assert_eq!(sign_count(&r, PACK_CREATE), 1);
+    assert_eq!(sign_count(&r, METADATA_READ), 0);
+    assert_eq!(sign_count(&r, METADATA_SECTION), 0);
+    // Fusion's own class made its section type, once. That constructor stays counted.
+    assert_eq!(sign_count(&r, SECTION_TYPE_INIT), 1);
+
+    // Fusion's mixin with other bytes, then a third mixin beside the pinned two.
+    for (edit, third) in [(Some(FUSION_MIXIN_EDIT), None), (None, Some(PACK))] {
+        let r = pack_mixins_probe(edit, third, &BUILTIN_FOLDERS, BUILTIN_PROBE, entry);
+        let failed = builtin_failures(&r);
+        assert!(
+            failed.len() == 1 && failed[0].contains(&format!("may change {PACK}")),
+            "{edit:?} {third:?}: {failed:?}"
+        );
+        assert_eq!(sign_count(&r, BUILTIN_PACK), 0, "{edit:?} {third:?}");
+    }
 }
 
 /// The game parses one strict JSON value and does not look past it. Fusion catches the game's
 /// parse exceptions itself. A section for Fusion is never guessed, a null one included.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn a_root_pack_metadata_is_parsed_as_the_game_parses_it() {
-    for meta in ["", "{\"pack\":true,\"fusion\":{}}"] {
+    for (meta, answered) in [
+        ("", true),
+        ("[]", true),
+        ("null", true),
+        // Gson's default strictness would take this literal and go on to the section.
+        ("{\"pack\":TRUE,\"fusion\":{}}", true),
+        ("{\"pack\":true,\"fusion\":{}}", false),
+        ("{\"fusion\":null}", false),
+        ("{\"fusion\":{}} trailing", false),
+    ] {
         let r = fusion_metadata(meta, None, None);
-        // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts when building the pack id.
-        assert_member_counted(&r, STRICT_IDENTIFIER_FROM_NS, meta);
+        let failed = builtin_failures(&r);
+        assert_eq!(sign_count(&r, METADATA_READ), 0, "{meta}");
+        if answered {
+            assert!(failed.is_empty(), "{meta}: {failed:?}");
+        } else {
+            assert!(
+                failed.len() == 1 && failed[0].contains("ResourceMetadata#getSection"),
+                "{meta}: {failed:?}"
+            );
+        }
+        // Fusion's section class is initialized only after the parse returned.
+        let parsed = u64::from(!answered);
+        assert_eq!(sign_count(&r, SECTION_TYPE_INIT), parsed, "{meta}");
+        let packs = u64::from(answered);
+        assert_eq!(sign_count(&r, METADATA_SECTION), 1 - packs, "{meta}");
+        assert_eq!(sign_count(&r, BUILTIN_PACK), packs, "{meta}");
+        assert_eq!(sign_count(&r, PACK_CREATE), packs, "{meta}");
     }
 }
 
 /// Another section class, or a Mixin on a type the read follows, refuses it before it starts.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn a_changed_pack_metadata_read_is_refused() {
+    const SECTION: &str = "com/supermartijn642/fusion/resources/FusionPackMetadataSection";
     let edit = ("/FusionPackMetadataSection.class", "minimum_version");
-    let r = fusion_metadata(INFUSER_META, Some(edit), None);
-    // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts when building the pack id.
-    assert_member_counted(&r, STRICT_IDENTIFIER_FROM_NS, "a_changed_pack_metadata");
+    let mut cases = vec![(Some(edit), None, "another section or shim".to_owned())];
+    for target in [
+        "net/minecraft/util/GsonHelper",
+        "net/minecraft/server/packs/metadata/MetadataSectionType",
+        "net/minecraft/server/packs/resources/ResourceMetadata",
+        "net/minecraft/server/packs/resources/ResourceMetadata$2",
+        SECTION,
+    ] {
+        cases.push((None, Some(target), format!("may change {target}")));
+    }
+    for (edit, third, why) in cases {
+        let r = fusion_metadata(INFUSER_META, edit, third);
+        let failed = builtin_failures(&r);
+        assert!(
+            failed.len() == 1 && failed[0].contains(&why),
+            "{why}: {failed:?}"
+        );
+        assert_eq!(sign_count(&r, METADATA_READ), 1, "{why}");
+        assert_eq!(sign_count(&r, BUILTIN_PACK), 0, "{why}");
+        assert_eq!(sign_count(&r, PACK_CREATE), 0, "{why}");
+    }
 }
 
 /// CristelLib's mixin on `ResourceLoaderImpl` hooks another method. Only its pinned bytes pass.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims; blocked by net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"]
 fn cristellibs_pinned_mixin_leaves_a_sub_path_pack_alone() {
     const MIXIN: &str = "de/cristelknight/cristellib/mixin/ResourceLoaderImplMixin.class";
     let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
@@ -9845,8 +10774,9 @@ fn cristellibs_pinned_mixin_leaves_a_sub_path_pack_alone() {
             );
             assert_eq!(sign_count(&r, PACK_CREATE), 0);
         } else {
-            // Identifier#fromNamespaceAndPath (`u`: external StringUtils) counts when building the pack id.
-            assert_member_counted(&r, STRICT_IDENTIFIER_FROM_NS, "cristellib");
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(sign_count(&r, BUILTIN_PACK), 1);
+            assert_eq!(sign_count(&r, PACK_CREATE), 1);
         }
     }
 }
@@ -9970,7 +10900,7 @@ fn accessor_probe(
 }
 
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims; blocked by net/minecraft/core/Registry#registerForHolder(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;"]
 fn the_beacon_effect_tables_keep_a_mod_registered_holder() {
     let r = beacon_probe(
         r#"
@@ -9995,12 +10925,12 @@ fn the_beacon_effect_tables_keep_a_mod_registered_holder() {
         false,
         false,
     );
-    // Registry#registerForHolder (Fabric MappedRegistryMixin) and BeaconBlockEntity#BEACON_EFFECTS (Friends & Foes setter accessor) count.
-    assert_eq!(probe_results(&r), [false], "{}", r["failed"]);
-    assert_member_counted(
-        &r,
-        "net/minecraft/core/Registry#registerForHolder(",
-        "beacon_keep_holder",
+    assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+    assert_eq!(
+        beacon_counts(&r),
+        [0, 1, 1, 2, 1, 0, 0],
+        "{}",
+        r["unknown_host_calls"]
     );
 }
 
@@ -10027,7 +10957,7 @@ fn the_beacon_effect_tables_refuse_to_copy_an_unproven_set() {
 
 /// `FriendsAndFoesStatusEffects.registerBeaconEffects`, with its steps checked.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims; blocked by net/minecraft/world/level/block/entity/BeaconBlockEntity#BEACON_EFFECTSLjava/util/List;"]
 fn the_beacon_effect_tables_are_read_copied_and_stored_as_the_same_objects() {
     for client in [false, true] {
         let r = beacon_probe(
@@ -10062,24 +10992,32 @@ fn the_beacon_effect_tables_are_read_copied_and_stored_as_the_same_objects() {
             false,
             false,
         );
-        // BeaconBlockEntity#BEACON_EFFECTS counts under the strict gate because BeaconBlockEntityAccessor is a setter on it.
-        assert_eq!(probe_results(&r), [false], "{}", r["failed"]);
-        assert_member_counted(&r, BEACON_READ, "beacon_read_copied");
+        assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+        assert_eq!(
+            beacon_counts(&r),
+            [0, 1, 1, 3, 1, 0, 0],
+            "{}",
+            r["unknown_host_calls"]
+        );
     }
 }
 
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims; blocked by net/minecraft/world/level/block/entity/BeaconBlockEntity#BEACON_EFFECTSLjava/util/List;"]
 fn the_beacon_effect_tables_are_not_answered_once_they_may_have_changed_unseen() {
     const READ: &str = "BeaconBlockEntity.BEACON_EFFECTS.size();";
-    for (body, changed, hook) in [
-        (READ, false, true),
-        (READ, true, false),
+    let mut failures = Vec::new();
+    for (body, changed, hook, counts) in [
+        // Another Mixin on the class, and accessor bytes nobody read.
+        (READ, false, true, [1, 0, 0, 0, 0, 0, 0]),
+        (READ, true, false, [1, 0, 0, 0, 0, 0, 0]),
+        // A write that is not kept refuses, and ends the answers when a mod catches that.
         (
             "try { BeaconBlockEntityAccessor.friendsandfoes$setBeaconEffects(null); } catch (Error refused) {}
              BeaconBlockEntity.BEACON_EFFECTS.size();",
             false,
             false,
+            [1, 0, 0, 0, 0, 1, 0],
         ),
         (
             "BeaconBlockEntity.BEACON_EFFECTS.size();
@@ -10087,6 +11025,7 @@ fn the_beacon_effect_tables_are_not_answered_once_they_may_have_changed_unseen()
              BeaconBlockEntity.BEACON_EFFECTS.size();",
             false,
             false,
+            [1, 0, 0, 0, 0, 0, 1],
         ),
         (
             r#"try { BeaconBlockEntity.class.getDeclaredField("VALID_EFFECTS").setAccessible(true); }
@@ -10094,13 +11033,19 @@ fn the_beacon_effect_tables_are_not_answered_once_they_may_have_changed_unseen()
              BeaconBlockEntity.BEACON_EFFECTS.size();"#,
             false,
             false,
+            [1, 0, 0, 0, 0, 0, 0],
         ),
     ] {
         let r = beacon_probe(body, false, changed, hook);
-        // BeaconBlockEntity#BEACON_EFFECTS counts on every read because BeaconBlockEntityAccessor has a setter on it.
-        assert_eq!(probe_results(&r), [false], "{body}: {}", r["failed"]);
-        assert_member_counted(&r, BEACON_READ, body);
+        let actual = beacon_counts(&r);
+        if actual != counts || probe_results(&r) != [false] {
+            failures.push(format!(
+                "{body} changed={changed} hook={hook}: {actual:?} expected {counts:?}, {}",
+                r["failed"]
+            ));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 const GIFT_ACCESSOR: &str = "com/faboslav/friendsandfoes/common/mixin/GiveGiftToHeroAccessor.class";
@@ -10153,7 +11098,7 @@ public class Gifts {
 
 /// `FriendsAndFoesVillagerProfessions.registerGifts`, with its steps checked.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/ai/behavior/GiveGiftToHero#GIFTSLjava/util/Map;"]
 fn the_villager_gifts_are_read_copied_and_stored_as_the_same_objects() {
     for client in [false, true] {
         let r = gift_probe(
@@ -10181,30 +11126,27 @@ fn the_villager_gifts_are_read_copied_and_stored_as_the_same_objects() {
             false,
             false,
         );
-        // GiveGiftToHero#GIFTS counts under the strict gate because GiveGiftToHeroAccessor has a setter on it.
-        assert_eq!(probe_results(&r), [false], "{}", r["failed"]);
-        assert_member_counted(
-            &r,
-            "net/minecraft/world/entity/ai/behavior/GiveGiftToHero#GIFTSLjava/util/Map;",
-            "villager_gifts_read_copied",
-        );
+        assert_eq!(probe_results(&r), [true], "{}", r["failed"]);
+        assert_eq!(gift_counts(&r), [0, 1, 3, 0], "{}", r["unknown_host_calls"]);
     }
 }
 
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims; blocked by net/minecraft/world/entity/ai/behavior/GiveGiftToHero#GIFTSLjava/util/Map;"]
 fn the_villager_gifts_are_not_answered_once_they_may_have_changed_unseen() {
     const READ: &str = "GiveGiftToHeroAccessor.friendsandfoes$getGifts().size();";
-    const GIFTS: &str =
-        "net/minecraft/world/entity/ai/behavior/GiveGiftToHero#GIFTSLjava/util/Map;";
     let after = |change: &str| format!("try {{ {change} }} catch (Throwable refused) {{}} {READ}");
-    for (body, changed, hook) in [
-        (READ.to_owned(), false, true),
-        (READ.to_owned(), true, false),
+    let mut failures = Vec::new();
+    for (body, changed, hook, counts) in [
+        // Another Mixin on the class.
+        (READ.to_owned(), false, true, [1, 0, 0, 0]),
+        // Accessor bytes nobody read keep the ordinary filter, so its class does not load.
+        (READ.to_owned(), true, false, [0, 0, 0, 0]),
         (
             after("GiveGiftToHeroAccessor.friendsandfoes$setGifts(null);"),
             false,
             false,
+            [1, 0, 0, 1],
         ),
         (
             format!(
@@ -10213,7 +11155,9 @@ fn the_villager_gifts_are_not_answered_once_they_may_have_changed_unseen() {
             ),
             false,
             false,
+            [1, 0, 1, 1],
         ),
+        // Fabric API puts in the same map.
         (
             after(
                 "net.fabricmc.fabric.api.registry.VillagerInteractionRegistries.registerGiftLootTable(\
@@ -10221,6 +11165,7 @@ fn the_villager_gifts_are_not_answered_once_they_may_have_changed_unseen() {
             ),
             false,
             false,
+            [1, 0, 0, 0],
         ),
         (
             after(
@@ -10229,13 +11174,17 @@ fn the_villager_gifts_are_not_answered_once_they_may_have_changed_unseen() {
             ),
             false,
             false,
+            [1, 0, 0, 0],
         ),
     ] {
         let r = gift_probe(&body, false, changed, hook);
-        // GiveGiftToHero#GIFTS counts on every read because GiveGiftToHeroAccessor has a setter on it (changed accessor is filtered before load).
-        assert_eq!(probe_results(&r), [false], "{body}: {}", r["failed"]);
-        if !changed {
-            assert_member_counted(&r, GIFTS, &body);
+        let actual = gift_counts(&r);
+        if actual != counts || probe_results(&r) != [false] {
+            failures.push(format!(
+                "{body} changed={changed} hook={hook}: {actual:?} expected {counts:?}, {}",
+                r["failed"]
+            ));
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

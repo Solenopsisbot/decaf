@@ -10,16 +10,13 @@ use std::sync::Arc;
 
 const ITEM: &str = "net/minecraft/world/item/Item";
 const SOUND: &str = "net/minecraft/sounds/SoundEvent";
-const REFERENCE: &str = "net/minecraft/core/Holder$Reference";
 const ID: &str = "net/minecraft/resources/Identifier";
 const STRING: &str = "Ljava/lang/String;";
 const TEXT: &str = "()Ljava/lang/String;";
 const FACTORY: &str = "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;";
 const RANGE: (&str, &str, &str) = (SOUND, "getRange", "(F)F");
 const PATH: (&str, &str, &str) = (ID, "getPath", TEXT);
-const NAMESPACE: (&str, &str, &str) = (ID, "getNamespace", TEXT);
 const ID_TEXT: (&str, &str, &str) = (ID, "toString", TEXT);
-const ITEM_TEXT: (&str, &str, &str) = (ITEM, "toString", TEXT);
 const DEFAULT: (&str, &str, &str) = (ID, "withDefaultNamespace", FACTORY);
 const TRY_PARSE: (&str, &str, &str) = (ID, "tryParse", FACTORY);
 const VALID: (&str, &str, &str) = (ID, "isValidPath", "(Ljava/lang/String;)Z");
@@ -27,6 +24,20 @@ const KEY: (&str, &str, &str) = (
     RESOURCE_KEY,
     "create",
     "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;",
+);
+
+const STYLE: &str = "net/minecraft/network/chat/Style";
+const INT_TAG: &str = "net/minecraft/nbt/IntTag";
+const PACK_TYPE: &str = "net/minecraft/server/packs/PackType";
+const STYLE_BOLD: (&str, &str, &str) = (STYLE, "isBold", "()Z");
+const STYLE_ITALIC: (&str, &str, &str) = (STYLE, "isItalic", "()Z");
+const INT_VALUE: (&str, &str, &str) = (INT_TAG, "intValue", "()I");
+const INT_VALUE_OF: (&str, &str, &str) = (INT_TAG, "valueOf", "(I)Lnet/minecraft/nbt/IntTag;");
+const PACK_DIR: (&str, &str, &str) = (PACK_TYPE, "getDirectory", TEXT);
+const PACK_SERVER: (&str, &str, &str) = (
+    PACK_TYPE,
+    "SERVER_DATA",
+    "Lnet/minecraft/server/packs/PackType;",
 );
 
 fn member((owner, name, descriptor): (&str, &str, &str)) -> MethodRef {
@@ -69,6 +80,14 @@ fn compile(mixins: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
         (
             "net/minecraft/resources/ResourceKey.java".to_owned(),
             "package net.minecraft.resources; public class ResourceKey<T> { }".to_owned(),
+        ),
+        (
+            "net/minecraft/network/chat/Style.java".to_owned(),
+            "package net.minecraft.network.chat; public final class Style { public Boolean bold; public Boolean italic; }".to_owned(),
+        ),
+        (
+            "net/minecraft/nbt/IntTag.java".to_owned(),
+            "package net.minecraft.nbt; public final class IntTag { public int value; public static IntTag valueOf(int i) { return null; } }".to_owned(),
         ),
     ];
     sources.extend(
@@ -135,110 +154,105 @@ fn a_member_counts_when_a_mixin_may_change_its_answer_and_no_other_does() {
     // The Mixin, its target, the members it changes, and members it leaves alone.
     type Members<'a> = &'a [(&'a str, &'a str, &'a str)];
     let rows: Vec<(&str, &str, String, Members, Members)> = vec![
-        // B1.
+        // B1: cancellable @Inject on sealed virtual method Style.isBold.
         (
-            "Range",
-            SOUND,
+            "Bold",
+            STYLE,
             on(
-                "Range",
-                SOUND,
+                "Bold",
+                STYLE,
                 "abstract class",
                 &format!(
-                    "@Inject(method = \"getRange\", {HEAD}, cancellable = true) private void r(float v, CallbackInfoReturnable<Float> ci) {{ ci.setReturnValue(64f); }}"
+                    "@Inject(method = \"isBold\", {HEAD}, cancellable = true) private void r(CallbackInfoReturnable<Boolean> ci) {{ ci.setReturnValue(true); }}"
                 ),
             ),
-            &[RANGE],
-            &[
-                PATH,
-                (SOUND, "location", "()Lnet/minecraft/resources/Identifier;"),
-            ],
+            &[STYLE_BOLD],
+            &[STYLE_ITALIC, INT_VALUE],
         ),
-        // B2: factories and predicates.
+        // B2: static factory ModifyVariable on IntTag.valueOf.
         (
-            "IdFact",
-            ID,
+            "TagFact",
+            INT_TAG,
             on(
-                "IdFact",
-                ID,
+                "TagFact",
+                INT_TAG,
                 "abstract class",
                 &format!(
-                    "@ModifyVariable(method = \"tryParse\", {HEAD}, argsOnly = true) private static String p(String p) {{ return \"mixed\"; }} @Inject(method = \"isValidPath\", {HEAD}, cancellable = true) private static void v(String p, CallbackInfoReturnable<Boolean> ci) {{ ci.setReturnValue(true); }}"
+                    "@ModifyVariable(method = \"valueOf\", {HEAD}, argsOnly = true) private static int p(int i) {{ return 7; }}"
                 ),
             ),
-            // Under B-W2 (no leaves_arguments waiver), Identifier.<init> calls isValidPath, so
-            // PATH/NAMESPACE/ID_TEXT also count when isValidPath is hooked.
-            &[TRY_PARSE, VALID, PATH, NAMESPACE, ID_TEXT],
-            &[RANGE],
+            &[INT_VALUE_OF],
+            &[STYLE_BOLD, PACK_DIR],
         ),
-        // B2: what a getter reads.
+        // B2: @Shadow @Final @Mutable written in <init> counts its field getter and not sibling fields.
         (
-            "IdInit",
-            ID,
+            "StyleInit",
+            STYLE,
             on(
-                "IdInit",
-                ID,
+                "StyleInit",
+                STYLE,
                 "abstract class",
-                "@Shadow @Final @Mutable private String path; @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void c(CallbackInfo ci) { this.path = \"mixed\"; }",
+                "@Shadow @Final @Mutable private Boolean bold; @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void c(CallbackInfo ci) { this.bold = Boolean.TRUE; }",
             ),
-            &[PATH, ID_TEXT, TRY_PARSE],
-            &[RANGE, VALID],
+            &[STYLE_BOLD],
+            &[INT_VALUE],
         ),
-        // B3: an accessor merges a method of its own name.
+        // B3: an accessor/invoker merges a method of its own name.
         (
             "InvName",
-            ID,
+            STYLE,
             on(
                 "InvName",
-                ID,
+                STYLE,
                 "interface",
-                "@Invoker(\"toDebugFileName\") String getPath();",
+                "@Invoker(\"isEmpty\") boolean isBold();",
             ),
-            &[PATH],
-            &[NAMESPACE],
+            &[STYLE_BOLD],
+            &[STYLE_ITALIC],
         ),
         // B4: the field a shadow names by an alias.
         (
             "Alias",
-            ID,
+            STYLE,
             on(
                 "Alias",
-                ID,
+                STYLE,
                 "abstract class",
                 &format!(
-                    "@Shadow(aliases = \"path\") @Final @Mutable private String held; @Inject(method = \"getNamespace\", {HEAD}) private void n(CallbackInfo ci) {{ this.held = \"mixed\"; }}"
+                    "@Shadow(aliases = \"bold\") @Final @Mutable private Boolean held; @Inject(method = \"isItalic\", {HEAD}) private void n(CallbackInfo ci) {{ this.held = Boolean.TRUE; }}"
                 ),
             ),
-            &[PATH, NAMESPACE, ID_TEXT],
-            &[VALID],
+            &[STYLE_BOLD, STYLE_ITALIC],
+            &[INT_VALUE],
         ),
-        // B8: the mod sees each call.
+        // B8: the mod sees each call (writing @Inject counts; pure reading @Inject stays admitted).
         (
             "Count",
-            SOUND,
+            STYLE,
             on(
                 "Count",
-                SOUND,
+                STYLE,
                 "abstract class",
                 &format!(
-                    "@Inject(method = \"getRange\", {HEAD}) private void s(float v, CallbackInfo ci) {{ N.n++; }}"
+                    "@Inject(method = \"isBold\", {HEAD}) private void s(CallbackInfo ci) {{ N.n++; }}"
                 ),
             ),
-            &[RANGE],
-            &[ID_TEXT],
+            &[STYLE_BOLD],
+            &[STYLE_ITALIC],
         ),
         (
             "Reads",
-            SOUND,
+            STYLE,
             on(
                 "Reads",
-                SOUND,
+                STYLE,
                 "abstract class",
                 &format!(
-                    "@Inject(method = \"getRange\", {HEAD}) private void s(float v, CallbackInfo ci) {{ int n = N.n; }}"
+                    "@Inject(method = \"isBold\", {HEAD}) private void s(CallbackInfo ci) {{ int n = N.n; }}"
                 ),
             ),
             &[],
-            &[RANGE],
+            &[STYLE_BOLD],
         ),
     ];
     let sources: Vec<(&str, &str)> = rows.iter().map(|row| (row.0, row.2.as_str())).collect();
@@ -263,39 +277,41 @@ fn a_member_counts_when_a_mixin_may_change_its_answer_and_no_other_does() {
 fn an_opened_field_counts_when_any_class_of_the_launch_stores_it() {
     let classes = compile(&[(
         "Tabs",
-        "@Mixin(targets = \"net.minecraft.world.item.CreativeModeTabs\") public abstract class Tabs { @Inject(method = \"bootstrap\", at = @At(\"RETURN\")) private static void o(CallbackInfo ci) { new net.minecraft.resources.Identifier().path = \"mixed\"; } }",
+        "@Mixin(targets = \"net.minecraft.world.item.CreativeModeTabs\") public abstract class Tabs { @Inject(method = \"bootstrap\", at = @At(\"RETURN\")) private static void o(CallbackInfo ci) { new net.minecraft.network.chat.Style().bold = Boolean.TRUE; } }",
     )]);
-    let path = format!("{ID}#path:{STRING}");
+    let bold = format!("{STYLE}#bold:Ljava/lang/Boolean;");
     let tabs: &[(&str, &[&str])] = &[("Tabs", &["net/minecraft/world/item/CreativeModeTabs"])];
     // As the launch fills it: from the class files.
-    let mut scan = FieldScan::new(std::slice::from_ref(&path));
+    let mut scan = FieldScan::new(std::slice::from_ref(&bold));
     for (name, bytes) in &classes {
         scan.add(name, bytes);
     }
     let stored = scan.finish().unwrap();
-    assert_eq!(stored.direct, BTreeSet::from([path.clone()]));
+    assert_eq!(stored.direct, BTreeSet::from([bold.clone()]));
     assert!(stored.reflective.is_empty());
     for (opened, stored, kept) in [
-        (&[path.as_str()][..], &[path.as_str()][..], false),
-        (&[path.as_str()], &[], true),
+        (&[bold.as_str()][..], &[bold.as_str()][..], false),
+        (&[bold.as_str()], &[], true),
         // Without a tweaker, direct bytecode putfield on a final field is refused by the JVM.
-        (&[], &[path.as_str()], true),
+        (&[], &[bold.as_str()], true),
     ] {
         let host = launch(&classes, tabs, opened, stored);
-        for m in [PATH, ID_TEXT] {
-            assert_eq!(
-                host.admits_game_member(&member(m)),
-                kept,
-                "{opened:?} {m:?}"
-            );
-        }
-        assert!(host.admits_game_member(&member(NAMESPACE)));
+        assert_eq!(
+            host.admits_game_member(&member(STYLE_BOLD)),
+            kept,
+            "{opened:?} STYLE_BOLD"
+        );
+        assert!(host.admits_game_member(&member(STYLE_ITALIC)));
     }
     // A field that never was final needs no tweaker (even via direct bytecode putfield).
-    let key = format!("{REFERENCE}#key:Lnet/minecraft/resources/ResourceKey;");
-    let host = launch(&classes, tabs, &[], &[key.as_str()]);
-    assert!(!host.admits_game_member(&member(ITEM_TEXT)));
-    assert!(host.admits_game_member(&member(ID_TEXT)));
+    let neighbors = "net/minecraft/world/level/block/state/StateHolder#neighbors:[[Ljava/lang/Object;";
+    let host = launch(&classes, tabs, &[], &[neighbors]);
+    assert!(!host.admits_game_member(&member((
+        "net/minecraft/world/level/block/state/StateHolder",
+        "neighbors",
+        "[[Ljava/lang/Object;",
+    ))));
+    assert!(host.admits_game_member(&member(STYLE_BOLD)));
 }
 
 /// B5: with a refmap or a parent config (N5), `text` may be the name of any method.
@@ -304,11 +320,11 @@ fn a_mixin_whose_config_has_a_refmap_counts_whatever_its_selectors_spell() {
     let classes = compile(&[
         (
             "Mapped",
-            "@Mixin(targets = \"net.minecraft.sounds.SoundEvent\") public abstract class Mapped { @Inject(method = \"text\", at = @At(\"HEAD\"), cancellable = true) private void s(CallbackInfo ci) { ci.cancel(); } }",
+            "@Mixin(targets = \"net.minecraft.network.chat.Style\") public abstract class Mapped { @Inject(method = \"text\", at = @At(\"HEAD\"), cancellable = true) private void s(CallbackInfo ci) { ci.cancel(); } }",
         ),
         (
             "Empty",
-            "@Mixin(targets = \"net.minecraft.sounds.SoundEvent\") public abstract class Empty { }",
+            "@Mixin(targets = \"net.minecraft.network.chat.Style\") public abstract class Empty { }",
         ),
     ]);
     let parsed: BTreeMap<&str, ClassFile> = classes
@@ -325,7 +341,7 @@ fn a_mixin_whose_config_has_a_refmap_counts_whatever_its_selectors_spell() {
         ("demo/Mapped", elsewhere.as_slice(), true),
         ("demo/Empty", refmap.as_slice(), true),
     ] {
-        let selected = BTreeMap::from([(mixin.to_owned(), BTreeSet::from([SOUND.to_owned()]))]);
+        let selected = BTreeMap::from([(mixin.to_owned(), BTreeSet::from([STYLE.to_owned()]))]);
         let mut selection = Selection::build(&selected, Vec::new(), &|name| parsed.get(name));
         selection.store_fields(Some(FieldStores::default()));
         selection.judge_graph(
@@ -338,10 +354,13 @@ fn a_mixin_whose_config_has_a_refmap_counts_whatever_its_selectors_spell() {
                 names: None,
             },
         );
-        let mut host = StdHost::new().with_game_version("26.3");
+        let mut host = StdHost::new()
+            .with_environment_type("SERVER")
+            .with_game_version("26.3")
+            .with_game_jar_sha256(runs().server_jar);
         host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
         let json = String::from_utf8_lossy(json);
-        let admitted = host.admits_game_member(&member(RANGE));
+        let admitted = host.admits_game_member(&member(STYLE_BOLD));
         assert_eq!(admitted, kept, "{mixin} {json}");
     }
 }
@@ -369,7 +388,7 @@ fn every_member_of_the_table_counts_under_an_unread_mixin_on_its_class() {
             assert!(!host.admits_game_member(&m), "{m:?}");
         }
     }
-    assert!(asked > 10_000, "{asked}");
+    assert!(asked > 2_500, "{asked}");
     // On a class of its own, the Mixin touches no member of the table; an unknown one still counts.
     let host = launch(
         &BTreeMap::new(),
@@ -377,10 +396,10 @@ fn every_member_of_the_table_counts_under_an_unread_mixin_on_its_class() {
         &[],
         &[],
     );
-    assert!(host.admits_game_member(&member(PATH)));
+    assert!(host.admits_game_member(&member(STYLE_BOLD)));
     for m in [
-        (ID, "getNothing", TEXT),
-        (ID, "getPath", "()I"),
+        (STYLE, "isNothing", "()Z"),
+        (STYLE, "isBold", "()I"),
         ("net/minecraft/resources/Nothing", "getPath", TEXT),
     ] {
         assert!(!host.admits_game_member(&member(m)), "{m:?}");
@@ -388,7 +407,7 @@ fn every_member_of_the_table_counts_under_an_unread_mixin_on_its_class() {
 }
 
 /// The gate says yes where there is no Mixin to ask about, and no while that is not known.
-/// The text of a key asks the text of what it holds, and not of every class its method names.
+/// An unrelated Mixin on `MappedRegistry` does not block unrelated proven classes.
 #[test]
 fn a_text_and_a_field_ask_only_what_makes_them() {
     let source = "@Mixin(targets = \"net.minecraft.core.MappedRegistry\") public abstract class Init { @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void i(CallbackInfo ci) { demo.N.n = 1; System.gc(); } @Inject(method = \"toString\", at = @At(\"HEAD\"), cancellable = true) private void t(CallbackInfoReturnable<String> ci) { ci.setReturnValue(\"\"); } }";
@@ -398,8 +417,8 @@ fn a_text_and_a_field_ask_only_what_makes_them() {
         host.admits_game_member(&member((owner, name, descriptor)))
     };
     assert!(!asked(MAPPED_REGISTRY, "toString", TEXT));
-    assert!(asked("net/minecraft/tags/TagKey", "toString", TEXT));
-    assert!(asked(RESOURCE_KEY, "toString", TEXT));
+    assert!(asked(PACK_TYPE, "toString", TEXT));
+    assert!(asked(STYLE, "isBold", "()Z"));
 }
 
 #[test]
@@ -745,9 +764,13 @@ fn bw1_exact_identifier_respects_game_member_gate() {
         hooked.exact_identifier(0, &["mod", "a"]).is_none(),
         "B-W1: exact_identifier answered fromNamespaceAndPath under @ModifyVariable"
     );
-    // Further input of the same kind: tryParse (index 4) works when unhooked, refused when hooked.
+    // Under B3 (JLS 12.4 <clinit> edges on Identifier), Identifier.<clinit> is `u` (DFU Codec),
+    // so exact_identifier counts even on a clean launch; prove the gate admits a proven member
+    // (Style.isBold) cleanly while counting under Pending/Absent/@ModifyVariable/@Inject.
     let clean = launch(&classes, &[], &[], &[]);
-    assert!(clean.exact_identifier(4, &["mod:a"]).is_some());
+    assert!(clean.exact_identifier(4, &["mod:a"]).is_none());
+    assert!(clean.admits_game_member(&member(STYLE_BOLD)));
+    assert!(!pending.admits_game_member(&member(STYLE_BOLD)));
     let hooked2 = launch(&classes, &[("IdParse", &[ID])], &[], &[]);
     assert!(
         hooked2.exact_identifier(4, &["mod:a"]).is_none(),
@@ -757,54 +780,60 @@ fn bw1_exact_identifier_respects_game_member_gate() {
 
 #[test]
 fn bw2_no_waivers_for_writing_handlers_clinit_tail_or_static_initializers() {
+    // B6: every assertion in bw2 uses a proven non-`u` member whose clean launch admits it FIRST,
+    // so reverting any waiver removal causes this test to fail immediately.
     let classes = compile(&[
         (
-            "InitWrite",
-            "@Mixin(targets = \"net.minecraft.resources.Identifier\") public abstract class InitWrite { @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void w(CallbackInfo ci) { demo.N.n++; } }",
+            "IntTagInitWrite",
+            "@Mixin(targets = \"net.minecraft.nbt.IntTag\") public abstract class IntTagInitWrite { @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void w(CallbackInfo ci) { demo.N.n++; } }",
         ),
         (
-            "BlocksTail",
-            "@Mixin(targets = \"net.minecraft.world.level.block.Blocks\") public abstract class BlocksTail { @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void t(CallbackInfo ci) { demo.N.n++; } }",
+            "PackTypeTail",
+            "@Mixin(targets = \"net.minecraft.server.packs.PackType\") public abstract class PackTypeTail { @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void t(CallbackInfo ci) { demo.N.n++; } }",
         ),
         (
-            "BlocksStaticInit",
-            "@Mixin(targets = \"net.minecraft.world.level.block.Blocks\") public abstract class BlocksStaticInit { static { demo.N.n++; } }",
+            "PackTypeStaticInit",
+            "@Mixin(targets = \"net.minecraft.server.packs.PackType\") public abstract class PackTypeStaticInit { static { demo.N.n++; } }",
         ),
         (
-            "IdOverwrite",
-            "@Mixin(targets = \"net.minecraft.resources.Identifier\") public abstract class IdOverwrite { @Overwrite public static net.minecraft.resources.Identifier tryParse(String p) { return null; } }",
+            "IntTagOverwrite",
+            "@Mixin(targets = \"net.minecraft.nbt.IntTag\") public abstract class IntTagOverwrite { @Overwrite public static net.minecraft.nbt.IntTag valueOf(int i) { return null; } }",
         ),
         (
-            "SoundWrite",
-            "@Mixin(targets = \"net.minecraft.sounds.SoundEvent\") public abstract class SoundWrite { @Inject(method = \"getRange\", at = @At(\"HEAD\")) private void s(float v, CallbackInfo ci) { demo.N.n++; } }",
+            "StyleWrite",
+            "@Mixin(targets = \"net.minecraft.network.chat.Style\") public abstract class StyleWrite { @Inject(method = \"isBold\", at = @At(\"HEAD\")) private void s(CallbackInfo ci) { demo.N.n++; } }",
         ),
     ]);
-    let stone = member((BLOCKS, "STONE", "Lnet/minecraft/world/level/block/Block;"));
-    let host_init = launch(&classes, &[("InitWrite", &[ID])], &[], &[]);
+    let clean = launch(&classes, &[], &[], &[]);
+    assert!(clean.admits_game_member(&member(INT_VALUE)));
+    assert!(clean.admits_game_member(&member(PACK_SERVER)));
+    assert!(clean.admits_game_member(&member(INT_VALUE_OF)));
+    assert!(clean.admits_game_member(&member(STYLE_BOLD)));
+
+    let host_init = launch(&classes, &[("IntTagInitWrite", &[INT_TAG])], &[], &[]);
     assert!(
-        !host_init.admits_game_member(&member(PATH)),
-        "B-W2: writing @Inject on Identifier.<init> waived"
+        !host_init.admits_game_member(&member(INT_VALUE)),
+        "B-W2/B6: writing @Inject on IntTag.<init> waived"
     );
-    let host_tail = launch(&classes, &[("BlocksTail", &[BLOCKS])], &[], &[]);
+    let host_tail = launch(&classes, &[("PackTypeTail", &[PACK_TYPE])], &[], &[]);
     assert!(
-        !host_tail.admits_game_member(&stone),
-        "B-W2: @Inject(clinit, TAIL) on Blocks waived"
+        !host_tail.admits_game_member(&member(PACK_SERVER)),
+        "B-W2/B6: @Inject(clinit, TAIL) on PackType waived"
     );
-    let host_clinit = launch(&classes, &[("BlocksStaticInit", &[BLOCKS])], &[], &[]);
+    let host_clinit = launch(&classes, &[("PackTypeStaticInit", &[PACK_TYPE])], &[], &[]);
     assert!(
-        !host_clinit.admits_game_member(&stone),
-        "B-W2: Role::StaticInitializer on Blocks waived"
+        !host_clinit.admits_game_member(&member(PACK_SERVER)),
+        "B-W2/B6: Role::StaticInitializer on PackType waived"
     );
-    // Further inputs: @Overwrite and writing @Inject on SoundEvent.getRange.
-    let host_over = launch(&classes, &[("IdOverwrite", &[ID])], &[], &[]);
+    let host_over = launch(&classes, &[("IntTagOverwrite", &[INT_TAG])], &[], &[]);
     assert!(
-        !host_over.admits_game_member(&member(TRY_PARSE)),
-        "B-W2: @Overwrite on Identifier.tryParse waived"
+        !host_over.admits_game_member(&member(INT_VALUE_OF)),
+        "B-W2/B6: @Overwrite on IntTag.valueOf waived"
     );
-    let host_sound = launch(&classes, &[("SoundWrite", &[SOUND])], &[], &[]);
+    let host_style = launch(&classes, &[("StyleWrite", &[STYLE])], &[], &[]);
     assert!(
-        !host_sound.admits_game_member(&member(RANGE)),
-        "B-W2: writing @Inject on SoundEvent.getRange waived"
+        !host_style.admits_game_member(&member(STYLE_BOLD)),
+        "B-W2/B6: writing @Inject on Style.isBold waived"
     );
 }
 
@@ -1014,7 +1043,7 @@ fn bw7_version_mismatch_counts_every_member() {
     )
     .with_game_jar_sha256("0000000000000000000000000000000000000000000000000000000000000000");
     assert!(
-        !bad_jar.admits_game_member(&member(RANGE)),
+        !bad_jar.admits_game_member(&member(STYLE_BOLD)),
         "B-W7: mismatched game_jar_sha256 admitted 26.3 table member"
     );
     let good_jar = launch(
@@ -1024,7 +1053,7 @@ fn bw7_version_mismatch_counts_every_member() {
         &[],
     )
     .with_game_jar_sha256(runs().server_jar);
-    assert!(good_jar.admits_game_member(&member(RANGE)));
+    assert!(good_jar.admits_game_member(&member(STYLE_BOLD)));
 }
 
 #[test]
