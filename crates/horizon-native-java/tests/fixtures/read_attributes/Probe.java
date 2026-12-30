@@ -58,19 +58,19 @@ public final class Probe {
         out.append(is(Path.of("f"))).append(',').append(attempt(() -> kind(Path.of("f")))).append('|');
         // Review round 5 (R4-M3): a directory is never a `Files.move` source (counted), so the
         // rename of `g` to `h` (JDK 25: `false/false,true/false`) left this row.
-        // Round 4, rule 2: `.` and the empty path are never answered (`dotPaths`).
+        // Round 4, rule 2: the empty path is never answered (`dotPaths`, which also reads `.`).
         out.append(java.util.stream.Stream.of(a, nested, missing)
             .filter(Files::isDirectory).toList().size());
         return out.toString();
     }
 
-    /// Round 4, rule 2: the working directory as `.` and as the empty path (JDK 25: a
-    /// directory, `true,false,false,false` and `true/false`) are counted, not answered.
+    /// The working directory as `.` ("Dot segments": answered) and as the empty path (round 4,
+    /// rule 2: counted). JDK 25 answers `true,false,false,false` and `true/false`.
     public static String dotPaths() throws Exception {
-        Files.readAttributes(Path.of("."), BasicFileAttributes.class);
+        String dot = kind(Path.of("."));
         Files.isDirectory(Path.of(""));
         Files.isRegularFile(Path.of(""));
-        return "counted";
+        return dot;
     }
 
     /// Where `realPaths` works: an absolute directory. The oracle's driver

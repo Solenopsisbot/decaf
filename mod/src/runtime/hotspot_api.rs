@@ -937,6 +937,15 @@ impl HostContext<'_, '_> {
         }
     }
 
+    /// The directories the `..` segments of the path `value` names (as Java holds its text)
+    /// leave, besides those above its file. The call depends on each of them as well as on its
+    /// file, so cross-thread file ordering has to see them (decaf-hotspot `worker_files.rs`).
+    pub fn dot_dot_directories(&self, value: &Value) -> Vec<String> {
+        self.runtime
+            .io_path_raw(value)
+            .map_or_else(Vec::new, host_path::dot_dot_directories)
+    }
+
     /// Use the interpreter's read classification for cross-thread file ordering.
     pub fn read_only_file_call(&self, call: &MethodRef) -> bool {
         crate::runtime::io_epoch::read_only_file_member(&call.owner, &call.name)
@@ -3393,6 +3402,8 @@ mod tests {
             (source, "config"),
             (source, "other"),
             (source, "config/sub/../to"),
+            // `..` out of the seeded `config`, which nothing shows is no link.
+            ("config/../config/from", target),
             (source, "config/./from"),
             (source, "config/sub/to"),
             (source, "config/parent-file/child"),
@@ -3404,10 +3415,8 @@ mod tests {
         ] {
             assert!(!ctx.can_move_atomic_sibling(src, dst), "{src} to {dst}");
         }
-        // `rename` resolves these as it does the plain spellings.
-        for (src, dst) in [(source, "config/./to"), ("config/../config/from", target)] {
-            assert!(ctx.can_move_atomic_sibling(src, dst), "{src} to {dst}");
-        }
+        // `rename` resolves this as it does the plain spelling.
+        assert!(ctx.can_move_atomic_sibling(source, "config/./to"));
         assert_eq!(
             ctx.host().resource_stream_peek("parent-resource"),
             parent_bytes
@@ -4007,7 +4016,6 @@ mod tests {
             "/horizon/game/./config/plain.properties",
             "/horizon/game/././config/voice",
             "/horizon/game/./config/./voice",
-            "/horizon/game/./config/../config/voice",
             "/horizon/game/config/./voice",
             "config/./voice",
             "./config/other",
@@ -4021,6 +4029,18 @@ mod tests {
                 "{path}"
             );
         }
+        // `..` out of the seeded `config`, which nothing shows is no link, is counted; with
+        // the folder listed by the launch it is answered.
+        let through_config = "/horizon/game/./config/../config/voice";
+        assert_eq!(dot_call(&mut dot_session(), EXISTS, through_config), None);
+        let mut listed = dot_session();
+        listed
+            .with_host_io(|host| host.declare_listed_folders(["config"]))
+            .unwrap();
+        assert_eq!(
+            dot_call(&mut listed, EXISTS, through_config),
+            Some(Value::Int(0))
+        );
         for call in [
             (
                 "isDirectory",

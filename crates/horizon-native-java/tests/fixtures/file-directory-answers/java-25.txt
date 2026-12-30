@@ -1,0 +1,26 @@
+# Temurin 25.0.4.1+1 (build 25.0.4.1+1-LTS) on ext4, commons-io 2.20.0 (sha256 df90bba0fe3cb586b7f164e78fe8f8f4da3f2dd5c27fa645f888100ccc25dd72),
+# `java -cp .:commons-io-2.20.0.jar demo.Probe <method>` in a new folder holding config/
+lengths	5,0,0
+missingText	NoSuchFileException(config/none);NoSuchFileException(config/none);NoSuchFileException(config/none);NoSuchFileException(./config/none);NoSuchFileException(./config/none);NoSuchFileException(./config/none);NoSuchFileException(config/./none);NoSuchFileException(config/./none);NoSuchFileException(config/./none);NoSuchFileException($G/config/none);NoSuchFileException($G/config/none);NoSuchFileException($G/config/none);
+knownText	65279,2,plain
+nullStream	NullPointerException(null);NullPointerException(null);NullPointerException(null)
+lengthDirectory	4096,4096
+lengthDottedDirectory	4096
+filesSize	4096
+attributesSize	4096
+namedSize	4096
+fileModified	true
+filesModified	true
+randomAccess	FileNotFoundException(config (Is a directory))
+channelSize	4096
+reader	IOException(Is a directory)
+dottedReader	IOException(Is a directory)
+inputStream	IOException(Is a directory)
+noFollowMissing	NoSuchFileException($G/config/none);NoSuchFileException($G/config/none);NoSuchFileException(./config/none)
+noFollowBelowFile	$G/config/a.txt
+noFollowExisting	$G/config/sub
+textDirectory	IOException(Is a directory)
+textBelowMissing	NoSuchFileException(none/none)
+textBelowFile	FileSystemException(config/a.txt/x: Not a directory)
+textMalformed	3
+textReplacement	5

@@ -461,6 +461,14 @@ final class Models {
             if (!Boundary.optionsAllowed("java/nio/file/Path", name, desc, args)) {
                 return counted("java/nio/file/Path", name, desc, Boundary.OTHER);
             }
+            // The model is asked without the options, so it cannot tell a `toRealPath` that
+            // keeps links: with `NOFOLLOW_LINKS`, JDK 25 names a missing path absolute and
+            // with its dots removed, and `dir/file/.` succeeds. Counted, as the interpreter does.
+            if (name.equals("toRealPath") && args.length > 1
+                    && args[1] instanceof java.nio.file.LinkOption[] links && links.length != 0) {
+                return counted("java/nio/file/Path", name, desc, Boundary.operandTier(
+                        "java/nio/file/Path", name, desc, args));
+            }
             Object result = Boundary.model("java/nio/file/Path", name, desc, new String[] { pathText(path) });
             return result == null ? null : Path.of((String) result);
         }

@@ -498,20 +498,56 @@ marked unknown in the default model, so calls on them are counted. See
    - that directory is inside the modelled roots, and a `..` stays inside them. A path that
      leaves the game folder is counted as before;
    - for a `..`, the directory it leaves is not unknown. It is no ancestor of the canonical
-     path, and skipped code could have put a file or a symbolic link there
-     (`link/..` is the link target's parent). The model's own tree holds no link;
+     path, and skipped code could have put a file or a symbolic link there;
+   - for a `..`, the directory it leaves is shown to be a real folder: through a linked
+     folder, `..` names the parent of the link's target (`config` linked elsewhere makes
+     `config/..` that folder's parent, not the game folder). It is real if this session
+     created it where nothing was (`mkdir`, `mkdirs`, `createDirectory`,
+     `createDirectories`), or if the launch's install view has a `dir` row for it, `config`
+     or a folder below it (`fabric_install_view.py` writes `dir config` only for a folder
+     that is no link; a `dir` row of another folder may follow a link, so it proves nothing).
+     A loader folder the launch only seeded (`config` without a view) proves nothing;
    - no dot segment is applied inside `mods/`, and no absolute dotted path lands there.
+     `.` needs no proof beyond the first two rules: it names the folder it is in.
 
    `rmdir` and `unlink` refuse a path ending in `.` or `..` where they take the directory's
    name (JDK 25: `File.delete` answers false, `Files.delete` throws `FileSystemException:
-   Invalid argument`), and the model knows no directory's length, so `Files.delete`,
-   `deleteIfExists`, `File.delete` and `File.length` count such a path.
+   Invalid argument`), so `Files.delete`, `deleteIfExists` and `File.delete` count such a
+   path.
+
+   The model knows no directory's size, time or file key (a directory's size is the file
+   system's: 4096 on ext4), so `File.length`, `Files.size`, `lastModified` and the attribute
+   reads count a directory, however it is spelled. JDK 25 also opens a directory for reading
+   without an error: `Files.newInputStream` and `newBufferedReader` answer, and the first read
+   throws `IOException: Is a directory`; `new FileInputStream(dir)` throws
+   `FileNotFoundException`. All are counted.
+
+   `toRealPath` with a `LinkOption` is counted on both sides. With `NOFOLLOW_LINKS`, JDK 25
+   builds the path itself: a missing path's `NoSuchFileException` names it absolute with the
+   dots removed, not as written, and `dir/file/.` succeeds.
+
+   A path with `..` depends on the directory each `..` leaves, not only on its file
+   (`config/new/../a.json` needs `config/new`). HotSpot's cross-thread file ordering
+   (`worker_files.rs`) is given each such directory that is not above the file as an existence
+   check, so an unordered worker that makes or removes it makes the call counted. A directory
+   above the file, a `.` among them, is part of the file's own path.
 
    Members counted for the plain path are counted for a dotted one too (`toUri`,
    `isSameFile`, the lazy listings). Two things still take plain spellings only:
    `HostContext::attribute_path`, so HotSpot counts a dotted `Files.readAttributes` or
    `Files.newInputStream` of a missing file where the plain path throws
    `NoSuchFileException`; and `counted_file_paths`' rule for a counted `FileChannel.open`.
+
+   #### Launch premise: no symbolic links in the game folder
+
+   The model's tree has no links, and the launch cannot show the player's game folder has
+   none: the driver holds no real game folder (`/horizon/game` is virtual, and an install view
+   is the launcher's declaration). The plain-path answers that rest on this premise are
+   `getCanonicalPath`/`getCanonicalFile` (textual), `toRealPath` (textual), `isSymbolicLink`
+   and the attribute `isSymbolicLink`/`isOther` (false), `isSameFile` (by canonical text), and
+   the `NOFOLLOW_LINKS` forms of `exists`, `isDirectory`, `isRegularFile` and `readAttributes`.
+   A launcher that starts Decaf on a game folder with links inside breaks them. Nothing else
+   may be widened on the premise: the `..` rule above does not rest on it.
 
    In the game, saved worlds are withheld (`StdHost::withhold_folder`). Their files are on the
    player's disk, Decaf is given none of them and opens none. A path at or below a withheld
@@ -539,7 +575,8 @@ marked unknown in the default model, so calls on them are counted. See
    with `EXDEV` before it looks at the target, and nothing shows the sandbox's directories are
    one file system. `Files.lines`, `walk` and `list` are lazy in the JDK and always counted. A whole-file
    read (`readString`, `readAllBytes`, `readAllLines`) of a directory is counted (JDK 25 throws
-   `IOException: Is a directory`, an OS `strerror`); `readAllLines` splits as
+   `IOException: Is a directory`, an OS `strerror`), and so is `newBufferedReader` of one
+   (JDK 25 answers a reader whose first read throws the same); `readAllLines` splits as
    `BufferedReader.readLine` does (`\n`, `\r`, `\r\n`, no trailing empty line).
    `isExecutable` answers true for a directory, false for a missing path and false for a file
    the model created (the JDK creates files `0666 & ~umask`, never executable); a file only a
@@ -2366,6 +2403,8 @@ Biomes O' Plenty reads `config/biomesoplenty/biome_toggles.json` with it. The wh
 - **Known file:** its bytes, decoded as UTF-8. Malformed input becomes U+FFFD and a byte order mark stays, unlike `Files.readString`, which throws on malformed input. The launch already refuses a host whose default charset isn't UTF-8.
 - **File known to be missing:** the JDK's `NoSuchFileException` with the path as written.
 - **Unknown file, a directory, or a file another stream holds:** counted as the `Files` read it is, and refused, since a `String` has no placeholder. A read changes nothing, so other declared files stay known.
+
+The interpreter's model of the member (`commons_io.rs`, also the `Charset` overload) gives the same answers for the game's commons-io, 2.20.0: it cannot read a version off its classpath, so it stands aside when a jar carries its own `FileUtils`. A directory, a path below a regular file, bytes that are no UTF-8 and a file it holds no bytes of are counted (`tests/fixture_file_directory_answers.rs`).
 
 Still counted under its own name: a `File` subclass, a null, a path the model can't hold, a commons-io that isn't the pinned jar, a mod's own copy, and every other `FileUtils` member, `write` and the charset overloads included. Reflection counts as `Method#invoke` (`commons_io_reads_a_known_file_from_the_model`, tests/mixin.rs).
 

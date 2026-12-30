@@ -261,6 +261,7 @@ impl<H: Host> Runtime<'_, H> {
             FileKind::RegularFile => {}
         }
         self.watch_deleted(path);
+        self.io_forget_made_directory(path);
         self.io_dirs.remove(path);
         self.io_files.remove(path);
         self.io_file_bytes.remove(path);
@@ -335,7 +336,7 @@ impl<H: Host> Runtime<'_, H> {
     /// throws `NoSuchFileException(<path>)` for a missing path and
     /// `FileSystemException("<path>: Not a directory")` for one below a regular
     /// file. A relative path (the model has no working directory to resolve
-    /// it against), a `.`/`..` segment and a `LinkOption` are counted.
+    /// it against), an unproven `.`/`..` segment and a `LinkOption` are counted.
     fn real_path(
         &mut self,
         r: &MethodRef,
@@ -348,7 +349,14 @@ impl<H: Host> Runtime<'_, H> {
         if display_path.starts_with(library_dispatch::MOD_ROOT_PREFIX) {
             return Ok(None);
         }
-        if !self.no_link_options(options) {
+        // With `NOFOLLOW_LINKS`, JDK 25 builds the path itself: a failure names the absolute
+        // path with its dots removed, not the text as written, and `dir/file/.` succeeds. So
+        // every link option is counted, on both sides (`Models.java`); an empty array follows.
+        let follows = match options {
+            None => true,
+            Some(value) => self.array(value).is_ok_and(|items| items.is_empty()),
+        };
+        if !follows {
             return self.host.unknown_operand_call(r).map(Some);
         }
         let path = host_path::sandbox_canonical(&display_path);

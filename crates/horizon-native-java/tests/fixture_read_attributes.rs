@@ -38,7 +38,11 @@ fn file_kinds_and_read_attributes_answer_like_jdk_25() {
     // counted; `.`'s attributes are answered ("Dot segments"). A fresh host: the first count
     // is a read, which sets no epoch, but the probes stay independent anyway.
     let mut host = fixture.jar.seed_host(StdHost::new());
-    assert_eq!(fixture.text_on(&mut host, "dotPaths"), "counted");
+    // `.`'s attributes as a Java 25 run answers them (Temurin 25.0.4.1+1-LTS).
+    assert_eq!(
+        fixture.text_on(&mut host, "dotPaths"),
+        "true,false,false,false"
+    );
     let calls = host.unknown_host_calls();
     assert_eq!(
         calls,

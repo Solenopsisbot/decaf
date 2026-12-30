@@ -142,6 +142,8 @@ impl<H: Host> Runtime<'_, H> {
         // A directory stays one (`file_attributes.rs`): a copy makes an empty
         // directory, a move renames it.
         let directory = self.io_dirs.contains(&source);
+        // A copy creates a directory; a move keeps what was shown about the one it renames.
+        let real = directory && (!moving || self.io_directory_is_real(&source));
         self.watch_move_or_copy(
             &source,
             &target,
@@ -156,6 +158,13 @@ impl<H: Host> Runtime<'_, H> {
             self.io_dirs.remove(&source);
             self.io_files.remove(&source);
             self.io_file_bytes.remove(&source);
+        }
+        if moving {
+            self.io_forget_made_directory(&source);
+        }
+        self.io_forget_made_directory(&target);
+        if real {
+            self.io_note_made_directory(&target);
         }
         if directory {
             self.io_dirs.insert(target.clone());

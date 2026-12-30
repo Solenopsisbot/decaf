@@ -6,10 +6,15 @@
 //! when it is absent, then reads the file back and parses it. The runtime's
 //! virtual file table is the only file system a jar may touch, so these two
 //! calls answer from it: `write` stores the Java text, `readFileToString`
-//! returns it. A read of a file the host does not hold raises the
-//! `IOException` the real call raises instead of answering an empty string.
+//! returns it.
+//!
+//! Version: the answers are commons-io 2.20.0's, the one the game ships
+//! (`tests/fixtures/file-directory-answers`, a Java 25 run against that jar). The
+//! interpreter cannot read a version off its classpath, so it answers only
+//! for the game's own copy: a jar that carries `FileUtils` itself (of any
+//! version) is left to its own code.
 
-use crate::runtime::{Host, MethodRef, NativeError, Runtime, Value, expect_ref};
+use crate::runtime::{Host, MethodRef, NativeError, Runtime, Value, expect_ref, file_attributes::FileKind};
 
 const FILE_UTILS: &str = "org/apache/commons/io/FileUtils";
 
@@ -19,7 +24,7 @@ impl<H: Host> Runtime<'_, H> {
         r: &MethodRef,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
-        if r.owner != FILE_UTILS {
+        if r.owner != FILE_UTILS || self.has_class(FILE_UTILS) {
             return Ok(None);
         }
         match (r.name.as_str(), r.descriptor.as_str()) {
@@ -28,21 +33,17 @@ impl<H: Host> Runtime<'_, H> {
                 "readFileToString",
                 "(Ljava/io/File;Ljava/nio/charset/Charset;)Ljava/lang/String;",
             ) => {
-                let Some(path) = args.first().and_then(|value| self.io_path_of(value)) else {
+                let Some(file) = args.first() else {
                     return Ok(None);
                 };
-                match self.io_text(&path) {
-                    // The file holds the text as written in UTF-8; another
-                    // charset decodes those bytes into other text unless they
-                    // are ASCII: left to the host, which counts it.
-                    Some(text) if !decodes_alike(args.get(1), &text) => Ok(None),
-                    Some(text) => Ok(Some(Value::Ref(Some(text)))),
-                    None => Err(NativeError::UncaughtException {
-                        class: "java/io/FileNotFoundException".into(),
-                        message: Some(path),
-                        frame: None,
-                    }),
-                }
+                let Some(path) = self.io_path_of(file) else {
+                    return Ok(None);
+                };
+                // `file.toPath()`'s text: the `File`'s own, as it kept it.
+                let Some(shown) = self.io_path_raw(file).map(str::to_owned) else {
+                    return Ok(None);
+                };
+                self.read_file_to_string(&path, shown, args.get(1))
             }
             ("write", "(Ljava/io/File;Ljava/lang/CharSequence;)V")
             | ("write", "(Ljava/io/File;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;)V")
@@ -67,7 +68,9 @@ impl<H: Host> Runtime<'_, H> {
                 };
                 // The table holds Java text as UTF-8 bytes would read back;
                 // another charset's bytes differ unless the text is ASCII.
-                if !decodes_alike(args.get(2), text) {
+                // A U+FFFD may be a lone surrogate lost on its way here, which
+                // Java writes as `?`.
+                if !decodes_alike(args.get(2), text) || text.contains('\u{fffd}') {
                     return Ok(None);
                 }
                 // commons-io may make parent folders and opens its own stream:
@@ -80,9 +83,53 @@ impl<H: Host> Runtime<'_, H> {
         }
     }
 
-    /// The text of a virtual file, if the host holds one at `path`.
-    fn io_text(&self, path: &str) -> Option<String> {
-        self.io_files.get(path).cloned()
+    /// `FileUtils.readFileToString` of canonical `path`, which the `File` spells `shown`:
+    /// `Files.newInputStream(file.toPath())` drained through the charset's decoder.
+    fn read_file_to_string(
+        &mut self,
+        path: &str,
+        shown: String,
+        charset: Option<&Value>,
+    ) -> Result<Option<Value>, NativeError> {
+        match self.file_kind(path) {
+            // The stream opens, and its first read throws `IOException` in the OS's words.
+            FileKind::Directory => Ok(None),
+            FileKind::Missing => {
+                // Below a regular file it is a `FileSystemException` in the OS's words.
+                let mut below = path;
+                while let Some((parent, _)) = below.rsplit_once('/').filter(|(p, _)| !p.is_empty())
+                {
+                    if self.file_kind(parent) == FileKind::RegularFile {
+                        return Ok(None);
+                    }
+                    below = parent;
+                }
+                Err(NativeError::UncaughtException {
+                    class: "java/nio/file/NoSuchFileException".into(),
+                    message: Some(shown),
+                    frame: None,
+                })
+            }
+            FileKind::RegularFile => {
+                // A file the model holds no bytes of (a jar's seeded resource) is counted,
+                // as are bytes that are no UTF-8: Java replaces them as its decoder does,
+                // not as Rust does.
+                let bytes = self
+                    .io_file_bytes
+                    .get(path)
+                    .map(Vec::as_slice)
+                    .or_else(|| self.io_files.get(path).map(String::as_bytes));
+                let Some(text) = bytes.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+                    return Ok(None);
+                };
+                // Another charset decodes those bytes into other text unless they are
+                // ASCII: left to the host, which counts it.
+                if !decodes_alike(charset, text) {
+                    return Ok(None);
+                }
+                Ok(Some(Value::Ref(Some(text.to_owned()))))
+            }
+        }
     }
 }
 
@@ -92,9 +139,12 @@ impl<H: Host> Runtime<'_, H> {
 /// (`h\u{e9}llo` in ISO-8859-1 reads back in UTF-8 as `h\u{fffd}llo`) and
 /// is counted, never stored as is.
 fn decodes_alike(charset: Option<&Value>, text: &str) -> bool {
-    match charset.and_then(expect_ref).map(String::as_str) {
-        None | Some("charset/UTF-8") => true,
-        Some("charset/US-ASCII" | "charset/ISO-8859-1") => text.is_ascii(),
-        Some(_) => false,
+    match charset {
+        None | Some(Value::Ref(None)) => true,
+        Some(value) => match expect_ref(value).map(String::as_str) {
+            Some("charset/UTF-8") => true,
+            Some("charset/US-ASCII" | "charset/ISO-8859-1") => text.is_ascii(),
+            _ => false,
+        },
     }
 }

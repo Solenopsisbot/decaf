@@ -227,6 +227,26 @@ public class Saver {
         check(failure == null && hasSameContents(path, text) && !hasSameContents(path, "other"));
         check(text.equals(Files.readString(path)));
     }
+    // A dotted path depends on the folder its `..` leaves, which is no file of the call: the
+    // worker makes it, with no edge to the look that Decaf knows of.
+    static void dotted() throws Exception {
+        Files.createDirectories(DIR);
+        save(A, "existing");
+        CountDownLatch go = new CountDownLatch(1);
+        Thread worker = new Thread(() -> {
+            try {
+                go.await();
+                Files.createDirectories(Path.of("saves/new"));
+            } catch (Throwable e) { failure = e; }
+            done = true;
+        });
+        worker.start();
+        go.countDown();
+        waitUntilDone();
+        check(failure == null);
+        Files.exists(Path.of("saves/new/../a.properties"));
+        worker.join();
+    }
     static void streams(int mode) throws Exception {
         switch (mode) {
             // The first two have no parent folder yet, the third has none of three.
@@ -512,6 +532,7 @@ public class Saver {
             case 31 -> refused(() -> new java.io.FileWriter(A.toFile(), true).close());
             case 32, 33, 34, 35, 36, 37, 38, 39, 40, 41 -> attributes(mode);
             case 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54 -> streams(mode);
+            case 55 -> dotted();
             default -> close();
         }
     }
@@ -557,7 +578,7 @@ fn workers_save_known_files_in_order_or_are_counted() {
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
             // 24 is last: it poisons the VM.
-            for mode in (0..24).chain(25..=54).chain([24]) {
+            for mode in (0..24).chain(25..=55).chain([24]) {
                 let inst = rt::try_install_with_folder("saves")?;
                 let sid = rt::active_session_id();
                 let class = "decaf/rt/sandbox/Saves";
@@ -703,6 +724,18 @@ fn workers_save_known_files_in_order_or_are_counted() {
                             .sum::<usize>();
                         assert_eq!(open, 1, "{shown}");
                         assert_eq!((conflicts, mutations), (0, 0), "{shown}");
+                    }
+                    // The folder `..` leaves was made by an unordered worker.
+                    55 => {
+                        let made = "/horizon/game/saves/new";
+                        let key = format!("concurrent file access ({made})");
+                        assert_eq!((conflicts, row(&key), mutations), (1, 1, 0), "{shown}");
+                        assert!(host.io_file_unknown(made), "{shown}");
+                        assert!(
+                            keys.iter()
+                                .any(|(k, n)| k.contains("Files#exists(") && *n == 1),
+                            "{shown}"
+                        );
                     }
                     19..=22 => {
                         assert_eq!(conflicts, 0, "{shown}");

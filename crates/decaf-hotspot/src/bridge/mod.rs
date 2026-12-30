@@ -94,7 +94,7 @@ use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, RESOURCE_MAN
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
-pub(crate) use worker_files::{FileEffect, FileUse};
+pub(crate) use worker_files::{FileEffect, FilePlan, FileUse};
 
 use crate::facts::Facts;
 use crate::game_init_trace::{self, Crossing};

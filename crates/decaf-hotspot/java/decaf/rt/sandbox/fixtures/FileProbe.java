@@ -1074,6 +1074,28 @@ public final class FileProbe {
                 + opened(() -> Files.readString(Path.of("config/" + "n".repeat(256))));
     }
 
+    /**
+     * Dot segments ("Dot segments" in docs/hotspot/sandbox.md): a `FileChannel.open` of a
+     * dotted file is answered. JDK 25.0.4.1 answers the rest too, which the model does not:
+     * `toRealPath(NOFOLLOW_LINKS)` spells the path itself, a directory's length is the file
+     * system's, a directory's reader fails only at its first read, and `..` out of the
+     * seeded `config` is not shown to leave no link.
+     */
+    public static String r8DotSegments() throws Exception {
+        Files.writeString(Path.of("config/h6-fs-r8.txt"), "r8");
+        var bytes = java.nio.ByteBuffer.allocate(8);
+        try (var channel = java.nio.channels.FileChannel.open(Path.of("./config/h6-fs-r8.txt"))) {
+            channel.read(bytes);
+        }
+        return new String(bytes.array(), 0, bytes.position()) + "|"
+                + opened(() -> Path.of("./config/h6-fs-r8.txt")
+                        .toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS)) + "|"
+                + opened(() -> new File("config/.").length()) + "|"
+                + opened(() -> Files.newBufferedReader(Path.of("config/."))) + "|"
+                + opened(() -> java.nio.channels.FileChannel
+                        .open(Path.of("config/../config/h6-fs-r8.txt")));
+    }
+
     // --- Review round 6: the round-5 re-review's probes on HotSpot ------------------------
 
     /** R5-H1: `DELETE_ON_CLOSE` is off `newInputStream`'s option list: counted, epoch set. */

@@ -1260,6 +1260,17 @@ extern "system" fn model<'l>(
                         stream: None,
                     })
                 });
+                // A dotted path also depends on the directories its `..` segments leave, which
+                // no worker may be making or removing unseen.
+                let through = access.as_ref().and_then(|_| {
+                    let named: Vec<Value> = match resource_copy_target(&call, &values) {
+                        Some(target) => vec![Value::Ref(Some(target.to_owned()))],
+                        None => path_operands(&call, &values)
+                            .map(|path| Value::Ref(Some(path.to_owned())))
+                            .collect(),
+                    };
+                    dot_ordering(s, &named)
+                });
                 let counted_before = s.host().unknown_host_call_count();
                 // Rule 4: text readers share a declared file on the dispatch thread only.
                 if off_dispatch()
@@ -1311,6 +1322,9 @@ extern "system" fn model<'l>(
                     // file information. A thrown NoSuchFileException did convey absence.
                     let declined = stat && matches!(&answer, Ok(Answer::Value(Value::Ref(None))));
                     s.file_commit(plan, counted || declined, answer.is_ok(), None);
+                }
+                if let Some(plan) = through {
+                    s.file_commit(plan, counted, answer.is_ok(), None);
                 }
                 answer
             }) else {
@@ -1660,6 +1674,12 @@ extern "system" fn io<'l>(
                         stream,
                     })
                 });
+                let through = match (access, operands.first()) {
+                    (IO_CONSTRUCTOR | IO_STATIC, Some(Operand::Value(value))) if path.is_some() => {
+                        dot_ordering(s, std::slice::from_ref(value))
+                    }
+                    _ => None,
+                };
                 let before = s.host().unknown_host_call_count();
                 // Rule 4: a worker's call ends the sharing of a declared file by text readers,
                 // before the call (it joins none) and after (none joins what it opened).
@@ -1688,6 +1708,9 @@ extern "system" fn io<'l>(
                         _ => None,
                     };
                     s.file_commit(plan, counted, answered, opened);
+                }
+                if let Some(plan) = through {
+                    s.file_commit(plan, counted, result.is_ok(), None);
                 }
                 result.map(|(answer, copies)| {
                     let answer = match answer {
@@ -2427,6 +2450,25 @@ fn pure_path_call(call: &MethodRef) -> bool {
     }
 }
 
+/// Worker ordering for the directories the `..` segments of `named` paths leave
+/// (`worker_files.rs`): the call reads each, whatever it does to its file.
+fn dot_ordering(s: &mut bridge::State, named: &[Value]) -> Option<bridge::FilePlan> {
+    let paths: Vec<String> = {
+        let ctx = s.model_context();
+        named
+            .iter()
+            .flat_map(|path| ctx.dot_dot_directories(path))
+            .collect()
+    };
+    (!paths.is_empty()).then(|| {
+        s.file_prepare(bridge::FileUse {
+            effect: bridge::FileEffect::Exists,
+            paths,
+            stream: None,
+        })
+    })
+}
+
 /// The path texts a `Files`/`File` call names: a `File` call's receiver (`values[0]`), and
 /// each `Path` or `File` operand. The bridge sends every operand as its text.
 fn path_operands<'a>(call: &MethodRef, values: &'a [Value]) -> impl Iterator<Item = &'a str> {
@@ -3073,6 +3115,7 @@ mod tests {
             ("r4NullPath", 1),
             ("r4SurrogateFile", 1),
             ("r4StrictPaths", 1),
+            ("r8DotSegments", 1),
             // Review round 6: a counted `String`, `byte[]` or `List` (a directory read, or a
             // read after the epoch).
             ("r6DeleteOnClose", 1),
@@ -3283,6 +3326,30 @@ mod tests {
                     "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
                     1,
                 )],
+                None,
+            ),
+            // The dotted `FileChannel.open` is answered. `toRealPath(NOFOLLOW_LINKS)`, the
+            // directory's length and reader, and the `..` out of the seeded `config` (the
+            // channel's existence check, then the open) are counted.
+            (
+                "r8DotSegments",
+                "r8|opened|opened|opened|decaf.rt.Refused",
+                &[
+                    ("java/io/File#length()J", 1),
+                    ("java/io/FileReader#<init>(Ljava/io/File;)V", 1),
+                    (
+                        "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Path#toRealPath([Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ],
                 None,
             ),
             // Review round 6: the round-5 re-review's probes. Each count sets the epoch (an

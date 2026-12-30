@@ -156,6 +156,25 @@ impl InstallView {
         &self.0
     }
 
+    /// The `dir` rows of `config` and below. The list's script writes `dir config` only for a
+    /// real folder, never a link; a `dir` row of another folder can follow a link, so it
+    /// proves nothing here. `decaf.rt.FabricInstall` checks the list before any mod code.
+    fn config_folders(&self) -> Vec<&str> {
+        let Ok(text) = std::str::from_utf8(&self.0) else {
+            return Vec::new();
+        };
+        let Some(rows) = text.strip_prefix("decaf-fabric-install 1\ndir .\n") else {
+            return Vec::new();
+        };
+        rows.split_terminator('\n')
+            .filter_map(|row| row.strip_prefix("dir "))
+            .filter(|path| {
+                (*path == "config" || path.starts_with("config/"))
+                    && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            })
+            .collect()
+    }
+
     /// Whether the list says that nothing in the game folder has this `name`. The game folder
     /// itself is always listed whole, so a plain name with no line is absent. A name below
     /// `config` needs more: `dir config`, which says that `config` is listed whole too.
@@ -377,6 +396,9 @@ impl FabricConfig {
         self.check_session_folders()?;
         host.seed_fabric_files(&self.files, &self.session_files)?;
         host.declare_session_folders(&self.session_folders)?;
+        if let Some(view) = &self.install_view {
+            host.declare_listed_folders(view.config_folders());
+        }
         for folder in &self.withheld_folders {
             host.withhold_folder(folder);
         }

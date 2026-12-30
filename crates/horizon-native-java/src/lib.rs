@@ -7078,6 +7078,17 @@ impl StdHost {
         Ok(())
     }
 
+    /// Folders of the game folder that the launch lists as plain folders, not links (the
+    /// install view's `dir` rows), each relative to the game folder. It is what a `..` leaving
+    /// one needs (docs/hotspot/sandbox.md, "Dot segments"). Nothing is created or opened.
+    pub fn declare_listed_folders<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        for name in names {
+            let path = format!("/horizon/game/{name}");
+            self.io_paths
+                .insert(format!("{IO_LISTED_DIRECTORY}{path}"), path);
+        }
+    }
+
     /// The game keeps files at or below `path` (absolute) that this host was never given: a
     /// saved world. Their names and contents are unknown, so every call naming the folder or
     /// something in it is counted, as is a listing above it. Nothing is opened to learn more.
@@ -14855,13 +14866,6 @@ impl Host for StdHost {
                 "(Ljava/io/InputStream;Ljava/nio/charset/Charset;)Ljava/lang/String;"
                 | "(Ljava/io/InputStream;Ljava/lang/String;)Ljava/lang/String;",
             ) => {
-                let Some(marker) = expect_ref(Self::argument(r, args, 0)?).cloned() else {
-                    return Err(NativeError::UncaughtException {
-                        class: "java/lang/NullPointerException".into(),
-                        message: Some("inputStream".into()),
-                        frame: None,
-                    });
-                };
                 // What the charset operand decodes: UTF-8 (the `StandardCharsets` constant,
                 // one of `Charset.forName`'s names for it in any case, or `null`, which
                 // commons-io reads as the platform default, UTF-8 since Java 18), or an
@@ -14882,6 +14886,18 @@ impl Host for StdHost {
                         _ => None,
                     },
                     _ => None,
+                };
+                // commons-io 2.20.0 looks the charset up first (an unknown name throws
+                // there), then `InputStreamReader` throws a bare NPE for a `null` stream.
+                let Some(marker) = expect_ref(Self::argument(r, args, 0)?).cloned() else {
+                    if decodes.is_none() {
+                        return self.unknown_host_call(r);
+                    }
+                    return Err(NativeError::UncaughtException {
+                        class: "java/lang/NullPointerException".into(),
+                        message: None,
+                        frame: None,
+                    });
                 };
                 // The model decodes UTF-8 only: malformed bytes are counted (commons-io
                 // replaces them as the JDK's decoder does, not as Rust's), and an
@@ -26451,6 +26467,14 @@ pub fn is_platform_class(name: &str) -> bool {
         .iter()
         .any(|root| name.starts_with(root))
 }
+
+/// The `io_paths` row of a directory this session created where there was none (`mkdir`,
+/// `mkdirs`, `createDirectory`, `createDirectories`): the model made it, so it is no link.
+const IO_MADE_DIRECTORY: &str = "?made-directory:";
+
+/// The `io_paths` row of a folder the launch lists as a plain folder
+/// ([`StdHost::declare_listed_folders`]).
+const IO_LISTED_DIRECTORY: &str = "?listed-directory:";
 
 /// Whether the bounded host answers `name` itself: the platform packages,
 /// the JDK, the game, Gson and Mixin's callback-info types.
@@ -40866,7 +40890,9 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     /// would find another file). The model's tree holds no symbolic link, so the parent a
     /// `..` reaches is the textual one. The directory a `..` leaves is no ancestor of the
     /// canonical path, so nothing else checks it: it must not be unknown either, since skipped
-    /// code may have removed it or put a file or a link there. A `.` stays on the way to the
+    /// code may have removed it or put a file or a link there. It must also be shown to be no
+    /// link ([`Self::io_directory_is_real`]): through a linked folder, `..` names the parent of
+    /// the link's target, another file than the textual parent. A `.` stays on the way to the
     /// canonical path, whose own unknown check covers it.
     ///
     /// Also refused: a `.` or `..` at a directory outside the modelled roots or one that
@@ -40895,7 +40921,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                 return false;
             }
             if segment == ".." {
-                if self.io_file_unknown(&at) {
+                if self.io_file_unknown(&at) || !self.io_directory_is_real(&at) {
                     return false;
                 }
                 at.truncate(at.rfind('/').unwrap_or(0));
@@ -40905,6 +40931,27 @@ impl<'jar, H: Host> Runtime<'jar, H> {
             }
         }
         true
+    }
+
+    /// Whether directory `path` is shown to be a real folder, not a link: this session created
+    /// it, or the launch listed it. A loader folder (`config`, `mods`) and a folder the launch
+    /// only holds files in are neither: the model has no link, but nothing shows the game
+    /// folder has none (docs/hotspot/sandbox.md, "Dot segments").
+    fn io_directory_is_real(&self, path: &str) -> bool {
+        [IO_MADE_DIRECTORY, IO_LISTED_DIRECTORY]
+            .iter()
+            .any(|prefix| self.io_paths.contains_key(&format!("{prefix}{path}")))
+    }
+
+    /// Note that the model is about to create directory `path`, which is missing now.
+    fn io_note_made_directory(&mut self, path: &str) {
+        self.io_paths
+            .insert(format!("{IO_MADE_DIRECTORY}{path}"), path.to_owned());
+    }
+
+    /// `path` is no directory this session made any more (deleted, moved or written over).
+    pub(crate) fn io_forget_made_directory(&mut self, path: &str) {
+        self.io_paths.remove(&format!("{IO_MADE_DIRECTORY}{path}"));
     }
 
     fn io_path_rule(&mut self, raw: &str, missing_ancestors: bool) -> bool {
@@ -41085,6 +41132,15 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     /// Record canonical `path` and every directory above it, up to the game folder, as
     /// directories (`Files.createDirectories`, `File.mkdirs`).
     fn io_make_directories(&mut self, path: &str) {
+        // The ones missing now are the ones this call creates.
+        let mut current = path.to_owned();
+        while self.file_kind(&current) == file_attributes::FileKind::Missing {
+            self.io_note_made_directory(&current);
+            match current.rsplit_once('/') {
+                Some((parent, _)) if !parent.is_empty() => current = parent.to_owned(),
+                _ => break,
+            }
+        }
         let mut current = path.to_owned();
         loop {
             self.io_dirs.insert(current.clone());
@@ -41447,11 +41503,10 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                 ));
         // `rmdir`, `unlink` and `rename` refuse `dir/.` and `dir/..` where they take the
         // directory's own name (`Files.delete`: `EINVAL`, in the OS's words; `File.delete`:
-        // false), and the model knows no directory's length.
+        // false).
         let refuses_dot_end = matches!(
             (r.owner.as_str(), r.name.as_str()),
-            ("java/nio/file/Files", "delete" | "deleteIfExists")
-                | ("java/io/File", "delete" | "length")
+            ("java/nio/file/Files", "delete" | "deleteIfExists") | ("java/io/File", "delete")
         );
         let mut unanswerable = false;
         for entry in entries.iter().filter(|entry| !entry.stream) {
@@ -41925,6 +41980,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                     // inherit bytes accumulated by the previous stream.
                     self.io_writer_bytes.remove(&format!("file:{path}"));
                     self.io_dirs.remove(&path);
+                    self.io_forget_made_directory(&path);
                 }
                 // Round 4, rule 4: every stream over a file is in the one registry.
                 self.io_register_stream(marker, &path);
@@ -42596,10 +42652,26 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                     ("isDirectory", "()Z") => Value::Int(i32::from(
                         self.file_kind(&path) == file_attributes::FileKind::Directory,
                     )),
-                    ("length", "()J") => Value::Long(self.io_file_bytes.get(&path).map_or_else(
-                        || self.io_files.get(&path).map_or(0, String::len) as i64,
-                        |bytes| bytes.len() as i64,
-                    )),
+                    // A missing file is 0. A directory's length is the file system's (4096 on
+                    // ext4, by entry count elsewhere), and a file the model holds no bytes of
+                    // (a jar's seeded resource) has a length it doesn't know: both counted.
+                    ("length", "()J") => match self.file_kind(&path) {
+                        file_attributes::FileKind::Missing => Value::Long(0),
+                        file_attributes::FileKind::RegularFile => {
+                            let length = self
+                                .io_file_bytes
+                                .get(&path)
+                                .map(Vec::len)
+                                .or_else(|| self.io_files.get(&path).map(String::len));
+                            match length {
+                                Some(length) => Value::Long(length as i64),
+                                None => return self.host.unknown_operand_call(r).map(Some),
+                            }
+                        }
+                        file_attributes::FileKind::Directory => {
+                            return self.host.unknown_operand_call(r).map(Some);
+                        }
+                    },
                     ("getName", "()Ljava/lang/String;") => Value::Ref(Some(
                         display_path
                             .rsplit('/')
@@ -42648,6 +42720,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                             self.watch_created(&path);
                         }
                         if r.name == "mkdir" {
+                            self.io_note_made_directory(&path);
                             self.io_dirs.insert(path.clone());
                         }
                         self.io_files.entry(path.clone()).or_default();
@@ -42784,10 +42857,12 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                 // and `mods` on a fresh host too) fails in JDK 25 with
                 // `IOException: Is a directory`, which is Linux's `strerror(EISDIR)`: the OS's
                 // words, so counted, as every other OS-worded failure is. A read is file-inert,
-                // so the count leaves the epoch alone.
+                // so the count leaves the epoch alone. `newBufferedReader` of a directory
+                // answers a reader in JDK 25 whose reads throw the same (`ready` is true): no
+                // reader here is that one, so it is counted too.
                 if matches!(
                     r.name.as_str(),
-                    "readString" | "readAllBytes" | "readAllLines"
+                    "readString" | "readAllBytes" | "readAllLines" | "newBufferedReader"
                 ) && r.descriptor.starts_with("(Ljava/nio/file/Path;")
                     && self.file_kind(&path) == file_attributes::FileKind::Directory
                 {

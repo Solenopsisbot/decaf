@@ -64,6 +64,37 @@ pub(crate) fn sandbox_absolute(path: &str) -> String {
     }
 }
 
+/// The directories `raw`'s `..` segments leave that are neither the file `raw` names nor above
+/// it, absolute, in order: what the call depends on besides its file (`config/new/../a` needs
+/// `config/new`). A directory above the file is part of the file's own path, and a `.` stays on it.
+pub(crate) fn dot_dot_directories(raw: &str) -> Vec<String> {
+    let mut left = Vec::new();
+    if !dotted(raw) {
+        return left;
+    }
+    let file = sandbox_canonical(raw);
+    let mut at = String::new();
+    for segment in sandbox_absolute(raw).split('/').skip(1) {
+        match segment {
+            "." => {}
+            ".." => {
+                let above = file
+                    .strip_prefix(&at)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+                if !above {
+                    left.push(at.clone());
+                }
+                at.truncate(at.rfind('/').unwrap_or(0));
+            }
+            _ => {
+                at.push('/');
+                at.push_str(segment);
+            }
+        }
+    }
+    left
+}
+
 /// Lexically resolve dot segments for the sandbox's canonical path. No
 /// symlinks exist in this backend, so Java's realpath result is this lexical
 /// form for paths the kernel can walk. A file call is answered for a `.` or
@@ -271,4 +302,26 @@ fn fml_paths_instance_of(
         return Some(true);
     }
     instance_of_class(handle, wanted, hierarchy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dot_dot_directories;
+
+    #[test]
+    fn only_a_directory_beside_the_file_is_a_separate_dependency() {
+        for (path, left) in [
+            ("./config/a.json", &[][..]),
+            ("config/./a.json", &[]),
+            ("config/sub/../sub/a.json", &[]),
+            ("config/sub/..", &["/horizon/game/config/sub"]),
+            ("config/new/../a.json", &["/horizon/game/config/new"]),
+            (
+                "saves/a/b/../../c",
+                &["/horizon/game/saves/a/b", "/horizon/game/saves/a"],
+            ),
+        ] {
+            assert_eq!(dot_dot_directories(path), left, "{path}");
+        }
+    }
 }
