@@ -4,7 +4,7 @@
 //! host only records the registration. Which recorded registrations are proven file-inert, and
 //! the rule that every other one sets the file epoch, live in horizon-native-java
 //! (`fabric_registry.rs`, "Registration effects"). The runtime applies it after each call it
-//! dispatches, before the next instruction. The bridge adds three things:
+//! dispatches, before the next instruction. The bridge adds four things:
 //!
 //! - **the `BlockItem` proof.** Before a boxed `Registry.register` call is dispatched, each
 //!   Java argument's own class hierarchy, as the JVM gives it, says whether it is a `BlockItem`
@@ -16,6 +16,8 @@
 //!   ([`Backend::account_registration_effects`]), and anything recorded on a path no dispatch
 //!   accounted is accounted before the next dispatch and before the session's files are lent
 //!   to the sandbox ([`Backend::settle_registration_effects`]).
+//! - **code cut short.** A part of the launch that failed leaves the rest of some mod's code out.
+//!   That marks too ([`Backend::note_unfinished_code`]).
 //! - **stage 1.2, [`Backend::omission_only_registration`].** The host counts a declaration
 //!   omission (`StdHost::count_declaration_omission`) after it has modelled the registration,
 //!   for what the typed declaration exported to the loader cannot carry. That is no Java this
@@ -296,6 +298,18 @@ impl Backend {
         }
         if let Some(session) = self.session.as_mut() {
             session.enter().account_pending_registration_effects();
+        }
+    }
+
+    /// Mod code that Decaf did not let run to its end: the rest of an entrypoint that failed. Real
+    /// Fabric goes on with it, and nobody knows what it does to the files. Sets the file epoch,
+    /// with `why` as its cause.
+    ///
+    /// Not covered: a refusal that a mod catches. What it skips is unknown as well, but the file
+    /// model keeps its answers there (docs/hotspot/sandbox.md, "Declared files").
+    pub(super) fn note_unfinished_code(&mut self, why: &str) {
+        if let Some(session) = self.session.as_mut() {
+            session.enter().note_unfinished_code(why);
         }
     }
 }
@@ -602,6 +616,26 @@ mod tests {
 
     fn register() -> Arc<Route> {
         route("net/minecraft/core/Registry", "register", REGISTER)
+    }
+
+    /// The cause a file decision finds for the unknown root, if it is unknown.
+    fn cause(state: &mut State) -> Option<String> {
+        let context = state.backend.model_context();
+        let (unknown, cause) = context.file_epoch();
+        unknown.then(|| cause.map_or_else(String::new, |(m, _)| m.name.clone()))
+    }
+
+    #[test]
+    fn what_a_failed_entrypoint_left_out_makes_the_files_unknown() {
+        let mut state = State::new(StdHost::new(), Facts::default());
+        state.ensure_models_bound().unwrap();
+        state.note_launch_failures(&[]);
+        assert_eq!(cause(&mut state), None);
+        state.note_launch_failures(&["main demo.Mod: thrown".into()]);
+        assert_eq!(
+            cause(&mut state).as_deref(),
+            Some("what a failed part of the launch left out")
+        );
     }
 
     #[test]

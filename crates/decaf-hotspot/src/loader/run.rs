@@ -650,8 +650,11 @@ pub(crate) fn run<'vm>(
                 let changes = crate::mixin::strings(env, "gameFileChanges")?;
                 let digests = crate::game_file_effects::pinned_digests(env, proofs)?;
                 let active = proofs.activate(&changes, selection, &digests);
-                bridge::try_with(|s| s.backend.game_effects = active)
+                let refused = bridge::try_with(|s| s.backend.admit_game_effects(active))
                     .map_err(|e| format!("{e:?}"))?;
+                if let Some(why) = refused {
+                    eprintln!("decaf: game file-effect proofs not used: {why}");
+                }
             }
             // H9: the loader and Mixin's selection, before any entrypoint runs.
             open_ms = ms(t);

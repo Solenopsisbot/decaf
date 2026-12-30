@@ -355,13 +355,16 @@ impl State {
     }
 
     /// `failures` are the failures of the launch so far. The game would have run what each of them
-    /// left out, or the rest of it, so it may hold blocks that this launch does not.
+    /// left out, or the rest of it, so it may hold blocks that this launch does not. That code may
+    /// have changed files as well.
     pub(crate) fn note_launch_failures(&mut self, failures: &[String]) {
         if let Some(first) = failures.first() {
             let first = first.lines().next().unwrap_or_default();
             self.backend
                 .registry_writes
                 .close(&format!("after a failure: {first}"));
+            self.backend
+                .note_unfinished_code("what a failed part of the launch left out");
         }
     }
 

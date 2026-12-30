@@ -9,9 +9,39 @@
 //! [`Backend::record_counted_member`], which asks the same proof (`game_file_effects::Active`:
 //! the member's whole closure, vetoed by every member a Mixin changed and by a late Mixin
 //! selection) and otherwise records as before.
+//!
+//! The proof reads a member's closure, which loads classes. Real Fabric runs mods' code for every
+//! class it loads (Mixin's plugins and extensions, a transformer of a mod's), and that code is in
+//! no closure. So the proofs are active only when it can change no file at all
+//! ([`Backend::admit_game_effects`]).
+use super::bootstrap_hold::application_unproven;
 use super::{Backend, Fail, MethodRef, native_fail};
+use crate::game_file_effects::Active;
+use horizon_native_java::GameMixins;
 
 impl Backend {
+    /// Let `active` decide, unless loading a class may change a file. Answers why not. A folder
+    /// that code names is a reason as well: it may change there at any later load.
+    pub(crate) fn admit_game_effects(&mut self, active: Active) -> Option<String> {
+        let why = match self.host().game_mixins() {
+            GameMixins::Selected(selection) => {
+                let apply = selection.apply_code();
+                application_unproven(apply).or_else(|| {
+                    let folders: Vec<_> = apply.folders.iter().map(String::as_str).collect();
+                    (!folders.is_empty())
+                        .then(|| format!("applying Mixins may change {}", folders.join(", ")))
+                })
+            }
+            _ => Some("the selected Mixins are not known".into()),
+        };
+        self.game_effects = if why.is_none() {
+            active
+        } else {
+            Active::default()
+        };
+        why
+    }
+
     /// Count `member`; leave the file epoch only when the active proofs permit it.
     pub(super) fn record_counted_member(&mut self, member: &MethodRef) -> Result<(), Fail> {
         let proven = self.game_effects.permits(member);
@@ -34,7 +64,8 @@ mod tests {
     use crate::bridge::State;
     use crate::facts::Facts;
     use crate::game_file_effects::{Proofs, selection};
-    use horizon_native_java::StdHost;
+    use horizon_native_java::{PackScan, PluginConfigs, Selection, StdHost};
+    use std::sync::Arc;
 
     const SET_DEFAULT: &str = "net/minecraft/world/level/block/Block#registerDefaultState(Lnet/minecraft/world/level/block/state/BlockState;)V";
 
@@ -45,6 +76,49 @@ mod tests {
             owner: owner.into(),
             name: rest[..at].into(),
             descriptor: rest[at..].into(),
+        }
+    }
+
+    /// `demo/Empty`, a class file with nothing in it.
+    fn empty_class() -> Vec<u8> {
+        let mut out = b"\xca\xfe\xba\xbe\0\0\0\x3d\0\x05".to_vec();
+        for (text, class) in [("demo/Empty", 1), ("java/lang/Object", 3)] {
+            out.extend([1, 0, text.len() as u8]);
+            out.extend(text.as_bytes());
+            out.extend([7, 0, class]);
+        }
+        out.extend(b"\0\x21\0\x02\0\x04\0\0\0\0\0\0\0\0");
+        out
+    }
+
+    #[test]
+    fn proofs_are_active_only_when_loading_a_class_changes_no_file() {
+        let sha = "0".repeat(64);
+        let proofs = Proofs::parse(
+            format!("game-file-effects-v3\t{sha}\n{SET_DEFAULT}\t{SET_DEFAULT}\n").as_bytes(),
+            &sha,
+        )
+        .unwrap();
+        let mut read = Selection::default();
+        let mut scan = PackScan::new([]);
+        scan.add("demo/Empty.class", &empty_class());
+        read.judge_apply_code(&PluginConfigs::default(), &|_| None, &scan);
+        for (mixins, admitted) in [
+            (GameMixins::Selected(Arc::new(read)), true),
+            // The pack's code was not read.
+            (GameMixins::Selected(Arc::new(Selection::default())), false),
+            (GameMixins::Pending, false),
+            (GameMixins::Absent, false),
+        ] {
+            let mut state = State::try_new(StdHost::new(), Facts::default()).unwrap();
+            state.backend.host().install_game_mixins(mixins);
+            let active = proofs.activate(&[], selection(), &Default::default());
+            assert_eq!(state.backend.admit_game_effects(active).is_none(), admitted);
+            state
+                .backend
+                .record_counted_member(&member(SET_DEFAULT))
+                .unwrap();
+            assert_eq!(state.backend.model_context().file_epoch().0, !admitted);
         }
     }
 

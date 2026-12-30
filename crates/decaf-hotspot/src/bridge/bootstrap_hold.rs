@@ -92,7 +92,7 @@ pub(super) struct Hold {
 
 /// Why the mods' code that runs while Mixins are applied may change a file or use the game, if it
 /// may. A folder it names is no reason: that folder alone becomes unknown.
-fn application_unproven(apply: &ApplyCode) -> Option<String> {
+pub(super) fn application_unproven(apply: &ApplyCode) -> Option<String> {
     let why: Vec<String> = [
         ("", &apply.unproven),
         ("calls by reflection in ", &apply.reflective),

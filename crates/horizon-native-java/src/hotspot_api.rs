@@ -1504,6 +1504,22 @@ impl HostContext<'_, '_> {
         }
     }
 
+    /// Mod code did not run to its end, or not at all, because a part of the launch failed: real
+    /// Fabric goes on with it, and nobody knows what it does to the files. Sets the epoch, with
+    /// `why` as its cause.
+    pub fn note_unfinished_code(&mut self, why: &str) {
+        let cause = MethodRef {
+            owner: "hotspot".into(),
+            name: why.into(),
+            descriptor: "()V".into(),
+        };
+        self.runtime.io_set_epoch_from(
+            &cause,
+            crate::OperandTier::Other,
+            crate::io_epoch::ladder::Source::Unfinished,
+        );
+    }
+
     /// w1220 P5: after `call` was answered outside the interpreter (the host door, a
     /// registration the embedder answered itself), set the epoch with `call` as its cause if
     /// a registration recorded since the last answer has Fabric listener effects nobody proved

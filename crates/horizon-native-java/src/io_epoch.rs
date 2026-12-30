@@ -464,24 +464,9 @@ fn thread_protocol_file_inert(r: &MethodRef) -> bool {
             "awaitTermination",
         ) => true,
         ("java/util/concurrent/TimeUnit", "timedJoin" | "timedWait") => true,
-        (
-            "java/util/concurrent/CompletableFuture" | "java/util/concurrent/CompletionStage",
-            "anyOf"
-            | "thenApply"
-            | "thenAccept"
-            | "thenRun"
-            | "handle"
-            | "whenComplete"
-            | "exceptionally"
-            | "exceptionallyCompose"
-            | "thenCombine"
-            | "thenCompose"
-            | "thenAcceptBoth"
-            | "runAfterBoth"
-            | "applyToEither"
-            | "acceptEither"
-            | "runAfterEither",
-        ) => true,
+        // Waits for one of several futures and takes no code. A stage that takes a function
+        // (`thenRun`, `applyToEither`) is not listed: counted here, its function was not run.
+        ("java/util/concurrent/CompletableFuture", "anyOf") => true,
         ("java/util/concurrent/ExecutorCompletionService", "take" | "poll") => true,
         (
             "java/util/concurrent/ThreadPoolExecutor"
@@ -740,6 +725,8 @@ pub mod ladder {
         Registration,
         /// An answered game member that a selected Mixin may hook.
         Hooked,
+        /// Code of a mod's that a failed part of the launch left out.
+        Unfinished,
         /// The root marked with no call to name.
         Direct,
         /// One path marked, not the root.
@@ -754,6 +741,7 @@ pub mod ladder {
                 Self::Held => "held_bootstrap_mark",
                 Self::Registration => "registration_listeners",
                 Self::Hooked => "mixin_hooked_answer",
+                Self::Unfinished => "unfinished_code",
                 Self::Direct => "direct_root_mark",
                 Self::Path => "path_mark",
             }
@@ -1964,6 +1952,51 @@ mod tests {
             assert!(
                 counted_call_sets_epoch(&member(owner, name, desc), OperandTier::Pure),
                 "{owner}#{name}"
+            );
+        }
+    }
+
+    /// A counted stage did not run the mod's function, which may write. What runs no function of
+    /// the mod's stays inert. HotSpot's supervised stages run it and are counted without this list
+    /// (`ModThreads.countThreadProtocol`).
+    #[test]
+    fn a_counted_stage_that_takes_a_function_sets_the_epoch() {
+        let future = "java/util/concurrent/CompletableFuture";
+        for (name, desc) in [
+            (
+                "thenRun",
+                "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+            ),
+            (
+                "whenComplete",
+                "(Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletableFuture;",
+            ),
+            (
+                "applyToEither",
+                "(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;",
+            ),
+            (
+                "runAfterEither",
+                "(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+            ),
+        ] {
+            for owner in [future, "java/util/concurrent/CompletionStage"] {
+                assert!(
+                    counted_call_sets_epoch(&member(owner, name, desc), OperandTier::Other),
+                    "{owner}#{name}"
+                );
+            }
+        }
+        for (name, desc) in [
+            (
+                "anyOf",
+                "([Ljava/util/concurrent/CompletableFuture;)Ljava/util/concurrent/CompletableFuture;",
+            ),
+            ("isDone", "()Z"),
+        ] {
+            assert!(
+                !counted_call_sets_epoch(&member(future, name, desc), OperandTier::Other),
+                "{name}"
             );
         }
     }

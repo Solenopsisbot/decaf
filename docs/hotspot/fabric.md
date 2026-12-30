@@ -297,7 +297,7 @@ To keep the root known, every row with `discarded: false` and a `source` other t
 
 | Field | Meaning |
 |---|---|
-| `source` | The rule: `counted_call`, `bootstrap_callback`, `held_bootstrap_mark` (the first of those, set again when the hold ends), `registration_listeners`, `mixin_hooked_answer`, `direct_root_mark`, or `path_mark` (one path, not the root) |
+| `source` | The rule: `counted_call`, `bootstrap_callback`, `held_bootstrap_mark` (the first of those, set again when the hold ends), `registration_listeners`, `mixin_hooked_answer`, `unfinished_code` (a failed part of the launch left a mod's code out), `direct_root_mark`, or `path_mark` (one path, not the root) |
 | `stage`, `slot` | What was running: the entrypoint's stage and class, config plugin checks, selection, bootstrap |
 | `site` | Up to eight Java frames, innermost first, without Decaf's own. Null for the interpreter's passes |
 | `site_limit` | The member reached 64 stacks in its slot or the launch reached 4096 detailed rows |
@@ -464,9 +464,12 @@ how many proofs survived launch checks. Activation requires the verified
 server surface. The loader checks each method in each proof against the
 launch's own side-selected Mixin configs, including entries removed from
 the documents served to the mod weaver. It includes plugin additions from
-the prepared selection. The same sorted veto set enters H7's rewrite-cache
-selection dependency before cache reads resume. The report records its
-SHA-256 as `game_file_selection_sha256`. Without Mixin the existing tweak
+the prepared selection. No proof is active when the mods' code that real Fabric
+runs at every class load may change a file, or was not read (a launch without a
+Mixin among them): that code is in no method's closure. The console says why.
+The same sorted veto set enters H7's rewrite-cache selection dependency before
+cache reads resume. The report records its SHA-256 as
+`game_file_selection_sha256`. Without Mixin the existing tweak
 digest already covers the transformation inputs.
 
 A descriptor selector vetoes that method. A plain name vetoes every overload.
