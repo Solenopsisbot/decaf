@@ -711,8 +711,9 @@ fn callback_count(target: &MethodRef) -> String {
 
 impl StdHost {
     /// Count `plan`, code the game's bootstrap would run, as the pass counts a callback, and answer
-    /// the key. Its file effects are unknown too: the caller marks the files where it would have run. The order and the
-    /// contents of every registry are unknown from here on ([`Self::lose_registry_order`]).
+    /// the key. Its file effects are unknown too: the caller marks the files where it would have
+    /// run. The order and the contents of every registry are unknown from here on
+    /// ([`Self::lose_registry_order`]).
     pub fn count_bootstrap_callback(&mut self, plan: &MixinInjectionPlan) -> String {
         let key = callback_count(&plan.target);
         self.unknown_host_calls.count(key.clone());

@@ -483,7 +483,8 @@ mod tests {
             }
         }
         assert_eq!(wrong, []);
-        // The same reads tell something without the callback, so the loss is what counts them.
+        // These two tell something without the callback, so the callback is what counts them. The
+        // other reads are counted either way.
         let (mut host, registries) = launch(false);
         assert!(exact(&mut host, &registries[0], &reads[0]), "containsKey");
         for registry in &registries[..2] {
