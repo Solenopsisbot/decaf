@@ -398,21 +398,6 @@ public final class Bridge {
     /** For {@link GameMixins#poiSetTag}: count one undelivered tag. False when it is not modelled. */
     static native boolean recordPoiTag(Object type, Object tag);
 
-    /**
-     * For {@link decaf.rt.fabric.ItemRemainders}: read {@code Item.craftingRemainingItem} of a vanilla
-     * {@code item} into {@code value[0]}, null when the item has none. False when it is not known;
-     * then {@code value} is untouched and nothing is counted.
-     */
-    public static native boolean craftingRemainder(Object item, Object[] value);
-
-    /**
-     * Keep {@code template} as that field's value, by reference, for every later read of it in this
-     * session. The caller counts the write as not delivered. False when it is not modelled for these
-     * operands, with nothing counted. The potion's value is then unknown from here on, unless
-     * {@code item} is another of the game's items.
-     */
-    public static native boolean recordCraftingRemainder(Object item, Object template);
-
     /** For {@link Placeholders#checked}: a {@code Consumable} build this session captured, so not null. */
     static native boolean consumableBuilt(Object product);
 

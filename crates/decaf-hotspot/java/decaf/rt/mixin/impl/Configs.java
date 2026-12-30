@@ -350,7 +350,9 @@ final class Configs {
                     softRoutes.putIfAbsent(name, new LeftOut(modId, name, required, path));
                 }
                 if (compat >= 0 && (weaves(name)
-                        || (applies && (owners.shimAccessor(modId, path, name) || shimInvoker(config, name))))) {
+                        || (applies && (owners.shimAccessor(modId, path, name)
+                                || shimStaticAccessor(config, name)
+                                || shimInvoker(config, name))))) {
                     kept.add(entry);
                     if (applies) {
                         keptHere++;
@@ -509,6 +511,20 @@ final class Configs {
         }
         gameModCache.put(target, result);
         return result;
+    }
+
+    /**
+     * Whether the loader routes every proxy of static {@code @Accessor} mixin {@code name}
+     * ({@link Weaving.Owners#shimStaticAccessor}). A refmap or parent config can rename the
+     * accessed field, so configs with either keep the ordinary filter.
+     */
+    private boolean shimStaticAccessor(JsonObject config, String name) {
+        if (config.has("parent") || config.has("refmap")) return false;
+        try {
+            return owners.shimStaticAccessor(name, Service.classBytes(name));
+        } catch (IOException | ClassNotFoundException unreadable) {
+            return false;
+        }
     }
 
     /**

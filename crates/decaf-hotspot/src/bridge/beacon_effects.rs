@@ -30,8 +30,6 @@ const MOB_EFFECTS: &str = "net/minecraft/world/effect/MobEffects";
 const HOLDER_DESC: &str = "Lnet/minecraft/core/Holder;";
 /// The exact class of every vanilla effect's holder.
 const REFERENCE: &str = "net/minecraft/core/Holder$Reference";
-/// The one Mixin whose accessors of the tables reach this module.
-const ACCESSOR: &str = "com/faboslav/friendsandfoes/common/mixin/BeaconBlockEntityAccessor";
 /// `<clinit>`'s tiers, by `MobEffects` field.
 const TIERS: [&[&str]; 4] = [
     &["SPEED", "HASTE"],
@@ -326,7 +324,7 @@ impl State {
         {
             return false;
         }
-        let routed = block_entities::entrypoints_say(env, "beaconAccessorRouted", ACCESSOR);
+        let routed = block_entities::entrypoints_say(env, "beaconAccessorsRouted", OWNER);
         let host = self.backend.host();
         host.game_beacon_effects_kept(routed) && host.keyed_by_identity(&[REFERENCE.to_owned()])
     }

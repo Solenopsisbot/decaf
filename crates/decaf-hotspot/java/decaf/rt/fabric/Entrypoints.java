@@ -987,8 +987,8 @@ public final class Entrypoints {
                 && (!auditNeedsWeaver || fabric.weaving != null) && fabric.entityOwnerKnown(owner));
     }
 
-    private static boolean beaconAccessorRouted(String mixin) {
-        return Driver.loader instanceof FabricClassLoader fabric && fabric.beaconAccessorRouted(mixin);
+    private static boolean beaconAccessorsRouted(String target) {
+        return Driver.loader instanceof FabricClassLoader fabric && fabric.beaconAccessorsRouted(target);
     }
 
     private static boolean entityOwnerBounded(String owner) {

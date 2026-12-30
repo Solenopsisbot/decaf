@@ -558,7 +558,6 @@ fn build_or_load<'a>(
         &plugins,
         paths,
         cache_state.is_some(),
-        selection.needs_remainder_scan(),
         &mut names,
     );
     let edits = selection.judge_plugins(&plugins, lookup, &scan);
@@ -995,14 +994,13 @@ fn store_cached(
 }
 
 /// Every class of every jar in `paths` that can name an array one of `accessors` hands out or a
-/// method the `plugins` pass a target to, a class the graph proof names, or a possible potion remainder
-/// writer. If none need a scan, only read manifests when checking cache eligibility.
+/// method the `plugins` pass a target to, or a class the graph proof names. If none
+/// need a scan, only read manifests when checking cache eligibility.
 fn scan_pack(
     accessors: &[ArrayAccessor],
     plugins: &PluginConfigs,
     paths: &[String],
     need_manifests: bool,
-    need_remainder: bool,
     names: &mut Option<NameScan>,
 ) -> (PackScan, Option<Vec<ManifestClassPath>>) {
     let started = std::time::Instant::now();
@@ -1011,11 +1009,7 @@ fn scan_pack(
         .filter_map(|a| a.array().map(str::to_owned))
         .collect();
     let empty = || PackScan::new(arrays.iter().cloned()).watch(plugins.watched());
-    if !need_remainder
-        && names.is_none()
-        && accessors.is_empty()
-        && plugins.watched().next().is_none()
-    {
+    if names.is_none() && accessors.is_empty() && plugins.watched().next().is_none() {
         let manifests = need_manifests
             .then(|| collect_manifest_class_paths(paths))
             .flatten();

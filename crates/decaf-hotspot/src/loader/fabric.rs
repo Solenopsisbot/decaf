@@ -488,7 +488,7 @@ impl Plan {
             if horizon_native_java::epoch_ladder::on() {
                 eprintln!("registry root plan={plan:?}");
             }
-            let additions = plan.as_deref().and_then(root_additions);
+            let additions = plan.as_deref().and_then(pinned_fabric_api_root_additions);
             crate::bridge::try_with(|s| {
                 s.install_registry_sync(true);
                 s.install_root_walk(additions)
@@ -866,20 +866,12 @@ fn root_plan(paths: &[String], rows: &[String]) -> Option<String> {
     Some(format!("{:x}", digest.finalize()))
 }
 
-/// What the reviewed [`root_plan`]s add to vanilla's root registry.
-fn root_additions(plan: &str) -> Option<&'static [&'static str]> {
+/// Per-version root-registry additions for the pinned Fabric API 0.168.0 server alone.
+/// Any other jar set or pack returns `None` (root walk stays counted).
+fn pinned_fabric_api_root_additions(plan: &str) -> Option<&'static [&'static str]> {
     match plan {
-        // Fabric API 0.168.0, server.
+        // Fabric API 0.168.0, server (no third-party mods).
         "71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3" => Some(&[]),
-        // 26.3 settled server. Repurposed Structures 7.8.5 injects at
-        // BuiltInRegistries.<clinit> RETURN and runs RSConditionsRegistry.
-        "7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e"
-        // The same archives in the order without `fabric.debug.loadLate`. Only the rows of C2ME and
-        // Distant Horizons move. None of their Mixins targets BuiltInRegistries, MappedRegistry or
-        // Bootstrap, so the handlers there keep their order among themselves.
-        | "80ccdf35877e069a8518a4fbf0f76eb9c1de8890292f9adea1f83822df0b8375" => {
-            Some(&["repurposed_structures:json_conditions"])
-        }
         _ => None,
     }
 }
@@ -4696,16 +4688,18 @@ mod tests {
     }
 
     #[test]
-    fn both_orders_of_the_settled_server_add_one_root_entry() {
-        let with = "7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e";
-        let without = "80ccdf35877e069a8518a4fbf0f76eb9c1de8890292f9adea1f83822df0b8375";
-        for plan in [with, without] {
-            let added = root_additions(plan);
-            assert_eq!(added, Some(&["repurposed_structures:json_conditions"][..]));
+    fn only_pinned_fabric_api_server_has_known_root_additions() {
+        let fabric_api = "71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3";
+        assert_eq!(pinned_fabric_api_root_additions(fabric_api), Some(&[][..]));
+        // Pack-keyed digests and any other jar set stay unreviewed (`None`).
+        for other in [
+            "7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e",
+            "80ccdf35877e069a8518a4fbf0f76eb9c1de8890292f9adea1f83822df0b8375",
+            &fabric_api.replace('7', "8"),
+            "",
+        ] {
+            assert_eq!(pinned_fabric_api_root_additions(other), None, "{other}");
         }
-        // Any other bytes or order stay unreviewed.
-        assert_eq!(root_additions(&without.replace('8', "9")), None);
-        assert_eq!(root_additions(""), None);
     }
 
     #[test]

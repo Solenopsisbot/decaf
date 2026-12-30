@@ -39,6 +39,12 @@ public interface Weaving {
         default boolean shimAccessor(String mod, String path, String name) { return false; }
 
         /**
+         * Whether {@code name} (its class file is {@code mixin}) holds only static {@code @Accessor}s
+         * of fields a parent shim declares that this loader can route.
+         */
+        default boolean shimStaticAccessor(String name, byte[] mixin) { return false; }
+
+        /**
          * Whether {@code name} (its class file is {@code mixin}) holds only static invokers of
          * methods one parent shim declares. Its generated proxies count that method and refuse.
          */
