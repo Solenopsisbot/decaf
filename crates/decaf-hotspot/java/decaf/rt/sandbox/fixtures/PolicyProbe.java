@@ -57,6 +57,7 @@ public final class PolicyProbe {
                     }
                     if (!SystemProperties.isLaunchCounted(key) || !SystemProperties.isWriteProtected(key)
                             || SystemProperties.isStockFixed(key)
+                            || !SystemProperties.isGameCwd()
                             || SystemProperties.canLibraryRead(loader, key)
                             || !SystemProperties.lookup(loader, key).isUnknown()
                             || SystemProperties.isClientGameCwd("file.encoding")
@@ -66,15 +67,23 @@ public final class PolicyProbe {
                 }
                 // The next launch in this JVM did not declare it, with or without a reset.
                 SystemProperties.useLaunchModel(side);
-                if (SystemProperties.isClientGameCwd(key)) throw new AssertionError(side + " kept user.dir");
+                if (SystemProperties.isClientGameCwd(key) || SystemProperties.isGameCwd()) {
+                    throw new AssertionError(side + " kept user.dir");
+                }
                 SystemProperties.useLaunchModel(side, true);
                 SystemProperties.reset();
-                if (SystemProperties.isClientGameCwd(key)) throw new AssertionError("user.dir survived reset");
+                if (SystemProperties.isClientGameCwd(key) || !SystemProperties.isGameCwd()) {
+                    throw new AssertionError("user.dir survived reset");
+                }
             }
             for (String side : new String[] {"fabric-client", "fabric-server", "neoforge"}) {
                 SystemProperties.reset();
                 SystemProperties.useLaunchModel(side, true);
                 if (SystemProperties.isClientGameCwd(key)) throw new AssertionError(side + " took user.dir");
+                boolean expectCwd = "fabric-server".equals(side);
+                if (SystemProperties.isGameCwd() != expectCwd) {
+                    throw new AssertionError(side + " isGameCwd=" + SystemProperties.isGameCwd());
+                }
             }
         } finally {
             SystemProperties.reset();

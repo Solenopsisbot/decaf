@@ -606,8 +606,9 @@ With this declaration, a direct `System.getProperty("user.dir")` with or without
 default returns the virtual `/horizon/game` that `getGameDir` names. The report includes
 `"fabric_client_game_cwd": true` and the cache key changes. Reads through
 `System.getProperties()` or parent libraries and writes to the property stay counted.
-A counted write makes subsequent direct reads count too. The declaration does not
-change file paths or permissions.
+A counted write makes subsequent direct reads count too. Relative paths passed to
+`Files.readAttributes` require this declaration (or the stock server model); other
+pre-existing VFS path rules and permissions are unchanged.
 
 Loader 0.20.1 selects all 198 roots on this side. Its `Hooks.startClient`
 requests `main` followed by `client`. A declaration in the plan alone

@@ -400,6 +400,11 @@ public final class SystemProperties {
         return clientGameCwd && "user.dir".equals(key);
     }
 
+    /** Whether the launch guarantees the working directory equals the virtual game folder. */
+    static boolean isGameCwd() {
+        return isStockFixed("user.dir") || isClientGameCwd("user.dir");
+    }
+
     /** (b3) True iff {@code key} is launch-/host-dependent or JVM-cached (reads and writes both count). */
     static boolean isLaunchCounted(String key) {
         if (key == null || INTRINSIC_EXACT.contains(key) || isStockFixed(key)) return false;

@@ -5908,6 +5908,71 @@ public class Main {
     }
 }
 
+/// Relative `Files.readAttributes` paths depend on the working directory, so an undeclared
+/// client counts them while answering absolute `/horizon/game/...` paths. Declaring
+/// `--fabric-client-game-cwd` answers relative paths too.
+#[test]
+fn relative_read_attributes_requires_declared_client_cwd() {
+    let work = work("client-game-cwd-attrs");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+public class Main {
+    public static void abs() throws Exception {
+        try {
+            Files.readAttributes(Path.of("/horizon/game/config/missing.ini"), BasicFileAttributes.class);
+            throw new AssertionError("absolute path was not absent");
+        } catch (NoSuchFileException expected) {
+        }
+    }
+    public static void rel() throws Exception {
+        try {
+            Files.readAttributes(Path.of("config/missing.ini"), BasicFileAttributes.class);
+            throw new AssertionError("relative path was not absent");
+        } catch (NoSuchFileException expected) {
+        }
+    }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "cwd-attrs.jar",
+        json!({"schemaVersion":1,"id":"cwdattrs","version":"1","environment":"client",
+            "entrypoints":{"main":["demo.Main::abs","demo.Main::rel"]}}),
+        &["demo/Main"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for declared in [false, true] {
+        let mut flags = vec!["--fabric-production-client"];
+        if declared {
+            flags.push("--fabric-client-game-cwd");
+        }
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &flags);
+        assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
+        assert_eq!(r["entrypoint_results"][1]["returned"], declared, "{r}");
+        if declared {
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+        } else {
+            assert_eq!(r["unknown_host_call_count"], 1, "{r}");
+            assert!(
+                r["unknown_host_calls"]
+                    .to_string()
+                    .contains("java/nio/file/Files#readAttributes"),
+                "{r}"
+            );
+        }
+    }
+}
+
 /// Refused before a JVM starts, so this needs no libraries.
 #[test]
 fn client_game_cwd_refuses_duplicates_and_other_launches() {

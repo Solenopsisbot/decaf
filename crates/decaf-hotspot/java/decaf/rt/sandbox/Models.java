@@ -342,9 +342,12 @@ final class Models {
                 // is missing for both stat and lstat. Never ask a host provider.
                 && (options.length == 0 || (options.length == 1
                         && options[0] == java.nio.file.LinkOption.NOFOLLOW_LINKS))) {
-            String text = pathText((Path) args[0]);
-            if (plainText(text) && Boundary.model(owner, name, desc, new String[] {text}) != null) {
-                throw Bridge.refuse("unexpected file attributes result");
+            Path path = (Path) args[0];
+            if (path.isAbsolute() || SystemProperties.isGameCwd()) {
+                String text = pathText(path);
+                if (plainText(text) && Boundary.model(owner, name, desc, new String[] {text}) != null) {
+                    throw Bridge.refuse("unexpected file attributes result");
+                }
             }
         }
         if (owner.equals("java/nio/file/Files") && !Policy.nioModel(name)) {
