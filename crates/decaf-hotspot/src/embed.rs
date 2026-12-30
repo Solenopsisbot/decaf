@@ -718,7 +718,117 @@ pub fn start_prepared(
     Ok((start, session))
 }
 
+/// Play-time dispatch handle for running windows directly on the embedder's attached server thread
+/// (`DECAF_HOTSPOT_DIRECT_ATTACH=1`) without hopping to the startup thread.
+///
+/// Unlike [`Session`] (whose [`bridge::Embedded`] installation is `!Send` and must close on the
+/// startup thread), `DirectPlay` is `Send` so it can be shared behind a `Mutex` between the
+/// direct-attached server thread and the parked startup thread (for fallback windows and shutdown).
+pub struct DirectPlay {
+    session_id: u64,
+    moved: Moved,
+    spare: Option<StdHost>,
+}
+
+impl DirectPlay {
+    pub(crate) fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    /// Bind the calling directly-attached server thread as the active play dispatch thread.
+    pub fn bind_thread(&mut self, env: &mut JNIEnv<'_>) -> Result<(), String> {
+        if self.session_id == 0 || bridge::active_session_id() != self.session_id {
+            return Err("closed bridge session".into());
+        }
+        bridge::bind_play_dispatch(env)
+    }
+
+    /// Unbind the calling directly-attached server thread before detaching from the JVM.
+    pub fn unbind_thread(&mut self, env: &mut JNIEnv<'_>) -> Result<(), String> {
+        bridge::unbind_play_dispatch(env)
+    }
+
+    /// Swap the embedder's real `host` into the bridge session for one direct window and drain
+    /// any handle releases the reaper buffered while the host was out. On return, `host` holds
+    /// the session's reused empty placeholder until [`Self::leave_host`] swaps them back.
+    pub fn enter_host(&mut self, host: &mut StdHost) -> Result<(), String> {
+        if self.session_id == 0 || bridge::active_session_id() != self.session_id {
+            return Err("closed bridge session".into());
+        }
+        bridge::transfer_host(|state| {
+            std::mem::swap(state.backend.host(), host);
+            state.mark_host_in_and_drain_releases();
+        })
+        .map_err(|fail| format!("bridge session: {fail:?}"))
+    }
+
+    /// Swap the real `StdHost` back out into `host` after a direct window, moving bridge counts
+    /// into it and leaving the placeholder in while marking the session `host_out`.
+    pub fn leave_host(&mut self, host: &mut StdHost) -> Result<(u64, usize), String> {
+        if self.session_id == 0 || bridge::active_session_id() != self.session_id {
+            return Err("closed bridge session".into());
+        }
+        let moved = &mut self.moved;
+        bridge::transfer_host(|state| {
+            state.settle_file_order();
+            let counted = Session::drain_counts(moved, state);
+            std::mem::swap(state.backend.host(), host);
+            state.mark_host_out();
+            (state.backend.host_calls, counted)
+        })
+        .map_err(|fail| format!("bridge session: {fail:?}"))
+    }
+
+    /// The model session's tick boundary ([`Session::collection_point`]) on the direct-attached
+    /// thread while the host is in.
+    pub fn collection_point(&mut self) -> Result<(), String> {
+        if self.session_id == 0 || bridge::active_session_id() != self.session_id {
+            return Err("closed bridge session".into());
+        }
+        bridge::collection_point()
+    }
+}
+
 impl Session {
+    /// Snapshot startup state, hand out the initial host (leaving the placeholder in and marking
+    /// `host_out`), and split off a `Send` [`DirectPlay`] handle for direct-attach play windows.
+    pub fn take_direct_play(
+        &mut self,
+        env: &mut JNIEnv<'_>,
+    ) -> Result<(DirectPlay, StdHost, u64, usize), String> {
+        self.installation.as_ref().ok_or("closed bridge session")?;
+        bridge::capture_startup_state(env)?;
+        let moved = &mut self.moved;
+        let spare = &mut self.spare;
+        let (host, host_calls, counted) = bridge::transfer_host(|state| {
+            state.settle_file_order();
+            let counted = Self::drain_counts(moved, state);
+            let mut out = spare.take().unwrap_or_default();
+            std::mem::swap(state.backend.host(), &mut out);
+            state.mark_host_out();
+            (out, state.backend.host_calls, counted)
+        })
+        .map_err(|fail| format!("bridge session: {fail:?}"))?;
+        let direct = DirectPlay {
+            session_id: self.session_id,
+            moved: std::mem::take(&mut self.moved),
+            spare: self.spare.take(),
+        };
+        Ok((direct, host, host_calls, counted))
+    }
+
+    /// Re-absorb [`DirectPlay`] back into [`Session`] on the startup thread before shutdown.
+    pub fn return_direct_play(&mut self, direct: DirectPlay) {
+        self.moved = direct.moved;
+        self.spare = direct.spare;
+    }
+
+    /// Restore Java's dispatch thread binding to the startup thread (for fallback windows or close).
+    pub fn restore_startup_dispatch(&mut self, env: &mut JNIEnv<'_>) -> Result<(), String> {
+        self.installation.as_ref().ok_or("closed bridge session")?;
+        bridge::restore_startup_dispatch(env)
+    }
+
     /// Hand the host out and take the next one in, with the session's lock held from before the
     /// host leaves until the next one is in (see the module docs): `give` receives the session's
     /// host, with everything the bridge counted since the last hand-over moved into it

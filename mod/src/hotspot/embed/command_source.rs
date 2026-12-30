@@ -44,7 +44,7 @@ pub struct CommandScope<'s> {
     session_id: u64,
     source: GlobalRef,
     open: bool,
-    owner: PhantomData<(&'s Session, *const ())>,
+    owner: PhantomData<(&'s (), *const ())>,
 }
 
 impl<'s> CommandScope<'s> {
@@ -57,6 +57,16 @@ impl<'s> CommandScope<'s> {
         facade: Arc<EventFacade>,
     ) -> Result<Self, String> {
         Self::open(env, session.session_id, source, facade)
+    }
+
+    /// Start a command on a direct-attached play window ([`super::DirectPlay`]).
+    pub fn enter_direct(
+        direct: &'s super::DirectPlay,
+        env: &mut JNIEnv<'_>,
+        source: CommandSource,
+        facade: Arc<EventFacade>,
+    ) -> Result<Self, String> {
+        Self::open(env, direct.session_id(), source, facade)
     }
 
     pub(crate) fn open(

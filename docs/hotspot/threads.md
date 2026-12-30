@@ -937,10 +937,11 @@ Additional JDK 25 facts verified on the same build across 4 and 1 CPUs:
     `server.properties` and *before* `MinecraftServer.spin` spawns the server tick thread).
   - **Dedicated server in-game tick / server events (Stage 4 / Sunrise):** **`"Server thread"`**
     (verified against MC 26.3 `MinecraftServer.spin`: `new Thread(r, "Server thread")` /
-    `SERVER_THREAD_NAME`). *(Stage 4 note, **m18**: playing both `"main"` and `"Server thread"` on
-    one dispatch thread gives a captured `mainThread` reference the wrong identity/`isAlive()`/
-    `getName()` once `"Server thread"` starts, since real `main` exits after `spin`; Stage 4 must
-    decide whether to spawn a dedicated `"Server thread"` or count reads on the captured `main` ref.)*
+    `SERVER_THREAD_NAME`). *(Stage 4 note, **m18**: with `DECAF_HOTSPOT_DIRECT_ATTACH=0`
+    (default), playing both `"main"` and `"Server thread"` on `decaf-jvm` keeps one thread
+    identity across startup and play; with `DECAF_HOTSPOT_DIRECT_ATTACH=1` (§7.9), Sunrise's
+    server thread attaches directly as a distinct non-daemon `"Server thread"`, leaving the
+    captured startup `"main"` reference distinct with its own name `"main"`.)*
   - **Client `main` + `client` entrypoints:** `EntrypointPatch` injects `Hooks.startClient` inside
     `Minecraft.<init>`. In 26.3, `Main.main` invokes `Thread.currentThread` at bytecode offset
     1530, loads `"Render thread"` at 1533, calls `Thread.setName` at 1536 and invokes the client
@@ -1654,6 +1655,56 @@ chance, so one launch keeps the answer and the next counts it.
 
 Two older effects of the same kind are not in that list: the file epoch a worker sets (E4), and the proof
 a builder's numbers need once any counted call has answered a number.
+
+### 7.9 Direct-attached play server thread (`DECAF_HOTSPOT_DIRECT_ATTACH=1`)
+
+By default (`DECAF_HOTSPOT_DIRECT_ATTACH=0`), Sunrise's embedded engine (`mod/src/engine_hotspot.rs`)
+runs every play-time dispatch window on `decaf-jvm` via an `mpsc::channel` round-trip and
+`Session::hand_over`. With `DECAF_HOTSPOT_DIRECT_ATTACH=1` (opt-in, off by default), `decaf-jvm`
+still owns VM creation, startup entrypoints (`"main"`), fallback windows (`ClientTickStart` task
+drains and callers below the stack floor), and `Session::close` / `Vm::destroy`, while Sunrise's
+server thread attaches directly to HotSpot for play-time windows (ticks, server boundaries, block
+interactions, placements, and commands):
+
+1. **Non-daemon named attachment and explicit detach.** The server thread attaches once via
+   `RawVm::attach_named("Server thread")` (`AttachCurrentThread` with
+   `JavaVMAttachArgs { name: "Server thread", group: NULL }`), NOT `AttachCurrentThreadAsDaemon`.
+   That keeps both `ModThreads.isDaemon` and raw JVM `Thread.isDaemon()` equal to `false`
+   (matching real Fabric's non-daemon `"Server thread"` and preventing `isDaemon() == true` leaks
+   to unrewritten libraries / `ModThreads.wrapFactory`). Explicit unbind + detach runs at
+   `server_stopped` (`EndIntegrated` and dedicated stop), at `engine_hotspot::shutdown`, and in
+   Rust TLS `Drop`, so `Vm::destroy` never blocks on a parked non-daemon attachment during orderly
+   shutdown.
+2. **Thread identity, name, and context class loader.** On first bind (`Bridge.bindPlayDispatchThread`),
+   the attached server thread sets `Thread.currentThread().setContextClassLoader(Driver.loader)`
+   (raw JNI attach leaves TCCL `null`), sets `Bridge.dispatchThread` and `ModThreads.dispatchThread`
+   to the server thread, registers `LOGICAL_DAEMON.put(serverThread, false)`, and preserves
+   `dispatchNameExact` from startup so `getName()` answers `"Server thread"` on the play thread and
+   `"main"` on any cached startup thread reference without counting.
+3. **`ThreadLocal` and `InheritableThreadLocal` across the startup-to-play handoff.** Plain
+   `ThreadLocal`s set on startup are absent (`null` / `initialValue()`) on the play thread, moving
+   towards real Fabric where `main` and `"Server thread"` are distinct threads. Because JNI attach
+   does not inherit `InheritableThreadLocal`s from `main`, `Boundary.guarded` records startup
+   writes to `InheritableThreadLocal`s: plain `InheritableThreadLocal`s (no `childValue(Object)`
+   override) have their exact startup values copied onto the play thread on first bind, while any
+   subclass overriding `childValue(Object)` fails closed (`COUNT` returning a placeholder on
+   play-thread `get()` until the play thread calls `set`/`remove`).
+4. **Stack-floor guard.** JNI-attached native threads use the OS thread's stack rather than `-Xss`.
+   Before direct-attaching, `engine_hotspot` checks remaining usable stack against
+   `DIRECT_ATTACH_STACK_FLOOR` (`1.5 MiB` release, `4 MiB` debug matching `vm.rs`'s `-Xss4m`);
+   threads below the floor fall back transparently to `decaf-jvm`'s 32 MiB stack.
+5. **Local reference frames, safepoints, and deferred reaper releases.** Every direct window runs
+   inside `env.with_local_frame(32, ...)` so no JNI local references accumulate across ticks.
+   Between windows, the server thread executes Sunrise Rust code in `_thread_in_native`
+   (safepoint-safe for GC) without holding `STATE.lock()`; `State::host_out` stays `true` so
+   `Bridge.release` from `decaf-handle-reaper` buffers handle IDs in `State::deferred_releases`
+   and drains them on `DirectPlay::enter_host` when the real `StdHost` returns.
+6. **`JAR_BUDGET` host-isolation trade-off.** Because listeners execute synchronously on Sunrise's
+   server thread, a listener that returns after `JAR_BUDGET` is still refused post-hoc, but an
+   infinite CPU loop blocks the server thread synchronously (matching real Fabric's blocking server
+   thread rather than the channel path's non-blocking timeout wedge).
+
+---
 
 ## 8. Measured counts in `settled-198` and `realpack-200` (M5)
 

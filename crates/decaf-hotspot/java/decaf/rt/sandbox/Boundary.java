@@ -1916,6 +1916,15 @@ public final class Boundary {
                     return counted(owner, name, desc, result);
                 }
             } else if (Policy.inlineIdentity(owner, name) || LibraryPolicy.inlineOnly(owner, name, desc)) {
+                if (receiver instanceof InheritableThreadLocal<?> itl) {
+                    if (ModThreads.shouldCountInheritable(itl, name)) {
+                        return counted(owner, name, desc, result);
+                    }
+                    Object out = (Object) originalArray.invokeExact(args);
+                    Object recorded = "set".equals(name) && args.length > 1 ? args[1] : out;
+                    ModThreads.noteInheritableAccess(itl, name, recorded);
+                    return out;
+                }
                 return (Object) originalArray.invokeExact(args);
             }
             if (receiver instanceof AccessibleObject && receiver instanceof Member member) {

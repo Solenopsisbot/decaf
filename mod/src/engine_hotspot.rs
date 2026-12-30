@@ -57,17 +57,18 @@
 //! component types and attachment types ([`runs_on_interpreter`]). A pack that recorded none of
 //! them and made no counted call reads `ran-clean`, honestly: nothing of it was left unbound.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::hotspot::embed::{self, FabricLaunch, FabricStart, ListenerOutcome};
 use crate::hotspot::fabric_config::{ClientVersion, FabricConfig, InstallView};
-use crate::hotspot::vm::{Vm, VmConfig, VmError};
+use crate::hotspot::vm::{OwnedAttachment, RawVm, Vm, VmConfig, VmError};
 
 use crate::engine::{Declined, Engine, JarFile};
 use crate::runtime::brigadier::{ArgumentKind, CommandTree, NodeKind, Requirement};
@@ -93,6 +94,19 @@ const OPTIONS: &str = "DECAF_JVM_OPTS";
 /// When the model session's collection point runs: `tick` (the default: once per server tick)
 /// or `firing` (after every firing the engine dispatches: store-and-reopen, for measuring).
 const COLLECT: &str = "DECAF_HOTSPOT_COLLECT";
+/// Opt-in switch (`0` default, `1` enabled): attach Sunrise's server thread directly to HotSpot
+/// as a non-daemon `"Server thread"` for play-time dispatch windows instead of hopping through
+/// `decaf-jvm`'s channel.
+const DIRECT_ATTACH: &str = "DECAF_HOTSPOT_DIRECT_ATTACH";
+/// Minimum remaining usable native stack required on the calling thread before direct-attaching
+/// it to HotSpot (Step 1 stack-floor rule; matches `vm.rs`'s `-Xss4m` in debug builds and stays
+/// comfortably above HotSpot's 1 MiB default `-Xss` plus JNI/Rust headroom in release builds).
+/// Threads below this floor fall back transparently to `decaf-jvm`'s 32 MiB stack.
+const DIRECT_ATTACH_STACK_FLOOR: usize = if cfg!(debug_assertions) {
+    4 * 1024 * 1024
+} else {
+    1536 * 1024
+};
 /// The owner thread's native stack: HotSpot, JNI and the interpreter's callbacks (bootstrap
 /// Mixins, config plugins) share it, as on the CLI's `decaf-jvm` worker.
 const OWNER_STACK: usize = 32 * 1024 * 1024;
@@ -352,6 +366,7 @@ struct Config {
     facts: PathBuf,
     resolver: String,
     collect: Collect,
+    direct_attach: bool,
 }
 
 impl Config {
@@ -382,6 +397,11 @@ impl Config {
             format!("no Fabric Loader configured to select the pack ({RESOLVER})")
         })?;
         let collect = Collect::from_env(env)?;
+        let direct_attach = match text(env, DIRECT_ATTACH)?.as_deref() {
+            None | Some("0") => false,
+            Some("1") => true,
+            Some(_) => return Err(format!("{DIRECT_ATTACH} expects 0 or 1")),
+        };
         let profile = text(env, PROFILE)?.unwrap_or_default();
         let options = text(env, OPTIONS)?.unwrap_or_default();
         let mut vm = VmConfig::with_settings(home, &class_path, &profile, &options)
@@ -397,6 +417,7 @@ impl Config {
             facts,
             resolver,
             collect,
+            direct_attach,
         })
     }
 }
@@ -482,6 +503,7 @@ fn start_within(
         &config.resolver,
         game_version,
         deadline,
+        config.direct_attach,
     );
     let (mut owner, ready, started) = match launched {
         Ok(launched) => launched,
@@ -545,35 +567,38 @@ fn start_within(
         }
     };
     match start {
-        Ok(start) => match loaded(&pack, &files, start, owned) {
-            Ok(Ran {
-                jar,
-                members,
-                refused,
-            }) => {
-                log::info!("{LOG}: {} (on HotSpot)", jar.row);
-                owner.listeners = Arc::from(jar.listeners.clone());
-                state.jars.push(jar);
-                for member in &members {
-                    log::info!(
-                        "{LOG}: {} runs on HotSpot with {}",
-                        member.file,
-                        member.pack
-                    );
+        Ok(mut start) => {
+            owner.direct = start.direct.take();
+            match loaded(&pack, &files, start, owned) {
+                Ok(Ran {
+                    jar,
+                    members,
+                    refused,
+                }) => {
+                    log::info!("{LOG}: {} (on HotSpot)", jar.row);
+                    owner.listeners = Arc::from(jar.listeners.clone());
+                    state.jars.push(jar);
+                    for member in &members {
+                        log::info!(
+                            "{LOG}: {} runs on HotSpot with {}",
+                            member.file,
+                            member.pack
+                        );
+                    }
+                    state.pack_members.extend(members);
+                    for row in refused {
+                        log::info!("{LOG}: {row} (on HotSpot)");
+                        state.refused.push(row);
+                    }
                 }
-                state.pack_members.extend(members);
-                for row in refused {
-                    log::info!("{LOG}: {row} (on HotSpot)");
-                    state.refused.push(row);
+                Err(rows) => {
+                    for row in rows {
+                        log::info!("{LOG}: {row} (on HotSpot)");
+                        state.refused.push(row);
+                    }
                 }
             }
-            Err(rows) => {
-                for row in rows {
-                    log::info!("{LOG}: {row} (on HotSpot)");
-                    state.refused.push(row);
-                }
-            }
-        },
+        }
         Err(reason) => {
             let reason = format!("HotSpot: {reason}");
             for member in &pack.members {
@@ -730,6 +755,8 @@ struct Started {
     host: StdHost,
     /// The bridge's calls so far, answered or refused.
     host_calls: u64,
+    /// Shared direct-attach play handle when `DECAF_HOTSPOT_DIRECT_ATTACH=1`.
+    direct: Option<Arc<DirectHub>>,
 }
 
 /// A finished start as the interpreter's `run_prepared` would have left it, minus everything that
@@ -750,6 +777,7 @@ fn loaded(
         start,
         mut host,
         host_calls,
+        direct: _,
     } = started;
     let FabricStart {
         jar,
@@ -1132,6 +1160,9 @@ fn owner_slot() -> MutexGuard<'static, Option<Owner>> {
 /// thread, then `Vm::destroy` with HotSpot's deadline. Never waits longer than [`SHUTDOWN_WAIT`],
 /// never kills the process, and is safe to call more than once.
 pub(crate) fn shutdown() {
+    // Detach the calling thread first if it is directly attached so `DestroyJavaVM` never waits
+    // on a live non-daemon server thread.
+    detach_current_direct_thread();
     // A tree no `commands` call took is this session's: dropped with it (H10 in-game r4
     // review M1).
     walked().take();
@@ -1377,6 +1408,7 @@ pub(crate) fn server_stopped(loaded: &mut LoadedJar, dedicated: bool) {
 
 fn server_stopped_within(loaded: &mut LoadedJar, dedicated: bool, budget: Duration) {
     if dedicated {
+        detach_current_direct_thread();
         return;
     }
     // r5 re-review B3: a tree the stopped world's registration read and no `commands` call
@@ -1389,6 +1421,7 @@ fn server_stopped_within(loaded: &mut LoadedJar, dedicated: bool, budget: Durati
     if live {
         boundary_within(loaded, embed::ServerBoundary::EndIntegrated, budget);
     }
+    detach_current_direct_thread();
 }
 
 pub(crate) fn server_boundary(loaded: &mut LoadedJar, edge: embed::ServerBoundary) {
@@ -1640,7 +1673,7 @@ fn window_kind(
 ) -> Vec<ListenerOutcome> {
     let event = firing.event;
     let counted_before = loaded.host.unknown_host_call_count();
-    let Some((jobs, listeners)) = owner_slot().as_mut().map(|owner| {
+    let Some((jobs, listeners, direct)) = owner_slot().as_mut().map(|owner| {
         if owner
             .kept
             .as_ref()
@@ -1648,11 +1681,39 @@ fn window_kind(
         {
             owner.kept = Some((counted_before, loaded.host.unknown_calls_mark()));
         }
-        (owner.jobs.clone(), Arc::clone(&owner.listeners))
+        (
+            owner.jobs.clone(),
+            Arc::clone(&owner.listeners),
+            owner.direct.clone(),
+        )
     }) else {
         // The JVM shut down between the caller's check and this window.
         return stopped(loaded, slots, event);
     };
+    let is_client_tasks = event == GameEvent::ClientTickStart
+        && slots.is_empty()
+        && boundary.is_none()
+        && command.is_none()
+        && placement.is_none();
+    if !is_client_tasks
+        && let Some(hub) = direct
+        && has_direct_attach_stack()
+        && ensure_direct_attachment(&hub).is_ok()
+    {
+        return window_direct(
+            hub,
+            loaded,
+            slots,
+            firing,
+            collect,
+            budget,
+            boundary,
+            command,
+            placement,
+            listeners,
+            counted_before,
+        );
+    }
     let (reply, answer) = mpsc::channel();
     // The firing travels; what stays here is an empty one of the same event, which a lost
     // window leaves behind.
@@ -1889,10 +1950,404 @@ struct Legs {
     handing_back: Duration,
 }
 
+/// State shared between the direct-attached server thread and the parked startup thread
+/// (`decaf-jvm`, used for fallback windows and session close) when `DECAF_HOTSPOT_DIRECT_ATTACH=1`.
+struct DirectState {
+    play: embed::DirectPlay,
+    command_tree: Option<embed::commands::JvmCommands>,
+    bound_thread: Option<std::thread::ThreadId>,
+}
+
+/// Shared handle allowing Sunrise's server thread to attach directly to the live JVM.
+struct DirectHub {
+    vm: RawVm,
+    vm_alive: AtomicBool,
+    attached: AtomicUsize,
+    state: Mutex<Option<DirectState>>,
+}
+
+/// Thread-local non-daemon attachment for a direct-attached server thread. Detaches on explicit
+/// `server_stopped`/`shutdown` or when the OS thread exits.
+struct DirectThreadSlot {
+    attachment: Option<OwnedAttachment>,
+    hub: Arc<DirectHub>,
+}
+
+impl DirectThreadSlot {
+    fn detach(&mut self) {
+        let Some(mut attachment) = self.attachment.take() else {
+            return;
+        };
+        if !self.hub.vm_alive.load(Ordering::Acquire) {
+            // The VM has already begun destruction; do not call JNI on a dead VM.
+            std::mem::forget(attachment);
+            self.hub.attached.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        let tid = std::thread::current().id();
+        {
+            let mut guard = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(state) = guard.as_mut()
+                && state.bound_thread == Some(tid)
+            {
+                // SAFETY: `attachment` is live on this thread and `vm_alive` is true.
+                let mut env = unsafe { attachment.raw_env() };
+                if let Err(err) = state.play.unbind_thread(&mut env) {
+                    log::warn!("{LOG}: HotSpot direct-attach unbind: {err}");
+                }
+                state.bound_thread = None;
+            }
+        }
+        if let Err(err) = attachment.detach() {
+            log::warn!("{LOG}: HotSpot direct-attach detach: {err}");
+        }
+        self.hub.attached.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for DirectThreadSlot {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+thread_local! {
+    static DIRECT_SLOT: RefCell<Option<DirectThreadSlot>> = const { RefCell::new(None) };
+    static STACK_LOW: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+}
+
+fn remaining_stack_bytes() -> Option<usize> {
+    let here_var = 0usize;
+    let here = (&raw const here_var) as usize;
+    let low = STACK_LOW.with(|cached| {
+        cached.get().unwrap_or_else(|| {
+            let low = stack_low_bound();
+            cached.set(Some(low));
+            low
+        })
+    })?;
+    here.checked_sub(low)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn stack_low_bound() -> Option<usize> {
+    // SAFETY: `attr` is initialized by `pthread_getattr_np` and destroyed once; pointers are valid.
+    unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+            return None;
+        }
+        let mut address: *mut libc::c_void = std::ptr::null_mut();
+        let mut size: libc::size_t = 0;
+        let mut guard: libc::size_t = 0;
+        let stack = libc::pthread_attr_getstack(&attr, &mut address, &mut size);
+        let guarded = libc::pthread_attr_getguardsize(&attr, &mut guard);
+        libc::pthread_attr_destroy(&mut attr);
+        (stack == 0 && guarded == 0 && !address.is_null()).then(|| address as usize + guard)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn stack_low_bound() -> Option<usize> {
+    // SAFETY: read-only pthread stack queries for the calling thread.
+    unsafe {
+        let thread = libc::pthread_self();
+        let top = libc::pthread_get_stackaddr_np(thread) as usize;
+        let size = libc::pthread_get_stacksize_np(thread);
+        top.checked_sub(size)?.checked_add(16 << 10)
+    }
+}
+
+#[cfg(windows)]
+fn stack_low_bound() -> Option<usize> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: valid out-pointers for the calling thread's stack bounds.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    (low != 0).then(|| low + (64 << 10))
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
+fn stack_low_bound() -> Option<usize> {
+    None
+}
+
+fn has_direct_attach_stack() -> bool {
+    remaining_stack_bytes().is_some_and(|rem| rem >= DIRECT_ATTACH_STACK_FLOOR)
+}
+
+fn ensure_direct_attachment(hub: &Arc<DirectHub>) -> Result<(), String> {
+    if !hub.vm_alive.load(Ordering::Acquire) {
+        return Err("the JVM is shutting down".into());
+    }
+    DIRECT_SLOT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(existing) = slot.as_ref()
+            && Arc::ptr_eq(&existing.hub, hub)
+            && existing.attachment.is_some()
+        {
+            return Ok(());
+        }
+        if let Some(mut old) = slot.take() {
+            old.detach();
+        }
+        // SAFETY: `hub.vm_alive` is checked above and `DirectThreadSlot` detaches on
+        // `server_stopped`, `shutdown`, and TLS drop before `Vm::destroy`.
+        let attachment = unsafe { hub.vm.attach_named("Server thread") }
+            .map_err(|e| format!("direct-attach failed: {e}"))?;
+        hub.attached.fetch_add(1, Ordering::AcqRel);
+        *slot = Some(DirectThreadSlot {
+            attachment: Some(attachment),
+            hub: Arc::clone(hub),
+        });
+        Ok(())
+    })
+}
+
+fn detach_current_direct_thread() {
+    let _ = DIRECT_SLOT.try_with(|slot| {
+        if let Some(mut current) = slot.borrow_mut().take() {
+            current.detach();
+        }
+    });
+}
+
+fn with_direct_env<R>(
+    hub: &Arc<DirectHub>,
+    f: impl FnOnce(&mut jni::JNIEnv<'_>) -> R,
+) -> Result<R, String> {
+    DIRECT_SLOT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let entry = slot
+            .as_mut()
+            .filter(|e| Arc::ptr_eq(&e.hub, hub))
+            .ok_or_else(|| "direct-attached thread slot missing".to_owned())?;
+        let attachment = entry
+            .attachment
+            .as_mut()
+            .ok_or_else(|| "direct-attached thread already detached".to_owned())?;
+        // SAFETY: environment and local references stay within this borrow on the attached thread.
+        let mut env = unsafe { attachment.raw_env() };
+        Ok(f(&mut env))
+    })
+}
+
+/// Run one dispatch window directly on the attached calling thread (zero channel hops, zero
+/// extra `StdHost::default()` allocation).
+fn window_direct(
+    hub: Arc<DirectHub>,
+    loaded: &mut LoadedJar,
+    slots: &[usize],
+    firing: &mut EventFiring,
+    collect: bool,
+    budget: Duration,
+    boundary: Option<embed::ServerBoundary>,
+    command: Option<Box<command_dispatch::CommandJob>>,
+    placement: Option<Box<placement::PlacementJob>>,
+    listeners: Arc<[GameListener]>,
+    counted_before: usize,
+) -> Vec<ListenerOutcome> {
+    let event = firing.event;
+    let begun = Instant::now();
+    let detach_after = matches!(boundary, Some(embed::ServerBoundary::EndIntegrated));
+    let tid = std::thread::current().id();
+    let mut state_guard = hub
+        .state
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let Some(state) = state_guard.as_mut() else {
+        drop(state_guard);
+        return lose(
+            loaded,
+            slots,
+            event,
+            "the JVM's owner thread is gone".into(),
+            false,
+            false,
+        );
+    };
+    let taken = Instant::now();
+    let env_result = with_direct_env(&hub, |env| -> Result<_, (String, bool)> {
+        if state.bound_thread != Some(tid) {
+            state
+                .play
+                .bind_thread(env)
+                .map_err(|why| (format!("bridge session: {why}"), false))?;
+            state.bound_thread = Some(tid);
+        }
+        state
+            .play
+            .enter_host(&mut loaded.host)
+            .map_err(|why| (why, false))?;
+        let listeners_begun = Instant::now();
+        let before = listeners_begun.saturating_duration_since(taken);
+        let mut boundary_error = None;
+        let running_command = command.is_some();
+        let outcomes = env
+            .with_local_frame(32, |env| {
+                let outcomes = if let Some(job) = command {
+                    job.execute_direct(
+                        &state.play,
+                        env,
+                        state.command_tree.as_ref(),
+                        Arc::clone(&firing.facade),
+                    );
+                    Vec::new()
+                } else if let Some(job) = placement {
+                    job.execute(env, Arc::clone(&firing.facade));
+                    Vec::new()
+                } else if let Some(edge) = boundary {
+                    if matches!(
+                        edge,
+                        embed::ServerBoundary::EndIntegrated
+                            | embed::ServerBoundary::BeforeStopped { .. }
+                            | embed::ServerBoundary::FailedBeforeStart { .. }
+                    ) {
+                        state.command_tree = None;
+                    }
+                    boundary_error = crate::caught("the HotSpot server boundary", || {
+                        embed::server_boundary(env, edge)
+                    })
+                    .and_then(|r| r)
+                    .err();
+                    Vec::new()
+                } else {
+                    crate::caught("the HotSpot listeners", || {
+                        embed::run_listeners(
+                            env,
+                            slots.iter().filter_map(|&slot| listeners.get(slot)),
+                            firing,
+                        )
+                    })
+                    .unwrap_or_else(|panic| {
+                        slots
+                            .iter()
+                            .map(|_| Err(format!("panicked: {panic}")))
+                            .collect()
+                    })
+                };
+                if !running_command
+                    && firing.event == GameEvent::RegisterCommands
+                    && slots.is_empty()
+                {
+                    state.command_tree = None;
+                    let dedicated = firing.facade.dedicated;
+                    let read = crate::caught("the HotSpot command tree", || {
+                        embed::commands::walk(env, dedicated)
+                    })
+                    .and_then(|read| read)
+                    .map(|jvm| {
+                        let read = embed::commands::CommandsRead {
+                            tree: jvm.tree.clone(),
+                            gaps: jvm.gaps.clone(),
+                        };
+                        state.command_tree = Some(jvm);
+                        read
+                    });
+                    *walked() = Some(read);
+                }
+                Ok::<_, jni::errors::Error>(outcomes)
+            })
+            .unwrap_or_else(|err| {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                slots
+                    .iter()
+                    .map(|_| Err(format!("JNI local frame failed: {err}")))
+                    .collect()
+            });
+        let ran = listeners_begun.elapsed();
+        let collect_begun = Instant::now();
+        if collect && let Err(error) = state.play.collection_point() {
+            log::warn!("{LOG}: HotSpot collection point: {error}");
+        }
+        let collecting = collect_begun.elapsed();
+        let hand_back_begun = Instant::now();
+        let (host_calls, _) = state
+            .play
+            .leave_host(&mut loaded.host)
+            .map_err(|why| (why, true))?;
+        let handing_back = hand_back_begun.elapsed();
+        Ok((
+            boundary_error,
+            outcomes,
+            host_calls,
+            ran,
+            collecting,
+            Legs {
+                queued: Duration::ZERO,
+                before,
+                handing_back,
+            },
+        ))
+    });
+    drop(state_guard);
+    if detach_after {
+        detach_current_direct_thread();
+    }
+    match env_result {
+        Ok(Ok((boundary_error, outcomes, host_calls, listeners_dur, collecting, legs))) => {
+            loaded.row.host_calls = usize::try_from(host_calls).unwrap_or(usize::MAX);
+            let elapsed = begun.elapsed();
+            let counted = loaded
+                .host
+                .unknown_host_call_count()
+                .saturating_sub(counted_before);
+            if let Some(owner) = owner_slot().as_mut() {
+                if boundary_error.is_some() {
+                    owner.boundary_error = boundary_error;
+                }
+                owner.dirty =
+                    !collect && (owner.dirty || !slots.is_empty() || !outcomes.is_empty());
+                let stats = &mut owner.stats;
+                stats.windows += 1;
+                stats.dispatched += slots.len() as u64;
+                stats.failed += outcomes.iter().filter(|o| o.is_err()).count() as u64;
+                stats.counted += counted as u64;
+                stats.round_trip += elapsed;
+                stats.listeners += listeners_dur;
+                stats.queued += legs.queued;
+                stats.before += legs.before;
+                stats.handing_back += legs.handing_back;
+                stats.returning += Duration::ZERO;
+                if collect {
+                    stats.collections += 1;
+                    stats.collecting += collecting;
+                }
+            }
+            if elapsed > budget {
+                let why = format!(
+                    "a {} firing exceeded its {} s budget on the direct-attached server thread",
+                    event.name(),
+                    budget.as_secs_f64()
+                );
+                return lose(loaded, slots, event, why, false, false);
+            }
+            outcomes
+        }
+        Ok(Err((why, host_gone))) => lose(loaded, slots, event, why, false, host_gone),
+        Err(why) => lose(loaded, slots, event, why, false, false),
+    }
+}
+
 /// The owner thread's handle, the private folder the pack's jars are copied to (the JVM's class
 /// loader reads them lazily for its whole life), and the pack's dispatch state.
 struct Owner {
     jobs: Sender<Job>,
+    direct: Option<Arc<DirectHub>>,
     thread: Option<std::thread::JoinHandle<()>>,
     folder: PathBuf,
     /// The start or a firing outlived its budget and the owner thread may still be running the
@@ -1944,6 +2399,7 @@ impl Owner {
         resolver: &str,
         game_version: Option<&str>,
         deadline: Instant,
+        direct_attach: bool,
     ) -> Result<(Self, Ready, StartedRx), String> {
         use std::io::Write as _;
         let names = copy_names(files, fabric.install_view.is_some())?;
@@ -1968,6 +2424,7 @@ impl Owner {
             facts: facts.to_owned(),
             resolver: resolver.to_owned(),
             game_version: game_version.map(str::to_owned),
+            direct_attach,
         };
         let (jobs, inbox) = mpsc::channel();
         let (ready_tx, ready) = mpsc::channel();
@@ -1996,6 +2453,7 @@ impl Owner {
     ) -> Self {
         Self {
             jobs,
+            direct: None,
             thread,
             folder,
             wedged: false,
@@ -2065,6 +2523,7 @@ struct Launch {
     facts: PathBuf,
     resolver: String,
     game_version: Option<String>,
+    direct_attach: bool,
 }
 
 fn launch_kind(config: &FabricConfig) -> &'static str {
@@ -2169,7 +2628,15 @@ fn owner_main(
         }
     };
     // The bridge session and the attachment are closed inside `serve`, on this thread.
-    match serve(&vm, prepared, &facts, &ready, &started, &inbox) {
+    match serve(
+        &vm,
+        prepared,
+        &facts,
+        launch.direct_attach,
+        &ready,
+        &started,
+        &inbox,
+    ) {
         // Attaching or detaching failed. The first reaches the engine as a decline; after a
         // detach failure the JVM is left running rather than destroyed with this thread attached.
         Err(error) => {
@@ -2280,6 +2747,7 @@ fn serve(
     vm: &Vm,
     prepared: embed::Prepared,
     facts: &str,
+    direct_attach: bool,
     ready: &Sender<Result<(), String>>,
     started: &Sender<Result<Started, String>>,
     inbox: &Receiver<Job>,
@@ -2301,7 +2769,14 @@ fn serve(
                 wait_for_shutdown(inbox)
             }
             Ok((start, mut session)) => {
-                let shutdown = dispatch(&mut env, start, &mut session, started, inbox);
+                let (shutdown, direct_hub) = if direct_attach {
+                    dispatch_direct(vm, &mut env, start, &mut session, started, inbox)
+                } else {
+                    (
+                        dispatch(&mut env, start, &mut session, started, inbox),
+                        None,
+                    )
+                };
                 // The installation releases its global references while this thread is
                 // attached, and the bridge's Java side stops. The pack's supervised workers
                 // stop here too, not after the entrypoints (docs/hotspot/threads.md §7.6):
@@ -2310,6 +2785,9 @@ fn serve(
                 if let Some(note) = session.close(&mut env) {
                     log::warn!("{LOG}: HotSpot mod threads at shutdown: {note}");
                 }
+                if let Some(hub) = direct_hub {
+                    hub.vm_alive.store(false, Ordering::Release);
+                }
                 shutdown
             }
         }
@@ -2317,6 +2795,217 @@ fn serve(
     attachment.detach().map_err(|e| e.to_string())?;
     // `None` from `start_if_awaited`: the start was given up, nothing ran.
     Ok(shutdown.flatten())
+}
+
+/// Serve a started pack in direct-attach mode (`DECAF_HOTSPOT_DIRECT_ATTACH=1`): hand the
+/// initial host and a shared [`DirectHub`] back to the engine so play-time windows run directly
+/// on Sunrise's attached server thread, while this owner thread stays parked to handle fallback
+/// windows (e.g. `ClientTickStart` task drains or low-stack threads) and orderly shutdown.
+fn dispatch_direct(
+    vm: &Vm,
+    env: &mut jni::JNIEnv<'_>,
+    start: FabricStart,
+    session: &mut embed::Session,
+    started: &Sender<Result<Started, String>>,
+    inbox: &Receiver<Job>,
+) -> (Option<Sender<Result<(), String>>>, Option<Arc<DirectHub>>) {
+    let taken = session.take_direct_play(env);
+    let (direct_play, host, host_calls, _) = match taken {
+        Ok(parts) => parts,
+        Err(error) => {
+            log::error!("{LOG}: HotSpot: the bridge session failed: {error}");
+            let _ = started.send(Err(error));
+            return (wait_for_shutdown(inbox), None);
+        }
+    };
+    let reviewed_roofs = host
+        .registrations()
+        .iter()
+        .any(|entry| entry.registry == "minecraft:block" && entry.id.starts_with("mcwroofs:"))
+        && crate::placement::loaded_sources_match(env);
+    let hub = Arc::new(DirectHub {
+        vm: vm.raw_handle(),
+        vm_alive: AtomicBool::new(true),
+        attached: AtomicUsize::new(0),
+        state: Mutex::new(Some(DirectState {
+            play: direct_play,
+            command_tree: None,
+            bound_thread: None,
+        })),
+    });
+    let _ = started.send(Ok(Started {
+        reviewed_roofs,
+        start,
+        host,
+        host_calls,
+        direct: Some(Arc::clone(&hub)),
+    }));
+    loop {
+        match inbox.recv() {
+            Ok(Job::Fire(mut fire)) => {
+                let queued = fire.sent.elapsed();
+                let taken = Instant::now();
+                let mut guard = hub
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let Some(state) = guard.as_mut() else {
+                    break;
+                };
+                if state.bound_thread.is_some() {
+                    if let Err(err) = session.restore_startup_dispatch(env) {
+                        log::error!("{LOG}: HotSpot restore startup dispatch: {err}");
+                        break;
+                    }
+                    state.bound_thread = None;
+                }
+                if let Err(err) = state.play.enter_host(&mut fire.host) {
+                    log::error!("{LOG}: HotSpot fallback enter_host: {err}");
+                    break;
+                }
+                let begun = Instant::now();
+                let before = begun.saturating_duration_since(taken);
+                let mut boundary_error = None;
+                let running_command = fire.command.is_some();
+                let outcomes = if let Some(job) = fire.command {
+                    job.execute_direct(
+                        &state.play,
+                        env,
+                        state.command_tree.as_ref(),
+                        Arc::clone(&fire.firing.facade),
+                    );
+                    Vec::new()
+                } else if let Some(job) = fire.placement {
+                    job.execute(env, Arc::clone(&fire.firing.facade));
+                    Vec::new()
+                } else if let Some(edge) = fire.boundary {
+                    if matches!(
+                        edge,
+                        embed::ServerBoundary::EndIntegrated
+                            | embed::ServerBoundary::BeforeStopped { .. }
+                            | embed::ServerBoundary::FailedBeforeStart { .. }
+                    ) {
+                        state.command_tree = None;
+                    }
+                    boundary_error = crate::caught("the HotSpot server boundary", || {
+                        embed::server_boundary(env, edge)
+                    })
+                    .and_then(|r| r)
+                    .err();
+                    Vec::new()
+                } else if fire.firing.event == GameEvent::ClientTickStart && fire.slots.is_empty() {
+                    crate::caught("the HotSpot client tasks", || embed::run_client_tasks(env))
+                        .unwrap_or_else(|panic| vec![Err(format!("panicked: {panic}"))])
+                } else {
+                    crate::caught("the HotSpot listeners", || {
+                        embed::run_listeners(
+                            env,
+                            fire.slots
+                                .iter()
+                                .filter_map(|&slot| fire.listeners.get(slot)),
+                            &mut fire.firing,
+                        )
+                    })
+                    .unwrap_or_else(|panic| {
+                        fire.slots
+                            .iter()
+                            .map(|_| Err(format!("panicked: {panic}")))
+                            .collect()
+                    })
+                };
+                if !running_command
+                    && fire.firing.event == GameEvent::RegisterCommands
+                    && fire.slots.is_empty()
+                {
+                    state.command_tree = None;
+                    let dedicated = fire.firing.facade.dedicated;
+                    let read = crate::caught("the HotSpot command tree", || {
+                        embed::commands::walk(env, dedicated)
+                    })
+                    .and_then(|read| read)
+                    .map(|jvm| {
+                        let read = embed::commands::CommandsRead {
+                            tree: jvm.tree.clone(),
+                            gaps: jvm.gaps.clone(),
+                        };
+                        state.command_tree = Some(jvm);
+                        read
+                    });
+                    *walked() = Some(read);
+                }
+                let ran = begun.elapsed();
+                let collect_begun = Instant::now();
+                if fire.collect
+                    && let Err(error) = state.play.collection_point()
+                {
+                    log::warn!("{LOG}: HotSpot collection point: {error}");
+                }
+                let collecting = collect_begun.elapsed();
+                let hand_back_begun = Instant::now();
+                let host_calls = match state.play.leave_host(&mut fire.host) {
+                    Ok((calls, _)) => calls,
+                    Err(err) => {
+                        log::error!("{LOG}: HotSpot fallback leave_host: {err}");
+                        break;
+                    }
+                };
+                let handing_back = hand_back_begun.elapsed();
+                drop(guard);
+                let _ = fire.reply.send(Fired {
+                    boundary_error,
+                    host: fire.host,
+                    firing: fire.firing,
+                    outcomes,
+                    host_calls,
+                    listeners: ran,
+                    collecting,
+                    legs: Legs {
+                        queued,
+                        before,
+                        handing_back,
+                    },
+                    sent: Instant::now(),
+                });
+            }
+            Ok(Job::Shutdown { reply }) => {
+                if let Some(mut state) = hub
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take()
+                {
+                    state.command_tree = None;
+                    let _ = session.restore_startup_dispatch(env);
+                    session.return_direct_play(state.play);
+                }
+                return (Some(reply), Some(hub));
+            }
+            Err(_) => {
+                if let Some(mut state) = hub
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take()
+                {
+                    state.command_tree = None;
+                    let _ = session.restore_startup_dispatch(env);
+                    session.return_direct_play(state.play);
+                }
+                return (None, Some(hub));
+            }
+        }
+    }
+    if let Some(mut state) = hub
+        .state
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take()
+    {
+        state.command_tree = None;
+        let _ = session.restore_startup_dispatch(env);
+        session.return_direct_play(state.play);
+    }
+    (wait_for_shutdown(inbox), Some(hub))
 }
 
 /// Tell the game thread the JVM is ready and run `start`, unless the game thread stopped
@@ -2367,6 +3056,7 @@ fn dispatch(
                         start,
                         host,
                         host_calls,
+                        direct: None,
                     }));
                 } else if let Some((
                     reply,
@@ -5043,6 +5733,7 @@ mod tests {
             },
             host: StdHost::default(),
             host_calls: 3,
+            direct: None,
         };
         let Ok(Ran {
             jar,
@@ -5598,6 +6289,52 @@ mod tests {
             .map(|engine| engine.name())
             .collect();
         assert_eq!(names, ["hotspot", "interpreter"]);
+    }
+
+    #[test]
+    fn direct_attach_switch_defaults_off_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("jdk");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("release"), "JAVA_VERSION=\"25.0.5\"\n").unwrap();
+        let facts = dir.path().join("facts.txt");
+        std::fs::write(&facts, "").unwrap();
+        let base = |override_val: Option<&'static str>| {
+            let home = home.clone();
+            let facts = facts.clone();
+            move |key: &str| -> Option<OsString> {
+                match key {
+                    "DECAF_JAVA_HOME" => Some(home.clone().into_os_string()),
+                    CLASS_PATH => Some(OsString::from("rt.jar")),
+                    FACTS => Some(facts.clone().into_os_string()),
+                    RESOLVER => Some(OsString::from("loader.jar")),
+                    DIRECT_ATTACH => override_val.map(OsString::from),
+                    _ => None,
+                }
+            }
+        };
+        assert!(!Config::discover_in(&base(None)).unwrap().direct_attach);
+        assert!(!Config::discover_in(&base(Some("0"))).unwrap().direct_attach);
+        assert!(Config::discover_in(&base(Some("1"))).unwrap().direct_attach);
+        assert!(Config::discover_in(&base(Some("true"))).is_err());
+    }
+
+    #[test]
+    fn direct_attach_stack_floor_guards_small_stacks() {
+        let small = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(has_direct_attach_stack)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(!small, "512 KiB stack must fall back to decaf-jvm");
+        let large = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(has_direct_attach_stack)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(large, "8 MiB stack must satisfy DIRECT_ATTACH_STACK_FLOOR");
     }
 
     /// The registrations a host recorded, as H8's parity tool compares them: registry, id and

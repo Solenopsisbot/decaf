@@ -98,6 +98,40 @@ pub fn late_events_for(session_id: u64) -> Vec<AttributedEvent> {
     })
 }
 
+pub fn capture_startup_state(env: &mut JNIEnv<'_>) -> Result<(), String> {
+    bridge::capture_startup_state(env)
+}
+
+pub fn bind_play_dispatch(env: &mut JNIEnv<'_>) -> Result<(), String> {
+    bridge::bind_play_dispatch(env)
+}
+
+pub fn unbind_play_dispatch(env: &mut JNIEnv<'_>) -> Result<(), String> {
+    bridge::unbind_play_dispatch(env)
+}
+
+pub fn restore_startup_dispatch(env: &mut JNIEnv<'_>) -> Result<(), String> {
+    bridge::restore_startup_dispatch(env)
+}
+
+pub fn unknown_count() -> Result<usize, String> {
+    bridge::try_with(|state| state.backend.host().unknown_host_call_count())
+        .map_err(|fail| format!("unknown_count: {fail:?}"))
+}
+
+pub fn mark_host_out_and_check_deferred(out: bool) -> Result<usize, String> {
+    bridge::transfer_host(|state| {
+        if out {
+            state.mark_host_out();
+            0
+        } else {
+            state.mark_host_in_and_drain_releases();
+            0
+        }
+    })
+    .map_err(|fail| format!("host_out: {fail:?}"))
+}
+
 pub fn off_thread_counts_for(session_id: u64) -> Vec<(Vec<String>, String, usize)> {
     bridge::ledger_for_session(session_id).map_or_else(Vec::new, |l| {
         l.lock()

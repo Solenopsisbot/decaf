@@ -131,6 +131,8 @@ public final class ModThreads {
 
     private static volatile long currentSessionId = 0L;
     private static volatile Thread dispatchThread;
+    private static volatile Thread startupDispatchThread;
+    private static volatile boolean playDispatchActive;
     // Written under STATE_LOCK; volatile so admit() can read it before any side effect.
     private static volatile boolean accepting;
     private static long closeDeadline;
@@ -195,7 +197,26 @@ public final class ModThreads {
             entries.clear();
             drain();
         }
+        List<Map.Entry<K, V>> snapshot() {
+            drain();
+            List<Map.Entry<K, V>> out = new ArrayList<>(entries.size());
+            for (var entry : entries.entrySet()) {
+                K key = entry.getKey().get();
+                if (key != null) out.add(Map.entry(key, entry.getValue()));
+            }
+            return out;
+        }
     }
+
+    private static final Object NULL_INHERITABLE = new Object();
+    private static final WeakIdentityMap<InheritableThreadLocal<?>, Object> STARTUP_INHERITABLES =
+            new WeakIdentityMap<>();
+    private static final WeakIdentityMap<InheritableThreadLocal<?>, Boolean> COUNTED_INHERITABLES =
+            new WeakIdentityMap<>();
+    private static final WeakIdentityMap<Thread, Boolean> INHERITED_PLAY_THREADS =
+            new WeakIdentityMap<>();
+    private static final WeakIdentityMap<Thread, Set<InheritableThreadLocal<?>>> RESOLVED_INHERITABLES =
+            new WeakIdentityMap<>();
 
     private static final WeakIdentityMap<Thread, Boolean> LOGICAL_DAEMON = new WeakIdentityMap<>();
     private static final WeakIdentityMap<Thread, Boolean> EXPLICIT_NAME = new WeakIdentityMap<>();
@@ -624,6 +645,8 @@ public final class ModThreads {
             closeDeadline = 0;
             currentSessionId = sessionId;
             dispatchThread = cur;
+            startupDispatchThread = cur;
+            playDispatchActive = false;
             maxModThreads = readMaxModThreads();
             MOD_REQUESTED_STARTS.set(0);
             HARD_WORKER_COUNT.set(0);
@@ -636,6 +659,10 @@ public final class ModThreads {
             MOD_UEH.clear();
             COMMON_POOL_WORKERS.clear();
             UNWRAPPED_FACTORIES.clear();
+            STARTUP_INHERITABLES.clear();
+            COUNTED_INHERITABLES.clear();
+            INHERITED_PLAY_THREADS.clear();
+            RESOLVED_INHERITABLES.clear();
             clientBeforeGame = false;
             // Register dispatch thread's logical daemon flag as false (m8).
             LOGICAL_DAEMON.put(cur, Boolean.FALSE);
@@ -664,14 +691,150 @@ public final class ModThreads {
      * Keep worker tags until their late diagnostics have been routed to the original ledger. */
     public static void clearDispatch(Thread thread) {
         synchronized (STATE_LOCK) {
-            if (thread == null || dispatchThread != thread) return;
+            if (thread == null) return;
             EXPLICIT_NAME.remove(thread);
             MOD_UEH.remove(thread);
             LOGICAL_DAEMON.remove(thread);
-            dispatchThread = null;
-            clientEntry = false;
-            currentSessionId = 0;
-            sessionDefaultUeh = null;
+            INHERITED_PLAY_THREADS.remove(thread);
+            RESOLVED_INHERITABLES.remove(thread);
+            if (dispatchThread == thread) {
+                dispatchThread = null;
+                clientEntry = false;
+                currentSessionId = 0;
+                sessionDefaultUeh = null;
+                playDispatchActive = false;
+            }
+            if (startupDispatchThread == thread) {
+                startupDispatchThread = null;
+                STARTUP_INHERITABLES.clear();
+                COUNTED_INHERITABLES.clear();
+                INHERITED_PLAY_THREADS.clear();
+                RESOLVED_INHERITABLES.clear();
+            }
+        }
+    }
+
+    /** True if {@code type} overrides {@link InheritableThreadLocal#childValue(Object)}. */
+    private static boolean overridesChildValue(Class<?> type) {
+        for (Class<?> c = type; c != null && c != InheritableThreadLocal.class; c = c.getSuperclass()) {
+            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                if (m.getName().equals("childValue") && m.getParameterCount() == 1
+                        && m.getParameterTypes()[0] == Object.class) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Called by {@link Boundary} before invoking {@code InheritableThreadLocal.{get,set,remove}}.
+     * On a direct-attached play thread, reading a startup-written {@code InheritableThreadLocal}
+     * whose subclass overrides {@code childValue(Object)} fails closed by counting (Step 1 Row 8)
+     * until the play thread writes or removes its own value.
+     */
+    static boolean shouldCountInheritable(InheritableThreadLocal<?> itl, String name) {
+        if (!playDispatchActive) return false;
+        Thread cur = Thread.currentThread();
+        if (cur != dispatchThread || cur == startupDispatchThread) return false;
+        synchronized (STATE_LOCK) {
+            if (!Boolean.TRUE.equals(COUNTED_INHERITABLES.get(itl))) return false;
+            Set<InheritableThreadLocal<?>> resolved = RESOLVED_INHERITABLES.get(cur);
+            if ("set".equals(name) || "remove".equals(name)) {
+                if (resolved == null) {
+                    resolved = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+                    RESOLVED_INHERITABLES.put(cur, resolved);
+                }
+                resolved.add(itl);
+                return false;
+            }
+            return resolved == null || !resolved.contains(itl);
+        }
+    }
+
+    /**
+     * Called by {@link Boundary} after invoking {@code InheritableThreadLocal.{get,set,remove}} on
+     * the startup dispatch thread so plain startup values can be propagated to a direct-attached
+     * server thread without calling {@code childValue} on subclasses that override it.
+     */
+    static void noteInheritableAccess(InheritableThreadLocal<?> itl, String name, Object value) {
+        if (playDispatchActive) return;
+        Thread cur = Thread.currentThread();
+        if (cur != startupDispatchThread || cur == null || inTaskWindow() || InlineExecutor.inTask()) return;
+        synchronized (STATE_LOCK) {
+            if (cur != startupDispatchThread) return;
+            if ("remove".equals(name)) {
+                STARTUP_INHERITABLES.remove(itl);
+                COUNTED_INHERITABLES.remove(itl);
+            } else if ("set".equals(name) || "get".equals(name)) {
+                if (overridesChildValue(itl.getClass())) {
+                    STARTUP_INHERITABLES.remove(itl);
+                    COUNTED_INHERITABLES.put(itl, Boolean.TRUE);
+                } else {
+                    STARTUP_INHERITABLES.put(itl, value == null ? NULL_INHERITABLE : value);
+                }
+            }
+        }
+    }
+
+    /** Marker hook called on startup thread right before play windows move to direct attach. */
+    public static void captureStartupInheritables() {
+        // Values are captured incrementally by noteInheritableAccess on the startup thread;
+        // nothing further to invoke on startup thread here.
+    }
+
+    /**
+     * Bind a direct-attached native server thread as the play dispatch thread. Registers its
+     * logical daemon flag as {@code false} and copies startup plain {@code InheritableThreadLocal}
+     * values once per attached Java {@link Thread} instance.
+     */
+    @SuppressWarnings("unchecked")
+    public static void bindPlayDispatch(Thread serverThread) {
+        List<Map.Entry<InheritableThreadLocal<?>, Object>> toCopy = null;
+        synchronized (STATE_LOCK) {
+            if (currentSessionId == 0) return;
+            dispatchThread = serverThread;
+            playDispatchActive = true;
+            LOGICAL_DAEMON.put(serverThread, Boolean.FALSE);
+            if (!Boolean.TRUE.equals(INHERITED_PLAY_THREADS.get(serverThread))) {
+                INHERITED_PLAY_THREADS.put(serverThread, Boolean.TRUE);
+                toCopy = STARTUP_INHERITABLES.snapshot();
+            }
+        }
+        if (toCopy != null) {
+            for (var entry : toCopy) {
+                InheritableThreadLocal<Object> itl = (InheritableThreadLocal<Object>) entry.getKey();
+                Object val = entry.getValue();
+                itl.set(val == NULL_INHERITABLE ? null : val);
+            }
+        }
+    }
+
+    /** Unbind a direct-attached server thread right before detaching it from the JVM. */
+    public static void unbindPlayDispatch(Thread serverThread, Thread startup) {
+        synchronized (STATE_LOCK) {
+            EXPLICIT_NAME.remove(serverThread);
+            MOD_UEH.remove(serverThread);
+            LOGICAL_DAEMON.remove(serverThread);
+            INHERITED_PLAY_THREADS.remove(serverThread);
+            RESOLVED_INHERITABLES.remove(serverThread);
+            if (dispatchThread == serverThread) {
+                dispatchThread = startup;
+            }
+            playDispatchActive = false;
+        }
+        DISPATCH_CONTEXT.remove();
+        JAVA_TASK_WINDOWS.remove();
+        PLUGIN_DISPATCH_PUSHED.remove();
+    }
+
+    /** Restore {@link #dispatchThread} to {@code startup} for a fallback window or session close. */
+    public static void restoreStartupDispatch(Thread startup) {
+        synchronized (STATE_LOCK) {
+            if (currentSessionId != 0 && startup != null) {
+                dispatchThread = startup;
+                playDispatchActive = false;
+            }
         }
     }
 
@@ -1237,7 +1400,8 @@ public final class ModThreads {
             // the host's name between our check and the read, even after a mod rename.
             if (active && currentSessionId != 0 && !COMMON_POOL_WORKERS.containsKey(t)
                     && (EXPLICIT_NAME.containsKey(t)
-                        || (t == dispatchThread && decaf.rt.Bridge.dispatchNameIsExact(t)))) {
+                        || ((t == dispatchThread || t == startupDispatchThread)
+                            && decaf.rt.Bridge.dispatchNameIsExact(t)))) {
                 return t.getName();
             }
             if (active && currentSessionId != 0 && clientEntry && t == dispatchThread

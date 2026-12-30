@@ -28,6 +28,8 @@ pub enum VmError {
     Start(#[from] StartJvmError),
     #[error("this thread is already attached")]
     AlreadyAttached,
+    #[error("invalid JVM thread name: contains NUL")]
+    InvalidThreadName,
     #[error("attaching to HotSpot: {0}")]
     Attach(#[source] JniError),
     #[error("JNI thread did not detach")]
@@ -333,6 +335,26 @@ impl Vm {
             .map_err(VmError::Attach)
     }
 
+    /// Attach the calling thread as a non-daemon JVM thread with `name` (e.g. `"Server thread"`),
+    /// matching `new Thread(r, name)` on the primordial non-daemon group.
+    pub fn attach_named(&self, name: &str) -> Result<NamedAttachment<'_>, VmError> {
+        // SAFETY: the returned `NamedAttachment<'_>` borrows `self`, so it detaches before
+        // `Vm::destroy` (which takes `self` by value).
+        let owned = unsafe { self.raw_handle().attach_named(name)? };
+        Ok(NamedAttachment {
+            owned,
+            _vm: std::marker::PhantomData,
+        })
+    }
+
+    /// A raw handle to this JVM for embedders that attach a long-lived host thread (such as
+    /// Sunrise's server thread) while another thread retains ownership of [`Vm`].
+    ///
+    /// Every [`OwnedAttachment`] obtained from this handle must detach before [`Vm::destroy`].
+    pub fn raw_handle(&self) -> RawVm {
+        RawVm(self.0.get_java_vm_pointer())
+    }
+
     /// Destroy the VM after reporting. On timeout the worker retains the VM and continues shutdown.
     ///
     /// # Safety
@@ -453,6 +475,130 @@ impl Drop for ThreadAttachment<'_> {
         if let Err(e) = self.release() {
             eprintln!("Decaf: {e}");
         }
+    }
+}
+
+/// Non-owning handle to a live HotSpot [`Vm`], shareable across threads so an embedder's server
+/// thread can attach directly without holding `&Vm`.
+#[derive(Clone, Copy)]
+pub struct RawVm(*mut jni::sys::JavaVM);
+
+// SAFETY: JNI's `JavaVM*` invocation interface is thread-safe across all threads for the
+// lifetime of the VM. Callers uphold the liveness contract on [`RawVm::attach_named`].
+unsafe impl Send for RawVm {}
+unsafe impl Sync for RawVm {}
+
+impl RawVm {
+    /// Attach the calling native thread to the JVM as a non-daemon thread named `name`
+    /// (`AttachCurrentThread` with `JavaVMAttachArgs { version: JNI_VERSION_1_8, name, group: NULL }`).
+    ///
+    /// # Safety
+    /// The underlying [`Vm`] must remain alive for the entire lifetime of the returned
+    /// [`OwnedAttachment`], and the attachment must be detached before [`Vm::destroy`].
+    pub unsafe fn attach_named(&self, name: &str) -> Result<OwnedAttachment, VmError> {
+        let c_name = std::ffi::CString::new(name).map_err(|_| VmError::InvalidThreadName)?;
+        // SAFETY: caller guarantees `self.0` points to a live `JavaVM`.
+        let vm = unsafe { JavaVM::from_raw(self.0) }.map_err(VmError::Attach)?;
+        match vm.get_env() {
+            Err(JniError::JniCall(ThreadDetached)) => (),
+            Ok(_) => return Err(VmError::AlreadyAttached),
+            Err(e) => return Err(VmError::Attach(e)),
+        }
+        let mut args = jni::sys::JavaVMAttachArgs {
+            version: jni::sys::JNI_VERSION_1_8,
+            name: c_name.as_ptr().cast_mut(),
+            group: std::ptr::null_mut(),
+        };
+        let mut env_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `self.0` is a live `JavaVM*`, `args` and `env_ptr` are valid locals for the
+        // duration of `AttachCurrentThread`, and `c_name` stays alive across the call.
+        let rc = unsafe {
+            let Some(attach) = (**self.0).AttachCurrentThread else {
+                return Err(VmError::Attach(JniError::NullPtr("AttachCurrentThread")));
+            };
+            attach(self.0, &mut env_ptr, (&raw mut args).cast())
+        };
+        if rc != jni::sys::JNI_OK || env_ptr.is_null() {
+            return Err(VmError::Attach(JniError::JniCall(
+                jni::errors::JniError::Other(rc),
+            )));
+        }
+        Ok(OwnedAttachment {
+            vm,
+            env: Some(env_ptr.cast()),
+            _not_send: std::marker::PhantomData,
+        })
+    }
+}
+
+/// Thread-affine non-daemon attachment created via [`RawVm::attach_named`]. Detaches on drop
+/// unless explicitly forgotten after VM teardown. Cannot move across threads.
+pub struct OwnedAttachment {
+    vm: JavaVM,
+    env: Option<*mut jni::sys::JNIEnv>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl OwnedAttachment {
+    /// # Safety
+    /// Keep independent `JavaVM` handles, derived environments and their local references
+    /// within this attachment. Never detach or destroy the VM through a derived handle.
+    pub unsafe fn raw_env(&mut self) -> JNIEnv<'_> {
+        let ptr = self.env.expect("attached environment");
+        // SAFETY: `ptr` came from `AttachCurrentThread` on this thread and is still attached.
+        unsafe { JNIEnv::from_raw(ptr) }.expect("attached environment")
+    }
+
+    fn release(&mut self) -> Result<(), VmError> {
+        if self.env.take().is_some() {
+            let raw = self.vm.get_java_vm_pointer();
+            // SAFETY: this thread is attached to `raw` and we are outside any Java frame.
+            let rc = unsafe {
+                let Some(detach) = (**raw).DetachCurrentThread else {
+                    return Err(VmError::Detach);
+                };
+                detach(raw)
+            };
+            if rc != jni::sys::JNI_OK {
+                return Err(VmError::Detach);
+            }
+            match self.vm.get_env() {
+                Err(JniError::JniCall(ThreadDetached)) => (),
+                _ => return Err(VmError::Detach),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn detach(mut self) -> Result<(), VmError> {
+        self.release()
+    }
+}
+
+impl Drop for OwnedAttachment {
+    fn drop(&mut self) {
+        if let Err(e) = self.release() {
+            eprintln!("Decaf: {e}");
+        }
+    }
+}
+
+/// Lifetime-bound wrapper around [`OwnedAttachment`] returned by [`Vm::attach_named`].
+pub struct NamedAttachment<'vm> {
+    owned: OwnedAttachment,
+    _vm: std::marker::PhantomData<&'vm Vm>,
+}
+
+impl NamedAttachment<'_> {
+    /// # Safety
+    /// Same contract as [`ThreadAttachment::raw_env`].
+    pub unsafe fn raw_env(&mut self) -> JNIEnv<'_> {
+        // SAFETY: forwarded to `OwnedAttachment::raw_env`.
+        unsafe { self.owned.raw_env() }
+    }
+
+    pub fn detach(self) -> Result<(), VmError> {
+        self.owned.detach()
     }
 }
 
@@ -594,7 +740,79 @@ mod tests {
                     .unwrap()
             );
         }
-        // SAFETY: all four workers have joined; no JNI resources escape them.
+        // Step 1 rows 2/3/4/5/6/10: non-daemon named attachment (`AttachCurrentThread` with
+        // `JavaVMAttachArgs { name: "Server thread", group: NULL }`) + explicit detach.
+        assert!(matches!(
+            vm.attach_named("bad\0name"),
+            Err(VmError::InvalidThreadName)
+        ));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut named = vm.attach_named("Server thread").unwrap();
+                assert!(matches!(
+                    vm.attach_named("Server thread"),
+                    Err(VmError::AlreadyAttached)
+                ));
+                {
+                    // SAFETY: local references stay within this attachment borrow.
+                    let mut env = unsafe { named.raw_env() };
+                    let cur = env
+                        .call_static_method(
+                            "java/lang/Thread",
+                            "currentThread",
+                            "()Ljava/lang/Thread;",
+                            &[],
+                        )
+                        .unwrap()
+                        .l()
+                        .unwrap();
+                    let name_obj = env
+                        .call_method(&cur, "getName", "()Ljava/lang/String;", &[])
+                        .unwrap()
+                        .l()
+                        .unwrap();
+                    let name: String = env.get_string((&name_obj).into()).unwrap().into();
+                    assert_eq!(name, "Server thread");
+                    let daemon = env
+                        .call_method(&cur, "isDaemon", "()Z", &[])
+                        .unwrap()
+                        .z()
+                        .unwrap();
+                    assert!(!daemon, "named server attach must be non-daemon");
+                    let prio = env
+                        .call_method(&cur, "getPriority", "()I", &[])
+                        .unwrap()
+                        .i()
+                        .unwrap();
+                    assert_eq!(prio, 5);
+                    let intr = env
+                        .call_method(&cur, "isInterrupted", "()Z", &[])
+                        .unwrap()
+                        .z()
+                        .unwrap();
+                    assert!(!intr);
+                    let group = env
+                        .call_method(&cur, "getThreadGroup", "()Ljava/lang/ThreadGroup;", &[])
+                        .unwrap()
+                        .l()
+                        .unwrap();
+                    let group_name_obj = env
+                        .call_method(&group, "getName", "()Ljava/lang/String;", &[])
+                        .unwrap()
+                        .l()
+                        .unwrap();
+                    let group_name: String =
+                        env.get_string((&group_name_obj).into()).unwrap().into();
+                    assert_eq!(group_name, "main");
+                }
+                named.detach().unwrap();
+                assert!(matches!(
+                    vm.0.get_env(),
+                    Err(JniError::JniCall(ThreadDetached))
+                ));
+            });
+        });
+        // SAFETY: all workers have joined and detached; no JNI resources escape them.
         unsafe { vm.destroy() }.unwrap();
         assert!(matches!(Vm::create(&config), Err(VmError::AlreadyStarted)));
     }

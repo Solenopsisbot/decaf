@@ -560,7 +560,9 @@ public final class Bridge {
     private static volatile Thread reaper;
     /** Active session's dispatch thread (Stage 0); null between sessions. */
     private static volatile Thread dispatchThread;
-    /** Saved Java name of {@link #dispatchThread} before session open (M23), restored at close. */
+    /** Startup dispatch thread (the thread that ran entrypoints and owns the session). */
+    private static volatile Thread startupDispatchThread;
+    /** Saved Java name of {@link #startupDispatchThread} before session open (M23), restored at close. */
     private static volatile String savedDispatchName;
     /**
      * Whether {@code "main"}, the name {@link #bindDispatchThread} gives the dispatch thread, is
@@ -582,6 +584,8 @@ public final class Bridge {
      * Reset to false at every bind and clear.
      */
     private static volatile boolean dispatchNameExact;
+    /** Saved exactness flag for {@link #startupDispatchThread} across play-thread rebinds. */
+    private static volatile boolean startupDispatchNameExact;
     /** Monotonic table epoch bumped by {@link #resetHandles} and {@link #shutdown}. */
     private static volatile long tableEpoch;
 
@@ -602,11 +606,13 @@ public final class Bridge {
         if (dispatchThread != cur) {
             savedDispatchName = cur.getName();
             dispatchThread = cur;
+            startupDispatchThread = cur;
         }
         if (!"main".equals(cur.getName())) {
             cur.setName("main");
         }
         dispatchNameExact = false;
+        startupDispatchNameExact = false;
     }
 
     /**
@@ -616,26 +622,92 @@ public final class Bridge {
      */
     public static void setDispatchSide(String side) {
         decaf.rt.sandbox.ModThreads.setClientBeforeGame("CLIENT".equals(side));
-        dispatchNameExact = "SERVER".equals(side) && Thread.currentThread() == dispatchThread;
+        boolean exact = "SERVER".equals(side) && Thread.currentThread() == dispatchThread;
+        dispatchNameExact = exact;
+        startupDispatchNameExact = exact;
     }
 
     /**
-     * Whether {@code thread} is the active session's dispatch thread and its {@code "main"} is
-     * exact for this launch (a Fabric server role, {@link #setDispatchSide}). Stage 1's
-     * {@code ModThreads.getName} answers the dispatch thread's name only when this holds.
+     * Whether {@code thread} is the active session's dispatch thread (or its startup {@code "main"}
+     * thread during direct-attached play) and its Java name is exact for this launch. Stage 1's
+     * {@code ModThreads.getName} answers the thread's name only when this holds.
      */
     public static boolean dispatchNameIsExact(Thread thread) {
-        return thread != null && thread == dispatchThread && dispatchNameExact;
+        if (thread == null) return false;
+        if (thread == dispatchThread) return dispatchNameExact;
+        return thread == startupDispatchThread && startupDispatchNameExact;
+    }
+
+    /**
+     * Called on the startup thread right after startup finishes, before handing play windows over
+     * to a direct-attached server thread. Snapshots startup {@code InheritableThreadLocal} state.
+     */
+    static void captureStartupState() {
+        decaf.rt.sandbox.ModThreads.captureStartupInheritables();
+    }
+
+    /**
+     * Bind the calling directly-attached native server thread as the active play dispatch thread
+     * ({@code DECAF_HOTSPOT_DIRECT_ATTACH=1}). Sets its context class loader to the mod loader
+     * (raw JNI attach leaves TCCL {@code null}), preserves {@code "Server thread"}, updates
+     * {@link ModThreads} logical daemon and {@code InheritableThreadLocal} state, and moves
+     * {@link #dispatchThread} to this thread.
+     */
+    static void bindPlayDispatchThread() {
+        Thread cur = Thread.currentThread();
+        if (cur.getContextClassLoader() == null && Driver.loader != null) {
+            cur.setContextClassLoader(Driver.loader);
+        }
+        if (!"Server thread".equals(cur.getName())) {
+            cur.setName("Server thread");
+        }
+        dispatchThread = cur;
+        dispatchNameExact = startupDispatchNameExact;
+        decaf.rt.sandbox.ModThreads.bindPlayDispatch(cur);
+    }
+
+    /**
+     * Unbind the calling directly-attached server thread before detaching it from the JVM.
+     * Clears its per-thread {@link #LOOKUP} cache and restores {@link #dispatchThread} to the
+     * startup thread so shutdown and any fallback window run cleanly.
+     */
+    static void unbindPlayDispatchThread() {
+        Thread cur = Thread.currentThread();
+        LOOKUP.remove();
+        Thread startup = startupDispatchThread;
+        decaf.rt.sandbox.ModThreads.unbindPlayDispatch(cur, startup);
+        if (dispatchThread == cur) {
+            dispatchThread = startup;
+            dispatchNameExact = startupDispatchNameExact;
+        }
+    }
+
+    /**
+     * Restore {@link #dispatchThread} to the startup thread (called on the startup thread before
+     * running a fallback window or closing the session).
+     */
+    static void restoreStartupDispatchThread() {
+        Thread startup = startupDispatchThread;
+        if (startup != null && dispatchThread != startup) {
+            decaf.rt.sandbox.ModThreads.restoreStartupDispatch(startup);
+            dispatchThread = startup;
+            dispatchNameExact = startupDispatchNameExact;
+        }
     }
 
     /** Called by Rust on session close / drop; restores the dispatch thread's actual previous name. */
     static void clearDispatchThread() {
-        Thread prev = dispatchThread;
+        Thread prev = startupDispatchThread != null ? startupDispatchThread : dispatchThread;
+        if (dispatchThread != null && dispatchThread != prev) {
+            decaf.rt.sandbox.ModThreads.clearDispatch(dispatchThread);
+        }
         if (prev != null) decaf.rt.sandbox.ModThreads.clearDispatch(prev);
         String saved = savedDispatchName;
         dispatchThread = null;
+        startupDispatchThread = null;
         savedDispatchName = null;
         dispatchNameExact = false;
+        startupDispatchNameExact = false;
         if (prev != null) {
             try {
                 if (saved != null && Thread.currentThread() == prev && !saved.equals(prev.getName())) {

@@ -301,6 +301,13 @@ pub struct State {
     /// nothing of a server's crosses (`encode_value` refuses it, counted), no player is held,
     /// the list has no class, and naming one is refused. A new `State` counts as running.
     server_stopped: bool,
+    /// True while the embedder holds the real `StdHost` outside a direct-attach dispatch window
+    /// (and `backend.host()` is the empty placeholder). While true, `Bridge.release` buffers handle
+    /// IDs into [`Self::deferred_releases`] instead of releasing into the placeholder host.
+    host_out: bool,
+    /// Handle IDs received from `Bridge.release` while [`Self::host_out`] was true, drained when
+    /// the real host returns on the next window.
+    deferred_releases: Vec<i64>,
     /// The event stacks made for the running listener, while one that keeps none runs
     /// (`stack_window`).
     stack_window: Option<stack_window::Made>,
@@ -800,6 +807,63 @@ fn clear_dispatch_thread() {
         mark_jvm_poisoned(why.clone());
         eprintln!("decaf: {why}");
     }
+}
+
+fn call_bridge_void(env: &mut JNIEnv, method: &str) -> Result<(), String> {
+    set_aside_pending(env, |env| {
+        let called = match env.find_class("decaf/rt/Bridge") {
+            Ok(cls) => {
+                let called = env.call_static_method(&cls, method, "()V", &[]);
+                let _ = env.delete_local_ref(cls);
+                called.map(|_| ())
+            }
+            Err(e) => Err(e),
+        };
+        let threw = env.exception_check().unwrap_or(true);
+        if threw {
+            let _ = env.exception_clear();
+        }
+        match called {
+            Ok(()) if !threw => Ok(()),
+            Ok(()) => Err(format!("decaf/rt/Bridge.{method} threw")),
+            Err(e) => Err(format!("decaf/rt/Bridge.{method}: {e}")),
+        }
+    })
+}
+
+/// Snapshot startup-thread `InheritableThreadLocal` state before play windows move to a
+/// direct-attached server thread. Must be called on the startup dispatch thread.
+pub(crate) fn capture_startup_state(env: &mut JNIEnv) -> Result<(), String> {
+    check_thread().map_err(|fail| format!("capture_startup_state: {fail:?}"))?;
+    call_bridge_void(env, "captureStartupState")
+}
+
+/// Bind the calling directly-attached server thread as the active play dispatch thread
+/// (`DECAF_HOTSPOT_DIRECT_ATTACH=1`). Updates Java's `Bridge.dispatchThread`, TCCL, `ModThreads`,
+/// and this thread's Rust `THREAD_CONTEXT`.
+pub(crate) fn bind_play_dispatch(env: &mut JNIEnv) -> Result<(), String> {
+    check_active().map_err(|fail| format!("bind_play_dispatch: {fail:?}"))?;
+    call_bridge_void(env, "bindPlayDispatchThread")?;
+    THREAD_CONTEXT.set(ThreadContext::Ready);
+    let sid = active_session_id();
+    THREAD_COUNTED_CALLS.with(|cell| {
+        if cell.get().0 != sid {
+            cell.set((sid, 0));
+        }
+    });
+    Ok(())
+}
+
+/// Unbind the calling directly-attached server thread before detaching it from HotSpot.
+pub(crate) fn unbind_play_dispatch(env: &mut JNIEnv) -> Result<(), String> {
+    THREAD_CONTEXT.set(ThreadContext::Outside);
+    call_bridge_void(env, "unbindPlayDispatchThread")
+}
+
+/// Restore Java's `Bridge.dispatchThread` and `ModThreads` to the startup thread before running
+/// a fallback window or closing the session on the startup thread.
+pub(crate) fn restore_startup_dispatch(env: &mut JNIEnv) -> Result<(), String> {
+    call_bridge_void(env, "restoreStartupDispatchThread")
 }
 
 /// Missing backend after a failed reopen or collection point.
@@ -2666,6 +2730,24 @@ impl State {
             .withdraw_fabric_builtin_root("minecraft");
     }
 
+    /// Mark that the embedder currently holds the real `StdHost` outside a direct-attach window.
+    pub(crate) fn mark_host_out(&mut self) {
+        self.host_out = true;
+    }
+
+    /// Mark that the real `StdHost` has returned for a direct-attach window and drain every
+    /// handle release the reaper buffered while the host was out.
+    pub(crate) fn mark_host_in_and_drain_releases(&mut self) {
+        self.host_out = false;
+        let deferred = std::mem::take(&mut self.deferred_releases);
+        for id in deferred {
+            if let Some(value) = self.handles.remove(id) {
+                self.release_handle_value(id, &value);
+                self.handle_released(id);
+            }
+        }
+    }
+
     /// A session and its route table, or why a row of the table is not a member.
     ///
     /// Every row is checked here; the route a row builds, and its model route,
@@ -2755,6 +2837,8 @@ impl State {
             player_list_class: None,
             player_pins: BTreeMap::new(),
             server_stopped: false,
+            host_out: false,
+            deferred_releases: Vec::new(),
             stack_window: None,
             weapon_window: None,
             level_view_owner: None,
@@ -15269,7 +15353,9 @@ extern "system" fn release(mut env: JNIEnv, class: JClass, id: jlong) {
                 return Err(Fail::WrongThread);
             }
             with_active_state(|s| {
-                if let Some(value) = s.handles.remove(id) {
+                if s.host_out {
+                    s.deferred_releases.push(id);
+                } else if let Some(value) = s.handles.remove(id) {
                     s.release_handle_value(id, &value);
                     s.handle_released(id);
                 }

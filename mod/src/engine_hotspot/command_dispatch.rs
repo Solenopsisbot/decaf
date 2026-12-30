@@ -29,6 +29,29 @@ impl CommandJob {
         .and_then(|r| r);
         let _ = self.reply.send(result);
     }
+
+    pub(super) fn execute_direct(
+        self,
+        direct: &embed::DirectPlay,
+        env: &mut jni::JNIEnv<'_>,
+        tree: Option<&JvmCommands>,
+        facade: Arc<runtime::events::EventFacade>,
+    ) {
+        let result = crate::caught("the HotSpot command", || {
+            let tree = tree.ok_or("no current command tree")?;
+            let scope = embed::command_source::CommandScope::enter_direct(
+                direct,
+                env,
+                self.source,
+                facade,
+            )?;
+            let ran = tree.run_eval(env, scope.source(), &self.request);
+            let reply = scope.exit()?;
+            Ok::<_, String>(finish(ran, reply))
+        })
+        .and_then(|r| r);
+        let _ = self.reply.send(result);
+    }
 }
 
 fn finish(ran: CommandRan, reply: embed::command_source::CommandReply) -> CommandRun {
