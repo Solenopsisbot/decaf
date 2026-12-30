@@ -1369,6 +1369,18 @@ root now carries a kind (`FabricJarKind`, written last on the root handle) that 
   hash is the index's. `Plan::open` withdraws it again before any mod code runs unless the bridge's full pinned-server
   proof also holds (route table plus `FabricClassLoader.pinnedServerShims`). On any other game jar `minecraft` has no
   root, and every root member on it is counted.
+- `minecraft` on a server launch given its game jar (`game-jar`): `--fabric-server-game-jar` names the game jar, or the
+  `server.jar` that bundles it (the real launch has one). It is taken only when the game jar in it has the index's SHA-256,
+  and only where the names root would be attached; a private copy of exactly that jar is then the root, so every name,
+  kind, size and byte and the zip file system's listing order (each folder's entries in reverse central directory order) are
+  the JDK's own over the real bytes. Contents are handed out of data files only (`JarRoots.gameData`, judged on the entry
+  `toRealPath` resolves): `data/`, `assets/`, `version.json`, `pack.mcmeta`, `META-INF/MANIFEST.MF`, never a `.class` file.
+  A class's bytes, which describe the real game and not Decaf's shims, stay counted, as do the signature files and every
+  other entry. `toUri` and `getFileSystem` stay counted (where the jar lies is the launcher's layout), and so do times and
+  attributes: the entries carry only DOS times, which zipfs converts in the JVM's default time zone, and Decaf counts
+  `user.timezone` and does not run `TimeZone.setDefault`. `Files.copy` of such a data file (at most 64 KiB) to a missing
+  default path runs as the copy of a resource stream does. Another jar, or none, leaves the names root; the report's
+  `fabric_server_game_jar` says which. The option changes no other answer.
 - `java` (`java-home`): the root is `Paths.get(System.getProperty("java.home"))` (`ModDiscoverer.createJavaMod`), a
   default-file-system folder. Since the HotSpot launch answers `java.home` from the embedded JVM's own snapshot
   (`SystemProperties`, intrinsic: a mod's write stays in its overlay), this is the folder Fabric read. Only `findPath` of a
@@ -1379,8 +1391,9 @@ root now carries a kind (`FabricJarKind`, written last on the root handle) that 
 The sandbox lets the JDK's own code run on these paths and on nothing else:
 - every `Files` member is modelled (`Policy`). Since r9 an allow-list (`Models.JAR_FILES`, exact `java/nio/file/Files` plus
   member name) decides which run on jar paths: content reads (`readAllBytes`, `readString`, `readAllLines`, `lines`,
-  `newInputStream`, `newBufferedReader`), `exists`, `notExists`, `isDirectory`, `isRegularFile`, `isSymbolicLink`,
-  `isReadable`, `size`, the name listings (`list`, `walk`, `newDirectoryStream`), and the changes, which throw. None of
+  `newInputStream`, `newBufferedReader`, `newByteChannel`), `exists`, `notExists`, `isDirectory`, `isRegularFile`,
+  `isSymbolicLink`, `isReadable`, `size`, the name listings (`list`, `walk`, `newDirectoryStream`), and the changes, which
+  throw. None of
   their answers depends on the host's clock, time zone or locale. One of those whose path operands are all paths of a file
   system `JarRoots` opened (`JarRoots.onlyOurs`; `ZipPath` is a final JDK class, so asking runs no mod code) is called as
   the JDK's own. Any other `Files` member with a jar path among its operands is counted (`JarRoots.anyOurs`). Reads answer
@@ -1389,13 +1402,15 @@ The sandbox lets the JDK's own code run on these paths and on nothing else:
 - `Path#toAbsolutePath`, `#toRealPath`, `#toUri` and `#getFileSystem` on such a path are the JDK's too (`Models.JAR_PATH`);
 - the file system's lexical members (`getSeparator`, `getRootDirectories`, `getPath`, `isOpen`, `isReadOnly`) run on it, and so
   do the members of a `DirectoryStream` that `Files.newDirectoryStream` opened over it (`iterator`, `close`, `forEach`,
-  `spliterator`).
+  `spliterator`), and the members of a channel `Files.newByteChannel` opened over it (`read`, `write`, `position`, `size`,
+  `truncate`, `isOpen`, `close`).
 
 Everything else stays counted:
 - `provider`, `close`, `getFileStores`, `newWatchService`, `Files.getFileStore` and `getCodeSourcePaths`, as above;
 - every time and attribute call on a jar path, as above;
 - `Files.probeContentType`, even over a jar path: the JDK asks the host's installed type detectors (`/etc/mime.types`);
-- a `Files` call that also names a default-file-system path (a copy out of the jar), which keeps the file model's rule. A
+- a `Files` call that also names a default-file-system path, which keeps the file model's rule (but for the copy out to a
+  missing path above). A
   `Files` member outside the model's list (`walk`, `size`, `newDirectoryStream`, …) over any other path is counted as before;
 - a client launch's `minecraft` roots without its verified jar, `java`'s other than `findPath` (above), and the roots of a mod that is not exact;
 - `toUri` and `getFileSystem` on the `fabricloader` and `minecraft` roots, and content and size reads on the latter, except `readString` and
