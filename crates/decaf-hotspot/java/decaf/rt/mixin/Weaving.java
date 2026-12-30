@@ -27,6 +27,21 @@ public interface Weaving {
     /** No path supplies the class. */
     int ABSENT = 2;
 
+    /** Packages Knot never hands to Mixin or class tweakers (Fabric Loader 0.20.1). */
+    String[] KNOT_EXCLUDED = {
+        "java.", "javax.", "jdk.", "sun.", "com.sun.",
+        "org.apache.logging.log4j.", "org.spongepowered.", "org.objectweb.asm.",
+        "com.llamalad7.mixinextras."
+    };
+
+    /** Whether Knot transforms {@code binaryName} (so Mixins and class tweakers apply to it). */
+    static boolean knotTransforms(String binaryName) {
+        for (String prefix : KNOT_EXCLUDED) {
+            if (binaryName.startsWith(prefix)) return false;
+        }
+        return true;
+    }
+
     /** What Mixin asks the mod loader that no public class loader method answers. */
     interface Owners {
         /** Where the loader takes {@code binaryName} from: {@link #MOD}, {@link #PARENT} or {@link #ABSENT}. */

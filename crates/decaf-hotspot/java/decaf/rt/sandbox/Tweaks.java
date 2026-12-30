@@ -56,10 +56,20 @@ public final class Tweaks {
     /** What every selected mod's tweaker declares, merged as Fabric merges them. */
     public record Table(Map<String, Integer> classes, Map<String, Integer> methods, Map<String, Integer> fields,
             Map<String, Set<String>> injected, Map<String, Set<String>> enums,
-            Set<String> memberNames, String digest) {
-        public static final Table EMPTY = new Table(Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Set.of(), "");
+            Set<String> memberNames, String digest, Map<String, String> owners) {
+        public static final Table EMPTY = new Table(Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Set.of(), "", Map.of());
+
+        public Table(Map<String, Integer> classes, Map<String, Integer> methods, Map<String, Integer> fields,
+                Map<String, Set<String>> injected, Map<String, Set<String>> enums,
+                Set<String> memberNames, String digest) {
+            this(classes, methods, fields, injected, enums, memberNames, digest, Map.of());
+        }
 
         boolean isEmpty() { return digest.isEmpty(); }
+
+        public String modOf(String target, String member) {
+            return owners.getOrDefault(target + "#" + member, "");
+        }
 
         int classAccess(String name) { return classes.getOrDefault(name, 0); }
         int methodAccess(String owner, String name, String desc) {
@@ -98,7 +108,7 @@ public final class Tweaks {
         String applied = builder.launch.install();
         if (applied.isEmpty()) return table;
         return new Table(table.classes(), table.methods(), table.fields(), table.injected(),
-                table.enums(), table.memberNames(), table.digest() + "\naccess\n" + applied);
+                table.enums(), table.memberNames(), table.digest() + "\naccess\n" + applied, table.owners());
     }
 
     private static Table read(Builder builder, String[] jars) {
@@ -128,7 +138,7 @@ public final class Tweaks {
                 ZipEntry entry = file.getEntry(path);
                 if (entry == null) throw Bridge.refuse("Missing classTweaker file for " + source);
                 try (var reader = new BufferedReader(new InputStreamReader(file.getInputStream(entry), StandardCharsets.UTF_8))) {
-                    builder.read(reader, source);
+                    builder.read(reader, source, id == null ? "" : id);
                 } catch (IOException e) {
                     throw Bridge.refuse("Failed to read classTweaker file for " + source + ": " + e);
                 }
@@ -160,10 +170,15 @@ public final class Tweaks {
         boolean recipeCandidate;
         final Map<String, Integer> classes = new HashMap<>(), methods = new HashMap<>(), fields = new HashMap<>();
         final Map<String, Set<String>> injected = new HashMap<>(), enums = new HashMap<>();
+        final Map<String, String> owners = new HashMap<>();
         final Set<String> memberNames = new HashSet<>();
         final StringBuilder text = new StringBuilder();
 
         void read(BufferedReader reader, String source) throws IOException {
+            read(reader, source, "");
+        }
+
+        void read(BufferedReader reader, String source, String modId) throws IOException {
             String file = source + ":1";
             String header = reader.readLine();
             if (header == null) throw Bridge.refuse("Invalid access widener file header in " + file);
@@ -200,12 +215,15 @@ public final class Tweaks {
                         ? t[0].substring("transitive-".length()) : t[0];
                 if (version >= 3 && kind.equals("inject-interface")) {
                     require(t.length == 3, file, line);
-                    injected.computeIfAbsent(t[1], k -> new HashSet<>()).add(rawType(t[2]));
+                    String raw = rawType(t[2]);
+                    injected.computeIfAbsent(t[1], k -> new HashSet<>()).add(raw);
+                    owners.putIfAbsent(t[1] + "#" + raw, modId);
                     continue;
                 }
                 if (version >= 4 && kind.equals("extend-enum")) {
                     require(t.length == 3, file, line);
                     enums.computeIfAbsent(t[1], k -> new HashSet<>()).add(t[2]);
+                    owners.putIfAbsent(t[1] + "#" + t[2], modId);
                     continue;
                 }
                 int access = switch (kind.toLowerCase(Locale.ROOT)) {
@@ -254,7 +272,8 @@ public final class Tweaks {
             if (text.isEmpty()) return Table.EMPTY;
             return new Table(Map.copyOf(classes), Map.copyOf(methods), Map.copyOf(fields),
                     copy(injected), copy(enums), Set.copyOf(memberNames),
-                    ClassInputs.digest(text.toString().getBytes(StandardCharsets.UTF_8)));
+                    ClassInputs.digest(text.toString().getBytes(StandardCharsets.UTF_8)),
+                    Map.copyOf(owners));
         }
 
         private static Map<String, Set<String>> copy(Map<String, Set<String>> map) {

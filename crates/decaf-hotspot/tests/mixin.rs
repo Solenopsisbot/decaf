@@ -23658,3 +23658,93 @@ fn outside_window_mixin_used_in_main_is_counted_and_ends_exact_returns() {
     assert_eq!(quiet["exact_returns"]["count"], 2, "{quiet}");
     assert_eq!(quiet["after_counted_bootstrap"], false, "{quiet}");
 }
+
+/// F4 (review-bootstrap-jvm-3): a class tweaker's `inject-interface` or `extend-enum` on a
+/// bootstrap-window class adds mod code that runs in the bootstrap (even with no Mixin); it must
+/// be counted and end `exact_returns` before `main`. Plain widening, mod-class targets and JDK
+/// interfaces stay exact.
+#[test]
+fn class_tweaker_interface_and_enum_on_window_class_are_counted() {
+    let work = work("bootstrap-f4-tweaker");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    launch_main_fixture(
+        &rt,
+        &[],
+        &[
+            (
+                "demo/Mark.java",
+                "package demo; public class Mark { public static boolean ran; public static boolean hit() { ran = true; return true; } }",
+            ),
+            (
+                "demo/Extra.java",
+                "package demo; public interface Extra { boolean RAN = Mark.hit(); default void extra() {} }",
+            ),
+            ("demo/Target.java", "package demo; public class Target {}"),
+        ],
+    );
+    let launch = |name: &str, tweaker: &str| {
+        let jar = rt.jar(
+            &format!("{name}.jar"),
+            json!({"schemaVersion":1,"id":"twk","version":"1","accessWidener":"mod.classtweaker",
+                   "entrypoints":{"preLaunch":["demo.Run::early"],"main":["demo.Run::run","demo.Run::tell"]}}),
+            &["demo/Log", "demo/Run", "demo/Mark", "demo/Extra", "demo/Target"],
+            vec![("mod.classtweaker", tweaker.as_bytes().to_vec())],
+        );
+        rt.launch(&[&jar], "preLaunch,main,server", true, "")
+    };
+
+    // inject-interface on a window class (no Mixin at all).
+    let iface = launch(
+        "iface",
+        "classTweaker v2 official\ninject-interface net/minecraft/world/item/Item demo/Extra\n",
+    );
+    let rows = iface["bootstrap_callbacks"]["callbacks"]
+        .as_array()
+        .unwrap();
+    assert!(
+        rows.iter().any(|row| row["kind"] == "inject-interface"
+            && row["target"] == "net/minecraft/world/item/Item#demo/Extra"),
+        "expected inject-interface row: {iface}"
+    );
+    assert_void_from(&iface, 1, "F4 inject-interface");
+
+    // extend-enum on a window enum (no Mixin at all).
+    let enums = launch(
+        "enums",
+        "classTweaker v2 official\nextend-enum net/minecraft/world/Difficulty EXTRA\n",
+    );
+    let rows = enums["bootstrap_callbacks"]["callbacks"]
+        .as_array()
+        .unwrap();
+    assert!(
+        rows.iter().any(|row| row["kind"] == "extend-enum"
+            && row["target"] == "net/minecraft/world/Difficulty#EXTRA"),
+        "expected extend-enum row: {enums}"
+    );
+    assert_void_from(&enums, 1, "F4 extend-enum");
+
+    // Negative twins: plain access widening, mod-class target, and JDK interface stay exact.
+    assert_not_void(
+        &launch(
+            "widen",
+            "classTweaker v2 official\naccessible class net/minecraft/world/item/Item\n",
+        ),
+        "F4 negative widen-only",
+    );
+    assert_not_void(
+        &launch(
+            "modtarget",
+            "classTweaker v2 official\ninject-interface demo/Target demo/Extra\n",
+        ),
+        "F4 negative mod target",
+    );
+    assert_not_void(
+        &launch(
+            "jdkiface",
+            "classTweaker v2 official\ninject-interface net/minecraft/world/item/Item java/lang/Cloneable\n",
+        ),
+        "F4 negative JDK interface",
+    );
+}

@@ -65,9 +65,6 @@ final class Configs {
     private static final Gson GSON = new Gson();
     private static final ClassFile CLASS_FILE = ClassFile.of();
     private static final String[] LIST_KEYS = {"mixins", "client", "server"};
-    private static final String[] KNOT_EXCLUDED = {"java.", "javax.", "jdk.", "sun.", "com.sun.",
-            "org.apache.logging.log4j.", "org.spongepowered.", "org.objectweb.asm.",
-            "com.llamalad7.mixinextras."};
     /** Fabric Loader 0.20.1 bundles this mod (0.5.5) and adds its config itself (FabricMixinBootstrap). */
     static final String MIXINEXTRAS_ID = "mixinextras";
     static final String MIXINEXTRAS_CONFIG = "mixinextras.init.mixins.json";
@@ -844,10 +841,7 @@ final class Configs {
      * MixinExtras are the weaver itself.
      */
     static boolean knotTransforms(String name) {
-        for (String prefix : KNOT_EXCLUDED) {
-            if (name.startsWith(prefix)) return false;
-        }
-        return true;
+        return Weaving.knotTransforms(name);
     }
 
     /** Injector annotations (Mixin's and MixinExtras'): their {@code method} selects target methods. */

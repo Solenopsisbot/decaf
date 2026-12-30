@@ -1273,25 +1273,67 @@ final class FabricClassLoader extends ModClassLoader {
     }
 
     /**
-     * What the selected Mixins merge into classes Decaf does not weave ({@code Weaving.mergedMembers}):
-     * eight strings each. A last row of blanks but for its Mixin's place, which has the reason, stands
+     * What the selected Mixins and class tweakers merge into classes Decaf does not weave
+     * ({@code Weaving.mergedMembers}, plus {@code inject-interface} and {@code extend-enum} rows):
+     * eight strings each. A row of blanks but for its Mixin's place, which has the reason, stands
      * for what cannot be listed.
      */
     String[] mergedMembers() {
         var out = new java.util.ArrayList<String>();
         if (weaving == null) {
-            // Without a config there is no Mixin.
-            return !lateWithoutWeaver ? new String[0]
-                    : new String[]{"", "", "", "", "a Mixin config was added after the selection", "", "", ""};
+            if (lateWithoutWeaver) {
+                java.util.Collections.addAll(out, "", "", "", "", "a Mixin config was added after the selection", "", "", "");
+            }
+        } else {
+            for (var merged : weaving.mergedMembers()) {
+                java.util.Collections.addAll(out, merged.target(), merged.name(), merged.descriptor(), merged.mod(),
+                        merged.mixin(), merged.member(), merged.memberDescriptor(), merged.kind());
+            }
+            String unknown = weaving.mergedMembersUnknown();
+            if (unknown == null && reselected) unknown = "the Mixin selection is not certain";
+            if (unknown != null) java.util.Collections.addAll(out, "", "", "", "", unknown, "", "", "");
         }
-        for (var merged : weaving.mergedMembers()) {
-            java.util.Collections.addAll(out, merged.target(), merged.name(), merged.descriptor(), merged.mod(),
-                    merged.mixin(), merged.member(), merged.memberDescriptor(), merged.kind());
-        }
-        String unknown = weaving.mergedMembersUnknown();
-        if (unknown == null && reselected) unknown = "the Mixin selection is not certain";
-        if (unknown != null) java.util.Collections.addAll(out, "", "", "", "", unknown, "", "", "");
+        addTweakerMembers(out);
         return out.toArray(String[]::new);
+    }
+
+    /** Class tweaker {@code inject-interface} and {@code extend-enum} rows on classes Decaf does not weave. */
+    private void addTweakerMembers(java.util.List<String> out) {
+        if (!gameFileTweaks.injected().isEmpty()) {
+            for (String target : new java.util.TreeSet<>(gameFileTweaks.injected().keySet())) {
+                String binaryTarget = target.replace('/', '.');
+                if (!Weaving.knotTransforms(binaryTarget) || owner(binaryTarget) == Weaving.MOD) continue;
+                boolean added = false;
+                for (String iface : new java.util.TreeSet<>(gameFileTweaks.injected().get(target))) {
+                    String binaryIface = iface.replace('/', '.');
+                    if (binaryIface.startsWith("net.minecraft.") && owner(binaryIface) != Weaving.MOD
+                            || !Weaving.knotTransforms(binaryIface)) continue;
+                    java.util.Collections.addAll(out, binaryTarget, iface, "",
+                            gameFileTweaks.modOf(target, iface), binaryIface, iface, "", "inject-interface");
+                    added = true;
+                }
+                if (added && owner(binaryTarget) == Weaving.PARENT
+                        && !binaryTarget.startsWith("net.minecraft.") && !isShim(target)) {
+                    decaf.rt.sandbox.RealLoads.library(binaryTarget);
+                }
+            }
+        }
+        if (!gameFileTweaks.enums().isEmpty()) {
+            for (String target : new java.util.TreeSet<>(gameFileTweaks.enums().keySet())) {
+                String binaryTarget = target.replace('/', '.');
+                if (!Weaving.knotTransforms(binaryTarget) || owner(binaryTarget) == Weaving.MOD) continue;
+                boolean added = false;
+                for (String constant : new java.util.TreeSet<>(gameFileTweaks.enums().get(target))) {
+                    java.util.Collections.addAll(out, binaryTarget, constant, "",
+                            gameFileTweaks.modOf(target, constant), binaryTarget, constant, "", "extend-enum");
+                    added = true;
+                }
+                if (added && owner(binaryTarget) == Weaving.PARENT
+                        && !binaryTarget.startsWith("net.minecraft.") && !isShim(target)) {
+                    decaf.rt.sandbox.RealLoads.library(binaryTarget);
+                }
+            }
+        }
     }
 
     private java.util.List<Weaving.LaunchHook> settled(java.util.List<Weaving.LaunchHook> hooks) {
